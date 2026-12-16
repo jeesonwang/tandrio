@@ -32,6 +32,17 @@ pub(crate) struct QueueListInteraction {
     pub show_review_hint: bool,
 }
 
+/// Only actual row commands may reveal a selection or modify the queue.
+pub(crate) fn is_row_command(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('d' | 'D' | 'e' | 'E' | 'j' | 'J' | 'k' | 'K') => {
+            !overlay_blocks_modified_char(key)
+        }
+        KeyCode::Char('x') | KeyCode::Enter => key.modifiers.is_empty(),
+        _ => false,
+    }
+}
+
 pub(crate) fn handle_key(
     state: &mut QueueState,
     key: KeyEvent,
@@ -322,6 +333,61 @@ fn item_line(
     Line::from(inner)
 }
 
+fn row_lead(item: &QueuedPromptView, inner_w: usize, mixed: bool) -> (&'static str, String) {
+    // On tiny mixed rows the group marker takes the arrow's place.
+    let prefix = if mixed && inner_w < 10 {
+        ""
+    } else {
+        ROW_PREFIX
+    };
+    let marker = if mixed {
+        let remaining = inner_w.saturating_sub(prefix.width());
+        let status = steering_status(item);
+        let label = status.unwrap_or("queued");
+        let short = if status.is_some() { "S" } else { "Q" };
+        // Leave four columns for the preview, or two with an abbreviated marker.
+        if remaining >= label.len() + 7 {
+            format!("[{label}] ")
+        } else if remaining >= 6 {
+            format!("[{short}] ")
+        } else {
+            clip_columns(&format!("{short} "), remaining)
+        }
+    } else {
+        String::new()
+    };
+    (prefix, marker)
+}
+
+pub(crate) fn can_review(queued: &[QueuedPromptView], selected: usize, width: usize) -> bool {
+    let Some(item) = queued.get(selected) else {
+        return false;
+    };
+    if width <= ROW_PREFIX.width() {
+        return false;
+    }
+    let steering = steering_status(item).is_some();
+    let mixed = queued
+        .iter()
+        .any(|row| steering_status(row).is_some() != steering);
+    let (prefix, marker) = row_lead(item, width, mixed);
+    let mut remaining = width.saturating_sub(prefix.width() + marker.width());
+    for grapheme in item.preview.graphemes(true) {
+        let cols = match grapheme {
+            "\n" | "\t" => 1,
+            _ => grapheme.width(),
+        };
+        if cols > remaining {
+            break;
+        }
+        if cols > 0 && !grapheme.trim().is_empty() {
+            return true;
+        }
+        remaining -= cols;
+    }
+    false
+}
+
 fn inner_spans(
     item: &QueuedPromptView,
     inner_w: usize,
@@ -329,12 +395,7 @@ fn inner_spans(
     editing_id: Option<&str>,
     palette: QueuePalette,
 ) -> Vec<Span<'static>> {
-    // On tiny mixed rows the group marker takes the arrow's place.
-    let prefix = if mixed && inner_w < 10 {
-        ""
-    } else {
-        ROW_PREFIX
-    };
+    let (prefix, marker) = row_lead(item, inner_w, mixed);
     let prefix_cols = UnicodeWidthStr::width(prefix);
     if prefix_cols > inner_w {
         let clipped = clip_columns(prefix, inner_w);
@@ -350,20 +411,9 @@ fn inner_spans(
         prefix,
         Style::default().fg(rgb(palette.prefix)),
     )];
-    let mut remaining = inner_w - prefix_cols;
+    let remaining = inner_w - prefix_cols - marker.width();
     let status = steering_status(item);
     if mixed {
-        let label = status.unwrap_or("queued");
-        let short = if status.is_some() { "S" } else { "Q" };
-        // Leave four columns for the preview, or two with an abbreviated marker.
-        let marker = if remaining >= label.len() + 7 {
-            format!("[{label}] ")
-        } else if remaining >= 6 {
-            format!("[{short}] ")
-        } else {
-            clip_columns(&format!("{short} "), remaining)
-        };
-        remaining -= marker.len();
         spans.push(Span::styled(
             marker,
             Style::default().fg(rgb(palette.suffix)),

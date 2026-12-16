@@ -209,6 +209,11 @@ impl TuiView {
             .cloned()
             .collect();
         subagents_overlay::sort_snapshots_owned(&mut self.subagents);
+        self.child_tasks.retain(|(owner, _)| {
+            self.subagents
+                .iter()
+                .any(|row| row.resident && row.session_id == *owner)
+        });
         self.transcript.sync_subagent_rows(&self.subagents);
         for view in &mut self.subagent_view_stack {
             view.transcript.sync_subagent_rows(&self.subagents);
@@ -794,7 +799,13 @@ impl SessionView for TuiView {
         self.replace_running_tasks(tasks);
     }
 
+    fn seed_child_tasks(&mut self, tasks: HashSet<(String, String)>) {
+        self.dirty |= self.child_tasks.len() != tasks.len();
+        self.child_tasks = tasks;
+    }
+
     fn bind_rail_tasks(&mut self, session_id: &str, binding_generation: u64) {
+        self.child_tasks.clear();
         if !session_id.is_empty() {
             self.root_session_id = session_id.to_string();
         }
@@ -964,6 +975,7 @@ impl SessionView for TuiView {
     }
 
     fn reset_for_session(&mut self) {
+        self.geometry.queue_selection = None;
         self.history_notice = None;
         // A fresh result channel isolates late clipboard completions from older sessions.
         (self.copy_tx, self.copy_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -976,6 +988,7 @@ impl SessionView for TuiView {
             self.close_modal();
         }
         self.root_session_id.clear();
+        self.child_tasks.clear();
         self.active_parent_turn_id = None;
         self.turn_status.clear();
         self.bound_changes_parent_name = None;

@@ -7475,6 +7475,37 @@ impl AgentTreeManager {
         node.creation_config.as_ref().map(|cfg| cfg.cwd.clone())
     }
 
+    pub(crate) fn running_descendant_task_ids(&self) -> HashSet<(String, String)> {
+        // Take a snapshot of live sessions before touching their registries.
+        // An attaching view needs only active identities, never persisted logs.
+        let mut children: Vec<_> = self
+            .shared
+            .live_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(sid, _)| **sid != self.shared.root_session_id)
+            .map(|(sid, live)| (sid.clone(), live.session_ref.clone()))
+            .collect();
+        {
+            let tree = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            children.retain(|(sid, _)| {
+                tree.runtimes_by_session.contains_key(sid)
+                    && tree.nodes_by_session.get(sid).is_some_and(|node| {
+                        matches!(tree.path_to_session.get(&node.canonical_path),
+                            Some(PathEntry::Committed(owner)) if owner == sid)
+                    })
+            });
+        }
+        let mut ids = HashSet::new();
+        for (sid, session) in children {
+            for task in session.running_tasks() {
+                ids.insert((sid.clone(), task.id));
+            }
+        }
+        ids
+    }
+
     pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
         type TreeTaskMeta = (
             String,

@@ -336,6 +336,7 @@ impl TuiView {
             }
             Event::Resize(w, h) => {
                 self.invalidate_rail_frame();
+                self.geometry.queue_selection = None;
                 self.width = w;
                 self.height = h;
                 self.text_selection = None;
@@ -432,7 +433,7 @@ impl TuiView {
                     .permission
                     .as_ref()
                     .is_some_and(|state| state.guidance_active);
-                let out = self.dispatch_key(key);
+                let out = self.dispatch_key(key, captured_at);
                 let guidance_after = self
                     .permission
                     .as_ref()

@@ -1293,13 +1293,24 @@ fn offscreen_agent_replies_are_deduplicated_and_tab_reveals_markdown() {
     };
     v.apply_event(&reply);
     v.apply_event(&reply);
+    v.set_running_tasks(&[tools::RunningTaskSnapshot {
+        id: "build".into(),
+        command: "cargo test".into(),
+        started_at_ms: 0,
+    }]);
     v.draw().unwrap();
     assert!(
-        buffer_has(&v, "Tab view 1 agent reply"),
+        row_above_input(&v).1.contains("· 1 task"),
+        "{}",
+        buffer_text(&v)
+    );
+    assert!(
+        buffer_row(&v, footer_row(&v)).contains("Tab view 1 agent reply"),
         "{}",
         buffer_text(&v)
     );
     assert!(v.follow);
+    v.set_running_tasks(&[]);
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.draw().unwrap();
     assert!(buffer_has(&v, "Message from"), "{}", buffer_text(&v));
@@ -2425,6 +2436,244 @@ fn root_history_retry_hint_and_shortcut_stay_in_the_root_view() {
         v.handle_crossterm(key_code(KeyCode::F(5))),
         Some(InputEvent::Line(line)) if line == "/rewind retry"
     ));
+}
+
+#[test]
+fn child_task_activity_is_scoped_by_owner_and_outlives_the_agent_turn() {
+    let mut v = TuiView::headless_for_test(66, 24);
+    let child = running_snapshot(AgentStatus::Running);
+    let grandchild = snapshot("/root/build/check", AgentStatus::Running);
+    v.bind_rail_tasks(&child.root_session_id, 1);
+    v.set_subagents(&[child.clone(), grandchild.clone()]);
+    let event = |owner: &AgentSnapshot, started: bool| {
+        let inner = if started {
+            SessionEvent::TaskStarted {
+                session_id: owner.session_id.clone(),
+                task_id: "same-id".into(),
+                tool_call_id: None,
+                command: "sleep 30".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 1,
+                correlation: None,
+            }
+        } else {
+            SessionEvent::TaskCompleted {
+                session_id: owner.session_id.clone(),
+                task_id: "same-id".into(),
+                tool_call_id: None,
+                label: "sleep".into(),
+                duration_ms: 5,
+                termination: tools::TerminationReason::Exited(0),
+                output_drain_incomplete: false,
+                cleanup_unconfirmed: false,
+                log_availability: tools::LogAvailability::Available,
+                summary: "done".into(),
+                correlation: None,
+            }
+        };
+        let mut wrapper = child_stream_event(inner);
+        if let SessionEvent::SubagentTranscript {
+            agent_id,
+            correlation,
+            ..
+        } = &mut wrapper
+        {
+            *agent_id = owner.session_id.clone();
+            correlation.session_id = owner.session_id.clone();
+            correlation.agent_path = owner.canonical_path.clone();
+            correlation.parent_session_id = Some(owner.parent_session_id.clone());
+        }
+        wrapper
+    };
+    v.set_running_tasks(&[tools::RunningTaskSnapshot {
+        id: "same-id".into(),
+        command: "root command".into(),
+        started_at_ms: 1,
+    }]);
+    v.apply_event(&event(&child, true));
+    v.apply_event(&event(&child, true));
+    v.apply_event(&event(&grandchild, true));
+    v.draw().unwrap();
+    assert!(
+        row_above_input(&v).1.contains("3 tasks"),
+        "{}",
+        v.test_backend()
+    );
+    v.set_running_tasks(&[]);
+    let mut done = child.clone();
+    done.status = AgentStatus::Completed;
+    let mut nested_done = grandchild.clone();
+    nested_done.status = AgentStatus::Completed;
+    v.set_subagents(&[done, nested_done]);
+    v.draw().unwrap();
+    assert!(row_above_input(&v).1.contains("2 background tasks running"));
+    assert!(!v.needs_running_task_poll());
+    v.apply_event(&event(&child, false));
+    v.apply_event(&event(&child, false));
+    v.tick(Instant::now());
+    assert!(row_above_input(&v).1.contains("1 background task running"));
+    v.apply_event(&event(&grandchild, false));
+    v.tick(Instant::now());
+    assert!(!buffer_has(&v, "/tasks"));
+    v.apply_event(&event(&child, true));
+    v.bind_rail_tasks("different-root", 2);
+    v.apply_event(&event(&child, true));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "/tasks"));
+}
+
+#[test]
+fn child_task_activity_unload_clears_old_owner_even_after_fast_reload() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    let mut child = running_snapshot(AgentStatus::Completed);
+    let sibling = snapshot("sibling", AgentStatus::Completed);
+    v.bind_rail_tasks(&child.root_session_id, 1);
+    v.set_subagents(&[child.clone(), sibling.clone()]);
+    v.seed_child_tasks(HashSet::from([
+        (child.session_id.clone(), "one".into()),
+        (sibling.session_id.clone(), "one".into()),
+    ]));
+    v.draw().unwrap();
+    assert!(row_above_input(&v).1.contains("2 background tasks running"));
+    // The owner stopped before its completion event was forwarded. By the
+    // time the UI fetches snapshots, the same session is already resident.
+    child.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    child.resident = true;
+    v.set_subagents(&[child.clone(), sibling]);
+    v.draw().unwrap();
+    assert!(row_above_input(&v).1.contains("1 background task running"));
+    assert!(!v.child_tasks.iter().any(|(id, _)| id == &child.session_id));
+    v.apply_event(&child_stream_event(SessionEvent::TaskStarted {
+        session_id: child.session_id,
+        task_id: "two".into(),
+        tool_call_id: None,
+        command: "cargo test".into(),
+        description: None,
+        cwd: None,
+        started_at_ms: 2,
+        correlation: None,
+    }));
+    v.draw().unwrap();
+    assert!(row_above_input(&v).1.contains("2 background tasks running"));
+}
+
+#[test]
+fn subagent_pending_hints_follow_the_command_enter_will_submit() {
+    for (command, tab, local) in [
+        (" /tasks", false, true),
+        (" /help", false, true),
+        ("/help \\ ", false, true),
+        (" /agents", false, true),
+        (" /subagents", false, true),
+        (" /mcps", false, true),
+        (" /mcp", false, true),
+        (" /skills", false, true),
+        ("/tasks", true, true),
+        ("/copy last", false, true),
+        (" /copy last", false, true),
+        ("/changes", true, true),
+        (" /changes", false, true),
+        ("/review", false, false),
+        ("/review", true, false),
+        ("/skills review", false, false),
+    ] {
+        let mut v = TuiView::headless_for_test(120, 24);
+        push_parent_row(&mut v);
+        v.apply_event(&SessionEvent::SubagentUpdated {
+            snapshot: running_snapshot(AgentStatus::PendingInit),
+        });
+        push_live_child_stream(&mut v);
+        v.draw().unwrap();
+        open_selected_row(&mut v, OPEN_AGENT);
+        v.set_skill_slash_entries(&[SkillSlashEntry {
+            command: "/review".into(),
+            help: "Review changes".into(),
+            tab: "/review ".into(),
+        }]);
+        for ch in command.chars() {
+            v.handle_crossterm(key(ch));
+        }
+        if tab {
+            v.handle_crossterm(key_code(KeyCode::Tab));
+        }
+        v.draw().unwrap();
+        let footer = buffer_row(&v, footer_row(&v));
+        assert_eq!(
+            footer.contains("Enter run"),
+            local,
+            "{command} {tab} {footer}"
+        );
+        assert_eq!(
+            footer.contains("starting"),
+            !local,
+            "{command} {tab} {footer}"
+        );
+        let draft = v.input_draft();
+        let result = v.handle_crossterm(key_enter());
+        assert_eq!(result.is_some(), local, "{command} {result:?}");
+        match command.trim() {
+            // Trimming this to a trailing backslash would start a continuation
+            // in the root session and swallow the next command.
+            "/help \\" => assert_eq!(result, Some(InputEvent::Line("/help".into()))),
+            "/changes" => assert_eq!(result, Some(InputEvent::OpenChanges)),
+            "/copy last" => assert!(matches!(
+                result,
+                Some(InputEvent::SubagentCopy {
+                    last_only: true,
+                    ..
+                })
+            )),
+            // These commands are parsed again by the root session. Leading
+            // whitespace there would turn the command into a regular prompt.
+            cmd if local => assert_eq!(result, Some(InputEvent::Line(cmd.into()))),
+            _ => {}
+        }
+        if !local {
+            assert_eq!(v.input_draft(), draft);
+        }
+    }
+}
+
+#[test]
+fn subagent_send_hint_tracks_readiness_and_preserves_local_commands() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::PendingInit),
+    });
+    push_live_child_stream(&mut v);
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    v.set_input("hello");
+    v.draw().unwrap();
+    let footer = buffer_row(&v, footer_row(&v));
+    assert!(
+        !footer.contains("Enter send") && footer.contains("starting"),
+        "{footer}"
+    );
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert_eq!(v.input.buffer(), "hello");
+    v.set_input("/tasks");
+    assert_eq!(
+        v.submit_subagent_composer(),
+        Some(InputEvent::Line("/tasks".into()))
+    );
+    v.set_input("hello");
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    v.draw().unwrap();
+    assert!(buffer_row(&v, footer_row(&v)).contains("Enter send"));
+    let mut stopped = running_snapshot(AgentStatus::Shutdown);
+    stopped.resident = false;
+    stopped.resumable = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: stopped });
+    v.draw().unwrap();
+    assert!(!buffer_row(&v, footer_row(&v)).contains("Enter send"));
 }
 
 #[test]

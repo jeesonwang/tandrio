@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use shell::{SessionEvent, SessionOperation};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::{fmt_tokens, theme_paint};
 use crate::config::ThemePreference;
+use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::{palette, Palette};
 #[cfg(test)]
 use crate::tui::{ACCENT_PRIMARY, DIM, FAILED};
@@ -59,9 +61,85 @@ struct VisibleLine {
     color: Color,
     accent: (u8, u8, u8),
     label: String,
+    can_shorten: bool,
     started_at: Instant,
     show_stop: bool,
     operation: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ActivityCounts {
+    pub subagents: usize,
+    pub tasks: usize,
+}
+
+impl ActivityCounts {
+    fn is_empty(self) -> bool {
+        self.subagents == 0 && self.tasks == 0
+    }
+
+    fn summary(self, compact: bool, commands: bool) -> String {
+        let mut parts = Vec::with_capacity(2);
+        if self.subagents > 0 {
+            let plural = if self.subagents == 1 { "" } else { "s" };
+            let status = if compact { "" } else { " active" };
+            let link = if commands { " · /subagents" } else { "" };
+            parts.push(format!("{} subagent{plural}{status}{link}", self.subagents));
+        }
+        if self.tasks > 0 {
+            let plural = if self.tasks == 1 { "" } else { "s" };
+            let label = if compact { "task" } else { "background task" };
+            let status = if compact { "" } else { " running" };
+            let link = if commands { " · /tasks" } else { "" };
+            parts.push(format!("{} {label}{plural}{status}{link}", self.tasks));
+        }
+        let mut text = parts.join(" · ");
+        if commands && !compact && parts.len() == 1 {
+            text.push_str(" to view");
+        }
+        text
+    }
+
+    fn idle_line(self, width: usize, style: Style) -> Option<Line<'static>> {
+        if self.is_empty() {
+            return None;
+        }
+        // Drop the extra wording, then the commands. Never clip a slash command.
+        [(false, true), (true, true), (true, false)]
+            .into_iter()
+            .map(|(compact, commands)| format!("• {}", self.summary(compact, commands)))
+            .find(|text| text.width() <= width)
+            .map(|text| Line::styled(text, style))
+    }
+
+    fn turn_suffix(
+        self,
+        width: usize,
+        spinner: &str,
+        visible: &VisibleLine,
+        rights: &[String],
+    ) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let full = format!(" · {}", self.summary(false, false));
+        if status_cols(spinner, &visible.label, rights) + full.width() <= width {
+            return full;
+        }
+        // Keep enough of a long tool label to identify the foreground action.
+        const MIN_LABEL_COLS: usize = 12;
+        let compact = format!(" · {}", self.summary(true, false));
+        let label_width = visible.label.width();
+        let reserved = if visible.can_shorten {
+            label_width.min(MIN_LABEL_COLS)
+        } else {
+            label_width
+        };
+        if spinner.width() + reserved + compact.width() <= width {
+            return compact;
+        }
+        String::new()
+    }
 }
 
 pub(crate) struct TurnStatus {
@@ -415,18 +493,28 @@ impl TurnStatus {
         width: usize,
         used_tokens: Option<u64>,
     ) -> Option<Line<'static>> {
-        self.line_for_theme(now, width, used_tokens, ThemePreference::Oscura)
+        self.line_for_theme(
+            now,
+            width,
+            used_tokens,
+            ThemePreference::Oscura,
+            ActivityCounts::default(),
+        )
     }
 
-    pub(crate) fn line_for_theme(
+    pub(super) fn line_for_theme(
         &self,
         now: Instant,
         width: usize,
         used_tokens: Option<u64>,
         theme: ThemePreference,
+        counts: ActivityCounts,
     ) -> Option<Line<'static>> {
         let colors = palette(theme);
-        let visible = self.visible_line(now, &colors)?;
+        let dim = Style::default().fg(rgb(colors.dim));
+        let Some(visible) = self.visible_line(now, &colors, width) else {
+            return counts.idle_line(width, dim);
+        };
         let elapsed_at = if visible.operation {
             visible.started_at
         } else {
@@ -441,18 +529,24 @@ impl TurnStatus {
         if visible.show_stop {
             rights.push("Ctrl+C stop".to_string());
         }
+        let spinner_w = UnicodeWidthStr::width(spinner_text.as_str());
+        let hint = counts.turn_suffix(width, &spinner_text, &visible, &rights);
+        let width = width.saturating_sub(hint.width());
         while !rights.is_empty() && status_cols(&spinner_text, &visible.label, &rights) > width {
             rights.pop();
         }
         let right = rights.join("  ");
-        let spinner_w = UnicodeWidthStr::width(spinner_text.as_str());
         let right_w = UnicodeWidthStr::width(right.as_str());
         let gap = usize::from(!right.is_empty());
         let label_budget = width
             .saturating_sub(spinner_w)
             .saturating_sub(gap)
             .saturating_sub(right_w);
-        let label = truncate_cols(&visible.label, label_budget);
+        let label = if hint.is_empty() {
+            truncate_cols(&visible.label, label_budget)
+        } else {
+            truncate_ellipsis(&visible.label, label_budget)
+        };
         let left_w = spinner_w + UnicodeWidthStr::width(label.as_str());
         let pad = if right.is_empty() {
             0
@@ -471,16 +565,16 @@ impl TurnStatus {
             self.animation_tick,
             theme,
         ));
+        if !hint.is_empty() {
+            spans.push(Span::styled(hint, dim));
+        }
         if pad > 0 || !right.is_empty() {
-            spans.push(Span::styled(
-                format!("{}{right}", " ".repeat(pad)),
-                Style::default().fg(rgb(colors.dim)),
-            ));
+            spans.push(Span::styled(format!("{}{right}", " ".repeat(pad)), dim));
         }
         Some(Line::from(spans))
     }
 
-    fn visible_line(&self, now: Instant, colors: &Palette) -> Option<VisibleLine> {
+    fn visible_line(&self, now: Instant, colors: &Palette, width: usize) -> Option<VisibleLine> {
         let spinner =
             STATUS_SPINNER_FRAMES[self.animation_tick as usize % STATUS_SPINNER_FRAMES.len()];
         if let Some(started_at) = self.permission_started_at {
@@ -489,6 +583,7 @@ impl TurnStatus {
                 color: pulse_color(self.animation_tick, colors),
                 accent: colors.accent_primary,
                 label: "Waiting for approval…".to_string(),
+                can_shorten: false,
                 started_at,
                 show_stop: false,
                 operation: false,
@@ -500,6 +595,7 @@ impl TurnStatus {
                 color: rgb(colors.failed),
                 accent: colors.failed,
                 label: "Cancelling…".to_string(),
+                can_shorten: false,
                 started_at,
                 show_stop: false,
                 operation: false,
@@ -518,6 +614,7 @@ impl TurnStatus {
                     color: rgb(color),
                     accent: color,
                     label,
+                    can_shorten: false,
                     started_at: op.started_at,
                     show_stop,
                     operation: true,
@@ -535,6 +632,7 @@ impl TurnStatus {
                 color: rgb(color),
                 accent: color,
                 label,
+                can_shorten: false,
                 started_at: op.started_at,
                 show_stop,
                 operation: true,
@@ -546,18 +644,21 @@ impl TurnStatus {
                 color: rgb(colors.ok),
                 accent: colors.ok,
                 label: running_tool_label(tool),
+                can_shorten: true,
                 started_at: tool.started_at,
                 show_stop: true,
                 operation: false,
             });
         }
         let activity = self.activity.as_ref()?;
-        let (color, label) = activity_style_and_label(&activity.kind, now, colors);
+        let label_width = width.saturating_sub(spinner.width() + 1);
+        let (color, label) = activity_style_and_label(&activity.kind, now, colors, label_width);
         Some(VisibleLine {
             spinner,
             color: rgb(color),
             accent: color,
             label,
+            can_shorten: !matches!(activity.kind, ActivityKind::Retrying { .. }),
             started_at: activity.started_at,
             show_stop: true,
             operation: false,
@@ -619,6 +720,7 @@ fn activity_style_and_label(
     kind: &ActivityKind,
     now: Instant,
     colors: &Palette,
+    label_width: usize,
 ) -> ((u8, u8, u8), String) {
     match kind {
         ActivityKind::WaitingForResponse => (colors.dim, "Waiting for response…".to_string()),
@@ -636,10 +738,17 @@ fn activity_style_and_label(
             ..
         } => {
             let remaining = delay.saturating_sub(now.saturating_duration_since(*wait_started_at));
-            (
-                colors.retrying,
-                reason.format_retry_line(*attempt, *max_retries, remaining),
-            )
+            let full = reason.format_retry_line(*attempt, *max_retries, remaining);
+            if full.width() <= label_width {
+                return (colors.retrying, full);
+            }
+            let secs = remaining.as_millis().div_ceil(1000);
+            let short = format!("retry {attempt}/{max_retries} in {secs}s");
+            if short.width() <= label_width {
+                (colors.retrying, short)
+            } else {
+                (colors.retrying, format!("{attempt}/{max_retries} {secs}s"))
+            }
         }
     }
 }
@@ -705,12 +814,12 @@ fn status_cols(spinner: &str, label: &str, rights: &[String]) -> usize {
 fn truncate_cols(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut cols = 0usize;
-    for c in text.chars() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+    for grapheme in text.graphemes(true) {
+        let w = grapheme.width();
         if cols.saturating_add(w) > max_cols {
             break;
         }
-        out.push(c);
+        out.push_str(grapheme);
         cols = cols.saturating_add(w);
     }
     out
@@ -767,8 +876,8 @@ fn sweep_spans(
     );
     let mut col = 0.0;
     let mut spans = Vec::new();
-    for ch in text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0) as f64;
+    for grapheme in text.graphemes(true) {
+        let w = grapheme.width() as f64;
         let center = col + w / 2.0;
         let dist = ((center - pos).abs() / half).min(1.0);
         let intensity = 0.5 * (1.0 + (std::f64::consts::PI * dist).cos());
@@ -780,7 +889,7 @@ fn sweep_spans(
             blend_channel(trough.2, accent.2, num, 256),
         );
         spans.push(Span::styled(
-            ch.to_string(),
+            grapheme.to_owned(),
             Style::default().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)),
         ));
         col += w;
@@ -841,6 +950,68 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn activity_hint_fits_the_column_without_splitting_commands_or_counts() {
+        let now = Instant::now();
+        let counts = ActivityCounts {
+            subagents: 3,
+            tasks: 2,
+        };
+        let mut status = TurnStatus::default();
+        let render = |status: &TurnStatus, width| {
+            let line = status
+                .line_for_theme(now, width, Some(1500), ThemePreference::Oscura, counts)
+                .unwrap_or_default();
+            assert!(line.width() <= width, "{width}: {line:?}");
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        for width in 2..=80 {
+            let text = render(&status, width);
+            if text.contains('/') {
+                assert!(
+                    text.contains("/subagents") && text.ends_with("/tasks"),
+                    "{text}"
+                );
+            }
+        }
+        assert_eq!(render(&status, 36), "• 3 subagents · 2 tasks");
+        status.start_running_tool("c", "bash", "检查当前工作区中等待提交的文件", now);
+        let text = render(&status, 45);
+        assert!(
+            text.starts_with("⠋ Running 检查") && text.ends_with("… · 3 subagents · 2 tasks"),
+            "{text}"
+        );
+        status.start_running_tool("emoji", "bash", "👩‍💻abcdefghij0123456789", now);
+        for width in 2..=100 {
+            let text = render(&status, width);
+            if text.contains('👩') {
+                assert!(text.contains("👩‍💻"), "{text}");
+            }
+        }
+        status.clear();
+        status.begin_turn(now);
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "limited".into(),
+                attempt: 2,
+                max_retries: 3,
+                delay: Duration::from_secs(4),
+                reason: sampler::RetryReasonKind::RateLimited,
+            },
+            now,
+        );
+        for width in 10..=100 {
+            let text = render(&status, width);
+            assert!(
+                text.contains("2/3") && text.contains("4s"),
+                "{width}: {text}"
+            );
+        }
     }
 
     #[test]

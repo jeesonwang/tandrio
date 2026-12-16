@@ -263,6 +263,7 @@ fn e_stashes_draft_and_loads_row_without_take() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
     v.set_input("old draft");
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('e')),
         Some(InputEvent::QueueBeginEdit(ref id)) if id == "a"
@@ -279,10 +280,12 @@ fn e_same_row_twice_is_noop() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
     v.set_input("old draft");
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("half-edited");
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key('e')).is_none());
     assert_eq!(v.input.buffer(), "half-edited");
 }
@@ -294,13 +297,17 @@ fn e_other_row_keeps_outer_stash() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.set_input("old draft");
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 1;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('e')),
         Some(InputEvent::QueueBeginEdit(ref id)) if id == "b"
     ));
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "beta");
     let _ = v.handle_crossterm(key_code(KeyCode::Esc));
     assert_eq!(v.input.buffer(), "old draft");
 }

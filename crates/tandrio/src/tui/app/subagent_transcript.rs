@@ -261,6 +261,31 @@ impl TuiView {
         correlation: &shell::AgentEventCorrelation,
         event: &SessionEvent,
     ) {
+        // Child commands can outlive the turn and its transcript view.
+        if correlation.root_session_id == self.root_session_id {
+            match event {
+                SessionEvent::TaskStarted {
+                    session_id,
+                    task_id,
+                    ..
+                }
+                | SessionEvent::TaskCompleted {
+                    session_id,
+                    task_id,
+                    ..
+                } if *session_id == correlation.session_id
+                    && *session_id != self.root_session_id =>
+                {
+                    let key = (session_id.clone(), task_id.clone());
+                    self.dirty |= if matches!(event, SessionEvent::TaskStarted { .. }) {
+                        self.child_tasks.insert(key)
+                    } else {
+                        self.child_tasks.remove(&key)
+                    };
+                }
+                _ => {}
+            }
+        }
         if let SessionEvent::EffectivePermissionModeChanged {
             executor_session_id,
             workspace,
@@ -321,6 +346,10 @@ impl TuiView {
         if !self.subagent_seen_resident.contains(&key) {
             return;
         }
+        // A subsequent snapshot can already refer to a new runtime with this
+        // same session ID. Retire the old runtime's commands at the unload event.
+        self.child_tasks
+            .retain(|(owner, _)| owner != &snapshot.session_id);
         self.subagent_reloaded_needs_disk.insert(key.clone());
         self.subagent_reloaded_needs_disk
             .insert(snapshot.canonical_path.clone());
@@ -1837,59 +1866,60 @@ impl TuiView {
         })
     }
 
-    fn ensure_subagent_submit_ready(&mut self) -> Option<(String, String, String, Option<String>)> {
-        self.backfill_subagent_session_ids();
+    pub(super) fn subagent_draft_is_local(&self) -> bool {
+        use crate::input::{
+            parse_input, parse_tui_changes_command, ParsedInput, SlashCommand, TuiChangesCommand,
+        };
+
+        if !self.input.buffer().trim_start().starts_with('/')
+            && !self.input.has_pending_continuation()
+        {
+            return false;
+        }
+        // Preview uses the selected completion, just as Enter does.
+        let Some(submission) = self.input.preview_submission() else {
+            return false;
+        };
+        if !submission.image_spans.is_empty() {
+            return false;
+        }
+        let command = &submission.command_text;
+        matches!(
+            parse_tui_changes_command(command),
+            Some(TuiChangesCommand::Open)
+        ) || matches!(parse_input(command), ParsedInput::Slash(cmd)
+                if crate::input::is_subagent_allowed_command(&cmd)
+                    && !matches!(cmd, SlashCommand::SkillInvoke { .. }))
+    }
+
+    pub(super) fn subagent_submit_blocker(&self) -> Option<&'static str> {
         let view = self.active_subagent_view()?;
         if view.missing {
-            self.toast(
-                "Subagent is unavailable",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
+            return Some("Subagent is unavailable");
         }
         let Some(snap) = self.subagents.iter().find(|row| view.matches_snapshot(row)) else {
-            self.toast(
-                "Subagent is unavailable",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
+            return Some("Subagent is unavailable");
         };
         if snap.status == tools::AgentStatus::PendingInit {
-            self.toast(
-                "Subagent is starting; wait until ready",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
+            return Some("Subagent is starting · wait until ready");
         }
         if !snap.resident && !snap.resumable {
-            self.toast(
-                "Subagent is unavailable",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
+            return Some("Subagent is unavailable");
         }
         if snap.status == tools::AgentStatus::Shutdown && !snap.resumable {
-            self.toast(
-                "Subagent has stopped",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
+            return Some("Subagent has stopped");
+        }
+        (view.session_id.is_empty() && snap.session_id.is_empty())
+            .then_some("Subagent session unavailable")
+    }
+
+    fn ensure_subagent_submit_ready(&mut self) -> Option<(String, String, String, Option<String>)> {
+        self.backfill_subagent_session_ids();
+        if let Some(reason) = self.subagent_submit_blocker() {
+            self.toast(reason, Duration::from_secs(2), ToastKind::Info);
             return None;
         }
-        let target = self.active_subagent_target()?;
-        if target.1.is_empty() {
-            self.toast(
-                "Subagent session unavailable",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
-        }
-        Some(target)
+        self.active_subagent_target()
     }
 
     fn build_subagent_skill_invoke(
@@ -2039,10 +2069,13 @@ impl TuiView {
                     | crate::input::SlashCommand::Tasks
                     | crate::input::SlashCommand::McpList
                     | crate::input::SlashCommand::SkillsList => {
+                        // These commands take no arguments. Forward only the name so
+                        // the root cannot interpret extra text as a prompt or continuation.
+                        let name = submission.command_text.split_whitespace().next()?;
                         let _ = self.input.take_submission();
                         self.note_composer_replaced();
                         self.sync_active_draft_version();
-                        return Some(InputEvent::Line(submission.text));
+                        return Some(InputEvent::Line(name.to_owned()));
                     }
                     _ => {
                         self.toast(

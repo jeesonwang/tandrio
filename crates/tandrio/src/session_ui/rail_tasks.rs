@@ -282,6 +282,9 @@ impl RailTaskRefresh {
     pub(crate) fn bind_view(&mut self, handle: &shell::SessionHandle, view: &mut dyn SessionView) {
         let generation = self.bind(&handle.session_id());
         view.bind_rail_tasks(&self.session_id, generation);
+        if view.hosts_overlays() {
+            view.seed_child_tasks(handle.running_descendant_task_ids());
+        }
         let running = handle.running_tasks();
         self.observe_running(&running);
         view.set_running_tasks(&running);

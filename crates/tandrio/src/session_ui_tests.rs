@@ -464,6 +464,9 @@ impl<V: SessionView> SessionView for RecordingView<V> {
     fn bind_rail_tasks(&mut self, session_id: &str, generation: u64) {
         self.inner.bind_rail_tasks(session_id, generation);
     }
+    fn seed_child_tasks(&mut self, tasks: HashSet<(String, String)>) {
+        self.inner.seed_child_tasks(tasks);
+    }
     fn set_rail_task_snapshot(&mut self, snapshot: &crate::ui::RailTaskSnapshot) {
         self.rail_task_snapshots
             .lock()
@@ -2133,9 +2136,8 @@ async fn queue_take_replaces_draft_and_reports_plain_text() {
     input_tx
         .send(InputEvent::Line("first-queued".into()))
         .unwrap();
-    input_tx
-        .send(InputEvent::Line("second-queued".into()))
-        .unwrap();
+    let indented = format!("{}second-queued", " ".repeat(80));
+    input_tx.send(InputEvent::Line(indented.clone())).unwrap();
     wait_for_queued_count(&queue, 2).await;
     let prompt_id = queue.lock().expect("queue").queued[0].prompt_id.clone();
 
@@ -2152,7 +2154,21 @@ async fn queue_take_replaces_draft_and_reports_plain_text() {
     .await
     .expect("take must replace the draft with queued text");
     wait_for_queued_count_eq(&queue, 1).await;
-    assert_eq!(queue.lock().expect("queue").queued[0].text, "second-queued");
+    // Indentation must survive editing, but must not consume the whole preview.
+    {
+        let queue = queue.lock().expect("queue");
+        let row = &queue.queued[0];
+        assert_eq!(row.text, indented);
+        let mut tui = TuiView::headless_for_test(80, 24);
+        tui.set_queue(&queue);
+        tui.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        tui.draw().unwrap();
+        assert!(tui.test_backend().to_string().contains("second-queued"));
+        assert_eq!(
+            tui.handle_crossterm(crate::tui::test_support::key('d')),
+            Some(InputEvent::QueueRemove(row.prompt_id.clone()))
+        );
+    }
 
     release.notify_one();
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
@@ -11882,6 +11898,35 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
         .expect("owner_session_id");
     let task_id = child_task.id.clone();
 
+    // Attach after the child has replied. Its background process is still live.
+    let agents = timeout(Duration::from_secs(5), async {
+        loop {
+            let agents = handle.agent_snapshots().await.unwrap();
+            if agents
+                .iter()
+                .any(|a| a.session_id == owner_sid && a.status == tools::AgentStatus::Completed)
+            {
+                break agents;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child turn finishes before its command");
+    assert!(handle.running_tasks().is_empty());
+    let mut tui = TuiView::headless_for_test(120, 24);
+    tui.set_subagents(&agents);
+    let mut refresh = crate::session_ui::RailTaskRefresh::default();
+    refresh.bind_view(&handle, &mut tui);
+    tui.draw().unwrap();
+    let rendered = tui.test_backend().to_string();
+    assert!(
+        rendered.contains("1 background task running · /tasks to view"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("tree-log-marker"), "{rendered}");
+
+    let mut events = handle.subscribe().unwrap();
     let mut rt = runtime_with_handle(handle);
     let mut view = RecordingView::new();
     rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
@@ -11940,6 +11985,24 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
         .find(|r| r.id == task_id && r.owner_session_id.as_deref() == Some(owner_sid.as_str()))
         .expect("refreshed child task row");
     assert_eq!(killed_row.phase, tools::TaskPhase::Terminal);
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("root event stream");
+            tui.apply_event(&event);
+            events.finish_write();
+            if matches!(&event, SessionEvent::SubagentTranscript { event, .. }
+                if matches!(event.as_ref(), SessionEvent::TaskCompleted { session_id, task_id: id, .. }
+                    if session_id == &owner_sid && id == &task_id)) {
+                break;
+            }
+        }
+    }).await.expect("child task completion reaches the root after the turn");
+    tui.draw().unwrap();
+    assert!(!tui
+        .test_backend()
+        .to_string()
+        .contains("background task running"));
 
     let _ = rt.handle.shutdown_tree_with_report().await;
 }
@@ -16896,6 +16959,9 @@ impl SessionView for SharedTuiView {
     }
     fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
         self.0.lock().unwrap().set_running_tasks(tasks);
+    }
+    fn seed_child_tasks(&mut self, tasks: HashSet<(String, String)>) {
+        self.0.lock().unwrap().seed_child_tasks(tasks);
     }
     fn bind_rail_tasks(&mut self, session_id: &str, binding_generation: u64) {
         self.0

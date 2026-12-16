@@ -1637,6 +1637,7 @@ fn edit_enter_saves_in_place_and_restores_stash() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
     v.set_input("old draft");
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("edited-a");
     assert!(matches!(
@@ -1663,6 +1664,7 @@ fn queue_edit_restores_an_exact_file_mention_next_to_an_image() {
     };
     let draft = format!("{placeholder}{token}");
     open_row_for_edit(&mut v, queue_row_with_span(&draft, span.clone()));
+    v.draw().unwrap();
     v.handle_crossterm(key('e'));
     assert_eq!(v.input.file_ref_ranges(), vec![(span.end, draft.len())]);
     assert_eq!(v.input.image_spans(), std::slice::from_ref(&span));
@@ -1680,6 +1682,7 @@ fn edit_empty_enter_is_noop() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("   ");
     assert!(v.handle_crossterm(key_enter()).is_none());

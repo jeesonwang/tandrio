@@ -783,7 +783,7 @@ impl TaskRegistry {
     ) -> Option<TaskRecordSnapshot> {
         let (snapshot, notify) = {
             let mut inner = self.inner.lock().expect("task registry");
-            let (snap, complete_event, notify) = {
+            let (snap, terminal_tx, notify) = {
                 let task = inner.tasks.get(id)?;
                 let mut phase = task.phase.lock().expect("task phase");
                 if *phase == TaskPhase::Terminal {
@@ -833,14 +833,7 @@ impl TaskRegistry {
                     snap.log_availability = log.log_availability;
                     snap.output_bytes = log.output_bytes;
                 }
-                let _ = task.terminal_tx.send(Some(snap.clone()));
-
-                let complete_event = TaskCompleteEvent {
-                    id: id.to_string(),
-                    snapshot: snap.clone(),
-                };
-
-                (snap, complete_event, task.notify.clone())
+                (snap, task.terminal_tx.clone(), task.notify.clone())
             };
 
             inner.active_count = inner.active_count.saturating_sub(1);
@@ -854,8 +847,14 @@ impl TaskRegistry {
                 }
             }
             if let Some(sink) = inner.event_sink.as_ref() {
-                sink.emit_completed(complete_event);
+                sink.emit_completed(TaskCompleteEvent {
+                    id: id.to_string(),
+                    snapshot: snap.clone(),
+                });
             }
+            // Shutdown drains lifecycle events immediately after its terminal
+            // wait returns, so the completion must already be queued.
+            let _ = terminal_tx.send(Some(snap.clone()));
 
             (snap, notify)
         };
@@ -2123,6 +2122,46 @@ mod tests {
         for id in &unprunable_ids {
             assert!(known.contains(id), "unprunable id {id} must not be evicted");
         }
+    }
+
+    #[tokio::test]
+    async fn completion_is_queued_before_waking_shutdown_waiters() {
+        use std::future::Future;
+        use std::task::{Context, Wake, Waker};
+
+        // Observe the event channel synchronously at wakeup, without a scheduler race.
+        struct DrainOnWake(Mutex<tokio::sync::mpsc::UnboundedReceiver<TaskLifecycleEvent>>);
+        impl Wake for DrainOnWake {
+            fn wake(self: Arc<Self>) {
+                assert!(matches!(
+                    self.0.lock().unwrap().try_recv(),
+                    Ok(TaskLifecycleEvent::Completed(_))
+                ));
+            }
+        }
+
+        let (sink, mut events) = TaskEventSink::channel();
+        let tasks = TaskRegistry::with_event_sink(sink);
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TaskLifecycleEvent::Started(_))
+        ));
+        let mut terminal = tasks.inner.lock().unwrap().tasks[&id].terminal_rx.clone();
+        let waker = Waker::from(Arc::new(DrainOnWake(Mutex::new(events))));
+        let mut changed = std::pin::pin!(terminal.changed());
+        assert!(changed
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        tasks.commit_terminal(&id, TerminationReason::SessionClosed, false, false, None);
+        changed.await.unwrap();
     }
 
     #[tokio::test]

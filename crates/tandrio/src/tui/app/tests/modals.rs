@@ -1899,6 +1899,7 @@ fn edit_esc_aborts_and_restores_stash_without_rewind() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.set_input("old draft");
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("half-edited");
     assert!(matches!(
@@ -1916,9 +1917,11 @@ fn delete_editing_row_restores_stash() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.set_input("old draft");
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('d')),
         Some(InputEvent::QueueRemove(ref id)) if id == "a"
@@ -1934,10 +1937,12 @@ fn delete_other_row_keeps_edit_session() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.set_input("old draft");
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("half-edited");
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 1;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('d')),
         Some(InputEvent::QueueRemove(ref id)) if id == "b"

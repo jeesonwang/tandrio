@@ -1,12 +1,63 @@
 use super::super::card::ScreenLayout;
 use super::*;
 
+pub(super) struct PresentedSelection {
+    index: usize,
+    prompt_id: String,
+    since: Instant,
+}
+
 pub(super) struct QueuePresentation {
     pub(super) lines: Vec<Line<'static>>,
     pub(super) row_hits: Vec<(usize, Rect)>,
 }
 
 impl TuiView {
+    pub(super) fn commit_queue_selection(&mut self, row_hits: &[(usize, Rect)]) {
+        let selected = self
+            .overlays
+            .queue
+            .as_ref()
+            .filter(|_| self.overlays.queue_focused() && !self.modal_card_open())
+            .map(|pane| pane.selected)
+            .filter(|index| row_hits.iter().any(|(idx, _)| idx == index))
+            .filter(|_| self.queue_actions_visible());
+        let Some(index) = selected else {
+            self.geometry.queue_selection = None;
+            return;
+        };
+        let prompt_id = &self.queued[index].prompt_id;
+        // Keep the original timestamp across unrelated animation frames.
+        if self
+            .geometry
+            .queue_selection
+            .as_ref()
+            .is_none_or(|old| old.index != index || old.prompt_id != *prompt_id)
+        {
+            self.geometry.queue_selection = Some(PresentedSelection {
+                index,
+                prompt_id: prompt_id.clone(),
+                since: Instant::now(),
+            });
+        }
+    }
+
+    pub(super) fn queue_selection_presented_at(&self, captured_at: Instant) -> bool {
+        let Some(painted) = &self.geometry.queue_selection else {
+            return false;
+        };
+        captured_at >= painted.since
+            && self
+                .overlays
+                .queue
+                .as_ref()
+                .is_some_and(|pane| pane.selected == painted.index)
+            && self
+                .queued
+                .get(painted.index)
+                .is_some_and(|row| row.prompt_id == painted.prompt_id)
+    }
+
     pub(super) fn prepare_queue_list(&mut self, screen: &ScreenLayout) -> QueuePresentation {
         let mut queue_list_lines = Vec::new();
         let mut queue_row_hits = Vec::new();

@@ -235,8 +235,13 @@ impl TuiView {
                 || !self.input.image_spans().is_empty()
                 || self.input.has_pending_continuation();
             if !self.replace_pending && has_draft {
-                full.push("Enter send");
-                compact.push("Enter send");
+                let hint = if self.subagent_draft_is_local() {
+                    "Enter run"
+                } else {
+                    self.subagent_submit_blocker().unwrap_or("Enter send")
+                };
+                full.push(hint);
+                compact.push(hint);
             }
             if let Some(cancel) = self.subagent_cancel_status_line() {
                 full.push(cancel);
@@ -300,28 +305,6 @@ impl TuiView {
                 }
             }
         }
-        let summary;
-        if unread == 0
-            && self.editing_queue.is_none()
-            && self.frame_stack_cols == Some(self.content_cols())
-            && self.input.is_empty()
-        {
-            let running = self
-                .subagents
-                .iter()
-                .filter(|row| {
-                    row.canonical_path != "/root"
-                        && matches!(
-                            row.status,
-                            tools::AgentStatus::PendingInit | tools::AgentStatus::Running
-                        )
-                })
-                .count();
-            if running > 0 {
-                summary = format!("/subagents ({running} active)");
-                full.push(summary.as_str());
-            }
-        }
         ActionHints::parts(full, compact)
     }
 
@@ -353,6 +336,9 @@ impl TuiView {
                 "Esc · Ctrl+C stop",
             );
         }
+        if self.queue_selection_offscreen() {
+            return ActionHints::new("↑/↓ select · Esc back", "↑/↓ · Esc");
+        }
         if self.queue_interrupt_valid() {
             return ActionHints::new(
                 "Stop the current task and run this message? · y yes · n cancel",
@@ -379,7 +365,10 @@ impl TuiView {
                 .editing_queue
                 .as_ref()
                 .is_some_and(|session| session.prompt_id == item.prompt_id);
-            if !editing && protocol::validate_image_spans(&item.text, &item.image_spans).is_ok() {
+            if !editing
+                && !self.queue_edit_has_changes()
+                && protocol::validate_image_spans(&item.text, &item.image_spans).is_ok()
+            {
                 full.push("e edit");
                 compact.push("e edit");
             }
@@ -564,6 +553,15 @@ impl TuiView {
         {
             ActionHints::new("↑/↓ select · Tab complete · Esc close", "↑/↓ · Tab · Esc")
         } else if slash_open {
+            if let Some(reason) = self
+                .subagent_submit_blocker()
+                .filter(|_| !self.subagent_draft_is_local())
+            {
+                return Some(ActionHints::new(
+                    format!("↑/↓ select · Tab complete · {reason} · Esc close"),
+                    format!("{reason} · Esc"),
+                ));
+            }
             ActionHints::new(
                 "↑/↓ select · Tab complete · Enter run · Esc close",
                 "↑/↓ · Tab · Enter · Esc",
@@ -574,6 +572,8 @@ impl TuiView {
                     ActionHints::single("Esc close")
                 } else if self.editing_queue.is_some() {
                     ActionHints::new("Enter save · Esc close", "Enter save · Esc")
+                } else if let Some(reason) = self.subagent_submit_blocker() {
+                    ActionHints::new(format!("{reason} · Esc close"), "Esc close")
                 } else {
                     ActionHints::new("Enter submit · Esc close", "Enter submit · Esc")
                 }

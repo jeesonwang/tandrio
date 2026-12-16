@@ -252,6 +252,7 @@ fn leased_queue_items_hide_locked_actions_and_reordering() {
     v.queued[0].leased = true;
     focus_queue(&mut v);
     v.overlays.queue.as_mut().unwrap().selected = 0;
+    v.draw().unwrap();
     assert_no_actions(
         &v,
         &[
@@ -268,6 +269,7 @@ fn leased_queue_items_hide_locked_actions_and_reordering() {
         assert!(v.handle_crossterm(event).is_none());
     }
     v.overlays.queue.as_mut().unwrap().selected = 1;
+    v.draw().unwrap();
     assert_no_actions(&v, &["reorder"]);
     assert!(action_text(&v, 80).contains("e edit"));
     assert!(matches!(
@@ -580,44 +582,191 @@ fn ctrl_b_hint_shows_only_when_can_ctrl_b_background() {
     assert_no_actions(&v, &["Ctrl+B background"]);
 }
 
-#[test]
-fn subagents_footer_hint_only_shows_for_active_when_rail_closed_and_hides_in_queue_edit() {
-    let done = super::subagents::snapshot("/root/done", tools::AgentStatus::Completed);
-    let interrupted =
-        super::subagents::snapshot("/root/interrupted", tools::AgentStatus::Interrupted);
+fn background_task(id: &str) -> tools::RunningTaskSnapshot {
+    tools::RunningTaskSnapshot {
+        id: id.into(),
+        command: "cargo test".into(),
+        started_at_ms: 0,
+    }
+}
 
-    // Terminal-only subagents never surface `/subagents` in the footer, wide or narrow.
-    for width in [100, 60] {
+#[test]
+fn activity_hint_counts_active_subagents_above_input_with_or_without_rail() {
+    use super::subagents::snapshot;
+    use tools::AgentStatus::*;
+
+    for width in [60, 120] {
         let mut v = TuiView::headless_for_test(width, 24);
-        v.set_subagents(&[done.clone(), interrupted.clone()]);
+        let mut waiting = snapshot("/root/build/review", Running);
+        waiting.waiting_for_approval = true;
+        v.set_subagents(&[
+            snapshot("/root", Running),
+            snapshot("/root/build", Running),
+            snapshot("/root/build", Running),
+            snapshot("/root/pending", PendingInit),
+            waiting,
+            snapshot("/root/done", Completed),
+            snapshot("/root/interrupted", Interrupted),
+        ]);
+        v.draw().unwrap();
+        assert_eq!(v.geometry.rail_area.width > 0, width == 120);
+        let (_, row) = row_above_input(&v);
+        assert!(
+            row.contains("• 3 subagents active · /subagents to view"),
+            "{row}"
+        );
+        assert!(!buffer_row(&v, footer_row(&v)).contains("/subagents"));
+
+        v.set_subagents(&[snapshot("/root/done", Completed)]);
         v.draw().unwrap();
         assert!(!buffer_has(&v, "/subagents"), "{}", buffer_text(&v));
     }
+}
 
-    // Active subagent on narrow view (rail cannot open) shows `/subagents (1 active)`,
-    // and entering queue edit with empty input hides it.
-    let active = super::subagents::snapshot("/root/active", tools::AgentStatus::Running);
-    let mut narrow = TuiView::headless_for_test(60, 24);
-    narrow.set_subagents(&[active.clone()]);
-    narrow.draw().unwrap();
+#[test]
+fn activity_hint_shares_the_turn_row_and_survives_turn_end() {
+    let mut v = TuiView::headless_for_test(140, 24);
+    v.set_subagents(&[super::subagents::snapshot(
+        "build",
+        tools::AgentStatus::Running,
+    )]);
+    v.set_running_tasks(&[background_task("one"), background_task("two")]);
+    v.begin_turn();
+    v.draw().unwrap();
+    let (y, row) = row_above_input(&v);
     assert!(
-        buffer_has(&narrow, "/subagents (1 active)"),
-        "{}",
-        buffer_text(&narrow)
+        row.contains("Waiting for response… · 1 subagent active · 2 background tasks running"),
+        "{row}"
     );
-    seed_two_queued(&mut narrow);
-    assert!(narrow.begin_queue_edit("a".into()));
-    narrow.clear_input();
-    narrow.draw().unwrap();
+    assert!(row.contains("Ctrl+C stop"), "{row}");
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "p1".into(),
+        outcome: shell::TurnOutcome::Completed {
+            final_text: String::new(),
+        },
+    });
+    v.set_input("next message");
+    v.draw().unwrap();
+    let (idle_y, row) = row_above_input(&v);
+    assert_eq!(idle_y, y);
     assert!(
-        !buffer_has(&narrow, "/subagents"),
-        "{}",
-        buffer_text(&narrow)
+        row.contains("• 1 subagent active · /subagents · 2 background tasks running · /tasks"),
+        "{row}"
     );
+    assert!(!row.contains("Ctrl+C stop"));
+    assert!(!v.turn_status.animation_active());
+    assert!(buffer_row(&v, footer_row(&v)).contains("Enter send"));
+    v.set_running_tasks(&[]);
+    v.draw().unwrap();
+    assert!(row_above_input(&v)
+        .1
+        .contains("• 1 subagent active · /subagents to view"));
+}
 
-    // Wide view opens the rail for the active subagent, so the footer hint stays hidden.
-    let mut wide = TuiView::headless_for_test(100, 24);
-    wide.set_subagents(&[active]);
-    wide.draw().unwrap();
-    assert!(!buffer_has(&wide, "/subagents"), "{}", buffer_text(&wide));
+#[test]
+fn activity_hint_redraws_on_task_count_changes_without_rail() {
+    let mut v = TuiView::headless_for_test(60, 24);
+    let now = Instant::now();
+    v.draw().unwrap();
+    v.set_running_tasks(&[background_task("one")]);
+    v.tick(now);
+    let (_, row) = row_above_input(&v);
+    assert_eq!(row.trim(), "• 1 background task running · /tasks to view");
+    let draws = v.draw_count;
+    v.set_running_tasks(&[background_task("other")]);
+    v.tick(now + Duration::from_secs(1));
+    assert_eq!(v.draw_count, draws);
+    v.set_running_tasks(&[]);
+    v.tick(now + Duration::from_secs(2));
+    assert_eq!(v.draw_count, draws + 1);
+    assert!(!buffer_has(&v, "background task"));
+    assert!(!v.needs_running_task_poll());
+}
+
+#[test]
+fn activity_hint_yields_to_focused_queue_in_short_terminals() {
+    for height in [9, 11, 12] {
+        let mut v = TuiView::headless_for_test(60, height);
+        v.set_running_tasks(&[background_task("one")]);
+        seed_two_queued(&mut v);
+        focus_queue(&mut v);
+        v.draw().unwrap();
+        assert!(v.overlays.queue_visible > 0, "{}", v.test_backend());
+        assert_eq!(buffer_has(&v, "/tasks"), height == 12);
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueSteer("b".into()))
+        );
+    }
+}
+
+#[test]
+fn activity_hint_preserves_foreground_retry_approval_and_cancel() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_subagents(&[super::subagents::snapshot(
+        "build",
+        tools::AgentStatus::Running,
+    )]);
+    v.set_running_tasks(&[background_task("one"), background_task("two")]);
+    v.begin_turn();
+    let start = Instant::now();
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req".into(),
+        attempt: 2,
+        max_retries: 3,
+        delay: Duration::from_secs(4),
+        reason: sampler::RetryReasonKind::RateLimited,
+    });
+    v.draw_at(start).unwrap();
+    let (_, row) = row_above_input(&v);
+    assert!(row.contains("retry 2/3 in 4s"), "{row}");
+    v.draw_at(start + Duration::from_millis(1500)).unwrap();
+    assert!(row_above_input(&v).1.contains("retry 2/3 in 3s"));
+    v.turn_status.set_permission_waiting(true, start);
+    v.draw().unwrap();
+    assert!(row_above_input(&v).1.contains("Waiting for approval…"));
+    v.turn_status.set_permission_waiting(false, start);
+    v.set_cancelling();
+    v.draw().unwrap();
+    assert!(row_above_input(&v).1.contains("Cancelling…"));
+}
+
+#[test]
+fn activity_hint_keeps_joined_emoji_and_complete_task_count_in_rendered_cells() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_subagents(&[super::subagents::snapshot(
+        "build",
+        tools::AgentStatus::Running,
+    )]);
+    v.set_running_tasks(&[background_task("one"), background_task("two")]);
+    v.begin_turn();
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c".into(),
+        name: "bash".into(),
+        summary: "👩‍💻abcdefghijklmnopqrstuvwxyz123456789".into(),
+        display: None,
+    });
+    v.draw().unwrap();
+    let area = v.geometry.input_area;
+    let row = buffer_row_in(&v, area, area.y - 1);
+    assert!(
+        row.contains("👩‍💻") && row.contains("1 subagent · 2 tasks"),
+        "{row}"
+    );
+}
+
+#[test]
+fn activity_hint_keeps_both_counts_on_narrow_turns() {
+    let mut v = TuiView::headless_for_test(48, 24);
+    v.set_subagents(&[super::subagents::snapshot(
+        "build",
+        tools::AgentStatus::Running,
+    )]);
+    v.set_running_tasks(&[background_task("one"), background_task("two")]);
+    v.begin_turn();
+    v.turn_status
+        .set_activity(ActivityKind::Thinking, Instant::now());
+    v.draw().unwrap();
+    let (_, row) = row_above_input(&v);
+    assert!(row.contains("Thinking… · 1 subagent · 2 tasks"), "{row}");
 }

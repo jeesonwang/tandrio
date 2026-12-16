@@ -3,6 +3,7 @@ use super::super::rail::activity::RailGroupKind;
 use super::super::rail::{
     plan_rail, RailBlock, RailChanges, RailControl, RailFrame, RailInput, RailTodoMode,
 };
+use super::super::turn_status::ActivityCounts;
 use super::super::TodoPalette;
 use super::activity_rail::{paint_activity_group, placed, RailActivityPaint};
 use super::frame_commit::FrameCommit;
@@ -213,7 +214,7 @@ impl TuiView {
                         .saturating_add(pass.screen.transcript.height as usize));
         pass.request.cue = cue_active && self.permission.is_none();
         if pass.request.cue {
-            pass.screen = allocate_screen(pass.request);
+            pass.screen = self.allocate_status_and_queue(&pass.request);
         }
         let FramePass {
             mut screen,
@@ -1053,14 +1054,11 @@ impl TuiView {
             };
         }
         self.geometry.input_area = screen.input;
+        self.commit_queue_selection(&queue_row_hits);
         if self.queue_interrupt_valid()
             && actions_visible
             && screen.footer.width >= 18
-            && self.overlays.queue.as_ref().is_some_and(|pane| {
-                queue_row_hits
-                    .iter()
-                    .any(|(index, _)| *index == pane.selected)
-            })
+            && self.geometry.queue_selection.is_some()
         {
             if let Some(pending) = self.queue_interrupt.as_mut() {
                 pending.presented_at.get_or_insert_with(Instant::now);
@@ -1139,11 +1137,30 @@ impl TuiView {
         if self.running == tasks {
             return;
         }
-        let before = self.running_paint_key(&self.running);
-        let after = self.running_paint_key(tasks);
+        // The status row shows the live count even when the rail is hidden or cached.
+        let changed = self.running.len() != tasks.len()
+            || self.running_paint_key(&self.running) != self.running_paint_key(tasks);
         self.running = tasks.to_vec();
-        if before != after {
-            self.dirty = true;
+        self.dirty |= changed;
+    }
+
+    fn activity_counts(&self) -> ActivityCounts {
+        // Snapshots are sorted by path. Use the last row per path, as the rail does.
+        let subagents = self
+            .subagents
+            .chunk_by(|a, b| a.canonical_path == b.canonical_path)
+            .filter_map(|group| group.last())
+            .filter(|row| {
+                row.canonical_path != "/root"
+                    && matches!(
+                        row.status,
+                        tools::AgentStatus::PendingInit | tools::AgentStatus::Running
+                    )
+            })
+            .count();
+        ActivityCounts {
+            subagents,
+            tasks: self.running.len() + self.child_tasks.len(),
         }
     }
 
@@ -1227,6 +1244,33 @@ impl TuiView {
         }
     }
 
+    fn allocate_status_and_queue(&self, request: &LayoutRequest) -> ScreenLayout {
+        let screen = allocate_screen(request.clone());
+        // An idle activity summary may yield its row to a focused queue. Keep it
+        // when even the extra row would not make a message visible.
+        if request.queue_focused
+            && request.queue_list_rows > 0
+            && screen.status.height > 0
+            && !self.turn_status.animation_active()
+            && queue_overlay::visible_item_count(self.queued.len(), true, screen.queue_list.height)
+                == 0
+        {
+            let without_summary = allocate_screen(LayoutRequest {
+                status: false,
+                ..request.clone()
+            });
+            if queue_overlay::visible_item_count(
+                self.queued.len(),
+                true,
+                without_summary.queue_list.height,
+            ) > 0
+            {
+                return without_summary;
+            }
+        }
+        screen
+    }
+
     fn allocate_frame(
         &self,
         measure: &FrameMeasure<'_>,
@@ -1278,6 +1322,7 @@ impl TuiView {
             column_width,
             self.used_tokens,
             self.theme,
+            self.activity_counts(),
         );
         let request = LayoutRequest {
             width: self.width.max(1),
@@ -1319,7 +1364,7 @@ impl TuiView {
             input_content_rows: estimated.lines.len() as u16,
             rail_cols,
         };
-        let screen = allocate_screen(request.clone());
+        let screen = self.allocate_status_and_queue(&request);
         FramePass {
             screen,
             request,

@@ -55,9 +55,23 @@ impl TuiView {
     }
 
     pub(super) fn queue_actions_visible(&self) -> bool {
-        self.width >= 4
-            && self.height >= 3
-            && (self.geometry.queue_list_area.width == 0 || self.overlays.queue_visible > 0)
+        self.overlays.queue_visible > 0
+            && self.overlays.queue.as_ref().is_some_and(|pane| {
+                queue_overlay::can_review(
+                    &self.queued,
+                    pane.selected,
+                    self.geometry.queue_list_area.width as usize,
+                )
+            })
+    }
+
+    pub(super) fn queue_selection_offscreen(&self) -> bool {
+        let start = self.overlays.queue_scroll;
+        let visible = self.overlays.queue_visible;
+        visible > 0
+            && self.overlays.queue.as_ref().is_some_and(|pane| {
+                !(start..start.saturating_add(visible)).contains(&pane.selected)
+            })
     }
 
     pub(super) fn can_show_follow_cue(&self) -> bool {

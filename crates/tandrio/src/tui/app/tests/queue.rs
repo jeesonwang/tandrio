@@ -111,6 +111,222 @@ fn draft_navigation_entering_child_aborts_root_queue_edit_with_drain() {
 }
 
 #[test]
+fn queue_offscreen_actions_reveal_before_mutating() {
+    for action in [
+        key('d'),
+        key('e'),
+        key('j'),
+        key('k'),
+        key('x'),
+        key_enter(),
+    ] {
+        let mut v = TuiView::headless_for_test(148, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        v.draw().unwrap();
+        v.overlays.queue.as_mut().unwrap().selected = 5;
+        v.overlays.queue_scroll = 1;
+        v.draw().unwrap();
+        let area = v.geometry.queue_list_area;
+        v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollUp, area.x, area.y + 1));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "queued-item-05"));
+        let footer = buffer_row(&v, footer_row(&v));
+        for hint in ["delete", "edit", "steer", "interrupt", "reorder"] {
+            assert!(!footer.contains(hint), "{footer}");
+        }
+        assert!(v.handle_crossterm(action.clone()).is_none(), "{action:?}");
+        assert!(v.queue_interrupt.is_none());
+        assert_eq!(v.overlays.queue.as_ref().unwrap().selected, 5);
+        // Buffered keys cannot act before the row has actually been painted.
+        assert!(v.handle_crossterm(key('d')).is_none());
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "queued-item-05"));
+        assert!(buffer_row(&v, footer_row(&v)).contains("d delete"));
+        assert_eq!(
+            v.handle_crossterm(key('d')),
+            Some(InputEvent::QueueRemove("id-5".into()))
+        );
+    }
+}
+
+#[test]
+fn queue_action_requires_the_painted_message_not_just_its_index() {
+    for action in [
+        key('d'),
+        key('e'),
+        key('j'),
+        key('k'),
+        key('x'),
+        key_enter(),
+    ] {
+        let mut v = TuiView::headless_for_test(100, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        v.overlays.queue.as_mut().unwrap().selected = 4;
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "queued-item-04"));
+        assert!(!buffer_has(&v, "queued-item-05"));
+        let mut queued = v.queued.clone();
+        queued.remove(4);
+        v.set_queue(&PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued,
+            ..Default::default()
+        });
+        assert!(v.handle_crossterm(action.clone()).is_none(), "{action:?}");
+        assert!(v.queue_interrupt.is_none());
+        assert!(v.editing_queue.is_none());
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "queued-item-05"));
+        assert_eq!(
+            v.handle_crossterm(key('d')),
+            Some(InputEvent::QueueRemove("id-5".into()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn queue_reveal_requires_a_fresh_press_through_terminal_dispatch() {
+    use crate::session_ui::TerminalEventCapture;
+    let rt = crate::session_ui_tests::test_runtime();
+    for action in [key('d'), key_enter()] {
+        let mut reader = TerminalEventCapture::default();
+        let mut v = TuiView::headless_for_test(100, 24);
+        seed_queued_n(&mut v, 7);
+        focus_queue(&mut v);
+        v.overlays.queue.as_mut().unwrap().selected = 5;
+        v.draw().unwrap();
+        let area = v.geometry.queue_list_area;
+        reader
+            .capture(
+                mouse_scroll(MouseEventKind::ScrollUp, area.x, area.y + 1),
+                None,
+            )
+            .route(&rt, &mut v);
+        assert!(!buffer_has(&v, "queued-item-05"));
+        let first = reader.capture(action.clone(), None);
+        let buffered = reader.capture(action.clone(), None);
+        assert!(first.route(&rt, &mut v).is_none());
+        assert!(buffer_has(&v, "queued-item-05"));
+        assert!(buffered.route(&rt, &mut v).is_none());
+        let mut repeat = action.clone();
+        if let Event::Key(k) = &mut repeat {
+            k.kind = KeyEventKind::Repeat;
+        }
+        assert!(reader.capture(repeat, None).route(&rt, &mut v).is_none());
+        let fresh = reader.capture(action.clone(), None);
+        // An unrelated repaint must not invalidate a genuinely fresh press.
+        v.draw().unwrap();
+        let expected = if action == key('d') {
+            InputEvent::QueueRemove("id-5".into())
+        } else {
+            InputEvent::QueueSteer("id-5".into())
+        };
+        assert_eq!(fresh.route(&rt, &mut v), Some(expected));
+    }
+}
+
+#[test]
+fn queue_ignored_shortcuts_leave_offscreen_selection_alone() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    seed_queued_n(&mut v, 7);
+    focus_queue(&mut v);
+    v.overlays.queue.as_mut().unwrap().selected = 5;
+    v.draw().unwrap();
+    let area = v.geometry.queue_list_area;
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollUp, area.x, area.y + 1));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "queued-item-05"));
+    for code in [KeyCode::Enter, KeyCode::Char('e'), KeyCode::Char('j')] {
+        assert!(v
+            .handle_crossterm(key_mod(code, KeyModifiers::CONTROL))
+            .is_none());
+        assert_eq!(v.overlays.queue_scroll, 0);
+        assert!(v.overlays.queue_focused());
+    }
+}
+
+#[test]
+fn queue_actions_require_readable_preview_and_selection() {
+    for (width, text) in [(4, "alpha"), (5, "中文")] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        seed_two_queued(&mut v);
+        focus_queue(&mut v);
+        v.queued[1] = queued_view("b", text);
+        v.draw().unwrap();
+        for action in [key('d'), key('e'), key('k'), key_enter(), key('x')] {
+            assert!(v.handle_crossterm(action).is_none());
+            assert!(v.queue_interrupt.is_none());
+        }
+        v.test_backend_mut().resize(80, 24);
+        v.handle_crossterm(Event::Resize(80, 24));
+        v.draw().unwrap();
+        assert!(find_visual_row(&v, text).is_some(), "{}", v.test_backend());
+        assert_eq!(
+            v.handle_crossterm(key('d')),
+            Some(InputEvent::QueueRemove("b".into()))
+        );
+    }
+}
+
+#[test]
+fn queue_edit_keeps_target_and_isolates_undo_between_messages() {
+    let mut v = TuiView::headless_for_test(148, 24);
+    seed_two_queued(&mut v);
+    v.set_input("root draft");
+    v.draw().unwrap();
+    let click = |v: &mut TuiView, index| {
+        let rect = v
+            .geometry
+            .row_hits
+            .iter()
+            .find(|(n, _)| *n == index)
+            .unwrap()
+            .1;
+        v.handle_crossterm(mouse_down(rect.x, rect.y));
+        v.draw().unwrap();
+    };
+    click(&mut v, 0);
+    assert_eq!(
+        v.handle_crossterm(key('e')),
+        Some(InputEvent::QueueBeginEdit("a".into()))
+    );
+    v.handle_crossterm(key('X'));
+    v.draw().unwrap();
+    click(&mut v, 1);
+    assert!(!buffer_row(&v, footer_row(&v)).contains("e edit"));
+    assert!(v.handle_crossterm(key('e')).is_none());
+    assert_eq!(v.editing_queue.as_ref().unwrap().prompt_id, "a");
+    assert_eq!(v.input.buffer(), "alphaX");
+    if v.overlays.queue_focused() {
+        v.handle_crossterm(key_code(KeyCode::Esc));
+    }
+    assert!(
+        matches!(v.handle_crossterm(key_enter()), Some(InputEvent::QueueEdit { prompt_id, text, .. }) if prompt_id == "a" && text == "alphaX")
+    );
+    assert_eq!(v.input.buffer(), "root draft");
+    assert!(!v.input.undo());
+    v.draw().unwrap();
+    click(&mut v, 1);
+    assert_eq!(
+        v.handle_crossterm(key('e')),
+        Some(InputEvent::QueueBeginEdit("b".into()))
+    );
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "beta");
+    v.handle_crossterm(key('X'));
+    assert!(v.input.undo());
+    assert_eq!(v.input.buffer(), "beta");
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::QueueAbortEdit { .. })
+    ));
+    assert_eq!(v.input.buffer(), "root draft");
+    assert!(!v.input.redo());
+}
+
+#[test]
 fn queue_actions_pause_when_resize_hides_all_messages() {
     for height in [6, 7, 8] {
         for action in [
@@ -346,6 +562,7 @@ fn focused_queue_still_steals_keys() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(v.modal_overlay_open());
     assert!(
         v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
@@ -525,6 +742,7 @@ fn parked_image_continuation_survives_queue_edit_and_ctrl_c_draft() {
 
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('e')),
         Some(InputEvent::QueueBeginEdit(ref id)) if id == "a"
@@ -547,6 +765,7 @@ fn parked_image_continuation_survives_queue_edit_and_ctrl_c_draft() {
     assert!(v.handle_crossterm(key_enter()).is_none());
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key('e')).is_some());
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Esc)),
@@ -576,6 +795,7 @@ fn image_number_regression_cancel_empty_queue_edit_resets_composer() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key('e')).is_some());
     assert!(v
         .input
@@ -666,6 +886,7 @@ fn empty_enter_send_now_while_editing_is_none() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("");
     assert!(v.editing_queue.is_some());
@@ -691,6 +912,7 @@ fn queue_pane_j_swaps_local_rows_before_actor_ack() {
     });
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('j')),
         Some(InputEvent::QueueReorder { ref prompt_id, delta })
@@ -705,6 +927,7 @@ fn queue_pane_j_swaps_local_rows_before_actor_ack() {
         "j must swap local rows so a repeated key uses the same prompt_id"
     );
     assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(1));
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('j')),
         Some(InputEvent::QueueReorder { ref prompt_id, delta })
@@ -726,6 +949,7 @@ fn queue_pane_j_k_emit_reorder_and_move_selection() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('j')),
         Some(InputEvent::QueueReorder { ref prompt_id, delta })
@@ -741,6 +965,7 @@ fn queue_pane_j_k_emit_reorder_and_move_selection() {
         running_prompt_id: Some("running".into()),
         queued: vec![queued_view("b", "beta"), queued_view("a", "alpha")],
     });
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('k')),
         Some(InputEvent::QueueReorder { ref prompt_id, delta })
@@ -753,6 +978,7 @@ fn queue_pane_j_k_emit_reorder_and_move_selection() {
         queued: vec![queued_view("a", "alpha"), queued_view("b", "beta")],
     });
     v.overlays.queue.as_mut().expect("pane").selected = 1;
+    v.draw().unwrap();
     assert!(
         v.handle_crossterm(key('j')).is_none(),
         "j at the last row is a no-op"
@@ -766,6 +992,7 @@ fn queue_pane_d_emits_remove() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('d')),
         Some(InputEvent::QueueRemove(ref id)) if id == "a"
@@ -777,6 +1004,7 @@ fn queue_pane_d_emits_remove() {
         queued: vec![queued_view("b", "beta")],
     });
     assert_eq!(v.overlays.queue.as_ref().map(|pane| pane.selected), Some(0));
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('d')),
         Some(InputEvent::QueueRemove(ref id)) if id == "b"
@@ -818,6 +1046,7 @@ fn queue_edit_image_span_invalid_leaves_row_and_composer() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
     v.set_input("old draft");
+    v.draw().unwrap();
     let event = v.handle_crossterm(key('e'));
     assert!(
         event.is_none(),
@@ -866,6 +1095,7 @@ fn queue_edit_image_span_loads_chip_from_row() {
     });
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let event = v.handle_crossterm(key('e'));
     assert!(matches!(
         event,
@@ -888,6 +1118,7 @@ fn queue_edit_image_span_save_keeps_loaded_chip() {
         image: protocol::ImageRef::path("/tmp/a.png"),
     };
     open_row_for_edit(&mut v, queue_row_with_span(&text, span.clone()));
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key('e')).is_some());
     assert!(matches!(
         v.handle_crossterm(key_enter()),
@@ -913,6 +1144,7 @@ fn queue_edit_image_span_delete_chip_saves_empty() {
         image: protocol::ImageRef::path("/tmp/a.png"),
     };
     open_row_for_edit(&mut v, queue_row_with_span(&text, span));
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key('e')).is_some());
     let tail = " look";
     for _ in 0..tail.len() {
@@ -938,6 +1170,7 @@ fn queue_skill_stays_a_skill_and_cannot_be_injected_as_text() {
     seed_two_queued(&mut v);
     v.queued[1].kind = QueuedKind::Skill;
     focus_queue(&mut v);
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key_enter()).is_none());
     assert!(v.overlays.queue_focused());
     v.draw().unwrap();
@@ -957,6 +1190,7 @@ fn ctrl_q_while_editing_an_injection_explicitly_defers_it() {
     seed_two_queued(&mut v);
     v.queued[1].inject = true;
     focus_queue(&mut v);
+    v.draw().unwrap();
     v.handle_crossterm(key('e'));
     v.set_input("later");
     assert!(
@@ -971,6 +1205,7 @@ fn queue_pane_enter_steers_selected_message() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 1;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::QueueSteer(ref id)) if id == "b"
@@ -987,6 +1222,7 @@ fn edit_slash_enter_is_not_queue_edit() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("");
     v.handle_crossterm(key('/'));
@@ -1005,6 +1241,7 @@ fn set_queue_drops_editing_row_restores_stash_and_toasts() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.set_input("old draft");
     v.overlays.queue.as_mut().expect("pane").selected = 1;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_queue(&PromptQueueView {
         unconfirmed: Vec::new(),
@@ -1028,6 +1265,7 @@ fn set_queue_running_edited_id_does_not_toast() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
     v.set_input("old draft");
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("edited-a");
     let _ = v.handle_crossterm(key_enter());
@@ -1051,10 +1289,12 @@ fn enter_editing_row_emits_edit_then_steer() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("edited-a");
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::QueueEdit {
@@ -1072,6 +1312,7 @@ fn edit_ctrl_enter_steers_when_busy() {
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("edited-a");
     assert!(matches!(
@@ -1090,10 +1331,12 @@ fn steer_other_row_keeps_edit_session() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.set_input("old draft");
     v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("half-edited");
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 1;
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::QueueSteer(ref id)) if id == "b"
@@ -1110,6 +1353,7 @@ fn focused_steer_unfocuses_without_hiding() {
     let mut v = TuiView::headless_for_test(80, 24);
     seed_two_queued(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::QueueSteer(_))
@@ -1168,6 +1412,7 @@ fn queue_interrupt_requires_visible_confirmation_and_preserves_draft() {
         seed_two_queued(&mut v);
         v.set_input("draft");
         focus_queue(&mut v);
+        v.draw().unwrap();
         assert!(v.handle_crossterm(key('x')).is_none());
         let early = Instant::now();
         assert!(v.handle_crossterm(key('y')).is_none());
@@ -1192,6 +1437,7 @@ fn approval_cannot_consume_queue_keys_or_an_interrupt_confirmation() {
         let mut v = TuiView::headless_for_test(90, 24);
         seed_two_queued(&mut v);
         focus_queue(&mut v);
+        v.draw().unwrap();
         if confirm {
             v.handle_crossterm(key('x'));
             v.draw().unwrap();
@@ -1234,6 +1480,7 @@ fn queue_interrupt_cancels_on_dismissal_navigation_or_turn_change() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
         focus_queue(&mut v);
+        v.draw().unwrap();
         v.handle_crossterm(key('x'));
         v.draw().unwrap();
         assert!(v.queue_interrupt_valid());
@@ -1244,6 +1491,7 @@ fn queue_interrupt_cancels_on_dismissal_navigation_or_turn_change() {
     let mut v = TuiView::headless_for_test(80, 24);
     seed_two_queued(&mut v);
     focus_queue(&mut v);
+    v.draw().unwrap();
     v.handle_crossterm(key('x'));
     v.draw().unwrap();
     v.set_queue(&PromptQueueView {
@@ -1455,6 +1703,7 @@ fn ctrl_c_keeps_queue_list_after_edit_restores_stash() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
     v.set_input("old draft");
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("half-edited");
     assert!(matches!(
@@ -1481,6 +1730,7 @@ fn ctrl_c_keeps_queue_list_after_edit_with_empty_stash() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlays.queue.as_mut().expect("pane").selected = 0;
     assert!(v.input.buffer().is_empty());
+    v.draw().unwrap();
     let _ = v.handle_crossterm(key('e'));
     v.set_input("half-edited");
     assert!(matches!(
@@ -1834,9 +2084,12 @@ fn queue_card_delete_non_tail_reveals_the_selected_row() {
         v.overlays.queue_scroll, 2,
         "draw must not pull a wheeled-away row"
     );
+    assert!(v.handle_crossterm(key('d')).is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "queued-item-01"));
     let removed = v
         .handle_crossterm(key_code(KeyCode::Char('d')))
-        .expect("d removes the selected row");
+        .expect("d removes the visible selected row");
     assert_eq!(removed, InputEvent::QueueRemove("id-1".into()));
 
     let mut queued = v.queued.clone();

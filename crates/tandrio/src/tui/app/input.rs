@@ -85,7 +85,11 @@ impl TuiView {
         }
     }
 
-    pub(super) fn dispatch_key(&mut self, mut key: KeyEvent) -> Option<InputEvent> {
+    pub(super) fn dispatch_key(
+        &mut self,
+        mut key: KeyEvent,
+        captured_at: Instant,
+    ) -> Option<InputEvent> {
         if self.permission.is_none()
             && self.overlays.delete.is_none()
             && self.overlays.rewind.is_none()
@@ -159,20 +163,23 @@ impl TuiView {
             return Some(InputEvent::CyclePermission);
         }
         let queue_was_focused = self.overlays.queue_focused();
-        if queue_was_focused
-            && !self.queue_actions_visible()
-            && matches!(
-                key.code,
-                KeyCode::Char('d' | 'D' | 'e' | 'E' | 'j' | 'J' | 'k' | 'K' | 'x' | 'X')
-                    | KeyCode::Enter
-            )
-        {
-            self.toast(
-                "Resize to review queued messages",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
+        if queue_was_focused && !self.modal_card_open() && queue_overlay::is_row_command(&key) {
+            if key.kind != KeyEventKind::Press {
+                return None;
+            }
+            if !self.queue_actions_visible() {
+                self.toast(
+                    "Resize to review queued messages",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+                return None;
+            }
+            if self.queue_selection_offscreen() || !self.queue_selection_presented_at(captured_at) {
+                self.overlays.reveal_queue();
+                self.dirty = true;
+                return None;
+            }
         }
         if queue_was_focused && !self.modal_card_open() {
             if key.code == KeyCode::Char('x')
@@ -257,11 +264,7 @@ impl TuiView {
             if queue_was_focused
                 && matches!(
                     key.code,
-                    KeyCode::Up
-                        | KeyCode::Down
-                        | KeyCode::PageUp
-                        | KeyCode::PageDown
-                        | KeyCode::Char('j' | 'J' | 'k' | 'K')
+                    KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
                 )
             {
                 self.overlays.reveal_queue();
@@ -271,6 +274,7 @@ impl TuiView {
             }
             if let Some(InputEvent::QueueReorder { prompt_id, delta }) = &event {
                 self.apply_local_queue_reorder(prompt_id, *delta);
+                self.overlays.reveal_queue();
             }
             if queue_was_focused && !self.overlays.queue_focused() {
                 self.focus = Focus::Input;

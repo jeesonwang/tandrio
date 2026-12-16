@@ -135,6 +135,8 @@ pub trait SessionView: Send {
     fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
         let _ = tasks;
     }
+    /// Initialize the activity hint before consuming mirrored task events.
+    fn seed_child_tasks(&mut self, _tasks: std::collections::HashSet<(String, String)>) {}
     /// Establish the binding before publishing any task metadata.
     fn bind_rail_tasks(&mut self, session_id: &str, binding_generation: u64) {
         let _ = (session_id, binding_generation);

@@ -1949,6 +1949,14 @@ impl SessionHandle {
         running_tasks_from_bridge(self.bridge.as_ref())
     }
 
+    /// Initial (owner session, task) identities for an observer of child task events.
+    pub fn running_descendant_task_ids(&self) -> HashSet<(String, String)> {
+        self.cleanup_coordinator
+            .manager()
+            .map(|manager| manager.running_descendant_task_ids())
+            .unwrap_or_default()
+    }
+
     pub fn tasks(&self) -> Option<Arc<tools::TaskRegistry>> {
         self.bridge.as_ref().map(|bridge| bridge.tasks.clone())
     }

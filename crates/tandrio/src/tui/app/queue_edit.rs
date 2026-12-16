@@ -70,7 +70,29 @@ impl TuiView {
         })
     }
 
+    pub(super) fn queue_edit_has_changes(&self) -> bool {
+        let Some(session) = &self.editing_queue else {
+            return false;
+        };
+        self.input.has_pending_continuation()
+            || self
+                .queued
+                .iter()
+                .find(|row| row.prompt_id == session.prompt_id)
+                .is_none_or(|row| {
+                    row.text != self.input.buffer() || row.image_spans != self.input.image_spans()
+                })
+    }
+
     pub(super) fn begin_queue_edit(&mut self, prompt_id: String) -> bool {
+        if self.queue_edit_has_changes() {
+            self.toast(
+                "Save or cancel your edit first",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return false;
+        }
         let Some(row) = self.queued.iter().find(|row| row.prompt_id == prompt_id) else {
             return false;
         };
@@ -87,31 +109,32 @@ impl TuiView {
             image_spans: row.image_spans.clone(),
             image_counter: 0,
         };
-        let stash = if let Some(session) = self.editing_queue.as_ref() {
-            session.stash.clone()
-        } else if self.input.is_empty() {
-            None
-        } else {
-            Some(self.input_draft())
+        let stash = match self.editing_queue.take() {
+            Some(session) => session.stash,
+            None => (!self.input.is_empty()).then(|| self.input_draft()),
         };
-        self.set_input_draft(&draft);
         self.editing_queue = Some(QueueEditSession { prompt_id, stash });
+        self.switch_queue_draft(&draft);
         true
     }
 
+    // Undo entries belong to a single edit target, just like session drafts.
+    fn switch_queue_draft(&mut self, draft: &ComposerDraft) {
+        self.cancel_esc_arm();
+        self.input
+            .switch_session_draft(&draft.text, &draft.image_spans, draft.image_counter);
+        self.note_composer_replaced();
+        self.focus = Focus::Input;
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
     pub(super) fn restore_queue_edit_stash(&mut self) {
-        let Some(stash) = self
-            .editing_queue
-            .as_ref()
-            .map(|session| session.stash.clone())
-        else {
+        let Some(session) = self.editing_queue.as_mut() else {
             return;
         };
-        match stash {
-            Some(draft) => self.set_input_draft(&draft),
-            None => self.clear_input(),
-        }
-        self.cancel_esc_arm();
+        let stash = session.stash.take().unwrap_or_default();
+        self.switch_queue_draft(&stash);
     }
 
     pub(super) fn abort_queue_edit(&mut self) -> Option<InputEvent> {

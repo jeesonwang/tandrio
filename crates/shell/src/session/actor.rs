@@ -10818,7 +10818,8 @@ fn queue_request_view(
 fn preview_line(text: &str, max_chars: usize) -> &str {
     let line = text
         .lines()
-        .find(|line| !line.trim().is_empty())
+        .map(str::trim_start)
+        .find(|line| !line.is_empty())
         .unwrap_or("");
     let end = line
         .char_indices()
