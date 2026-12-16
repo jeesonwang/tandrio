@@ -3950,6 +3950,21 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
 
     seg_b_rel.notify_one();
     wait_for_status(c2.as_ref(), "/root/w", AgentStatus::Completed).await;
+
+    // Completed can be visible before the parent receives the TurnResult.
+    // Wait for both segments and both fillers before draining the activity cursor.
+    wait_until_async("all four TurnResults persisted on the idle root", || async {
+        let items = gf2.root_handle.items().await.unwrap();
+        ["DELAYED_A_BODY", "RUNNING_B_BODY", "slot-b-filler", "slot-c-filler"]
+            .iter()
+            .all(|body| {
+                items.iter().any(|i| matches!(
+                    i,
+                    ConversationItem::AgentMessage(m) if m.kind == AgentMessageKind::TurnResult && m.body == *body
+                ))
+            })
+    })
+    .await;
     let a_bodies = gf2
         .root_handle
         .items()
@@ -3961,8 +3976,14 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     assert_eq!(a_bodies, 1);
 
     // Part C: wait_agent backlog / subscribe-before-check / ParentInputWatch (root-only!) / cancel / timeout / clamp!
-    // Drain /root's cursor on gf2 first.
-    let _ = c2.wait_agent(80, &cancel).await.unwrap();
+    // The earlier wait consumed segment A. Drain the other three direct-child results.
+    let backlog = c2.wait_agent(80, &cancel).await.unwrap();
+    for path in ["/root/fill1", "/root/fill2", "/root/w"] {
+        assert!(
+            backlog.message.contains(path),
+            "missing {path} in {backlog:?}"
+        );
+    }
     // 1. Timeout bounds via WaitAgentTool: negative or > max -> invalid_arguments; < min -> clamped to min_ms (80 ms)!
     let bad_neg = call_coord_tool(
         WaitAgentTool::new(Arc::clone(&c2), bounds),
@@ -3992,7 +4013,7 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     .await;
     assert!(clamped.ok);
     let clamped_json: AgentWaitResult = serde_json::from_str(&clamped.prompt_text).unwrap();
-    assert!(clamped_json.timed_out);
+    assert!(clamped_json.timed_out, "{clamped_json:?}");
     assert!(
         clamped_json.message.contains("80 ms"),
         "{}",
