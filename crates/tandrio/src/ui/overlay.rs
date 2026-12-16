@@ -41,9 +41,78 @@ pub enum OverlayAck {
     Unhosted,
 }
 
+/// Group membership is independent of the displayed labels and their translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StatusSection {
+    Session,
+    Model,
+    Workspace,
+    Diagnostics,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusKey {
+    Session,
+    Permission,
+    Requested,
+    FollowUp,
+    Model,
+    Thinking,
+    Input,
+    MaxOutput,
+    Tokens,
+    SmallModel,
+    Cwd,
+    Trust,
+    Endpoint,
+    Cache,
+    Notification(String),
+}
+
+impl StatusKey {
+    pub fn section(&self) -> StatusSection {
+        match self {
+            Self::Session | Self::Permission | Self::Requested | Self::FollowUp => {
+                StatusSection::Session
+            }
+            Self::Model
+            | Self::Thinking
+            | Self::Input
+            | Self::MaxOutput
+            | Self::Tokens
+            | Self::SmallModel => StatusSection::Model,
+            Self::Cwd | Self::Trust => StatusSection::Workspace,
+            Self::Endpoint | Self::Cache | Self::Notification(_) => StatusSection::Diagnostics,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Session => "session",
+            Self::Permission => "permission",
+            Self::Requested => "requested",
+            Self::FollowUp => "follow-up",
+            Self::Model => "model",
+            Self::Thinking => "thinking",
+            Self::Input => "input",
+            Self::MaxOutput => "max output",
+            Self::Tokens => "tokens",
+            Self::SmallModel => "small model",
+            Self::Cwd => "cwd",
+            Self::Trust => "workspace trust",
+            Self::Endpoint => "endpoint",
+            Self::Cache => "cache",
+            Self::Notification(label) => label,
+        }
+    }
+}
+
+pub type StatusLine = (StatusKey, String);
+
 /// One row in the `/model` card. `token` is what Enter submits; the card paints `model_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelPickerEntry {
+    pub context_window: Option<u64>,
     pub token: String,
     pub model_id: String,
     /// Empty omits the bracket. Otherwise the row ends with `[provider]`.
@@ -118,7 +187,7 @@ pub enum OverlayOpen {
         items: Vec<String>,
     },
     Status {
-        lines: Vec<(String, String)>,
+        lines: Vec<StatusLine>,
     },
     Subagents,
     Agents {

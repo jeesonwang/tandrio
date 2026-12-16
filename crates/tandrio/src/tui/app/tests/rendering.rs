@@ -162,9 +162,15 @@ fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
                 assert_eq!(state.selected, idx);
             }
             OverlayOpen::Fork { .. } => {
-                let (idx, hit) = layout.row_hits.last().copied().expect("fork choice");
-                v.handle_crossterm(mouse_down(hit.x, hit.y));
-                assert_eq!(v.overlays.fork.as_ref().unwrap().selected, idx);
+                assert_eq!(layout.row_hits.len(), 3);
+                let (_, choice) = layout.row_hits[1];
+                let (_, checkbox) = layout.row_hits[2];
+                v.handle_crossterm(mouse_down(choice.x, choice.y));
+                v.handle_crossterm(mouse_up(choice.x, choice.y));
+                v.handle_crossterm(mouse_down(checkbox.x, checkbox.y));
+                let state = v.overlays.fork.as_ref().unwrap();
+                assert_eq!(state.selected, 1);
+                assert!(state.remember);
             }
             other => panic!("unexpected overlay variant in loop: {other:?}"),
         }
@@ -1275,7 +1281,10 @@ async fn ux_fix_status_copies_untruncated_value() {
     let clipboard = MemoryClipboard::new();
     v.set_clipboard(clipboard.clone());
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-        lines: vec![("Session".into(), value.clone())],
+        lines: vec![(
+            crate::ui::StatusKey::Notification("Session".into()),
+            value.clone(),
+        )],
     }));
     v.draw().unwrap();
     assert!(!buffer_has(&v, "TAIL-ID"));

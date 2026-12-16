@@ -212,7 +212,7 @@ fn set_queue_auto_shows_unfocused() {
     assert!(!v.modal_overlay_open());
     let _ = v.draw();
     assert!(
-        !buffer_has(&v, "Send now"),
+        !buffer_has(&v, "x interrupt"),
         "an empty composer must not offer to interrupt\n{}",
         v.test_backend()
     );
@@ -2126,23 +2126,23 @@ fn status_line_omits_queued_and_action_starts_at_column_zero() {
         .iter()
         .map(|span| span.content.clone())
         .collect();
-    assert_eq!(text, "↵ Steer · Ctrl+Q Queue");
+    assert_eq!(text, "Enter steer · Ctrl+Q queue");
     assert!(!text.starts_with(' '));
-    assert_eq!(action.spans[0].content, "↵");
+    assert_eq!(action.spans[0].content, "Enter");
     assert_eq!(action.spans[0].style.fg, Some(rgb(FG)));
-    assert_eq!(action.spans[1].content, " Steer");
+    assert_eq!(action.spans[1].content, " steer");
     assert_eq!(action.spans[1].style.fg, Some(rgb(MUTED)));
     assert_eq!(action.spans[2].content, " · ");
     assert_eq!(action.spans[2].style.fg, Some(rgb(DIM)));
     assert_eq!(action.spans[3].content, "Ctrl+Q");
     assert_eq!(action.spans[3].style.fg, Some(rgb(FG)));
-    assert_eq!(action.spans[4].content, " Queue");
+    assert_eq!(action.spans[4].content, " queue");
     assert_eq!(action.spans[4].style.fg, Some(rgb(MUTED)));
 
     let idle = TuiView::headless_for_test(80, 24);
     let help = idle.prepare_action_line(40, false, false);
     assert_eq!(help.spans[0].content, "?");
     assert_eq!(help.spans[0].style.fg, Some(rgb(FG)));
-    assert_eq!(help.spans[1].content, " Help");
+    assert_eq!(help.spans[1].content, " help");
     assert_eq!(help.spans[1].style.fg, Some(rgb(MUTED)));
 }

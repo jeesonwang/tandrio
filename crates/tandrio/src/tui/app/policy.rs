@@ -76,6 +76,11 @@ impl TuiView {
         if let Some(roles) = &overlays.agents {
             return roles.active_search().map(|query| ("Search", query));
         }
+        if overlays.settings.is_some() {
+            if let Some(picker) = &overlays.modal_list.setting_picker {
+                return picker.active_editor();
+            }
+        }
         let searchable = overlays.settings.is_some()
             || overlays.help.is_some()
             || overlays.resume.is_some()

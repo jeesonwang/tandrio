@@ -3359,7 +3359,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
 
     // Precondition 9: 0 spawned foreground bashes -> fails
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3374,7 +3374,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     });
     assert_eq!(v.active_spawned_foreground_bashes.len(), 2);
     assert!(v.can_ctrl_b_background());
-    assert!(action_str(&v).contains("Ctrl+B Background"));
+    assert!(action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         Some(InputEvent::BackgroundActiveBash)
@@ -3391,7 +3391,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     // 1. Scrollback focus
     v.focus = Focus::Scrollback;
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3404,7 +3404,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     }));
     assert!(v.modal_overlay_open());
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3416,7 +3416,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     v.set_permission_ask(Some(("bash", "echo prompt")));
     assert!(v.permission.is_some());
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3428,7 +3428,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     v.handle_crossterm(key('/'));
     assert!(v.slash_card_open());
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3440,7 +3440,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     v.handle_crossterm(key('@'));
     assert!(v.mention_card_open());
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3454,7 +3454,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
         stash: None,
     });
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3465,7 +3465,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     v.input.set_text("hello");
     assert_eq!(v.input.cursor(), 5);
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3490,7 +3490,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     v.open_live_subagent("/root/child-agent".into());
     assert!(!v.subagent_view_stack.is_empty());
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3530,7 +3530,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
         }),
     });
     assert!(v.can_ctrl_b_background());
-    assert!(action_str(&v).contains("Ctrl+B Background"));
+    assert!(action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         Some(InputEvent::BackgroundSubagentBash {
@@ -3549,7 +3549,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     fg_only_snap.can_background_bash = false;
     v.set_subagents(&[fg_only_snap]);
     assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3581,8 +3581,8 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     assert!(v.can_ctrl_b_background(), "all 7 conditions now hold");
     let act = action_str(&v);
     assert!(
-        act.contains("Ctrl+B Background"),
-        "footer hint must include 'Ctrl+B Background': {act}"
+        act.contains("Ctrl+B background"),
+        "footer hint must include 'Ctrl+B background': {act}"
     );
 
     // Exact Ctrl+b

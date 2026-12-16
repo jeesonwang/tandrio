@@ -9836,6 +9836,81 @@ fn settings_implicit_only_startup_model_removes_provider_key() {
     );
 }
 
+#[tokio::test]
+async fn settings_picker_applies_exact_value_and_ignores_stale_model_choices() {
+    use crate::settings_menu::SettingChoice;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "api_key = \"test-key\"\nmodel = \"first\"\n[[models]]\nid = \"first\"\n[[models]]\nid = \"second\"\n[[models]]\nid = \"third\"\n").unwrap();
+    let mut rt = runtime_at(&path);
+
+    rt.status.model = "live".into();
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert_eq!(rt.startup_choices, ["first", "second", "third"]);
+    for choice in [
+        SettingChoice::StartupModel("third".into()),
+        SettingChoice::Threshold(70),
+        SettingChoice::Theme(crate::ThemePreference::KittyPink),
+    ] {
+        rt.dispatch_input(InputEvent::SelectSetting(choice), &mut view)
+            .await;
+    }
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("model = \"third\""), "{saved}");
+    assert!(saved.contains("auto_compact_threshold_percent = 70"));
+    assert!(saved.contains("theme = \"kitty-pink\""));
+    assert_eq!(rt.status.model, "live");
+    let saved = saved.replace("[[models]]\nid = \"second\"\n", "");
+    std::fs::write(&path, &saved).unwrap();
+    assert!(rt.startup_choices.iter().any(|s| s == "second"));
+    rt.dispatch_input(
+        InputEvent::SelectSetting(SettingChoice::StartupModel("second".into())),
+        &mut view,
+    )
+    .await;
+    assert_eq!(rt.startup_model, "third");
+    assert!(!rt.startup_choices.iter().any(|s| s == "second"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn settings_recheck_provider_even_when_another_provider_keeps_the_model() {
+    use crate::settings_menu::SettingChoice;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let keep = r#"model = "shared"
+provider = "one"
+[[providers]]
+id = "one"
+base_url = "https://one.example/v1"
+api_key = "example"
+[[providers.models]]
+id = "shared"
+"#;
+    let removed = r#"[[providers]]
+id = "two"
+base_url = "https://two.example/v1"
+api_key = "example"
+[[providers.models]]
+id = "shared"
+"#;
+    std::fs::write(&path, format!("{keep}{removed}")).unwrap();
+    let mut rt = runtime_at(&path);
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    let target = "shared [two]".to_owned();
+    assert!(rt.startup_choices.contains(&target));
+    std::fs::write(&path, keep).unwrap();
+    rt.dispatch_input(
+        InputEvent::SelectSetting(SettingChoice::StartupModel(target.clone())),
+        &mut view,
+    )
+    .await;
+    assert!(!rt.startup_choices.contains(&target));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), keep);
+}
+
 #[test]
 fn settings_startup_model_writes_file_and_leaves_session_model() {
     let dir = tempfile::tempdir().unwrap();
@@ -14016,6 +14091,12 @@ async fn new_command_choice_card_persists_preference_and_shares_with_fork() {
     )
     .await;
     let wt1_cwd = h.headers.lock().unwrap().last().unwrap().clone();
+    assert!(h
+        .toasts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.contains("✓ Preference saved · /settings")));
     let cfg_after_always = std::fs::read_to_string(&config_path).unwrap();
     assert!(
         cfg_after_always.contains("mode = \"always\""),
@@ -14128,7 +14209,18 @@ async fn new_command_outside_git_repo_does_not_open_choice_card() {
         "outside git repo, /new must not open choice card"
     );
     assert_eq!(h.headers.lock().unwrap().last(), Some(&cwd));
-
+    h.input_tx.send(InputEvent::Line("/new".into())).unwrap();
+    wait_fork_cond(
+        || {
+            h.toasts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("Already in a new session"))
+        },
+        "empty session feedback",
+    )
+    .await;
     finish_fork_harness(h).await;
 }
 
@@ -19913,7 +20005,7 @@ async fn settings_cycle_permission_toast_reflects_refreshed_effective_mode() {
         ("requested", "accept-edits"),
         ("workspace trust", "untrusted"),
     ] {
-        assert!(lines.iter().any(|(k, v)| k == key && v == value));
+        assert!(lines.iter().any(|(k, v)| k.as_str() == key && v == value));
     }
 }
 
@@ -21217,6 +21309,7 @@ mod resume_live_source_tests {
         let old_gen_scan = ResumeScanUpdate {
             generation: 1,
             status: ResumeScanStatus::Batch(vec![SessionPickerEntry {
+                last_turn: None,
                 path: inter,
                 title: "stale workspace entry".into(),
                 detail: "just now".into(),
@@ -21732,6 +21825,7 @@ mod resume_live_source_tests {
             .path()
             .join("17000000-0000-7000-8000-000000000099.jsonl");
         let meta = chat::SessionPickerMeta {
+            last_turn: None,
             title: "Vanished session".into(),
             created_at: None,
             git_branch: None,

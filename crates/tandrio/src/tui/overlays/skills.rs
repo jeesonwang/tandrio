@@ -33,14 +33,14 @@ use crate::tui::wrap::wrap_display;
 use crate::ui::{InputEvent, SkillsOverlayItem};
 
 const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
-    "↑/↓ nav",
+    "↑/↓ select",
     "space toggle",
     "r reload",
     "←/→ expand",
     "Esc close",
 ];
 
-const SKILLS_READ_ONLY_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ expand", "Esc close"];
+const SKILLS_READ_ONLY_MODAL_SHORTCUTS: &[&str] = &["↑/↓ select", "←/→ expand", "Esc close"];
 
 const SKILL_GROUP_ORDER: [SkillModalGroup; 4] = [
     SkillModalGroup::Project,

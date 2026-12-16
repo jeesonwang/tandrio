@@ -165,6 +165,7 @@ pub enum InputEvent {
     },
     CyclePermission,
     CycleSetting(SettingId),
+    SelectSetting(crate::settings_menu::SettingChoice),
     OpenChanges,
     OpenTasks,
     TasksSelectPage {

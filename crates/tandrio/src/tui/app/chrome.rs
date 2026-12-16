@@ -201,17 +201,17 @@ impl TuiView {
         if self.replace_pending {
             None
         } else if self.editing_queue.is_some() {
-            self.queue_edit_can_save().then_some("↵ Save")
+            self.queue_edit_can_save().then_some("Enter save")
         } else if !self.input.buffer().trim().is_empty()
             || !self.input.image_spans().is_empty()
             || self.input.has_pending_continuation()
         {
             if self.transcript.running_prompt_id().is_none() {
-                Some("↵ Send")
+                Some("Enter send")
             } else if self.steer {
-                Some("↵ Steer")
+                Some("Enter steer")
             } else {
-                Some("↵ Queue")
+                Some("Enter queue")
             }
         } else {
             None
@@ -234,15 +234,15 @@ impl TuiView {
                 compact.push(cancel);
             }
             if self.question_help_available() {
-                full.push("? Help");
+                full.push("? help");
                 if compact.is_empty() {
-                    compact.push("? Help");
+                    compact.push("? help");
                 }
             }
             if self.can_ctrl_b_background() {
-                full.push("Ctrl+B Background");
+                full.push("Ctrl+B background");
                 if compact.is_empty() {
-                    compact.push("Ctrl+B Background");
+                    compact.push("Ctrl+B background");
                 }
             }
             full.push("Esc back");
@@ -265,7 +265,7 @@ impl TuiView {
             compact.push(action);
         }
         if self.editing_queue.is_some() {
-            full.push("Esc Cancel");
+            full.push("Esc cancel");
             compact.push("Esc");
         } else {
             if !self.replace_pending
@@ -273,21 +273,21 @@ impl TuiView {
                 && (!self.input.buffer().trim().is_empty() || !self.input.image_spans().is_empty())
             {
                 full.push(if self.steer {
-                    "Ctrl+Q Queue"
+                    "Ctrl+Q queue"
                 } else {
-                    "Ctrl+O Steer"
+                    "Ctrl+O steer"
                 });
             }
             if self.question_help_available() {
-                full.push("? Help");
+                full.push("? help");
                 if compact.is_empty() {
-                    compact.push("? Help");
+                    compact.push("? help");
                 }
             }
             if self.can_ctrl_b_background() {
-                full.push("Ctrl+B Background");
+                full.push("Ctrl+B background");
                 if compact.is_empty() {
-                    compact.push("Ctrl+B Background");
+                    compact.push("Ctrl+B background");
                 }
             }
         }
@@ -512,7 +512,22 @@ impl TuiView {
         } else if let Some(state) = self.overlays.effort.as_ref() {
             let action = state.levels.get(state.selected).map(|_| "Enter choose");
             list_action_hints(!state.levels.is_empty(), action, "Esc close")
-        } else if self.overlays.permissions.is_some() || self.overlays.fork.is_some() {
+        } else if self.overlays.fork.is_some() {
+            let compact = [
+                "↑/↓ · Space remember · Enter · Esc",
+                "↑/↓ · Space · Enter · Esc",
+                "↑/↓ Space Enter Esc",
+                "Space Enter Esc",
+                "Enter · Esc",
+            ]
+            .into_iter()
+            .find(|hint| hint.width() <= width)
+            .unwrap_or("Esc");
+            ActionHints::new(
+                "↑/↓ select · Space remember · Enter confirm · Esc cancel",
+                compact,
+            )
+        } else if self.overlays.permissions.is_some() {
             list_action_hints(true, Some("Enter choose"), "Esc close")
         } else if let Some(rename) = &self.overlays.rename {
             if rename.buffer.trim().is_empty() {

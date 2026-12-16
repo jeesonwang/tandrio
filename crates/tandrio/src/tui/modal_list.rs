@@ -4,6 +4,8 @@ use unicode_segmentation::UnicodeSegmentation;
 #[derive(Clone, Debug, Default)]
 pub struct ModalListState {
     pub query: String,
+    /// Active settings submenu and the row to restore on return.
+    pub(crate) setting_picker: Option<Box<super::overlays::settings::SettingPicker>>,
     pub collapsed: BTreeSet<String>,
     pub selected: usize,
     pub scroll: usize,

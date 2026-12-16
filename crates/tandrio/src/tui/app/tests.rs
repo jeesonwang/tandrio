@@ -35,6 +35,7 @@ use crate::tui::test_support::{key, key_code, key_enter, key_mod};
 
 fn picker_entry(path: &str, title: &str, detail: &str) -> SessionPickerEntry {
     SessionPickerEntry {
+        last_turn: None,
         path: PathBuf::from(path),
         title: title.into(),
         detail: detail.into(),
@@ -601,17 +602,17 @@ fn seed_clickable_bash(v: &mut TuiView) {
     });
 }
 
-fn sample_status_lines() -> Vec<(String, String)> {
+fn sample_status_lines() -> Vec<crate::ui::StatusLine> {
     vec![
-        ("model".into(), "gpt-5".into()),
-        ("permission".into(), "default".into()),
+        (crate::ui::StatusKey::Model, "gpt-5".into()),
+        (crate::ui::StatusKey::Permission, "default".into()),
         (
-            "tokens".into(),
+            crate::ui::StatusKey::Tokens,
             format!("— / {} (compact 85%)", fmt_tokens(256_000)),
         ),
-        ("session".into(), "sess-uuid".into()),
-        ("cwd".into(), "~/work".into()),
-        ("endpoint".into(), "api.example.com".into()),
+        (crate::ui::StatusKey::Session, "sess-uuid".into()),
+        (crate::ui::StatusKey::Cwd, "~/work".into()),
+        (crate::ui::StatusKey::Endpoint, "api.example.com".into()),
     ]
 }
 
@@ -622,6 +623,7 @@ struct SampleModel {
 
 fn model_picker_entry(id: &str, name: &str) -> ModelPickerEntry {
     ModelPickerEntry {
+        context_window: None,
         token: id.into(),
         model_id: id.into(),
         provider: String::new(),

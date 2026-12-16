@@ -82,9 +82,9 @@ pub use session_id::{
 pub use session_preview::{
     conversation_has_user_turn, conversation_is_unused, first_user_preview,
     inspect_resume_candidate, inspect_resume_log, inspect_resume_log_cancellable, session_file_id,
-    session_picker_meta, session_picker_title, transcript_preview_from_tail, ResumeEligibility,
-    SessionPickerMeta, TranscriptPreviewLine, TranscriptSpeaker, SESSION_PREVIEW_TITLE_CHARS,
-    TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
+    session_picker_meta, session_picker_title, transcript_preview_from_tail, LastTurn,
+    ResumeEligibility, SessionPickerMeta, TranscriptPreviewLine, TranscriptSpeaker,
+    SESSION_PREVIEW_TITLE_CHARS, TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
 };
 pub use usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,

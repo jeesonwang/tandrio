@@ -38,6 +38,8 @@ pub use input_box::*;
 pub use markdown::*;
 pub(crate) use overlays::changes::sanitize_single_line_display;
 pub(crate) use overlays::permissions::PERMISSION_CHOICES;
+#[cfg(test)]
+pub(crate) use overlays::settings::sample_snapshot as sample_settings_snapshot;
 pub(crate) use rail::changes_snapshot_applies;
 pub use render::*;
 pub use scrollback::{AnchorPoint, ContentRegion, Focus, ScrollAnchor};
@@ -191,7 +193,7 @@ mod tests {
         let mut v = NullView::default();
         assert_eq!(
             v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-                lines: vec![("model".into(), "gpt-5".into())],
+                lines: vec![(crate::ui::StatusKey::Model, "gpt-5".into())],
             })),
             OverlayAck::Unhosted
         );
@@ -206,6 +208,7 @@ mod tests {
             v.overlay(OverlayCommand::Open(OverlayOpen::Model {
                 current: "gpt-5".into(),
                 entries: vec![crate::ui::ModelPickerEntry {
+                    context_window: None,
                     token: "gpt-5".into(),
                     model_id: "gpt-5".into(),
                     provider: String::new(),

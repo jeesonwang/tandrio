@@ -556,11 +556,17 @@ fn compact_footer_line(title: &str, shortcuts: &[&str], footer_width: usize) -> 
     if let Some(detail) = shortcuts.iter().find(|s| {
         matches!(
             **s,
-            "←/→ expand" | "→ details" | "→ paths" | "↑/↓ scroll" | "PgUp/PgDn details"
+            "←/→ expand"
+                | "←/→ details"
+                | "→ details"
+                | "→ paths"
+                | "↑/↓ scroll"
+                | "PgUp/PgDn details"
         )
     }) {
         let key = match *detail {
             "←/→ expand" => "→ expand",
+            "←/→ details" => "→ details",
             "PgUp/PgDn details" => "PgDn more",
             other => other,
         };
@@ -1196,12 +1202,15 @@ pub fn resume_expanded_detail_lines(
         .filter(|name| !name.is_empty())
         .unwrap_or("no branch");
     let mut lines = Vec::new();
+    if let Some(result) = entry.last_turn_label() {
+        lines.extend(resume_meta_lines(theme, "Last turn:", result, width));
+    }
     for (label, value) in [
-        ("Session:", session.as_str()),
-        ("Created:", created.as_str()),
-        ("Updated:", updated.as_str()),
-        ("Directory:", directory.as_str()),
         ("Branch:", branch),
+        ("Updated:", updated.as_str()),
+        ("Session:", session.as_str()),
+        ("Directory:", directory.as_str()),
+        ("Created:", created.as_str()),
     ] {
         lines.extend(resume_meta_lines(theme, label, value, width));
     }
@@ -1302,7 +1311,7 @@ mod tests {
             let area = f.area();
             let cfg = ModalWindowConfig {
                 title: "Skills",
-                shortcuts: &["↑/↓ nav", "Esc close"],
+                shortcuts: &["↑/↓ select", "Esc close"],
                 sizing: ModalSizing::large(),
             };
             let content = render_modal_window(
@@ -1316,7 +1325,7 @@ mod tests {
             assert!(content.content.width > 0);
             assert!(buf_has(f.buffer_mut(), "Skills"));
             assert!(buf_has(f.buffer_mut(), "[X]"));
-            assert!(buf_has(f.buffer_mut(), "↑/↓ nav"));
+            assert!(buf_has(f.buffer_mut(), "↑/↓ select"));
             assert!(buf_has(f.buffer_mut(), "Esc close"));
         })
         .unwrap();
@@ -1337,7 +1346,7 @@ mod tests {
             let area = f.area();
             let cfg = ModalWindowConfig {
                 title: "Resume session",
-                shortcuts: &["↑/↓ nav", "Esc close"],
+                shortcuts: &["↑/↓ select", "Esc close"],
                 sizing: ModalSizing::full(),
             };
             assert!(render_modal_window(
@@ -1406,7 +1415,7 @@ mod tests {
             let area = f.area();
             let cfg = ModalWindowConfig {
                 title: "Help",
-                shortcuts: &["↑/↓ nav", "←/→ fold", "Esc close"],
+                shortcuts: &["↑/↓ select", "←/→ fold", "Esc close"],
                 sizing: ModalSizing::large(),
             };
             assert!(render_modal_window(
@@ -1548,7 +1557,7 @@ mod tests {
         let mut state = ModalWindowState::new();
         let mut term = Terminal::new(TestBackend::new(50, 24)).unwrap();
         let shortcuts = [
-            "↑/↓ nav",
+            "↑/↓ select",
             "Enter run",
             "space toggle",
             "r reload",

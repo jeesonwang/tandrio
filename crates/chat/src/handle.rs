@@ -1000,6 +1000,23 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Record the settled user turn alongside its existing execution ID association.
+    pub async fn record_turn_outcome(
+        &self,
+        prompt_id: &str,
+        outcome: crate::LastTurn,
+    ) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::RecordTurnOutcome {
+                prompt_id: prompt_id.to_owned(),
+                outcome,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn associate_prompt_id(&self, prompt_id: &str, prompt_index: u64) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx

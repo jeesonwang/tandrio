@@ -5761,9 +5761,16 @@ fn switching_between_root_and_two_subagents_preserves_independent_drafts_without
     let painted_a = buffer_text(&v);
     assert!(painted_a.contains("Message @a"), "{painted_a}");
     assert!(painted_a.contains("Ctrl+C stop turn"), "{painted_a}");
-    assert!(!painted_a.contains("Queue"), "{painted_a}");
-    assert!(!painted_a.contains("Steer"), "{painted_a}");
-    assert!(!painted_a.contains("Send now"), "{painted_a}");
+    let root_hints = [
+        "Enter queue",
+        "Ctrl+Q queue",
+        "Enter steer",
+        "Ctrl+O steer",
+        "x interrupt",
+    ];
+    for hint in root_hints {
+        assert!(!painted_a.contains(hint), "{painted_a}");
+    }
     assert!(!painted_a.contains("queued root item"), "{painted_a}");
 
     // Switch to /root/b via /subagents
@@ -5798,8 +5805,9 @@ fn switching_between_root_and_two_subagents_preserves_independent_drafts_without
     v.draw().expect("draw narrow subagent A");
     let narrow_painted = buffer_text(&v);
     assert!(narrow_painted.contains("Message @a"), "{narrow_painted}");
-    assert!(!narrow_painted.contains("Queue"), "{narrow_painted}");
-    assert!(!narrow_painted.contains("Steer"), "{narrow_painted}");
+    for hint in root_hints {
+        assert!(!narrow_painted.contains(hint), "{narrow_painted}");
+    }
 
     // Cancelling shows Stopping… instead of Ctrl+C stop turn
     v.set_subagent_cancelling("sid-a", true);

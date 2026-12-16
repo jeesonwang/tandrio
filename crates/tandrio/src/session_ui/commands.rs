@@ -159,7 +159,7 @@ fn read_startup_settings(
     })
 }
 
-pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+fn reload_startup_choices(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     if let Some(path) = rt.config_path.as_deref() {
         match read_startup_settings(path, &rt.route_memory.endpoint_inputs, |path| {
             std::fs::read_to_string(path)
@@ -193,6 +193,10 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
             Err(err) => model_notice(view, &format!("config.toml: {err}")),
         }
     }
+}
+
+pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    reload_startup_choices(rt, view);
     let snapshot = settings_snapshot(rt);
     if view.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }))
         == OverlayAck::Unhosted
@@ -255,12 +259,15 @@ impl SessionRuntime {
         &mut self,
         pref: WorktreePreference,
         view: &mut dyn SessionView,
-    ) {
+    ) -> bool {
         if write_or_toast(self.config_path.as_deref(), view, |path| {
             write_worktree_mode(path, pref)
         }) {
             self.worktree_mode = pref;
             refresh_settings_if_open(self, view);
+            true
+        } else {
+            false
         }
     }
 
@@ -270,12 +277,37 @@ impl SessionRuntime {
         source_dirty: bool,
         view: &mut dyn SessionView,
     ) {
+        self.new_session_with_preference(worktree, source_dirty, None, view)
+            .await;
+    }
+
+    pub(super) async fn new_session_with_preference(
+        &mut self,
+        worktree: bool,
+        source_dirty: bool,
+        remember: Option<WorktreePreference>,
+        view: &mut dyn SessionView,
+    ) {
         let current_empty = session_is_empty(&self.handle).await;
         if !worktree && current_empty && self.pending_model_switch.is_none() {
             if self.status.effort_auto {
                 let _ = self.handle.set_effort_auto(false).await;
                 self.status.effort_auto = self.handle.effort_auto();
                 publish_model_footer(view, &self.status, &self.catalog);
+            }
+            if let Some(pref) = remember {
+                if self.persist_worktree_preference(pref, view) {
+                    ephemeral_info(
+                        view,
+                        &format!(
+                            "Already in a new session · {}",
+                            super::session_ops::PREFERENCE_SAVED
+                        ),
+                        ToastKind::Info,
+                    );
+                }
+            } else {
+                ephemeral_info(view, "Already in a new session", ToastKind::Info);
             }
             return;
         }
@@ -302,6 +334,7 @@ impl SessionRuntime {
         };
         request_session_replace(
             SessionReplaceRequest {
+                remember,
                 operation: UiOperation::Clearing,
                 cwd: target_cwd,
                 resume_path: None,
@@ -380,6 +413,46 @@ pub(crate) fn apply_setting_cycle(
     view: &mut dyn SessionView,
 ) {
     let next = cycle(&settings_snapshot(rt), id);
+    apply_setting(rt, id, next, view);
+}
+
+pub(super) async fn select_setting(
+    rt: &mut SessionRuntime,
+    choice: crate::settings_menu::SettingChoice,
+    view: &mut dyn SessionView,
+) {
+    let mut next = settings_snapshot(rt);
+    let id = choice.apply(&mut next);
+    if id == SettingId::Threshold && !(1..=100).contains(&next.threshold) {
+        toast_config(view, "Threshold must be between 1 and 100");
+        return;
+    }
+    if id == SettingId::StartupModel && !rt.startup_choices.contains(&next.startup_model) {
+        toast_config(view, "Model no longer available");
+        refresh_settings_if_open(rt, view);
+        return;
+    }
+    if id == SettingId::Permission {
+        rt.change_permission_mode(
+            view,
+            (
+                next.permission_bypass,
+                next.permission_accept_edits,
+                next.permission_auto,
+            ),
+        )
+        .await;
+    } else {
+        apply_setting(rt, id, next, view);
+    }
+}
+
+fn apply_setting(
+    rt: &mut SessionRuntime,
+    id: SettingId,
+    next: SettingsSnapshot,
+    view: &mut dyn SessionView,
+) {
     let applied = match id {
         SettingId::Permission => {
             rt.permission.apply_flags(
@@ -425,17 +498,46 @@ pub(crate) fn apply_setting_cycle(
                     .iter()
                     .position(|choice| choice == &next.startup_model);
                 let write = index.and_then(|index| rt.startup_writes.get(index));
-                let saved = if let Some(write) = write {
-                    write_startup_selection(
-                        &path,
-                        write.provider.as_deref(),
-                        &write.model_id,
-                        write.clear_provider,
-                    )
-                } else {
-                    write_top_level_string(&path, "model", &next.startup_model)
-                };
+                let provider = write.and_then(|w| w.provider.as_deref());
+                let id = write.map_or(next.startup_model.as_str(), |w| w.model_id.as_str());
+                let saved = write_startup_selection(
+                    &path,
+                    provider,
+                    id,
+                    write.is_some_and(|w| w.clear_provider),
+                    |text| {
+                        let doc = ConfigDocument::parse(text)
+                            .map_err(|_| ConfigWriteError::InvalidToml)?;
+                        let inputs = &rt.route_memory.endpoint_inputs;
+                        let catalog = load_process_catalog_document(
+                            &doc,
+                            &inputs.cli(),
+                            &inputs.env(),
+                            CredentialPolicy::AllowMissingCredentials,
+                            None,
+                        )
+                        .map_err(|e| ConfigWriteError::Session(e.to_string()))?;
+                        // Never count the synthetic "current" picker row as catalog evidence.
+                        let implicit = crate::config::catalog_is_implicit_only(&catalog);
+                        if catalog.providers.iter().any(|route| {
+                            (if implicit {
+                                None
+                            } else {
+                                Some(route.route_name.as_str())
+                            }) == provider
+                                && route.models.iter().any(|model| model.id == id)
+                        }) {
+                            Ok(())
+                        } else {
+                            Err(ConfigWriteError::Session(
+                                "Model no longer available".into(),
+                            ))
+                        }
+                    },
+                );
                 if let Err(err) = saved {
+                    reload_startup_choices(rt, view);
+                    refresh_settings_if_open(rt, view);
                     toast_config(view, &format!("config.toml: {err}"));
                     false
                 } else {

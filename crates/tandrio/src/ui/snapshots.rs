@@ -13,6 +13,7 @@ use crate::extensions_ui::SkillModalGroup;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionPickerEntry {
+    pub last_turn: Option<chat::LastTurn>,
     pub path: PathBuf,
     pub title: String,
     pub detail: String,
@@ -24,6 +25,18 @@ pub struct SessionPickerEntry {
 }
 
 impl SessionPickerEntry {
+    pub(crate) fn last_turn_label(&self) -> Option<&'static str> {
+        self.last_turn.map(|turn| match turn {
+            chat::LastTurn::NoFinalReply => "No final reply",
+            chat::LastTurn::Replied => "Replied",
+            chat::LastTurn::Cancelled => "Cancelled",
+            chat::LastTurn::Interrupted => "Interrupted",
+            chat::LastTurn::Failed => "Failed",
+            chat::LastTurn::Denied => "Denied",
+            chat::LastTurn::Waiting => "Awaiting input",
+        })
+    }
+
     pub fn session_id(&self) -> String {
         self.id
             .clone()

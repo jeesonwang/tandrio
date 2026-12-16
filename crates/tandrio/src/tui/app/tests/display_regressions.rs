@@ -169,7 +169,10 @@ fn display_modal_wheel_does_not_scroll_sidebar_todos() {
         (
             "status",
             OverlayOpen::Status {
-                lines: vec![("key".into(), "value".into())],
+                lines: vec![(
+                    crate::ui::StatusKey::Notification("key".into()),
+                    "value".into(),
+                )],
             },
         ),
         ("delete", OverlayOpen::Delete),

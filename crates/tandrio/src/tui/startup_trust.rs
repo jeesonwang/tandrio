@@ -165,7 +165,7 @@ impl TrustCard {
     pub(crate) fn render(&mut self, theme: ThemePreference, frame: &mut Frame<'_>) {
         self.rows = None;
         let area = frame.area();
-        let mut shortcuts: &[&str] = &["↑↓ select", "Enter confirm", "Esc ask later"];
+        let mut shortcuts: &[&str] = &["↑/↓ select", "Enter confirm", "Esc ask later"];
         let mut sizing = ModalSizing {
             max_width: 76,
             ..ModalSizing::compact()
@@ -343,7 +343,7 @@ mod tests {
             .unwrap();
         let screen = view.test_backend().to_string();
         assert!(screen.contains("PgDn"));
-        assert!(!screen.contains("Enter confirm") && !screen.contains("? Help"));
+        assert!(!screen.contains("Enter confirm") && !screen.contains("? help"));
         assert!(matches!(
             card.handle(key(KeyCode::Char('y'))),
             Action::Ignore

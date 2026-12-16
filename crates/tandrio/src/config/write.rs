@@ -234,11 +234,13 @@ pub fn write_top_level_string(path: &Path, key: &str, value: &str) -> Result<(),
 
 /// Write the startup model. `provider = None` with `clear_provider` removes a
 /// `provider` key so the next launch does not look the model up inside it.
-pub fn write_startup_selection(
+/// Validate the exact document being edited while holding the writer lock.
+pub(crate) fn write_startup_selection(
     path: &Path,
     provider: Option<&str>,
     model: &str,
     clear_provider: bool,
+    validate: impl FnOnce(Option<&str>) -> Result<(), ConfigWriteError>,
 ) -> Result<(), ConfigWriteError> {
     with_config_lock(path, |path| {
         let original = match std::fs::read_to_string(path) {
@@ -246,6 +248,7 @@ pub fn write_startup_selection(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
         };
+        validate(original.as_deref())?;
         let mut doc = match original.as_deref() {
             None => toml_edit::DocumentMut::new(),
             Some(text) => text

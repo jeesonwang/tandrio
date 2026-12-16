@@ -4765,6 +4765,34 @@ impl SessionActor {
                 };
             }
         }
+        if !run.is_synthetic_wake {
+            use chat::LastTurn;
+            let summary = match &outcome {
+                TurnOutcome::Completed { final_text } if !final_text.trim().is_empty() => {
+                    LastTurn::Replied
+                }
+                TurnOutcome::Cancelled => LastTurn::Cancelled,
+                TurnOutcome::PermissionDenied => LastTurn::Denied,
+                TurnOutcome::WaitingUser { .. } => LastTurn::Waiting,
+                TurnOutcome::Error { .. } | TurnOutcome::RejectedInteraction { .. } => {
+                    LastTurn::Failed
+                }
+                TurnOutcome::StationarityEnded | TurnOutcome::MaxTurnsReached { .. } => {
+                    LastTurn::Interrupted
+                }
+                TurnOutcome::Completed { .. }
+                | TurnOutcome::Empty
+                | TurnOutcome::Steered { .. } => LastTurn::NoFinalReply,
+            };
+            if let Err(error) = self
+                .turn_ctx
+                .chat
+                .record_turn_outcome(&run.prompt_id, summary)
+                .await
+            {
+                tracing::warn!(%error, "could not save the last turn outcome");
+            }
+        }
         self.turn_ctx.emit_usage().await;
         await_inject_pause(&self.turn_ctx, InjectPausePoint::Usage).await;
         self.phase = CoreTurnPhase::CommittingConfig;

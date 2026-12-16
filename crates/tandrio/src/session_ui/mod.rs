@@ -479,6 +479,7 @@ mod tests {
 
     fn sample_replace_request() -> SessionReplaceRequest {
         SessionReplaceRequest {
+            remember: None,
             operation: UiOperation::Clearing,
             cwd: None,
             resume_path: None,
@@ -657,6 +658,7 @@ mod tests {
                 generation: 1,
                 scanning: false,
                 entries: vec![SessionPickerEntry {
+                    last_turn: None,
                     path: PathBuf::from("/tmp/a.jsonl"),
                     title: "A".into(),
                     detail: "now".into(),
@@ -3026,17 +3028,17 @@ id = "gpt-5-mini"
         assert_eq!(
             overlay.last().unwrap(),
             &(
-                "cache".into(),
+                crate::ui::StatusKey::Cache,
                 "last 25/100 (25%) · total 100/400 (25%)".into()
             )
         );
         assert_eq!(overlay[4].1, "always-approve");
-        assert_eq!(overlay[5], ("follow-up".into(), "queue".into()));
+        assert_eq!(overlay[5], (crate::ui::StatusKey::FollowUp, "queue".into()));
         assert_eq!(overlay[6].1, "12K / 256K (compact 85%)");
         assert_eq!(overlay[9].1, "not a url https://api.example.com/v1");
         assert_eq!(
             overlay[10],
-            ("small model".into(), "main (fallback)".into())
+            (crate::ui::StatusKey::SmallModel, "main (fallback)".into())
         );
         let blob = overlay
             .iter()
@@ -3091,7 +3093,7 @@ id = "gpt-5-mini"
         assert_eq!(defaulted[9].1, "api.example.com");
         assert_eq!(
             defaulted[10],
-            ("small model".into(), "ollama/qwen3:8b".into())
+            (crate::ui::StatusKey::SmallModel, "ollama/qwen3:8b".into())
         );
         let blob: String = defaulted
             .iter()

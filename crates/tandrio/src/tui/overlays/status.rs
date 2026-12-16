@@ -13,10 +13,20 @@ use crate::ui::InputEvent;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusState {
-    pub lines: Vec<(String, String)>,
+    pub lines: Vec<crate::ui::StatusLine>,
     pub selected: usize,
     pub expanded: bool,
     pub detail_scroll: usize,
+}
+
+fn section_title(section: crate::ui::StatusSection) -> &'static str {
+    use crate::ui::StatusSection::*;
+    match section {
+        Session => "Session",
+        Model => "Model",
+        Workspace => "Workspace",
+        Diagnostics => "Diagnostics",
+    }
 }
 
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
@@ -179,7 +189,7 @@ pub(crate) fn draw(
         .lines
         .get(state.selected)
         .filter(|_| state.expanded)
-        .map(|(key, _)| format!("Status · {key}"))
+        .map(|(key, _)| format!("Status · {}", key.as_str()))
         .unwrap_or_else(|| "Status".to_owned());
     let shortcuts: &[&str] = if state.lines.is_empty() {
         &["Esc close"]
@@ -208,11 +218,24 @@ pub(crate) fn draw(
         let lines = detail_lines(theme, state, areas.content.width.saturating_sub(1) as usize);
         paint_details(theme, frame, areas.content, &mut state.detail_scroll, lines);
     } else {
-        let indices = (0..state.lines.len()).collect::<Vec<_>>();
+        // Keep headers out of the logical selection and clipboard indices.
+        let count = state.lines.len();
+        let mut headers = Vec::new();
+        let mut indices = Vec::with_capacity(count + 4);
+        let mut previous = None;
+        for (i, (label, _)) in state.lines.iter().enumerate() {
+            let group = label.section();
+            if previous != Some(group) && areas.content.height > 1 {
+                indices.push(count + headers.len());
+                headers.push(section_title(group));
+                previous = Some(group);
+            }
+            indices.push(i);
+        }
         let label_width = state
             .lines
             .iter()
-            .map(|(label, _)| label.width())
+            .map(|(label, _)| label.as_str().width())
             .max()
             .unwrap_or(0)
             .min(areas.content.width as usize / 2);
@@ -224,10 +247,18 @@ pub(crate) fn draw(
             &indices,
             Some(state.selected),
             |i, width, selected| {
+                if i >= count {
+                    return Line::styled(
+                        headers[i - count],
+                        Style::default()
+                            .fg(rgb(theme.colors().accent_primary))
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    );
+                }
                 let (label, value) = &state.lines[i];
                 let mut line = row(
                     theme,
-                    &format!("{label:<label_width$}"),
+                    &format!("{:<label_width$}", label.as_str()),
                     value,
                     width.saturating_sub(2),
                 );
@@ -243,6 +274,7 @@ pub(crate) fn draw(
                 line
             },
         );
+        hits.retain(|(i, _, _)| *i < count);
     }
 }
 

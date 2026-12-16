@@ -1,5 +1,4 @@
 use crate::config::{catalog_is_implicit_only, ProviderCatalog};
-use crate::tui::cycle_permission_mode;
 use crate::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference, WorktreePreference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,83 +69,144 @@ pub fn description(id: SettingId) -> &'static str {
     }
 }
 
-pub fn cycle(snapshot: &SettingsSnapshot, id: SettingId) -> SettingsSnapshot {
-    let mut next = snapshot.clone();
-    match id {
-        SettingId::Permission => {
-            let (bypass, accept_edits, auto_approve) = cycle_permission_mode(
+/// A concrete choice is carried across the UI boundary so a refresh cannot
+/// redirect an index to a different model or cycle through intermediate values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingChoice {
+    Permission(shell::PermissionMode),
+    FollowUp(FollowUpBehavior),
+    StartupModel(String),
+    Threshold(u8),
+    RunEdit(RunEditCards),
+    Theme(ThemePreference),
+    WorktreeMode(WorktreePreference),
+}
+
+impl SettingChoice {
+    pub fn options(id: SettingId, snapshot: &SettingsSnapshot) -> Vec<Self> {
+        use SettingId as Id;
+        match id {
+            Id::Permission => crate::tui::PERMISSION_CHOICES
+                .iter()
+                .map(|(mode, _, _)| Self::Permission(*mode))
+                .collect(),
+            Id::FollowUp => [FollowUpBehavior::Steer, FollowUpBehavior::Queue]
+                .map(Self::FollowUp)
+                .into(),
+            Id::StartupModel => snapshot
+                .startup_choices
+                .iter()
+                .cloned()
+                .map(Self::StartupModel)
+                .collect(),
+            Id::Threshold => {
+                let mut values = THRESHOLDS.to_vec();
+                if let Err(at) = values.binary_search(&snapshot.threshold) {
+                    values.insert(at, snapshot.threshold);
+                }
+                values.into_iter().map(Self::Threshold).collect()
+            }
+            Id::RunEdit => [RunEditCards::Expanded, RunEditCards::Collapsed]
+                .map(Self::RunEdit)
+                .into(),
+            Id::Theme => [
+                ThemePreference::Oscura,
+                ThemePreference::Terminal,
+                ThemePreference::Paper,
+                ThemePreference::NeonPink,
+                ThemePreference::KittyPink,
+            ]
+            .map(Self::Theme)
+            .into(),
+            Id::WorktreeMode => [
+                WorktreePreference::Ask,
+                WorktreePreference::Always,
+                WorktreePreference::Never,
+            ]
+            .map(Self::WorktreeMode)
+            .into(),
+            Id::Timestamps | Id::WorktreeCloneDeps => Vec::new(),
+        }
+    }
+
+    pub fn current(id: SettingId, snapshot: &SettingsSnapshot) -> Option<Self> {
+        use SettingId as Id;
+        Some(match id {
+            Id::Permission => Self::Permission(shell::PermissionMode::from_flags(
                 snapshot.permission_bypass,
                 snapshot.permission_accept_edits,
                 snapshot.permission_auto,
-            );
-            next.permission_bypass = bypass;
-            next.permission_accept_edits = accept_edits;
-            next.permission_auto = auto_approve;
-        }
-        SettingId::FollowUp => {
-            next.follow_up = match snapshot.follow_up {
-                FollowUpBehavior::Queue => FollowUpBehavior::Steer,
-                FollowUpBehavior::Steer => FollowUpBehavior::Queue,
-            };
-        }
-        SettingId::StartupModel => {
-            // Absent or empty choices stay put. `startup_choices` inserts; `cycle` does not.
-            if let Some(index) = snapshot
-                .startup_choices
-                .iter()
-                .position(|choice| choice == &snapshot.startup_model)
-            {
-                let next_index = (index + 1) % snapshot.startup_choices.len();
-                next.startup_model = snapshot.startup_choices[next_index].clone();
+            )),
+            Id::FollowUp => Self::FollowUp(snapshot.follow_up),
+            Id::StartupModel => Self::StartupModel(snapshot.startup_model.clone()),
+            Id::Threshold => Self::Threshold(snapshot.threshold),
+            Id::RunEdit => Self::RunEdit(snapshot.run_edit),
+            Id::Theme => Self::Theme(snapshot.theme),
+            Id::WorktreeMode => Self::WorktreeMode(snapshot.worktree_mode),
+            Id::Timestamps | Id::WorktreeCloneDeps => return None,
+        })
+    }
+
+    pub fn apply(&self, next: &mut SettingsSnapshot) -> SettingId {
+        match self {
+            Self::Permission(mode) => {
+                (
+                    next.permission_bypass,
+                    next.permission_accept_edits,
+                    next.permission_auto,
+                ) = mode.flags();
+                SettingId::Permission
+            }
+            Self::FollowUp(value) => {
+                next.follow_up = *value;
+                SettingId::FollowUp
+            }
+            Self::StartupModel(value) => {
+                next.startup_model.clone_from(value);
+                SettingId::StartupModel
+            }
+            Self::Threshold(value) => {
+                next.threshold = *value;
+                SettingId::Threshold
+            }
+            Self::RunEdit(value) => {
+                next.run_edit = *value;
+                SettingId::RunEdit
+            }
+            Self::Theme(value) => {
+                next.theme = *value;
+                SettingId::Theme
+            }
+            Self::WorktreeMode(value) => {
+                next.worktree_mode = *value;
+                SettingId::WorktreeMode
             }
         }
-        SettingId::Threshold => {
-            next.threshold = next_threshold(snapshot.threshold);
-        }
-        SettingId::RunEdit => {
-            next.run_edit = match snapshot.run_edit {
-                RunEditCards::Expanded => RunEditCards::Collapsed,
-                RunEditCards::Collapsed => RunEditCards::Expanded,
-            };
-        }
+    }
+}
+
+pub fn cycle(snapshot: &SettingsSnapshot, id: SettingId) -> SettingsSnapshot {
+    let mut next = snapshot.clone();
+    match id {
         SettingId::Timestamps => {
             next.show_timestamps = match snapshot.show_timestamps {
                 ShowTimestamps::On => ShowTimestamps::Off,
                 ShowTimestamps::Off => ShowTimestamps::On,
-            };
+            }
         }
-        SettingId::Theme => {
-            next.theme = match snapshot.theme {
-                ThemePreference::Oscura => ThemePreference::Terminal,
-                ThemePreference::Terminal => ThemePreference::Paper,
-                ThemePreference::Paper => ThemePreference::NeonPink,
-                ThemePreference::NeonPink => ThemePreference::KittyPink,
-                ThemePreference::KittyPink => ThemePreference::Oscura,
-            };
-        }
-        SettingId::WorktreeMode => {
-            next.worktree_mode = match snapshot.worktree_mode {
-                WorktreePreference::Ask => WorktreePreference::Always,
-                WorktreePreference::Always => WorktreePreference::Never,
-                WorktreePreference::Never => WorktreePreference::Ask,
-            };
-        }
-        SettingId::WorktreeCloneDeps => {
-            next.worktree_clone_deps = !snapshot.worktree_clone_deps;
+        SettingId::WorktreeCloneDeps => next.worktree_clone_deps = !snapshot.worktree_clone_deps,
+        _ => {
+            let choices = SettingChoice::options(id, snapshot);
+            let current = SettingChoice::current(id, snapshot);
+            if let Some(index) = choices.iter().position(|c| Some(c) == current.as_ref()) {
+                choices[(index + 1) % choices.len()].apply(&mut next);
+            }
         }
     }
     next
 }
 
-pub fn next_threshold(current: u8) -> u8 {
-    const STEPS: [u8; 5] = [70, 80, 85, 90, 95];
-    for step in STEPS {
-        if step > current {
-            return step;
-        }
-    }
-    70
-}
+const THRESHOLDS: [u8; 5] = [70, 80, 85, 90, 95];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupWrite {
@@ -352,10 +412,11 @@ mod tests {
 
     #[test]
     fn settings_threshold_outside_steps_jumps_forward() {
-        assert_eq!(next_threshold(73), 80);
-        assert_eq!(next_threshold(95), 70);
-        assert_eq!(next_threshold(96), 70);
-        assert_eq!(next_threshold(85), 90);
+        let mut snapshot = crate::tui::sample_settings_snapshot();
+        for (value, expected) in [(73, 80), (95, 70), (96, 70), (85, 90)] {
+            snapshot.threshold = value;
+            assert_eq!(cycle(&snapshot, SettingId::Threshold).threshold, expected);
+        }
     }
 
     #[test]

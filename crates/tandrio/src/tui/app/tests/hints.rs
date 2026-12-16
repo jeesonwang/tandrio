@@ -34,7 +34,7 @@ fn assert_no_actions(v: &TuiView, actions: &[&str]) {
 #[test]
 fn question_help_hint_tracks_the_actual_empty_input_shortcut() {
     let mut idle = TuiView::headless_for_test(80, 24);
-    assert_eq!(action_text(&idle, 80), "? Help");
+    assert_eq!(action_text(&idle, 80), "? help");
     assert!(matches!(
         idle.handle_crossterm(key('?')),
         Some(InputEvent::Line(line)) if line == "/help"
@@ -44,15 +44,15 @@ fn question_help_hint_tracks_the_actual_empty_input_shortcut() {
         let mut v = TuiView::headless_for_test(80, 24);
         v.input.set_text(draft);
         v.draw().unwrap();
-        assert!(!buffer_row(&v, footer_row(&v)).contains("? Help"));
-        assert_no_actions(&v, &["? Help"]);
+        assert!(!buffer_row(&v, footer_row(&v)).contains("? help"));
+        assert_no_actions(&v, &["? help"]);
         if !draft.trim().is_empty() {
-            assert_eq!(action_text(&v, 80), "↵ Send");
+            assert_eq!(action_text(&v, 80), "Enter send");
         }
         assert!(v.handle_crossterm(key('?')).is_none());
         assert_eq!(v.input.buffer(), format!("{draft}?"));
         v.clear_input();
-        assert_eq!(action_text(&v, 80), "? Help");
+        assert_eq!(action_text(&v, 80), "? help");
     }
 }
 
@@ -62,7 +62,7 @@ fn parked_continuations_and_images_do_not_advertise_question_help() {
     v.input.set_text(r"parked\");
     assert!(v.input.submit().is_none());
     assert!(v.input.has_pending_continuation());
-    assert_no_actions(&v, &["? Help"]);
+    assert_no_actions(&v, &["? help"]);
     assert!(v.handle_crossterm(key('?')).is_none());
     assert_eq!(v.input.buffer(), "?");
 
@@ -70,8 +70,8 @@ fn parked_continuations_and_images_do_not_advertise_question_help() {
     assert!(v
         .input
         .insert_image(protocol::ImageRef::path("fixture.png")));
-    assert_no_actions(&v, &["? Help"]);
-    assert_eq!(action_text(&v, 80), "↵ Send");
+    assert_no_actions(&v, &["? help"]);
+    assert_eq!(action_text(&v, 80), "Enter send");
     assert!(v.handle_crossterm(key('?')).is_none());
 }
 
@@ -83,17 +83,17 @@ fn running_turn_hints_distinguish_steering_from_queueing() {
         running_prompt_id: Some("running".into()),
         queued: Vec::new(),
     });
-    assert_eq!(action_text(&v, 80), "? Help");
+    assert_eq!(action_text(&v, 80), "? help");
     assert!(v
         .handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL))
         .is_none());
-    assert_no_actions(&v, &["Queue", "Steer"]);
+    assert_no_actions(&v, &["queue", "steer"]);
 
     v.input.set_text("follow-up");
-    assert_eq!(action_text(&v, 80), "↵ Steer · Ctrl+Q Queue");
+    assert_eq!(action_text(&v, 80), "Enter steer · Ctrl+Q queue");
     v.set_follow_up_behavior(crate::config::FollowUpBehavior::Queue);
-    assert_eq!(action_text(&v, 80), "↵ Queue · Ctrl+O Steer");
-    assert_no_actions(&v, &["? Help"]);
+    assert_eq!(action_text(&v, 80), "Enter queue · Ctrl+O steer");
+    assert_no_actions(&v, &["? help"]);
     assert!(matches!(
         v.handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL)),
         Some(InputEvent::SteerSubmit)
@@ -101,11 +101,11 @@ fn running_turn_hints_distinguish_steering_from_queueing() {
 
     v.clear_input();
     seed_two_queued(&mut v);
-    assert_eq!(action_text(&v, 80), "? Help");
-    assert_no_actions(&v, &["Steer", "Send now"]);
+    assert_eq!(action_text(&v, 80), "? help");
+    assert_no_actions(&v, &["steer", "x interrupt"]);
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     v.queued[0].leased = true;
-    assert_no_actions(&v, &["Send now", "Steer"]);
+    assert_no_actions(&v, &["x interrupt", "steer"]);
 }
 
 #[test]
@@ -114,14 +114,14 @@ fn empty_queue_edits_and_pending_session_operations_hide_save_and_steer() {
     seed_two_queued(&mut v);
     assert!(v.begin_queue_edit("a".into()));
     v.input.set_text(" \n\t");
-    assert_no_actions(&v, &["Save", "Steer", "? Help"]);
-    assert_eq!(action_text(&v, 80), "Esc Cancel");
+    assert_no_actions(&v, &["save", "steer", "? help"]);
+    assert_eq!(action_text(&v, 80), "Esc cancel");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
 
     v.input.set_text("edited");
-    assert!(action_text(&v, 80).contains("↵ Save"));
+    assert!(action_text(&v, 80).contains("Enter save"));
     v.set_session_replace_pending(true);
-    assert_no_actions(&v, &["Save", "Steer"]);
+    assert_no_actions(&v, &["save", "steer"]);
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v
         .handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL))
@@ -139,13 +139,13 @@ fn pending_session_operations_hide_composer_submissions() {
     seed_two_queued(&mut v);
     v.input.set_text("draft");
     v.set_session_replace_pending(true);
-    assert_no_actions(&v, &["Send", "Queue", "Steer", "? Help"]);
+    assert_no_actions(&v, &["send", "queue", "steer", "? help"]);
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v
         .handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL))
         .is_none());
     v.set_session_replace_pending(false);
-    assert!(action_text(&v, 80).contains("↵ Steer · Ctrl+Q Queue"));
+    assert!(action_text(&v, 80).contains("Enter steer · Ctrl+Q queue"));
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn queue_save_hint_includes_a_parked_continuation() {
     v.input.set_text(r"edited\");
     assert!(v.input.submit().is_none());
     assert!(v.input.buffer().is_empty());
-    assert!(action_text(&v, 80).contains("↵ Save"));
+    assert!(action_text(&v, 80).contains("Enter save"));
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
         Some(InputEvent::QueueEdit { text, .. }) if text.contains("edited")
@@ -170,7 +170,7 @@ fn mention_without_candidates_advertises_submit_instead_of_insert() {
     v.handle_crossterm(Event::Paste("draft @missing".into()));
     v.draw().unwrap();
     assert!(v.mention_card_open());
-    assert_no_actions(&v, &["insert", "select", "? Help"]);
+    assert_no_actions(&v, &["insert", "select", "? help"]);
     assert!(action_text(&v, 80).contains("Enter submit"));
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
@@ -214,7 +214,7 @@ fn pending_slash_commands_keep_completion_but_hide_submission() {
     v.set_session_replace_pending(true);
     v.draw().unwrap();
     assert!(v.slash_card_open());
-    assert_no_actions(&v, &["Enter", "submit", "Steer"]);
+    assert_no_actions(&v, &["Enter", "submit", "steer"]);
     assert_eq!(action_text(&v, 80), "↑/↓ select · Tab complete · Esc close");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert_eq!(v.input.buffer(), "/hel");
@@ -229,7 +229,17 @@ fn leased_queue_items_hide_locked_actions_and_reordering() {
     v.queued[0].leased = true;
     focus_queue(&mut v);
     v.overlays.queue.as_mut().unwrap().selected = 0;
-    assert_no_actions(&v, &["reorder", "edit", "delete", "send", "? Help"]);
+    assert_no_actions(
+        &v,
+        &[
+            "reorder",
+            "edit",
+            "delete",
+            "steer",
+            "x interrupt",
+            "? help",
+        ],
+    );
     assert!(action_text(&v, 80).contains("Esc back"));
     for event in [key('e'), key('d'), key('j'), key_code(KeyCode::Enter)] {
         assert!(v.handle_crossterm(event).is_none());
@@ -315,7 +325,7 @@ fn empty_picker_and_copy_lists_do_not_advertise_actions() {
         assert_no_actions(
             &v,
             &[
-                "Enter", "apply", "review", "copy", "save", "select", "? Help",
+                "Enter", "apply", "review", "copy", "save", "select", "? help",
             ],
         );
         if v.modal_is_open() {
@@ -372,7 +382,11 @@ fn mode_pickers_advertise_navigation_select_and_close() {
         None,
         false,
     ));
-    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
+    assert_eq!(
+        action_text(&v, 80),
+        "↑/↓ select · Space remember · Enter confirm · Esc cancel"
+    );
+    assert_eq!(action_text(&v, 40), "↑/↓ · Space remember · Enter · Esc");
     v.overlays.fork = None;
 }
 
@@ -508,43 +522,43 @@ fn ctrl_b_hint_shows_only_when_can_ctrl_b_background() {
     let mut v = TuiView::headless_for_test(80, 24);
 
     // Idle: no active foreground bash
-    assert_no_actions(&v, &["Ctrl+B Background"]);
+    assert_no_actions(&v, &["Ctrl+B background"]);
 
     // Exactly one active spawned foreground bash
     v.apply_event(&SessionEvent::ForegroundBashSpawned {
         call_id: "c1".into(),
     });
     assert!(
-        action_text(&v, 80).contains("Ctrl+B Background"),
+        action_text(&v, 80).contains("Ctrl+B background"),
         "hint must show when can_ctrl_b_background is true: {}",
         action_text(&v, 80)
     );
 
     // Non-empty draft hides hint
     v.input.set_text("draft");
-    assert_no_actions(&v, &["Ctrl+B Background"]);
+    assert_no_actions(&v, &["Ctrl+B background"]);
     v.clear_input();
-    assert!(action_text(&v, 80).contains("Ctrl+B Background"));
+    assert!(action_text(&v, 80).contains("Ctrl+B background"));
 
     // Scrollback focus hides hint
     v.focus = Focus::Scrollback;
-    assert_no_actions(&v, &["Ctrl+B Background"]);
+    assert_no_actions(&v, &["Ctrl+B background"]);
     v.focus = Focus::Input;
-    assert!(action_text(&v, 80).contains("Ctrl+B Background"));
+    assert!(action_text(&v, 80).contains("Ctrl+B background"));
 
     // Modal open hides hint
     let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
         tasks: Vec::new(),
     }));
-    assert_no_actions(&v, &["Ctrl+B Background"]);
+    assert_no_actions(&v, &["Ctrl+B background"]);
     v.close_modal();
-    assert!(action_text(&v, 80).contains("Ctrl+B Background"));
+    assert!(action_text(&v, 80).contains("Ctrl+B background"));
 
     // Foreground cleared hides hint
     v.apply_event(&SessionEvent::ForegroundBashCleared {
         call_id: "c1".into(),
     });
-    assert_no_actions(&v, &["Ctrl+B Background"]);
+    assert_no_actions(&v, &["Ctrl+B background"]);
 }
 
 #[test]

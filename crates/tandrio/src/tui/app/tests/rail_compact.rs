@@ -767,7 +767,10 @@ fn rail_compact_mouse_cancel_events_before_and_after_redraw_never_restore_intent
                 }
                 "card" => {
                     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-                        lines: vec![("fixture".into(), "value".into())],
+                        lines: vec![(
+                            crate::ui::StatusKey::Notification("fixture".into()),
+                            "value".into(),
+                        )],
                     }));
                 }
                 "delete" => {
@@ -1005,7 +1008,12 @@ fn rail_compact_mouse_wheel_overlay_ownership_and_restoration() {
             "card" => {
                 v.overlay(OverlayCommand::Open(OverlayOpen::Status {
                     lines: (0..80)
-                        .map(|i| (format!("line {i}"), "value".into()))
+                        .map(|i| {
+                            (
+                                crate::ui::StatusKey::Notification(format!("line {i}")),
+                                "value".into(),
+                            )
+                        })
                         .collect(),
                 }));
             }

@@ -1346,6 +1346,69 @@ fn approval_boundary_preserves_settings_search_without_authorizing() {
 }
 
 #[test]
+fn approval_boundary_preserves_startup_model_search() {
+    use crate::settings_menu::SettingChoice;
+    let mut v = TuiView::headless_for_test(92, 26);
+    let mut snapshot = sample_snapshot();
+    snapshot.startup_choices.push("key-model".into());
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }));
+    type_chars(&mut v, "/startup");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    type_chars(&mut v, "ke");
+    v.set_permission_ask(Some(("bash", "git status")));
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Tab review approval · Search key"));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(
+        v.handle_crossterm(key('n')),
+        Some(InputEvent::Line("n".into()))
+    );
+    v.permission_resolved(false);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Search: key"));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::SelectSetting(SettingChoice::StartupModel(
+            "key-model".into()
+        )))
+    );
+}
+
+#[test]
+fn approval_boundary_preserves_threshold_input() {
+    use crate::settings_menu::SettingChoice;
+    let mut v = TuiView::headless_for_test(92, 26);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    type_chars(&mut v, "/threshold");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    type_chars(&mut v, "83");
+    v.set_permission_ask(Some(("bash", "git status")));
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Backspace)), None);
+    assert_eq!(v.handle_crossterm(Event::Paste("1".into())), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Tab review approval · Threshold 81"));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(
+        v.handle_crossterm(key('n')),
+        Some(InputEvent::Line("n".into()))
+    );
+    v.permission_resolved(false);
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::SelectSetting(SettingChoice::Threshold(81)))
+    );
+}
+
+#[test]
 fn approval_boundary_blocks_shortcuts_when_only_diagnostics_fit() {
     for (width, height, expand) in [(56, 15, false), (80, 17, true)] {
         let mut v = TuiView::headless_for_test(width, height);
@@ -2174,9 +2237,9 @@ fn footer_prefixes_provider_only_when_several_fit() {
     assert!(status
         .trim_start()
         .starts_with("(xisoft) instruct_model · high"));
-    assert_eq!(action.trim(), "? Help");
-    assert!(!action.contains("↵ Send"));
-    assert!(!action.contains("⇧↵ New line"));
+    assert_eq!(action.trim(), "? help");
+    assert!(!action.contains("Enter send"));
+    assert!(!action.contains("Shift+Enter new line"));
 
     let mut narrow = TuiView::headless_for_test(32, 24);
     narrow.set_model_footer("instruct_model", "xisoft", 2, None);
