@@ -12,7 +12,14 @@
 
 </div>
 
-Tandrio reads files, edits them, and runs commands in your git checkout. Run `tandrio` for a fullscreen terminal UI, or `tandrio -p "..."` for a headless one-shot (scripts and CI). It supports Chat Completions, Responses, and Messages endpoints (including local models), MCP, skills, subagents, and the Agent Client Protocol (ACP) for editors such as Zed.
+Tandrio is a terminal-first Rust coding agent for local repositories. It helps
+you inspect, edit, and run code in a workspace. Use the interactive TUI for
+guided development, `tandrio -p "..."` for scripts and CI, or ACP to connect
+the agent to an editor client such as Zed.
+
+Tandrio supports Chat Completions, Responses, and Messages endpoints,
+including local models. MCP servers, skills, subagents, session resume, and
+rewind are built in.
 
 [Why Tandrio?](#why-tandrio) ·
 [Install](#install) ·
@@ -26,15 +33,14 @@ Tandrio reads files, edits them, and runs commands in your git checkout. Run `ta
 
 ## Why Tandrio?
 
-Most coding agents ship the same feature list. The difference is how the agent loop behaves once it is running. Tandrio focuses on that.
+Tandrio is designed around bounded tool execution, current-file checks, and
+recoverable sessions.
 
-- **It does not spin forever.** After 8 identical tool calls in a row, the harness tells the model it is stuck. At 16 it halts the turn (4 for no-op commands). You don't need a turn limit to stay safe.
-- **No edits from memory.** `edit_file` refuses files the model has not read, or that changed since it read them (including your own edits in another window). Overwriting a file requires reading all of it first. This read evidence survives resume and compaction.
-- **Tools start while the model is still streaming.** Built-in read calls (`read_file`, `grep`, `list_dir`) start as soon as their arguments are complete, before the reply finishes. Once any other call appears, it and everything after it wait for the full reply, so ordering is preserved. If the sample is retried, the early work is thrown away. Reads in a batch run in parallel. Writes to the same path, and `bash`, run serially.
-- **Long sessions stay coherent.** Compaction keeps the latest request, about 16k tokens of recent work, `AGENTS.md`, running background tasks, and recently touched files. It never splits a tool call from its result. If compaction cannot shrink the context, auto-compaction turns itself off instead of looping. `/rewind` still reaches turns from before compaction.
-- **Safe retries and recovery.** Requests are retried only before any output arrives, so you never get duplicated or half-written replies. Dangling tool calls are repaired on load. Rewind is journaled.
-- **Steer without stopping.** While a turn runs, you can queue the next message or inject guidance at the next safe point, without cancelling the work in progress.
-- **Safe defaults.** The workspace write boundary holds even under `--bypass`. `.env`, keys, and `.ssh` are denied to file tools by default. MCP servers come only from your personal config, never a repo's `.mcp.json`, and they do not inherit your model API key. Loading a skill only reads its `SKILL.md`. It never runs scripts, and frontmatter such as `allowed-tools` or `hooks` grants nothing.
+- **Keep edits current.** `edit_file` does not require a prior read, but it rejects an edit when a file read by the model has changed since the last read or write. `write_file` requires a complete `read_file` result before overwriting an existing file. Read evidence survives resume and compaction.
+- **Stay in control of long turns.** Queue a follow-up, steer the current turn, or interrupt a task without losing the session.
+- **Recover without starting over.** Compaction, rewind, and resume preserve the useful history of long coding tasks while keeping tool calls paired with their results.
+- **Bound the tool loop.** Repeated identical calls and no-op commands trigger a stuck-loop guard. A turn limit is available when you need one.
+- **Run with safe defaults.** The workspace write boundary still applies under `--bypass`. File tools deny `.env`, keys, and `.ssh` by default. MCP servers come from personal configuration and do not inherit the model API key. Loading a skill reads its `SKILL.md` without running scripts.
 
 > [!NOTE]
 > macOS and Linux are supported. Windows is not a first-class target.
