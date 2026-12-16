@@ -12,7 +12,7 @@ impl TuiView {
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
-            || self.overlays.status.is_some()
+            || self.overlays.detail_list.is_some()
             || self.overlays.subagents.is_some()
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
@@ -99,6 +99,14 @@ impl TuiView {
         self.focus == Focus::Input && !self.modal_overlay_open()
     }
 
+    pub(super) fn root_history_notice(&self) -> Option<&crate::ui::HistoryNotice> {
+        if self.active_subagent_view().is_none() {
+            self.history_notice.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn question_help_available(&self) -> bool {
         self.input.is_empty() && !self.modal_overlay_open()
     }
@@ -143,7 +151,8 @@ impl TuiView {
     }
 
     pub(super) fn overlay_page_step(&self) -> i32 {
-        if self.modal_is_open() && (self.overlays.status.is_some() || self.overlays.model.is_some())
+        if self.modal_is_open()
+            && (self.overlays.detail_list.is_some() || self.overlays.model.is_some())
         {
             if let Some(body) = self.overlays.modal_chrome.picker_viewport {
                 return i32::from(body.height.max(1));
@@ -162,7 +171,7 @@ impl TuiView {
     }
 
     pub(super) fn modal_is_open(&self) -> bool {
-        self.overlays.status.is_some()
+        self.overlays.detail_list.is_some()
             || self
                 .overlays
                 .model
@@ -182,7 +191,9 @@ impl TuiView {
         if self.overlays.prompt_history.take().is_some() {
             self.overlays.modal_list = crate::tui::modal_list::ModalListState::new();
         }
-        self.overlays.close(OverlayKind::Status);
+        if let Some(state) = &self.overlays.detail_list {
+            self.overlays.close(state.overlay_kind());
+        }
         self.overlays.close(OverlayKind::Model);
         self.overlays.close(OverlayKind::Help);
         self.overlays.close(OverlayKind::Settings);

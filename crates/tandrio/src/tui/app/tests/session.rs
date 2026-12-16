@@ -1,6 +1,232 @@
 use super::*;
 
 #[test]
+fn consecutive_empty_commands_replace_the_previous_notice() {
+    let mut view = TuiView::headless_for_test(80, 24);
+    for text in [
+        "no rewind points recorded yet",
+        crate::worktree::NO_MANAGED_WORKTREES,
+    ] {
+        view.toast(text, Duration::from_secs(2), ToastKind::Info);
+        assert_eq!(view.toast.as_ref().unwrap().text, text);
+    }
+    assert!(view.transcript.entries().is_empty());
+}
+
+#[test]
+fn session_reset_drops_old_errors_and_recent_notifications() {
+    let mut view = TuiView::headless_for_test(80, 24);
+    view.toast("old error", Duration::from_secs(6), ToastKind::Danger);
+    view.reset_for_session();
+    assert!(view.notifications.is_empty());
+    assert!(view.toast.is_none());
+    view.toast("new session", Duration::from_secs(2), ToastKind::Info);
+    assert_eq!(view.toast.as_ref().unwrap().text, "new session");
+}
+
+fn worktree_row(name: &str) -> crate::ui::WorktreeRow {
+    crate::ui::WorktreeRow {
+        name: name.into(),
+        status: if name == "beta" {
+            crate::ui::WorktreeStatus::Modified
+        } else {
+            crate::ui::WorktreeStatus::Clean
+        },
+        locked: false,
+        sessions: 1,
+        details: format!("path: /tmp/{name}"),
+    }
+}
+
+#[test]
+fn worktree_window_grows_for_details_and_shrinks_on_return() {
+    let mut view = TuiView::headless_for_test(110, 29);
+    let mut row = worktree_row("alpha");
+    row.details = (0..60)
+        .map(|i| format!("detail-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    view.overlay(OverlayCommand::Open(OverlayOpen::Worktrees {
+        lines: vec![row],
+    }));
+    view.draw().unwrap();
+    let popup = view.overlays.modal_chrome.popup_area.unwrap();
+    assert_eq!(popup.height, 6);
+    assert!(buffer_has(&view, "Enter details"));
+    view.handle_crossterm(key_code(KeyCode::Enter));
+    view.handle_crossterm(key_code(KeyCode::End));
+    view.draw().unwrap();
+    assert!(view.overlays.modal_chrome.popup_area.unwrap().height > popup.height);
+    assert!(buffer_has(&view, "detail-59"));
+    view.handle_crossterm(key_code(KeyCode::Esc));
+    view.draw().unwrap();
+    assert_eq!(view.overlays.modal_chrome.popup_area, Some(popup));
+}
+
+#[test]
+fn worktree_browser_lists_and_expands_without_session_notifications() {
+    for width in [42, 90] {
+        let mut v = TuiView::headless_for_test(width, 20);
+        v.toast("unrelated", Duration::from_secs(2), ToastKind::Info);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Worktrees {
+            lines: vec![worktree_row("alpha"), worktree_row("beta")],
+        }));
+        assert!(v.overlay_open(OverlayKind::Worktrees));
+        assert!(!v.overlay_open(OverlayKind::Status));
+        assert_eq!(v.overlays.detail_list.as_ref().unwrap().len(), 2);
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Worktrees"));
+        assert!(buffer_has(&v, "modified"));
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "/tmp/beta"));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.overlay_open(OverlayKind::Worktrees));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(!v.overlay_open(OverlayKind::Worktrees));
+        assert!(v.transcript.entries().is_empty());
+    }
+}
+
+#[test]
+fn task_completion_preserves_streaming_reply() {
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut view = TuiView::headless_for_test(80, 24);
+    view.apply_event(&SessionEvent::TextDelta {
+        text: "hello ".into(),
+    });
+    let mut event = SessionEvent::TaskCompleted {
+        session_id: "dummy".into(),
+        task_id: "id".into(),
+        tool_call_id: None,
+        label: "test".into(),
+        duration_ms: 20,
+        termination: tools::TerminationReason::Exited(0),
+        output_drain_incomplete: false,
+        cleanup_unconfirmed: false,
+        log_availability: tools::LogAvailability::Unavailable,
+        summary: String::new(),
+        correlation: None,
+    };
+    rt.apply_task_event(&event, &mut view);
+    assert!(rt.task_completions.is_some());
+    if let SessionEvent::TaskCompleted {
+        task_id,
+        termination,
+        ..
+    } = &mut event
+    {
+        *task_id = "second".into();
+        *termination = tools::TerminationReason::UserStopped;
+    }
+    rt.apply_task_event(&event, &mut view);
+    assert!(view.toast.as_ref().unwrap().text.contains("stopped"));
+    view.apply_event(&SessionEvent::TextDelta {
+        text: "world".into(),
+    });
+    assert!(matches!(view.transcript.entries(),
+        [crate::tui::TranscriptEntry::Assistant { text, live: true, .. }] if text == "hello world"
+    ));
+}
+
+#[test]
+fn late_worktree_scan_does_not_displace_another_dialog() {
+    let mut view = TuiView::headless_for_test(80, 24);
+    view.overlay(OverlayCommand::Open(OverlayOpen::Status {
+        lines: vec![("session".into(), "one".into())],
+    }));
+    view.overlay(OverlayCommand::Open(OverlayOpen::Worktrees {
+        lines: vec![worktree_row("alpha")],
+    }));
+    assert!(view.overlay_open(OverlayKind::Status));
+    assert!(!view.overlay_open(OverlayKind::Worktrees));
+    assert_eq!(
+        view.overlays
+            .detail_list
+            .as_ref()
+            .unwrap()
+            .entry(0)
+            .unwrap()
+            .1,
+        "one"
+    );
+}
+
+#[test]
+fn late_clipboard_reply_is_isolated_from_new_session() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let old = v.copy_tx.clone();
+    v.copy_in_flight = 1;
+    v.reset_for_session();
+    assert!(old.is_closed());
+    assert_eq!(v.copy_in_flight, 0);
+    assert!(!v.copy_tx.is_closed());
+    assert!(v.notifications.is_empty());
+}
+
+#[test]
+fn worktree_result_waits_for_an_explicit_reopen_after_typing() {
+    let mut view = TuiView::headless_for_test(80, 24);
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let revision = view.worktree_revision();
+    assert!(revision.is_some());
+    view.handle_crossterm(key('a'));
+    rt.present_worktrees(&mut view, revision, vec![worktree_row("first")]);
+    assert!(rt.deferred_worktrees.is_some());
+    assert!(!view.overlay_open(OverlayKind::Worktrees));
+    view.handle_crossterm(key('c'));
+    assert_eq!(view.input_text(), "ac");
+    assert_eq!(view.copy_in_flight, 0);
+    view.clear_input();
+    assert_ne!(view.worktree_revision(), revision);
+    rt.present_worktrees(&mut view, revision, vec![worktree_row("second")]);
+    assert!(!view.overlay_open(OverlayKind::Worktrees));
+    view.focus = Focus::Scrollback;
+    assert!(view.worktree_revision().is_none());
+}
+
+#[test]
+fn background_completions_do_not_hide_user_actions_and_expired_batches_split() {
+    let mut view = TuiView::headless_for_test(80, 24);
+    let mut rt = crate::session_ui_tests::test_runtime();
+    view.toast(
+        "rewound · reattach images",
+        Duration::from_secs(2),
+        ToastKind::Info,
+    );
+    let event = |id: &str| SessionEvent::TaskCompleted {
+        session_id: "dummy".into(),
+        task_id: id.into(),
+        tool_call_id: None,
+        label: id.into(),
+        duration_ms: 7,
+        termination: tools::TerminationReason::Exited(0),
+        output_drain_incomplete: false,
+        cleanup_unconfirmed: false,
+        log_availability: tools::LogAvailability::Available,
+        summary: String::new(),
+        correlation: None,
+    };
+    rt.apply_task_event(&event("first"), &mut view);
+    rt.apply_task_event(&event("second"), &mut view);
+    rt.task_completions.as_mut().unwrap().deadline = tokio::time::Instant::now();
+    rt.apply_task_event(&event("third"), &mut view);
+    assert_eq!(
+        view.toast.as_ref().unwrap().text,
+        "rewound · reattach images"
+    );
+    assert_eq!(
+        view.notifications.back().unwrap().0,
+        "2 tasks completed · /tasks"
+    );
+    assert_eq!(
+        rt.task_completions.unwrap().message(),
+        "Task completed · third"
+    );
+}
+
+#[test]
 fn tty_gate() {
     assert!(can_start_interactive_tui(true, true));
     assert!(!can_start_interactive_tui(true, false));
@@ -1280,15 +1506,10 @@ fn rewind_with_background_task_warns_user_without_blocking_confirm_and_shows_rep
         ..Default::default()
     };
     crate::session_ui::show_rewind_report(&mut v2, &report);
-    let entries = v2.transcript.entries();
-    assert!(
-        entries.iter().any(|e| match e {
-            crate::tui::TranscriptEntry::System { text, .. } => {
-                text.contains("files modified by background tasks are not rolled back")
-            }
-            _ => false,
-        }),
-        "show_rewind_report must emit background task taint advisory, got: {entries:?}"
+    assert!(v2.transcript.entries().is_empty());
+    assert_eq!(
+        v2.toast.as_ref().unwrap().text,
+        "rewound · background task files kept"
     );
 }
 
@@ -1304,17 +1525,21 @@ fn rewind_with_subagent_taint_shows_report_advisory() {
         ..Default::default()
     };
     crate::session_ui::show_rewind_report(&mut v, &report);
-    let entries = v.transcript.entries();
-    assert!(
-        entries.iter().any(|e| match e {
-            crate::tui::TranscriptEntry::System { text, .. } => {
-                text.contains(
-                    "subagent records and files modified by subagents are not rolled back",
-                )
-            }
-            _ => false,
-        }),
-        "show_rewind_report must emit subagent taint advisory, got: {entries:?}"
+    assert!(v.transcript.entries().is_empty());
+    assert_eq!(
+        v.toast.as_ref().unwrap().text,
+        "rewound · subagent files and records kept"
+    );
+    let mut report = report;
+    report.had_images = true;
+    report
+        .taints
+        .push(chat::rewind::CheckpointTaint::BackgroundTask);
+    crate::session_ui::show_rewind_report(&mut v, &report);
+    assert!(v.transcript.entries().is_empty());
+    assert_eq!(
+        v.toast.as_ref().unwrap().text,
+        "rewound · reattach images · task files, subagent files and records kept"
     );
 }
 

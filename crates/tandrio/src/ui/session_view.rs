@@ -10,6 +10,11 @@ use crate::ui::{
     Submission, SystemKind, ToastKind, UiOperation,
 };
 
+pub enum HistoryNotice {
+    Refreshing,
+    Outdated(String),
+}
+
 /// Availability of complete, own-session background task metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailTaskLoadState {
@@ -186,6 +191,7 @@ pub trait SessionView: Send {
     fn foreground_bash_cleared(&mut self, call_id: &str) {
         let _ = call_id;
     }
+    fn set_history_notice(&mut self, _notice: Option<HistoryNotice>) {}
     fn reset_for_session(&mut self) {}
     fn reset_usage(&mut self);
     fn frame_interval(&self) -> Duration {
@@ -247,6 +253,13 @@ pub trait SessionView: Send {
         let _ = store;
     }
     fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind);
+    fn background_notice(&mut self, text: &str) {
+        self.toast(text, Duration::from_secs(2), ToastKind::Info);
+    }
+    /// None when showing an async list would steal focus.
+    fn worktree_revision(&self) -> Option<u64> {
+        Some(0)
+    }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
         let _ = entries;
     }

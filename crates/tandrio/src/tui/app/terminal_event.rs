@@ -277,7 +277,7 @@ impl TuiView {
                 self.cancel_esc_arm();
                 self.close_modal();
                 self.overlays.copy = None;
-                self.overlays.status = None;
+                self.overlays.detail_list = None;
                 self.overlays.subagents = None;
                 self.overlays.model = None;
                 self.overlays.effort = None;
@@ -409,7 +409,7 @@ impl TuiView {
                     || self.overlays.rewind.is_some()
                     || self.overlays.resume.is_some()
                     || self.overlays.copy.is_some()
-                    || self.overlays.status.is_some()
+                    || self.overlays.detail_list.is_some()
                     || self.overlays.subagents.is_some()
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()

@@ -47,7 +47,7 @@ async fn transient_command_validation_and_empty_results_use_the_view_channel() {
             ("/skill", crate::input::SKILL_GONE, ToastKind::Info),
             (
                 "/rewind",
-                "no rewind points recorded yet",
+                "rewind history is unavailable: session actor closed",
                 ToastKind::Danger,
             ),
             ("/rename New title", "rename failed:", ToastKind::Danger),
@@ -58,6 +58,26 @@ async fn transient_command_validation_and_empty_results_use_the_view_channel() {
             rt.handle_line(command.into(), &mut view).await;
             assert_notice(&view, hosted, prefix, kind);
         }
+    }
+}
+
+#[tokio::test]
+async fn empty_rewind_history_is_distinct_from_a_failed_read() {
+    for hosted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = test_runtime();
+        rt.handle = spawn_idle_handle_at(dir.path().join("session.jsonl"));
+        let mut view = RecordingView::new();
+        view.hosted = hosted;
+        rt.handle_line("/rewind".into(), &mut view).await;
+        assert_notice(
+            &view,
+            hosted,
+            "no rewind points recorded yet",
+            ToastKind::Info,
+        );
+        assert!(rt.pending_rewind.is_none());
+        rt.handle.send(SessionCommand::Shutdown);
     }
 }
 
@@ -506,7 +526,7 @@ async fn audit_fixes_redundant_session_selections_and_rewind_cancel_keep_text() 
         }
         let mut rt = test_runtime();
         let (_tx, rx) = oneshot::channel();
-        rt.rewind_rx = Some(rx);
+        rt.rewind_rx = Some(crate::session_ui::RewindOperation::Applying(rx));
         let mut view = RecordingView::new();
         view.hosted = hosted;
         rt.dispatch_input(

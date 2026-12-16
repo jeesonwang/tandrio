@@ -33,7 +33,7 @@ use super::overlay_build::{
     start_model_switch, start_resources_reload, start_skills_reload, sync_skills_cache_and_view,
     try_invoke_skill, unknown_skill_parts,
 };
-use super::runtime::{publish_model_footer, SessionRuntime};
+use super::runtime::{publish_model_footer, SessionRuntime, WorktreeOutput};
 use super::session_ops::{
     cancellable_busy, delete_pending, dismiss_delete_overlay, handle_exit_with_warnings,
     has_active_background_tasks, reject_compact_message, reject_fork_message,
@@ -198,6 +198,69 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
         == OverlayAck::Unhosted
     {
         view.system("settings require a TUI", SystemKind::Info);
+    }
+}
+
+fn run_worktree_action(
+    tandrio_dir: &Path,
+    action: WorktreeSlashAction,
+    interactive: bool,
+    revision: Option<u64>,
+) -> Result<WorktreeOutput, String> {
+    use crate::worktree;
+    match action {
+        WorktreeSlashAction::List => {
+            let entries = worktree::list_managed_worktrees(tandrio_dir)?;
+            if entries.is_empty() {
+                return Ok(WorktreeOutput::Empty);
+            }
+            if !interactive {
+                return Ok(WorktreeOutput::Report(worktree::format_worktree_list(
+                    &entries,
+                )));
+            }
+            let rows = entries
+                .into_iter()
+                .map(|entry| {
+                    let details = worktree::format_worktree_list(std::slice::from_ref(&entry));
+                    use crate::ui::{WorktreeRow, WorktreeStatus};
+                    let (status, locked) = match entry.status {
+                        worktree::WorktreeVerifyStatus::Verified { dirty, locked, .. } => (
+                            if dirty {
+                                WorktreeStatus::Modified
+                            } else {
+                                WorktreeStatus::Clean
+                            },
+                            locked.is_some(),
+                        ),
+                        worktree::WorktreeVerifyStatus::Unverifiable { .. } => {
+                            (WorktreeStatus::Unverifiable, false)
+                        }
+                    };
+                    WorktreeRow {
+                        name: entry.id,
+                        status,
+                        locked,
+                        sessions: entry.owner_session_ids.len(),
+                        details,
+                    }
+                })
+                .collect();
+            Ok(WorktreeOutput::List {
+                revision,
+                lines: rows,
+            })
+        }
+        WorktreeSlashAction::Prune { dry_run } => {
+            let report = worktree::prune_managed_worktrees(tandrio_dir, dry_run)?;
+            if report.is_empty() {
+                Ok(WorktreeOutput::Empty)
+            } else {
+                Ok(WorktreeOutput::Report(worktree::format_prune_report(
+                    &report,
+                )))
+            }
+        }
     }
 }
 
@@ -754,6 +817,30 @@ impl SessionRuntime {
             None => line,
         };
 
+        if text.trim() == "/rewind retry" {
+            if self.rewind_rx.is_some()
+                || self.queue.busy()
+                || self.compact_rx.is_some()
+                || self.pending_model_switch.is_some()
+                || self.reload_rx.is_some()
+            {
+                session_operation_error(
+                    view,
+                    "Wait for the current operation before refreshing history",
+                );
+            } else if !self.stale_history {
+                ephemeral_info(view, "History is up to date", ToastKind::Info);
+            } else {
+                view.set_history_notice(Some(crate::ui::HistoryNotice::Refreshing));
+                self.rewind_rx = Some(super::runtime::RewindOperation::refresh(
+                    &self.handle,
+                    None,
+                    false,
+                ));
+            }
+            return None;
+        }
+
         if let Some(cmd) = parse_tui_changes_command(&text) {
             match cmd {
                 TuiChangesCommand::Open => open_changes_overlay_or_text(&self.handle, view),
@@ -984,10 +1071,19 @@ impl SessionRuntime {
                     session_operation_error(view, reject_rewind_message(self.rewind_rx.is_some()));
                     return None;
                 }
-                let items = self.handle.rewind_history().await.unwrap_or_default();
+                let items = match self.handle.rewind_history().await {
+                    Ok(items) => items,
+                    Err(err) => {
+                        session_operation_error(
+                            view,
+                            &format!("rewind history is unavailable: {err}"),
+                        );
+                        return None;
+                    }
+                };
                 let picks = rewind_picks_from_items(&items);
                 if picks.is_empty() {
-                    session_operation_error(view, "no rewind points recorded yet");
+                    ephemeral_info(view, "no rewind points recorded yet", ToastKind::Info);
                     return None;
                 }
                 let last = picks.last().expect("non-empty rewind picks").prompt_index;
@@ -1088,25 +1184,28 @@ impl SessionRuntime {
                         return None;
                     }
                 };
+                let revision = view.worktree_revision();
+                let interactive = view.hosts_overlays();
+                if let Some(saved) = self.deferred_worktrees.take() {
+                    if matches!(action, WorktreeSlashAction::List)
+                        && revision.is_some()
+                        && interactive
+                        && saved.at.elapsed() < std::time::Duration::from_secs(30)
+                    {
+                        view.overlay(OverlayCommand::Open(OverlayOpen::Worktrees {
+                            lines: saved.lines,
+                        }));
+                        return None;
+                    }
+                }
                 let (tx, rx) = oneshot::channel();
                 tokio::task::spawn_blocking(move || {
-                    let result = match action {
-                        WorktreeSlashAction::List => {
-                            crate::worktree::list_managed_worktrees(&tandrio_dir).map(|entries| {
-                                (!entries.is_empty())
-                                    .then(|| crate::worktree::format_worktree_list(&entries))
-                            })
-                        }
-                        WorktreeSlashAction::Prune { dry_run } => {
-                            crate::worktree::prune_managed_worktrees(&tandrio_dir, dry_run).map(
-                                |report| {
-                                    (!report.is_empty())
-                                        .then(|| crate::worktree::format_prune_report(&report))
-                                },
-                            )
-                        }
-                    };
-                    let _ = tx.send(result);
+                    let _ = tx.send(run_worktree_action(
+                        &tandrio_dir,
+                        action,
+                        interactive,
+                        revision,
+                    ));
                 });
                 self.worktree_rx = Some(rx);
             }
@@ -1316,6 +1415,7 @@ impl SessionRuntime {
                 show_settings(self, view);
             }
             ParsedInput::Slash(SlashCommand::Tasks) => {
+                self.task_refresh_error = None;
                 open_tasks_overlay(&self.handle, view).await;
             }
             ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {

@@ -105,7 +105,7 @@ impl ResumeState {
                 return Some("Scanning sessions…");
             }
             return Some(match self.page {
-                ResumePage::Sessions => "No sessions",
+                ResumePage::Sessions => "No other sessions",
                 ResumePage::Headless => "No headless sessions",
             });
         }
@@ -1046,7 +1046,7 @@ fn render_status_modal(
         body.y += 1;
         body.height -= 1;
     }
-    let heading = state.status_label().unwrap_or("No sessions");
+    let heading = state.status_label().unwrap_or("No other sessions");
     let detail = if state.scanning {
         "Reading saved sessions in this folder.".to_owned()
     } else if state.unreadable > 0 {

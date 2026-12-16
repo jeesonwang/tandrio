@@ -168,6 +168,12 @@ impl TuiView {
         if !self.subagent_view_stack.is_empty() {
             return self.submit_subagent_composer();
         }
+        if matches!(
+            self.root_history_notice(),
+            Some(crate::ui::HistoryNotice::Refreshing)
+        ) {
+            return None;
+        }
         if self.input.buffer().trim().is_empty()
             && self.input.image_spans().is_empty()
             && !self.input.has_pending_continuation()

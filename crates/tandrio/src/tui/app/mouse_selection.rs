@@ -71,7 +71,7 @@ impl TuiView {
             || self.overlays.settings.is_some()
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
-            || self.overlays.status.is_some()
+            || self.overlays.detail_list.is_some()
             || self.overlays.subagents.is_some()
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()

@@ -172,6 +172,9 @@ fn handle_guidance_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> 
 }
 
 pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> {
+    if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+        view.clear_permission_shortcut_hint();
+    }
     if view
         .permission
         .as_ref()
@@ -605,6 +608,7 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
 }
 
 pub(crate) fn clear_state(view: &mut TuiView) {
+    view.clear_permission_shortcut_hint();
     view.geometry.card_layout = None;
     view.permission_frame_drawn = false;
     view.permission = None;

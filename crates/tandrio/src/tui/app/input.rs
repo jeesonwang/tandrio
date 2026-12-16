@@ -204,7 +204,7 @@ impl TuiView {
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
-            || self.overlays.status.is_some()
+            || self.overlays.detail_list.is_some()
             || self.overlays.subagents.is_some()
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
@@ -336,6 +336,15 @@ impl TuiView {
         }
         if key.code == KeyCode::Esc && key.modifiers.is_empty() && self.dismiss_completion() {
             return None;
+        }
+        if key.code == KeyCode::F(5)
+            && key.modifiers.is_empty()
+            && matches!(
+                self.root_history_notice(),
+                Some(crate::ui::HistoryNotice::Outdated(_))
+            )
+        {
+            return Some(InputEvent::Line("/rewind retry".to_owned()));
         }
         if self.handle_subagent_view_key(&key) {
             return None;
@@ -496,7 +505,7 @@ impl TuiView {
         self.overlays.help = None;
         self.overlays.prompt_history = None;
         self.overlays.copy = None;
-        self.overlays.status = None;
+        self.overlays.detail_list = None;
         self.overlays.subagents = None;
         self.overlays.close(OverlayKind::Agents);
         self.overlays.model = None;

@@ -10,6 +10,7 @@ pub(crate) use cow::WorktreeSetupReport;
 pub(crate) const NO_MANAGED_WORKTREES: &str = "No managed worktrees found.";
 pub(crate) use manage::{
     format_prune_report, format_worktree_list, list_managed_worktrees, prune_managed_worktrees,
+    WorktreeVerifyStatus,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

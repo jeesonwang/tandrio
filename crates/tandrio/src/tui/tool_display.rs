@@ -6,6 +6,16 @@ use super::markdown::MdSpan;
 use super::text_selection::SelectionJoiner;
 use super::tool_renderers;
 
+/// UUIDv7 tasks started together share their leading timestamp.
+pub(super) fn task_label(id: &str) -> String {
+    if let Some(uuid) = id.strip_prefix("b-") {
+        if uuid.len() == 36 && uuid::Uuid::try_parse(uuid).is_ok() {
+            return format!("b-…{}", &uuid[28..]);
+        }
+    }
+    id.to_owned()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolProfile {
     Execute,

@@ -304,7 +304,7 @@ impl TuiView {
         self.overlays.prompt_history = None;
         self.overlays.settings = None;
         self.overlays.copy = None;
-        self.overlays.status = None;
+        self.overlays.detail_list = None;
         self.overlays.subagents = None;
         self.overlays.close(OverlayKind::Agents);
         self.overlays.close(OverlayKind::Changes);
@@ -949,7 +949,27 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_history_notice(&mut self, notice: Option<crate::ui::HistoryNotice>) {
+        if let Some(crate::ui::HistoryNotice::Outdated(message)) = &self.history_notice {
+            if self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == *message)
+            {
+                self.toast = None;
+            }
+        }
+        self.history_notice = notice;
+        self.dirty = true;
+    }
+
     fn reset_for_session(&mut self) {
+        self.history_notice = None;
+        // A fresh result channel isolates late clipboard completions from older sessions.
+        (self.copy_tx, self.copy_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.copy_in_flight = 0;
+        self.toast = None;
+        self.notifications.clear();
         self.cancel_rail_control_arm();
         self.input.clear_last_kill();
         if self.overlays.prompt_history.is_some() {
@@ -1184,6 +1204,23 @@ impl SessionView for TuiView {
 
     fn set_prompt_history_directory(&mut self, directory: Option<&Path>) {
         self.prompt_history_directory = directory.map(Path::to_owned);
+    }
+
+    fn worktree_revision(&self) -> Option<u64> {
+        (self.focus == Focus::Input
+            && self.input.is_empty()
+            && self.input.image_spans().is_empty()
+            && !self.input.has_pending_continuation()
+            && self.editing_queue.is_none()
+            && !self.replace_pending
+            && !self.card_slot_occupied()
+            && !self.overlays.queue_focused()
+            && self.subagent_view_stack.is_empty())
+        .then_some(self.active_draft_generation)
+    }
+
+    fn background_notice(&mut self, text: &str) {
+        self.show_background_notice(text);
     }
 
     fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {

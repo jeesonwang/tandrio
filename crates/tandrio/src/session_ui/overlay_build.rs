@@ -351,7 +351,13 @@ pub fn rewind_picks_from_items(items: &[ConversationItem]) -> Vec<RewindPick> {
 }
 
 pub(crate) async fn handle_copy_command(handle: &SessionHandle, view: &mut dyn SessionView) {
-    let items = handle.items().await.unwrap_or_default();
+    let items = match handle.items().await {
+        Ok(items) => items,
+        Err(err) => {
+            session_operation_error(view, &format!("cannot load replies: {err}"));
+            return;
+        }
+    };
     show_copy_overlay(view, copy_overlay_from_items(&items).unwrap_or_default());
 }
 
@@ -372,19 +378,34 @@ pub(crate) async fn handle_subagent_copy_command(
     last_only: bool,
     view: &mut dyn SessionView,
 ) {
-    let target = if session_id.is_empty() {
-        Some(agent_path.to_string())
-    } else {
-        handle.agent_snapshots().await.ok().and_then(|rows| {
-            rows.into_iter()
+    let result = async {
+        let target = if session_id.is_empty() {
+            agent_path.to_owned()
+        } else {
+            handle
+                .agent_snapshots()
+                .await
+                .map_err(|err| err.to_string())?
+                .into_iter()
                 .find(|row| row.session_id == session_id)
                 .map(|row| row.canonical_path)
-        })
+                .ok_or("subagent no longer available")?
+        };
+        handle
+            .agent_control()
+            .ok_or("subagents unavailable")?
+            .read_transcript(&target)
+            .map_err(|err| err.to_string())
+    }
+    .await;
+    let items = match result {
+        Ok(items) => items,
+        Err(err) => {
+            session_operation_error(view, &format!("cannot load subagent replies: {err}"));
+            return;
+        }
     };
-    let mut replies = target
-        .and_then(|path| handle.agent_control()?.read_transcript(&path).ok())
-        .and_then(|items| copy_overlay_from_items(&items))
-        .unwrap_or_default();
+    let mut replies = copy_overlay_from_items(&items).unwrap_or_default();
     if last_only {
         replies.truncate(1);
     }
@@ -881,7 +902,7 @@ pub(crate) async fn handle_model_command(
     id: Option<String>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     config_path: Option<&Path>,
@@ -931,7 +952,7 @@ pub(crate) async fn start_model_switch(
     pending_model_switch: &Option<PendingModelSwitch>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     config_path: Option<&Path>,
@@ -1041,7 +1062,7 @@ fn start_model_switch_id(
     pending_model_switch: &Option<PendingModelSwitch>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     catalog: &ProviderCatalog,
@@ -1540,8 +1561,16 @@ pub(crate) async fn handle_rename_command(
         return;
     }
     let Some(title) = title.filter(|title| !title.is_empty()) else {
-        let items = handle.items().await.unwrap_or_default();
-        let title = rename_overlay_from(&handle.session_path(), &items);
+        let title = match handle.items().await {
+            Ok(items) => rename_overlay_from(&handle.session_path(), &items),
+            Err(err) => match chat::session_picker_title(&handle.session_path()) {
+                Some(title) => title,
+                None => {
+                    session_operation_error(view, &format!("cannot load session title: {err}"));
+                    return;
+                }
+            },
+        };
         if view.overlay(OverlayCommand::Open(OverlayOpen::Rename {
             initial: title.clone(),
         })) == OverlayAck::Unhosted
@@ -1628,7 +1657,24 @@ pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindRepo
         } else {
             "rewound"
         };
-        ephemeral_info(view, notice, ToastKind::Info);
+        let mut notice = notice.to_string();
+        if view.hosts_overlays() {
+            let tasks = report
+                .taints
+                .iter()
+                .any(|t| matches!(t, chat::rewind::CheckpointTaint::BackgroundTask));
+            let agents = report
+                .taints
+                .iter()
+                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. }));
+            notice.push_str(match (tasks, agents) {
+                (true, true) => " · task files, subagent files and records kept",
+                (false, true) => " · subagent files and records kept",
+                (true, false) => " · background task files kept",
+                _ => "",
+            });
+        }
+        ephemeral_info(view, &notice, ToastKind::Info);
     } else if !report.message.is_empty() {
         session_operation_error(view, &report.message);
     }
@@ -1658,6 +1704,9 @@ pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindRepo
             "recovered an incomplete rewind transaction",
             SystemKind::Info,
         );
+    }
+    if view.hosts_overlays() && report.message == "rewound" {
+        return;
     }
     if report
         .taints
@@ -2101,7 +2150,7 @@ pub(crate) fn start_mcp_reconnect(
     handle: &SessionHandle,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     pending_model_switch: &Option<PendingModelSwitch>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
@@ -2173,7 +2222,7 @@ pub(crate) fn start_resources_reload(
     handle: &SessionHandle,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     pending_model_switch: &Option<PendingModelSwitch>,
     mcp_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
@@ -2201,7 +2250,7 @@ pub(crate) fn start_skills_reload(
     handle: &SessionHandle,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     pending_model_switch: &Option<PendingModelSwitch>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
@@ -2227,7 +2276,7 @@ pub(crate) fn try_invoke_skill(
     queue: &mut PromptQueueView,
     echoed: &mut HashSet<String>,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     pending_model_switch: &Option<PendingModelSwitch>,
     skills_cache: &[SkillInfo],
     view: &mut dyn SessionView,
@@ -2273,7 +2322,7 @@ pub(crate) struct SkillToggleContext<'a> {
     pub handle: &'a SessionHandle,
     pub queue: &'a PromptQueueView,
     pub compact_rx: &'a Option<oneshot::Receiver<Result<bool, String>>>,
-    pub rewind_rx: &'a Option<oneshot::Receiver<RewindReport>>,
+    pub rewind_rx: &'a Option<crate::session_ui::runtime::RewindOperation>,
     pub pending_model_switch: &'a Option<PendingModelSwitch>,
     pub skills_rx: &'a Option<oneshot::Receiver<Result<(), String>>>,
     pub reload_rx: &'a Option<oneshot::Receiver<Result<String, String>>>,

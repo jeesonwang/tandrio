@@ -83,7 +83,8 @@ pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;
 #[cfg(test)]
 pub(crate) use runtime::{
-    AfterCancel, CancelWait, ResumeScanTestHooks, ResumeScanWorker, SessionRuntime, StatusSnapshot,
+    AfterCancel, CancelWait, ResumeScanTestHooks, ResumeScanWorker, RewindOperation,
+    SessionRuntime, StatusSnapshot,
 };
 #[cfg(test)]
 pub(crate) use session_ops::{
@@ -115,6 +116,8 @@ pub(crate) trait TerminalEvents {
     fn edit_before_approval(&mut self, _event: &crossterm::event::Event, _active: uuid::Uuid) {}
 
     fn clear_stale_left_release(&mut self) {}
+
+    fn permission_shortcut_blocked(&mut self, _prompt_id: uuid::Uuid) {}
 }
 
 impl TerminalEvents for NullView {}
@@ -139,6 +142,10 @@ impl TerminalEvents for TuiView {
             self.edit_behind_permission(event);
             self.draw_if_dirty();
         }
+    }
+
+    fn permission_shortcut_blocked(&mut self, prompt_id: uuid::Uuid) {
+        self.show_permission_shortcut_hint(prompt_id);
     }
 
     fn clear_stale_left_release(&mut self) {
@@ -3196,7 +3203,7 @@ id = "gpt-5-mini"
     fn session_busy_includes_in_flight_compact() {
         let queue = PromptQueueView::default();
         let idle_compact: Option<oneshot::Receiver<Result<bool, String>>> = None;
-        let idle_rewind: Option<oneshot::Receiver<RewindReport>> = None;
+        let idle_rewind: Option<crate::session_ui::runtime::RewindOperation> = None;
         assert!(!session_busy(&queue, &idle_compact, &idle_rewind, &None));
 
         let (_tx, rx) = oneshot::channel();
@@ -3292,7 +3299,12 @@ id = "gpt-5-mini"
         let queue = PromptQueueView::default();
         let idle_compact: Option<oneshot::Receiver<Result<bool, String>>> = None;
         let (_tx, rx) = oneshot::channel::<RewindReport>();
-        assert!(session_busy(&queue, &idle_compact, &Some(rx), &None));
+        assert!(session_busy(
+            &queue,
+            &idle_compact,
+            &Some(RewindOperation::Applying(rx)),
+            &None
+        ));
     }
 
     fn unused_sampler_config() -> SamplerConfig {
@@ -4094,12 +4106,14 @@ models = [{ id = "a-model" }]
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
+        stale_history: false,
         mcp_rx: None,
         mcp_cache: Vec::new(),
         skills_rx: None,
         skill_toggle_rx: None,
         skills_cache,
         reload_rx: None,
+        deferred_worktrees: None,
         worktree_rx: None,
         delete_rx: None,
         pending_model_switch: None,
@@ -4132,6 +4146,8 @@ models = [{ id = "a-model" }]
         echoed: std::collections::HashSet::new(),
         shown_config_warnings: std::collections::HashSet::new(),
         reported_completed_tasks: std::collections::HashSet::new(),
+        task_refresh_error: None,
+        task_completions: None,
         startup_model: "a-model".into(),
         startup_choices: vec!["a-model".into()],
         startup_writes: Vec::new(),

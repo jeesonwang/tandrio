@@ -121,6 +121,7 @@ pub struct ModalWindowConfig<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct ModalWindowState {
     pub available_area: Option<Rect>,
+    pub composer_area: Rect,
     pub popup_area: Option<Rect>,
     pub close_button_rect: Option<Rect>,
     pub search_bar_rect: Option<Rect>,
@@ -443,7 +444,7 @@ pub fn render_modal_window(
         state.close_button_rect = None;
         state.search_bar_rect = None;
         state.resume_tab_rects = None;
-        clear_overlay_area(buf, area);
+        clear_overlay_area(buf, area.union(state.composer_area));
         Block::default()
             .style(
                 Style::default()
@@ -467,7 +468,12 @@ pub fn render_modal_window(
     state.popup_area = Some(modal_area);
     // Keep complete context rows above/below the dialog. Clear both gutters
     // alongside it so fragments of the composer or a wide glyph cannot leak.
-    let band = Rect::new(area.x, modal_area.y, area.width, modal_area.height);
+    let mut band = Rect::new(area.x, modal_area.y, area.width, modal_area.height);
+    // A partially covered draft looks like a second, broken input box. Keep
+    // the layout intact for scroll anchoring, but clear the entire draft.
+    if band.intersects(state.composer_area) {
+        band = band.union(state.composer_area);
+    }
     clear_overlay_area(buf, band);
     Block::default()
         .style(Style::default().bg(rgb(colors.background)))

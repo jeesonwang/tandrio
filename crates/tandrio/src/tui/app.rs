@@ -82,13 +82,14 @@ use super::input_box::{image_paths_from_paste, input_cursor_stops, input_graphem
 use super::modal_list::toggle_fold;
 use super::overlays::{
     changes as changes_overlay, copy as copy_overlay, delete as delete_overlay,
-    effort as effort_overlay, fork as fork_overlay, help as help_overlay, mcps as mcps_overlay,
-    model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
+    detail_list as detail_list_overlay, effort as effort_overlay, fork as fork_overlay,
+    help as help_overlay, mcps as mcps_overlay, model as model_overlay,
+    overlay_blocks_modified_char, permission as permission_overlay,
     permissions as permissions_overlay, prompt_history as prompt_history_overlay,
     queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
     rewind as rewind_overlay, settings as settings_overlay, skills as skills_overlay,
-    status as status_overlay, subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx,
-    OverlayHost, OverlayLayout, QueueState, RewindState,
+    subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx, OverlayHost, OverlayLayout,
+    QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -154,6 +155,7 @@ pub(crate) struct InputLayout {
 }
 
 pub(crate) struct Toast {
+    permission_prompt: Option<uuid::Uuid>,
     pub(crate) text: String,
     until: Instant,
     remaining: Duration,
@@ -396,6 +398,7 @@ pub struct TuiView {
     paste_in_flight: usize,
     paste_session_id: String,
     composer_generation: u64,
+    history_notice: Option<crate::ui::HistoryNotice>,
     image_store: Option<Arc<chat::SessionImageStore>>,
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
@@ -597,6 +600,7 @@ impl TuiView {
             paste_in_flight: 0,
             paste_session_id: String::new(),
             composer_generation: 0,
+            history_notice: None,
             image_store: None,
             text_selection: None,
             permission_text_selection: None,
@@ -776,7 +780,7 @@ impl TuiView {
             || self.overlays.prompt_history.is_some()
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
-            || self.overlays.status.is_some()
+            || self.overlays.detail_list.is_some()
             || self.overlays.subagents.is_some()
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()

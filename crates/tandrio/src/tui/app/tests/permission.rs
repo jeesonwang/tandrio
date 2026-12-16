@@ -84,6 +84,16 @@ async fn permission_replacement_ignores_buffered_and_held_input_until_a_fresh_ac
         .capture(key('2'), Some(next))
         .route(&rt, &mut view)
         .is_none());
+    assert_eq!(
+        view.toast
+            .as_ref()
+            .and_then(|toast| toast.permission_prompt),
+        Some(next)
+    );
+    assert!(!view
+        .notifications
+        .iter()
+        .any(|(text, _)| text.contains("Press Tab, then retry")));
     let repeat = Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('2'),
         KeyModifiers::NONE,
@@ -109,6 +119,28 @@ async fn permission_replacement_ignores_buffered_and_held_input_until_a_fresh_ac
         .expect("standard option 2");
     rt.dispatch_input(fresh, &mut view).await;
     assert_eq!(standard.await, PermissionDecision::AllowSession);
+    assert!(view
+        .toast
+        .as_ref()
+        .is_none_or(|toast| toast.permission_prompt.is_none()));
+}
+
+#[test]
+fn permission_shortcut_hint_expires_on_tab_and_preserves_new_errors() {
+    let mut view = TuiView::headless_for_test(90, 24);
+    view.set_permission_ask(Some(("bash", "echo test")));
+    let id = uuid::Uuid::now_v7();
+    view.permission.as_mut().unwrap().prompt_id = Some(id);
+    view.show_permission_shortcut_hint(uuid::Uuid::now_v7());
+    assert!(view.toast.is_none());
+    view.show_permission_shortcut_hint(id);
+    assert!(view.toast.is_some());
+    view.handle_crossterm(key_code(KeyCode::Tab));
+    assert!(view.toast.is_none());
+    view.show_permission_shortcut_hint(id);
+    view.toast("read error", Duration::from_secs(2), ToastKind::Danger);
+    view.set_permission_ask(None);
+    assert_eq!(view.toast.as_ref().unwrap().text, "read error");
 }
 
 #[test]
@@ -1725,10 +1757,10 @@ fn set_permission_preview_closes_status_overlay() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: sample_status_lines(),
     }));
-    assert!(v.overlays.status.is_some());
+    assert!(v.overlays.detail_list.is_some());
     v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
     assert!(
-        v.overlays.status.is_none(),
+        v.overlays.detail_list.is_none(),
         "edit-permission preview must close the status overlay"
     );
 }
@@ -1739,10 +1771,10 @@ fn set_permission_ask_closes_status_overlay() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: sample_status_lines(),
     }));
-    assert!(v.overlays.status.is_some());
+    assert!(v.overlays.detail_list.is_some());
     v.set_permission_ask(Some(("bash", "echo hi")));
     assert!(
-        v.overlays.status.is_none(),
+        v.overlays.detail_list.is_none(),
         "permission ask must close the status overlay"
     );
 }

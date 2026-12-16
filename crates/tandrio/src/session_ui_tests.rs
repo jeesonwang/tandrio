@@ -283,6 +283,7 @@ struct RecordingView<V: SessionView = NullView> {
     tasks_open: Arc<AtomicBool>,
     exit_warnings: Arc<Mutex<Vec<String>>>,
     fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
+    worktree_details: Arc<Mutex<Vec<String>>>,
     fork_overlay_dirty: Arc<Mutex<Vec<bool>>>,
     headers: Arc<Mutex<Vec<PathBuf>>>,
     bound_changes: Arc<Mutex<Vec<String>>>,
@@ -329,6 +330,7 @@ impl<V: SessionView> RecordingView<V> {
             tasks_open: Arc::new(AtomicBool::new(false)),
             exit_warnings: Arc::new(Mutex::new(Vec::new())),
             fork_overlays: Arc::new(Mutex::new(Vec::new())),
+            worktree_details: Default::default(),
             fork_overlay_dirty: Arc::new(Mutex::new(Vec::new())),
             headers: Arc::new(Mutex::new(Vec::new())),
             bound_changes: Arc::new(Mutex::new(Vec::new())),
@@ -565,6 +567,11 @@ impl<V: SessionView> SessionView for RecordingView<V> {
     }
     fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
         match cmd {
+            OverlayCommand::Open(OverlayOpen::Worktrees { lines }) => {
+                *self.worktree_details.lock().unwrap() =
+                    lines.into_iter().map(|row| row.details).collect();
+                OverlayAck::Hosted
+            }
             OverlayCommand::Open(OverlayOpen::Delete) => {
                 *self.delete_overlay.lock().expect("delete_overlay") = Some(());
                 OverlayAck::Unhosted
@@ -857,12 +864,14 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
+        stale_history: false,
         mcp_rx: None,
         mcp_cache: Vec::new(),
         skills_rx: None,
         skill_toggle_rx: None,
         skills_cache: Vec::new(),
         reload_rx: None,
+        deferred_worktrees: None,
         worktree_rx: None,
         delete_rx: None,
         pending_model_switch: None,
@@ -902,6 +911,8 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         echoed: HashSet::new(),
         shown_config_warnings: HashSet::new(),
         reported_completed_tasks: HashSet::new(),
+        task_refresh_error: None,
+        task_completions: None,
         startup_model: "gpt-5".into(),
         startup_choices: vec!["gpt-5".into()],
         startup_writes: Vec::new(),
@@ -977,7 +988,7 @@ async fn pump_resume_events(
     }
 }
 
-fn runtime_with_mailbox() -> (SessionRuntime, mpsc::UnboundedReceiver<SessionCommand>) {
+pub(crate) fn runtime_with_mailbox() -> (SessionRuntime, mpsc::UnboundedReceiver<SessionCommand>) {
     let mut rt = test_runtime();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (_event_tx, event_rx) = session_event_channel();
@@ -3518,7 +3529,7 @@ async fn ctrl_c_keep_queue_second_before_ack_exits() {
 async fn ctrl_c_keep_queue_rewind_intercept_aborts_edit() {
     let (mut rt, mut cmd_rx) = runtime_with_mailbox();
     let (_tx, rx) = oneshot::channel::<RewindReport>();
-    rt.rewind_rx = Some(rx);
+    rt.rewind_rx = Some(crate::session_ui::RewindOperation::Applying(rx));
     rt.queue.queued = vec![wait_item("A", "first-queued")];
     let mut view = RecordingView::new();
     view.set_input("A2");
@@ -10880,6 +10891,37 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
         "duplicate TaskCompleted must be deduplicated by reported_completed_tasks"
     );
 
+    let mut hosted = RecordingView::new();
+    hosted.hosted = true;
+    let mut interactive = test_runtime();
+    interactive.apply_task_event(&event, &mut hosted);
+    interactive.apply_task_event(&event, &mut hosted);
+    assert_eq!(
+        interactive.task_completions.as_ref().unwrap().message(),
+        "Task completed · build"
+    );
+    let mut another = event.clone();
+    if let SessionEvent::TaskCompleted { task_id, .. } = &mut another {
+        *task_id = "second".into();
+    }
+    interactive.apply_task_event(&another, &mut hosted);
+    assert_eq!(
+        interactive.task_completions.take().unwrap().message(),
+        "2 tasks completed · /tasks"
+    );
+    assert!(hosted.systems.lock().unwrap().is_empty());
+    if let SessionEvent::TaskCompleted {
+        task_id,
+        termination,
+        ..
+    } = &mut another
+    {
+        *task_id = "failure".into();
+        *termination = tools::TerminationReason::Exited(1);
+    }
+    interactive.apply_task_event(&another, &mut hosted);
+    assert!(hosted.systems.lock().unwrap()[0].contains("failed (exit 1)"));
+
     let restored_item =
         ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
             notice_seq: 1,
@@ -11398,6 +11440,51 @@ async fn ctrl_b_in_subagent_view_routes_to_subagent_and_reports_toast() {
         view.toast_kinds.lock().unwrap().as_slice(),
         [ToastKind::Info]
     );
+}
+
+#[tokio::test]
+async fn command_read_failures_do_not_masquerade_as_empty_results() {
+    let mut rt = test_runtime();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    for (cmd, expected) in [
+        ("/copy", "cannot load replies"),
+        ("/rewind", "rewind history is unavailable"),
+    ] {
+        rt.handle_line(cmd.into(), &mut view).await;
+        assert!(view
+            .toasts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains(expected));
+    }
+    assert!(rt.pending_rewind.is_none());
+    assert!(view.systems.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn task_refresh_errors_do_not_interrupt_output_or_repeat() {
+    let mut rt = test_runtime();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    view.tasks_open.store(true, Ordering::SeqCst);
+    let event = SessionEvent::TaskStarted {
+        session_id: "dummy".into(),
+        task_id: "task".into(),
+        tool_call_id: None,
+        command: "echo ok".into(),
+        description: None,
+        cwd: None,
+        started_at_ms: 1,
+        correlation: None,
+    };
+    for _ in 0..2 {
+        rt.apply_task_lifecycle_event(&event, &mut view).await;
+    }
+    assert_eq!(view.toasts.lock().unwrap().len(), 1);
+    assert!(view.systems.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -12506,6 +12593,7 @@ struct ForkUiHarness {
     systems: Arc<Mutex<Vec<String>>>,
     toasts: Arc<Mutex<Vec<String>>>,
     fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
+    worktree_details: Arc<Mutex<Vec<String>>>,
     fork_overlay_dirty: Arc<Mutex<Vec<bool>>>,
     exit_warnings: Arc<Mutex<Vec<String>>>,
     headers: Arc<Mutex<Vec<PathBuf>>>,
@@ -12611,6 +12699,7 @@ async fn spawn_fork_session_with_sampler(
     let systems = view.systems.clone();
     let toasts = view.toasts.clone();
     let fork_overlays = view.fork_overlays.clone();
+    let worktree_details = view.worktree_details.clone();
     let fork_overlay_dirty = view.fork_overlay_dirty.clone();
     let tasks = handle.tasks().unwrap();
     let exit_warnings = view.exit_warnings.clone();
@@ -12634,6 +12723,7 @@ async fn spawn_fork_session_with_sampler(
         systems,
         toasts,
         fork_overlays,
+        worktree_details,
         fork_overlay_dirty,
         exit_warnings,
         headers,
@@ -13887,6 +13977,7 @@ async fn spawn_fork_session_with_config(
     let systems = view.systems.clone();
     let toasts = view.toasts.clone();
     let fork_overlays = view.fork_overlays.clone();
+    let worktree_details = view.worktree_details.clone();
     let fork_overlay_dirty = view.fork_overlay_dirty.clone();
     let tasks = handle.tasks().unwrap();
     let exit_warnings = view.exit_warnings.clone();
@@ -13932,6 +14023,7 @@ async fn spawn_fork_session_with_config(
         systems,
         toasts,
         fork_overlays,
+        worktree_details,
         fork_overlay_dirty,
         exit_warnings,
         headers,
@@ -14074,7 +14166,7 @@ async fn new_command_choice_card_persists_preference_and_shares_with_fork() {
         .unwrap();
     wait_fork_cond(
         || {
-            h.systems
+            h.worktree_details
                 .lock()
                 .unwrap()
                 .iter()
@@ -14084,6 +14176,12 @@ async fn new_command_choice_card_persists_preference_and_shares_with_fork() {
     )
     .await;
 
+    assert!(!h
+        .systems
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.contains("[verified]")));
     // Settings cycle resets `always -> never -> ask` in `config.toml`.
     h.input_tx
         .send(InputEvent::CycleSetting(SettingId::WorktreeMode))
@@ -19907,7 +20005,7 @@ async fn settings_cycle_permission_toast_reflects_refreshed_effective_mode() {
         .contains("accept-edits · limited"));
     rt.dispatch_input(InputEvent::Line("/status".into()), &mut tui)
         .await;
-    let lines = &tui.overlays.status.as_ref().unwrap().lines;
+    let lines = tui.overlays.detail_list.as_ref().unwrap().status_lines();
     for (key, value) in [
         ("permission", "default"),
         ("requested", "accept-edits"),
@@ -21434,7 +21532,7 @@ mod resume_live_source_tests {
             err_screen.contains("Could not read sessions"),
             "{err_screen}"
         );
-        assert!(!err_screen.contains("No sessions"), "{err_screen}");
+        assert!(!err_screen.contains("No other sessions"), "{err_screen}");
 
         // 2. Normal empty workspace.
         let empty_dir = dir.path().join("empty_ws");
@@ -21447,7 +21545,7 @@ mod resume_live_source_tests {
         pump_resume_events(&mut rt_empty, &mut view_empty, true).await;
         view_empty.draw().unwrap();
         let empty_screen = view_empty.test_backend().to_string();
-        assert!(empty_screen.contains("No sessions"), "{empty_screen}");
+        assert!(empty_screen.contains("No other sessions"), "{empty_screen}");
         assert!(
             !empty_screen.contains("Could not read sessions"),
             "{empty_screen}"

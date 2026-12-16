@@ -561,7 +561,7 @@ impl TuiView {
         let changes_parent_name = self.bound_changes_parent_name.as_deref();
         let show_list_modal = self.modal_is_open() && !hide_modals;
         let changes_state = self.overlays.changes.as_mut().filter(|_| !hide_modals);
-        let status_state = self.overlays.status.as_mut().filter(|_| !hide_modals);
+        let detail_list_state = self.overlays.detail_list.as_mut().filter(|_| !hide_modals);
         let model_state = self
             .overlays
             .model
@@ -583,6 +583,7 @@ impl TuiView {
                 }
                 chrome.pointer_position = pointer_position;
                 chrome.available_area = Some(overlay_area);
+                chrome.composer_area = screen.input;
                 let paint = theme_paint(theme);
                 let clear_bg = match paint.screen_bg {
                     Some(color) => rgb(color),
@@ -885,8 +886,8 @@ impl TuiView {
                 if let Some((area, highlights)) = permission_selection_highlights.as_ref() {
                     render_text_selection(f, *area, highlights);
                 }
-                if let Some(state) = status_state {
-                    status_overlay::draw(theme, f, chrome, modal_row_hits, state);
+                if let Some(state) = detail_list_state {
+                    detail_list_overlay::draw(theme, f, chrome, modal_row_hits, state);
                 }
                 if let Some(state) = model_state {
                     model_overlay::draw(theme, f, chrome, modal_list, modal_row_hits, state);

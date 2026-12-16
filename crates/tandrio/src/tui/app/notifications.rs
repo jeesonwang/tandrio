@@ -9,6 +9,13 @@ fn is_error_notice(text: &str, kind: ToastKind) -> bool {
     kind == ToastKind::Danger && text != super::super::permission_toggle_notice(true, true)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeSource {
+    User,
+    Background,
+    PermissionShortcut(uuid::Uuid),
+}
+
 impl Toast {
     pub(crate) fn urgent(&self) -> bool {
         is_error_notice(&self.text, self.kind)
@@ -43,6 +50,52 @@ impl TuiView {
     }
 
     pub(super) fn show_toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
+        self.post_notice(text, duration, kind, NoticeSource::User);
+    }
+
+    pub(super) fn show_background_notice(&mut self, text: &str) {
+        self.post_notice(
+            text,
+            Duration::from_secs(2),
+            ToastKind::Info,
+            NoticeSource::Background,
+        );
+    }
+
+    pub(crate) fn show_permission_shortcut_hint(&mut self, prompt_id: uuid::Uuid) {
+        if self.permission.as_ref().and_then(|card| card.prompt_id) == Some(prompt_id) {
+            self.post_notice(
+                "Press Tab, then retry the permission shortcut",
+                Duration::from_secs(4),
+                ToastKind::Info,
+                NoticeSource::PermissionShortcut(prompt_id),
+            );
+        }
+    }
+
+    pub(in crate::tui) fn clear_permission_shortcut_hint(&mut self) {
+        if self
+            .toast
+            .as_ref()
+            .and_then(|toast| toast.permission_prompt)
+            .is_some_and(|id| self.permission.as_ref().and_then(|card| card.prompt_id) == Some(id))
+        {
+            self.toast = None;
+            self.dirty = true;
+        }
+    }
+
+    fn post_notice(
+        &mut self,
+        text: &str,
+        duration: Duration,
+        kind: ToastKind,
+        source: NoticeSource,
+    ) {
+        let permission_prompt = match source {
+            NoticeSource::PermissionShortcut(id) => Some(id),
+            _ => None,
+        };
         // Escape's short-lived key hint is not a session notification.
         let transient = self
             .pending_esc
@@ -50,6 +103,7 @@ impl TuiView {
             .and_then(|pending| esc_arm_hint(pending.arm))
             == Some(text);
         if !transient
+            && permission_prompt.is_none()
             && self
                 .notifications
                 .back()
@@ -63,7 +117,8 @@ impl TuiView {
         let urgent = is_error_notice(text, kind);
         if !urgent
             && self.toast.as_ref().is_some_and(|toast| {
-                toast.urgent() && (!toast.visible || Instant::now() < toast.until)
+                (source == NoticeSource::Background || toast.urgent())
+                    && (!toast.visible || Instant::now() < toast.until)
             })
         {
             return;
@@ -74,6 +129,7 @@ impl TuiView {
             duration
         };
         self.toast = Some(Toast {
+            permission_prompt,
             text: text.to_string(),
             until: Instant::now() + duration,
             remaining: duration,

@@ -736,6 +736,82 @@ pub(crate) struct PermissionModeViewState {
     pub sessions: HashMap<String, EffectiveSessionPermission>,
 }
 
+/// A fixed window keeps a stream of completions from delaying feedback indefinitely.
+pub(crate) struct TaskCompletions {
+    pub deadline: tokio::time::Instant,
+    label: String,
+    count: usize,
+}
+
+impl TaskCompletions {
+    pub fn message(&self) -> String {
+        if self.count == 1 {
+            format!("Task completed · {}", self.label)
+        } else {
+            format!("{} tasks completed · /tasks", self.count)
+        }
+    }
+}
+
+pub(crate) enum WorktreeOutput {
+    Empty,
+    List {
+        revision: Option<u64>,
+        lines: Vec<crate::ui::WorktreeRow>,
+    },
+    Report(String),
+}
+
+/// Keep the existing busy guard until the snapshot has arrived. The receiver and
+/// deadline survive cancellation of the select branch on every input or frame.
+pub(crate) enum RewindOperation {
+    Applying(oneshot::Receiver<RewindReport>),
+    Refreshing {
+        response: oneshot::Receiver<Result<chat::HistorySnapshot, String>>,
+        deadline: tokio::time::Instant,
+        retry: bool,
+        report: Option<Box<RewindReport>>,
+    },
+}
+
+pub(crate) enum RewindUpdate {
+    Applied(Option<Box<RewindReport>>),
+    Refreshed(Result<chat::HistorySnapshot, String>),
+}
+
+impl RewindOperation {
+    pub fn refresh(handle: &SessionHandle, report: Option<Box<RewindReport>>, retry: bool) -> Self {
+        let (respond_to, response) = oneshot::channel();
+        handle.send(shell::SessionCommand::GetItems { respond_to });
+        Self::Refreshing {
+            response,
+            report,
+            retry,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+        }
+    }
+
+    pub async fn recv(&mut self) -> RewindUpdate {
+        match self {
+            Self::Applying(rx) => RewindUpdate::Applied(rx.await.ok().map(Box::new)),
+            Self::Refreshing {
+                response, deadline, ..
+            } => {
+                RewindUpdate::Refreshed(match tokio::time::timeout_at(*deadline, response).await {
+                    Ok(Ok(items)) => items,
+                    Ok(Err(_)) => Err("session actor closed".into()),
+                    Err(_) => Err("history read timed out".into()),
+                })
+            }
+        }
+    }
+}
+
+pub(crate) struct DeferredWorktrees {
+    pub lines: Vec<crate::ui::WorktreeRow>,
+    pub at: std::time::Instant,
+}
+
 pub(crate) struct SessionRuntime {
     pub handle: SessionHandle,
     pub permission: Arc<InteractivePermission>,
@@ -749,14 +825,16 @@ pub(crate) struct SessionRuntime {
     pub guidance_editing_prompt: Option<uuid::Uuid>,
     pub cancel_wait: Option<CancelWait>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
-    pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,
+    pub rewind_rx: Option<RewindOperation>,
+    pub stale_history: bool,
     pub mcp_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub mcp_cache: Vec<McpServerInfo>,
     pub skills_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub skill_toggle_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub skills_cache: Vec<SkillInfo>,
     pub reload_rx: Option<oneshot::Receiver<Result<String, String>>>,
-    pub worktree_rx: Option<oneshot::Receiver<Result<Option<String>, String>>>,
+    pub deferred_worktrees: Option<DeferredWorktrees>,
+    pub worktree_rx: Option<oneshot::Receiver<Result<WorktreeOutput, String>>>,
     pub delete_rx: Option<oneshot::Receiver<Result<(), shell::DeleteError>>>,
     pub pending_model_switch: Option<PendingModelSwitch>,
     pub pending_delete: bool,
@@ -771,6 +849,8 @@ pub(crate) struct SessionRuntime {
     pub echoed: HashSet<String>,
     pub shown_config_warnings: HashSet<String>,
     pub reported_completed_tasks: HashSet<String>,
+    pub task_refresh_error: Option<String>,
+    pub task_completions: Option<TaskCompletions>,
     pub startup_model: String,
     pub startup_choices: Vec<String>,
     pub startup_writes: Vec<StartupWrite>,
@@ -1277,6 +1357,34 @@ impl SessionRuntime {
         }
     }
 
+    pub(crate) fn present_worktrees(
+        &mut self,
+        view: &mut dyn SessionView,
+        revision: Option<u64>,
+        lines: Vec<crate::ui::WorktreeRow>,
+    ) {
+        if revision.is_some() && revision == view.worktree_revision() {
+            view.overlay(OverlayCommand::Open(crate::ui::OverlayOpen::Worktrees {
+                lines,
+            }));
+        } else {
+            self.deferred_worktrees = Some(DeferredWorktrees {
+                lines,
+                at: std::time::Instant::now(),
+            });
+            view.background_notice("Worktrees ready · /worktree to view");
+        }
+    }
+
+    pub(crate) fn flush_due_task_completions(&mut self, view: &mut dyn SessionView) {
+        if let Some(batch) = self
+            .task_completions
+            .take_if(|batch| tokio::time::Instant::now() >= batch.deadline)
+        {
+            view.background_notice(&batch.message());
+        }
+    }
+
     pub(crate) fn apply_task_event(&mut self, event: &SessionEvent, view: &mut dyn SessionView) {
         if let SessionEvent::TaskCompleted {
             task_id,
@@ -1302,6 +1410,36 @@ impl SessionRuntime {
                         log_availability,
                         tools::LogAvailability::Evicted | tools::LogAvailability::Incomplete(_)
                     );
+                if view.hosts_overlays() && !is_err {
+                    match termination {
+                        tools::TerminationReason::Exited(0) => {
+                            self.flush_due_task_completions(view);
+                            let batch =
+                                self.task_completions
+                                    .get_or_insert_with(|| TaskCompletions {
+                                        deadline: tokio::time::Instant::now()
+                                            + std::time::Duration::from_millis(350),
+                                        label: if label.trim().is_empty() {
+                                            task_id.clone()
+                                        } else {
+                                            label.clone()
+                                        },
+                                        count: 0,
+                                    });
+                            batch.count += 1;
+                            return;
+                        }
+                        tools::TerminationReason::UserStopped => {
+                            super::overlay_build::ephemeral_info(
+                                view,
+                                &format!("Task stopped · {label}"),
+                                crate::tui::ToastKind::Info,
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let kind = if is_err {
                     SystemKind::Error
                 } else {
@@ -1347,12 +1485,19 @@ impl SessionRuntime {
         if is_task_lifecycle && view.overlay_open(OverlayKind::Tasks) {
             match self.handle.list_tree_tasks().await {
                 Ok(tasks) => {
+                    self.task_refresh_error = None;
                     let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
                 }
-                Err(err) => view.system(
-                    &format!("failed to refresh background tasks: {err}"),
-                    SystemKind::Error,
-                ),
+                Err(err) => {
+                    let err = err.to_string();
+                    if self.task_refresh_error.as_ref() != Some(&err) {
+                        session_operation_error(
+                            view,
+                            &format!("failed to refresh background tasks: {err}"),
+                        );
+                        self.task_refresh_error = Some(err);
+                    }
+                }
             }
         }
     }

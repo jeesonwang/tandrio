@@ -32,6 +32,7 @@ use super::runtime::{
     publish_model_footer, AfterCancel, ResumeScanWorker, RouteMemory, SessionRuntime,
     StatusSnapshot,
 };
+use super::runtime::{RewindOperation, RewindUpdate};
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
     current_agent_should_drop_permissions, delete_pending, derive_auto_fork_title,
@@ -400,12 +401,10 @@ impl CapturedTerminalEvent {
                 ) {
                     view.clear_stale_left_release();
                 }
-                if active.is_some() && active == self.blocked_prompt && active == presented {
-                    view.toast(
-                        "Press Tab, then retry the permission shortcut",
-                        Duration::from_secs(4),
-                        ToastKind::Info,
-                    );
+                if let Some(id) =
+                    active.filter(|_| active == self.blocked_prompt && active == presented)
+                {
+                    view.permission_shortcut_blocked(id);
                 }
                 return None;
             }
@@ -658,12 +657,14 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
+        stale_history: false,
         mcp_rx: None,
         mcp_cache,
         skills_rx: None,
         skill_toggle_rx: None,
         skills_cache,
         reload_rx: None,
+        deferred_worktrees: None,
         worktree_rx: None,
         delete_rx: None,
         pending_model_switch: None,
@@ -696,6 +697,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         echoed: HashSet::new(),
         shown_config_warnings: HashSet::new(),
         reported_completed_tasks: HashSet::new(),
+        task_refresh_error: None,
+        task_completions: None,
         startup_choices: vec![startup_model.clone()],
         startup_model,
         startup_writes: Vec::new(),
@@ -803,6 +806,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     let mut term_signals = TerminationSignals::new();
 
     loop {
+        // This loop is biased toward session events. Flush even under continuous output.
+        rt.flush_due_task_completions(view);
         rt.sync_resume_overlay_open(view);
         settle_idle_permissions(&mut rt, view);
         rt.publish_presented_permission(view);
@@ -1198,11 +1203,15 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if rt.worktree_rx.is_some() => {
                 rt.worktree_rx = None;
+                use super::runtime::WorktreeOutput;
                 match worktree_res {
-                    Some(Ok(Ok(Some(output)))) => view.system(&output, SystemKind::Info),
-                    Some(Ok(Ok(None))) => {
+                    Some(Ok(Ok(WorktreeOutput::Empty))) => {
                         ephemeral_info(view, crate::worktree::NO_MANAGED_WORKTREES, ToastKind::Info);
                     }
+                    Some(Ok(Ok(WorktreeOutput::List { revision, lines }))) => {
+                        rt.present_worktrees(view, revision, lines);
+                    }
+                    Some(Ok(Ok(WorktreeOutput::Report(output)))) => view.system(&output, SystemKind::Info),
                     Some(Ok(Err(err))) => session_operation_error(view, &err),
                     Some(Err(_)) | None => {
                         session_operation_error(view, "worktree task ended unexpectedly");
@@ -1305,32 +1314,14 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
             },
-            rewind = async {
-                match rt.rewind_rx.as_mut() {
-                    Some(rx) => Some(rx.await),
-                    None => None,
-                }
+            update = async {
+                rt.rewind_rx.as_mut().expect("guarded rewind").recv().await
             }, if rt.rewind_rx.is_some() => {
-                rt.rewind_rx = None;
+                if !finish_rewind_step(&mut rt, view, update) {
+                    continue;
+                }
                 publish_running_tasks(view, &rt.handle, &mut rail_tasks);
                 view.set_changes(&changes_rx.borrow_and_update());
-                match rewind {
-                    Some(Ok(report)) => {
-                        if report.message == "rewound" {
-                            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
-                            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
-                            let items = rt.handle.items().await.unwrap_or_default();
-                            view.replace_items(&items);
-                            sync_changes_parent_name_from_items(&items, view);
-                            refresh_route_chrome(&mut rt, view);
-                            if let Some(prompt) = report.prompt_text.as_deref() {
-                                view.set_input(prompt);
-                            }
-                        }
-                        show_rewind_report(view, &report);
-                    }
-                    Some(Err(_)) | None => session_operation_error(view, "rewind failed"),
-                }
                 if let Some(code) = apply_after_cancel(
                     &mut rt.after_cancel,
                     &rt.handle,
@@ -1402,6 +1393,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rail_tasks.cancel();
                         rt.cancel_resume_scan();
                         rt.worktree_rx = None;
+                        rt.deferred_worktrees = None;
                         let forked_worktree_root = prepared.worktree_root.clone();
                         let worktree_warnings = std::mem::take(&mut prepared.worktree_warnings);
                         install_prepared_session(
@@ -1435,6 +1427,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                         rt.echoed.clear();
                         rt.reported_completed_tasks.clear();
+                        rt.stale_history = false;
+                        rt.task_refresh_error = None;
+                        rt.task_completions = None;
                         let replaced_items = rt.handle.items().await.ok();
                         if let Some(items) = replaced_items.as_deref() {
                             rt.seed_completed_tasks(items);
@@ -1713,6 +1708,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     view.subagent_cancel_settled(&cancel.session_id, cancel.expected_turn_id.as_deref(), cancel.outcome);
                 }
             },
+            _ = async {
+                if let Some(batch) = &rt.task_completions {
+                    tokio::time::sleep_until(batch.deadline).await;
+                }
+            }, if rt.task_completions.is_some() => {
+                rt.flush_due_task_completions(view);
+            },
             _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {
                 publish_running_tasks(view, &rt.handle, &mut rail_tasks);
                 view.tick(Instant::now());
@@ -1783,4 +1785,121 @@ impl TerminationSignals {
             std::future::pending::<i32>().await
         }
     }
+}
+
+/// Return true only after the whole operation settles, including any refresh.
+fn finish_rewind_step(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+    update: RewindUpdate,
+) -> bool {
+    let operation = rt.rewind_rx.take();
+    match update {
+        RewindUpdate::Applied(Some(report)) if report.message == "rewound" => {
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
+            refresh_route_chrome(rt, view);
+            if let Some(prompt) = report.prompt_text.as_deref() {
+                view.set_input(prompt);
+            }
+            view.set_history_notice(Some(crate::ui::HistoryNotice::Refreshing));
+            rt.rewind_rx = Some(RewindOperation::refresh(&rt.handle, Some(report), true));
+            return false;
+        }
+        RewindUpdate::Applied(Some(report)) => show_rewind_report(view, &report),
+        RewindUpdate::Applied(None) => session_operation_error(view, "rewind failed"),
+        RewindUpdate::Refreshed(result) => {
+            let Some(RewindOperation::Refreshing { report, retry, .. }) = operation else {
+                unreachable!()
+            };
+            match result {
+                Ok(items) => {
+                    view.replace_items(&items);
+                    sync_changes_parent_name_from_items(&items, view);
+                    rt.stale_history = false;
+                    view.set_history_notice(None);
+                    if let Some(report) = report {
+                        show_rewind_report(view, &report);
+                    } else {
+                        ephemeral_info(view, "History refreshed", ToastKind::Info);
+                    }
+                }
+                Err(_) if retry => {
+                    rt.rewind_rx = Some(RewindOperation::refresh(&rt.handle, report, false));
+                    return false;
+                }
+                Err(err) => {
+                    rt.stale_history = true;
+                    let prefix = if report.is_some() { "Rewound. " } else { "" };
+                    let msg = format!("{prefix}History outdated · F5 or /rewind retry · {err}");
+                    view.set_history_notice(Some(crate::ui::HistoryNotice::Outdated(msg.clone())));
+                    if let Some(mut report) = report {
+                        report.message = msg;
+                        show_rewind_report(view, &report);
+                    } else {
+                        session_operation_error(view, &msg);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rewind_refresh_failure_preserves_history_and_retry_only_reads() {
+    use shell::SessionCommand;
+    let (mut rt, mut commands) = crate::session_ui_tests::runtime_with_mailbox();
+    let mut view = crate::tui::TuiView::headless_for_test(90, 24);
+    view.echo_user("preserved history");
+    let report = shell::RewindReport {
+        message: "rewound".into(),
+        ..Default::default()
+    };
+    assert!(!finish_rewind_step(
+        &mut rt,
+        &mut view,
+        RewindUpdate::Applied(Some(Box::new(report)))
+    ));
+    for done in [false, true] {
+        let SessionCommand::GetItems { respond_to } = commands.try_recv().unwrap() else {
+            panic!("expected history read")
+        };
+        assert!(tokio::time::timeout(
+            Duration::from_millis(1),
+            rt.rewind_rx.as_mut().unwrap().recv()
+        )
+        .await
+        .is_err());
+        let _ = respond_to.send(Err("unavailable".to_owned()));
+        let update = rt.rewind_rx.as_mut().unwrap().recv().await;
+        assert_eq!(finish_rewind_step(&mut rt, &mut view, update), done);
+    }
+    assert!(rt.stale_history);
+    view.draw().unwrap();
+    assert!(view
+        .test_backend()
+        .to_string()
+        .contains("preserved history"));
+    view.set_input("unsent draft");
+    let key = crossterm::event::KeyEvent::from(KeyCode::F(5));
+    let input = view.handle_crossterm(Event::Key(key)).unwrap();
+    rt.dispatch_input(input, &mut view).await;
+    let SessionCommand::GetItems { respond_to } = commands.try_recv().unwrap() else {
+        panic!("retry repeated rewind")
+    };
+    for event in [InputEvent::QueueSubmit, InputEvent::SteerSubmit] {
+        rt.dispatch_input(event, &mut view).await;
+        assert_eq!(view.input_text(), "unsent draft");
+        assert!(commands.try_recv().is_err());
+    }
+    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
+    let update = rt.rewind_rx.as_mut().unwrap().recv().await;
+    assert!(finish_rewind_step(&mut rt, &mut view, update));
+    assert!(!rt.stale_history);
+    assert!(rt.rewind_rx.is_none());
+    assert_eq!(view.input_text(), "unsent draft");
+    assert_eq!(view.toast.as_ref().unwrap().text, "History refreshed");
+    assert!(commands.try_recv().is_err());
 }

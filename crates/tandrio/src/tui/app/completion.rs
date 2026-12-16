@@ -49,7 +49,7 @@ impl TuiView {
             && self.overlays.mcps.is_none()
             && self.overlays.skills.is_none()
             && self.overlays.copy.is_none()
-            && self.overlays.status.is_none()
+            && self.overlays.detail_list.is_none()
             && self.overlays.subagents.is_none()
             && self.overlays.agents.is_none()
             && self.overlays.model.is_none()

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use mcp::McpServerInfo;
 use protocol::ConversationItem;
 use shell::{
-    sampler_config_from_route, AgentHost, DeleteError, HostError, RestoredQueueItem, RewindReport,
+    sampler_config_from_route, AgentHost, DeleteError, HostError, RestoredQueueItem,
     SessionCommand, SessionEventReceiver, SessionHandle, SessionWiring,
 };
 use skills::SkillInfo;
@@ -170,7 +170,7 @@ impl ReplaceBusy {
     fn from_state(
         queue: &PromptQueueView,
         compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-        rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+        rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
         pending_model_switch: &Option<PendingModelSwitch>,
     ) -> Self {
         Self {
@@ -433,7 +433,7 @@ pub(crate) fn request_session_replace(
     handle: &SessionHandle,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     pending_model_switch: &Option<PendingModelSwitch>,
     cancel_wait: &mut Option<CancelWait>,
     replace_phase: &mut Option<SessionReplacePhase>,
@@ -460,7 +460,7 @@ pub(crate) async fn install_prepared_session(
     active_ask: &mut Option<PermissionAsk>,
     cancel_wait: &mut Option<CancelWait>,
     compact_rx: &mut Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &mut Option<crate::session_ui::runtime::RewindOperation>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     mcp_cache: &mut Vec<McpServerInfo>,
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
@@ -637,7 +637,7 @@ pub(crate) fn host_session_factory(
 pub(crate) fn session_busy(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
     pending_model_switch: &Option<PendingModelSwitch>,
 ) -> bool {
     queue.busy() || compact_rx.is_some() || rewind_rx.is_some() || pending_model_switch.is_some()
@@ -1287,14 +1287,14 @@ pub(crate) fn apply_replaced_session_to_view(
 pub(crate) fn start_rewind(
     handle: &SessionHandle,
     target: Option<u64>,
-    rewind_rx: &mut Option<oneshot::Receiver<RewindReport>>,
+    rewind_rx: &mut Option<crate::session_ui::runtime::RewindOperation>,
 ) {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Rewind {
         target,
         respond_to: tx,
     });
-    *rewind_rx = Some(rx);
+    *rewind_rx = Some(super::runtime::RewindOperation::Applying(rx));
 }
 
 pub(crate) async fn confirm_delete(

@@ -1321,7 +1321,7 @@ fn open_queue_closes_copy_status_model_rename() {
     assert!(v.overlays.queue.is_some());
     assert!(v.overlays.copy.is_none(), "opening queue must close copy");
     assert!(
-        v.overlays.status.is_none(),
+        v.overlays.detail_list.is_none(),
         "opening queue must close status"
     );
     assert!(v.overlays.model.is_none(), "opening queue must close model");
@@ -1960,10 +1960,10 @@ fn open_status_yields_queue_and_restore_on_close() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: sample_status_lines(),
     }));
-    assert!(v.overlays.status.is_some());
+    assert!(v.overlays.detail_list.is_some());
     assert!(!v.overlays.queue_painted(), "status takes the card slot");
     v.handle_crossterm(key_code(KeyCode::Esc));
-    assert!(v.overlays.status.is_none());
+    assert!(v.overlays.detail_list.is_none());
     assert!(
         v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
         "closing status restores unfocused queue"

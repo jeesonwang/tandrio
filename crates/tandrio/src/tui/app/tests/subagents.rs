@@ -2401,6 +2401,33 @@ fn kitty_pink_keeps_the_subagent_target_in_place_of_the_bow() {
 }
 
 #[test]
+fn root_history_retry_hint_and_shortcut_stay_in_the_root_view() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    v.set_history_notice(Some(crate::ui::HistoryNotice::Outdated(
+        "History outdated".into(),
+    )));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "F5 retry"));
+
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert_eq!(v.active_subagent_path(), Some(OPEN_AGENT));
+    assert!(buffer_has(&v, "Esc back"));
+    assert!(!buffer_has(&v, "F5 retry"));
+    assert!(v.handle_crossterm(key_code(KeyCode::F(5))).is_none());
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::F(5))),
+        Some(InputEvent::Line(line)) if line == "/rewind retry"
+    ));
+}
+
+#[test]
 fn subagent_transcript_opens_and_returns() {
     let mut v = TuiView::headless_for_test(100, 24);
     push_parent_row(&mut v);

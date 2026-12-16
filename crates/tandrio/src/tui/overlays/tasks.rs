@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use ratatui::Frame;
 use tools::{LogAvailability, TaskLogPage, TaskPhase, TaskRecordSnapshot, TerminationReason};
+use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx};
 use crate::config::ThemePreference;
@@ -492,13 +493,17 @@ pub(crate) fn paint_task_row(
     selected: bool,
     width: usize,
 ) -> Line<'static> {
-    let desc = task.description.as_deref().unwrap_or(&task.command);
+    let desc = task
+        .description
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&task.command);
     let owner = task
         .owner_agent_path
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("/root");
-    let label = format!("{} [{}] {}", task.id, owner, desc);
+    let id = crate::tui::tool_display::task_label(&task.id);
     let duration = format_duration(task.started_at_ms, task.finished_at_ms);
     let status = format_status(
         task.phase,
@@ -506,7 +511,27 @@ pub(crate) fn paint_task_row(
         task.cleanup_unconfirmed,
     );
     let log_avail = format_log_availability(&task.log_availability);
-    let right = format!("{duration}  {status}  log: {log_avail}");
+    // The leaf reserves a two-column cursor, a gap and one trailing cell.
+    // Never let a longer log label push a visible task name or ID out of view.
+    let available = width.saturating_sub(5);
+    let full = format!("{duration}  {status}  log: {log_avail}");
+    let label = format!("{desc}  {id}  [{owner}]");
+    let right = if full.width() <= available / 2 && full.width() + label.width() <= available {
+        full
+    } else if task.cleanup_unconfirmed {
+        format!("cleanup unconfirmed  {duration}")
+    } else {
+        let compact = status.strip_suffix(" (exit 0)").unwrap_or(&status);
+        format!("{compact}  {duration}")
+    };
+    let budget = available.saturating_sub(right.width().min(available / 2));
+    let label = if label.width() <= budget {
+        label
+    } else if desc.width() + 2 + id.width() <= budget {
+        format!("{desc}  {id}")
+    } else {
+        desc.to_owned()
+    };
     paint_modal_leaf(
         theme,
         (&label, &right),
@@ -956,6 +981,43 @@ mod regression_tests {
             needs_model_delivery: false,
             origin_branch_active: true,
         }
+    }
+
+    #[test]
+    fn task_names_and_distinct_suffixes_survive_a_narrow_list() {
+        let mut task = task_snap(
+            "b-01a278f7-cbcf-77d1-887d-3841cb0f0642",
+            TaskPhase::Terminal,
+        );
+        task.description = Some("Wait job 0".into());
+        let row = |task: &TaskRecordSnapshot| {
+            paint_task_row(ThemePreference::Oscura, task, true, 54).to_string()
+        };
+        for width in 20..100 {
+            let line = paint_task_row(ThemePreference::Oscura, &task, true, width).to_string();
+            assert!(
+                !line.contains("b-") || line.contains("b-…cb0f0642"),
+                "{width}: {line}"
+            );
+            assert!(
+                !line.contains('[') || line.contains("[/root]"),
+                "{width}: {line}"
+            );
+        }
+        let first = row(&task);
+        assert!(
+            first.contains("Wait job 0") && first.contains("completed  1s"),
+            "{first}"
+        );
+        assert!(first.contains("b-…cb0f0642"), "{first}");
+        task.id = "b-01a278f7-cfc1-7ba1-b3f5-7c52f3ffce02".into();
+        task.description = Some("  ".into());
+        task.command = "sleep 4".into();
+        let second = row(&task);
+        assert!(
+            second.contains("sleep 4") && second.contains("b-…f3ffce02"),
+            "{second}"
+        );
     }
 
     #[test]

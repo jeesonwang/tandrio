@@ -14,7 +14,9 @@ use super::overlay_build::{
     SkillToggleContext,
 };
 use super::restore::RestoreCapture;
-use super::runtime::{AfterCancel, SessionRuntime, SubagentCancelResult, SubagentSubmitResult};
+use super::runtime::{
+    AfterCancel, RewindOperation, SessionRuntime, SubagentCancelResult, SubagentSubmitResult,
+};
 use super::session_ops::{
     cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
     delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
@@ -783,6 +785,14 @@ impl SessionRuntime {
                     session_operation_error(view, "session operation in progress");
                     return None;
                 }
+                if matches!(self.rewind_rx, Some(RewindOperation::Refreshing { .. })) {
+                    ephemeral_info(
+                        view,
+                        "Wait for history to finish refreshing",
+                        ToastKind::Info,
+                    );
+                    return None;
+                }
                 let submission = view.take_input_submission()?;
                 if submission.image_spans.is_empty() && submission.text.trim().is_empty() {
                     return None;
@@ -812,6 +822,7 @@ impl SessionRuntime {
                 None
             }
             InputEvent::OpenTasks => {
+                self.task_refresh_error = None;
                 match self.handle.list_tree_tasks().await {
                     Ok(tasks) => {
                         let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks }));

@@ -377,14 +377,14 @@ fn open_status_closes_copy() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: sample_status_lines(),
     }));
-    assert!(v.overlays.status.is_some());
+    assert!(v.overlays.detail_list.is_some());
     assert!(v.overlays.copy.is_none(), "opening status must close copy");
     v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
         items: vec!["hello from assistant".into()],
     }));
     assert!(v.overlays.copy.is_some());
     assert!(
-        v.overlays.status.is_none(),
+        v.overlays.detail_list.is_none(),
         "opening copy must close status"
     );
 }
@@ -402,7 +402,7 @@ fn open_model_closes_copy_and_status() {
     assert!(v.overlays.model.is_some());
     assert!(v.overlays.copy.is_none(), "opening model must close copy");
     assert!(
-        v.overlays.status.is_none(),
+        v.overlays.detail_list.is_none(),
         "opening model must close status"
     );
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
@@ -1089,10 +1089,10 @@ fn skill_user_box_does_not_cover_skill_card() {
     assert_ne!(cell_symbol(&v, right, header_y), "│");
 }
 
-fn has_clock(row: &str) -> bool {
-    row.split_whitespace()
-        .last()
-        .is_some_and(|last| chrono::NaiveTime::parse_from_str(last, "%H:%M").is_ok())
+fn ends_in_clock(row: &str) -> bool {
+    row.split_whitespace().next_back().is_some_and(|stamp| {
+        stamp.len() == 5 && chrono::NaiveTime::parse_from_str(stamp, "%H:%M").is_ok()
+    })
 }
 
 #[test]
@@ -1104,19 +1104,19 @@ fn timestamps_only_on_user_messages_and_setting_hides_them() {
     });
     v.draw().expect("draw");
     let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
-    assert!(has_clock(&user), "{user:?}");
+    assert!(ends_in_clock(&user), "{user:?}");
     let assistant = buffer_row(&v, find_row(&v, "assistant-line").expect("assistant"));
-    assert!(!has_clock(&assistant), "{assistant:?}");
+    assert!(!ends_in_clock(&assistant), "{assistant:?}");
 
     v.set_show_timestamps(ShowTimestamps::Off);
     v.draw().expect("hide");
     let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
-    assert!(!has_clock(&user), "{user:?}");
+    assert!(!ends_in_clock(&user), "{user:?}");
 
     v.set_show_timestamps(ShowTimestamps::On);
     v.draw().expect("restore");
     let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
-    assert!(has_clock(&user), "{user:?}");
+    assert!(ends_in_clock(&user), "{user:?}");
 }
 
 #[test]
@@ -1127,7 +1127,7 @@ fn timestamps_follow_inset_content_width_gate() {
     let row = find_row(&narrow, "clock-probe").expect("user row");
     let text = buffer_row(&narrow, row);
     assert!(
-        !has_clock(&text),
+        !ends_in_clock(&text),
         "40-col terminal content is 36 cols, so clocks stay off: {text:?}"
     );
 
@@ -1137,7 +1137,7 @@ fn timestamps_follow_inset_content_width_gate() {
     let row = find_row(&wide, "clock-probe").expect("user row");
     let text = buffer_row(&wide, row);
     assert!(
-        has_clock(&text),
+        ends_in_clock(&text),
         "44-col terminal content is 40 cols, so clocks stay on: {text:?}"
     );
 }
@@ -1288,7 +1288,7 @@ async fn ux_fix_status_copies_untruncated_value() {
     v.handle_crossterm(key_enter());
     wait_clipboard(&mut v, &clipboard, 1).await;
     assert_eq!(clipboard.texts(), vec![value]);
-    assert!(v.overlays.status.is_some());
+    assert!(v.overlays.detail_list.is_some());
 }
 
 #[test]

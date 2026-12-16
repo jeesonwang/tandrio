@@ -219,6 +219,15 @@ impl TuiView {
     }
 
     fn composer_action_hints(&self, unread: usize) -> ActionHints {
+        match self.root_history_notice() {
+            Some(crate::ui::HistoryNotice::Refreshing) => {
+                return ActionHints::single("Refreshing history…")
+            }
+            Some(crate::ui::HistoryNotice::Outdated(_)) => {
+                return ActionHints::new("History outdated · F5 retry", "F5 retry")
+            }
+            None => {}
+        }
         if self.active_subagent_view().is_some() {
             let mut full = Vec::new();
             let mut compact = Vec::new();
@@ -544,7 +553,14 @@ impl TuiView {
             )
         } else if self.overlays.queue_focused() {
             self.queue_action_hints(width)
-        } else if slash_open && (self.replace_pending || self.focus != Focus::Input) {
+        } else if slash_open
+            && (self.replace_pending
+                || self.focus != Focus::Input
+                || matches!(
+                    self.root_history_notice(),
+                    Some(crate::ui::HistoryNotice::Refreshing)
+                ))
+        {
             ActionHints::new("↑/↓ select · Tab complete · Esc close", "↑/↓ · Tab · Esc")
         } else if slash_open {
             ActionHints::new(

@@ -168,6 +168,37 @@ fn viewport(
 }
 
 #[test]
+fn modal_never_leaves_partial_draft_rows() {
+    for height in 22..=34 {
+        for draft in ["draft", "draft\nsecond\nthird"] {
+            let mut v = TuiView::headless_for_test(92, height);
+            v.handle_crossterm(Event::Paste(draft.into()));
+            v.draw().unwrap();
+            let input = v.geometry.input_area;
+            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "layout".into(),
+            }));
+            v.draw().unwrap();
+            let popup = v.overlays.modal_chrome.popup_area.unwrap();
+            if input.intersects(popup) {
+                for y in popup.bottom()..input.bottom() {
+                    assert!(
+                        buffer_row_in(&v, input, y).trim().is_empty(),
+                        "{height}: {}",
+                        v.test_backend()
+                    );
+                }
+            } else {
+                assert!(buffer_has(&v, "draft"));
+            }
+            v.handle_crossterm(key_code(KeyCode::Esc));
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "draft"));
+        }
+    }
+}
+
+#[test]
 fn status_modal_preserves_history_and_restores_queue() {
     for (scrolled, queued) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut v = TuiView::headless_for_test(118, 34);
@@ -189,14 +220,19 @@ fn status_modal_preserves_history_and_restores_queue() {
             v.draw().unwrap();
             assert!(v.geometry.card_layout.is_none());
             let popup = v.overlays.modal_chrome.popup_area.unwrap();
-            assert!(popup.width > 60 && popup.height > 10);
+            assert!(popup.width > 60);
+            if event == KeyCode::Right {
+                assert_eq!(popup.height, 6);
+            } else {
+                assert!(popup.height > 10);
+            }
             assert_eq!(viewport(&v), before);
         }
         let y = find_row(&v, "key-10").unwrap();
         let x = v.overlays.modal_chrome.popup_area.unwrap().x + 4;
         v.handle_crossterm(mouse_down(x, y));
         v.handle_crossterm(mouse_up(x, y));
-        assert_eq!(v.overlays.status.as_ref().unwrap().selected, 10);
+        assert_eq!(v.overlays.detail_list.as_ref().unwrap().selected, 10);
         v.handle_crossterm(key_code(KeyCode::Esc));
         v.draw().unwrap();
         assert_eq!(v.geometry.cue_area, cue);

@@ -1014,12 +1014,12 @@ async fn status_overlay_enter_copies_without_closing() {
     }));
     assert!(v.handle_crossterm(key_enter()).is_none());
     assert!(
-        v.overlays.status.is_some(),
+        v.overlays.detail_list.is_some(),
         "Enter must not close the status overlay"
     );
     assert!(v.handle_crossterm(key('x')).is_none());
     assert!(
-        v.overlays.status.is_some(),
+        v.overlays.detail_list.is_some(),
         "printable keys must be swallowed"
     );
 }
@@ -1035,7 +1035,7 @@ fn status_overlay_is_modal() {
         .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
         .is_none());
     assert!(
-        v.overlays.status.is_some(),
+        v.overlays.detail_list.is_some(),
         "Ctrl+D must not EOF while status is open"
     );
 
@@ -1050,7 +1050,7 @@ fn status_overlay_is_modal() {
         "click outside status must not enter scrollback"
     );
     assert!(v.selection.is_none());
-    assert!(v.overlays.status.is_none());
+    assert!(v.overlays.detail_list.is_none());
     assert!(!v.slash_card_open());
 }
 
@@ -1498,7 +1498,7 @@ fn open_rename_closes_copy_status_model() {
     assert!(v.overlays.rename.is_some());
     assert!(v.overlays.copy.is_none(), "opening rename must close copy");
     assert!(
-        v.overlays.status.is_none(),
+        v.overlays.detail_list.is_none(),
         "opening rename must close status"
     );
     assert!(
@@ -2216,7 +2216,7 @@ fn resume_picker_empty_keeps_full_size_and_esc_returns_to_chat() {
     assert_eq!(popup, expected);
     assert!(v.overlays.modal_chrome.resume_tab_rects.is_some());
     assert!(buffer_has(&v, "←/→/Tab page"));
-    let row = find_row_in(&v, body, "No sessions").unwrap();
+    let row = find_row_in(&v, body, "No other sessions").unwrap();
     let detail = find_row_in(
         &v,
         body,
@@ -2228,7 +2228,7 @@ fn resume_picker_empty_keeps_full_size_and_esc_returns_to_chat() {
     assert!(above.abs_diff(below) <= 1, "{}", v.test_backend());
     let line = buffer_row_in(&v, body, row);
     assert!(line.trim_start().len().abs_diff(line.trim_end().len()) <= 1);
-    assert!(buffer_has(&v, "No sessions"));
+    assert!(buffer_has(&v, "No other sessions"));
     assert!(buffer_has(&v, "Esc Back to chat"));
     assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
 
@@ -2395,7 +2395,7 @@ fn resume_picker_enter_on_empty_filter_does_not_resume() {
     assert!(v.handle_crossterm(key('z')).is_none());
     let _ = v.draw();
     assert!(buffer_has(&v, "No matching sessions"));
-    assert!(!buffer_has(&v, "No sessions"));
+    assert!(!buffer_has(&v, "No other sessions"));
     assert!(v.overlays.modal_chrome.search_bar_rect.is_some());
     assert!(v.handle_crossterm(key_enter()).is_none());
     assert!(v.overlays.resume.is_some());
@@ -3255,7 +3255,7 @@ fn resume_picker_refresh_to_empty_displays_empty_state() {
         },
     )));
     let _ = v.draw();
-    assert!(buffer_has(&v, "No sessions"));
+    assert!(buffer_has(&v, "No other sessions"));
     assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     assert!(v.overlays.resume.is_none());
@@ -5906,7 +5906,7 @@ fn resume_picker_distinguishes_loading_empty_and_no_matches() {
     )));
     v.draw().unwrap();
     assert_eq!(v.overlays.modal_chrome.popup_area, original);
-    assert!(buffer_has(&v, "No sessions"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "No other sessions"), "{}", v.test_backend());
     status_labels.push(
         v.overlays
             .resume
@@ -5974,7 +5974,7 @@ fn resume_picker_distinguishes_loading_empty_and_no_matches() {
         status_labels,
         [
             "Scanning sessions…",
-            "No sessions",
+            "No other sessions",
             "No headless sessions",
             "No matching sessions"
         ]
@@ -6091,7 +6091,7 @@ fn resume_modal_directory_error_is_distinct_from_empty_and_unreadable() {
         v.test_backend()
     );
     assert!(buffer_has(&v, "permission denied"), "{}", v.test_backend());
-    assert!(!buffer_has(&v, "No sessions"));
+    assert!(!buffer_has(&v, "No other sessions"));
     assert!(!buffer_has(&v, "Scanning sessions…"));
 }
 

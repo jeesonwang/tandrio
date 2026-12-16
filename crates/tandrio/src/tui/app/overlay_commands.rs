@@ -75,6 +75,26 @@ impl TuiView {
                         ack
                     }
                 }
+                OverlayOpen::Worktrees { lines } => {
+                    // An async scan must not dismiss a newer dialog or permission request.
+                    if self.card_slot_occupied()
+                        || self.overlays.queue_focused()
+                        || !self.subagent_view_stack.is_empty()
+                    {
+                        self.show_toast(
+                            "Run /worktree again after closing the current view",
+                            Duration::from_secs(2),
+                            ToastKind::Info,
+                        );
+                        return OverlayAck::Hosted;
+                    }
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Worktrees);
+                    let ack = self.overlays.open(OverlayOpen::Worktrees { lines });
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
                 OverlayOpen::Status { mut lines } => {
                     self.cancel_esc_arm();
                     self.append_notifications(&mut lines);
@@ -281,9 +301,9 @@ impl TuiView {
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }
-                    OverlayKind::Status => {
+                    OverlayKind::Status | OverlayKind::Worktrees => {
                         self.cancel_esc_arm();
-                        self.overlays.close(OverlayKind::Status);
+                        self.overlays.close(kind);
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }

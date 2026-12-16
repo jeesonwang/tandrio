@@ -1,6 +1,7 @@
 use super::*;
 use crate::tui::overlays::{
-    CopyState, EffortState, ForkState, ModelState, PermissionsState, RenameState, StatusState,
+    CopyState, DetailListKind, DetailListState, EffortState, ForkState, ModelState,
+    PermissionsState, RenameState,
 };
 
 fn action_text(v: &TuiView, width: usize) -> String {
@@ -73,6 +74,28 @@ fn parked_continuations_and_images_do_not_advertise_question_help() {
     assert_no_actions(&v, &["? Help"]);
     assert_eq!(action_text(&v, 80), "↵ Send");
     assert!(v.handle_crossterm(key('?')).is_none());
+}
+
+#[test]
+fn history_refresh_keeps_draft_and_attachment_until_submission_is_available() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_input("unsent draft ");
+    assert!(v
+        .input
+        .insert_image(protocol::ImageRef::path("fixture.png")));
+    let draft = v.input_draft();
+    v.set_history_notice(Some(crate::ui::HistoryNotice::Refreshing));
+
+    assert_eq!(action_text(&v, 80), "Refreshing history…");
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert_eq!(v.input_draft(), draft);
+
+    v.set_history_notice(None);
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::ComposerSubmit(submission))
+            if submission.text == draft.text && submission.image_spans == draft.image_spans
+    ));
 }
 
 #[test]
@@ -292,12 +315,8 @@ fn empty_picker_and_copy_lists_do_not_advertise_actions() {
                 })
             }
             3 => {
-                v.overlays.status = Some(StatusState {
-                    lines: Vec::new(),
-                    selected: 0,
-                    expanded: false,
-                    detail_scroll: 0,
-                })
+                v.overlays.detail_list =
+                    Some(DetailListState::new(DetailListKind::Status(Vec::new())))
             }
             4 => {
                 v.overlays.rewind = Some(RewindState::Picker {

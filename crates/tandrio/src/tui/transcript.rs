@@ -641,10 +641,10 @@ impl TranscriptModel {
             } => {
                 self.system(
                     &format!(
-                        "Compaction completed in {}s.\n\nContext compacted: {} → {} tokens",
-                        elapsed.as_secs(),
+                        "◇ Compacted · {} → {} tokens · {}",
                         format_token_count(*before_tokens),
                         format_token_count(*after_tokens),
+                        format_worked(*elapsed),
                     ),
                     SystemKind::Info,
                 );
@@ -5178,7 +5178,7 @@ mod tests {
                 text,
                 kind: SystemKind::Info,
                 ..
-            }] if text == "Compaction completed in 42s.\n\nContext compacted: 249.2k → 12.6k tokens"
+            }] if text == "◇ Compacted · 249.2k → 12.6k tokens · 42s"
         ));
     }
 

@@ -150,7 +150,7 @@ fn ux_error_toast_outlasts_success_and_is_retained_in_status() {
     assert!(buffer_has(&v, "Clipboard failed"), "{}", v.test_backend());
     v.tick(now + Duration::from_secs(7));
     v.overlay(OverlayCommand::Open(OverlayOpen::Status { lines: vec![] }));
-    let lines = &v.overlays.status.as_ref().unwrap().lines;
+    let lines = v.overlays.detail_list.as_ref().unwrap().status_lines();
     assert!(lines.iter().any(|(_, value)| value == "Clipboard failed"));
     assert!(lines.iter().any(|(_, value)| value == "Copied selection"));
 }
@@ -232,7 +232,7 @@ fn ux_status_retains_complete_recent_notifications_without_repeating_them() {
     v.toast(&long_error, Duration::from_secs(2), ToastKind::Danger);
     v.draw().unwrap();
     v.overlay(OverlayCommand::Open(OverlayOpen::Status { lines: vec![] }));
-    let lines = &v.overlays.status.as_ref().unwrap().lines;
+    let lines = v.overlays.detail_list.as_ref().unwrap().status_lines();
     assert_eq!(lines.len(), 20);
     assert_eq!(
         lines[0].1, long_error,

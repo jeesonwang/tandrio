@@ -20,6 +20,7 @@ pub enum OverlayKind {
     Skills,
     Copy,
     Status,
+    Worktrees,
     Subagents,
     Agents,
     Model,
@@ -98,6 +99,22 @@ pub enum WorktreeChoiceKind {
     New,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeStatus {
+    Clean,
+    Modified,
+    Unverifiable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRow {
+    pub name: String,
+    pub status: WorktreeStatus,
+    pub locked: bool,
+    pub sessions: usize,
+    pub details: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayOpen {
     Help {
@@ -116,6 +133,9 @@ pub enum OverlayOpen {
     },
     Copy {
         items: Vec<String>,
+    },
+    Worktrees {
+        lines: Vec<WorktreeRow>,
     },
     Status {
         lines: Vec<(String, String)>,

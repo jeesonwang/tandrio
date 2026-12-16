@@ -401,7 +401,7 @@ impl TuiView {
                 .find(|(_, rect, _)| rect.contains(pos))
                 .cloned()
             {
-                if let Some(status) = self.overlays.status.as_mut() {
+                if let Some(status) = self.overlays.detail_list.as_mut() {
                     status.selected = idx;
                     self.dirty = true;
                     return None;
@@ -522,7 +522,7 @@ impl TuiView {
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
-            || self.overlays.status.is_some()
+            || self.overlays.detail_list.is_some()
             || self.overlays.subagents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
