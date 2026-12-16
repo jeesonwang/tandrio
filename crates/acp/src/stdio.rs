@@ -1320,17 +1320,20 @@ mod tests {
         failed.node_mut().panic_after_pending = true;
         PANIC_REAPER.push(failed);
         PANIC_REAPER.push(output.owner.take().unwrap());
+        // PaidIo refunds its credit before DirectionCompletion clears the
+        // output bit. The budget alone cannot confirm output retirement.
         until(|| {
-            PANIC_REAPER.panics.load(Ordering::Acquire) == 1
-                && budget.snapshot().bytes == owner_bytes() + Receipt::bytes()
+            PANIC_REAPER.panics.load(Ordering::Acquire) == 1 && !receipt.status().pending_output
         });
         assert_eq!(
             budget.snapshot().bytes,
             owner_bytes() + Receipt::bytes(),
             "panic is not proof of actual blocking read exit"
         );
-        assert_eq!(receipt.status().failed_directions, 1);
-        assert_eq!(receipt.status().pending_directions, 1);
+        let status = receipt.status();
+        assert!(status.failed_input && status.pending_input);
+        assert_eq!(status.failed_directions, 1);
+        assert_eq!(status.pending_directions, 1);
         // The production recovery path requeues the same pipe after its
         // pending poll panicked; no reconstruction/new worker is needed.
         PANIC_REAPER.retry(&receipt);
