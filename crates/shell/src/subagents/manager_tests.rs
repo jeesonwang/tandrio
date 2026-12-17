@@ -385,6 +385,23 @@ async fn wait_for_status(
     }
 }
 
+async fn wait_for_parked<T: std::fmt::Debug>(
+    parked: &Notify,
+    wait_task: &mut tokio::task::JoinHandle<T>,
+    label: &str,
+) {
+    tokio::select! {
+        biased;
+        _ = parked.notified() => {}
+        res = &mut *wait_task => {
+            panic!("wait_agent exited before parking ({label}): {res:?}");
+        }
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            panic!("timed out waiting for wait_agent to park ({label})");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_same_parent_duplicate_task_name_allows_at_most_one_and_hides_uncommitted_placeholder(
 ) {
@@ -1426,12 +1443,12 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
     let wait_mgr = h_b.manager.clone();
     let wait_root = h_b.root_id.clone();
     let wait_cancel = cancel.clone();
-    let wait_task = tokio::spawn(async move {
+    let mut wait_task = tokio::spawn(async move {
         wait_mgr
             .wait_agent(&wait_root, Some(5_000), &wait_cancel)
             .await
     });
-    parked.notified().await;
+    wait_for_parked(&parked, &mut wait_task, "block for review").await;
     assert!(
         !wait_task.is_finished(),
         "wait_agent must block for /root/review instead of returning stale /root/build"
@@ -1661,13 +1678,16 @@ async fn wait_agent_subscribes_before_check_honors_parent_input_without_consumin
     let child_wait_mgr = h.manager.clone();
     let child_sid = build_sid.clone();
     let child_cancel = cancel.clone();
-    let child_wait = tokio::spawn(async move {
+    let mut child_wait = tokio::spawn(async move {
         child_wait_mgr
             .wait_agent(&child_sid, Some(10), &child_cancel)
             .await
     });
-    child_parked.notified().await;
-    let child_res = child_wait.await.unwrap().unwrap();
+    let child_res = tokio::select! {
+        biased;
+        _ = child_parked.notified() => child_wait.await.unwrap().unwrap(),
+        res = &mut child_wait => res.unwrap().unwrap(),
+    };
     assert!(
         child_res.timed_out,
         "child wait_agent must NOT be interrupted by /root's ParentInputWatch: {child_res:?}"
@@ -13276,14 +13296,28 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
         )
         .await;
     }
-    let _ = h
-        .manager
-        .wait_agent(&h.root_id, Some(20), &cancel)
-        .await
-        .unwrap();
+    loop {
+        let _ = h
+            .manager
+            .wait_agent(&h.root_id, Some(20), &cancel)
+            .await
+            .unwrap();
+        let has_unobserved = h
+            .manager
+            .shared
+            .tree
+            .lock()
+            .unwrap()
+            .nodes_by_session
+            .get(&h.root_id)
+            .is_some_and(|node| node.activity_log.has_unobserved());
+        if !has_unobserved {
+            break;
+        }
+    }
 
     // 1. Coalesces 2 direct-child TurnResults within window, leaving bodies separate,
-    //    and exits as soon as last running direct child finishes (without waiting full 1.5s).
+    //    and exits as soon as last running direct child finishes (without waiting full 5s).
     let c1_sid = h.manager.resolve_target(&h.root_id, "/root/c1").unwrap();
     let c2_sid = h.manager.resolve_target(&h.root_id, "/root/c2").unwrap();
     {
@@ -13294,19 +13328,19 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     let parked = Arc::new(Notify::new());
     h.manager.set_wait_hooks(WaitTestHooks {
         parked: Some(Arc::clone(&parked)),
-        coalesce_ms: Some(1_500),
+        coalesce_ms: Some(5_000),
         ..Default::default()
     });
     let wait_mgr = h.manager.clone();
     let wait_root = h.root_id.clone();
     let wait_cancel = cancel.clone();
-    let started = tokio::time::Instant::now();
-    let wait_task = tokio::spawn(async move {
+    let mut wait_task = tokio::spawn(async move {
         wait_mgr
-            .wait_agent(&wait_root, Some(5_000), &wait_cancel)
+            .wait_agent(&wait_root, Some(10_000), &wait_cancel)
             .await
     });
-    parked.notified().await;
+    wait_for_parked(&parked, &mut wait_task, "coalesce early exit").await;
+    let started = tokio::time::Instant::now();
 
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
@@ -13363,7 +13397,7 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     }
     let res = wait_task.await.unwrap().unwrap();
     assert!(!res.timed_out);
-    assert!(started.elapsed() < Duration::from_millis(1_000));
+    assert!(started.elapsed() < Duration::from_millis(3_000));
     assert!(res.message.contains("/root/c1"));
     assert!(res.message.contains("/root/c2"));
     assert!(!res.message.contains("FIRST_BODY_SECRET"));
@@ -13402,18 +13436,19 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     let parked2 = Arc::new(Notify::new());
     h.manager.set_wait_hooks(WaitTestHooks {
         parked: Some(Arc::clone(&parked2)),
-        coalesce_ms: Some(1_500),
+        coalesce_ms: Some(10_000),
         ..Default::default()
     });
     let wait_mgr2 = h.manager.clone();
     let wait_root2 = h.root_id.clone();
     let wait_cancel2 = cancel.clone();
-    let wait_task2 = tokio::spawn(async move {
+    let started2 = tokio::time::Instant::now();
+    let mut wait_task2 = tokio::spawn(async move {
         wait_mgr2
-            .wait_agent(&wait_root2, Some(120), &wait_cancel2)
+            .wait_agent(&wait_root2, Some(600), &wait_cancel2)
             .await
     });
-    parked2.notified().await;
+    wait_for_parked(&parked2, &mut wait_task2, "capped coalesce").await;
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
         state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Completed;
@@ -13437,12 +13472,13 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
         "capped coalesce with activity must return timed_out: false"
     );
     assert!(res2.message.contains("/root/c1"));
+    assert!(started2.elapsed() < Duration::from_millis(5_000));
 
     // 3. Photo-finish during coalescing: /root parent_input wins without advancing cursor!
     let parked3 = Arc::new(Notify::new());
     h.manager.set_wait_hooks(WaitTestHooks {
         parked: Some(Arc::clone(&parked3)),
-        coalesce_ms: Some(1_500),
+        coalesce_ms: Some(5_000),
         ..Default::default()
     });
     {
@@ -13453,12 +13489,12 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     let wait_mgr3 = h.manager.clone();
     let wait_root3 = h.root_id.clone();
     let wait_cancel3 = cancel.clone();
-    let wait_task3 = tokio::spawn(async move {
+    let mut wait_task3 = tokio::spawn(async move {
         wait_mgr3
-            .wait_agent(&wait_root3, Some(5_000), &wait_cancel3)
+            .wait_agent(&wait_root3, Some(10_000), &wait_cancel3)
             .await
     });
-    parked3.notified().await;
+    wait_for_parked(&parked3, &mut wait_task3, "photo finish").await;
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
         state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Completed;
@@ -13628,8 +13664,9 @@ async fn wait_agent_photo_finish_preserves_winner_class_boundary() {
     let mgr1 = h.manager.clone();
     let root1 = h.root_id.clone();
     let cancel1 = cancel.clone();
-    let wait1 = tokio::spawn(async move { mgr1.wait_agent(&root1, Some(5_000), &cancel1).await });
-    parked1.notified().await;
+    let mut wait1 =
+        tokio::spawn(async move { mgr1.wait_agent(&root1, Some(5_000), &cancel1).await });
+    wait_for_parked(&parked1, &mut wait1, "note wins over turn result").await;
 
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
@@ -13694,8 +13731,9 @@ async fn wait_agent_photo_finish_preserves_winner_class_boundary() {
     let root2 = h.root_id.clone();
     let cancel2 = cancel.clone();
     let started = tokio::time::Instant::now();
-    let wait2 = tokio::spawn(async move { mgr2.wait_agent(&root2, Some(5_000), &cancel2).await });
-    parked2.notified().await;
+    let mut wait2 =
+        tokio::spawn(async move { mgr2.wait_agent(&root2, Some(5_000), &cancel2).await });
+    wait_for_parked(&parked2, &mut wait2, "note interrupts coalescing").await;
 
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
@@ -13909,9 +13947,9 @@ async fn wait_agent_coalescing_covers_pending_init_commit_and_rollback() {
     let mgr_w1 = h.manager.clone();
     let root_w1 = h.root_id.clone();
     let cancel_w1 = cancel.clone();
-    let wait1 =
+    let mut wait1 =
         tokio::spawn(async move { mgr_w1.wait_agent(&root_w1, Some(5_000), &cancel_w1).await });
-    parked1.notified().await;
+    wait_for_parked(&parked1, &mut wait1, "pending_init sibling coalesce").await;
 
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
@@ -13985,9 +14023,9 @@ async fn wait_agent_coalescing_covers_pending_init_commit_and_rollback() {
     let root_w2 = h.root_id.clone();
     let cancel_w2 = cancel.clone();
     let started2 = tokio::time::Instant::now();
-    let wait2 =
+    let mut wait2 =
         tokio::spawn(async move { mgr_w2.wait_agent(&root_w2, Some(5_000), &cancel_w2).await });
-    parked2.notified().await;
+    wait_for_parked(&parked2, &mut wait2, "pending_init rollback coalesce").await;
 
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
