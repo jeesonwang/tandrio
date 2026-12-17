@@ -4187,6 +4187,9 @@ async fn pc_request_aux_gate() {
                     r#"{"verdict":"allow","reason":""}"#,
                 ),
             ] {
+                if !small && marker == "Generate the session title now" {
+                    continue;
+                }
                 Mock::given(method("POST"))
                     .and(body_string_contains(marker))
                     .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -4220,7 +4223,7 @@ async fn pc_request_aux_gate() {
                 generate_session_title(&router, &history, &cancel)
                     .await
                     .as_deref(),
-                Some("Change")
+                if small { Some("Change") } else { None }
             );
             let tools = snapshot_with_mcp_query();
             let approval = || {
@@ -4241,7 +4244,7 @@ async fn pc_request_aux_gate() {
             let verdict = approval().await;
             assert_eq!(verdict, ApprovalVerdict::Allow);
             let received = server.received_requests().await.unwrap();
-            assert_eq!(received.len(), 2);
+            assert_eq!(received.len(), if small { 2 } else { 1 });
             for req in received {
                 let json = req.body_json::<serde_json::Value>().unwrap();
                 assert_eq!(json["model"], model);
@@ -4257,7 +4260,7 @@ async fn pc_request_aux_gate() {
                 .respond_with(
                     ResponseTemplate::new(400).set_body_string("unsupported cache_control"),
                 )
-                .expect(2)
+                .expect(if small { 2 } else { 1 })
                 .mount(server)
                 .await;
             assert!(generate_session_title(&router, &history, &cancel)
@@ -4270,7 +4273,10 @@ async fn pc_request_aux_gate() {
                     ..
                 }
             ));
-            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                if small { 2 } else { 1 }
+            );
             assert!(unused.received_requests().await.unwrap().is_empty());
             assert_eq!(
                 serde_json::to_value(chat.usage_snapshot().await.unwrap()).unwrap(),
@@ -5693,4 +5699,98 @@ async fn native_review_requires_the_bound_first_endpoint_before_http() {
         assert_eq!(failure.endpoint.as_ref(), Some(&actual));
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn session_title_requires_small_model_while_other_aux_roles_fallback_to_main() {
+    use shell::aux_model::title::generate_session_title_from_excerpt;
+    use shell::aux_model::AuxModelRole;
+
+    let main_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("Pending tool call to classify"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"allow","reason":""}"#,
+        )))
+        .expect(1)
+        .mount(&main_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("Classify the reasoning difficulty"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("medium")))
+        .expect(1)
+        .mount(&main_server)
+        .await;
+
+    let main = route_for_server(
+        &main_server,
+        "openai",
+        "gpt-5-main",
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+        false,
+    );
+    let main_clone = main.clone();
+    let router = AuxModelRouter::new(
+        SmallModelRoute::Unconfigured,
+        Arc::new(move || main_clone.clone()),
+        None,
+        None,
+        Arc::new(SamplerAuxClient::native()),
+    );
+
+    assert!(matches!(
+        router.resolve_route(AuxModelRole::SessionTitle),
+        Err(AuxLlmError::UnauthorizedOrDisabled(_))
+    ));
+    let cancel = CancellationToken::new();
+    let items = vec![
+        ConversationItem::user("implement OAuth login flow"),
+        ConversationItem::assistant("Done.", vec![]),
+    ];
+    assert_eq!(generate_session_title(&router, &items, &cancel).await, None);
+    assert_eq!(
+        generate_session_title_from_excerpt(
+            &router,
+            "User: implement OAuth login flow",
+            DEFAULT_TITLE_TIMEOUT,
+            &cancel,
+        )
+        .await,
+        None
+    );
+    assert!(main_server.received_requests().await.unwrap().is_empty());
+
+    let (approval_route, approval_distinct) = router
+        .resolve_route(AuxModelRole::ApprovalClassify)
+        .expect("approval should fall back to main");
+    assert!(!approval_distinct);
+    assert_eq!(approval_route.model_id, main.model_id);
+    let tools = snapshot_with_mcp_query();
+    let verdict = classify_approval(
+        &router,
+        &[ConversationItem::user("cargo test")],
+        &tools,
+        PendingApprovalContext {
+            tool_name: "bash",
+            classifier_input: r#"{"command":"cargo test"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+        &cancel,
+    )
+    .await;
+    assert_eq!(verdict, ApprovalVerdict::Allow);
+
+    let (diff_route, diff_distinct) = router
+        .resolve_route(AuxModelRole::DifficultyClassify)
+        .expect("difficulty should fall back to main");
+    assert!(!diff_distinct);
+    assert_eq!(diff_route.model_id, main.model_id);
+    let difficulty = classify_difficulty(&router, "add unit tests for auth", &cancel).await;
+    assert_eq!(difficulty, Some(DifficultyLevel::Medium));
+
+    assert_eq!(main_server.received_requests().await.unwrap().len(), 2);
 }

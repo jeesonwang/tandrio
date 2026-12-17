@@ -17,7 +17,7 @@
 本次设计同时引入两项互补能力：
 
 1. **AUTO 自动审批模式（`PermissionMode::Auto`）**：参考 Qwen Code AUTO 模式，对未命中静态规则的工具调用走三层过滤——第一层工作区内编辑快路径 → 第二层安全工具白名单 → 第三层 LLM 审批分类器；安全操作自动放行，拿不准的一律回退问人。
-2. **可配置小模型（`[small_model]`）**：在 `~/.tandrio/config.toml` 中通过极简的两字段（`provider` + `model`）指向 `[[providers]]` 里已登记的模型，复用其端点、协议与密钥，支持本地 Ollama（`auth_scheme = "none"`，内容不出本机）；未配置时自动回退主模型。代码层按**辅助角色**而非模型做抽象，使标题生成、难度分类与审批分类共用同一调用接口，并可独立演进。
+2. **可配置小模型（`[small_model]`）**：在 `~/.tandrio/config.toml` 中通过极简的两字段（`provider` + `model`）指向 `[[providers]]` 里已登记的模型，复用其端点、协议与密钥，支持本地 Ollama（`auth_scheme = "none"`，内容不出本机）；未配置时审批分类与难度分类自动回退主模型（会话标题生成除外：未配置时不调用任何模型、不回退主模型，保留现有截取预览方式）。代码层按**辅助角色**而非模型做抽象，使标题生成、难度分类与审批分类共用同一调用接口，并可独立演进。
 
 Tandrio 现有架构已为本方案提供了良好基础：
 - [rules.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/rules.rs#L551-L677) 的 `PermissionPolicy::evaluate_all` 已严格实现 `Deny > Ask > Allow > None(default)`；
@@ -39,9 +39,9 @@ Tandrio 现有架构已为本方案提供了良好基础：
    - 第二层：安全工具白名单（仅限内置只读/元数据工具，MCP 工具永不进白名单）；
    - 第三层：LLM 审批分类器（输出仅认 `allow` / `block` 两档，`block` 映射为权限裁决 `Ask` 问人；`temperature = 0`；思考档 `Low`；第一阶段调 `[small_model]` 超时 10 秒，超时后若与主模型不同则主模型再审一次 30 秒，若未配置 `[small_model]` 或与主模型相同则第一阶段直接采用 30 秒且不二次重试；任意超时、报错或解析失败均按 `block` 即问人处理）。
 4. **工具安全投影 `classifier_input()`**：每个工具默认返回空字符串 `""`，绝不泄漏原始参数给分类器；仅显式 override 的工具才将路径、shell 命令、URI 等安全相关字段脱敏投影出来；MCP 工具默认走有界 JSON 投影（含截断标志与显式截断标记）。
-5. **`[small_model]` 极简配置**：仅 `provider` 与 `model` 两字段，复用对应 `[[providers]]` 登记的端点、协议、鉴权和请求头；支持本地 Ollama；未配置或配置无效时回退主模型（配置无效发出非致命 warning）。
+5. **`[small_model]` 极简配置**：仅 `provider` 与 `model` 两字段，复用对应 `[[providers]]` 登记的端点、协议、鉴权和请求头；支持本地 Ollama；未配置或配置无效时（配置无效发出非致命 warning），审批分类与难度分类回退主模型，但会话标题角色除外（不调用任何模型、不回退主模型，走现有截取预览方式）。
 6. **按角色抽象的辅助模型层**：`AuxModelRole::{SessionTitle, DifficultyClassify, ApprovalClassify}` 共用统一路由器与客户端接口，未来可零侵入地按角色切到不同模型。
-7. **先接入三大辅助角色**：`ApprovalClassify`（AUTO 第三层）、`SessionTitle`（首轮实质交互完成后后台异步生成，不覆盖 `manual: true`）和 `DifficultyClassify`（`/effort auto` 下按任务难度自动定档，固定标签 `simple | medium | complex` 分别映射 `low | medium | high` 并对当前模型 `thinking_map` 夹档，解析失败或超时 4 秒回退默认档）。每个角色独立提示词、独立输出契约、独立超时与静默降级，绝不向主流程抛错。
+7. **先接入三大辅助角色**：`ApprovalClassify`（AUTO 第三层）、`SessionTitle`（仅在 `[small_model]` 已配置且可用时于首轮实质交互完成后后台异步生成，不覆盖 `manual: true`；未配置或连接不可用时跳过且不回退主模型，保留现有截取预览）和 `DifficultyClassify`（`/effort auto` 下按任务难度自动定档，固定标签 `simple | medium | complex` 分别映射 `low | medium | high` 并对当前模型 `thinking_map` 夹档，解析失败或超时 4 秒回退默认档）。每个角色独立提示词、独立输出契约、独立超时与静默降级，绝不向主流程抛错。
 
 ### 非目标（Non-Goals）
 
@@ -426,7 +426,8 @@ pub trait AuxLlmClient: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub enum SmallModelRoute {
-    /// 未配置 `[small_model]`，或配置本身格式无效降级：静默/warning 回退主模型。
+    /// 未配置 `[small_model]`，或配置本身格式无效降级：审批/难度角色静默/warning 回退主模型；
+    /// `SessionTitle` 角色除外（不调用任何模型、不回退主模型，保留现有截取预览）。
     Unconfigured,
     /// `[small_model]` 已解析且在当前会话/连接可用。
     Available(RouteSnapshot),
@@ -439,7 +440,7 @@ pub enum SmallModelRoute {
 - `AuxModelRouter`：
   - 持有 `small_model: SmallModelRoute`、主模型快照读取器（取当前会话主 `RouteSnapshot`）、可选 `sampling_access: Option<Arc<dyn sampler::SamplingAccess>>`（由 `SessionWiring.sampling_access` 注入并向子 Agent 继承）、可选连接级 `content_budget: Option<Arc<protocol::ContentBudget>>`（来自 `TurnCtx.events.budget()`）及 `Arc<dyn AuxLlmClient>`（生产环境为内部持有 `OneShotSampler` 的 `SamplerAuxClient`）；
   - `resolve_route(&self, role: AuxModelRole) -> Result<(RouteSnapshot, bool /* is_distinct_from_main */), AuxLlmError>`：
-    - `SmallModelRoute::Unconfigured` → 取 `(main_route, false)`（回退主模型）；
+    - `SmallModelRoute::Unconfigured` → 当 `role == AuxModelRole::SessionTitle` 时直接返回 `Err(AuxLlmError::UnauthorizedOrDisabled(...))`（不回退主模型、0 次 HTTP 请求，标题保留现有截取预览）；其余角色（`ApprovalClassify` / `DifficultyClassify`）取 `(main_route, false)`（回退主模型）；
     - `SmallModelRoute::Available(small)` → 取 `(small, is_distinct_from_main)`；
     - `SmallModelRoute::UnavailableInConnection { .. }` → **立即返回 `Err(AuxLlmError::UnauthorizedOrDisabled(...))`**，所有三个角色直接原地安全降级（`SessionTitle -> None`、`DifficultyClassify -> None`、`ApprovalClassify -> Block { unavailable: true } -> Ask`），**对小模型和主模型均发出 0 次 HTTP 请求**，绝不允许绕回主模型泄露隐私或产生未授权计费；
   - **ACP / 受保护模式强制连接授权 + 单一全流程截止期限**：
@@ -493,7 +494,7 @@ pub enum SmallModelRoute {
 
 #### 5.6.3 `title.rs`：会话自动标题
 
-- **触发时机**：在 [turn.rs](file:///Users/wjs/work/ossp/tandrio/crates/shell/src/session/turn.rs#L690-L696) 完成一轮成功回复后，仅当 `!input.is_background_wake && ctx.auto_title_enabled == true`（仅根会话非后台唤醒用户轮触发，子 Agent 与后台唤醒轮不触发）、该会话已有实质用户消息且尚未生成过自动标题、也无 `SessionMetaItem { manual: true, .. }` 时，记录当前已存在的 `SessionMetaItem` 数量快照 `expected_meta_count`，在后台 `tokio::spawn` 发起一次 `AuxModelRole::SessionTitle` 调用，**完全不阻塞当前 turn 结束与下一个用户输入**（若 `SmallModelRoute::UnavailableInConnection` 直接静默返回 `None`）。
+- **触发时机**：在 [turn.rs](file:///Users/wjs/work/ossp/tandrio/crates/shell/src/session/turn.rs#L845-L907) 完成一轮成功回复后，仅当 `!input.is_background_wake && ctx.auto_title_enabled == true`（仅根会话非后台唤醒用户轮触发，子 Agent 与后台唤醒轮不触发）、`ctx.aux_model.small_model()` 为 `SmallModelRoute::Available(_)`（未配置 `Unconfigured` 或当前连接不可用 `UnavailableInConnection` 均直接跳过，不调用任何模型、不回退主模型，保留现有截取预览方式）、该会话已有实质用户消息且尚未生成过自动标题、也无 `SessionMetaItem { manual: true, .. }` 时，记录当前已存在的 `SessionMetaItem` 数量快照 `expected_meta_count`，在后台 `tokio::spawn` 发起一次 `AuxModelRole::SessionTitle` 调用，**完全不阻塞当前 turn 结束与下一个用户输入**（`title.rs` 内部入口同样对非 `Available` 状态直接返回 `None`）。
 - **提示词与清洗**（参考 Qwen `sessionTitle.ts`）：
   - 独立 `TITLE_SYSTEM_PROMPT`（自适应用户消息主语言：英文 3-7 词 / 中日韩约 8-20 字，无引号、无反引号、无结尾标点）；
   - 提取最近 20 条中的用户/助手纯文本摘要（截断至 1,000 字符，过滤 `<system-reminder>` 与环境上下文；用户文本同样按 `skill_invocation.original_input` → `user_authored_text` → `content` 优先级提取，并经 `redact_sensitive_text` 脱敏）；
@@ -571,9 +572,9 @@ pub enum SmallModelRoute {
      ```
      再由独立辅助函数 `parse_small_model_section(...)` 校验表结构、允许键名（仅 `provider`、`model`）与非空字符串类型；任意格式错误、未知键或非表值均记录 warning 并安全丢弃，绝不影响主模型加载与启动。
    - `AppConfig` 新增 `pub small_model: Option<RouteSnapshot>`：
-     - 若配置缺失，返回 `None`（静默回退主模型）；
+     - 若配置缺失，返回 `None`（审批分类与难度分类静默回退主模型；会话标题角色除外，不调用任何模型，保留现有截取预览）；
      - 支持指向具名 `[[providers]]` 或无 `[[providers]]` 时的隐式 `provider = "default"`；
-     - 若格式非法、未知字段、仅配了其一或为空串、或 `provider` 在 `ProviderCatalog` 中找不到、或 `model` 不在该 provider 的 `[[providers.models]]` 中，则将 `small_model` 设为 `None`（回退主模型），并将清晰 warning 汇入 `ProviderCatalog.warnings`（复用既有启动警告 / toast 通路，同时在 `/status` 展示生效状态），**不阻塞主模型与进程启动**；
+     - 若格式非法、未知字段、仅配了其一或为空串、或 `provider` 在 `ProviderCatalog` 中找不到、或 `model` 不在该 provider 的 `[[providers.models]]` 中，则将 `small_model` 设为 `None`（审批分类与难度分类回退主模型；会话标题角色除外，不调用任何模型，保留现有截取预览），并将清晰 warning 汇入 `ProviderCatalog.warnings`（复用既有启动警告 / toast 通路，同时在 `/status` 展示生效状态），**不阻塞主模型与进程启动**；
      - 匹配成功则构造对应 `RouteSnapshot`，直接复用该 provider 的 `api`、`base_url`、`auth`、`api_key`、`headers`、`query_params`，而无需在 `[small_model]` 重复填写。
    - **Stage 2 远端隐私边界说明**：当 `[small_model]` 指向本地 Ollama 而主模型指向远端服务时，正常辅助调用（标题、难度分类、Stage 1 审批分类）内容全部留在本地 Ollama；但若 Stage 1（10 秒）超时并触发 Stage 2 主模型复核（30 秒），经脱敏的审批转录将发送至远端主模型（须同步写明于 [docs/configuration.md](file:///Users/wjs/work/ossp/tandrio/docs/configuration.md)）。
    - **本地 Ollama 配置示例**：
@@ -615,8 +616,8 @@ pub enum SmallModelRoute {
 
 | 场景 | 超时 / 条件 | 行为与最终裁决 | 是否向主流程抛错 |
 | --- | --- | --- | --- |
-| 未配置 `[small_model]`（`Unconfigured`） | 启动解析 | 静默使用主模型（0 新增 warning；审批阶段 1 直接 30s） | 否 |
-| `[small_model]` 配置无效/未知字段/类型错误 | 启动解析 | `toml::Value` 宽容解析，产出 warning 并回退主模型，主模型正常启动 | 否 |
+| 未配置 `[small_model]`（`Unconfigured`） | 启动解析 | 审批分类与难度分类静默使用主模型（0 新增 warning；审批阶段 1 直接 30s）；**会话标题角色除外**（不调用任何模型、0 请求，保留首条用户消息截取预览） | 否 |
+| `[small_model]` 配置无效/未知字段/类型错误 | 启动解析 | `toml::Value` 宽容解析，产出 warning；审批分类与难度分类回退主模型，**会话标题角色除外**（不调用任何模型，保留首条用户消息截取预览），主模型正常启动 | 否 |
 | ACP 连接已禁用或撤销 `[small_model]` | `UnavailableInConnection` / `AuthRequired` | 全部 3 角色立即 fail-closed（审批直接 `Ask`，不回退 Stage 2 主模型，两端 0 请求） | 否 |
 | 审批分类 Stage 1（小模型）超时（含授权阻塞与连接超时） | 10 秒 | 若 `small_model != main_model`，立即切换主模型进入 Stage 2（30 秒；若主模型为远端则发送脱敏转录） | 否 |
 | 审批分类 Stage 1 非超时报错 / 解析失败 | 任意非超时错误 | 直接视作 `block`（`unavailable = true`）→ 映射为 `Ask` 弹出人工确认（0 次重试） | 否 |

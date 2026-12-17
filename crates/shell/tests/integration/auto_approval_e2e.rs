@@ -5650,3 +5650,151 @@ async fn invalid_spawn_skips_review_and_mode_switch_rechecks_default_agent_polic
     assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 1);
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_title_skips_when_small_model_unconfigured_or_unavailable_while_other_roles_fallback_to_main(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let alpha = route_snapshot(
+        "alpha",
+        "model-alpha",
+        true,
+        Some(ThinkingLevel::Medium),
+        thinking_map(&[
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+        ]),
+    );
+
+    // Case A: SmallModelRoute::Unconfigured
+    {
+        let aux = MockAuxClient::new();
+        aux.push_text(
+            AuxModelRole::DifficultyClassify,
+            r#"{"difficulty":"complex"}"#,
+        );
+        aux.push_text(
+            AuxModelRole::ApprovalClassify,
+            r#"{"verdict":"allow","reason":""}"#,
+        );
+
+        let perm = RecordingPermission::new([]).auto_on();
+        let (handle, _probe) = run_session(
+            repo.clone(),
+            base.join("storage-unconfigured"),
+            perm,
+            aux.clone(),
+            SmallModelRoute::Unconfigured,
+            vec![alpha.clone()],
+            alpha.clone(),
+            vec![
+                completed_calls(vec![tool_call(
+                    "b-unconf",
+                    "bash",
+                    json!({"command": "echo auto-ok"}),
+                )]),
+                completed_text("done-unconfigured"),
+            ],
+            |w| w,
+        )
+        .await;
+        handle.set_effort_auto(true).await.unwrap();
+
+        let long_prompt = format!(
+            "{} trailing details beyond preview limit",
+            "A".repeat(chat::SESSION_PREVIEW_TITLE_CHARS)
+        );
+        assert_eq!(
+            prompt(&handle, "p-unconf", &long_prompt).await,
+            TurnOutcome::Completed {
+                final_text: "done-unconfigured".into()
+            }
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            aux.calls_for(AuxModelRole::SessionTitle).is_empty(),
+            "SessionTitle must NOT be called when small_model is unconfigured"
+        );
+        let approval_calls = aux.calls_for(AuxModelRole::ApprovalClassify);
+        assert_eq!(approval_calls.len(), 1);
+        assert_eq!(approval_calls[0].route.model_id, "model-alpha");
+        let diff_calls = aux.calls_for(AuxModelRole::DifficultyClassify);
+        assert_eq!(diff_calls.len(), 1);
+        assert_eq!(diff_calls[0].route.model_id, "model-alpha");
+
+        let items = handle.items().await.unwrap();
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::SessionMeta(_))),
+            "no SessionMeta should be persisted when small_model is unconfigured"
+        );
+        let session_path = handle.session_path();
+        handle.shutdown().await.unwrap();
+
+        assert_eq!(
+            chat::session_picker_title(&session_path).as_deref(),
+            Some(&long_prompt[..chat::SESSION_PREVIEW_TITLE_CHARS])
+        );
+    }
+
+    // Case B: SmallModelRoute::UnavailableInConnection
+    {
+        let aux = MockAuxClient::new();
+        let perm = RecordingPermission::new([]).auto_on();
+        let (handle, _probe) = run_session(
+            repo,
+            base.join("storage-unavailable"),
+            perm,
+            aux.clone(),
+            SmallModelRoute::UnavailableInConnection {
+                provider: "ollama".into(),
+                model: "qwen3:8b".into(),
+            },
+            vec![alpha.clone()],
+            alpha,
+            vec![completed_text("done-unavailable")],
+            |w| w,
+        )
+        .await;
+
+        let long_prompt = format!(
+            "{} trailing details beyond preview limit",
+            "B".repeat(chat::SESSION_PREVIEW_TITLE_CHARS)
+        );
+        assert_eq!(
+            prompt(&handle, "p-unavail", &long_prompt).await,
+            TurnOutcome::Completed {
+                final_text: "done-unavailable".into()
+            }
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            aux.calls_for(AuxModelRole::SessionTitle).is_empty(),
+            "SessionTitle must NOT be called when small_model is unavailable in connection"
+        );
+        let items = handle.items().await.unwrap();
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::SessionMeta(_))),
+            "no SessionMeta should be persisted when small_model is unavailable in connection"
+        );
+        let session_path = handle.session_path();
+        handle.shutdown().await.unwrap();
+
+        assert_eq!(
+            chat::session_picker_title(&session_path).as_deref(),
+            Some(&long_prompt[..chat::SESSION_PREVIEW_TITLE_CHARS])
+        );
+    }
+}

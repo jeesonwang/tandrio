@@ -846,9 +846,9 @@ async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
     if !ctx.auto_title_enabled {
         return;
     }
-    if matches!(
+    if !matches!(
         ctx.aux_model.small_model(),
-        crate::aux_model::SmallModelRoute::UnavailableInConnection { .. }
+        crate::aux_model::SmallModelRoute::Available(_)
     ) {
         return;
     }

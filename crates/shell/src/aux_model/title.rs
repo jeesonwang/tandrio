@@ -79,6 +79,9 @@ async fn generate_session_title_inner(
     if cancel.is_cancelled() {
         return None;
     }
+    if !matches!(router.small_model(), super::SmallModelRoute::Available(_)) {
+        return None;
+    }
 
     let conversation_text = build_title_conversation_excerpt(items)?;
     generate_session_title_from_excerpt(router, &conversation_text, timeout, cancel).await
@@ -91,6 +94,9 @@ pub async fn generate_session_title_from_excerpt(
     cancel: &CancellationToken,
 ) -> Option<String> {
     if cancel.is_cancelled() || conversation_excerpt.trim().is_empty() {
+        return None;
+    }
+    if !matches!(router.small_model(), super::SmallModelRoute::Available(_)) {
         return None;
     }
 

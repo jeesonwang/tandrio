@@ -566,10 +566,15 @@ impl AuxModelRouter {
         self.content_budget.as_ref()
     }
 
-    pub fn resolve_route(&self, _role: AuxModelRole) -> Result<(RouteSnapshot, bool), AuxLlmError> {
+    pub fn resolve_route(&self, role: AuxModelRole) -> Result<(RouteSnapshot, bool), AuxLlmError> {
         let small_model = self.small_model();
         match small_model {
             SmallModelRoute::Unconfigured => {
+                if role == AuxModelRole::SessionTitle {
+                    return Err(AuxLlmError::UnauthorizedOrDisabled(
+                        "small_model is not configured for session title generation".into(),
+                    ));
+                }
                 let main = self.main_route();
                 if self.is_provider_disabled(&main.route_name) {
                     return Err(AuxLlmError::UnauthorizedOrDisabled(format!(
