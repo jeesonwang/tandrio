@@ -22,19 +22,22 @@ modal while it has focus.
 | `Ctrl+Enter` or `Ctrl+O` | Steer the current turn immediately, or send when idle |
 | `Ctrl+Q` | Queue the prompt during a turn, or send it when idle |
 | `Shift+Enter` or `Alt+Enter` | Insert a newline |
-| `Tab` | Move between the prompt and scrollback |
+| `Tab` | Move between the prompt and scrollback. From the prompt, jump to the first unread agent reply when one exists |
 | `Shift+Tab` | Cycle `default`, `accept-edits`, `auto`, and `always-approve` permission modes |
-| `Ctrl+C` | Close a completion or information overlay. In the composer or queue, stop the current turn and restore queued input |
+| `Ctrl+C` | Close a completion or information overlay. In the composer or queue, stop the current turn and restore queued input. When idle, clear the draft |
 | `Esc` | Follow the current context's cancel, close, focus, clear, or rewind behavior |
 | `Ctrl+.` | Open the searchable keyboard help overlay |
 | `?` | Open keyboard help when the prompt is empty and no overlay is open |
-| `Ctrl+R` | Open prompt history |
+| `Ctrl+R` | Open prompt history when no modal overlay is open |
+| `F5` | Retry loading history when the outdated-history notice is shown |
 | `Ctrl+T` | Show or hide the todo list |
 | `Ctrl+D` | Exit when the prompt is empty and no modal is open |
-| `Ctrl+V` or `Alt+V` | Paste a clipboard image when the terminal delivers an image paste event |
+| `Ctrl+V` or `Alt+V` | Read an image from the system clipboard and attach it, when the prompt has focus |
 | `Ctrl+B` | Send the active Bash command to the background when the footer offers this action |
 
-`Shift+Tab` is available in the root session. The effective permission mode can
+`Shift+Tab` is available in the root session, except while most overlays are
+open (`/permissions` still cycles). `Ctrl+.` does not open help while a
+permission, delete, or rewind card is up. The effective permission mode can
 still be limited by workspace trust.
 
 ## Prompt input
@@ -48,15 +51,18 @@ still be limited by workspace trust.
 | `Ctrl+O` | Steer the current turn without stopping it, or send when idle |
 | `Ctrl+Q` | Queue the current draft until the turn ends, or send when idle |
 | `Shift+Enter` or `Alt+Enter` | Insert a newline |
-| `Tab` | Focus the scrollback pane |
-| `↑` or `↓` | Move within a multiline draft. With an empty prompt, `↑` opens the queue when queued messages are available |
+| `Tab` | Focus the scrollback pane, landing on the first unread agent reply when one exists |
+| `↑` or `↓` | Move within a multiline draft. At the first or last visual row, recall the previous or next prompt from history instead. With an empty prompt and queued messages, `↑` opens the queue first |
+| `PageUp` or `PageDown` | Scroll the transcript by one page |
 | `Ctrl+R` | Search prompts from the current workspace. `↑` and `↓` select a result, `Enter` replaces the draft, and `Esc` closes the history picker |
-| `@` | Open workspace file completion |
-| `/` | Open slash command completion |
+| `@` | Open workspace file completion when it starts a whitespace-delimited token |
+| `/` | Open slash command completion when the whole draft is a `/` command with no spaces |
 
 When a completion list is open, `↑` and `↓` move through its entries. `PageUp`
 and `PageDown` move by a page. `Tab`, `Right`, or `Enter` completes the
-selected entry where the footer offers that action. `Esc` dismisses the list.
+selected entry where the footer offers that action. `Ctrl+Enter` runs the
+selected command or inserts the selected file, like `Enter`; `Ctrl+O` and
+`Ctrl+Q` do nothing while a completion list is open. `Esc` dismisses the list.
 
 ### Editing the draft
 
@@ -67,18 +73,18 @@ selected entry where the footer offers that action. `Esc` dismisses the list.
 | `End` or `Ctrl+E` | Move to the end of the current line |
 | `Ctrl+B` | Move left by one character. When an active Bash command is available, the footer action takes priority |
 | `Ctrl+F` | Move right by one character |
-| `Alt+B` or `Ctrl+←` | Move left by one word |
-| `Alt+F` or `Ctrl+→` | Move right by one word |
+| `Alt+B`, `Ctrl+←`, or `Alt+←` | Move left by one word |
+| `Alt+F`, `Ctrl+→`, or `Alt+→` | Move right by one word |
 | `Backspace` or `Ctrl+H` | Delete behind the cursor |
 | `Delete` or `Ctrl+D` | Delete ahead of the cursor |
 | `Alt+Backspace` or `Ctrl+Backspace` | Delete the previous word |
-| `Alt+D` or `Ctrl+Delete` | Delete the next word |
+| `Alt+D`, `Super+D`, or `Ctrl+Delete` | Delete the next word |
 | `Ctrl+W` | Cut back to the previous whitespace-delimited word |
-| `Ctrl+U` | Cut back to the start of the line |
-| `Ctrl+K` | Cut forward to the end of the line |
+| `Ctrl+U` | Cut back to the start of the line. At the start of a line, join it to the previous line |
+| `Ctrl+K` | Cut forward to the end of the line. At the end of a line, join the next line |
 | `Ctrl+Y` | Insert the last cut text at the cursor |
-| `Ctrl+Z` | Undo the last edit |
-| `Ctrl+Shift+Z` | Redo an edit |
+| `Ctrl+Z` or `Super+Z` | Undo the last edit |
+| `Ctrl+Shift+Z` or `Super+Shift+Z` | Redo an edit |
 | `Ctrl+P` or `Ctrl+N` | Move vertically through a multiline draft |
 
 The `Ctrl+D` behavior depends on the draft. With text in the prompt it deletes
@@ -97,10 +103,14 @@ the next character. With an empty prompt it exits the TUI when no modal is open.
 | Empty prompt with conversation history | `Esc`, then `Esc` within 800 ms | Open the rewind picker |
 | Scrollback focused with a draft | `Esc` | Return focus to the prompt |
 | Scrolled away from the latest output | `Esc` | Return to the latest output when the footer offers that action |
-| Modal or search overlay open | `Esc` | Clear the search query first, then close the overlay |
+| Modal or search overlay open | `Esc` | Clear the search query or leave search mode first, then close the overlay |
+| Prompt history picker open | `Esc` | Close the picker immediately, without clearing the query first |
 
+Returning to the latest output takes priority: while scrolled away, the first
+`Esc` goes back to the bottom before any draft-clear or rewind action arms.
 The first press in a two-press action displays a short hint. A single `Esc`
-does not cancel an active turn. Use `Ctrl+C` to stop it.
+does not cancel an active turn. Use `Ctrl+C` to stop it. When idle with a
+draft, `Ctrl+C` clears the draft instead.
 
 ## Scrollback navigation
 
@@ -129,26 +139,27 @@ steering message that should be delivered at the next safe opportunity.
 | `Ctrl+Q` | Queue the draft explicitly during a turn, or send it when idle |
 | `Ctrl+O` or `Ctrl+Enter` | Steer the current turn explicitly, or send when idle |
 | `↑` on an empty prompt | Open the queue when pending messages exist |
-| `/queue` | Open the queue explicitly |
+| `/queue` | Open the queue explicitly. With an empty queue it only shows a hint |
 
 When the queue is focused, use the following controls.
 
 | Key | Action |
 | --- | --- |
 | `↑` or `↓` | Select a queued message |
-| `j` or `k` | Move the selected message down or up |
-| `Enter` | Steer the selected prompt when the action is available |
-| `e` | Edit the selected queued prompt |
-| `d` | Delete the selected queued prompt |
+| `j` or `k` (also `J` or `K`) | Move the selected message down or up |
+| `Enter` | Steer the selected prompt when the action is available. While editing a queued prompt, save the edit |
+| `e` or `E` | Edit the selected queued prompt |
+| `d` or `D` | Delete the selected queued prompt |
 | `x` | Ask for confirmation before stopping the current task and running the selected message |
 | `y` | Confirm the interrupt-and-run action |
 | `n` or `Esc` | Cancel the interrupt confirmation |
 | `PageUp` or `PageDown` | Move by one page |
 | `Esc` | Unfocus the queue |
 
-Queued messages that are already being delivered are locked. A narrow terminal
-can hide queue actions. Resize the terminal when the footer asks you to review
-the selected row.
+Queued messages that are already being delivered are locked: they cannot be
+edited or deleted, and reordering is unavailable while any message is locked.
+A narrow terminal can hide queue actions. Resize the terminal when the footer
+asks you to review the selected row.
 
 ## Help, commands, and file completion
 
@@ -172,31 +183,40 @@ The `Ctrl+.` help overlay adds these controls.
 | `←` or `→` | Collapse or expand a help group or row |
 | Type text or `/` | Search the help rows |
 | `Backspace` | Remove the last search character |
-| `Esc` | Clear the search, then close the help overlay |
+| `Esc` | Clear the search or leave search mode, then close the help overlay |
 
 ## Permission prompts
 
-Permission cards take priority over the composer. The available choices depend
-on the requested action and workspace policy.
+When a permission card appears while you have a draft in the composer or the
+queue is focused, focus stays where it is so in-flight typing is not captured
+by the card. Press `Tab` to move focus into the card; the choice keys below
+apply once the card has focus. With an empty composer, the card takes focus
+immediately. The available choices depend on the requested action and
+workspace policy.
 
 | Key | Action |
 | --- | --- |
-| `↑` or `↓` | Select a choice |
-| `j` or `k` | Select a choice |
+| `↑` or `↓` | Select a choice. While reviewing an edit preview, scroll the transcript instead |
+| `j` or `k` | Select a choice, or scroll while reviewing an edit preview |
 | `1` through `4` | Choose the displayed numbered option |
 | `y` | Allow once when available |
 | `a` | Allow for this session when available |
 | `n` | Deny |
 | `c` | Deny and enter guidance when available |
 | `Enter` | Submit the selected choice |
+| `←` or `→` | Collapse or expand the classifier's reason when one is shown |
 | `PageUp` or `PageDown` | Review more of the request |
 | `Ctrl+F` | Expand or collapse request details |
-| `Tab` | Move from the guidance editor to the permission choices |
+| `Tab` | Move focus into the permission card when it appeared behind a draft or the queue. No action while editing guidance |
 | `Esc` | Deny the request, or leave the guidance editor |
 | `Ctrl+C` | Cancel the request |
 
-While editing guidance, normal text editing keys apply. Press `Enter` to submit
-the guidance and `Esc` to leave the guidance editor.
+Allow, session-allow, guidance, numbered, and `Enter` submissions only take
+effect once the card has been drawn with the choice fully visible; if the
+footer asks you to resize or page, review the request first. Deny (`n` or
+`Esc`) always works. While editing guidance, a basic set of text editing keys
+applies (typing, `Backspace`, `Delete`, `←`, `→`, `Home`, `End`). Press
+`Enter` to submit non-empty guidance and `Esc` to leave the guidance editor.
 
 ## Common overlays
 
@@ -209,37 +229,46 @@ toggles or opens the selected row when the list is focused and inserts a space
 while typing in search; other searchable overlays ignore `Space` on an empty
 query and append it once a search is active. Reload/reconnect actions in
 `/skills` and `/mcps` use `Ctrl+R`. `Esc` clears the query before it closes the
-overlay.
+overlay. While a search is active, `Enter` moves the selection instead of
+choosing (except in `/settings`), and `Esc` steps back one layer at a time:
+out of a value picker, detail view, or pending delete confirmation before
+closing. `PageUp` and `PageDown` scroll expanded details before paging the
+list.
 
 | Overlay | Useful keys |
 | --- | --- |
-| `/resume` | `↑/↓` select, `Tab` switch page, `←/→` expand, `PageUp/PageDown` inspect details, `Enter` resume, `Delete` then `y` delete |
-| `/settings` | `↑/↓` select, `←/→` show details, `Enter` or `Space` choose a value, `Esc` close |
-| `/model` | `↑/↓` select, type or `/` to search, `→` show details, `Enter` choose, `Esc` close |
+| `/resume` | `↑/↓` select, `←/→` or `Tab` switch page, `PageUp/PageDown` inspect details, `Enter` resume, `Delete` then `y` delete (only while search is inactive) |
+| `/settings` | `↑/↓` select, `←/→` show details, `Enter` or `Space` open the value picker or choose a value, `Esc` leave the picker, then close |
+| `/model` | `↑/↓` select, type or `/` to search, `→` show details, `←` or `Esc` leave details, `Enter` choose outside the detail view, `Esc` close |
 | `/effort` | `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` choose, `Esc` close |
-| `/permissions` | `↑/↓` or `j/k` select, `Enter` choose a mode, `Esc` close |
-| `/skills` | `↑/↓` select, `Space` toggle, `Ctrl+R` reload, `←/→` expand, `Esc` close |
+| `/permissions` | `↑/↓` or `j/k` select, `Enter` choose a mode, `Shift+Tab` cycle modes, `Esc` close |
+| `/skills` | `↑/↓` select, `Space` toggle, `Enter` fold or unfold a group, `Ctrl+R` reload, `←/→` expand, `Esc` close |
 | `/mcps` | `↑/↓` select, `Enter` show tools, `Ctrl+R` reconnect, `←/→` expand, `Esc` close |
 | `/copy` | `↑/↓` or `j/k` select a reply, `Enter` copy it, `Esc` close |
-| `/tasks` | `↑/↓` or `j/k` select, `Enter` open a task log, `r` retry a failed page, `q` or `Esc` go back |
+| `/tasks` | `↑/↓` or `j/k` select, `Enter` open a task log, `x`, `s`, or `Delete` stop the task, `PageUp/PageDown` page the log, `r` retry a failed page, `q` or `Esc` go back |
 | `/changes` | `↑/↓` or `j/k` scroll, `Home/End` jump, `→` show paths, `←` or `Esc` return |
 | `/status` and detail lists | `↑/↓` or `j/k` select, `Enter` copy, `→` open details, `←` or `Esc` return |
 | `/subagents` | `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` open the selected child, `Esc` close |
 
 Confirmation cards use `y` to confirm and `n` or `Esc` to cancel unless the
-footer shows a different choice.
+footer shows a different choice. Cards with a choice list also accept `↑`/`↓`
+plus `Enter`, and default to Cancel.
 
 ## Subagent transcript view
 
-When a child session is open, the child transcript receives the navigation
-keys. `Esc` returns to the parent session. `Tab` moves between the child
-transcript and its composer. `↑`, `↓`, `Home`, `End`, `PageUp`, and `PageDown`
-scroll the child transcript. `Enter` toggles the selected entry, while `←` and
-`→` collapse or expand it.
+When a child session is open, `Tab` moves between the child composer and its
+transcript. While the composer has focus, `↑`, `↓`, `Home`, and `End` keep
+their composer behavior; while the transcript has focus, `↑`, `↓`, `Home`,
+`End`, `PageUp`, and `PageDown` scroll or select in the child transcript.
+`Enter` on a selected subagent row opens that nested child; on other entries
+it toggles collapse, as do `←` and `→`. `Esc` returns to the parent session.
 
-`Ctrl+C` targets the active child turn. `Ctrl+B` backgrounds an active Bash
-command in the child when available. Root-session actions such as `Ctrl+Q`,
-`Shift+Tab`, and `Ctrl+R` are unavailable while viewing a child transcript.
+Sending works the same for `Enter`, `Ctrl+Enter`, and `Ctrl+O`: the message
+goes to the child with no steer/queue distinction. `Ctrl+C` first closes an
+open delete or rewind card, then targets the active child turn. `Ctrl+B`
+backgrounds an active Bash command in the child when available. Root-session
+actions such as `Ctrl+Q`, `Shift+Tab`, and `Ctrl+R` are unavailable while
+viewing a child transcript.
 
 ## Terminal and layout notes
 
@@ -250,10 +279,12 @@ command in the child when available. Root-session actions such as `Ctrl+Q`,
 - `Ctrl+Q` can be intercepted by terminal software. Use `/queue` to review
   messages and `/settings` or `/steer` to change follow-up behavior when that
   happens.
-- `Ctrl+V` and `Alt+V` are recognized for clipboard image paste. Plain text
-  paste continues to use the terminal paste event.
-- Tandrio also supports mouse selection, scrolling, and clicking the prompt.
-  Mouse behavior follows the same focused-pane rules as the keyboard.
+- `Ctrl+V` and `Alt+V` read an image from the system clipboard when pressed
+  with the prompt focused; they do not wait for a terminal paste event. Plain
+  text paste continues to use the terminal paste event.
+- Tandrio also supports the mouse. The wheel scrolls the surface under the
+  pointer, dragging selects text and copies it on release, and transcript
+  entries and the prompt can be clicked.
 
 For the broader interactive workflow, see [Interactive usage](usage.md). For
 permission modes, trust, and follow-up configuration, see
