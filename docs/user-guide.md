@@ -170,7 +170,7 @@ The `Ctrl+.` help overlay adds these controls.
 | `↑` or `↓` | Select a help row |
 | `PageUp` or `PageDown` | Move by one page |
 | `←` or `→` | Collapse or expand a help group or row |
-| Type text | Search the help rows |
+| Type text or `/` | Search the help rows |
 | `Backspace` | Remove the last search character |
 | `Esc` | Clear the search, then close the help overlay |
 
@@ -201,19 +201,25 @@ the guidance and `Esc` to leave the guidance editor.
 ## Common overlays
 
 Most list overlays show their own footer. The common pattern uses `↑` and `↓`
-for selection, `PageUp` and `PageDown` for paging, `Enter` to choose, and
-`Esc` to close. Searchable overlays accept `/` or direct typing, and `Esc`
-clears the query before it closes the overlay.
+for selection, `PageUp` and `PageDown` for paging, `←` and `→` for collapsing or
+expanding details, `Enter` to choose, and `Esc` to close. Searchable overlays
+activate search as soon as you type (`/` also focuses the search bar as an
+optional prefix). On toggleable lists (`/skills` and `/settings`), `Space`
+toggles or opens the selected row when the list is focused and inserts a space
+while typing in search; other searchable overlays ignore `Space` on an empty
+query and append it once a search is active. Reload/reconnect actions in
+`/skills` and `/mcps` use `Ctrl+R`. `Esc` clears the query before it closes the
+overlay.
 
 | Overlay | Useful keys |
 | --- | --- |
 | `/resume` | `↑/↓` select, `Tab` switch page, `←/→` expand, `PageUp/PageDown` inspect details, `Enter` resume, `Delete` then `y` delete |
-| `/settings` | `↑/↓` select, `←/→` show details, `Enter` choose a value, `Esc` close |
-| `/model` | `↑/↓` or `j/k` select, `/` search, `→` show details, `Enter` choose, `Esc` close |
+| `/settings` | `↑/↓` select, `←/→` show details, `Enter` or `Space` choose a value, `Esc` close |
+| `/model` | `↑/↓` select, type or `/` to search, `→` show details, `Enter` choose, `Esc` close |
 | `/effort` | `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` choose, `Esc` close |
 | `/permissions` | `↑/↓` or `j/k` select, `Enter` choose a mode, `Esc` close |
-| `/skills` | `↑/↓` select, `Space` toggle, `r` reload, `←/→` expand, `Esc` close |
-| `/mcps` | `↑/↓` select, `Enter` show tools, `r` reconnect, `←/→` expand, `Esc` close |
+| `/skills` | `↑/↓` select, `Space` toggle, `Ctrl+R` reload, `←/→` expand, `Esc` close |
+| `/mcps` | `↑/↓` select, `Enter` show tools, `Ctrl+R` reconnect, `←/→` expand, `Esc` close |
 | `/copy` | `↑/↓` or `j/k` select a reply, `Enter` copy it, `Esc` close |
 | `/tasks` | `↑/↓` or `j/k` select, `Enter` open a task log, `r` retry a failed page, `q` or `Esc` go back |
 | `/changes` | `↑/↓` or `j/k` scroll, `Home/End` jump, `→` show paths, `←` or `Esc` return |

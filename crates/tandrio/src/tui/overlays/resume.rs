@@ -19,9 +19,9 @@ use super::{
 use crate::config::ThemePreference;
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
-    backspace_query, dismiss_search, ensure_visible, move_selection, push_query_paste,
-    retain_selection, selected_row, set_fold, step_search_or_list, sync_selection, toggle_fold,
-    ModalListState, VisibleRow,
+    backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
+    push_query_paste, retain_selection, selected_row, set_fold, step_search_or_list,
+    sync_selection, toggle_fold, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_counted_search, paint_search_divider,
@@ -719,16 +719,23 @@ pub(crate) fn handle_key(
                 req
             }
         }
+        KeyCode::Char(' ') => {
+            if pending {
+                disarm_delete(state);
+                return None;
+            }
+            if modal_list.search_active || !modal_list.query.is_empty() {
+                push_query_char(modal_list, ' ');
+                query_changed = true;
+            }
+            None
+        }
         KeyCode::Char(ch) => {
             if pending {
                 disarm_delete(state);
                 return None;
             }
-            if ch == '/' && !modal_list.search_active {
-                modal_list.search_active = true;
-            } else {
-                push_query_paste(modal_list, [ch]);
-            }
+            push_query_char(modal_list, ch);
             query_changed = true;
             None
         }

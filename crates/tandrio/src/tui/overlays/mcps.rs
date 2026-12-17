@@ -31,7 +31,7 @@ const MCPS_MODAL_SHORTCUTS: &[&str] = &[
     "↑/↓ select",
     "Enter tools",
     "PgUp/PgDn details",
-    "r reconnect",
+    "Ctrl+R reconnect",
     "←/→ expand",
     "Esc close",
 ];
@@ -293,7 +293,7 @@ pub(crate) fn handle_key(
     modal_chrome: &mut ModalWindowState,
 ) -> Option<InputEvent> {
     let _ = modal_chrome;
-    if state.servers.is_empty() || overlay_blocks_modified_char(&key) {
+    if state.servers.is_empty() || (!super::is_ctrl_r(&key) && overlay_blocks_modified_char(&key)) {
         return None;
     }
     let prep = prepare_mcps_modal(state);
@@ -333,42 +333,36 @@ pub(crate) fn handle_key(
             ensure_mcps_visible(modal_list, &old, state, metrics);
             None
         }
-        KeyCode::Left | KeyCode::Char('h' | 'H') => {
-            if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(modal_list, &id, true);
-                    fold_changed = true;
-                }
-            } else if let Some(name) = selected_server(state, modal_list) {
-                if state.expanded.remove(&name) {
-                    fold_changed = true;
+        KeyCode::Left => {
+            if !modal_list.search_active {
+                if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(modal_list, &id, true);
+                        fold_changed = true;
+                    }
+                } else if let Some(name) = selected_server(state, modal_list) {
+                    if state.expanded.remove(&name) {
+                        fold_changed = true;
+                    }
                 }
             }
             None
         }
-        KeyCode::Right | KeyCode::Char('l' | 'L') => {
-            if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(modal_list, &id, false);
-                    fold_changed = true;
-                }
-            } else if let Some(name) = selected_server(state, modal_list) {
-                if state.expanded.insert(name) {
-                    fold_changed = true;
+        KeyCode::Right => {
+            if !modal_list.search_active {
+                if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                } else if let Some(name) = selected_server(state, modal_list) {
+                    if state.expanded.insert(name) {
+                        fold_changed = true;
+                    }
                 }
             }
             None
@@ -388,18 +382,11 @@ pub(crate) fn handle_key(
             None => None,
         },
         KeyCode::Char(' ') => {
-            if modal_list.search_active {
+            if modal_list.search_active || !modal_list.query.is_empty() {
                 push_query_char(modal_list, ' ');
                 query_changed = true;
             }
             None
-        }
-        KeyCode::Char('r' | 'R') if !modal_list.search_active => {
-            if state.read_only {
-                None
-            } else {
-                reconnect_selected(state, modal_list)
-            }
         }
         KeyCode::Backspace => {
             backspace_query(modal_list);
@@ -409,6 +396,13 @@ pub(crate) fn handle_key(
         KeyCode::Esc => {
             query_changed = dismiss_search(modal_list)?;
             None
+        }
+        _ if super::is_ctrl_r(&key) => {
+            if state.read_only || modal_list.search_active {
+                None
+            } else {
+                reconnect_selected(state, modal_list)
+            }
         }
         KeyCode::Char(ch) => {
             push_query_char(modal_list, ch);
@@ -594,7 +588,7 @@ pub(crate) fn render(
     let (mut shortcuts, sizing) =
         super::grouped_list_footer(area, list, &rows, all_shortcuts, details_scrollable);
     if selected_row(&rows, list).is_some_and(VisibleRow::is_header) {
-        shortcuts.retain(|label| !matches!(*label, "Enter tools" | "r reconnect"));
+        shortcuts.retain(|label| !matches!(*label, "Enter tools" | "Ctrl+R reconnect"));
     }
     let cfg = ModalWindowConfig {
         title: "MCP servers",

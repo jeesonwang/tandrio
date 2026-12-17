@@ -383,7 +383,7 @@ impl TuiView {
                 self.cancel_esc_arm();
                 Some(InputEvent::Eof)
             }
-            Event::Key(key) if ctrl_char(&key, 'r') => {
+            Event::Key(key) if ctrl_char(&key, 'r') && !self.modal_overlay_open() => {
                 self.open_prompt_history();
                 None
             }
@@ -457,11 +457,7 @@ impl TuiView {
                     || self.overlays.skills.is_some()
                     || self.overlays.mcps.is_some()
                     || self.overlays.agents.is_some()
-                    || self
-                        .overlays
-                        .model
-                        .as_ref()
-                        .is_some_and(model_overlay::ModelState::is_modal) =>
+                    || self.overlays.model.is_some() =>
             {
                 let normalized = normalize_single_line_paste(&text);
                 let page_step = self.overlay_page_step();
@@ -491,7 +487,6 @@ impl TuiView {
                     || self.overlays.copy.is_some()
                     || self.overlays.detail_list.is_some()
                     || self.overlays.subagents.is_some()
-                    || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
                     || self.overlays.permissions.is_some()
                     || self.overlays.fork.is_some()

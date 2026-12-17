@@ -667,15 +667,6 @@ impl TuiView {
                             self.dirty = true;
                         }
                     }
-                } else if let Some(overlay) = self.overlays.model.as_mut() {
-                    if let Some(&(idx, _)) =
-                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
-                    {
-                        if !overlay.entries.is_empty() && idx < overlay.entries.len() {
-                            overlay.selected = idx;
-                            self.dirty = true;
-                        }
-                    }
                 } else if let Some(overlay) = self.overlays.effort.as_mut() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))

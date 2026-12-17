@@ -150,7 +150,6 @@ impl TuiView {
         let OverlayLayout {
             prompt_history_rows,
             copy_rows,
-            model_rows,
             effort_rows,
             permissions_rows,
             fork_rows,
@@ -179,7 +178,6 @@ impl TuiView {
             .max(rewind_rows)
             .max(delete_rows)
             .max(copy_rows)
-            .max(model_rows)
             .max(effort_rows)
             .max(permissions_rows)
             .max(fork_rows)
@@ -191,13 +189,6 @@ impl TuiView {
             0
         };
         let card_footer_rows = if self
-            .overlays
-            .model
-            .as_ref()
-            .is_some_and(|state| !state.is_modal() && !state.entries.is_empty())
-        {
-            model_overlay::NAME_FOOTER_ROWS
-        } else if self
             .overlays
             .subagents
             .as_ref()
@@ -597,11 +588,7 @@ impl TuiView {
         let show_list_modal = self.modal_is_open() && !hide_modals;
         let changes_state = self.overlays.changes.as_mut().filter(|_| !hide_modals);
         let detail_list_state = self.overlays.detail_list.as_mut().filter(|_| !hide_modals);
-        let model_state = self
-            .overlays
-            .model
-            .as_mut()
-            .filter(|state| state.is_modal() && !hide_modals);
+        let model_state = self.overlays.model.as_mut().filter(|_| !hide_modals);
         let agents_state = self.overlays.agents.as_mut().filter(|_| !hide_modals);
         let mut resized = None;
         let draw_result = self.terminal.try_draw({

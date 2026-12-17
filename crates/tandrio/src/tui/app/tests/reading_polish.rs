@@ -291,6 +291,7 @@ fn polish_empty_overlays_keep_large_geometry_and_center_complete_guidance() {
             for text in required {
                 assert!(content.contains(text), "missing {text}: {content}");
             }
+            assert!(!buffer_has(&v, "Type to search"));
             assert!(!buffer_has(&v, "/ to search"));
             assert!(!buffer_has(&v, "space toggle"));
             assert!(!buffer_has(&v, "x stop"));
@@ -359,8 +360,12 @@ fn polish_refresh_to_empty_dismisses_hidden_search_and_skills_can_reload() {
         assert_eq!(v.overlays.modal_chrome.popup_area, populated_area);
         assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
         if kind == OverlayKind::Skills {
-            assert!(buffer_has(&v, "r reload"));
-            assert_eq!(v.handle_crossterm(key('r')), Some(InputEvent::SkillsReload));
+            assert!(buffer_has(&v, "Ctrl+R reload"));
+            assert_eq!(v.handle_crossterm(key('r')), None);
+            assert_eq!(
+                v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                Some(InputEvent::SkillsReload)
+            );
         }
         v.overlay(OverlayCommand::Refresh(populated));
         v.draw().unwrap();

@@ -501,12 +501,6 @@ impl TuiView {
             } else {
                 ActionHints::new("Esc close", "Esc")
             }
-        } else if let Some(state) = self.overlays.model.as_ref() {
-            let action = state
-                .entries
-                .get(state.selected)
-                .map(|_| "→ details · Enter choose");
-            list_action_hints(!state.entries.is_empty(), action, "Esc close")
         } else if let Some(state) = self.overlays.effort.as_ref() {
             let action = state.levels.get(state.selected).map(|_| "Enter choose");
             list_action_hints(!state.levels.is_empty(), action, "Esc close")

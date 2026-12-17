@@ -734,41 +734,35 @@ pub(crate) fn handle_key_at(
             move_list_selection(modal_list, &old, list_view_rows.max(1) as i32);
             pin_settings(snapshot, modal_list, &old, width, height);
         }
-        KeyCode::Left | KeyCode::Char('h' | 'H') => {
-            if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(modal_list, &id, true);
-                    fold_changed = true;
-                }
-            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
-                if modal_list.expanded.remove(&id) {
-                    fold_changed = true;
+        KeyCode::Left => {
+            if !modal_list.search_active {
+                if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(modal_list, &id, true);
+                        fold_changed = true;
+                    }
+                } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                    if modal_list.expanded.remove(&id) {
+                        fold_changed = true;
+                    }
                 }
             }
         }
-        KeyCode::Right | KeyCode::Char('l' | 'L') => {
-            if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(modal_list, &id, false);
-                    fold_changed = true;
-                }
-            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
-                if modal_list.expanded.insert(id) {
-                    fold_changed = true;
+        KeyCode::Right => {
+            if !modal_list.search_active {
+                if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                    if modal_list.expanded.insert(id) {
+                        fold_changed = true;
+                    }
                 }
             }
         }
@@ -1491,6 +1485,17 @@ mod tests {
         list.search_active = true;
         let mut chrome = ModalWindowState::new();
         handle_key(&snap, key(KeyCode::Char('l')), &mut list, &mut chrome);
+        assert_eq!(list.query, "l");
+        assert!(list.expanded.is_empty());
+    }
+
+    #[test]
+    fn settings_l_types_instead_of_expanding_even_when_list_focused() {
+        let snap = sample_snapshot();
+        let mut list = ModalListState::new();
+        let mut chrome = ModalWindowState::new();
+        handle_key(&snap, key(KeyCode::Char('l')), &mut list, &mut chrome);
+        assert!(list.search_active);
         assert_eq!(list.query, "l");
         assert!(list.expanded.is_empty());
     }

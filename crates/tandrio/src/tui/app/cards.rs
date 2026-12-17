@@ -25,7 +25,6 @@ impl TuiView {
         // Keep selection visible without color and separate it from the active
         // setting. Confirmation cards and completions have their own markers.
         let cursor_gutter = self.overlays.copy.is_some()
-            || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.permissions.is_some()
             || (self.overlays.fork.is_some() && screen.card.height >= 3)
@@ -235,34 +234,6 @@ impl TuiView {
             ));
             card_selected = (!invalidated && !self.subagents.is_empty() && n > 0)
                 .then_some(selected.min(n.saturating_sub(1)));
-        } else if let Some(overlay) = self
-            .overlays
-            .model
-            .as_ref()
-            .filter(|state| !state.is_modal() && screen.card.height > 0)
-        {
-            let selected = overlay.selected;
-            let n = overlay.entries.len();
-            let footer_rows = if n == 0 {
-                0
-            } else {
-                model_overlay::NAME_FOOTER_ROWS
-            };
-            let vis = layout_card(screen.card, 0, n, footer_rows, 0).body.height as usize;
-            let content_w = inner_w.saturating_sub(usize::from(n > vis));
-            card_title = "Model".to_string();
-            card_body_lines = model_overlay::render(self.theme, overlay, content_w);
-            card_footer_lines = model_overlay::name_footer(self.theme, overlay, content_w);
-            let probe = layout_card(screen.card, 0, n, footer_rows, 0);
-            let vis = probe.body.height as usize;
-            let scroll = if vis > 0 && selected >= vis {
-                selected.saturating_add(1).saturating_sub(vis)
-            } else {
-                0
-            };
-            card_scrollbar = scrollbar_thumb(scroll, n, vis);
-            card_layout = Some(layout_card(screen.card, 0, n, footer_rows, scroll));
-            card_selected = (!overlay.entries.is_empty()).then_some(selected);
         } else if let Some(overlay) = self
             .overlays
             .effort

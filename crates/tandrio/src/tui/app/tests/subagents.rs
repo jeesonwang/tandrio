@@ -8008,7 +8008,9 @@ fn subagent_mcps_and_skills_overlays_are_read_only_in_subsession() {
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     v.draw().expect("draw subagent");
 
-    // /mcps opened inside subagent is read-only and blocks reconnect key `r`.
+    let ctrl_r = || key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+    // /mcps opened inside subagent is read-only and blocks reconnect key `Ctrl+R`.
     v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
         servers: vec![crate::ui::McpsOverlayRow {
             name: "docs".into(),
@@ -8019,11 +8021,16 @@ fn subagent_mcps_and_skills_overlays_are_read_only_in_subsession() {
         }],
     }));
     assert!(v.overlays.mcps.as_ref().is_some_and(|s| s.read_only));
+    assert_eq!(v.handle_crossterm(ctrl_r()), None);
+    assert!(v.overlays.prompt_history.is_none());
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Char('r'))), None);
+    assert_eq!(v.overlays.modal_list.query, "r");
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert!(v.overlay_open(OverlayKind::Mcps));
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
     assert!(!v.overlay_open(OverlayKind::Mcps));
 
-    // /skills opened inside subagent is read-only and blocks toggle `Space` and reload `r`.
+    // /skills opened inside subagent is read-only and blocks toggle `Space` and reload `Ctrl+R`.
     v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
         items: vec![crate::ui::SkillsOverlayItem::Skill {
             skill: SkillInfo {
@@ -8045,15 +8052,21 @@ fn subagent_mcps_and_skills_overlays_are_read_only_in_subsession() {
     }));
     assert!(v.overlays.skills.as_ref().is_some_and(|s| s.read_only));
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Char(' '))), None);
+    assert_eq!(v.handle_crossterm(ctrl_r()), None);
+    assert!(v.overlays.prompt_history.is_none());
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Char('r'))), None);
+    assert_eq!(v.overlays.modal_list.query, "r");
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert!(v.overlay_open(OverlayKind::Skills));
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
     assert!(!v.overlay_open(OverlayKind::Skills));
 
-    // Empty /skills in subagent also blocks `r` reload.
+    // Empty /skills in subagent also blocks `Ctrl+R` reload.
     v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
         items: Vec::new(),
     }));
     assert!(v.overlays.skills.as_ref().is_some_and(|s| s.read_only));
+    assert_eq!(v.handle_crossterm(ctrl_r()), None);
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Char('r'))), None);
 }
 

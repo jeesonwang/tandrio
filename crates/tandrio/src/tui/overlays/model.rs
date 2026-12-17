@@ -1,20 +1,17 @@
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::config::ThemePreference;
-use crate::tui::card::{plain_selection_row_with_detail, truncate_width};
-use crate::tui::modal_list::{backspace_query, dismiss_search, push_query_paste, ModalListState};
+use crate::tui::modal_list::{
+    backspace_query, dismiss_search, push_query_char, push_query_paste, ModalListState,
+};
 use crate::tui::modal_window::{
     modal_search_stack, paint_counted_search, paint_details, paint_picker_rows,
-    paint_search_divider, render_centered_status, render_modal_window, ModalSizing,
-    ModalWindowConfig, ModalWindowState,
+    paint_search_divider, render_centered_status, render_empty_modal, render_modal_window,
+    ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::ui::{InputEvent, ModelPickerEntry};
-
-/// Blank row, then the `Model Name` line pinned under the list.
-pub(crate) const NAME_FOOTER_ROWS: u16 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelState {
@@ -25,14 +22,6 @@ pub struct ModelState {
 }
 
 impl ModelState {
-    fn searchable(&self) -> bool {
-        self.entries.len() > crate::tui::card::MAX_BODY_ROWS
-    }
-
-    pub(crate) fn is_modal(&self) -> bool {
-        self.searchable() || self.detail_scroll.is_some()
-    }
-
     fn matches(&self, query: &str) -> Vec<usize> {
         let query = query.to_lowercase();
         self.entries
@@ -53,7 +42,7 @@ impl ModelState {
         list: &mut ModalListState,
         chars: impl IntoIterator<Item = char>,
     ) {
-        if self.searchable() && self.detail_scroll.is_none() {
+        if !self.entries.is_empty() && self.detail_scroll.is_none() {
             push_query_paste(list, chars);
             self.select_match(list);
         }
@@ -80,7 +69,7 @@ impl ModelState {
                 list.search_active = false;
                 self.selected = rows[0];
             }
-        } else if pos == 0 && delta == -1 && self.searchable() {
+        } else if pos == 0 && delta == -1 {
             list.search_active = true;
         } else {
             self.selected = rows[pos
@@ -99,6 +88,9 @@ pub(crate) fn handle_key(
     if overlay_blocks_modified_char(&key) {
         return (None, false);
     }
+    if state.entries.is_empty() && state.detail_scroll.is_none() {
+        return (None, key.code == KeyCode::Esc);
+    }
     match key.code {
         KeyCode::Left | KeyCode::Esc if state.detail_scroll.is_some() => state.detail_scroll = None,
         KeyCode::Esc => {
@@ -106,17 +98,16 @@ pub(crate) fn handle_key(
                 return (None, true);
             }
         }
-        KeyCode::Char('/') if state.searchable() && state.detail_scroll.is_none() => {
-            list.search_active = true
-        }
-        KeyCode::Backspace if list.search_active => {
+        KeyCode::Backspace
+            if state.detail_scroll.is_none() && (list.search_active || !list.query.is_empty()) =>
+        {
             backspace_query(list);
             state.select_match(list);
         }
         KeyCode::Home if state.detail_scroll.is_some() => state.detail_scroll = Some(0),
         KeyCode::End if state.detail_scroll.is_some() => state.detail_scroll = Some(usize::MAX),
-        KeyCode::Up | KeyCode::Char('k' | 'K') => state.move_by(list, -1),
-        KeyCode::Down | KeyCode::Char('j' | 'J') => state.move_by(list, 1),
+        KeyCode::Up => state.move_by(list, -1),
+        KeyCode::Down => state.move_by(list, 1),
         KeyCode::PageUp => state.move_by(list, -ctx.page_step),
         KeyCode::PageDown => state.move_by(list, ctx.page_step),
         KeyCode::Right if !list.search_active && !state.matches(&list.query).is_empty() => {
@@ -128,6 +119,16 @@ pub(crate) fn handle_key(
                 && state.matches(&list.query).contains(&state.selected) =>
         {
             return (submit(state), is_current(state));
+        }
+        KeyCode::Char(' ') if state.detail_scroll.is_none() => {
+            if list.search_active || !list.query.is_empty() {
+                push_query_char(list, ' ');
+                state.select_match(list);
+            }
+        }
+        KeyCode::Char(ch) if state.detail_scroll.is_none() => {
+            push_query_char(list, ch);
+            state.select_match(list);
         }
         _ => {}
     }
@@ -142,6 +143,17 @@ pub(crate) fn draw(
     hits: &mut Vec<(usize, ratatui::layout::Rect, Option<String>)>,
     state: &mut ModelState,
 ) {
+    if state.entries.is_empty() && state.detail_scroll.is_none() {
+        render_empty_modal(
+            theme,
+            frame,
+            chrome,
+            "Model",
+            &["No models configured"],
+            &["Esc close"],
+        );
+        return;
+    }
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let indices = state.matches(&list.query);
     let shortcuts: &[&str] = if state.detail_scroll.is_some() {
@@ -149,13 +161,7 @@ pub(crate) fn draw(
     } else if list.search_active || indices.is_empty() {
         super::search_shortcuts(!indices.is_empty())
     } else {
-        &[
-            "/ search",
-            "↑/↓ select",
-            "→ details",
-            "Enter choose",
-            "Esc close",
-        ]
+        &["↑/↓ select", "→ details", "Enter choose", "Esc close"]
     };
     let cfg = ModalWindowConfig {
         title: if state.detail_scroll.is_some() {
@@ -277,76 +283,4 @@ pub(crate) fn is_current(state: &ModelState) -> bool {
         .entries
         .get(state.selected)
         .is_some_and(|entry| entry.token == state.current)
-}
-
-pub(crate) fn render(
-    theme: ThemePreference,
-    state: &ModelState,
-    content_w: usize,
-) -> Vec<Line<'static>> {
-    state
-        .entries
-        .iter()
-        .map(|entry| {
-            let prefix = if entry.token == state.current {
-                "✓ "
-            } else {
-                "  "
-            };
-            let label = format!("{prefix}{}", entry.model_id);
-            let provider = if entry.provider.is_empty() || state.entries.len() == 1 {
-                String::new()
-            } else {
-                format!("[{}]", entry.provider)
-            };
-            plain_selection_row_with_detail(
-                theme,
-                &label,
-                &provider,
-                content_w,
-                !provider.is_empty(),
-            )
-        })
-        .collect()
-}
-
-pub(crate) fn name_footer(
-    theme: ThemePreference,
-    state: &ModelState,
-    width: usize,
-) -> Vec<Line<'static>> {
-    let Some(entry) = state.entries.get(state.selected) else {
-        return Vec::new();
-    };
-    let (r, g, b) = theme.colors().dim;
-    let text = if state.entries.len() == 1 {
-        let provider = if entry.provider.is_empty() {
-            "default"
-        } else {
-            &entry.provider
-        };
-        let context = entry
-            .context_window
-            .map(crate::tui::fmt_tokens)
-            .unwrap_or_else(|| "—".into());
-        let mut info = format!("  Provider: {provider} · Context: {context}");
-        if unicode_width::UnicodeWidthStr::width(info.as_str()) > width {
-            info = format!("  {context} ctx · {provider}");
-        }
-        if !entry.name.is_empty() && entry.name != entry.model_id {
-            info.push_str(&format!(" · {}", entry.name));
-        }
-        truncate_width(&info, width)
-    } else {
-        let name = if entry.name.is_empty() {
-            &entry.model_id
-        } else {
-            &entry.name
-        };
-        truncate_width(&format!("  Model Name: {name}"), width)
-    };
-    vec![
-        Line::default(),
-        Line::from(Span::styled(text, Style::default().fg(Color::Rgb(r, g, b)))),
-    ]
 }

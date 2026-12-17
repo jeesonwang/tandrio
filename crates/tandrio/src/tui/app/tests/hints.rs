@@ -369,9 +369,11 @@ fn mode_pickers_advertise_navigation_select_and_close() {
         entries: sample.entries,
         selected: 0,
     });
-    assert_eq!(
-        action_text(&v, 80),
-        "↑/↓ select · → details · Enter choose · Esc close"
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "↑/↓ select · → details · Enter choose · Esc close"),
+        "{}",
+        v.test_backend()
     );
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.model.is_none());

@@ -90,7 +90,13 @@ impl Setup {
         list: &mut ModalListState,
         chrome: &mut ModalWindowState,
     ) -> Option<InputEvent> {
-        if overlay_blocks_modified_char(&key) || !fits(Rect::new(0, 0, ctx.width, ctx.height)) {
+        if !fits(Rect::new(0, 0, ctx.width, ctx.height)) {
+            return None;
+        }
+        if super::is_ctrl_r(&key) {
+            return (self.at_menu() && kind == Kind::Skill).then_some(InputEvent::SkillsReload);
+        }
+        if overlay_blocks_modified_char(&key) {
             return None;
         }
         self.error = None;
@@ -165,9 +171,6 @@ impl Setup {
             },
             KeyCode::Up | KeyCode::Char('k') if self.at_menu() => self.move_by(list, -1),
             KeyCode::Down | KeyCode::Char('j') if self.at_menu() => self.move_by(list, 1),
-            KeyCode::Char('r' | 'R') if self.at_menu() && kind == Kind::Skill => {
-                return Some(InputEvent::SkillsReload)
-            }
             _ => {
                 if let Some(editor) = self.editor() {
                     rename::handle_key(editor, key, ctx);
@@ -221,7 +224,7 @@ impl EmptyPanel<'_> {
         let shortcuts: &[&str] = match page {
             _ if too_small => &["Esc close"],
             Page::Menu if mcp => &["↑/↓ select", "Enter open", "Esc close"],
-            Page::Menu => &["↑/↓ select", "Enter open", "r reload", "Esc close"],
+            Page::Menu => &["↑/↓ select", "Enter open", "Ctrl+R reload", "Esc close"],
             Page::Guide if self.read_only => &["Esc close"],
             Page::Guide => &["Esc back"],
             Page::Review => &["Enter save", "Esc edit"],

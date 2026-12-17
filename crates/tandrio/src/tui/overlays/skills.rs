@@ -35,7 +35,7 @@ use crate::ui::{InputEvent, SkillsOverlayItem};
 const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
     "↑/↓ select",
     "space toggle",
-    "r reload",
+    "Ctrl+R reload",
     "←/→ expand",
     "Esc close",
 ];
@@ -507,12 +507,14 @@ pub(crate) fn handle_key(
     modal_chrome: &mut ModalWindowState,
 ) -> Option<InputEvent> {
     let _ = modal_chrome;
+    if super::is_ctrl_r(&key) {
+        return (!state.read_only).then_some(InputEvent::SkillsReload);
+    }
     if overlay_blocks_modified_char(&key) {
         return None;
     }
     if state.items.is_empty() {
-        return (!state.read_only && matches!(key.code, KeyCode::Char('r' | 'R')))
-            .then_some(InputEvent::SkillsReload);
+        return None;
     }
     modal_list.detail_scroll = 0;
     let prep = prepare_skills_modal(state);
@@ -552,42 +554,36 @@ pub(crate) fn handle_key(
             pin_skills(state, modal_list, &old, ctx.width, ctx.height);
             None
         }
-        KeyCode::Left | KeyCode::Char('h' | 'H') => {
-            if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(modal_list, &id, true);
-                    fold_changed = true;
-                }
-            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
-                if modal_list.expanded.remove(&id) {
-                    fold_changed = true;
+        KeyCode::Left => {
+            if !modal_list.search_active {
+                if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(modal_list, &id, true);
+                        fold_changed = true;
+                    }
+                } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                    if modal_list.expanded.remove(&id) {
+                        fold_changed = true;
+                    }
                 }
             }
             None
         }
-        KeyCode::Right | KeyCode::Char('l' | 'L') => {
-            if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(modal_list, &id, false);
-                    fold_changed = true;
-                }
-            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
-                if modal_list.expanded.insert(id) {
-                    fold_changed = true;
+        KeyCode::Right => {
+            if !modal_list.search_active {
+                if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                    if modal_list.expanded.insert(id) {
+                        fold_changed = true;
+                    }
                 }
             }
             None
@@ -611,13 +607,6 @@ pub(crate) fn handle_key(
                 selected_skill(state, &old, modal_list).map(|skill| InputEvent::SkillsToggle {
                     name: skill.name.clone(),
                 })
-            }
-        }
-        KeyCode::Char('r' | 'R') if !modal_list.search_active => {
-            if state.read_only {
-                None
-            } else {
-                Some(InputEvent::SkillsReload)
             }
         }
         KeyCode::Backspace => {

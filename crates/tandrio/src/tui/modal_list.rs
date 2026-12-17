@@ -299,10 +299,10 @@ pub fn push_query_char(state: &mut ModalListState, ch: char) {
         return;
     }
     if !state.search_active {
+        state.search_active = true;
         if ch == '/' {
-            state.search_active = true;
+            return;
         }
-        return;
     }
     state.query.push(ch);
 }
@@ -576,21 +576,30 @@ mod tests {
     }
 
     #[test]
-    fn letters_do_not_start_search_until_slash() {
+    fn direct_typing_starts_search_and_leading_slash_is_optional() {
         let mut state = ModalListState::new();
-        push_query_char(&mut state, 'c');
-        push_query_char(&mut state, ' ');
-        assert!(
-            !state.search_active && state.query.is_empty(),
-            "list-focused typing must not open search"
-        );
-        push_query_char(&mut state, '/');
         push_query_char(&mut state, 'c');
         push_query_char(&mut state, ' ');
         assert!(state.search_active);
         assert_eq!(state.query, "c ");
-        push_query_paste(&mut state, "docs".chars());
-        assert_eq!(state.query, "c docs");
+        push_query_char(&mut state, '/');
+        assert_eq!(state.query, "c /");
+
+        let mut slashed = ModalListState::new();
+        push_query_char(&mut slashed, '/');
+        assert!(slashed.search_active);
+        assert!(slashed.query.is_empty());
+        push_query_char(&mut slashed, 'c');
+        assert_eq!(slashed.query, "c");
+
+        slashed.search_active = false;
+        push_query_char(&mut slashed, '/');
+        assert!(slashed.search_active);
+        assert_eq!(
+            slashed.query, "c",
+            "re-focusing search via `/` must not append a literal slash"
+        );
+
         let mut pasted = ModalListState::new();
         push_query_paste(&mut pasted, "/foo".chars());
         assert!(pasted.search_active);

@@ -107,10 +107,7 @@ impl TuiView {
             || overlays.resume.is_some()
             || overlays.skills.is_some()
             || overlays.mcps.is_some()
-            || overlays
-                .model
-                .as_ref()
-                .is_some_and(model_overlay::ModelState::is_modal);
+            || overlays.model.is_some();
         (overlays.prompt_history.is_some() || (searchable && overlays.modal_list.search_active))
             .then_some(("Search", &overlays.modal_list.query))
     }
@@ -198,11 +195,7 @@ impl TuiView {
 
     pub(super) fn modal_is_open(&self) -> bool {
         self.overlays.detail_list.is_some()
-            || self
-                .overlays
-                .model
-                .as_ref()
-                .is_some_and(model_overlay::ModelState::is_modal)
+            || self.overlays.model.is_some()
             || self.overlays.help.is_some()
             || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()

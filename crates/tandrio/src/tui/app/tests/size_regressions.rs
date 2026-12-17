@@ -259,17 +259,21 @@ fn size_model_keeps_an_option_when_card_has_three_rows() {
             entries: model.entries,
         }));
         v.draw().unwrap();
-        let layout = v.geometry.card_layout.as_ref().unwrap();
+        let viewport = v
+            .overlays
+            .modal_chrome
+            .picker_viewport
+            .expect("missing model modal viewport");
         assert!(
-            layout.body.height > 0,
+            viewport.height > 0,
             "missing model list at {width}x{height}\n{}",
             v.test_backend()
         );
-        let (idx, hit) = layout.row_hits[0];
+        let (idx, hit, _) = v.geometry.modal_row_hits[0].clone();
         let expected = v.overlays.model.as_ref().unwrap().entries[idx]
             .model_id
             .clone();
-        assert!(buffer_row_in(&v, layout.body, hit.y).contains(&expected));
+        assert!(buffer_row_in(&v, viewport, hit.y).contains(&expected));
         v.handle_crossterm(mouse_down(hit.x, hit.y));
         v.handle_crossterm(mouse_up(hit.x, hit.y));
         assert_eq!(v.overlays.model.as_ref().unwrap().selected, idx);
@@ -278,11 +282,9 @@ fn size_model_keeps_an_option_when_card_has_three_rows() {
         let selected = v.overlays.model.as_ref().unwrap().selected;
         assert!(v
             .geometry
-            .card_layout
-            .as_ref()
-            .unwrap()
-            .visible_body
-            .contains(&selected));
+            .modal_row_hits
+            .iter()
+            .any(|(row_idx, _, _)| *row_idx == selected));
     }
 }
 

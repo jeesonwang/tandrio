@@ -141,19 +141,24 @@ fn modal_navigation_mcp_footer_only_offers_server_actions_on_servers() {
     v.handle_crossterm(key_code(KeyCode::Up));
     v.draw().unwrap();
     assert_eq!(v.overlays.modal_list.selected, 0);
-    assert!(v.handle_crossterm(key('r')).is_none());
-    assert!(!popup_has(&v, "r reconnect"), "{}", v.test_backend());
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .is_none());
+    assert!(!popup_has(&v, "Ctrl+R reconnect"), "{}", v.test_backend());
     assert!(!popup_has(&v, "Enter tools"), "{}", v.test_backend());
     assert!(popup_has(&v, "Esc close"));
 
     v.handle_crossterm(key_code(KeyCode::Down));
     v.draw().unwrap();
-    assert!(popup_has(&v, "r reconnect"), "{}", v.test_backend());
+    assert!(popup_has(&v, "Ctrl+R reconnect"), "{}", v.test_backend());
     assert!(popup_has(&v, "Enter tools"), "{}", v.test_backend());
     assert!(matches!(
-        v.handle_crossterm(key('r')),
+        v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
         Some(InputEvent::McpsReconnect { server }) if server == "docs-api"
     ));
+    assert!(v.handle_crossterm(key('r')).is_none());
+    assert!(v.overlays.modal_list.search_active);
+    assert_eq!(v.overlays.modal_list.query, "r");
 }
 
 #[test]
@@ -183,7 +188,7 @@ fn modal_navigation_skills_footer_only_offers_toggle_on_skills() {
         assert_eq!(v.overlays.modal_list.selected, selected);
         assert!(v.handle_crossterm(key(' ')).is_none());
         assert!(!popup_has(&v, "space toggle"), "{}", v.test_backend());
-        assert!(popup_has(&v, "r reload"), "{}", v.test_backend());
+        assert!(popup_has(&v, "Ctrl+R reload"), "{}", v.test_backend());
         assert!(popup_has(&v, "←/→ expand"), "{}", v.test_backend());
     }
 }
@@ -201,7 +206,10 @@ fn skills_refresh_requires_fresh_navigation_when_the_selected_skill_disappears()
         ],
     }));
     v.draw().unwrap();
-    assert_eq!(v.handle_crossterm(key('r')), Some(InputEvent::SkillsReload));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        Some(InputEvent::SkillsReload)
+    );
     let captured = Instant::now();
     v.overlay(OverlayCommand::Refresh(OverlayRefresh::Skills {
         items: vec![second],
@@ -219,7 +227,7 @@ fn skills_refresh_requires_fresh_navigation_when_the_selected_skill_disappears()
     for event in [
         key_code(KeyCode::Down),
         key(' '),
-        key('r'),
+        key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL),
         key_mod(KeyCode::Char('.'), KeyModifiers::CONTROL),
         key_code(KeyCode::Left),
         Event::Paste("second".into()),
@@ -318,4 +326,318 @@ fn slash_search_highlights_fuzzy_subsequence_and_keeps_tab_completion() {
     assert_match_colors(&v, y, "/code-review", &[1, 3, 6, 8], rgb(FG));
     v.handle_crossterm(key_code(KeyCode::Tab));
     assert_eq!(v.input.buffer(), "/code-review ");
+}
+
+#[test]
+fn all_searchable_overlays_activate_search_on_direct_typing_and_optional_slash() {
+    let small_models = vec![
+        model_picker_entry("gpt-5", "GPT-5"),
+        model_picker_entry("claude-sonnet", "Claude Sonnet"),
+    ];
+    let cases = [
+        (
+            OverlayKind::Help,
+            OverlayOpen::Help {
+                session_id: "s".into(),
+            },
+            "res",
+            "/resume",
+        ),
+        (
+            OverlayKind::Settings,
+            OverlayOpen::Settings {
+                snapshot: sample_snapshot(),
+            },
+            "osc",
+            "Theme",
+        ),
+        (
+            OverlayKind::Skills,
+            OverlayOpen::Skills {
+                items: vec![overlay_item(
+                    overlay_skill(true, true),
+                    SkillModalGroup::Project,
+                )],
+            },
+            "rev",
+            "review",
+        ),
+        (
+            OverlayKind::Mcps,
+            OverlayOpen::Mcps {
+                servers: vec![McpsOverlayRow {
+                    name: "docs-api".into(),
+                    status: McpServerStatus::Ready,
+                    tool_count: 1,
+                    last_error: None,
+                    tools: vec!["search".into()],
+                }],
+            },
+            "doc",
+            "docs-api",
+        ),
+        (
+            OverlayKind::Resume,
+            OverlayOpen::Resume {
+                generation: 1,
+                scanning: false,
+                entries: vec![picker_entry("/tmp/code.jsonl", "Code review", "1h ago")],
+            },
+            "code",
+            "Code review",
+        ),
+        (
+            OverlayKind::Model,
+            OverlayOpen::Model {
+                current: "gpt-5".into(),
+                entries: small_models,
+            },
+            "clau",
+            "claude-sonnet",
+        ),
+    ];
+    for (kind, open, query, expected_row) in cases {
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.overlay(OverlayCommand::Open(open.clone()));
+        v.draw().unwrap();
+        assert!(v.modal_is_open(), "{kind:?} must render as a modal");
+        assert!(
+            popup_has(&v, "Type to search"),
+            "{kind:?} empty placeholder must be Type to search\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !popup_has(&v, "/ to search") && !popup_has(&v, "/ search"),
+            "{kind:?} must not show / to search or / search\n{}",
+            v.test_backend()
+        );
+        type_chars(&mut v, query);
+        assert!(
+            v.overlays.modal_list.search_active,
+            "{kind:?} direct typing must focus search"
+        );
+        assert_eq!(v.overlays.modal_list.query, query, "{kind:?}");
+        v.draw().unwrap();
+        assert!(
+            buffer_has(&v, expected_row),
+            "{kind:?} missing {expected_row}\n{}",
+            v.test_backend()
+        );
+
+        let mut slashed = TuiView::headless_for_test(100, 32);
+        slashed.overlay(OverlayCommand::Open(open));
+        type_chars(&mut slashed, &format!("/{query}"));
+        assert!(slashed.overlays.modal_list.search_active, "{kind:?}");
+        assert_eq!(slashed.overlays.modal_list.query, query, "{kind:?}");
+    }
+}
+
+#[test]
+fn freed_single_letter_shortcuts_type_search_while_arrows_keep_navigating() {
+    for open in [
+        OverlayOpen::Help {
+            session_id: "s".into(),
+        },
+        OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        },
+        OverlayOpen::Skills {
+            items: vec![overlay_item(
+                overlay_skill(true, true),
+                SkillModalGroup::Project,
+            )],
+        },
+        OverlayOpen::Mcps {
+            servers: vec![McpsOverlayRow {
+                name: "docs-api".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 1,
+                last_error: None,
+                tools: vec!["search".into()],
+            }],
+        },
+    ] {
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.overlay(OverlayCommand::Open(open.clone()));
+        v.draw().unwrap();
+        assert!(v.handle_crossterm(key('l')).is_none());
+        assert!(v.overlays.modal_list.search_active);
+        assert_eq!(v.overlays.modal_list.query, "l");
+        assert!(v.overlays.modal_list.expanded.is_empty());
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.overlays.modal_list.query.is_empty());
+        assert!(v.handle_crossterm(key('h')).is_none());
+        assert_eq!(v.overlays.modal_list.query, "h");
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.handle_crossterm(key('r')).is_none());
+        assert_eq!(v.overlays.modal_list.query, "r");
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(!v.overlays.modal_list.search_active);
+        // Arrow keys still expand/collapse after clearing search.
+        if v.overlays.modal_list.selected == 0 {
+            v.handle_crossterm(key_code(KeyCode::Down));
+        }
+        v.handle_crossterm(key_code(KeyCode::Right));
+        if let Some(mcps) = v.overlays.mcps.as_ref() {
+            assert!(mcps.expanded.contains("docs-api"));
+        } else {
+            assert!(!v.overlays.modal_list.expanded.is_empty());
+        }
+    }
+
+    let mut model = TuiView::headless_for_test(100, 32);
+    model.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: "gpt-5".into(),
+        entries: vec![
+            model_picker_entry("gpt-5", "GPT-5"),
+            model_picker_entry("gpt-5-mini", "GPT-5 Mini"),
+        ],
+    }));
+    model.draw().unwrap();
+    assert!(model.handle_crossterm(key('j')).is_none());
+    assert!(model.overlays.modal_list.search_active);
+    assert_eq!(model.overlays.modal_list.query, "j");
+    assert_eq!(model.overlays.model.as_ref().unwrap().selected, 0);
+    model.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(model.handle_crossterm(key('k')).is_none());
+    assert_eq!(model.overlays.modal_list.query, "k");
+    model.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(model.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(model.overlays.model.as_ref().unwrap().selected, 1);
+}
+
+#[test]
+fn ctrl_r_reloads_skills_and_reconnects_mcps_without_opening_prompt_history() {
+    let ctrl_r = || key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+    // Non-empty /skills: `r` searches, `Ctrl+R` reloads, never opens prompt_history.
+    let mut skills = TuiView::headless_for_test(100, 24);
+    skills.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: vec![overlay_item(
+            overlay_skill(true, true),
+            SkillModalGroup::Project,
+        )],
+    }));
+    skills.draw().unwrap();
+    assert_eq!(skills.handle_crossterm(key('r')), None);
+    assert_eq!(skills.overlays.modal_list.query, "r");
+    assert_eq!(
+        skills.handle_crossterm(ctrl_r()),
+        Some(InputEvent::SkillsReload)
+    );
+    assert!(skills.overlays.prompt_history.is_none());
+
+    // Empty /skills (setup empty panel): footer shows Ctrl+R reload and Ctrl+R reloads.
+    let mut empty_skills = TuiView::headless_for_test(100, 24);
+    empty_skills.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: Vec::new(),
+    }));
+    empty_skills.draw().unwrap();
+    assert!(
+        popup_has(&empty_skills, "Ctrl+R reload"),
+        "{}",
+        empty_skills.test_backend()
+    );
+    assert_eq!(empty_skills.handle_crossterm(key('r')), None);
+    assert_eq!(
+        empty_skills.handle_crossterm(ctrl_r()),
+        Some(InputEvent::SkillsReload)
+    );
+    assert!(empty_skills.overlays.prompt_history.is_none());
+    empty_skills.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(!empty_skills.overlay_open(OverlayKind::Skills));
+
+    // After closing the overlay, global Ctrl+R opens prompt_history again.
+    assert_eq!(empty_skills.handle_crossterm(ctrl_r()), None);
+    assert!(empty_skills.overlays.prompt_history.is_some());
+
+    // /mcps: `r` searches, `Ctrl+R` reconnects selected server, never opens prompt_history.
+    let mut mcps = TuiView::headless_for_test(100, 24);
+    mcps.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+        servers: vec![McpsOverlayRow {
+            name: "docs-api".into(),
+            status: McpServerStatus::Ready,
+            tool_count: 1,
+            last_error: None,
+            tools: vec!["search".into()],
+        }],
+    }));
+    mcps.draw().unwrap();
+    assert!(matches!(
+        mcps.handle_crossterm(ctrl_r()),
+        Some(InputEvent::McpsReconnect { server }) if server == "docs-api"
+    ));
+    assert!(mcps.overlays.prompt_history.is_none());
+    assert_eq!(mcps.handle_crossterm(key('r')), None);
+    assert_eq!(mcps.overlays.modal_list.query, "r");
+    // While search is active, Ctrl+R does not reconnect or open prompt_history.
+    assert_eq!(mcps.handle_crossterm(ctrl_r()), None);
+    assert!(mcps.overlays.prompt_history.is_none());
+}
+
+#[test]
+fn space_rules_match_toggleable_and_read_only_searchable_overlays() {
+    // Toggleable overlays (/skills, /settings): empty query Space toggles/opens; typing then Space searches.
+    let mut skills = TuiView::headless_for_test(100, 24);
+    skills.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: vec![overlay_item(
+            overlay_skill(true, true),
+            SkillModalGroup::Project,
+        )],
+    }));
+    skills.draw().unwrap();
+    assert!(matches!(
+        skills.handle_crossterm(key(' ')),
+        Some(InputEvent::SkillsToggle { name }) if name == "review"
+    ));
+    skills.handle_crossterm(key('r'));
+    skills.handle_crossterm(key(' '));
+    assert_eq!(skills.overlays.modal_list.query, "r ");
+
+    let mut settings = TuiView::headless_for_test(100, 24);
+    settings.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    settings.draw().unwrap();
+    assert_eq!(settings.handle_crossterm(key(' ')), None);
+    assert!(settings.overlays.modal_list.setting_picker.is_some());
+    settings.handle_crossterm(key_code(KeyCode::Esc));
+    settings.handle_crossterm(key('t'));
+    settings.handle_crossterm(key(' '));
+    assert_eq!(settings.overlays.modal_list.query, "t ");
+
+    // Non-toggleable overlays (/help, /mcps, /resume, /model): Space on empty query is ignored, Space after typing appends.
+    for open in [
+        OverlayOpen::Help {
+            session_id: "s".into(),
+        },
+        OverlayOpen::Mcps {
+            servers: vec![McpsOverlayRow {
+                name: "docs-api".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 1,
+                last_error: None,
+                tools: vec!["search".into()],
+            }],
+        },
+        OverlayOpen::Resume {
+            generation: 1,
+            scanning: false,
+            entries: vec![picker_entry("/tmp/code.jsonl", "Code review", "1h ago")],
+        },
+        OverlayOpen::Model {
+            current: "gpt-5".into(),
+            entries: vec![model_picker_entry("gpt-5", "GPT-5")],
+        },
+    ] {
+        let mut v = TuiView::headless_for_test(100, 24);
+        v.overlay(OverlayCommand::Open(open));
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm(key(' ')), None);
+        assert!(v.overlays.modal_list.query.is_empty());
+        assert!(!v.overlays.modal_list.search_active);
+        v.handle_crossterm(key('a'));
+        v.handle_crossterm(key(' '));
+        assert_eq!(v.overlays.modal_list.query, "a ");
+    }
 }

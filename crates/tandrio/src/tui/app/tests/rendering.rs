@@ -193,12 +193,7 @@ fn modal_toasts_stay_inside_the_popup_without_menu_hits() {
 
 #[test]
 fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
-    let model = sample_model_overlay();
     for open in [
-        OverlayOpen::Model {
-            current: model.current,
-            entries: model.entries,
-        },
         OverlayOpen::Effort {
             current: "medium".into(),
             levels: vec!["low".into(), "medium".into(), "high".into()],
@@ -249,16 +244,6 @@ fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
                 assert_eq!(idx, 0);
                 v.handle_crossterm(mouse_down(hit.x, hit.y));
                 assert!(v.overlays.rename.is_some(), "rename overlay stays open");
-            }
-            OverlayOpen::Model { .. } => {
-                let (idx, hit) = layout
-                    .row_hits
-                    .last()
-                    .cloned()
-                    .expect("model overlay must expose row_hits");
-                v.handle_crossterm(mouse_down(hit.x, hit.y));
-                let state = v.overlays.model.as_ref().expect("model overlay stays open");
-                assert_eq!(state.selected, idx);
             }
             OverlayOpen::Effort { .. } => {
                 let (idx, hit) = layout

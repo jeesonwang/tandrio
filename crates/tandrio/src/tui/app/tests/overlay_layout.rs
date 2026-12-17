@@ -284,8 +284,7 @@ fn lightweight_operation_cards_stay_above_the_composer() {
             for (kind, open) in modal_cases().into_iter().filter(|(kind, _)| {
                 matches!(
                     kind,
-                    OverlayKind::Model
-                        | OverlayKind::Effort
+                    OverlayKind::Effort
                         | OverlayKind::Permissions
                         | OverlayKind::Copy
                         | OverlayKind::Rename
@@ -709,7 +708,10 @@ fn assert_skills_notice_preserves_layout(width: u16, height: u16) {
         assert!(popup.y > 0 && popup.bottom() < height);
     }
 
-    assert_eq!(v.handle_crossterm(key('r')), Some(InputEvent::SkillsReload));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        Some(InputEvent::SkillsReload)
+    );
     v.toast("reloading skills", Duration::from_secs(2), ToastKind::Info);
     v.draw().unwrap();
     assert!(!buffer_has(&v, "Resize"), "{}", v.test_backend());

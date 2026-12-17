@@ -475,14 +475,14 @@ fn help_modal_is_centered_and_not_a_bottom_card() {
     );
     assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
     assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "session sess-1"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Keyboard"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↑/↓ select"), "{}", v.test_backend());
     let popup = v.overlays.modal_chrome.popup_area.expect("popup");
     assert!(popup.x > 0, "centered, not full width");
     assert!(popup.y > 0, "not glued to the top");
-    let search_y = find_row(&v, "/ to search").expect("search");
+    let search_y = find_row(&v, "Type to search").expect("search");
     let buf = v.test_backend().buffer();
     let popup = v.overlays.modal_chrome.popup_area.expect("popup");
     let divider_y = search_y + 1;
@@ -949,14 +949,12 @@ fn single_model_shows_provider_and_context_without_repeated_name() {
         entries: vec![entry],
     }));
     v.draw().unwrap();
-    assert!(
-        buffer_has(&v, "Provider: local · Context: 128K"),
-        "{}",
-        v.test_backend()
-    );
+    assert!(buffer_has(&v, "[local]"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "Model Name:"));
     v.handle_crossterm(key_code(KeyCode::Right));
     v.draw().unwrap();
+    assert!(buffer_has(&v, "Provider  local"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Context  128K"));
     assert!(!buffer_has(&v, "Name  alpha"));
 }
@@ -1918,28 +1916,12 @@ fn model_overlay_paints_id_provider_bracket_and_model_name() {
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "instruct_model"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "[xisoft]"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "[other]"), "{}", v.test_backend());
     assert!(
-        buffer_has(&v, "Model Name: Other Name"),
+        buffer_has(&v, "[xisoft] Qwen3.6 35B A3B"),
         "{}",
         v.test_backend()
     );
-    let name_y = (0..v.height)
-        .find(|y| buffer_row(&v, *y).contains("Model Name:"))
-        .expect("model name row");
-    let list_bottom = (0..name_y)
-        .filter(|y| {
-            let row = buffer_row(&v, *y);
-            row.contains("[xisoft]") || row.contains("[other]")
-        })
-        .max()
-        .expect("model row");
-    assert!(
-        name_y >= list_bottom + 2,
-        "Model Name needs a blank row under the list (name {name_y}, list {list_bottom})\n{}",
-        v.test_backend()
-    );
+    assert!(buffer_has(&v, "[other] Other Name"), "{}", v.test_backend());
     assert!(
         !buffer_has(&v, "xisoft/instruct_model"),
         "the row shows the id, not the slash token\n{}",
@@ -1947,11 +1929,6 @@ fn model_overlay_paints_id_provider_bracket_and_model_name() {
     );
     assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
     let _ = v.draw();
-    assert!(
-        buffer_has(&v, "Model Name: Qwen3.6 35B A3B"),
-        "{}",
-        v.test_backend()
-    );
     assert!(matches!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::Line(ref line)) if line == "/model xisoft/instruct_model"
@@ -2107,18 +2084,8 @@ fn model_overlay_is_modal() {
     );
 
     let _ = v.draw();
-    let (col, row) = v
-        .geometry
-        .header_hits
-        .first()
-        .map(|(_, rect)| (rect.x, rect.y))
-        .expect("tool header hit");
-    let card = v.geometry.card_layout.as_ref().expect("model card").outer;
-    assert!(
-        row < card.y,
-        "click target must be above the model card ({row} < {})",
-        card.y
-    );
+    let popup = v.overlays.modal_chrome.popup_area.expect("model modal");
+    let (col, row) = (popup.x.saturating_sub(1), popup.y);
     assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
     assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
     assert_eq!(
@@ -2127,7 +2094,7 @@ fn model_overlay_is_modal() {
         "click outside model must not enter scrollback"
     );
     assert!(v.selection.is_none());
-    assert!(v.overlays.model.is_some());
+    assert!(v.overlays.model.is_none());
     assert!(!v.slash_card_open());
 }
 
@@ -2371,7 +2338,7 @@ fn model_picker_search_filters_without_changing_submission_identity() {
         entries,
     }));
     v.draw().unwrap();
-    assert!(buffer_has(&v, "/ to search"));
+    assert!(buffer_has(&v, "Type to search"));
     assert!(buffer_has(&v, "█"));
     v.handle_crossterm(Event::Paste("/nomatch".into()));
     assert!(v.handle_crossterm(key_enter()).is_none());
@@ -2611,7 +2578,7 @@ fn resume_picker_overlays_history_and_emits_selected_path() {
     );
     assert!(buffer_has(&v, "Resume session"), "{}", v.test_backend());
     assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
     assert!(buffer_has(&v, "First conversation"), "{}", v.test_backend());
     assert!(
         buffer_has(&v, "Second conversation"),
@@ -4416,7 +4383,7 @@ fn mcps_overlay_lists_servers_and_reconnects_selected() {
     let _ = v.draw();
     assert!(buffer_has(&v, "echo"), "{}", v.test_backend());
     assert!(matches!(
-        v.handle_crossterm(key('r')),
+        v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
         Some(InputEvent::McpsReconnect { ref server }) if server == "docs"
     ));
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
@@ -4668,7 +4635,7 @@ fn skills_modal_groups_search_and_space_not_in_query() {
     assert!(v.geometry.card_layout.is_none());
     assert!(buffer_has(&v, "Project"), "{}", v.test_backend());
     assert!(buffer_has(&v, "User"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Type to search"), "{}", v.test_backend());
     assert!(v.handle_crossterm(key('/')).is_none());
     assert!(v.handle_crossterm(key('z')).is_none());
     let _ = v.draw();
@@ -4906,13 +4873,13 @@ fn skills_modal_slash_activates_search_without_literal_slash() {
         v.test_backend()
     );
     assert!(
-        !buffer_has(&v, "/ to search"),
+        !buffer_has(&v, "Type to search"),
         "focused search must not keep the placeholder\n{}",
         v.test_backend()
     );
     assert!(
         !buffer_has(&v, "/ to search"),
-        "focused search must not keep the placeholder\n{}",
+        "focused search must not show old slash placeholder\n{}",
         v.test_backend()
     );
     let y = find_row(&v, "search:").expect("search row");
@@ -4954,7 +4921,7 @@ fn skills_modal_esc_after_slash_unfocuses_search_without_closing() {
     assert!(v.overlay_open(OverlayKind::Skills));
     let _ = v.draw();
     assert!(
-        buffer_has(&v, "/ to search"),
+        buffer_has(&v, "Type to search"),
         "esc after slash should restore the placeholder\n{}",
         v.test_backend()
     );

@@ -90,7 +90,7 @@ fn grouped_list_footer<'a>(
     let mut shortcuts = list_shortcuts(list, labels, scrollable);
     if !list.query.is_empty() && rows.get(list.selected).is_some_and(VisibleRow::is_header) {
         // Filtered headers only support navigation and list-wide actions.
-        shortcuts.retain(|label| matches!(*label, "↑/↓ select" | "r reload" | "Esc clear"));
+        shortcuts.retain(|label| matches!(*label, "↑/↓ select" | "Ctrl+R reload" | "Esc clear"));
     }
     // Callers can hide row-specific actions. Keep the viewport used for paging.
     (shortcuts, sizing.reserve_shortcuts(area, labels))
@@ -128,7 +128,6 @@ pub(crate) struct OverlayCtx<'a> {
 pub(crate) struct OverlayLayout {
     pub prompt_history_rows: usize,
     pub copy_rows: usize,
-    pub model_rows: usize,
     pub effort_rows: usize,
     pub permissions_rows: usize,
     pub fork_rows: usize,
@@ -1066,12 +1065,6 @@ impl OverlayHost {
                 .as_ref()
                 .map(|overlay| overlay.items.len())
                 .unwrap_or(0),
-            model_rows: self
-                .model
-                .as_ref()
-                .filter(|state| !state.is_modal())
-                .map(|overlay| overlay.entries.len())
-                .unwrap_or(0),
             effort_rows: self
                 .effort
                 .as_ref()
@@ -1146,6 +1139,14 @@ pub(crate) fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
         && key.modifiers.intersects(
             KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
         )
+}
+
+pub(super) fn is_ctrl_r(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('r' | 'R'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META)
 }
 
 pub(crate) fn paint_modal_header(

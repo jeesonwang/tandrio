@@ -554,7 +554,8 @@ fn compact_footer_line(title: &str, shortcuts: &[&str], footer_width: usize) -> 
         s.starts_with("Enter")
             || *s == "↓ results"
             || *s == "r retry"
-            || *s == "r reload"
+            || *s == "Ctrl+R reload"
+            || *s == "Ctrl+R reconnect"
             || *s == "←/→/Tab page"
             || *s == "PgDn review"
             || *s == "Tab retry"
@@ -928,7 +929,7 @@ pub fn render_search_bar(
         buf.set_span(
             area.x,
             area.y,
-            &Span::styled(" / to search", dim),
+            &Span::styled(" Type to search", dim),
             area.width,
         );
         return None;
@@ -1575,7 +1576,7 @@ mod tests {
             "↑/↓ select",
             "Enter run",
             "space toggle",
-            "r reload",
+            "Ctrl+R reload",
             "←/→ fold",
             "Esc close",
         ];
@@ -1913,6 +1914,7 @@ mod tests {
             row.push_str(buf[(x, 0)].symbol());
         }
         assert!(row.contains("search:"), "{row:?}");
+        assert!(!row.contains("Type to search"), "{row:?}");
         assert!(!row.contains("/ to search"), "{row:?}");
         let cursor_x = " search: ".width() as u16;
         assert_eq!(pos, Some(Position::new(cursor_x, 0)));
@@ -1947,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn search_bar_placeholder_is_slash_to_search() {
+    fn search_bar_placeholder_is_type_to_search() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
         let pos = render_search_bar(
             ThemePreference::Oscura,
@@ -1961,8 +1963,8 @@ mod tests {
         for x in 0..40 {
             row.push_str(buf[(x, 0)].symbol());
         }
-        assert!(row.contains("/ to search"), "{row:?}");
-        assert!(!row.contains("Type to search"), "{row:?}");
+        assert!(row.contains("Type to search"), "{row:?}");
+        assert!(!row.contains("/ to search"), "{row:?}");
         assert_eq!(buf[(1, 0)].fg, rgb(DIM));
     }
 

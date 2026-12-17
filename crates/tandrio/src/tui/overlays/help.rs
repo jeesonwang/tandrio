@@ -83,41 +83,35 @@ pub(crate) fn handle_key(
                 modal_list, &old, &keyboard, &commands, ctx.width, ctx.height,
             );
         }
-        KeyCode::Left | KeyCode::Char('h' | 'H') => {
-            if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(modal_list, &id, true);
-                    fold_changed = true;
-                }
-            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
-                if modal_list.expanded.remove(&id) {
-                    fold_changed = true;
+        KeyCode::Left => {
+            if !modal_list.search_active {
+                if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(modal_list, &id, true);
+                        fold_changed = true;
+                    }
+                } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                    if modal_list.expanded.remove(&id) {
+                        fold_changed = true;
+                    }
                 }
             }
         }
-        KeyCode::Right | KeyCode::Char('l' | 'L') => {
-            if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(modal_list, &id, false);
-                    fold_changed = true;
-                }
-            } else if let Some(id) = selected_leaf_id(&old, modal_list) {
-                if modal_list.expanded.insert(id) {
-                    fold_changed = true;
+        KeyCode::Right => {
+            if !modal_list.search_active {
+                if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
+                    if let Some(id) =
+                        selected_row(&old, modal_list).map(|row| row.group_id().to_string())
+                    {
+                        set_fold(modal_list, &id, false);
+                        fold_changed = true;
+                    }
+                } else if let Some(id) = selected_leaf_id(&old, modal_list) {
+                    if modal_list.expanded.insert(id) {
+                        fold_changed = true;
+                    }
                 }
             }
         }
@@ -129,7 +123,7 @@ pub(crate) fn handle_key(
             }
         }
         KeyCode::Char(' ') => {
-            if modal_list.search_active {
+            if modal_list.search_active || !modal_list.query.is_empty() {
                 push_query_char(modal_list, ' ');
                 query_changed = true;
             }
@@ -723,5 +717,37 @@ mod tests {
             &mut chrome,
         );
         assert!(!list.collapsed.contains("keyboard"));
+    }
+
+    #[test]
+    fn help_h_and_l_type_search_instead_of_folding() {
+        let mut state = HelpState {
+            session_id: "sess".into(),
+        };
+        let mut list = ModalListState::new();
+        let mut chrome = ModalWindowState::new();
+        handle_key(
+            &mut state,
+            key(KeyCode::Char('l')),
+            ctx(),
+            &mut list,
+            &mut chrome,
+        );
+        assert!(list.search_active);
+        assert_eq!(list.query, "l");
+        assert!(list.expanded.is_empty());
+
+        handle_key(&mut state, key(KeyCode::Esc), ctx(), &mut list, &mut chrome);
+        handle_key(&mut state, key(KeyCode::Up), ctx(), &mut list, &mut chrome);
+        handle_key(
+            &mut state,
+            key(KeyCode::Char('h')),
+            ctx(),
+            &mut list,
+            &mut chrome,
+        );
+        assert!(list.search_active);
+        assert_eq!(list.query, "h");
+        assert!(list.collapsed.is_empty());
     }
 }
