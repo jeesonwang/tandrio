@@ -3105,17 +3105,15 @@ impl SessionCell {
                         }
                         // The pump owns the receiver; return only the exact
                         // tokens whose entire ticket prefix actually flushed.
+                        if let Err(error) = events.finish_all_confirmed().await {
+                            consumer_fault(&self.inner, error.clone());
+                            return self.finish(rpc, Err(error), Some(events), tickets).await;
+                        }
                         if let Some((wake_id, waiting_user)) = wake {
-                            if let Err(error) = events.finish_all_confirmed().await {
-                                consumer_fault(&self.inner, error.clone());
-                                return self.finish(rpc, Err(error), Some(events), tickets).await;
-                            }
                             if waiting_user && !accepted {
                                 self.inner.handle.queue_remove(prompt_id.to_owned());
                             }
                             self.inner.handle.send(SessionCommand::ReleaseTurn { prompt_id: wake_id });
-                        } else {
-                            events.finish_all();
                         }
                         tickets.clear();
                     }

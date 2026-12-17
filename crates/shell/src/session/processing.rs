@@ -217,6 +217,14 @@ impl EventProcessingAdmission {
         self.output_capacity.notify_waiters();
     }
 
+    pub(crate) fn has_pending_claims(&self) -> bool {
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_claims
+            > 0
+    }
+
     /// Number of source claims still owned by a queue or consumer.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]

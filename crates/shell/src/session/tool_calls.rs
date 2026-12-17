@@ -7215,22 +7215,24 @@ async fn persist_slots_with_stats(
                 })
             })
         };
-        let visible = match push_tool_result(
-            ctx,
-            &slot.id,
-            content.to_string(),
-            images,
-            display,
-            executed_tool.as_ref(),
-            evidence,
-            ToolResultStatus {
-                ok,
-                outcome,
-                exclude_file_proof: !slot.selected_call_matches || superseded,
-            },
-            control,
-            slot.binding.clone(),
-        )
+        let visible = match persist_with_output_capacity(&ctx.events, cancel, || {
+            push_tool_result(
+                ctx,
+                &slot.id,
+                content.to_string(),
+                images.clone(),
+                display,
+                executed_tool.as_ref(),
+                evidence,
+                ToolResultStatus {
+                    ok,
+                    outcome,
+                    exclude_file_proof: !slot.selected_call_matches || superseded,
+                },
+                control.clone(),
+                slot.binding.clone(),
+            )
+        })
         .await
         {
             Ok(visible) => visible,
@@ -7296,7 +7298,11 @@ async fn persist_slots_with_stats(
                 );
         }
     }
-    if let Err(error) = persist_agents_md_reminder(ctx, &discovered).await {
+    if let Err(error) = persist_with_output_capacity(&ctx.events, cancel, || {
+        persist_agents_md_reminder(ctx, &discovered)
+    })
+    .await
+    {
         return ToolBatchExecution::stop(persistence_outcome(&ctx.events, error));
     }
     if ctx.events.budget_failed() {
@@ -7571,6 +7577,42 @@ struct ToolResultStatus {
     exclude_file_proof: bool,
     ok: bool,
     outcome: InvocationOutcome,
+}
+
+async fn persist_with_output_capacity<T, F, Fut>(
+    events: &super::events::SessionEventSender,
+    cancel: &CancellationToken,
+    mut op: F,
+) -> chat::ChatResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = chat::ChatResult<T>>,
+{
+    let Some(admission) = events.processing_admission() else {
+        return op().await;
+    };
+    let wait_deadline = tokio::time::Instant::now() + RELIABLE_OUTPUT_STALL_TIMEOUT;
+    loop {
+        let notified = admission.output_capacity().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match op().await {
+            Err(chat::ChatError::ContentBudgetExceeded)
+                if !cancel.is_cancelled()
+                    && admission.has_pending_claims()
+                    && tokio::time::Instant::now() < wait_deadline =>
+            {
+                let until = (tokio::time::Instant::now() + std::time::Duration::from_millis(5))
+                    .min(wait_deadline);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(chat::ChatError::ContentBudgetExceeded),
+                    _ = &mut notified => {},
+                    _ = tokio::time::sleep_until(until) => {},
+                }
+            }
+            result => return result,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8712,6 +8754,100 @@ pub(super) mod tests {
         chat.shutdown_history().await.unwrap();
         assert_eq!(budget.snapshot().bytes, 0);
         assert_eq!(unfit_budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persist_with_output_capacity_retries_until_pending_claim_releases() {
+        let budget = protocol::ContentBudget::new(100, 4096);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        sender
+            .send(crate::SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "pending".into(),
+            })
+            .unwrap();
+        assert!(admission.has_pending_claims());
+
+        let cancel = CancellationToken::new();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let releaser = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            drop(receiver.recv().await.unwrap());
+            receiver.finish_write_token(receiver.last_write_token().unwrap());
+            receiver
+        });
+
+        let result = super::persist_with_output_capacity(&sender, &cancel, || {
+            let attempts = Arc::clone(&attempts);
+            async move {
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Err(chat::ChatError::ContentBudgetExceeded)
+                } else {
+                    Ok(true)
+                }
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Ok(true)));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let receiver = releaser.await.unwrap();
+        assert!(!admission.has_pending_claims());
+        drop((receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persist_with_output_capacity_fails_immediately_without_pending_claims() {
+        let budget = protocol::ContentBudget::new(100, 4096);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, receiver) = session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let cancel = CancellationToken::new();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+
+        let result: chat::ChatResult<bool> =
+            super::persist_with_output_capacity(&sender, &cancel, || {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(chat::ChatError::ContentBudgetExceeded)
+                }
+            })
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(chat::ChatError::ContentBudgetExceeded)
+        ));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(tokio::time::Instant::now(), started);
+        drop((receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
     }
 
     #[tokio::test(start_paused = true)]

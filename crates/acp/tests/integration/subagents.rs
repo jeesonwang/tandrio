@@ -6933,6 +6933,12 @@ async fn task3b_partial_terminal_preserves_wire_title_and_full_updates() {
         // Its final reader must disappear before asserting the entire ledger is free.
         drop(control);
         drop(handle);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while rig.content_bytes() != rig.writer_idle_bytes() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         assert_eq!(rig.content_bytes(), rig.writer_idle_bytes());
     }
 }
