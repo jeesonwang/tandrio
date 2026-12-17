@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
+
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[cfg(test)]
 use super::activity::scan_activity;
@@ -9,8 +11,10 @@ use super::activity::{
     visible_group_members, ActivityRun, ActivityState, ActivityUnit, InteractionTarget,
 };
 use super::activity_header::ActivityHeader;
+#[cfg(test)]
+use super::text_selection::point_for_column;
 use super::text_selection::{
-    point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
+    selected_cell_range, selected_text, Edge, SelectableLine, TextHit, TextPoint, TextSelection,
 };
 use super::{
     render_activity_group, render_entry_painted_with_timestamps, EntryId, LineStyle, PaintedLine,
@@ -62,6 +66,39 @@ struct CachedLine {
     painted: PaintedLine,
     interactive_header: bool,
     anchor_entry_id: EntryId,
+}
+
+/// First cell whose content or identity might have changed. A stream append
+/// often re-renders a whole assistant message, including earlier code blocks.
+fn unchanged_prefix(start: usize, old: &[CachedLine], new: &[CachedLine]) -> TextPoint {
+    let mut point = TextPoint {
+        line: start,
+        column: 0,
+    };
+    for (before, after) in old.iter().zip(new) {
+        if before.anchor_entry_id != after.anchor_entry_id {
+            break;
+        }
+        let a = &before.painted.selectable;
+        let b = &after.painted.selectable;
+        if a == b {
+            point.line += 1;
+            continue;
+        }
+        if let (Some(a), Some(b)) = (a, b) {
+            if a.display_start == b.display_start && a.joiner == b.joiner {
+                point.column = a.display_start;
+                for (left, right) in a.text.graphemes(true).zip(b.text.graphemes(true)) {
+                    if left != right {
+                        break;
+                    }
+                    point.column += UnicodeWidthStr::width(left);
+                }
+            }
+        }
+        break;
+    }
+    point
 }
 
 struct CachedEntry {
@@ -142,6 +179,7 @@ pub(crate) struct ScrollbackCache {
     last_index: HashMap<EntryId, usize>,
     total_lines: usize,
     generation: u64,
+    unchanged_until: TextPoint,
     render_revision: Option<u64>,
     activity_revision: Option<u64>,
     session_epoch: Option<u64>,
@@ -172,6 +210,7 @@ impl Default for ScrollbackCache {
             last_index: HashMap::new(),
             total_lines: 0,
             generation: 0,
+            unchanged_until: TextPoint { line: 0, column: 0 },
             render_revision: None,
             activity_revision: None,
             session_epoch: None,
@@ -269,9 +308,19 @@ impl ScrollbackCache {
             || timestamps_changed
             || common != cached_len
             || common != entries.len();
+        let mut old = self
+            .entries
+            .get_mut(common)
+            .map(|entry| std::mem::take(&mut entry.lines));
         self.entries.truncate(common);
 
         let mut start_line = self.entries.last().map(cached_entry_end).unwrap_or(0);
+        if changed {
+            self.unchanged_until = TextPoint {
+                line: start_line,
+                column: 0,
+            };
+        }
         for cached in &self.entries {
             for (offset, id) in cached.member_ids.iter().copied().enumerate() {
                 self.last_index
@@ -280,6 +329,9 @@ impl ScrollbackCache {
         }
         for entry in entries.iter().skip(common) {
             let lines = cached_lines(entry, width, cwd, show_timestamps);
+            if let Some(previous) = old.take() {
+                self.unchanged_until = unchanged_prefix(start_line, &previous, &lines);
+            }
             let len = lines.len();
             let targets = if entry.group.is_some() {
                 let mut targets = lines
@@ -560,6 +612,19 @@ impl ScrollbackCache {
         keep
     }
 
+    pub(crate) fn unchanged(&self, point: TextPoint) -> bool {
+        (point.line, point.column) < (self.unchanged_until.line, self.unchanged_until.column)
+    }
+
+    pub(crate) fn unchanged_hit(&self, hit: TextHit) -> bool {
+        if hit.edge == Edge::After {
+            hit.point.line < self.unchanged_until.line
+        } else {
+            self.unchanged(hit.point)
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn text_point(
         &self,
         offset: usize,
@@ -568,48 +633,6 @@ impl ScrollbackCache {
     ) -> Option<TextPoint> {
         let selectable = self.selectable_line(offset)?;
         point_for_column(selectable, offset, column, exact)
-    }
-
-    pub(crate) fn nearest_text_point(
-        &self,
-        offset: usize,
-        column: usize,
-        anchor: TextPoint,
-        visible_lines: Range<usize>,
-    ) -> Option<TextPoint> {
-        let start = visible_lines.start;
-        let end = visible_lines.end.min(self.total_lines);
-        if start >= end {
-            return None;
-        }
-        let offset = offset.clamp(start, end - 1);
-        if let Some(point) = self.text_point(offset, column, false) {
-            return Some(point);
-        }
-        if offset >= anchor.line {
-            for line in offset..end {
-                if let Some(point) = self.text_point(line, column, false) {
-                    return Some(point);
-                }
-            }
-            for line in (start..offset).rev() {
-                if let Some(point) = self.text_point(line, usize::MAX, false) {
-                    return Some(point);
-                }
-            }
-        } else {
-            for line in (start..=offset).rev() {
-                if let Some(point) = self.text_point(line, column, false) {
-                    return Some(point);
-                }
-            }
-            for line in offset.saturating_add(1)..end {
-                if let Some(point) = self.text_point(line, 0, false) {
-                    return Some(point);
-                }
-            }
-        }
-        None
     }
 
     pub(crate) fn selected_text(&self, selection: TextSelection) -> Option<String> {
@@ -870,7 +893,7 @@ impl ScrollbackCache {
         Some((entry, offset - entry.start_line))
     }
 
-    fn selectable_line(&self, offset: usize) -> Option<&SelectableLine> {
+    pub(crate) fn selectable_line(&self, offset: usize) -> Option<&SelectableLine> {
         let (_, line) = self.line_at(offset)?;
         line.painted.selectable.as_ref()
     }

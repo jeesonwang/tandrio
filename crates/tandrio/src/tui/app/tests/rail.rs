@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use super::super::clipboard::{Clipboard, MemoryClipboard};
 use super::super::TextSelectionState;
 use super::*;
-use crate::tui::text_selection::{TextPoint, TextSelection};
+use crate::tui::text_selection::TextPoint;
 use crate::ui::SessionView;
 use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use protocol::InvocationOutcome;
@@ -189,12 +189,12 @@ fn rail_tiny_candidate_keeps_an_in_progress_text_selection() {
     );
     let generation = v.scrollback.generation();
     v.text_selection = Some(TextSelectionState {
-        selection: TextSelection {
+        selection: Some(TextSelection {
             anchor: TextPoint { line: 0, column: 0 },
             head: TextPoint { line: 0, column: 3 },
-        },
-        dragging: true,
+        }),
         generation,
+        ..Default::default()
     });
 
     v.draw().unwrap();
@@ -203,10 +203,10 @@ fn rail_tiny_candidate_keeps_an_in_progress_text_selection() {
     let kept = v
         .text_selection
         .expect("a discarded tiny candidate must not clear the text selection");
-    assert!(kept.dragging);
     assert_eq!(kept.generation, v.scrollback.generation());
-    assert_eq!(kept.selection.anchor.column, 0);
-    assert_eq!(kept.selection.head.column, 3);
+    let selection = kept.selection.expect("active selection");
+    assert_eq!(selection.anchor.column, 0);
+    assert_eq!(selection.head.column, 3);
 }
 
 #[test]
@@ -1141,7 +1141,7 @@ async fn rail_resize_drops_a_stale_text_selection_without_copying() {
     let end = start + 4;
     assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
     assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
-    assert!(v.text_selection.is_some_and(|state| state.dragging));
+    assert!(v.transcript_selection().is_some());
 
     spawn_child_agent(&mut v, "spawn-a", "agent-a", "alpha task");
     spawn_child_agent(&mut v, "spawn-b", "agent-b", "beta task");
@@ -1451,12 +1451,12 @@ fn rail_press_never_selects_even_if_the_rail_closes() {
 
     let generation = v.scrollback.generation();
     v.text_selection = Some(TextSelectionState {
-        selection: TextSelection {
+        selection: Some(TextSelection {
             anchor: TextPoint { line: 0, column: 0 },
             head: TextPoint { line: 0, column: 4 },
-        },
-        dragging: true,
+        }),
         generation,
+        ..Default::default()
     });
     assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
     assert!(v.handle_crossterm(mouse_drag(left_x, row_y)).is_none());
@@ -1464,9 +1464,9 @@ fn rail_press_never_selects_even_if_the_rail_closes() {
     let kept = v
         .text_selection
         .expect("a rail press must not clear or copy an existing selection");
-    assert!(kept.dragging);
-    assert_eq!(kept.selection.anchor.column, 0);
-    assert_eq!(kept.selection.head.column, 4);
+    let selection = kept.selection.expect("active selection");
+    assert_eq!(selection.anchor.column, 0);
+    assert_eq!(selection.head.column, 4);
     assert_eq!(v.copy_in_flight, 0);
     assert_eq!(v.focus, Focus::Input);
     assert_eq!(v.subagent_open_request(), None);
@@ -1815,6 +1815,72 @@ fn rail_reclaims_terminal_only_space_and_still_shows_changes() {
     assert!(closed.closed);
     assert_eq!(closed.todo, RailTodoMode::Absent);
     assert_eq!(closed.occupied_rows(), 0);
+}
+
+#[tokio::test]
+async fn drag_inside_long_child_keeps_the_visible_row_and_scrolls_only_the_child() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let c = MemoryClipboard::new();
+    v.set_clipboard(c.clone());
+    fill_users(&mut v, 40);
+    spawn_child_agent(&mut v, "spawn-a", "agent-a", "alpha task");
+    v.draw().unwrap();
+    let parent = v.scroll;
+    let content = (0..70)
+        .map(|i| format!("child-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    v.apply_event(&child_text("agent-a", &content));
+    v.subagent_open_request = Some("/root/agent-a".into());
+    v.draw().unwrap();
+    let y = find_row(&v, "child-68").unwrap();
+    let x = column_of(&v, y, "child-68");
+    v.handle_crossterm(mouse_down(x + 7, y));
+    v.draw().unwrap();
+    assert_eq!(
+        find_row(&v, "child-68"),
+        Some(y),
+        "click must not reveal the start of a long answer"
+    );
+    let top = v.geometry.transcript_area.y + 1;
+    let previous = buffer_row(&v, top);
+    v.handle_crossterm(mouse_drag(x, top));
+    v.tick(Instant::now() + Duration::from_millis(120));
+    assert_ne!(buffer_row(&v, top), previous);
+    assert_eq!(v.scroll, parent);
+    v.handle_crossterm(mouse_up(x, top));
+    wait_clipboard(&mut v, &c, 1).await;
+    let text = &c.texts()[0];
+    assert!(
+        text.ends_with("child-68") && text.lines().all(|line| line.starts_with("child-")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn selection_child_uses_its_own_scrollback_and_highlights() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let c = MemoryClipboard::new();
+    v.set_clipboard(c.clone());
+    v.echo_user("hidden parent");
+    spawn_child_agent(&mut v, "spawn-a", "agent-a", "alpha task");
+    v.draw().unwrap();
+    v.apply_event(&child_text("agent-a", "HELLO-CHILD"));
+    v.subagent_open_request = Some("/root/agent-a".into());
+    v.draw().unwrap();
+    let y = find_row(&v, "HELLO-CHILD").unwrap();
+    let x = column_of(&v, y, "HELLO-CHILD");
+    v.handle_crossterm(mouse_down(x, y));
+    v.handle_crossterm(mouse_drag(x + 4, y));
+    v.draw().unwrap();
+    assert!(v.test_backend().buffer()[(x, y)]
+        .modifier
+        .contains(Modifier::REVERSED));
+    v.handle_crossterm(mouse_up(x + 4, y));
+    wait_clipboard(&mut v, &c, 1).await;
+    assert_eq!(c.texts(), ["HELLO"]);
+    v.close_subagent_view();
+    assert!(v.text_selection.is_none());
 }
 
 #[test]

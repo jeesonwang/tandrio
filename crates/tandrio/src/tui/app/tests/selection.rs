@@ -1,0 +1,608 @@
+use super::*;
+
+fn view_with(text: &str, width: u16) -> (TuiView, Arc<MemoryClipboard>) {
+    let mut v = TuiView::headless_for_test(width, 24);
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    v.replace_items(&[ConversationItem::assistant(text, vec![])]);
+    v.draw().unwrap();
+    (v, clipboard)
+}
+
+fn locate(v: &TuiView, text: &str) -> (u16, u16) {
+    let y =
+        find_visual_row(v, text).unwrap_or_else(|| panic!("missing {text}\n{}", v.test_backend()));
+    let line = visual_buffer_row(v, y);
+    (
+        UnicodeWidthStr::width(&line[..line.find(text).unwrap()]) as u16,
+        y,
+    )
+}
+
+async fn drag_copy(
+    v: &mut TuiView,
+    clipboard: &MemoryClipboard,
+    from: (u16, u16),
+    to: (u16, u16),
+    expected: &str,
+) {
+    let count = clipboard.texts().len();
+    v.handle_crossterm(mouse_down(from.0, from.1));
+    v.handle_crossterm(mouse_drag(to.0, to.1));
+    v.draw().unwrap();
+    v.handle_crossterm(mouse_up(to.0, to.1));
+    wait_clipboard(v, clipboard, count + 1).await;
+    assert_eq!(
+        clipboard.texts().get(count).map(String::as_str),
+        Some(expected),
+        "{from:?} -> {to:?}"
+    );
+}
+
+#[tokio::test]
+async fn margins_are_boundaries_when_crossing_lines() {
+    let (mut v, c) = view_with("```bash\ngit stash list\ngit status\n```", 80);
+    let (x, y) = locate(&v, "git stash list");
+    for (from, to, expected) in [
+        ((x + 14, y), (x + 14, y + 1), "git status"),
+        ((x + 14, y + 1), (x + 14, y), "git status"),
+        ((x - 1, y + 1), (x, y), "git stash list"),
+        ((x, y), (x - 1, y + 1), "git stash list"),
+        ((x - 1, y), (x - 1, y + 1), "git stash list"),
+        ((x, y), (x - 1, y), "g"),
+        ((x + 13, y), (x + 14, y), "t"),
+    ] {
+        drag_copy(&mut v, &c, from, to, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn single_cell_selection_is_symmetric() {
+    let (mut v, c) = view_with("```\nA\n界\n```", 80);
+    let (x, y) = locate(&v, "A");
+    drag_copy(&mut v, &c, (x, y), (x + 5, y), "A").await;
+    drag_copy(&mut v, &c, (x, y), (x - 1, y), "A").await;
+    drag_copy(&mut v, &c, (x, y + 1), (x - 1, y + 1), "界").await;
+}
+
+#[tokio::test]
+async fn streaming_preserves_unchanged_rows_and_code_in_the_same_reply() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let c = MemoryClipboard::new();
+    v.set_clipboard(c.clone());
+    v.echo_user("keep this");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "```bash\ngit stash list\n```\n\nanswer".into(),
+    });
+    v.draw().unwrap();
+    for (i, needle) in ["keep", "git stash list", "answer"].into_iter().enumerate() {
+        let (x, y) = locate(&v, needle);
+        let end = x + needle.len() as u16 - 1;
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_drag(end, y));
+        v.apply_event(&SessionEvent::TextDelta { text: "!".into() });
+        v.draw().unwrap();
+        assert!(
+            v.test_backend().buffer()[(x, y)]
+                .modifier
+                .contains(Modifier::REVERSED),
+            "{needle}"
+        );
+        v.handle_crossterm(mouse_up(end, y));
+        wait_clipboard(&mut v, &c, i + 1).await;
+        assert_eq!(c.texts()[i], needle);
+    }
+}
+
+#[tokio::test]
+async fn pinned_prompt_copies_without_hidden_reply_rows() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let c = MemoryClipboard::new();
+    v.set_clipboard(c.clone());
+    v.echo_user("why-is-the-sky-blue");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "reply\n".repeat(60),
+    });
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "why-is");
+    assert_eq!(y, v.geometry.transcript_area.y);
+    drag_copy(&mut v, &c, (x, y), (x + 5, y), "why-is").await;
+    assert!(v.test_backend().buffer()[(x, y)]
+        .modifier
+        .contains(Modifier::REVERSED));
+    drag_copy(&mut v, &c, (x, y), (x + 6, y + 4), "why-is-the-sky-blue").await;
+}
+
+#[tokio::test]
+async fn permission_gap_stops_before_actions_and_single_character_is_copyable() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let c = MemoryClipboard::new();
+    v.set_clipboard(c.clone());
+    v.set_permission_ask(Some(("bash", "echo alpha")));
+    v.draw().unwrap();
+    for (i, (from, to, dy, expected)) in [(0, 6, 1, "echo alpha"), (12, 9, 0, "a")]
+        .into_iter()
+        .enumerate()
+    {
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        let y = body.y;
+        let x = body.x + 2;
+        assert_eq!(cell_symbol(&v, x, y), "e");
+        v.handle_crossterm(mouse_down(x + from, y));
+        v.handle_crossterm(mouse_drag(x + to, y + dy));
+        assert!(v.handle_crossterm(mouse_up(x + to, y + dy)).is_none());
+        assert!(
+            v.permission_text_selection
+                .as_ref()
+                .is_some_and(|s| s.selection.is_some()),
+            "drag {i}: {}",
+            v.test_backend()
+        );
+        assert_eq!(c.texts().len(), i);
+        assert!(v
+            .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .is_none());
+        wait_clipboard(&mut v, &c, i + 1).await;
+        assert_eq!(c.texts().get(i).map(String::as_str), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn composer_drag_includes_end_grapheme_and_clamps_at_wrap_and_border() {
+    let (mut v, c) = view_with("sample", 80);
+    v.set_input("git stash list");
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "git stash list");
+    drag_copy(&mut v, &c, (x, y), (x + 13, y), "git stash list").await;
+    drag_copy(&mut v, &c, (x + 13, y), (x, y), "git stash list").await;
+    drag_copy(&mut v, &c, (x, y), (79, y), "git stash list").await;
+    v.set_input("go中👩‍💻!");
+    v.draw().unwrap();
+    drag_copy(&mut v, &c, (x, y), (x + 4, y), "go中👩‍💻").await;
+    let (mut v, c) = view_with("sample", 20);
+    v.set_input("ABCDEFGHIJKLMNOPQ");
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "ABCDEFGHIJKLMN");
+    drag_copy(&mut v, &c, (x, y), (x + 14, y), "ABCDEFGHIJKLMN").await;
+    assert_eq!(v.input_text(), "ABCDEFGHIJKLMNOPQ");
+}
+
+fn click_at(v: &mut TuiView, x: u16, y: u16, time: Instant) {
+    v.handle_crossterm_at(mouse_down(x, y), time);
+    v.handle_crossterm_at(mouse_up(x, y), time);
+}
+
+#[tokio::test]
+async fn unchanged_release_does_not_copy_new_streamed_suffix() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let c = MemoryClipboard::new();
+    v.set_clipboard(c.clone());
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "echo alpha".into(),
+    });
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "echo alpha");
+    v.handle_crossterm(mouse_down(x, y));
+    v.handle_crossterm(mouse_drag(x + 20, y));
+    v.apply_event(&SessionEvent::TextDelta {
+        text: " beta".into(),
+    });
+    v.draw().unwrap();
+    assert!(!v.test_backend().buffer()[(x + 12, y)]
+        .modifier
+        .contains(Modifier::REVERSED));
+    v.handle_crossterm(mouse_up(x + 20, y));
+    wait_clipboard(&mut v, &c, 1).await;
+    assert_eq!(c.texts(), ["echo alpha"]);
+}
+
+#[tokio::test]
+async fn multi_click_in_composer_and_permission_body_preserves_actions() {
+    let (mut v, c) = view_with("sample", 80);
+    v.set_input("first\ngit stash list");
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "stash");
+    let t = Instant::now();
+    for i in 0..3 {
+        click_at(&mut v, x, y, t + Duration::from_millis(i * 50));
+    }
+    wait_clipboard(&mut v, &c, 2).await;
+    assert_eq!(c.texts(), ["stash", "git stash list"]);
+    assert_eq!(v.input_text(), "first\ngit stash list");
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(c.clone());
+    v.set_permission_ask(Some(("bash", "echo alpha")));
+    v.draw().unwrap();
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    for i in 0..2 {
+        click_at(
+            &mut v,
+            body.x + 7,
+            body.y,
+            t + Duration::from_millis(i * 50),
+        );
+    }
+    assert_eq!(v.copy_in_flight, 0);
+    assert!(v
+        .permission_text_selection
+        .as_ref()
+        .is_some_and(|s| s.selection.is_some()));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .is_none());
+    wait_clipboard(&mut v, &c, 3).await;
+    assert_eq!(c.texts()[2], "alpha");
+    assert!(v.permission.is_some());
+}
+
+#[tokio::test]
+async fn multi_click_copies_word_then_wrapped_logical_line() {
+    let command = "git stash list --format=long-long-long-long-long-long-long";
+    let (mut v, c) = view_with(&format!("```bash\n{command}\nsecond\n```"), 32);
+    let (x, y) = locate(&v, "stash");
+    let t = Instant::now();
+    click_at(&mut v, x, y, t);
+    assert!(v.transcript_selection().is_none());
+    click_at(&mut v, x, y, t + Duration::from_millis(100));
+    wait_clipboard(&mut v, &c, 1).await;
+    assert_eq!(c.texts(), ["stash"]);
+    click_at(&mut v, x, y, t + Duration::from_millis(200));
+    wait_clipboard(&mut v, &c, 2).await;
+    assert_eq!(c.texts(), ["stash", command]);
+    click_at(&mut v, x, y, t + Duration::from_secs(1));
+    assert!(v.transcript_selection().is_none());
+}
+
+#[tokio::test]
+async fn losing_focus_or_mouse_capture_stops_drag_scrolling() {
+    for event in [Event::FocusLost, mouse_move(5, 1)] {
+        let (mut v, c) = view_with(&"row\n".repeat(60), 80);
+        let top = v.geometry.transcript_area.y;
+        let before = v.scroll;
+        v.handle_crossterm(mouse_down(3, top + 4));
+        v.handle_crossterm(mouse_drag(3, top));
+        v.handle_crossterm(event);
+        v.tick(Instant::now() + Duration::from_millis(180));
+        assert_eq!(v.scroll, before);
+        v.handle_crossterm(mouse_up(3, top));
+        assert!(c.texts().is_empty());
+        assert_eq!(v.copy_in_flight, 0);
+    }
+}
+
+#[tokio::test]
+async fn triple_click_keeps_the_line_when_word_copy_is_slow() {
+    struct DelayedWord(Arc<MemoryClipboard>);
+    #[async_trait::async_trait]
+    impl Clipboard for DelayedWord {
+        async fn set_text(&self, text: String) -> Result<(), ClipboardError> {
+            if text == "stash" {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            self.0.set_text(text).await
+        }
+    }
+    let (mut v, c) = view_with("git stash list", 80);
+    v.set_clipboard(Arc::new(DelayedWord(c.clone())));
+    let (x, y) = locate(&v, "stash");
+    let t = Instant::now();
+    for i in 0..3 {
+        click_at(&mut v, x, y, t + Duration::from_millis(50 * i));
+    }
+    wait_clipboard(&mut v, &c, 2).await;
+    assert_eq!(c.texts().last().map(String::as_str), Some("git stash list"));
+}
+
+#[tokio::test]
+async fn entering_text_from_a_blank_row_can_copy_a_single_cell() {
+    let (mut v, c) = view_with("```bash\ngit stash list\n```", 80);
+    let (x, y) = locate(&v, "git stash");
+    drag_copy(&mut v, &c, (x, y - 1), (x, y), "g").await;
+}
+
+#[tokio::test]
+async fn composer_can_select_one_wide_grapheme() {
+    let (mut v, c) = view_with("sample", 80);
+    v.set_input("go界!");
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "界");
+    drag_copy(&mut v, &c, (x, y), (x + 1, y), "界").await;
+}
+
+#[tokio::test]
+async fn drag_scroll_ticks_while_held_and_stops_on_release_or_resize() {
+    let content = (0..80)
+        .map(|i| format!("line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (mut v, c) = view_with(&content, 80);
+    let (x, y) = locate(&v, "line-79");
+    let old = v.scroll;
+    let top = v.geometry.transcript_area.y;
+    v.handle_crossterm(mouse_down(x + 6, y));
+    v.handle_crossterm(mouse_drag(x, top));
+    let t = Instant::now();
+    for i in 1..=5 {
+        v.tick(t + Duration::from_millis(100 * i));
+    }
+    assert!(v.scroll < old);
+    let end = v.scroll;
+    v.handle_crossterm(mouse_up(x, top));
+    wait_clipboard(&mut v, &c, 1).await;
+    assert!(c.texts()[0].contains("line-79"));
+    assert!(c.texts()[0].starts_with(&format!("line-{end:02}")));
+    v.tick(t + Duration::from_secs(2));
+    assert_eq!(v.scroll, end);
+    v.handle_crossterm(mouse_down(x, top + 1));
+    v.handle_crossterm(mouse_drag(x, v.geometry.transcript_area.bottom() - 1));
+    v.tick(t + Duration::from_secs(3));
+    assert!(v.scroll > end);
+    v.handle_crossterm(Event::Resize(70, 22));
+    v.draw().unwrap();
+    let end = v.scroll;
+    v.tick(t + Duration::from_secs(4));
+    assert_eq!(v.scroll, end);
+    assert!(v.text_selection.is_none());
+}
+
+#[tokio::test]
+async fn multi_click_succeeds_during_streaming_deltas_on_unchanged_rows() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let c = MemoryClipboard::new();
+    v.set_clipboard(c.clone());
+    v.echo_user("alpha beta gamma");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "first".into(),
+    });
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "beta");
+    let t = Instant::now();
+    click_at(&mut v, x, y, t);
+    v.apply_event(&SessionEvent::TextDelta {
+        text: " second".into(),
+    });
+    v.draw().unwrap();
+    click_at(&mut v, x, y, t + Duration::from_millis(60));
+    wait_clipboard(&mut v, &c, 1).await;
+    assert_eq!(c.texts(), ["beta"]);
+    v.apply_event(&SessionEvent::TextDelta {
+        text: " third".into(),
+    });
+    v.draw().unwrap();
+    click_at(&mut v, x, y, t + Duration::from_millis(120));
+    wait_clipboard(&mut v, &c, 2).await;
+    assert_eq!(c.texts(), ["beta", "alpha beta gamma"]);
+}
+
+#[test]
+fn streaming_append_invalidates_after_edge_anchor_on_extended_line() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "echo".into(),
+    });
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "echo");
+    v.handle_crossterm(mouse_down(x + 10, y));
+    assert!(v
+        .text_selection
+        .as_ref()
+        .is_some_and(|s| s.anchor.is_some_and(|a| a.edge == Edge::After)));
+    v.apply_event(&SessionEvent::TextDelta {
+        text: " alpha".into(),
+    });
+    v.draw().unwrap();
+    assert!(v.text_selection.is_none());
+}
+
+#[tokio::test]
+async fn drag_scroll_respects_sticky_header_height_and_allows_right_outer_margin() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("sticky-prompt");
+    let content = (0..30)
+        .map(|i| format!("line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    v.apply_event(&SessionEvent::TextDelta { text: content });
+    v.draw().unwrap();
+
+    // Dragging in the right outer margin (no rail open) still triggers drag scroll.
+    let (x, y) = locate(&v, "line-29");
+    let right_margin = v.geometry.transcript_area.right();
+    assert!(right_margin < v.width);
+    let top = v.geometry.transcript_area.y;
+    let before = v.scroll;
+    v.handle_crossterm(mouse_down(x, y));
+    v.handle_crossterm(mouse_drag(right_margin, top));
+    v.tick(Instant::now() + Duration::from_millis(120));
+    assert!(v.scroll < before);
+    v.handle_crossterm(mouse_up(right_margin, top));
+
+    // When sticky header leaves no room between top and bottom triggers, dragging
+    // to the bottom row must not scroll upward.
+    for h in 6..=16 {
+        v.test_backend_mut().resize(80, h);
+        v.handle_crossterm(Event::Resize(80, h));
+        v.draw().unwrap();
+        if v.geometry.transcript_area.height == 3 {
+            break;
+        }
+    }
+    assert_eq!(v.geometry.transcript_area.height, 3);
+    v.scroll_by(-1);
+    v.draw().unwrap();
+    let area = v.geometry.transcript_area;
+    assert_eq!(
+        v.sticky_header_rows_at(v.scroll, usize::from(area.height)),
+        2
+    );
+    let stuck = v.scroll;
+    v.handle_crossterm(mouse_down(x, area.y));
+    v.handle_crossterm(mouse_drag(x, area.bottom() - 1));
+    v.tick(Instant::now() + Duration::from_millis(500));
+    assert_eq!(v.scroll, stuck);
+}
+
+#[test]
+fn focus_events_preserve_queue_interrupt_and_clear_only_held_drags() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    focus_queue(&mut v);
+    v.draw().unwrap();
+    v.handle_crossterm(key('x'));
+    v.draw().unwrap();
+    assert!(v.queue_interrupt_valid());
+    assert!(v.handle_crossterm(Event::FocusLost).is_none());
+    assert!(v.handle_crossterm(Event::FocusGained).is_none());
+    assert!(v.queue_interrupt_valid());
+    assert_eq!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::QueueSendNow {
+            prompt_id: "b".into(),
+            running_id: "running".into(),
+        })
+    );
+
+    let (mut v, _) = view_with("sample", 80);
+    v.set_input("hello world");
+    v.draw().unwrap();
+    let (ix, iy) = locate(&v, "hello");
+    v.handle_crossterm(mouse_down(ix, iy));
+    v.handle_crossterm(mouse_drag(ix + 4, iy));
+    assert!(v.input_drag.is_some());
+    assert!(v.handle_crossterm(Event::FocusLost).is_none());
+    assert!(v.input_drag.is_none());
+
+    v.set_permission_ask(Some(("bash", "echo alpha beta")));
+    v.draw().unwrap();
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    v.handle_crossterm(mouse_down(body.x + 2, body.y));
+    v.handle_crossterm(mouse_drag(body.x + 6, body.y));
+    assert!(v
+        .permission_text_selection
+        .as_ref()
+        .is_some_and(|s| s.held && s.selection.is_some()));
+    assert!(v.handle_crossterm(Event::FocusLost).is_none());
+    assert!(v.permission_text_selection.is_none());
+
+    v.handle_crossterm(mouse_down(body.x + 2, body.y));
+    v.handle_crossterm(mouse_drag(body.x + 6, body.y));
+    v.handle_crossterm(mouse_up(body.x + 6, body.y));
+    assert!(v.handle_crossterm(Event::FocusLost).is_none());
+    assert!(v
+        .permission_text_selection
+        .as_ref()
+        .is_some_and(|s| !s.held && s.selection.is_some()));
+}
+
+#[tokio::test]
+async fn composer_margin_drag_across_lines_skips_newlines_and_empty_boundary_never_copies() {
+    let (mut v, c) = view_with("sample", 80);
+    v.set_input("abc\ndef");
+    v.draw().unwrap();
+    let (ax, ay) = locate(&v, "abc");
+    let (dx, dy) = locate(&v, "def");
+
+    drag_copy(&mut v, &c, (ax + 10, ay), (dx + 1, dy), "de").await;
+    drag_copy(&mut v, &c, (dx - 1, dy), (ax, ay), "abc").await;
+
+    let copies = c.texts().len();
+    v.handle_crossterm(mouse_down(ax + 10, ay));
+    v.handle_crossterm(mouse_drag(dx - 1, dy));
+    v.draw().unwrap();
+    for x in 0..v.width {
+        for y in [ay, dy] {
+            assert!(
+                !v.test_backend().buffer()[(x, y)]
+                    .modifier
+                    .contains(Modifier::REVERSED),
+                "unexpected highlight at ({x}, {y})"
+            );
+        }
+    }
+    v.handle_crossterm(mouse_up(dx - 1, dy));
+    tokio::task::yield_now().await;
+    assert_eq!(c.texts().len(), copies);
+}
+
+#[tokio::test]
+async fn dragging_back_to_cell_anchor_after_drag_scroll_clears_selection() {
+    let content = (0..80)
+        .map(|i| format!("line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (mut v, c) = view_with(&content, 80);
+    let (x, y) = locate(&v, "line-79");
+    let top = v.geometry.transcript_area.y;
+    v.handle_crossterm(mouse_down(x + 5, y));
+    v.handle_crossterm(mouse_drag(x, top));
+    v.tick(Instant::now() + Duration::from_millis(120));
+    v.draw().unwrap();
+    let (new_x, new_y) = locate(&v, "line-79");
+    assert_ne!(new_y, y);
+    v.handle_crossterm(mouse_drag(new_x + 5, new_y));
+    assert!(v.transcript_selection().is_none());
+    v.handle_crossterm(mouse_up(new_x + 5, new_y));
+    tokio::task::yield_now().await;
+    assert!(c.texts().is_empty());
+}
+
+#[tokio::test]
+async fn permission_drag_above_top_and_from_blank_row_to_single_cell() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let c = MemoryClipboard::new();
+    v.set_clipboard(c.clone());
+    v.set_permission_ask(Some(("bash", "echo alpha")));
+    v.draw().unwrap();
+    let card = v.geometry.card_layout.clone().unwrap();
+    let body = card.body;
+    let x = body.x + 2;
+    assert_eq!(cell_symbol(&v, x, body.y), "e");
+
+    // Dragging above the top of the card reaches the start of the first line,
+    // regardless of horizontal pointer position.
+    v.handle_crossterm(mouse_down(x + 3, body.y));
+    v.handle_crossterm(mouse_drag(x + 15, card.outer.y.saturating_sub(1)));
+    v.handle_crossterm(mouse_up(x + 15, card.outer.y.saturating_sub(1)));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .is_none());
+    wait_clipboard(&mut v, &c, 1).await;
+    let texts = c.texts();
+    let first_line = texts[0].lines().next().unwrap_or("");
+    assert!(!first_line.is_empty());
+    assert!(texts[0].ends_with("echo"));
+
+    // Starting on a blank row in the card and entering one text cell selects 1 char.
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    let x = body.x + 2;
+    assert_eq!(cell_symbol(&v, x, body.y), "e");
+    let (area, lines) = crate::tui::overlays::permission::selectable_lines(&v).unwrap();
+    let blank_y = lines
+        .iter()
+        .position(|line| line.as_ref().is_none_or(|l| l.text.is_empty()))
+        .map(|row| area.y + row as u16)
+        .expect("blank row in permission card");
+    v.handle_crossterm(mouse_down(x, blank_y));
+    v.handle_crossterm(mouse_drag(x, body.y));
+    v.handle_crossterm(mouse_up(x, body.y));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .is_none());
+    wait_clipboard(&mut v, &c, 2).await;
+    assert_eq!(c.texts()[1], "e");
+}
+
+#[tokio::test]
+async fn cancel_pointer_capture_clears_input_click_range() {
+    let (mut v, _) = view_with("sample", 80);
+    v.set_input("hello world");
+    v.draw().unwrap();
+    let (x, y) = locate(&v, "world");
+    let t = Instant::now();
+    click_at(&mut v, x, y, t);
+    click_at(&mut v, x, y, t + Duration::from_millis(50));
+    assert!(v.input_click_range.is_some());
+    v.cancel_pointer_capture();
+    assert!(v.input_click_range.is_none());
+}

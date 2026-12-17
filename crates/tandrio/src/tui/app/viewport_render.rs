@@ -111,11 +111,9 @@ impl TuiView {
                 self.scroll = resolved.min(max);
             }
         }
-        if self
-            .text_selection
-            .is_some_and(|state| state.generation != self.scrollback.generation())
-        {
-            self.text_selection = None;
+        if self.subagent_view_stack.is_empty() {
+            TextSelectionState::reconcile(&mut self.text_selection, &self.scrollback);
+            TextClick::reconcile(&mut self.last_text_click, &self.scrollback);
         }
         self.last_total = self.scrollback.total_lines();
     }
@@ -241,7 +239,7 @@ impl TuiView {
         &self,
         slots: &[ViewportSlot],
     ) -> Vec<(usize, std::ops::Range<usize>)> {
-        let Some(state) = self.text_selection.filter(|state| state.dragging) else {
+        let Some(selection) = self.transcript_selection() else {
             return Vec::new();
         };
         slots
@@ -249,8 +247,8 @@ impl TuiView {
             .enumerate()
             .filter_map(|(row, slot)| {
                 let index = slot.line()?;
-                self.scrollback
-                    .selected_cells(state.selection, index)
+                self.selection_cache()
+                    .selected_cells(selection, index)
                     .map(|cells| (row, cells))
             })
             .collect()

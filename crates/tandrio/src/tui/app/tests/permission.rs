@@ -706,7 +706,7 @@ async fn mouse_drag_keeps_permission_selection_until_copy_key() {
     assert!(
         v.permission_text_selection
             .as_ref()
-            .is_some_and(|state| state.dragging),
+            .is_some_and(|state| state.selection.is_some()),
         "permission drag must create an active text selection"
     );
     v.draw().expect("selection draw");
@@ -724,7 +724,7 @@ async fn mouse_drag_keeps_permission_selection_until_copy_key() {
     assert!(
         v.permission_text_selection
             .as_ref()
-            .is_some_and(|state| state.dragging),
+            .is_some_and(|state| state.selection.is_some()),
         "mouse-up must keep the card selection for Cmd/Ctrl+C"
     );
     v.tick(Instant::now());
@@ -813,7 +813,7 @@ fn permission_selection_starts_from_row_padding() {
     assert!(
         v.permission_text_selection
             .as_ref()
-            .is_some_and(|state| state.dragging && !state.selection.is_empty()),
+            .is_some_and(|state| state.selection.is_some()),
         "dragging from padding onto the summary must keep the selection"
     );
 }
@@ -1023,7 +1023,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
     let x = UnicodeWidthStr::width(&text[..text.find("new_value").unwrap()]) as u16;
     v.begin_text_selection(x, preview_y);
     v.update_text_selection(x + 8, preview_y);
-    assert!(v.text_selection.is_some_and(|s| s.dragging));
+    assert!(v.transcript_selection().is_some());
     if let Some(tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
         edit.hunks[0].lines.extend((2..60).map(|i| tools::DiffLine {
             old_line: None,

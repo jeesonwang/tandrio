@@ -62,12 +62,13 @@ async fn composer_drag_copies_without_submitting_or_replacing_the_draft() {
     let area = v.geometry.input_area;
     let x = area.x + 3;
     v.handle_crossterm(mouse_down(x, area.y + 1));
-    v.handle_crossterm(mouse_drag(x + 4, area.y + 2));
+    // Stop on the second cell of 界, before the final punctuation.
+    v.handle_crossterm(mouse_drag(x + 3, area.y + 2));
     v.draw().unwrap();
     assert!(v.test_backend().buffer()[(x, area.y + 1)]
         .modifier
         .contains(Modifier::REVERSED));
-    v.handle_crossterm(mouse_up(x + 4, area.y + 2));
+    v.handle_crossterm(mouse_up(x + 3, area.y + 2));
     wait_clipboard(&mut v, &clipboard, 1).await;
     assert_eq!(clipboard.texts(), ["hello\n世界"]);
     assert_eq!(v.input_text(), "hello\n世界!");
@@ -1536,6 +1537,191 @@ async fn mouse_drag_copies_cjk_across_markdown_lines() {
     );
 }
 
+fn command_view() -> (TuiView, u16, u16) {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.replace_items(&[ConversationItem::assistant(
+        "前一段\n\n```bash\ngit stash list\n```\n\n下一段",
+        vec![],
+    )]);
+    v.draw().unwrap();
+    let row = find_visual_row(&v, "│ git stash list").expect("command row");
+    let first = content_x(&v) + 2;
+    assert_eq!(cell_symbol(&v, first, row), "g");
+    (v, first, row)
+}
+
+#[tokio::test]
+async fn transcript_drag_from_padding_copies_only_the_command_in_either_direction() {
+    let (mut v, first, y) = command_view();
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    let last = first + "git stash list".len() as u16 - 1;
+    for (start, end) in [(first - 1, last), (first - 2, last + 8), (last + 1, first)] {
+        v.handle_crossterm(mouse_down(start, y));
+        v.handle_crossterm(mouse_drag(end, y));
+        v.draw().unwrap();
+        for x in (first - 2)..=last + 1 {
+            assert_eq!(
+                v.test_backend().buffer()[(x, y)]
+                    .modifier
+                    .contains(Modifier::REVERSED),
+                (first..=last).contains(&x),
+                "start={start}, end={end}, x={x}"
+            );
+        }
+        let count = clipboard.texts().len();
+        v.handle_crossterm(mouse_up(end, y));
+        wait_clipboard(&mut v, &clipboard, count + 1).await;
+        assert_eq!(
+            clipboard.texts().get(count).map(String::as_str),
+            Some("git stash list")
+        );
+    }
+}
+
+#[tokio::test]
+async fn transcript_drag_from_padding_can_select_one_cell() {
+    let (mut v, first, y) = command_view();
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    let last = first + "git stash list".len() as u16 - 1;
+    for (from, to, expected) in [(first - 1, first, "g"), (last + 1, last, "t")] {
+        let count = clipboard.texts().len();
+        v.handle_crossterm(mouse_down(from, y));
+        v.handle_crossterm(mouse_drag(to, y));
+        v.handle_crossterm(mouse_up(to, y));
+        wait_clipboard(&mut v, &clipboard, count + 1).await;
+        assert_eq!(
+            clipboard.texts().get(count).map(String::as_str),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn transcript_drag_waiting_for_text_is_cancelled_by_reflow() {
+    let (mut v, first, y) = command_view();
+    v.handle_crossterm(mouse_down(first, y - 1));
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "additional output".into(),
+    });
+    v.handle_crossterm(mouse_drag(first, y));
+    v.handle_crossterm(mouse_drag(first + 5, y));
+    assert!(v.text_selection.is_none());
+    v.handle_crossterm(mouse_up(first + 5, y));
+    assert_eq!(v.copy_in_flight, 0);
+}
+
+#[tokio::test]
+async fn transcript_drag_from_empty_rows_anchors_where_text_is_entered() {
+    let (mut v, first, y) = command_view();
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    for start in [y - 2, y - 1, y + 1] {
+        v.handle_crossterm(mouse_down(first, start));
+        v.handle_crossterm(mouse_drag(first + 1, y - 1));
+        v.handle_crossterm(mouse_drag(first + 4, y));
+        v.handle_crossterm(mouse_drag(first + 8, y));
+        let count = clipboard.texts().len();
+        v.handle_crossterm(mouse_up(first + 8, y));
+        wait_clipboard(&mut v, &clipboard, count + 1).await;
+        assert_eq!(
+            clipboard.texts().get(count).map(String::as_str),
+            Some("stash")
+        );
+    }
+}
+
+#[tokio::test]
+async fn transcript_drag_on_borders_stops_at_text_but_can_continue_into_the_next_paragraph() {
+    let (mut v, first, y) = command_view();
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    let last = first + "git stash list".len() as u16 - 1;
+    for (start, end_y) in [(first, y + 1), (first, y + 2), (last, y - 1), (last, y - 2)] {
+        v.handle_crossterm(mouse_down(start, y));
+        v.handle_crossterm(mouse_drag(first + 3, end_y));
+        let count = clipboard.texts().len();
+        v.handle_crossterm(mouse_up(first + 3, end_y));
+        wait_clipboard(&mut v, &clipboard, count + 1).await;
+        assert_eq!(
+            clipboard.texts().get(count).map(String::as_str),
+            Some("git stash list")
+        );
+    }
+
+    let next = find_visual_row(&v, "下一段").unwrap();
+    v.handle_crossterm(mouse_down(first, y));
+    v.handle_crossterm(mouse_drag(first, y + 1));
+    v.handle_crossterm(mouse_drag(first, next));
+    v.handle_crossterm(mouse_up(first, next));
+    wait_clipboard(&mut v, &clipboard, 5).await;
+    assert_eq!(clipboard.texts()[4], "git stash list\n\n下一");
+}
+
+#[tokio::test]
+async fn transcript_drag_from_outer_margin_selects_wide_text() {
+    let (mut v, _, _) = command_view();
+    let clipboard = MemoryClipboard::new();
+    v.set_clipboard(clipboard.clone());
+    let row = find_visual_row(&v, "前一段").unwrap();
+    let start = content_x(&v) - 1;
+    v.handle_crossterm(mouse_down(start, row));
+    v.handle_crossterm(mouse_drag(start + 3, row));
+    v.handle_crossterm(mouse_up(start + 3, row));
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), ["前一"]);
+}
+
+#[test]
+fn transcript_drag_without_text_or_after_cancel_never_copies() {
+    let (mut v, first, y) = command_view();
+    for (start, end) in [(first - 2, first - 2), (first + 18, first + 30)] {
+        v.handle_crossterm(mouse_down(start, y));
+        v.handle_crossterm(mouse_drag(end, y));
+        v.handle_crossterm(mouse_up(end, y));
+        assert!(v.text_selection.is_none());
+    }
+    v.handle_crossterm(mouse_down(first, y - 1));
+    v.handle_crossterm(mouse_drag(first, y - 2));
+    v.handle_crossterm(mouse_up(first, y - 2));
+    assert!(v.text_selection.is_none());
+    for row in [y, y - 1] {
+        v.handle_crossterm(mouse_down(first, row));
+        v.cancel_pointer_capture();
+        v.handle_crossterm(mouse_drag(first, y));
+        v.handle_crossterm(mouse_drag(first + 5, y));
+        assert!(v.text_selection.is_none());
+    }
+    assert_eq!(v.copy_in_flight, 0);
+}
+
+#[tokio::test]
+async fn transcript_drag_from_tool_indicator_does_not_toggle_the_header() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(clipboard.clone());
+    finish_view_tool(&mut v, "r1", "read_file", "render.rs");
+    v.draw().unwrap();
+    let id = tool_id(&v, "r1");
+    let y = find_row(&v, "render.rs").unwrap();
+    let x = content_x(&v);
+    v.handle_crossterm(mouse_down(x, y));
+    v.handle_crossterm(mouse_up(x, y));
+    assert!(v.text_selection.is_none());
+    assert_eq!(v.member_collapsed(id), Some(true));
+    v.handle_crossterm(mouse_down(x, y));
+    v.handle_crossterm(mouse_drag(x + 5, y));
+    v.handle_crossterm(mouse_up(x + 5, y));
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), ["Read"]);
+    assert_eq!(v.member_collapsed(id), Some(true));
+    v.handle_crossterm(mouse_down(x, y));
+    v.handle_crossterm(mouse_up(x, y));
+    assert_eq!(v.member_collapsed(id), Some(false));
+    assert_eq!(v.copy_in_flight, 0);
+}
+
 #[test]
 fn mouse_drag_on_bottom_gap_stays_inside_transcript_viewport() {
     let mut v = TuiView::headless_for_test(80, 24);
@@ -1569,8 +1755,19 @@ fn mouse_drag_on_bottom_gap_stays_inside_transcript_viewport() {
         .expect("visible starting text");
 
     let head = v
-        .text_point_at(area.right(), area.bottom(), false, Some(anchor))
-        .expect("drag endpoint");
+        .transcript_hit(
+            Position::new(area.right(), area.bottom()),
+            &v.transcript_slots(v.scroll, area.height as usize),
+            &TextSelectionState {
+                anchor: Some(TextHit {
+                    point: anchor,
+                    edge: Edge::Cell,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("drag endpoint")
+        .point;
     let copied = v
         .scrollback
         .selected_text(TextSelection { anchor, head })
@@ -1626,8 +1823,19 @@ fn mouse_drag_on_top_gap_stays_inside_transcript_viewport() {
         .expect("visible starting text");
 
     let head = v
-        .text_point_at(area.x, area.y.saturating_sub(1), false, Some(anchor))
-        .expect("drag endpoint");
+        .transcript_hit(
+            Position::new(area.x, area.y.saturating_sub(1)),
+            &v.transcript_slots(v.scroll, area.height as usize),
+            &TextSelectionState {
+                anchor: Some(TextHit {
+                    point: anchor,
+                    edge: Edge::Cell,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("drag endpoint")
+        .point;
     let copied = v
         .scrollback
         .selected_text(TextSelection { anchor, head })
@@ -1643,7 +1851,10 @@ async fn transcript_reflow_cancels_an_in_progress_mouse_selection() {
     let clipboard = MemoryClipboard::new();
     let mut v = TuiView::headless_for_test(40, 16);
     v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
-    v.echo_user("select this text");
+    // Closing a Markdown span re-renders the selected text itself.
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "**select this text".into(),
+    });
     v.draw().expect("initial draw");
 
     let row = find_row(&v, "select this text").expect("user row");
@@ -1653,9 +1864,7 @@ async fn transcript_reflow_cancels_an_in_progress_mouse_selection() {
     assert!(v.handle_crossterm(mouse_drag(5, row)).is_none());
     assert!(v.text_selection.is_some());
 
-    v.apply_event(&SessionEvent::TextDelta {
-        text: "new output changes the scrollback layout".into(),
-    });
+    v.apply_event(&SessionEvent::TextDelta { text: "**".into() });
     assert!(v.handle_crossterm(mouse_up(5, row)).is_none());
     tokio::task::yield_now().await;
 

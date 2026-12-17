@@ -938,6 +938,7 @@ impl SessionView for TuiView {
         self.return_to_bottom();
         self.selection = None;
         self.text_selection = None;
+        self.last_text_click = None;
         self.geometry.header_hits.clear();
         self.geometry.body_hits.clear();
         self.anchor = None;
@@ -976,6 +977,11 @@ impl SessionView for TuiView {
         // A fresh result channel isolates late clipboard completions from older sessions.
         (self.copy_tx, self.copy_rx) = tokio::sync::mpsc::unbounded_channel();
         self.copy_in_flight = 0;
+        self.pending_copy = None;
+        self.text_selection = None;
+        self.last_text_click = None;
+        self.input_drag = None;
+        self.input_click_range = None;
         self.toast = None;
         self.notifications.clear();
         self.cancel_rail_control_arm();
@@ -1030,6 +1036,7 @@ impl SessionView for TuiView {
 
     fn needs_frame(&self) -> bool {
         self.dirty
+            || self.text_selection.is_some_and(|s| s.scroll.is_some())
             || self.tool_animation_active()
             || self.turn_status.animation_active()
             || self.toast.as_ref().is_some_and(|toast| toast.visible)
@@ -1048,6 +1055,7 @@ impl SessionView for TuiView {
     }
 
     fn tick(&mut self, now: Instant) {
+        self.tick_drag_scroll(now);
         self.poll_branch(now);
         self.poll_prompt_history();
         self.poll_mention_updates();
@@ -1506,6 +1514,7 @@ impl TuiView {
         }
 
         self.permission = Some(state);
+        self.last_text_click = None;
         self.note_new_output();
         // A child ask stays on screen after the parent turn ends. It must not
         // light the parent status line while the session is idle.

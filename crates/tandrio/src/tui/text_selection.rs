@@ -48,10 +48,6 @@ impl TextSelection {
             (self.head, self.anchor)
         }
     }
-
-    pub(crate) fn is_empty(self) -> bool {
-        self.anchor == self.head
-    }
 }
 
 pub(crate) fn point_for_column(
@@ -68,6 +64,184 @@ pub(crate) fn point_for_column(
     Some(TextPoint {
         line,
         column: column.clamp(selectable.display_start, display_end.saturating_sub(1)),
+    })
+}
+
+/// Keep padding distinct from the first and last cells until the drag direction
+/// is known. The copy and paint paths still consume inclusive cell ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextHit {
+    pub point: TextPoint,
+    pub edge: Edge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edge {
+    Before,
+    Cell,
+    After,
+}
+
+pub(crate) fn hit_line(line: &SelectableLine, index: usize, column: i32) -> Option<TextHit> {
+    let col = column.max(0) as usize;
+    let point = point_for_column(line, index, col, false)?;
+    let edge = if column < 0 || col < point.column {
+        Edge::Before
+    } else if col > point.column {
+        Edge::After
+    } else {
+        Edge::Cell
+    };
+    Some(TextHit { point, edge })
+}
+
+/// A blank row can't start a selection. While dragging, look back toward the
+/// anchor so a border doesn't select anything beyond the pointer.
+pub(crate) fn drag_hit<'a>(
+    rows: Range<usize>,
+    row: usize,
+    column: i32,
+    anchor: Option<TextHit>,
+    line: impl Fn(usize) -> Option<&'a SelectableLine>,
+) -> Option<TextHit> {
+    if rows.is_empty() {
+        return None;
+    }
+    let at = |i, x| hit_line(line(i)?, i, x);
+    if rows.contains(&row) {
+        if let Some(hit) = at(row, column) {
+            return Some(hit);
+        }
+    }
+    let origin = anchor?.point.line;
+    if row >= origin {
+        (origin..row.min(rows.end))
+            .rev()
+            .find_map(|i| at(i, i32::MAX))
+    } else {
+        (row.saturating_add(1).max(rows.start)..=origin).find_map(|i| at(i, -1))
+    }
+}
+
+pub(crate) fn drag_range<'a>(
+    anchor: TextHit,
+    head: TextHit,
+    line: impl Fn(usize) -> Option<&'a SelectableLine>,
+) -> Option<TextSelection> {
+    if anchor == head {
+        return None;
+    }
+    let (first, last) = if anchor.point.line <= head.point.line {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+    let mut start = first.point;
+    let mut end = last.point;
+    if start.line != end.line {
+        // A drag starting after the last character starts on the next text
+        // row. The inverse applies to a drag ending before the first cell.
+        if first.edge == Edge::After {
+            start = (start.line + 1..=end.line)
+                .find_map(|i| point_for_column(line(i)?, i, 0, false))?;
+        }
+        if last.edge == Edge::Before {
+            end = (start.line..end.line)
+                .rev()
+                .find_map(|i| point_for_column(line(i)?, i, usize::MAX, false))?;
+        }
+    }
+    Some(TextSelection {
+        anchor: start,
+        head: end,
+    })
+}
+
+pub(crate) fn word_at(text: &str, byte: usize) -> Option<Range<usize>> {
+    text.split_word_bound_indices()
+        .map(|(start, word)| start..start + word.len())
+        .find(|range| range.contains(&byte))
+}
+
+/// Rejoin only soft wraps. Per-row byte offsets map the selected word back
+/// onto the original display cells, including wide graphemes and indentation.
+pub(crate) fn click_selection<'a>(
+    point: TextPoint,
+    count: u8,
+    rows: Range<usize>,
+    line: impl Fn(usize) -> Option<&'a SelectableLine>,
+) -> Option<TextSelection> {
+    let has_text = |i| line(i).is_some_and(|s| UnicodeWidthStr::width(s.text.as_str()) > 0);
+    let wrapped = |i| {
+        line(i).is_some_and(|s| {
+            UnicodeWidthStr::width(s.text.as_str()) > 0
+                && matches!(s.joiner, SelectionJoiner::Empty | SelectionJoiner::Space)
+        })
+    };
+    let mut first = point.line;
+    while first > rows.start && wrapped(first) && has_text(first - 1) {
+        first -= 1;
+    }
+    let mut last = point.line;
+    while last + 1 < rows.end && wrapped(last + 1) {
+        last += 1;
+    }
+    if count == 3 {
+        return Some(TextSelection {
+            anchor: point_for_column(line(first)?, first, 0, false)?,
+            head: point_for_column(line(last)?, last, usize::MAX, false)?,
+        });
+    }
+
+    let mut text = String::new();
+    let mut offsets = Vec::new();
+    for i in first..=last {
+        let row = line(i)?;
+        if i > first {
+            text.push_str(row.joiner.text());
+        }
+        offsets.push(text.len());
+        text.push_str(&row.text);
+    }
+    let row = line(point.line)?;
+    let cell = point.column.checked_sub(row.display_start)?;
+    let (byte, _, _) = grapheme_selection(&row.text, cell, cell)?;
+    let word = word_at(&text, offsets[point.line - first] + byte)?;
+    let point_at = |index: usize, local: usize| {
+        let row = line(first + index)?;
+        let (start, _) = row
+            .text
+            .grapheme_indices(true)
+            .take_while(|(i, _)| *i <= local)
+            .last()?;
+        Some(TextPoint {
+            line: first + index,
+            column: row.display_start + UnicodeWidthStr::width(&row.text[..start]),
+        })
+    };
+    let start_at = |byte: usize| {
+        let index = offsets
+            .partition_point(|&offset| offset <= byte)
+            .checked_sub(1)?;
+        let row = line(first + index)?;
+        let local = byte - offsets[index];
+        if local >= row.text.len() {
+            point_at(index + 1, 0)
+        } else {
+            point_at(index, local)
+        }
+    };
+    let end_at = |byte: usize| {
+        let index = offsets
+            .partition_point(|&offset| offset <= byte)
+            .checked_sub(1)?;
+        let row = line(first + index)?;
+        let local = (byte - offsets[index]).min(row.text.len().checked_sub(1)?);
+        point_at(index, local)
+    };
+    Some(TextSelection {
+        anchor: start_at(word.start)?,
+        head: end_at(word.end.checked_sub(1)?)?,
     })
 }
 
@@ -271,5 +445,87 @@ mod tests {
         assert!(copied.contains("red"));
         assert!(copied.contains("20%"));
         assert!(!copied.contains("10%"));
+    }
+
+    #[test]
+    fn click_selection_space_joiner_leading_space_does_not_steal_previous_line_char() {
+        let lines = [
+            SelectableLine {
+                text: "hello".into(),
+                display_start: 0,
+                joiner: SelectionJoiner::Boundary,
+            },
+            SelectableLine {
+                text: " world".into(),
+                display_start: 0,
+                joiner: SelectionJoiner::Space,
+            },
+        ];
+        let sel = click_selection(TextPoint { line: 1, column: 0 }, 2, 0..2, |i| lines.get(i))
+            .expect("selection");
+        assert_eq!(
+            sel,
+            TextSelection {
+                anchor: TextPoint { line: 1, column: 0 },
+                head: TextPoint { line: 1, column: 0 },
+            }
+        );
+        assert_eq!(
+            selected_text(sel, |i| lines.get(i).cloned()).as_deref(),
+            Some(" ")
+        );
+    }
+
+    #[test]
+    fn drag_hit_with_offscreen_origin_shrinks_over_blank_edge_row() {
+        let lines = [
+            SelectableLine {
+                text: "top".into(),
+                display_start: 0,
+                joiner: SelectionJoiner::Boundary,
+            },
+            SelectableLine {
+                text: String::new(),
+                display_start: 0,
+                joiner: SelectionJoiner::Newline,
+            },
+            SelectableLine {
+                text: "mid".into(),
+                display_start: 0,
+                joiner: SelectionJoiner::Newline,
+            },
+            SelectableLine {
+                text: String::new(),
+                display_start: 0,
+                joiner: SelectionJoiner::Newline,
+            },
+            SelectableLine {
+                text: "bot".into(),
+                display_start: 0,
+                joiner: SelectionJoiner::Newline,
+            },
+        ];
+        let above_origin = TextHit {
+            point: TextPoint { line: 0, column: 1 },
+            edge: Edge::Cell,
+        };
+        assert_eq!(
+            drag_hit(1..4, 1, 0, Some(above_origin), |i| lines.get(i)),
+            Some(TextHit {
+                point: TextPoint { line: 0, column: 2 },
+                edge: Edge::After,
+            })
+        );
+        let below_origin = TextHit {
+            point: TextPoint { line: 4, column: 1 },
+            edge: Edge::Cell,
+        };
+        assert_eq!(
+            drag_hit(1..4, 3, 0, Some(below_origin), |i| lines.get(i)),
+            Some(TextHit {
+                point: TextPoint { line: 4, column: 0 },
+                edge: Edge::Before,
+            })
+        );
     }
 }
