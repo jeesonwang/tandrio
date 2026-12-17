@@ -9,6 +9,9 @@ impl TuiView {
         self.header_toggle_arm = None;
         self.pointer_dragged = false;
         self.input_drag = None;
+        self.input_click_range = None;
+        self.last_text_click = None;
+        self.text_selection = None;
         self.permission_press = None;
         self.last_permission_click = None;
     }
@@ -68,6 +71,14 @@ impl TuiView {
         mouse: MouseEvent,
         captured_at: Instant,
     ) -> Option<InputEvent> {
+        if !matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Up(MouseButton::Left)
+                | MouseEventKind::Moved
+        ) {
+            self.last_text_click = None;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let dir = if mouse.kind == MouseEventKind::ScrollUp {
@@ -118,6 +129,7 @@ impl TuiView {
                 None
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                self.input_click_range = None;
                 if self.rail_press {
                     return None;
                 }
@@ -181,9 +193,7 @@ impl TuiView {
                     self.overlays.unfocus_queue();
                     self.focus = Focus::Input;
                     self.cancel_esc_arm();
-                    if let Some(byte) = self.input_hit(pos) {
-                        self.input_drag = Some((byte, byte));
-                    }
+                    self.begin_input_drag(pos);
                     return None;
                 }
                 if self.overlays.queue_focused()
@@ -205,30 +215,13 @@ impl TuiView {
                 self.handle_click(mouse.column, mouse.row)
             }
             MouseEventKind::Drag(MouseButton::Left) if self.input_drag.is_some() => {
-                if let Some(byte) = self.input_hit(Position::new(mouse.column, mouse.row)) {
-                    if let Some((_, head)) = &mut self.input_drag {
-                        *head = byte;
-                    }
-                }
+                self.pointer_dragged = true;
+                self.update_input_drag(Position::new(mouse.column, mouse.row));
                 None
             }
             MouseEventKind::Up(MouseButton::Left) if self.input_drag.is_some() => {
-                if let Some((start, head)) = self.input_drag.take() {
-                    if self.modal_card_open() {
-                        return None;
-                    }
-                    let end = self
-                        .input_hit(Position::new(mouse.column, mouse.row))
-                        .unwrap_or(head);
-                    if start == end {
-                        self.input.place_cursor(start);
-                        self.sync_mention_list();
-                    } else if let Some(text) =
-                        self.input.buffer().get(start.min(end)..start.max(end))
-                    {
-                        self.spawn_copy(CopyKind::Selection, text.to_owned());
-                    }
-                }
+                self.finish_input_drag(Position::new(mouse.column, mouse.row), captured_at);
+                self.pointer_dragged = false;
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -251,6 +244,7 @@ impl TuiView {
                     self.last_permission_click = None;
                 }
                 self.update_text_selection(mouse.column, mouse.row);
+                self.track_drag_scroll(Position::new(mouse.column, mouse.row), captured_at);
                 None
             }
             MouseEventKind::Up(MouseButton::Left) => {
@@ -275,13 +269,13 @@ impl TuiView {
                     self.header_toggle_arm = None;
                     return None;
                 }
-                let transcript_dragged =
-                    self.pointer_dragged || self.text_selection.is_some_and(|state| state.dragging);
+                self.finish_text_selection(mouse.column, mouse.row, captured_at);
                 let permission_dragged = self
                     .permission_text_selection
                     .as_ref()
-                    .is_some_and(|state| state.dragging);
-                self.finish_text_selection(mouse.column, mouse.row);
+                    .is_some_and(|s| s.selection.is_some());
+                let transcript_dragged =
+                    self.pointer_dragged || self.transcript_selection().is_some();
                 self.pointer_dragged = false;
                 if transcript_dragged || permission_dragged {
                     self.header_toggle_arm = None;
@@ -769,7 +763,10 @@ impl TuiView {
             self.selection = Some(target);
             self.leave_follow_for_selection();
         } else {
-            self.select_child_target(target);
+            // The target is already under the pointer. Keyboard navigation's
+            // reveal step would move a long child reply under a held mouse.
+            self.set_child_selection(Some(target));
+            self.leave_child_follow_for_selection();
         }
         self.dirty = true;
     }

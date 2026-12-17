@@ -43,8 +43,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -93,7 +94,7 @@ use super::overlays::{
     QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
-use super::text_selection::{TextPoint, TextSelection};
+use super::text_selection::{Edge, TextHit, TextPoint, TextSelection};
 use super::todo_list::{
     clamp_todo_scroll, clamp_todo_scroll_in, render_todo_list_in, render_todo_summary,
     todo_list_rows, visible_todo_count,
@@ -192,11 +193,82 @@ struct PendingEsc {
     until: Instant,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct TextSelectionState {
-    selection: TextSelection,
-    dragging: bool,
+    anchor: Option<TextHit>,
+    selection: Option<TextSelection>,
+    // Pinned prompts and the body may have hidden lines between them.
+    pinned: Option<(usize, usize)>,
     generation: u64,
+    held: bool,
+    started_blank: bool,
+    press_row: u16,
+    pointer: Position,
+    scroll: Option<(Position, Instant)>,
+}
+
+impl TextSelectionState {
+    fn reconcile(state: &mut Option<Self>, cache: &ScrollbackCache) {
+        let Some(drag) = state else { return };
+        if drag.generation == cache.generation() {
+            return;
+        }
+        if drag.generation.checked_add(1) == Some(cache.generation())
+            && drag.anchor.is_some_and(|hit| cache.unchanged_hit(hit))
+            && drag
+                .selection
+                .is_none_or(|range| cache.unchanged(range.ordered().1))
+        {
+            drag.generation = cache.generation();
+        } else {
+            *state = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClickTarget {
+    Transcript(TextPoint, u64),
+    Permission(TextPoint),
+    Composer(usize),
+}
+
+#[derive(Clone, Copy)]
+struct TextClick {
+    at: Instant,
+    position: Position,
+    target: ClickTarget,
+    count: u8,
+}
+
+impl TextClick {
+    fn reconcile(click: &mut Option<Self>, cache: &ScrollbackCache) {
+        let Some(last) = click else { return };
+        let ClickTarget::Transcript(point, generation) = &mut last.target else {
+            return;
+        };
+        if *generation == cache.generation() {
+            return;
+        }
+        if generation.checked_add(1) == Some(cache.generation()) && cache.unchanged(*point) {
+            *generation = cache.generation();
+        } else {
+            *click = None;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct InputHit {
+    range: std::ops::Range<usize>,
+    edge: Edge,
+}
+
+struct InputDrag {
+    press: Position,
+    cursor: usize,
+    origin: InputHit,
+    range: std::ops::Range<usize>,
 }
 
 #[derive(Default)]
@@ -397,6 +469,7 @@ pub struct TuiView {
     copy_tx: tokio::sync::mpsc::UnboundedSender<CopyResult>,
     copy_rx: tokio::sync::mpsc::UnboundedReceiver<CopyResult>,
     copy_in_flight: usize,
+    pending_copy: Option<(CopyKind, String)>,
     paste_tx: tokio::sync::mpsc::UnboundedSender<clipboard::ImagePasteResult>,
     paste_rx: tokio::sync::mpsc::UnboundedReceiver<clipboard::ImagePasteResult>,
     paste_in_flight: usize,
@@ -406,8 +479,10 @@ pub struct TuiView {
     image_store: Option<Arc<chat::SessionImageStore>>,
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
-    pointer_dragged: bool,
-    input_drag: Option<(usize, usize)>,
+    pub(crate) pointer_dragged: bool,
+    input_drag: Option<InputDrag>,
+    input_click_range: Option<std::ops::Range<usize>>,
+    last_text_click: Option<TextClick>,
     /// Keep every rail-initiated gesture captured, even after its intent is canceled.
     rail_press: bool,
     rail_control_arm: Option<activity_rail::RailControlArm>,
@@ -453,6 +528,7 @@ impl TuiView {
             out,
             EnterAlternateScreen,
             EnableMouseCapture,
+            EnableFocusChange,
             EnableBracketedPaste
         ) {
             restore_terminal();
@@ -600,6 +676,7 @@ impl TuiView {
             copy_tx,
             copy_rx,
             copy_in_flight: 0,
+            pending_copy: None,
             paste_tx,
             paste_rx,
             paste_in_flight: 0,
@@ -611,6 +688,8 @@ impl TuiView {
             permission_text_selection: None,
             pointer_dragged: false,
             input_drag: None,
+            input_click_range: None,
+            last_text_click: None,
             rail_press: false,
             rail_control_arm: None,
             rail_completion_open: false,
@@ -664,6 +743,8 @@ impl TuiView {
 
     fn note_composer_replaced(&mut self) {
         self.input_drag = None;
+        self.input_click_range = None;
+        self.last_text_click = None;
         self.geometry.input_stops.clear();
         self.composer_generation = self.composer_generation.wrapping_add(1);
     }
@@ -867,6 +948,7 @@ fn restore_terminal() {
     let _ = execute!(
         stdout(),
         DisableBracketedPaste,
+        DisableFocusChange,
         DisableMouseCapture,
         LeaveAlternateScreen
     );

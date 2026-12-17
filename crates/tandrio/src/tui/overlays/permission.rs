@@ -16,16 +16,18 @@ use crate::tui::card::{
 use crate::tui::clipboard::CopyKind;
 use crate::tui::input_box::edit_window;
 use crate::tui::text_selection::{
-    point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
-    TextPoint, TextSelection,
+    drag_hit, drag_range, selected_cell_range, selected_text, Edge, SelectableLine,
+    SelectionJoiner, TextHit, TextSelection,
 };
 use crate::tui::LineStyle;
 use crate::ui::{InputEvent, PermissionAction, SessionView};
 
 #[derive(Clone, Debug)]
 pub(crate) struct PermissionTextSelectionState {
-    pub selection: TextSelection,
-    pub dragging: bool,
+    pub anchor: Option<TextHit>,
+    pub selection: Option<TextSelection>,
+    pub held: bool,
+    pub started_blank: bool,
     pub area: Rect,
     pub lines: Vec<Option<SelectableLine>>,
 }
@@ -336,15 +338,12 @@ pub(crate) fn begin_text_selection(view: &mut TuiView, column: u16, row: u16) {
     if !area.contains(Position::new(column, row)) {
         return;
     }
-    let Some(point) = text_point_at(&area, &lines, column, row, false, None) else {
-        return;
-    };
+    let anchor = text_hit_at(area, &lines, column, row, None);
     view.permission_text_selection = Some(PermissionTextSelectionState {
-        selection: TextSelection {
-            anchor: point,
-            head: point,
-        },
-        dragging: false,
+        anchor,
+        selection: None,
+        held: true,
+        started_blank: anchor.is_none(),
         area,
         lines,
     });
@@ -361,10 +360,9 @@ pub(crate) fn copy_selection(view: &mut TuiView) -> bool {
     let Some(state) = view.permission_text_selection.as_ref() else {
         return false;
     };
-    if !state.dragging {
+    let Some(selection) = state.selection else {
         return false;
-    }
-    let selection = state.selection;
+    };
     let lines = state.lines.clone();
     let Some(text) = selected_text(selection, |line| {
         lines.get(line).and_then(|line| line.clone())
@@ -379,26 +377,28 @@ pub(crate) fn copy_selection(view: &mut TuiView) -> bool {
 }
 
 pub(crate) fn update_text_selection(view: &mut TuiView, column: u16, row: u16) {
-    let Some(state) = view.permission_text_selection.as_ref() else {
+    let Some(state) = view.permission_text_selection.as_mut() else {
         return;
     };
-    let Some(point) = text_point_at(
-        &state.area,
-        &state.lines,
-        column,
-        row,
-        false,
-        Some(state.selection.anchor),
-    ) else {
+    if !state.held {
+        return;
+    }
+    let Some(hit) = text_hit_at(state.area, &state.lines, column, row, state.anchor) else {
         return;
     };
-    if let Some(state) = view.permission_text_selection.as_mut() {
-        state.selection.head = point;
-        state.dragging = !state.selection.is_empty();
-        if state.dragging {
-            view.permission_press = None;
-            view.last_permission_click = None;
-        }
+    let anchor = *state.anchor.get_or_insert(hit);
+    state.selection =
+        if hit == anchor && hit.edge == Edge::Cell && state.started_blank && view.pointer_dragged {
+            Some(TextSelection {
+                anchor: hit.point,
+                head: hit.point,
+            })
+        } else {
+            drag_range(anchor, hit, |i| state.lines.get(i)?.as_ref())
+        };
+    if state.selection.is_some() {
+        view.permission_press = None;
+        view.last_permission_click = None;
     }
 }
 
@@ -671,16 +671,14 @@ pub(crate) fn clear_state(view: &mut TuiView) {
 type RowCellRanges = Vec<(usize, std::ops::Range<usize>)>;
 
 pub(crate) fn selection_highlights(view: &TuiView) -> Option<(Rect, RowCellRanges)> {
-    let state = view
-        .permission_text_selection
-        .as_ref()
-        .filter(|state| state.dragging)?;
+    let state = view.permission_text_selection.as_ref()?;
+    let selection = state.selection?;
     let highlights = state
         .lines
         .iter()
         .enumerate()
         .filter_map(|(row, line)| {
-            selected_cell_range(state.selection, row, line.as_ref()?).map(|cells| (row, cells))
+            selected_cell_range(selection, row, line.as_ref()?).map(|cells| (row, cells))
         })
         .collect();
     Some((state.area, highlights))
@@ -1185,51 +1183,27 @@ fn body_rows_with_joiners(
     }
 }
 
-fn text_point_at(
-    area: &Rect,
+fn text_hit_at(
+    area: Rect,
     lines: &[Option<SelectableLine>],
     column: u16,
     row: u16,
-    exact: bool,
-    anchor: Option<TextPoint>,
-) -> Option<TextPoint> {
-    if area.width == 0 || area.height == 0 {
+    anchor: Option<TextHit>,
+) -> Option<TextHit> {
+    if anchor.is_none() && !area.contains(Position::new(column, row)) {
         return None;
     }
-    let position = Position::new(column, row);
-    if exact && !area.contains(position) {
-        return None;
-    }
-    let local_row = row
-        .clamp(area.y, area.bottom().saturating_sub(1))
-        .saturating_sub(area.y) as usize;
-    let local_column = column
-        .clamp(area.x, area.right().saturating_sub(1))
-        .saturating_sub(area.x) as usize;
-    if exact {
-        return point_for_column(
-            lines.get(local_row)?.as_ref()?,
-            local_row,
-            local_column,
-            true,
-        );
-    }
-
-    let prefer_later = anchor.is_some_and(|anchor| local_row >= anchor.line);
-    let row = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.as_ref().is_some_and(|line| !line.text.is_empty()))
-        .min_by_key(|(line, _)| {
-            (
-                line.abs_diff(local_row),
-                if prefer_later {
-                    usize::MAX.saturating_sub(*line)
-                } else {
-                    *line
-                },
-            )
-        })?
-        .0;
-    point_for_column(lines.get(row)?.as_ref()?, row, local_column, false)
+    let (local_row, local_column) = if row < area.y {
+        (0, -1)
+    } else if row >= area.bottom() {
+        (lines.len().checked_sub(1)?, i32::MAX)
+    } else {
+        (
+            usize::from(row - area.y),
+            i32::from(column) - i32::from(area.x),
+        )
+    };
+    drag_hit(0..lines.len(), local_row, local_column, anchor, |i| {
+        lines.get(i)?.as_ref()
+    })
 }

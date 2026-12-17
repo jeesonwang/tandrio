@@ -356,6 +356,26 @@ pub(crate) struct SubagentTranscriptView {
 }
 
 impl SubagentTranscriptView {
+    pub(super) fn selection_slots(&self, height: usize) -> Vec<super::super::sticky::ViewportSlot> {
+        use super::super::sticky::ViewportSlot;
+        if self.missing || height < 2 {
+            return Vec::new();
+        }
+        let offset = self.body_offset(height - 1);
+        std::iter::once(ViewportSlot::Gap)
+            .chain((0..height - 1).map(|i| ViewportSlot::Content(offset + i)))
+            .collect()
+    }
+
+    fn body_offset(&self, rows: usize) -> usize {
+        if self.follow {
+            self.scrollback.follow_offset(rows)
+        } else {
+            self.scroll
+                .min(self.scrollback.total_lines().saturating_sub(rows))
+        }
+    }
+
     fn reconcile_scrolled_selection(&mut self, page: usize) {
         let offset = if self.follow {
             self.scrollback.follow_offset(page)
@@ -1224,13 +1244,7 @@ impl TuiView {
         let selection = self.active_subagent_selection();
         let painted = {
             let view = self.subagent_view_stack.last_mut().expect("child view");
-            let total = view.scrollback.total_lines();
-            let max_off = total.saturating_sub(body_rows);
-            let offset = if view.follow {
-                view.scrollback.follow_offset(body_rows)
-            } else {
-                view.scroll.min(max_off)
-            };
+            let offset = view.body_offset(body_rows);
             self.visible_running_agent = view.scrollback.refresh_running_agents(
                 offset,
                 body_rows,
@@ -1840,6 +1854,7 @@ impl TuiView {
             }
         }
         self.text_selection = None;
+        self.last_text_click = None;
         self.overlays.suspend_queue();
         self.subagent_view_stack.push(SubagentTranscriptView {
             session_id,
@@ -1882,6 +1897,7 @@ impl TuiView {
         let agent_path = view.agent_path.clone();
         self.drop_mirror_if_unresident(&view);
         self.text_selection = None;
+        self.last_text_click = None;
         self.sync_subagent_scope();
         self.restore_active_session_draft();
         if self.subagent_view_stack.is_empty() {
@@ -1985,7 +2001,7 @@ impl TuiView {
         }
     }
 
-    fn sync_child_scrollback(&mut self, width: usize) {
+    pub(super) fn sync_child_scrollback(&mut self, width: usize) {
         let cwd = self.active_composer_cwd();
         let Some(view) = self.subagent_view_stack.last_mut() else {
             return;
@@ -2036,6 +2052,8 @@ impl TuiView {
             &view.activity_state,
             0,
         );
+        TextSelectionState::reconcile(&mut self.text_selection, &view.scrollback);
+        TextClick::reconcile(&mut self.last_text_click, &view.scrollback);
         let new_targets = view.scrollback.interactive_targets();
         view.selection = resolved_selection(
             view.selection,

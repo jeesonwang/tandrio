@@ -2,7 +2,13 @@ use super::*;
 
 impl TuiView {
     pub(crate) fn spawn_copy(&mut self, kind: CopyKind, text: String) {
-        self.copy_in_flight = self.copy_in_flight.saturating_add(1);
+        // A slow double-click copy must not overwrite the subsequent triple
+        // click. Keep just the newest request while the clipboard is busy.
+        if self.copy_in_flight > 0 {
+            self.pending_copy = Some((kind, text));
+            return;
+        }
+        self.copy_in_flight = 1;
         clipboard::spawn_copy(
             Arc::clone(&self.clipboard),
             kind,
@@ -37,6 +43,10 @@ impl TuiView {
     pub(super) fn drain_copy_results(&mut self) {
         while let Ok(result) = self.copy_rx.try_recv() {
             self.copy_in_flight = self.copy_in_flight.saturating_sub(1);
+            if let Some((kind, text)) = self.pending_copy.take() {
+                self.spawn_copy(kind, text);
+                continue;
+            }
             match result.result {
                 Ok(()) => {
                     let text = match result.kind {

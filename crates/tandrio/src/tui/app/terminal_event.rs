@@ -240,6 +240,72 @@ impl TuiView {
                 _ => {}
             }
         }
+        // A plain move reports no held button. Stop a drag even if the
+        // terminal lost the release while focus was elsewhere.
+        if matches!(event, Event::FocusLost) {
+            let had_drag = self.text_selection.is_some_and(|s| s.held)
+                || self.input_drag.is_some()
+                || self
+                    .permission_text_selection
+                    .as_ref()
+                    .is_some_and(|s| s.held)
+                || self.rail_press
+                || self.modal_pointer_capture
+                || self.header_toggle_arm.is_some()
+                || self.permission_press.is_some();
+            if self.text_selection.is_some_and(|s| s.held) {
+                self.text_selection = None;
+            }
+            if self
+                .permission_text_selection
+                .as_ref()
+                .is_some_and(|s| s.held)
+            {
+                self.permission_text_selection = None;
+            }
+            self.input_drag = None;
+            self.pointer_dragged = false;
+            self.last_text_click = None;
+            self.header_toggle_arm = None;
+            self.rail_press = false;
+            self.cancel_rail_control_arm();
+            self.modal_pointer_capture = false;
+            self.permission_press = None;
+            if had_drag {
+                self.dirty = true;
+            }
+            return None;
+        }
+        if matches!(event, Event::FocusGained) {
+            return None;
+        }
+        if matches!(
+            event,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                ..
+            })
+        ) {
+            if self.text_selection.is_some_and(|s| s.held) {
+                self.text_selection = None;
+                self.header_toggle_arm = None;
+                self.dirty = true;
+            }
+            if self
+                .permission_text_selection
+                .as_ref()
+                .is_some_and(|s| s.held)
+            {
+                self.permission_text_selection = None;
+                self.permission_press = None;
+                self.dirty = true;
+            }
+            if self.input_drag.is_some() {
+                self.input_drag = None;
+                self.dirty = true;
+            }
+            self.pointer_dragged = false;
+        }
         if let Event::Mouse(MouseEvent {
             kind: MouseEventKind::Moved,
             column,
@@ -254,6 +320,8 @@ impl TuiView {
         }
         if matches!(&event, Event::Key(_) | Event::Paste(_) | Event::Resize(..)) {
             self.input_drag = None;
+            self.input_click_range = None;
+            self.last_text_click = None;
             self.geometry.input_stops.clear();
         }
         self.dirty = true;

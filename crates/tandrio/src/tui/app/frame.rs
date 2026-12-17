@@ -377,8 +377,8 @@ impl TuiView {
                 ));
             }
         }
-        let selection_highlights = if child_open {
-            Vec::new()
+        let selection_highlights = if let Some(child) = self.active_subagent_view() {
+            self.selection_highlights(&child.selection_slots(page as usize))
         } else {
             self.selection_highlights(&slots)
         };
