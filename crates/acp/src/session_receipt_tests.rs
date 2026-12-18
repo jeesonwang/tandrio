@@ -602,8 +602,9 @@ async fn v1_background_wake_confirms_output_while_client_reserves_foreground() {
     let call = protocol::ToolCall {
         id: "wake-todo".into(),
         name: "todo_write".into(),
-        arguments: r#"{"merge":false,"todos":[{"id":"1","content":"Record the completed task","status":"completed"}]}"#
-            .into(),
+        arguments:
+            r#"{"todos":[{"id":"1","content":"Record the completed task","status":"completed"}]}"#
+                .into(),
     };
     let mut first = protocol::ConversationResponse::assistant("", vec![call]);
     first.stop_reason = Some(protocol::StopReason::ToolCalls);
@@ -670,8 +671,7 @@ async fn v1_shell_sampling_barrier_scenario() {
     let call = protocol::ToolCall {
         id: "barrier-todo".into(),
         name: "todo_write".into(),
-        arguments: r#"{"merge":false,"todos":[{"id":"1","content":"barrier","status":"pending"}]}"#
-            .into(),
+        arguments: r#"{"todos":[{"id":"1","content":"barrier","status":"pending"}]}"#.into(),
     };
     let mut first = protocol::ConversationResponse::assistant("", vec![call]);
     first.stop_reason = Some(protocol::StopReason::ToolCalls);
@@ -5191,16 +5191,43 @@ async fn native_identity_actual_provider_interleaving_preserves_wire_native_and_
         let started = [Arc::new(Notify::new()), Arc::new(Notify::new())];
         let release = [Arc::new(Notify::new()), Arc::new(Notify::new())];
         let body = "Images omitted for this model.";
-        let scripts = (0..2).map(|n| {
-            let calls = if n == 0 { vec![protocol::ToolCall { id: "provider-call".into(), name: "todo_write".into(), arguments: r#"{"merge":false,"todos":[{"id":"1","content":"identity","status":"pending"}]}"#.into() }] } else { vec![] };
-            let mut response = protocol::ConversationResponse::assistant(body, calls);
-            if n == 1 { response.stop_reason = Some(protocol::StopReason::Stop); }
-            sampler::ScriptedResponse::Gated { started: started[n].clone(), release: release[n].clone(), events: vec![
-                sampler::SamplingEvent::ReasoningDelta { request_id: String::new(), text: format!("public-thought-{n}") },
-                sampler::SamplingEvent::TextDelta { request_id: String::new(), text: body.into() },
-                sampler::SamplingEvent::Completed { request_id: String::new(), response },
-            ] }
-        }).collect();
+        let scripts = (0..2)
+            .map(|n| {
+                let calls = if n == 0 {
+                    vec![protocol::ToolCall {
+                        id: "provider-call".into(),
+                        name: "todo_write".into(),
+                        arguments:
+                            r#"{"todos":[{"id":"1","content":"identity","status":"pending"}]}"#
+                                .into(),
+                    }]
+                } else {
+                    vec![]
+                };
+                let mut response = protocol::ConversationResponse::assistant(body, calls);
+                if n == 1 {
+                    response.stop_reason = Some(protocol::StopReason::Stop);
+                }
+                sampler::ScriptedResponse::Gated {
+                    started: started[n].clone(),
+                    release: release[n].clone(),
+                    events: vec![
+                        sampler::SamplingEvent::ReasoningDelta {
+                            request_id: String::new(),
+                            text: format!("public-thought-{n}"),
+                        },
+                        sampler::SamplingEvent::TextDelta {
+                            request_id: String::new(),
+                            text: body.into(),
+                        },
+                        sampler::SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response,
+                        },
+                    ],
+                }
+            })
+            .collect();
         let (sampler, probe) = sampler::scripted_handle(scripts);
         let (home, gateway, cell, driver, mut client) = fixture_for_sampler(version, sampler).await;
         let prompt = serde_json::json!({"jsonrpc":"2.0","id":"identity-prompt","method":"session/prompt","params":{"sessionId":cell.native_id(),"prompt":[{"type":"text","text":"identity interleaving"}]}});

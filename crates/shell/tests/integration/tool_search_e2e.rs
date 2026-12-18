@@ -1375,7 +1375,7 @@ async fn unreviewed_bridged_todo_write_and_load_skill_arg_errors_keep_correct_ev
             vec![call(
                 "refused-todo",
                 "tool_call",
-                json!({"name": "todo_write", "arguments": {"merge": false, "todos": []}}),
+                json!({"name": "todo_write", "arguments": {"todos": []}}),
             )],
         ),
         // 2. Search `load_skill` so we test bridged `PrepareError::InvalidArguments`.

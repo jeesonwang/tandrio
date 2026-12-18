@@ -1226,7 +1226,7 @@ fn resolve_persisted_tool_call_guards_refusal_truncation_and_case_variants() {
     let bridged_todo = protocol::ToolCall {
         id: "c1".into(),
         name: "tool_call".into(),
-        arguments: r#"{"name":"todo_write","arguments":{"merge":false,"todos":[]}}"#.into(),
+        arguments: r#"{"name":"todo_write","arguments":{"todos":[]}}"#.into(),
     };
     let refused_even_with_stale_meta = protocol::ToolResultItem {
         tool_call_id: "c1".into(),

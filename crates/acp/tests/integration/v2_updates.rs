@@ -220,7 +220,7 @@ async fn v2_acceptance_and_upserts() {
             vec![tool(
                 "todo-1",
                 "todo_write",
-                r#"{"merge":false,"todos":[{"id":"1","content":"Inspect the crate","status":"pending"}]}"#,
+                r#"{"todos":[{"id":"1","content":"Inspect the crate","status":"pending"}]}"#,
             )],
         ),
         finish(
@@ -598,7 +598,7 @@ async fn v2_cancelled_todo_is_plan_status_cancelled() {
             vec![tool(
                 "todo-1",
                 "todo_write",
-                r#"{"merge":false,"todos":[{"id":"1","content":"Drop this","status":"cancelled"}]}"#,
+                r#"{"todos":[{"id":"1","content":"Drop this","status":"cancelled"}]}"#,
             )],
         ),
         finish(vec![], "done", vec![]),

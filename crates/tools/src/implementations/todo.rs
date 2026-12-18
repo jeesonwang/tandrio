@@ -33,16 +33,18 @@ pub struct TodoItem {
     pub status: TodoStatus,
 }
 
+pub const MAX_TODO_ITEMS: usize = 20;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TodoUpdate {
-    #[schemars(description = "Unique identifier for the todo item")]
+    #[schemars(description = "Unique identifier for the todo item.")]
     pub id: String,
-    #[serde(default)]
-    #[schemars(description = "The description/content of the todo item")]
-    pub content: Option<String>,
+    #[schemars(description = "Non-empty description of the todo item.")]
+    pub content: String,
     #[serde(default)]
     #[schemars(
-        description = "The status of the todo item: pending, in_progress, completed, or cancelled"
+        description = "Status of the todo item: pending (default), in_progress, completed, or cancelled."
     )]
     pub status: Option<TodoStatus>,
 }
@@ -69,27 +71,30 @@ impl TodoState {
     }
 }
 
-pub fn apply_todos(
-    state: &mut TodoState,
-    merge: bool,
-    updates: &[TodoUpdate],
-) -> Result<(), String> {
+pub fn apply_todos(state: &mut TodoState, updates: &[TodoUpdate]) -> Result<(), String> {
+    if updates.len() > MAX_TODO_ITEMS {
+        return Err(format!(
+            "Too many todo items ({}); maximum is {MAX_TODO_ITEMS}. Keep the task list concise and outcome-oriented.",
+            updates.len()
+        ));
+    }
+    for update in updates {
+        if update.id.trim().is_empty() {
+            return Err("Todo item ID must not be empty.".into());
+        }
+        if update.content.trim().is_empty() {
+            return Err(format!(
+                "Todo item \"{}\" must have non-empty content.",
+                update.id
+            ));
+        }
+    }
     if let Some(id) = duplicate_id(updates) {
         return Err(format!(
             "Duplicate todo ID in request: \"{id}\". Each todo item must have a unique ID."
         ));
     }
-    let status_only = !state.items.is_empty()
-        && !updates.is_empty()
-        && updates.iter().all(|update| {
-            no_content(update.content.as_deref())
-                && state.items.iter().any(|item| item.id == update.id)
-        });
-    if merge || status_only {
-        merge_items(state, updates);
-    } else {
-        replace_items(state, updates);
-    }
+    replace_items(state, updates);
     state.generation = state.generation.saturating_add(1);
     Ok(())
 }
@@ -259,17 +264,6 @@ fn duplicate_id(updates: &[TodoUpdate]) -> Option<&str> {
     None
 }
 
-fn no_content(content: Option<&str>) -> bool {
-    content.is_none_or(str::is_empty)
-}
-
-fn content_or_id(content: Option<&str>, id: &str) -> String {
-    match content {
-        Some(text) if !text.is_empty() => text.to_string(),
-        _ => id.to_string(),
-    }
-}
-
 fn replace_items(state: &mut TodoState, updates: &[TodoUpdate]) {
     state.items.clear();
     for update in updates {
@@ -277,41 +271,20 @@ fn replace_items(state: &mut TodoState, updates: &[TodoUpdate]) {
     }
 }
 
-fn merge_items(state: &mut TodoState, updates: &[TodoUpdate]) {
-    for update in updates {
-        if let Some(item) = state.items.iter_mut().find(|item| item.id == update.id) {
-            if let Some(text) = update.content.as_deref().filter(|text| !text.is_empty()) {
-                item.content = text.to_string();
-            }
-            if let Some(status) = update.status {
-                item.status = status;
-            }
-        } else {
-            state.items.push(new_item(update));
-        }
-    }
-}
-
 fn new_item(update: &TodoUpdate) -> TodoItem {
     TodoItem {
-        content: content_or_id(update.content.as_deref(), &update.id),
+        content: update.content.clone(),
         id: update.id.clone(),
         status: update.status.unwrap_or(TodoStatus::Pending),
     }
 }
 
-fn default_merge() -> bool {
-    true
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TodoWriteArgs {
-    #[serde(default = "default_merge")]
     #[schemars(
-        description = "Optional. When true (default), merges the provided todos into the existing list by id — send only the items you are changing, and to flip status without changing content send just id + status. When false, replaces the existing list (except when updating only status with empty content on existing IDs, which merges safely)."
+        description = "Complete replacement todo list (at most 20 items; pass [] to clear)."
     )]
-    pub merge: bool,
-    #[schemars(description = "Array of todo items to write to the workspace")]
     pub todos: Vec<TodoUpdate>,
 }
 
@@ -334,13 +307,26 @@ impl Tool for TodoWriteTool {
 
     fn description(&self) -> &'static str {
         "Track progress on complex, multi-step work or when the user requests a task list.\n\n\
+         Each call replaces the entire list (at most 20 items; pass [] to clear). \
          Skip for simple questions and routine lookups. Verify before marking complete."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        let mut schema = crate::schema::generate_schema::<Self::Args>();
+        if let Some(todos) = schema
+            .get_mut("properties")
+            .and_then(|p| p.get_mut("todos"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            todos.insert("maxItems".to_string(), serde_json::json!(MAX_TODO_ITEMS));
+        }
+        schema
     }
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let mut state = self.todos.lock().expect("todos");
         let before = state.items().to_vec();
-        match apply_todos(&mut state, args.merge, &args.todos) {
+        match apply_todos(&mut state, &args.todos) {
             Ok(()) => {
                 let prompt = format_tool_result(&before, state.items());
                 let snapshot = TodoListSnapshot {
@@ -368,23 +354,22 @@ mod tests {
         }
     }
 
-    fn upd(id: &str, content: Option<&str>, status: Option<TodoStatus>) -> TodoUpdate {
+    fn upd(id: &str, content: &str, status: Option<TodoStatus>) -> TodoUpdate {
         TodoUpdate {
             id: id.into(),
-            content: content.map(str::to_string),
+            content: content.into(),
             status,
         }
     }
 
     #[test]
-    fn todo_write_replace_orders_then_clears() {
+    fn todo_write_replaces_entire_list_and_clears() {
         let mut state = TodoState::default();
         apply_todos(
             &mut state,
-            false,
             &[
-                upd("b", Some("second"), Some(TodoStatus::Pending)),
-                upd("a", Some("first"), None),
+                upd("b", "second", Some(TodoStatus::Pending)),
+                upd("a", "first", None),
             ],
         )
         .unwrap();
@@ -395,131 +380,48 @@ mod tests {
                 item("a", "first", TodoStatus::Pending),
             ]
         );
-        apply_todos(
-            &mut state,
-            false,
-            &[upd("c", Some("only"), Some(TodoStatus::Completed))],
-        )
-        .unwrap();
+        apply_todos(&mut state, &[upd("c", "only", Some(TodoStatus::Completed))]).unwrap();
         assert_eq!(state.items(), &[item("c", "only", TodoStatus::Completed)]);
+        apply_todos(&mut state, &[]).unwrap();
+        assert!(state.items().is_empty());
     }
 
     #[test]
-    fn todo_write_merge_keeps_place_and_appends() {
+    fn todo_write_rejects_blank_id_or_content_and_too_many_items() {
         let mut state = TodoState::default();
-        apply_todos(
-            &mut state,
-            true,
-            &[
-                upd("a", Some("read"), Some(TodoStatus::Pending)),
-                upd("b", Some("paint"), Some(TodoStatus::Pending)),
-            ],
-        )
-        .unwrap();
-        apply_todos(
-            &mut state,
-            true,
-            &[upd("a", None, Some(TodoStatus::Completed))],
-        )
-        .unwrap();
-        apply_todos(&mut state, true, &[upd("c", None, None)]).unwrap();
-        assert_eq!(
-            state.items(),
-            &[
-                item("a", "read", TodoStatus::Completed),
-                item("b", "paint", TodoStatus::Pending),
-                item("c", "c", TodoStatus::Pending),
-            ]
-        );
-    }
+        apply_todos(&mut state, &[upd("a", "read", None)]).unwrap();
 
-    #[test]
-    fn todo_write_empty_content_keeps_existing_text() {
-        let mut state = TodoState::default();
-        apply_todos(&mut state, false, &[upd("a", Some("read"), None)]).unwrap();
-        apply_todos(
-            &mut state,
-            true,
-            &[upd("a", Some(""), Some(TodoStatus::InProgress))],
-        )
-        .unwrap();
-        assert_eq!(state.items(), &[item("a", "read", TodoStatus::InProgress)]);
-    }
+        let blank_id = apply_todos(&mut state, &[upd("  ", "text", None)]).unwrap_err();
+        assert_eq!(blank_id, "Todo item ID must not be empty.");
 
-    #[test]
-    fn todo_write_explicit_false_still_merges_status_only_updates() {
-        let mut state = TodoState::default();
-        apply_todos(&mut state, false, &[upd("a", Some("read"), None)]).unwrap();
-        apply_todos(
-            &mut state,
-            false,
-            &[upd("a", None, Some(TodoStatus::Completed))],
-        )
-        .unwrap();
-        assert_eq!(state.items(), &[item("a", "read", TodoStatus::Completed)]);
-    }
+        let blank_content = apply_todos(&mut state, &[upd("a", "   ", None)]).unwrap_err();
+        assert!(blank_content.contains("must have non-empty content"));
 
-    #[test]
-    fn todo_write_false_replaces_when_content_or_new_id_is_present() {
-        let mut state = TodoState::default();
-        apply_todos(&mut state, false, &[upd("a", Some("read"), None)]).unwrap();
-        apply_todos(
-            &mut state,
-            false,
-            &[upd("a", Some(" "), Some(TodoStatus::Completed))],
-        )
-        .unwrap();
-        assert_eq!(state.items(), &[item("a", " ", TodoStatus::Completed)]);
+        let max_items: Vec<TodoUpdate> = (0..MAX_TODO_ITEMS)
+            .map(|i| upd(&format!("id-{i}"), &format!("task {i}"), None))
+            .collect();
+        apply_todos(&mut state, &max_items).unwrap();
+        assert_eq!(state.items().len(), MAX_TODO_ITEMS);
 
-        apply_todos(
-            &mut state,
-            false,
-            &[upd("b", None, Some(TodoStatus::Pending))],
-        )
-        .unwrap();
-        assert_eq!(state.items(), &[item("b", "b", TodoStatus::Pending)]);
+        let over_items: Vec<TodoUpdate> = (0..=MAX_TODO_ITEMS)
+            .map(|i| upd(&format!("id-{i}"), &format!("task {i}"), None))
+            .collect();
+        let over_err = apply_todos(&mut state, &over_items).unwrap_err();
+        assert!(over_err.contains("Too many todo items (21)"), "{over_err}");
+        assert_eq!(state.items().len(), MAX_TODO_ITEMS);
     }
 
     #[test]
     fn todo_write_duplicate_id_leaves_state() {
         let mut state = TodoState::default();
-        apply_todos(&mut state, false, &[upd("a", Some("read"), None)]).unwrap();
-        let error = apply_todos(
-            &mut state,
-            true,
-            &[upd("b", Some("one"), None), upd("b", Some("two"), None)],
-        )
-        .unwrap_err();
+        apply_todos(&mut state, &[upd("a", "read", None)]).unwrap();
+        let error =
+            apply_todos(&mut state, &[upd("b", "one", None), upd("b", "two", None)]).unwrap_err();
         assert_eq!(
             error,
             "Duplicate todo ID in request: \"b\". Each todo item must have a unique ID."
         );
         assert_eq!(state.items(), &[item("a", "read", TodoStatus::Pending)]);
-    }
-
-    #[test]
-    fn todo_write_empty_id_is_a_real_id() {
-        let mut state = TodoState::default();
-        apply_todos(&mut state, false, &[upd("", None, None)]).unwrap();
-        assert_eq!(state.items(), &[item("", "", TodoStatus::Pending)]);
-        let error = apply_todos(
-            &mut state,
-            true,
-            &[upd("", None, None), upd("", Some("x"), None)],
-        )
-        .unwrap_err();
-        assert!(error.contains("\"\""));
-        assert_eq!(state.items().len(), 1);
-    }
-
-    #[test]
-    fn todo_write_empty_array_merges_or_clears() {
-        let mut state = TodoState::default();
-        apply_todos(&mut state, false, &[upd("a", Some("read"), None)]).unwrap();
-        apply_todos(&mut state, true, &[]).unwrap();
-        assert_eq!(state.items().len(), 1);
-        apply_todos(&mut state, false, &[]).unwrap();
-        assert!(state.items().is_empty());
     }
 
     #[test]
@@ -580,29 +482,27 @@ mod tests {
             .call(
                 ToolContext::new(cwd.clone(), CancellationToken::new()),
                 "todo_write",
-                serde_json::json!({"todos":[{"id":"a","content":null}],"note":true}),
+                serde_json::json!({"todos":[{"id":"a","content":"read"}],"note":true}),
                 "c1b",
             )
             .await;
-        assert!(extra.ok, "unknown fields and null content stay valid");
-        assert_eq!(
-            extra.prompt_text,
-            format_tool_result(
-                &[item("a", "read", TodoStatus::Pending)],
-                &[item("a", "read", TodoStatus::Pending)],
-            )
+        assert!(!extra.ok, "unknown field 'note' must be rejected");
+        assert!(
+            extra.prompt_text.starts_with("invalid arguments:"),
+            "{}",
+            extra.prompt_text
         );
 
-        let merged = bridge
+        let replaced = bridge
             .call(
                 ToolContext::new(cwd.clone(), CancellationToken::new()),
                 "todo_write",
-                serde_json::json!({"todos":[{"id":"a","status":"completed"}]}),
+                serde_json::json!({"todos":[{"id":"a","content":"read","status":"completed"}]}),
                 "c2",
             )
             .await;
         assert_eq!(
-            merged.prompt_text,
+            replaced.prompt_text,
             format_tool_result(
                 &[item("a", "read", TodoStatus::Pending)],
                 &[item("a", "read", TodoStatus::Completed)],
@@ -613,28 +513,28 @@ mod tests {
             vec![item("a", "read", TodoStatus::Completed)]
         );
 
-        let bad = bridge
+        let bad_merge = bridge
             .call(
                 ToolContext::new(cwd.clone(), CancellationToken::new()),
                 "todo_write",
-                serde_json::json!({"merge": null, "todos": []}),
+                serde_json::json!({"merge": false, "todos": []}),
                 "c3",
             )
             .await;
-        assert!(!bad.ok);
+        assert!(!bad_merge.ok);
         assert!(
-            bad.prompt_text.starts_with("invalid arguments:"),
+            bad_merge.prompt_text.starts_with("invalid arguments:"),
             "{}",
-            bad.prompt_text
+            bad_merge.prompt_text
         );
-        assert_eq!(bad.summary, "invalid arguments");
+        assert_eq!(bad_merge.summary, "invalid arguments");
         assert_eq!(bridge.todo_items().len(), 1);
 
         let missing = bridge
             .call(
                 ToolContext::new(cwd.clone(), CancellationToken::new()),
                 "todo_write",
-                serde_json::json!({"merge": true}),
+                serde_json::json!({}),
                 "c4",
             )
             .await;
@@ -647,7 +547,7 @@ mod tests {
             .call(
                 ToolContext::new(cwd, CancellationToken::new()),
                 "todo_write",
-                serde_json::json!({"todos":[{"id":"a","status":"done"}]}),
+                serde_json::json!({"todos":[{"id":"a","content":"read","status":"done"}]}),
                 "c5",
             )
             .await;
@@ -661,8 +561,15 @@ mod tests {
         let defs = bridge.tool_definitions();
         let spec = defs.iter().find(|spec| spec.name == "todo_write").unwrap();
         assert!(spec.description.contains("complex, multi-step work"));
+        assert!(spec.description.contains("replaces the entire list"));
         assert!(spec.description.contains("Skip for simple questions"));
         assert!(!spec.description.contains("3+ steps"));
+        assert_eq!(spec.parameters["additionalProperties"], false);
+        assert!(!spec.parameters["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("merge"));
+        assert_eq!(spec.parameters["properties"]["todos"]["maxItems"], 20);
         let parameters = spec.parameters.to_string();
         assert!(parameters.contains("in_progress"));
         assert!(parameters.contains("cancelled"));
@@ -685,7 +592,7 @@ mod tests {
             .call(
                 ToolContext::new(cwd, CancellationToken::new()),
                 "todo_write",
-                serde_json::json!({"merge":false,"todos":[{"id":"b","content":"two"}]}),
+                serde_json::json!({"todos":[{"id":"b","content":"two"}]}),
                 "c2",
             )
             .await;

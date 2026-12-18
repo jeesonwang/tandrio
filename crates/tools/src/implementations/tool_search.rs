@@ -83,19 +83,14 @@ impl Tool for ToolSearchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Reviews function declarations for deferred tools without changing the active tool list.\n\n\
-         Deferred tools appear by name in the `<deferred_tools>` reminder. This tool takes a query, \
-         matches it against the deferred tool list, and returns the matched tools' function declarations \
-         (name + description + parameter schema) inside a `<functions>` block.\n\n\
-         The returned `<functions>` block is informational. After reviewing a hidden deferred tool's schema, \
-         invoke it through `tool_call` with its exact name and schema-shaped arguments. Do not call a hidden \
-         deferred tool directly: its declaration remains hidden so the model-facing tool list and prompt-cache \
-         prefix stay stable. If `select:` returns a tool that is already declared, call that tool directly; \
-         `tool_call` accepts hidden deferred tools only.\n\n\
+        "Fetch parameter schemas for deferred tools listed in `<deferred_tools>`.\n\n\
+         Returns matched declarations in `<functions>`. Hidden deferred tools remain undeclared after search: \
+         invoke them via `tool_call` with exact name and schema-matching arguments. If a matched tool is already \
+         declared, call it directly (`tool_call` accepts hidden deferred tools only).\n\n\
          Query forms:\n\
-         - \"select:ToolA,ToolB\" — fetch these exact tools by name (for MCP tools, use `<server>__<tool>` or `mcp__<server>__<tool>`)\n\
-         - \"keyword phrase\" — keyword search, up to max_results best matches\n\
-         - \"+must-word other\" — require \"must-word\" in the name, rank remaining terms"
+         - \"select:ToolA,ToolB\" — exact names (MCP: `<server>__<tool>` or `mcp__<server>__<tool>`)\n\
+         - \"keyword phrase\" — up to max_results best matches\n\
+         - \"+must-word other\" — require \"must-word\" in the name, rank by remaining terms"
     }
 
     fn should_defer(&self) -> bool {
@@ -539,4 +534,24 @@ pub fn score_tool(registered: &RegisteredTool, terms: &[&str]) -> u32 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deferred::ReviewedDeclarations;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn tool_search_description_is_concise_and_omits_cache_rationale() {
+        let snap = Arc::new(RwLock::new(ToolSnapshot::default()));
+        let tool = ToolSearchTool::new(Arc::downgrade(&snap), ReviewedDeclarations::default());
+        let desc = tool.description();
+        assert!(desc.len() < 650, "desc len = {}: {desc}", desc.len());
+        assert!(!desc.contains("prompt-cache"), "{desc}");
+        assert!(desc.contains("<deferred_tools>"), "{desc}");
+        assert!(desc.contains("<functions>"), "{desc}");
+        assert!(desc.contains("tool_call"), "{desc}");
+        assert!(desc.contains("select:"), "{desc}");
+    }
 }

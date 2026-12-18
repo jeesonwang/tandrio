@@ -131,7 +131,7 @@ fn thought_tool_then_done() -> Vec<ScriptedResponse> {
                     vec![ToolCall {
                         id: "todo-1".into(),
                         name: "todo_write".into(),
-                        arguments: r#"{"merge":false,"todos":[{"id":"1","content":"Inspect the crate","status":"pending"}]}"#.into(),
+                        arguments: r#"{"todos":[{"id":"1","content":"Inspect the crate","status":"pending"}]}"#.into(),
                     }],
                 ),
             },
@@ -151,7 +151,7 @@ fn todo_repeat(count: usize) -> Vec<ScriptedResponse> {
                         id: format!("todo-{index}"),
                         name: "todo_write".into(),
                         arguments:
-                            r#"{"merge":false,"todos":[{"id":"same","content":"repeat","status":"pending"}]}"#
+                            r#"{"todos":[{"id":"same","content":"repeat","status":"pending"}]}"#
                                 .into(),
                     }],
                 ),
@@ -525,7 +525,8 @@ async fn v1_stop_reasons_stay_distinct() {
                     vec![ToolCall {
                         id: "todo-limit".into(),
                         name: "todo_write".into(),
-                        arguments: r#"{"merge":false,"todos":[{"id":"1","content":"once","status":"pending"}]}"#.into(),
+                        arguments: r#"{"todos":[{"id":"1","content":"once","status":"pending"}]}"#
+                            .into(),
                     }],
                 ),
             }]),
@@ -601,7 +602,8 @@ async fn v1_stop_reasons_stay_distinct() {
                 vec![ToolCall {
                     id: "todo-limit".into(),
                     name: "todo_write".into(),
-                    arguments: r#"{"merge":false,"todos":[{"id":"1","content":"once","status":"pending"}]}"#.into(),
+                    arguments: r#"{"todos":[{"id":"1","content":"once","status":"pending"}]}"#
+                        .into(),
                 }],
             ),
         }]),
