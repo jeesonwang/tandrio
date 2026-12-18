@@ -94,8 +94,6 @@ async fn multiple_noisy_task_results_keep_every_identity_and_terminal_status() {
             TaskOutputArgs {
                 task_ids: ids.clone(),
                 timeout: None,
-                offset: None,
-                length: None,
             },
         )
         .await;

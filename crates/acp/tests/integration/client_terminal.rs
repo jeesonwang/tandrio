@@ -294,8 +294,6 @@ async fn terminal_cancel_and_background_ownership() {
         TaskOutputArgs {
             task_ids: vec![task_id.clone()],
             timeout: Some(0),
-            offset: None,
-            length: None,
         },
     )
     .await;

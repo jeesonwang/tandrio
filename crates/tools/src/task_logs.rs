@@ -335,6 +335,10 @@ enum WriterMsg {
         task_id: String,
         data: Vec<u8>,
     },
+    RenameLog {
+        from_id: String,
+        to_id: String,
+    },
     CloseAndUnlink {
         task_id: String,
         reserved_bytes: u64,
@@ -355,6 +359,8 @@ enum WriterMsg {
 struct TaskEntry {
     _task_id: String,
     snapshot: Option<TaskRecordSnapshot>,
+    foreground: bool,
+    finished_at_ms: Option<u64>,
     total_log_bytes: u64,
     total_stream_bytes: u64,
     log_availability: LogAvailability,
@@ -367,6 +373,7 @@ struct TaskEntry {
 impl TaskEntry {
     fn new(task_id: &str, snapshot: Option<TaskRecordSnapshot>) -> Self {
         let delivered = snapshot.as_ref().is_some_and(|s| !s.needs_model_delivery);
+        let finished_at_ms = snapshot.as_ref().and_then(|s| s.finished_at_ms);
         let (log_avail, terminal, term_reason) = if let Some(ref s) = snapshot {
             (
                 s.log_availability.clone(),
@@ -379,6 +386,8 @@ impl TaskEntry {
         Self {
             _task_id: task_id.to_string(),
             snapshot,
+            foreground: false,
+            finished_at_ms,
             total_log_bytes: 0,
             total_stream_bytes: 0,
             log_availability: log_avail,
@@ -388,6 +397,13 @@ impl TaskEntry {
             writer_stopped: false,
         }
     }
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 struct Ledger {
@@ -473,6 +489,7 @@ impl TaskLogStore {
             restored.order.push(id.clone());
             restored.tasks.insert(id, entry);
         }
+        let recovered_ids = restored.order.clone();
         // Orphan logs can exist after a crash between log and metadata writes.
         // Retain them but include their actual size in the session quota.
         for item in std::fs::read_dir(&sidecar_dir)? {
@@ -489,10 +506,28 @@ impl TaskLogStore {
             }
             let meta = std::fs::symlink_metadata(item.path())?;
             if meta.is_file() && !meta.file_type().is_symlink() {
-                restored_bytes = restored_bytes.saturating_add(meta.len());
+                let len = meta.len();
+                restored_bytes = restored_bytes.saturating_add(len);
+                if id.starts_with("fg-") {
+                    let finished = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let mut entry = TaskEntry::new(id, None);
+                    entry.foreground = true;
+                    entry.finished_at_ms = Some(finished);
+                    entry.total_log_bytes = len;
+                    entry.total_stream_bytes = len;
+                    entry.delivered = true;
+                    entry.terminal = true;
+                    entry.writer_stopped = true;
+                    restored.order.push(id.to_string());
+                    restored.tasks.insert(id.to_string(), entry);
+                }
             }
         }
-        let recovered_ids = restored.order.clone();
         let ledger = Arc::new(Mutex::new(restored));
         let session_used = Arc::new(AtomicU64::new(restored_bytes));
 
@@ -592,6 +627,37 @@ impl TaskLogStore {
                             }
                         }
                     }
+                    WriterMsg::RenameLog { from_id, to_id } => {
+                        if let Some(mut f) = open_files.remove(&from_id) {
+                            let _ = f.flush();
+                            drop(f);
+                        }
+                        if let Some(mut f) = open_files.remove(&to_id) {
+                            let _ = f.flush();
+                            drop(f);
+                        }
+                        if let (Some(from_path), Some(to_path)) = (
+                            log_file_path(&sidecar_dir_worker, &from_id),
+                            log_file_path(&sidecar_dir_worker, &to_id),
+                        ) {
+                            if let Err(err) = std::fs::rename(&from_path, &to_path) {
+                                if err.kind() != io::ErrorKind::NotFound {
+                                    let mut l = ledger_worker.lock().unwrap();
+                                    if let Some(task) = l.tasks.get_mut(&to_id) {
+                                        task.writer_stopped = true;
+                                        task.log_availability = LogAvailability::Incomplete(
+                                            "disk_write_error".to_string(),
+                                        );
+                                        if let Some(ref mut snap) = task.snapshot {
+                                            snap.log_availability = LogAvailability::Incomplete(
+                                                "disk_write_error".to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     WriterMsg::CloseAndUnlink {
                         task_id,
                         reserved_bytes,
@@ -686,6 +752,96 @@ impl TaskLogStore {
             metadata_error: AtomicBool::new(false),
             append_lock: Mutex::new(()),
             recovered_ids: Vec::new(),
+        }
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        matches!(self.backend, StoreBackend::Persistent { .. })
+    }
+
+    pub fn log_path_for(&self, task_id: &str) -> Option<PathBuf> {
+        match &self.backend {
+            StoreBackend::Persistent { sidecar_dir, .. } => log_file_path(sidecar_dir, task_id),
+            StoreBackend::InMemory => None,
+        }
+    }
+
+    pub fn begin_foreground_log(&self) -> Option<String> {
+        if !self.is_persistent() {
+            return None;
+        }
+        let id = format!("fg-{}", uuid::Uuid::now_v7());
+        let mut ledger = self.ledger.lock().unwrap();
+        let mut entry = TaskEntry::new(&id, None);
+        entry.foreground = true;
+        entry.delivered = false;
+        entry.terminal = false;
+        ledger.tasks.insert(id.clone(), entry);
+        ledger.order.push(id.clone());
+        Some(id)
+    }
+
+    pub fn finish_foreground_log(&self, task_id: &str) -> Option<(PathBuf, LogAvailability)> {
+        let path = self.log_path_for(task_id)?;
+        let avail = {
+            let mut ledger = self.ledger.lock().unwrap();
+            let entry = ledger.tasks.get_mut(task_id)?;
+            entry.terminal = true;
+            entry.delivered = true;
+            entry.writer_stopped = true;
+            entry.finished_at_ms = Some(now_epoch_ms());
+            entry.log_availability.clone()
+        };
+        Some((path, avail))
+    }
+
+    pub fn promote_foreground_log(&self, fg_id: &str, bg_id: &str) {
+        let StoreBackend::Persistent { ref writer_tx, .. } = self.backend else {
+            return;
+        };
+        let _append = self.append_lock.lock().unwrap();
+        let mut ledger = self.ledger.lock().unwrap();
+        let Some(fg_entry) = ledger.tasks.remove(fg_id) else {
+            return;
+        };
+        ledger.order.retain(|id| id != fg_id);
+        if !ledger.tasks.contains_key(bg_id) {
+            ledger
+                .tasks
+                .insert(bg_id.to_string(), TaskEntry::new(bg_id, None));
+            ledger.order.push(bg_id.to_string());
+        }
+        let bg_entry = ledger.tasks.get_mut(bg_id).unwrap();
+        bg_entry.total_log_bytes = bg_entry
+            .total_log_bytes
+            .saturating_add(fg_entry.total_log_bytes);
+        bg_entry.total_stream_bytes = bg_entry
+            .total_stream_bytes
+            .saturating_add(fg_entry.total_stream_bytes);
+        if fg_entry.writer_stopped {
+            bg_entry.writer_stopped = true;
+        }
+        if fg_entry.log_availability != LogAvailability::Available
+            && bg_entry.log_availability == LogAvailability::Available
+        {
+            bg_entry.log_availability = fg_entry.log_availability.clone();
+            if let Some(ref mut snap) = bg_entry.snapshot {
+                snap.log_availability = fg_entry.log_availability;
+            }
+        }
+        if writer_tx
+            .try_send(WriterMsg::RenameLog {
+                from_id: fg_id.to_string(),
+                to_id: bg_id.to_string(),
+            })
+            .is_err()
+        {
+            bg_entry.writer_stopped = true;
+            bg_entry.log_availability =
+                LogAvailability::Incomplete("slow_disk_backpressure".to_string());
+            if let Some(ref mut snap) = bg_entry.snapshot {
+                snap.log_availability = bg_entry.log_availability.clone();
+            }
         }
     }
 
@@ -902,6 +1058,9 @@ impl TaskLogStore {
             let mut list = Vec::new();
             for task_id in &ledger.order {
                 if let Some(entry) = ledger.tasks.get(task_id) {
+                    if entry.foreground {
+                        continue;
+                    }
                     let snap = if let Some(ref s) = entry.snapshot {
                         let mut s = s.clone();
                         s.output_bytes = entry.total_stream_bytes;
@@ -976,6 +1135,7 @@ impl TaskLogStore {
         let mut ledger = self.ledger.lock().unwrap();
         if let Some(task) = ledger.tasks.get_mut(task_id) {
             task.terminal = true;
+            task.finished_at_ms = snapshot.finished_at_ms;
             task.termination_reason = snapshot.termination.clone();
             task.snapshot = Some(snapshot);
         }
@@ -1081,9 +1241,8 @@ impl TaskLogStore {
                         return None;
                     }
                     let completed = task
-                        .snapshot
-                        .as_ref()
-                        .and_then(|s| s.finished_at_ms)
+                        .finished_at_ms
+                        .or_else(|| task.snapshot.as_ref().and_then(|s| s.finished_at_ms))
                         .unwrap_or(u64::MAX);
                     Some((completed, id))
                 })
@@ -1837,5 +1996,97 @@ mod tests {
         assert!(
             matches!(page2.log_availability, LogAvailability::Incomplete(ref s) if s.contains("disk_write_error"))
         );
+    }
+
+    #[tokio::test]
+    async fn foreground_logs_persist_private_stay_out_of_task_meta_evict_and_promote_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("fg_session.jsonl");
+        let config = TaskLogConfig {
+            task_limit_bytes: 64 * 1024,
+            session_limit_bytes: 2048,
+            writer_queue_capacity: 64,
+        };
+        let store = TaskLogStore::new_persistent(&session_path, config.clone()).unwrap();
+
+        let fg_id = store.begin_foreground_log().expect("persistent fg id");
+        assert!(fg_id.starts_with("fg-"));
+        store.append_chunk(&fg_id, &[b'f'; 1200]);
+        store.flush().await.unwrap();
+        let (fg_path, avail) = store.finish_foreground_log(&fg_id).unwrap();
+        assert_eq!(avail, LogAvailability::Available);
+        assert!(fg_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::symlink_metadata(&fg_path).unwrap().permissions();
+            assert_eq!(perms.mode() & 0o777, 0o600);
+        }
+
+        store.sync_meta().await.unwrap();
+        assert!(store.record_snapshots().is_empty());
+        assert!(store.recovered_snapshots().is_empty());
+        let recovered = TaskLogStore::recover_persisted_tasks(&session_path).unwrap();
+        assert!(
+            recovered.is_empty(),
+            "fg logs must stay out of tasks.meta.json"
+        );
+
+        // Next log exceeds session_limit_bytes (2048) and evicts oldest delivered fg log cleanly.
+        let fg_promote = store.begin_foreground_log().unwrap();
+        store.append_chunk(&fg_promote, b"pre-promote ");
+        store.promote_foreground_log(&fg_promote, "b-promoted");
+        store.append_chunk("b-promoted", &[b'b'; 1200]);
+        store.flush().await.unwrap();
+        assert!(
+            !fg_path.exists(),
+            "oldest finished fg log should be evicted"
+        );
+
+        store.register_task(
+            "b-promoted",
+            Some(TaskRecordSnapshot {
+                id: "b-promoted".into(),
+                tool_call_id: None,
+                owner_session_id: None,
+                owner_agent_path: None,
+                command: "echo hi".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 1,
+                finished_at_ms: None,
+                phase: TaskPhase::Running,
+                termination: None,
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: LogAvailability::Available,
+                output_bytes: 0,
+                tail_preview: String::new(),
+                needs_model_delivery: true,
+                origin_branch_active: true,
+            }),
+        );
+        let bg_path = store.log_path_for("b-promoted").unwrap();
+        let bg_text = std::fs::read_to_string(&bg_path).unwrap();
+        assert!(bg_text.starts_with("pre-promote "));
+        assert_eq!(bg_text.len(), "pre-promote ".len() + 1200);
+        store.quiesce_for_delete().await;
+
+        // Reopen also skips orphan fg-*.log from recovered_snapshots while keeping quota accounting.
+        let session_b = dir.path().join("fg_reopen.jsonl");
+        let store_b = TaskLogStore::new_persistent(&session_b, config.clone()).unwrap();
+        let fg_b = store_b.begin_foreground_log().unwrap();
+        store_b.append_chunk(&fg_b, &[b'z'; 1500]);
+        store_b.flush().await.unwrap();
+        store_b.finish_foreground_log(&fg_b);
+        store_b.quiesce_for_delete().await;
+
+        let reopened = TaskLogStore::new_persistent(&session_b, config).unwrap();
+        assert!(reopened.recovered_snapshots().is_empty());
+        assert!(reopened.record_snapshots().is_empty());
+        reopened.quiesce_for_delete().await;
+
+        remove_task_sidecar_dir(&session_path).unwrap();
+        assert!(!task_dir_for(&session_path).exists());
     }
 }

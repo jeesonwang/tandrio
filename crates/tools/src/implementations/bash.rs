@@ -15,9 +15,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backends::{
-    combine_model_text, command_model_text, BackendShell, ByteStream, CommandBackend,
-    CommandCompletion, CommandExit, CommandHandle, CommandOutput, CommandSpec,
-    NativeCommandBackend, ReadonlyEnvPolicy,
+    command_model_text, BackendShell, ByteStream, CommandBackend, CommandCompletion, CommandExit,
+    CommandHandle, CommandOutput, CommandSpec, NativeCommandBackend, RawLogSink, ReadonlyEnvPolicy,
 };
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
@@ -42,6 +41,7 @@ const OUTPUT_BUDGET: usize = 32 * 1024;
 const STREAM_FLUSH: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BashArgs {
     #[schemars(
         description = "The bash command to run (stdin is closed; use non-interactive flags such as -y or --no-pager)."
@@ -66,7 +66,7 @@ pub struct BashArgs {
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id; check logs later with get_task_output — use tool_search + tool_call if deferred). Do not append '&' to the command."
+        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id; check output later with get_task_output — use tool_search + tool_call if deferred). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
 }
@@ -273,16 +273,6 @@ fn summary(args: &BashArgs) -> String {
     }
 }
 
-fn prompt_text(stdout: String, stderr: String, outcome: String) -> String {
-    let mut body = combine_model_text(&stdout, &stderr);
-    if !body.is_empty() {
-        body.push('\n');
-    }
-    use std::fmt::Write;
-    let _ = write!(body, "{outcome}");
-    body
-}
-
 fn push_tail(tail: &mut Vec<u8>, keep: usize, data: &[u8]) {
     tail.extend_from_slice(data);
     if tail.len() > keep {
@@ -342,10 +332,164 @@ fn push_stream(pending: &mut Vec<u8>, chunk: &[u8], output: Option<&Sender<ToolO
 }
 
 const MAX_PRE_PROMOTE_LOG_BUF: usize = 4 * 1024 * 1024;
+const FOREGROUND_ROLLING_TAIL_BYTES: usize = MAX_DISPLAY_BYTES * 2;
 
 enum LogSink {
-    Buffer { bytes: Vec<u8>, dropped: u64 },
+    Buffer {
+        bytes: Vec<u8>,
+        dropped: u64,
+        spill_store: Option<Arc<crate::task_logs::TaskLogStore>>,
+        spill_threshold: usize,
+    },
+    ForegroundSpilled {
+        store: Arc<crate::task_logs::TaskLogStore>,
+        id: String,
+    },
     Attached(Arc<TaskRegistry>, String),
+}
+
+struct ForegroundOutputSink {
+    total_bytes: u64,
+    completed_lines: usize,
+    last_line_bytes: usize,
+    last_completed_line_bytes: usize,
+    tail: Vec<u8>,
+    tail_dropped: bool,
+    tail_starts_at_line_boundary: bool,
+    sink: LogSink,
+}
+
+impl ForegroundOutputSink {
+    fn new_attached(tasks: Arc<TaskRegistry>, id: String) -> Self {
+        Self {
+            total_bytes: 0,
+            completed_lines: 0,
+            last_line_bytes: 0,
+            last_completed_line_bytes: 0,
+            tail: Vec::new(),
+            tail_dropped: false,
+            tail_starts_at_line_boundary: true,
+            sink: LogSink::Attached(tasks, id),
+        }
+    }
+
+    fn new_foreground(
+        spill_store: Option<Arc<crate::task_logs::TaskLogStore>>,
+        allow_streaming_spill: bool,
+    ) -> Self {
+        let (spill_store, spill_threshold) = if allow_streaming_spill {
+            match spill_store {
+                Some(store) if store.is_persistent() => (Some(store), MAX_DISPLAY_BYTES),
+                _ => (None, usize::MAX),
+            }
+        } else {
+            (None, usize::MAX)
+        };
+        Self {
+            total_bytes: 0,
+            completed_lines: 0,
+            last_line_bytes: 0,
+            last_completed_line_bytes: 0,
+            tail: Vec::new(),
+            tail_dropped: false,
+            tail_starts_at_line_boundary: true,
+            sink: LogSink::Buffer {
+                bytes: Vec::new(),
+                dropped: 0,
+                spill_store,
+                spill_threshold,
+            },
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
+        for &b in chunk {
+            if b == b'\n' {
+                self.completed_lines += 1;
+                self.last_completed_line_bytes = self.last_line_bytes;
+                self.last_line_bytes = 0;
+            } else {
+                self.last_line_bytes += 1;
+            }
+        }
+        self.tail.extend_from_slice(chunk);
+        if self.tail.len() > FOREGROUND_ROLLING_TAIL_BYTES {
+            let excess = self.tail.len() - FOREGROUND_ROLLING_TAIL_BYTES;
+            self.tail_starts_at_line_boundary = self.tail[excess - 1] == b'\n';
+            self.tail_dropped = true;
+            self.tail.drain(..excess);
+        }
+
+        match &mut self.sink {
+            LogSink::Buffer {
+                bytes,
+                dropped,
+                spill_store,
+                spill_threshold,
+            } => {
+                if let Some(store) = spill_store.as_ref() {
+                    if bytes.len().saturating_add(chunk.len()) > *spill_threshold {
+                        if let Some(id) = store.begin_foreground_log() {
+                            let existing = std::mem::take(bytes);
+                            if !existing.is_empty() {
+                                store.append_chunk(&id, &existing);
+                            }
+                            store.append_chunk(&id, chunk);
+                            let store = Arc::clone(store);
+                            self.sink = LogSink::ForegroundSpilled { store, id };
+                            return;
+                        }
+                        *spill_store = None;
+                    }
+                }
+                let take = MAX_PRE_PROMOTE_LOG_BUF
+                    .saturating_sub(bytes.len())
+                    .min(chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                *dropped += (chunk.len() - take) as u64;
+            }
+            LogSink::ForegroundSpilled { store, id } => {
+                store.append_chunk(id, chunk);
+            }
+            LogSink::Attached(registry, id) => {
+                registry.append_log_chunk(id, chunk);
+            }
+        }
+    }
+
+    fn attach_background(&mut self, tasks: &Arc<TaskRegistry>, bg_id: &str) {
+        let prev = std::mem::replace(
+            &mut self.sink,
+            LogSink::Attached(Arc::clone(tasks), bg_id.to_string()),
+        );
+        match prev {
+            LogSink::Buffer { bytes, dropped, .. } => {
+                if !bytes.is_empty() {
+                    tasks.append_log_chunk(bg_id, &bytes);
+                }
+                if dropped > 0 {
+                    tasks.mark_log_truncated(bg_id, dropped);
+                }
+            }
+            LogSink::ForegroundSpilled { store, id } => {
+                store.promote_foreground_log(&id, bg_id);
+            }
+            LogSink::Attached(..) => {}
+        }
+    }
+
+    fn total_lines(&self) -> usize {
+        self.completed_lines + usize::from(self.last_line_bytes > 0)
+    }
+
+    fn is_spilled(&self) -> bool {
+        matches!(self.sink, LogSink::ForegroundSpilled { .. })
+    }
+
+    fn has_dropped(&self) -> bool {
+        matches!(self.sink, LogSink::Buffer { dropped, .. } if dropped > 0)
+    }
 }
 
 async fn read_pipe<R: AsyncRead + Unpin>(
@@ -353,7 +497,7 @@ async fn read_pipe<R: AsyncRead + Unpin>(
     budget: usize,
     live: Option<LivePublish>,
     output: Option<Sender<ToolOutputDelta>>,
-    log_sink: Arc<Mutex<LogSink>>,
+    log_sink: Arc<Mutex<ForegroundOutputSink>>,
 ) -> Capped {
     let mut acc = CappedAcc::new(budget);
     let mut buf = vec![0u8; 8192];
@@ -370,18 +514,7 @@ async fn read_pipe<R: AsyncRead + Unpin>(
                 }
                 push_stream(&mut pending, chunk, output.as_ref());
                 let mut sink = log_sink.lock().unwrap();
-                match &mut *sink {
-                    LogSink::Buffer { bytes, dropped } => {
-                        let take = MAX_PRE_PROMOTE_LOG_BUF
-                            .saturating_sub(bytes.len())
-                            .min(chunk.len());
-                        bytes.extend_from_slice(&chunk[..take]);
-                        *dropped += (chunk.len() - take) as u64;
-                    }
-                    LogSink::Attached(registry, id) => {
-                        registry.append_log_chunk(id, chunk);
-                    }
-                }
+                sink.push(chunk);
             }
             Err(_) => break,
         }
@@ -426,15 +559,217 @@ fn prompt_text_from_combined(mut combined: String, outcome: impl std::fmt::Displ
     combined
 }
 
-fn background_prompt(output: &str, id: &str) -> String {
-    let mut body = output.to_string();
-    if !body.is_empty() && !body.ends_with('\n') {
-        body.push('\n');
+fn format_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 && bytes.is_multiple_of(1024) {
+        format!("{}KB", bytes / 1024)
+    } else if bytes >= 1024 {
+        format!("{:.1}KB ({bytes} bytes)", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} bytes")
     }
-    body.push_str("task_id: ");
-    body.push_str(id);
-    body.push('\n');
-    body
+}
+
+enum ForegroundLogOutcome {
+    Full(std::path::PathBuf),
+    Incomplete {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+    Unavailable(String),
+}
+
+fn foreground_footer_multiline(
+    start_line: usize,
+    end_line: usize,
+    log: &ForegroundLogOutcome,
+) -> String {
+    match log {
+        ForegroundLogOutcome::Full(path) => format!(
+            "[Showing lines {start_line}-{end_line} of {end_line} (output truncated at 16KB). Full output: {}. Use read_file with offset/limit to paginate.]",
+            path.display()
+        ),
+        ForegroundLogOutcome::Incomplete { path, reason } => format!(
+            "[Showing lines {start_line}-{end_line} of {end_line} (output truncated at 16KB). Partial output ({reason}): {}. Use read_file with offset/limit to read captured lines.]",
+            path.display()
+        ),
+        ForegroundLogOutcome::Unavailable(reason) => format!(
+            "[Showing lines {start_line}-{end_line} of {end_line} (output truncated at 16KB). Full output unavailable ({reason}); re-run with a narrower command or pipe through head/tail/grep.]"
+        ),
+    }
+}
+
+fn foreground_footer_single_line(
+    shown_bytes: usize,
+    line_no: usize,
+    line_bytes: usize,
+    log: &ForegroundLogOutcome,
+) -> String {
+    let shown = format_byte_size(shown_bytes);
+    let line_size = format_byte_size(line_bytes);
+    match log {
+        ForegroundLogOutcome::Full(path) => format!(
+            "[Showing last {shown} of line {line_no} (line is {line_size}, output truncated at 16KB). Full output: {}. Use read_file with offset/limit to inspect.]",
+            path.display()
+        ),
+        ForegroundLogOutcome::Incomplete { path, reason } => format!(
+            "[Showing last {shown} of line {line_no} (line is {line_size}, output truncated at 16KB). Partial output ({reason}): {}. Use read_file with offset/limit to inspect.]",
+            path.display()
+        ),
+        ForegroundLogOutcome::Unavailable(reason) => format!(
+            "[Showing last {shown} of line {line_no} (line is {line_size}, output truncated at 16KB). Full output unavailable ({reason}); re-run with a narrower command or pipe through head/tail/grep.]"
+        ),
+    }
+}
+
+fn render_truncated_foreground_prompt(
+    sink: &ForegroundOutputSink,
+    outcome: &str,
+    log: &ForegroundLogOutcome,
+) -> String {
+    let mut skipped = 0usize;
+    if sink.tail_dropped {
+        while skipped < sink.tail.len() && (sink.tail[skipped] & 0b1100_0000) == 0b1000_0000 {
+            skipped += 1;
+        }
+    }
+    let decoded = String::from_utf8_lossy(&sink.tail[skipped..]);
+    let trimmed_decoded = decoded.strip_suffix('\n').unwrap_or(decoded.as_ref());
+    let lines: Vec<&str> = if trimmed_decoded.is_empty() {
+        Vec::new()
+    } else {
+        trimmed_decoded.split('\n').collect()
+    };
+    let first_line_partial =
+        sink.tail_dropped && (!sink.tail_starts_at_line_boundary || skipped > 0);
+    let usable_start = usize::from(first_line_partial && lines.len() > 1);
+    let total_lines = sink.total_lines().max(lines.len()).max(1);
+
+    let outcome_tail = if outcome.is_empty() {
+        String::new()
+    } else {
+        format!("\n{outcome}")
+    };
+
+    // Reserve enough space for the largest multiline notice before packing lines.
+    let probe_footer = foreground_footer_multiline(total_lines, total_lines, log);
+    let fixed_overhead = 1usize
+        .saturating_add(probe_footer.len())
+        .saturating_add(outcome_tail.len());
+    let content_budget = MAX_DISPLAY_BYTES.saturating_sub(fixed_overhead);
+
+    let mut chosen: Vec<&str> = Vec::new();
+    let mut used_bytes = 0usize;
+    for &line in lines[usable_start..].iter().rev() {
+        let extra = line.len() + usize::from(!chosen.is_empty());
+        if used_bytes + extra > content_budget {
+            break;
+        }
+        chosen.push(line);
+        used_bytes += extra;
+    }
+    chosen.reverse();
+
+    let (body, footer) = if !chosen.is_empty() {
+        let shown = chosen.len();
+        let end_line = total_lines.max(shown);
+        let start_line = end_line - shown + 1;
+        (
+            chosen.join("\n"),
+            foreground_footer_multiline(start_line, end_line, log),
+        )
+    } else if let Some(&last_line) = lines.last() {
+        let line_no = total_lines.max(1);
+        let raw_last_line_bytes = if sink.last_line_bytes > 0 {
+            sink.last_line_bytes
+        } else {
+            sink.last_completed_line_bytes
+        };
+        let line_bytes = raw_last_line_bytes.max(last_line.len());
+        let single_probe = foreground_footer_single_line(
+            MAX_DISPLAY_BYTES.saturating_sub(1),
+            line_no,
+            line_bytes,
+            log,
+        );
+        let single_budget = MAX_DISPLAY_BYTES.saturating_sub(
+            1usize
+                .saturating_add(single_probe.len())
+                .saturating_add(outcome_tail.len()),
+        );
+        let slice = if last_line.len() > single_budget {
+            let start = crate::paths::ceil_char_boundary(
+                last_line,
+                last_line.len().saturating_sub(single_budget),
+            );
+            &last_line[start..]
+        } else {
+            last_line
+        };
+        (
+            slice.to_string(),
+            foreground_footer_single_line(slice.len(), line_no, line_bytes, log),
+        )
+    } else {
+        (
+            String::new(),
+            foreground_footer_multiline(total_lines, total_lines, log),
+        )
+    };
+
+    let mut assembled = if body.is_empty() {
+        format!("{footer}{outcome_tail}")
+    } else {
+        format!("{body}\n{footer}{outcome_tail}")
+    };
+    if assembled.len() > MAX_DISPLAY_BYTES {
+        let excess = assembled.len() - MAX_DISPLAY_BYTES;
+        if body.len() > excess {
+            let keep = body.len() - excess;
+            let trimmed = &body[..crate::paths::floor_char_boundary(&body, keep)];
+            assembled = if trimmed.is_empty() {
+                format!("{footer}{outcome_tail}")
+            } else {
+                format!("{trimmed}\n{footer}{outcome_tail}")
+            };
+        }
+        if assembled.len() > MAX_DISPLAY_BYTES {
+            let end = crate::paths::floor_char_boundary(&assembled, MAX_DISPLAY_BYTES);
+            assembled.truncate(end);
+        }
+    }
+    assembled
+}
+
+fn background_prompt(output: &str, id: &str, output_file: Option<&std::path::Path>) -> String {
+    let suffix = format!("task_id: {id}\n");
+    let full_sep = if !output.is_empty() && !output.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    if output.len() + full_sep.len() + suffix.len() <= MAX_DISPLAY_BYTES {
+        return format!("{output}{full_sep}{suffix}");
+    }
+    let notice = match output_file {
+        Some(path) => format!(
+            "[truncated - use read_file on output_file for full content]\ntask_id: {id}\noutput_file: {}\n",
+            path.display()
+        ),
+        None => format!("[truncated - full output file unavailable]\ntask_id: {id}\n"),
+    };
+    let budget = MAX_DISPLAY_BYTES.saturating_sub(notice.len().saturating_add(1));
+    if budget == 0 {
+        return notice[..crate::paths::floor_char_boundary(&notice, MAX_DISPLAY_BYTES)].to_string();
+    }
+    let start = crate::paths::ceil_char_boundary(output, output.len().saturating_sub(budget));
+    let tail = &output[start..];
+    if tail.is_empty() {
+        notice
+    } else if tail.ends_with('\n') {
+        format!("{tail}{notice}")
+    } else {
+        format!("{tail}\n{notice}")
+    }
 }
 
 fn backend_failure(summary: String, phase: &str, err: crate::BackendError) -> ToolRunResult {
@@ -499,7 +834,7 @@ fn take_pipes(
     rx_stderr: tokio::net::unix::pipe::Receiver,
     live: Option<Arc<Mutex<String>>>,
     output: Option<Sender<ToolOutputDelta>>,
-    log_sink: Arc<Mutex<LogSink>>,
+    log_sink: Arc<Mutex<ForegroundOutputSink>>,
 ) -> (JoinHandle<Capped>, JoinHandle<Capped>) {
     let (stdout_live, stderr_live) = split_live(live);
     let stdout_output = output.clone();
@@ -1052,8 +1387,107 @@ impl BashTool {
         );
         self.tasks.attach_waiter(&id, waiter);
         let existing = output.lock().expect("task output").clone();
-        ToolRunResult::new(true, background_prompt(&existing, &id), summary)
-            .with_display(execute_display(&args.command, Some(id), terminal_id))
+        let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
+        ToolRunResult::new(
+            true,
+            background_prompt(&existing, &id, output_file.as_deref()),
+            summary,
+        )
+        .with_display(execute_display(&args.command, Some(id), terminal_id))
+    }
+
+    async fn finalize_foreground_prompt(
+        &self,
+        sink: &Arc<Mutex<ForegroundOutputSink>>,
+        combined: String,
+        outcome: &str,
+        backend_truncated: bool,
+    ) -> String {
+        let plain = prompt_text_from_combined(combined.clone(), outcome);
+        let needs_truncation = {
+            let guard = sink.lock().unwrap();
+            guard.is_spilled()
+                || guard.has_dropped()
+                || backend_truncated
+                || plain.len() > MAX_DISPLAY_BYTES
+        };
+        if !needs_truncation {
+            return plain;
+        }
+
+        let persisted = {
+            let mut guard = sink.lock().unwrap();
+            if guard.total_bytes == 0 && !combined.is_empty() {
+                guard.push(combined.as_bytes());
+            }
+            match std::mem::replace(
+                &mut guard.sink,
+                LogSink::Buffer {
+                    bytes: Vec::new(),
+                    dropped: 0,
+                    spill_store: None,
+                    spill_threshold: usize::MAX,
+                },
+            ) {
+                LogSink::ForegroundSpilled { store, id } => {
+                    if backend_truncated {
+                        store.mark_incomplete(&id, "backend_capture_limit");
+                    }
+                    Some((store, id))
+                }
+                LogSink::Buffer { bytes, dropped, .. } => self
+                    .tasks
+                    .log_store()
+                    .filter(|s| s.is_persistent())
+                    .and_then(|store| {
+                        let id = store.begin_foreground_log()?;
+                        if !bytes.is_empty() {
+                            store.append_chunk(&id, &bytes);
+                        }
+                        if dropped > 0 {
+                            store.mark_pre_promotion_loss(&id, dropped);
+                        } else if backend_truncated {
+                            store.mark_incomplete(&id, "backend_capture_limit");
+                        }
+                        Some((store, id))
+                    }),
+                LogSink::Attached(..) => None,
+            }
+        };
+
+        let log_outcome = match persisted {
+            Some((store, id)) => {
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+                    Ok(Ok(()))
+                ) {
+                    store.mark_incomplete(&id, "writer_flush_unconfirmed");
+                }
+                match store.finish_foreground_log(&id) {
+                    Some((path, crate::tasks::LogAvailability::Available)) if path.is_file() => {
+                        ForegroundLogOutcome::Full(path)
+                    }
+                    Some((path, crate::tasks::LogAvailability::Incomplete(reason)))
+                        if path.is_file() =>
+                    {
+                        ForegroundLogOutcome::Incomplete { path, reason }
+                    }
+                    Some((_, crate::tasks::LogAvailability::Incomplete(reason))) => {
+                        ForegroundLogOutcome::Unavailable(reason)
+                    }
+                    Some((_, crate::tasks::LogAvailability::Evicted)) => {
+                        ForegroundLogOutcome::Unavailable("evicted".to_string())
+                    }
+                    Some((_, crate::tasks::LogAvailability::Available))
+                    | Some((_, crate::tasks::LogAvailability::Unavailable))
+                    | None => ForegroundLogOutcome::Unavailable("log unavailable".to_string()),
+                }
+            }
+            None => ForegroundLogOutcome::Unavailable("no persistent log storage".to_string()),
+        };
+
+        let guard = sink.lock().unwrap();
+        render_truncated_foreground_prompt(&guard, outcome, &log_outcome)
     }
 
     async fn finish_foreground(
@@ -1061,12 +1495,10 @@ impl BashTool {
         handle: Arc<dyn CommandHandle>,
         completion: CommandCompletion,
         summary: String,
-        command: &str,
-        timeout_ms: Option<u64>,
-        read_only_bash: bool,
+        opts: ForegroundFinish<'_>,
     ) -> ToolRunResult {
         let exit = completion.exit;
-        if !read_only_bash && !exit.timed_out && !exit.cancelled {
+        if !opts.read_only_bash && !exit.timed_out && !exit.cancelled {
             if let Some(shell) = &exit.shell {
                 apply_snapshot(&self.state, shell);
                 self.defaults_seeded.store(true, Ordering::Release);
@@ -1079,7 +1511,7 @@ impl BashTool {
             Some(self.retain_task(
                 handle,
                 Arc::new(Mutex::new(command_model_text(&output))),
-                command,
+                opts.command,
                 TaskStatus::CleanupUnconfirmed {
                     code: exit.code,
                     signal: exit.signal,
@@ -1094,7 +1526,7 @@ impl BashTool {
         let (mut ok, mut outcome) = if exit.timed_out {
             (
                 false,
-                format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
+                format!("timeout after {}ms", opts.timeout_ms.unwrap_or(0)),
             )
         } else {
             fg_result(&exit)
@@ -1125,11 +1557,20 @@ impl BashTool {
             }
             outcome.push_str(&format!("command cleanup unconfirmed\ntask_id: {id}"));
         }
+        let sink = opts.fg_sink.unwrap_or_else(|| {
+            Arc::new(Mutex::new(ForegroundOutputSink::new_foreground(
+                None, false,
+            )))
+        });
+        let combined = combined_output(&output.stdout_text(), &output.stderr_text());
+        let prompt = self
+            .finalize_foreground_prompt(&sink, combined, &outcome, output.truncated)
+            .await;
         let mut result = foreground_result(
             ok,
-            prompt_text(output.stdout_text(), output.stderr_text(), outcome),
+            prompt,
             summary,
-            command,
+            opts.command,
             // A successful foreground result follows a confirmed release.
             // Reusing the released reference would publish a stale terminal.
             None,
@@ -1265,6 +1706,20 @@ impl BashTool {
         } else {
             None
         };
+        let fg_sink = if !immediate_bg && !has_wait {
+            Some(Arc::new(Mutex::new(ForegroundOutputSink::new_foreground(
+                self.tasks.log_store(),
+                true,
+            ))))
+        } else {
+            None
+        };
+        let raw_log_sink = fg_sink.as_ref().map(|sink| {
+            let sink = Arc::clone(sink);
+            Arc::new(move |chunk: &[u8]| {
+                sink.lock().unwrap().push(chunk);
+            }) as RawLogSink
+        });
         let build_spec = |state: &ShellState| {
             let command = if self.backend.accepts_shell_wrapper() {
                 state.wrap_restore_only(&args.command)
@@ -1294,6 +1749,7 @@ impl BashTool {
             spec.clean_readonly_env = ctx.read_only_bash;
             spec.stream = stream_sink(ctx);
             spec.byte_stream = byte_stream_sink(ctx);
+            spec.raw_log_sink = raw_log_sink.clone();
             spec.output_observer = ctx.output_observer.clone();
             spec.live_output = live.clone();
             spec
@@ -1382,9 +1838,12 @@ impl BashTool {
                             spawned,
                             exit,
                             summary,
-                            &args.command,
-                            timeout_ms,
-                            ctx.read_only_bash,
+                            ForegroundFinish {
+                                command: &args.command,
+                                timeout_ms,
+                                read_only_bash: ctx.read_only_bash,
+                                fg_sink: None,
+                            },
                         )
                         .await
                     }
@@ -1410,9 +1869,12 @@ impl BashTool {
                     spawned,
                     exit,
                     summary,
-                    &args.command,
-                    timeout_ms,
-                    ctx.read_only_bash,
+                    ForegroundFinish {
+                        command: &args.command,
+                        timeout_ms,
+                        read_only_bash: ctx.read_only_bash,
+                        fg_sink,
+                    },
                 )
                 .await;
         }
@@ -1449,6 +1911,13 @@ impl BashTool {
             timeout_ms,
         )
     }
+}
+
+struct ForegroundFinish<'a> {
+    command: &'a str,
+    timeout_ms: Option<u64>,
+    read_only_bash: bool,
+    fg_sink: Option<Arc<Mutex<ForegroundOutputSink>>>,
 }
 
 enum ForegroundExit {
@@ -1703,8 +2172,8 @@ impl Tool for BashTool {
                  - {runs_line} (use non-interactive flags like -y / --no-pager; never launch interactive TUIs or prompts such as `git rebase -i`).\n\
                  - Timeout: optional ms up to 300000. Foreground defaults to 120000ms; commands using block_until_ms default to 10 hours total when timeout is omitted (explicit positive timeout caps total runtime end-to-end).\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
-                 - Output capture caps at 32768 bytes; model-visible results truncate head/tail at 16384 bytes (see truncation footer for recovery/pagination hints).\n\
-                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. Retrieve full logs with get_task_output (via tool_search + tool_call if deferred).\n\
+                 - Model-visible foreground output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (read with read_file using offset/limit).\n\
+                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. Check status/output with get_task_output (via tool_search + tool_call if deferred); if truncated, read the reported output_file with read_file.\n\
                  - Concurrency: AST-verified read-only commands without unsafe startup env overrides (such as BASH_ENV/ENV) may run concurrently without mutating persisted shell state; background tasks release the execution lock."
             )
             .into()
@@ -1716,7 +2185,7 @@ impl Tool for BashTool {
                  - {runs_line} (avoid interactive prompts).\n\
                  - Optional timeout in milliseconds (max 300000, default 120000ms).\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
-                 - Output capture caps at 32768 bytes; model-visible results truncate head/tail at 16384 bytes."
+                 - Model-visible output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (read with read_file using offset/limit)."
             )
             .into()
         }
@@ -1872,7 +2341,7 @@ impl Tool for BashTool {
                 ctx.call_id.clone(),
                 Some(ctx.cwd.to_string_lossy().to_string()),
             );
-            let log_sink = Arc::new(Mutex::new(LogSink::Attached(
+            let log_sink = Arc::new(Mutex::new(ForegroundOutputSink::new_attached(
                 self.tasks.clone(),
                 id.clone(),
             )));
@@ -1907,8 +2376,13 @@ impl Tool for BashTool {
             });
 
             let existing = output.lock().expect("task output").clone();
-            return ToolRunResult::new(true, background_prompt(&existing, &id), summary)
-                .with_display(execute_display(&args.command, Some(id), None));
+            let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
+            return ToolRunResult::new(
+                true,
+                background_prompt(&existing, &id, output_file.as_deref()),
+                summary,
+            )
+            .with_display(execute_display(&args.command, Some(id), None));
         }
 
         let mut state_file = if ctx.read_only_bash {
@@ -1956,10 +2430,10 @@ impl Tool for BashTool {
                     .unwrap_or(self.background_max_runtime),
         );
         let output = Arc::new(Mutex::new(String::new()));
-        let log_sink = Arc::new(Mutex::new(LogSink::Buffer {
-            bytes: Vec::new(),
-            dropped: 0,
-        }));
+        let log_sink = Arc::new(Mutex::new(ForegroundOutputSink::new_foreground(
+            self.tasks.log_store(),
+            !has_wait,
+        )));
         let (stdout_task, stderr_task) = take_pipes(
             rx_stdout,
             rx_stderr,
@@ -2019,18 +2493,10 @@ impl Tool for BashTool {
                                     Some(ctx.cwd.to_string_lossy().to_string()),
                                 );
                                 {
-                                    let mut sink = log_sink.lock().unwrap();
-                                    if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
-                                        &mut *sink,
-                                        LogSink::Attached(self.tasks.clone(), id.clone()),
-                                    ) {
-                                        if !bytes.is_empty() {
-                                            self.tasks.append_log_chunk(&id, &bytes);
-                                        }
-                                        if dropped > 0 { self.tasks.mark_log_truncated(&id, dropped); }
-                                    }
+                                    log_sink.lock().unwrap().attach_background(&self.tasks, &id);
                                 }
                                 let existing = output.lock().expect("task output").clone();
+                                let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
 
                                 let tasks_clone = self.tasks.clone();
                                 let pipe_drain_timeout = self.pipe_drain_timeout;
@@ -2057,7 +2523,7 @@ impl Tool for BashTool {
                                 let _ = req.reply_to.send(Ok(id.clone()));
                                 return ToolRunResult::new(
                                     true,
-                                    background_prompt(&existing, &id),
+                                    background_prompt(&existing, &id, output_file.as_deref()),
                                     summary,
                                 )
                                 .with_display(execute_display(&args.command, Some(id), None));
@@ -2106,24 +2572,39 @@ impl Tool for BashTool {
                     };
                     let _ = reap_leader(&mut guard);
 
-                    let mut combined = match (stdout_opt, stderr_opt) {
+                    let combined = match (stdout_opt, stderr_opt) {
                         (Some(out), Some(err)) => combined_output(&out, &err),
                         _ => output.lock().expect("task output").clone(),
                     };
+                    let mut notes = Vec::new();
                     if drain_incomplete {
-                        combined.push_str("\noutput_drain_incomplete: output may be missing");
+                        notes.push("output_drain_incomplete: output may be missing");
                     }
                     if cleanup.cleanup_unconfirmed {
-                        combined.push_str(
-                            "\ncleanup_unconfirmed: descendant cleanup could not be confirmed",
-                        );
+                        notes
+                            .push("cleanup_unconfirmed: descendant cleanup could not be confirmed");
                     }
+                    let with_notes = |base: String| {
+                        if notes.is_empty() {
+                            base
+                        } else {
+                            format!("{}\n{base}", notes.join("\n"))
+                        }
+                    };
 
                     if cleanup_cancelled {
                         drop(state_file);
+                        let prompt = self
+                            .finalize_foreground_prompt(
+                                &log_sink,
+                                combined,
+                                &with_notes("cancelled".into()),
+                                false,
+                            )
+                            .await;
                         return ToolRunResult::from_outcome(
                             protocol::InvocationOutcome::Cancelled,
-                            prompt_text_from_combined(combined, "cancelled"),
+                            prompt,
                             summary,
                         );
                     }
@@ -2134,19 +2615,31 @@ impl Tool for BashTool {
 
                     if timed_out_during_drain {
                         drop(state_file);
-                        return ToolRunResult::new(
-                            false,
-                            prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
-                            summary,
-                        );
+                        let prompt = self
+                            .finalize_foreground_prompt(
+                                &log_sink,
+                                combined,
+                                &with_notes(self.timeout_message(timeout_ms)),
+                                false,
+                            )
+                            .await;
+                        return ToolRunResult::new(false, prompt, summary);
                     }
 
                     match leader_exit {
                         LeaderExit::Exited(0) => {
                             self.record_native_state_dump(state_file.take());
+                            let prompt = self
+                                .finalize_foreground_prompt(
+                                    &log_sink,
+                                    combined,
+                                    &with_notes("exit: 0".into()),
+                                    false,
+                                )
+                                .await;
                             return foreground_result(
                                 !cleanup.cleanup_unconfirmed,
-                                prompt_text_from_combined(combined, "exit: 0"),
+                                prompt,
                                 summary,
                                 &args.command,
                                 None,
@@ -2154,31 +2647,39 @@ impl Tool for BashTool {
                         }
                         LeaderExit::Exited(code) => {
                             self.record_native_state_dump(state_file.take());
-                            return foreground_result(
-                                false,
-                                prompt_text_from_combined(combined, format!("exit: {code}")),
-                                summary,
-                                &args.command,
-                                None,
-                            );
+                            let prompt = self
+                                .finalize_foreground_prompt(
+                                    &log_sink,
+                                    combined,
+                                    &with_notes(format!("exit: {code}")),
+                                    false,
+                                )
+                                .await;
+                            return foreground_result(false, prompt, summary, &args.command, None);
                         }
                         LeaderExit::Signaled(sig) => {
                             self.record_native_state_dump(state_file.take());
-                            return foreground_result(
-                                false,
-                                prompt_text_from_combined(combined, format!("signal: {sig}")),
-                                summary,
-                                &args.command,
-                                None,
-                            );
+                            let prompt = self
+                                .finalize_foreground_prompt(
+                                    &log_sink,
+                                    combined,
+                                    &with_notes(format!("signal: {sig}")),
+                                    false,
+                                )
+                                .await;
+                            return foreground_result(false, prompt, summary, &args.command, None);
                         }
                         LeaderExit::OwnershipLost | LeaderExit::WaitError(_) => {
                             drop(state_file);
-                            return ToolRunResult::new(
-                                false,
-                                prompt_text_from_combined(combined, "exit: error"),
-                                summary,
-                            );
+                            let prompt = self
+                                .finalize_foreground_prompt(
+                                    &log_sink,
+                                    combined,
+                                    &with_notes("exit: error".into()),
+                                    false,
+                                )
+                                .await;
+                            return ToolRunResult::new(false, prompt, summary);
                         }
                     }
                 }
@@ -2209,12 +2710,15 @@ impl Tool for BashTool {
                         (Some(out), Some(err)) => combined_output(&out, &err),
                         _ => output.lock().expect("task output").clone(),
                     };
-
-                    return ToolRunResult::new(
-                        false,
-                        prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
-                        summary,
-                    );
+                    let prompt = self
+                        .finalize_foreground_prompt(
+                            &log_sink,
+                            combined,
+                            &self.timeout_message(timeout_ms),
+                            false,
+                        )
+                        .await;
+                    return ToolRunResult::new(false, prompt, summary);
                 }
                 WaitHandoff::Cancelled => {
                     reservation.release_foreground_completed();
@@ -2243,10 +2747,12 @@ impl Tool for BashTool {
                         (Some(out), Some(err)) => combined_output(&out, &err),
                         _ => output.lock().expect("task output").clone(),
                     };
-
+                    let prompt = self
+                        .finalize_foreground_prompt(&log_sink, combined, "cancelled", false)
+                        .await;
                     return ToolRunResult::from_outcome(
                         protocol::InvocationOutcome::Cancelled,
-                        prompt_text_from_combined(combined, "cancelled"),
+                        prompt,
                         summary,
                     );
                 }
@@ -2267,20 +2773,10 @@ impl Tool for BashTool {
                         Some(ctx.cwd.to_string_lossy().to_string()),
                     );
                     {
-                        let mut sink = log_sink.lock().unwrap();
-                        if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
-                            &mut *sink,
-                            LogSink::Attached(self.tasks.clone(), id.clone()),
-                        ) {
-                            if !bytes.is_empty() {
-                                self.tasks.append_log_chunk(&id, &bytes);
-                            }
-                            if dropped > 0 {
-                                self.tasks.mark_log_truncated(&id, dropped);
-                            }
-                        }
+                        log_sink.lock().unwrap().attach_background(&self.tasks, &id);
                     }
                     let existing = output.lock().expect("task output").clone();
+                    let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
 
                     let tasks_clone = self.tasks.clone();
                     let pipe_drain_timeout = self.pipe_drain_timeout;
@@ -2304,8 +2800,16 @@ impl Tool for BashTool {
                         .await;
                     });
 
-                    return ToolRunResult::new(true, background_prompt(&existing, &id), summary)
-                        .with_display(execute_display(&args.command, Some(id), None));
+                    return ToolRunResult::new(
+                        true,
+                        background_prompt(&existing, &id, output_file.as_deref()),
+                        summary,
+                    )
+                    .with_display(execute_display(
+                        &args.command,
+                        Some(id),
+                        None,
+                    ));
                 }
             }
         }
@@ -2351,18 +2855,10 @@ impl Tool for BashTool {
                                         Some(ctx.cwd.to_string_lossy().to_string()),
                                     );
                                     {
-                                        let mut sink = log_sink.lock().unwrap();
-                                        if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
-                                            &mut *sink,
-                                            LogSink::Attached(self.tasks.clone(), id.clone()),
-                                        ) {
-                                            if !bytes.is_empty() {
-                                                self.tasks.append_log_chunk(&id, &bytes);
-                                            }
-                                            if dropped > 0 { self.tasks.mark_log_truncated(&id, dropped); }
-                                        }
+                                        log_sink.lock().unwrap().attach_background(&self.tasks, &id);
                                     }
                                     let existing = output.lock().expect("task output").clone();
+                                    let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
 
                                     let tasks_clone = self.tasks.clone();
                                     let pipe_drain_timeout = self.pipe_drain_timeout;
@@ -2389,7 +2885,7 @@ impl Tool for BashTool {
                                     let _ = req.reply_to.send(Ok(id.clone()));
                                     return ToolRunResult::new(
                                         true,
-                                        background_prompt(&existing, &id),
+                                        background_prompt(&existing, &id, output_file.as_deref()),
                                         summary,
                                     )
                                     .with_display(execute_display(&args.command, Some(id), None));
@@ -2437,24 +2933,38 @@ impl Tool for BashTool {
                 };
                 let _ = reap_leader(&mut guard);
 
-                let mut combined = match (stdout_opt, stderr_opt) {
+                let combined = match (stdout_opt, stderr_opt) {
                     (Some(out), Some(err)) => combined_output(&out, &err),
                     _ => output.lock().expect("task output").clone(),
                 };
+                let mut notes = Vec::new();
                 if drain_incomplete {
-                    combined.push_str("\noutput_drain_incomplete: output may be missing");
+                    notes.push("output_drain_incomplete: output may be missing");
                 }
                 if cleanup.cleanup_unconfirmed {
-                    combined.push_str(
-                        "\ncleanup_unconfirmed: descendant cleanup could not be confirmed",
-                    );
+                    notes.push("cleanup_unconfirmed: descendant cleanup could not be confirmed");
                 }
+                let with_notes = |base: String| {
+                    if notes.is_empty() {
+                        base
+                    } else {
+                        format!("{}\n{base}", notes.join("\n"))
+                    }
+                };
 
                 if cleanup_cancelled {
                     drop(state_file);
+                    let prompt = self
+                        .finalize_foreground_prompt(
+                            &log_sink,
+                            combined,
+                            &with_notes("cancelled".into()),
+                            false,
+                        )
+                        .await;
                     return ToolRunResult::from_outcome(
                         protocol::InvocationOutcome::Cancelled,
-                        prompt_text_from_combined(combined, "cancelled"),
+                        prompt,
                         summary,
                     );
                 }
@@ -2465,19 +2975,31 @@ impl Tool for BashTool {
 
                 if timed_out_during_drain {
                     drop(state_file);
-                    return ToolRunResult::new(
-                        false,
-                        prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
-                        summary,
-                    );
+                    let prompt = self
+                        .finalize_foreground_prompt(
+                            &log_sink,
+                            combined,
+                            &with_notes(self.timeout_message(timeout_ms)),
+                            false,
+                        )
+                        .await;
+                    return ToolRunResult::new(false, prompt, summary);
                 }
 
                 match leader_exit {
                     LeaderExit::Exited(0) => {
                         self.record_native_state_dump(state_file.take());
+                        let prompt = self
+                            .finalize_foreground_prompt(
+                                &log_sink,
+                                combined,
+                                &with_notes("exit: 0".into()),
+                                false,
+                            )
+                            .await;
                         foreground_result(
                             !cleanup.cleanup_unconfirmed,
-                            prompt_text_from_combined(combined, "exit: 0"),
+                            prompt,
                             summary,
                             &args.command,
                             None,
@@ -2485,31 +3007,39 @@ impl Tool for BashTool {
                     }
                     LeaderExit::Exited(code) => {
                         self.record_native_state_dump(state_file.take());
-                        foreground_result(
-                            false,
-                            prompt_text_from_combined(combined, format!("exit: {code}")),
-                            summary,
-                            &args.command,
-                            None,
-                        )
+                        let prompt = self
+                            .finalize_foreground_prompt(
+                                &log_sink,
+                                combined,
+                                &with_notes(format!("exit: {code}")),
+                                false,
+                            )
+                            .await;
+                        foreground_result(false, prompt, summary, &args.command, None)
                     }
                     LeaderExit::Signaled(sig) => {
                         self.record_native_state_dump(state_file.take());
-                        foreground_result(
-                            false,
-                            prompt_text_from_combined(combined, format!("signal: {sig}")),
-                            summary,
-                            &args.command,
-                            None,
-                        )
+                        let prompt = self
+                            .finalize_foreground_prompt(
+                                &log_sink,
+                                combined,
+                                &with_notes(format!("signal: {sig}")),
+                                false,
+                            )
+                            .await;
+                        foreground_result(false, prompt, summary, &args.command, None)
                     }
                     LeaderExit::OwnershipLost | LeaderExit::WaitError(_) => {
                         drop(state_file);
-                        ToolRunResult::new(
-                            false,
-                            prompt_text_from_combined(combined, "exit: error"),
-                            summary,
-                        )
+                        let prompt = self
+                            .finalize_foreground_prompt(
+                                &log_sink,
+                                combined,
+                                &with_notes("exit: error".into()),
+                                false,
+                            )
+                            .await;
+                        ToolRunResult::new(false, prompt, summary)
                     }
                 }
             }
@@ -2539,12 +3069,15 @@ impl Tool for BashTool {
                     (Some(out), Some(err)) => combined_output(&out, &err),
                     _ => output.lock().expect("task output").clone(),
                 };
-
-                ToolRunResult::new(
-                    false,
-                    prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
-                    summary,
-                )
+                let prompt = self
+                    .finalize_foreground_prompt(
+                        &log_sink,
+                        combined,
+                        &self.timeout_message(timeout_ms),
+                        false,
+                    )
+                    .await;
+                ToolRunResult::new(false, prompt, summary)
             }
             ForegroundExit::Cancelled => {
                 unsafe {
@@ -2572,12 +3105,10 @@ impl Tool for BashTool {
                     (Some(out), Some(err)) => combined_output(&out, &err),
                     _ => output.lock().expect("task output").clone(),
                 };
-
-                ToolRunResult::from_outcome(
-                    protocol::InvocationOutcome::Cancelled,
-                    prompt_text_from_combined(combined, "cancelled"),
-                    summary,
-                )
+                let prompt = self
+                    .finalize_foreground_prompt(&log_sink, combined, "cancelled", false)
+                    .await;
+                ToolRunResult::from_outcome(protocol::InvocationOutcome::Cancelled, prompt, summary)
             }
         }
     }
