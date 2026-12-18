@@ -547,7 +547,7 @@ async fn sdk_fork_partial_native_projection_replays_twice_with_stable_order_and_
         let shell=acp::ShellSessionFactory::new(storage.clone()).with_sampler_factory(|| {
             let mut scripts=vec![];
             for ordinal in 0..2 {
-                let calls=if ordinal==0 {vec![protocol::ToolCall{id:"same-provider-call".into(),name:"todo_write".into(),arguments:r#"{"merge":false,"todos":[{"id":"1","content":"fork ordered plan","status":"pending"}]}"#.into()}]}else{vec![]};
+                let calls=if ordinal==0 {vec![protocol::ToolCall{id:"same-provider-call".into(),name:"todo_write".into(),arguments:r#"{"todos":[{"id":"1","content":"fork ordered plan","status":"pending"}]}"#.into()}]}else{vec![]};
                 let mut response=protocol::ConversationResponse::assistant("same native body",calls);
                 if ordinal==1 {response.stop_reason=Some(protocol::StopReason::Stop);}
                 scripts.push(sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::ReasoningDelta{request_id:String::new(),text:format!("fork-thought-{ordinal}")},sampler::SamplingEvent::TextDelta{request_id:String::new(),text:"same native body".into()},sampler::SamplingEvent::Completed{request_id:String::new(),response}]));

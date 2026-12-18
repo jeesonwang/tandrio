@@ -439,7 +439,7 @@ impl FileBackend for MemFile {
         if let WritePrecondition::CheckRevision(expected) = &precondition {
             if expected.token != self.token(&path.logical_path) {
                 return Err(BackendError::conflict(
-                    "revision changed; preview and authorize again before writing",
+                    "revision changed on disk; re-read with read_file and revise the change before retrying",
                 ));
             }
         }
@@ -964,7 +964,7 @@ async fn unconfirmed_write_stays_quarantined_until_receipt_or_proved_stop() {
         .run(
             &ctx,
             tools::implementations::write_file::WriteFileArgs {
-                path: file.display().to_string(),
+                file_path: file.display().to_string(),
                 content: "after".into(),
             },
         )
@@ -991,7 +991,7 @@ async fn unconfirmed_write_stays_quarantined_until_receipt_or_proved_stop() {
         .run(
             &ctx,
             tools::implementations::write_file::WriteFileArgs {
-                path: file.display().to_string(),
+                file_path: file.display().to_string(),
                 content: "later".into(),
             },
         )
@@ -1241,7 +1241,7 @@ async fn quarantine_uses_resolved_logical_path() {
         .run(
             &ctx,
             tools::implementations::write_file::WriteFileArgs {
-                path: file.display().to_string(),
+                file_path: file.display().to_string(),
                 content: "after".into(),
             },
         )
@@ -1257,7 +1257,7 @@ async fn quarantine_uses_resolved_logical_path() {
         .run(
             &ctx,
             tools::implementations::write_file::WriteFileArgs {
-                path: dotted.display().to_string(),
+                file_path: dotted.display().to_string(),
                 content: "smuggled".into(),
             },
         )
@@ -1274,7 +1274,7 @@ async fn quarantine_uses_resolved_logical_path() {
         .run(
             &ctx,
             tools::implementations::write_file::WriteFileArgs {
-                path: dot.display().to_string(),
+                file_path: dot.display().to_string(),
                 content: "smuggled-dot".into(),
             },
         )
@@ -1303,7 +1303,7 @@ async fn write_file_read_error_is_not_a_create() {
         .run(
             &ctx,
             tools::implementations::write_file::WriteFileArgs {
-                path: "binary.txt".into(),
+                file_path: "binary.txt".into(),
                 content: "replaced".into(),
             },
         )
@@ -1325,7 +1325,7 @@ async fn write_file_read_error_is_not_a_create() {
         .run(
             &ToolContext::new(cwd.clone(), CancellationToken::new()).with_files(editor.clone()),
             tools::implementations::write_file::WriteFileArgs {
-                path: io_file.display().to_string(),
+                file_path: io_file.display().to_string(),
                 content: "overwritten".into(),
             },
         )
@@ -1370,7 +1370,7 @@ async fn write_file_read_error_is_not_a_create() {
         .run(
             &guarded,
             tools::implementations::write_file::WriteFileArgs {
-                path: "secret.txt".into(),
+                file_path: "secret.txt".into(),
                 content: "still written".into(),
             },
         )
@@ -1487,7 +1487,7 @@ async fn inflight_write_keeps_receipt_when_cancel_is_ready() {
             .run(
                 &ctx,
                 tools::implementations::write_file::WriteFileArgs {
-                    path: file.display().to_string(),
+                    file_path: file.display().to_string(),
                     content: "after-body".into(),
                 },
             )
@@ -1530,7 +1530,7 @@ async fn inflight_cancel_without_receipt_stays_quarantined() {
             .run(
                 &ctx,
                 tools::implementations::write_file::WriteFileArgs {
-                    path: write_path,
+                    file_path: write_path,
                     content: "after".into(),
                 },
             )
@@ -1554,7 +1554,7 @@ async fn inflight_cancel_without_receipt_stays_quarantined() {
         .run(
             &ToolContext::new(cwd, CancellationToken::new()).with_files(editor.clone()),
             tools::implementations::write_file::WriteFileArgs {
-                path: dotted.display().to_string(),
+                file_path: dotted.display().to_string(),
                 content: "smuggled".into(),
             },
         )
@@ -2304,7 +2304,7 @@ fn remote_agents_edit(path: &Path, content: &str) -> [sampler::ScriptedResponse;
             vec![protocol::ToolCall {
                 id: format!("read-{content}"),
                 name: "read_file".into(),
-                arguments: serde_json::json!({"target_file": path}).to_string(),
+                arguments: serde_json::json!({"file_path": path}).to_string(),
             }],
         ),
         remote_agents_response(
@@ -2312,7 +2312,7 @@ fn remote_agents_edit(path: &Path, content: &str) -> [sampler::ScriptedResponse;
             vec![protocol::ToolCall {
                 id: format!("write-{content}"),
                 name: "write_file".into(),
-                arguments: serde_json::json!({"path": path, "content": content}).to_string(),
+                arguments: serde_json::json!({"file_path": path, "content": content}).to_string(),
             }],
         ),
         remote_agents_response("done", vec![]),
@@ -3139,7 +3139,7 @@ async fn workspace_scope_handles_reject_outside_cwd_without_backend_io() {
                 vec![protocol::ToolCall {
                     id: "outside-read".into(),
                     name: "read_file".into(),
-                    arguments: r#"{"target_file":"secret.txt"}"#.into(),
+                    arguments: r#"{"file_path":"secret.txt"}"#.into(),
                 }],
             ),
         }]),
@@ -3401,7 +3401,7 @@ async fn workspace_scope_remote_policy_checks_logical_path_before_backend_read()
                 vec![protocol::ToolCall {
                     id: "remote-deny".into(),
                     name: "read_file".into(),
-                    arguments: r#"{"target_file":"secret.txt"}"#.into(),
+                    arguments: r#"{"file_path":"secret.txt"}"#.into(),
                 }],
             ),
         }]),
@@ -3545,7 +3545,7 @@ async fn remote_file_operations_do_not_use_host_paths() {
         let write = ToolCall {
             id: "edit".into(),
             name: "write_file".into(),
-            arguments: r#"{"path":"edit","content":"edited"}"#.into(),
+            arguments: r#"{"file_path":"edit","content":"edited"}"#.into(),
         };
         let events = |calls| {
             vec![SamplingEvent::Completed {
@@ -3567,7 +3567,7 @@ async fn remote_file_operations_do_not_use_host_paths() {
             steps.push(ScriptedResponse::Events(events(vec![ToolCall {
                 id: "read".into(),
                 name: "read_file".into(),
-                arguments: r#"{"target_file":"edit"}"#.into(),
+                arguments: r#"{"file_path":"edit"}"#.into(),
             }])));
         }
         steps.push(ScriptedResponse::Events(events(vec![write])));
@@ -3693,13 +3693,13 @@ async fn logical_edit_ledger_is_stable_when_a_host_parent_becomes_a_symlink() {
         let write = |id: &str, content| ToolCall {
             id: id.into(),
             name: "write_file".into(),
-            arguments: serde_json::json!({"path":"nested/file","content":content}).to_string(),
+            arguments: serde_json::json!({"file_path":"nested/file","content":content}).to_string(),
         };
         let (sampler, _) = scripted_handle(vec![
             sample(vec![ToolCall {
                 id: "initial-read".into(),
                 name: "read_file".into(),
-                arguments: r#"{"target_file":"nested/file"}"#.into(),
+                arguments: r#"{"file_path":"nested/file"}"#.into(),
             }]),
             sample(vec![write("first-edit", "first")]),
             sample(vec![]),
@@ -3768,7 +3768,7 @@ async fn cancelled_read_history_restore_is_retryable() {
     let write = |id: &str, text: &str| protocol::ToolCall {
         id: id.into(),
         name: "write_file".into(),
-        arguments: serde_json::json!({"path":"history.txt","content":text}).to_string(),
+        arguments: serde_json::json!({"file_path":"history.txt","content":text}).to_string(),
     };
     chat.push_item(protocol::ConversationItem::assistant(
         "",
@@ -3866,7 +3866,7 @@ async fn cancelling_rewind_stops_a_stalled_read_reconciliation() {
     let read = |name: &str| protocol::ToolCall {
         id: name.into(),
         name: "read_file".into(),
-        arguments: serde_json::json!({"target_file":name}).to_string(),
+        arguments: serde_json::json!({"file_path":name}).to_string(),
     };
     let (sampler, _) = sampler::scripted_handle(vec![
         script(vec![read("kept")]),
@@ -4148,7 +4148,7 @@ async fn acp_logical_workspace_rediscovers_trimmed_directory_via_discovery_files
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({
-                        "target_file": cwd.join("pkg/lib.rs").to_string_lossy()
+                        "file_path": cwd.join("pkg/lib.rs").to_string_lossy()
                     })
                     .to_string(),
                 }],
@@ -4167,7 +4167,7 @@ async fn acp_logical_workspace_rediscovers_trimmed_directory_via_discovery_files
                     id: "c2".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({
-                        "target_file": cwd.join("pkg/lib.rs").to_string_lossy()
+                        "file_path": cwd.join("pkg/lib.rs").to_string_lossy()
                     })
                     .to_string(),
                 }],
@@ -4330,7 +4330,7 @@ async fn remote_agents_md_empty_disabled_overflow_and_shell_capability_across_ro
         }
     }
 
-    fn tool_call_item(id: &str, name: &str, target_file: &Path) -> sampler::ScriptedResponse {
+    fn tool_call_item(id: &str, name: &str, file_path: &Path) -> sampler::ScriptedResponse {
         sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
             request_id: String::new(),
             response: protocol::ConversationResponse::assistant(
@@ -4339,7 +4339,7 @@ async fn remote_agents_md_empty_disabled_overflow_and_shell_capability_across_ro
                     id: id.into(),
                     name: name.into(),
                     arguments: serde_json::json!({
-                        "target_file": target_file.to_string_lossy(),
+                        "file_path": file_path.to_string_lossy(),
                     })
                     .to_string(),
                 }],

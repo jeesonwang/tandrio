@@ -47,6 +47,12 @@ pub enum SmallModelRoute {
     UnavailableInConnection { provider: String, model: String },
 }
 
+impl SmallModelRoute {
+    pub(crate) fn allows_subagent_grade(&self, access: Option<&dyn SamplingAccess>) -> bool {
+        matches!(self, Self::Available(r) if access.is_none_or(|a| a.allows_child_model(&r.route_name,&r.model_id)))
+    }
+}
+
 /// The response expected by this individual auxiliary request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuxResponseContract {
@@ -396,6 +402,9 @@ impl RootPromptCacheSwitch {
 pub struct AuxModelRouter {
     pub(crate) root_cache_switch: RootPromptCacheSwitch,
     small_model: Arc<std::sync::RwLock<SmallModelRoute>>,
+    // Only a route present at startup may recover after a catalog refresh.
+    // A connection-level denial must remain unavailable.
+    small_from_catalog: bool,
     main_route: MainRouteReader,
     live_slot: Option<Arc<std::sync::Mutex<RouteSnapshot>>>,
     sampling_access: Option<Arc<dyn SamplingAccess>>,
@@ -416,6 +425,7 @@ impl AuxModelRouter {
     ) -> Self {
         Self {
             root_cache_switch: RootPromptCacheSwitch::default(),
+            small_from_catalog: matches!(small_model, SmallModelRoute::Available(_)),
             small_model: Arc::new(std::sync::RwLock::new(small_model)),
             main_route,
             live_slot: None,
@@ -529,8 +539,13 @@ impl AuxModelRouter {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (provider, model) = match &*guard {
+            SmallModelRoute::UnavailableInConnection { provider, model }
+                if self.small_from_catalog =>
+            {
+                (provider.clone(), model.clone())
+            }
             SmallModelRoute::Unconfigured | SmallModelRoute::UnavailableInConnection { .. } => {
-                return;
+                return
             }
             SmallModelRoute::Available(route) => (route.route_name.clone(), route.model_id.clone()),
         };

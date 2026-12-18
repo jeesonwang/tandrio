@@ -3199,7 +3199,7 @@ mod tests {
     }
 
     fn write_script(path: &str, content: &str, call_id: &str) -> ScriptedResponse {
-        let arguments = serde_json::json!({ "path": path, "content": content }).to_string();
+        let arguments = serde_json::json!({ "file_path": path, "content": content }).to_string();
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response: ConversationResponse::assistant(

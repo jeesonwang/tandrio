@@ -624,14 +624,35 @@ fn verified_user_answer(call: &ToolCall, result: &ToolResultItem) -> Option<Stri
         return None;
     }
     let arguments: Value = serde_json::from_str(&arguments).ok()?;
-    let question = arguments.get("question")?.as_str()?;
+    let questions = arguments.get("questions")?.as_array()?;
+    let mut parts = Vec::new();
+    for item in questions {
+        let q = item.get("question")?.as_str()?.trim();
+        if q.is_empty() {
+            return None;
+        }
+        if let Some(header) = item
+            .get("header")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            parts.push(format!("[{header}] {q}"));
+        } else {
+            parts.push(q.to_string());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let question_context = parts.join("\n");
     let answer: Value = serde_json::from_str(&result.content).ok()?;
     if !answer.is_object() {
         return None;
     }
     let answer = mask_sensitive_json_preserving_newlines(&answer).0;
     let evidence = serde_json::json!({
-        "question_context": redact_sensitive_text_multiline(question).0,
+        "question_context": redact_sensitive_text_multiline(&question_context).0,
         "user_answer": answer,
     });
     Some(format!("Verified user answer: {evidence}"))

@@ -131,7 +131,7 @@ fn thought_tool_then_done() -> Vec<ScriptedResponse> {
                     vec![ToolCall {
                         id: "todo-1".into(),
                         name: "todo_write".into(),
-                        arguments: r#"{"merge":false,"todos":[{"id":"1","content":"Inspect the crate","status":"pending"}]}"#.into(),
+                        arguments: r#"{"todos":[{"id":"1","content":"Inspect the crate","status":"pending"}]}"#.into(),
                     }],
                 ),
             },
@@ -151,7 +151,7 @@ fn todo_repeat(count: usize) -> Vec<ScriptedResponse> {
                         id: format!("todo-{index}"),
                         name: "todo_write".into(),
                         arguments:
-                            r#"{"merge":false,"todos":[{"id":"same","content":"repeat","status":"pending"}]}"#
+                            r#"{"todos":[{"id":"same","content":"repeat","status":"pending"}]}"#
                                 .into(),
                     }],
                 ),
@@ -182,7 +182,7 @@ fn write_file() -> ScriptedResponse {
             vec![ToolCall {
                 id: "write-1".into(),
                 name: "write_file".into(),
-                arguments: r#"{"path":"note.txt","content":"preview"}"#.into(),
+                arguments: r#"{"file_path":"note.txt","content":"preview"}"#.into(),
             }],
         ),
     }])
@@ -525,7 +525,8 @@ async fn v1_stop_reasons_stay_distinct() {
                     vec![ToolCall {
                         id: "todo-limit".into(),
                         name: "todo_write".into(),
-                        arguments: r#"{"merge":false,"todos":[{"id":"1","content":"once","status":"pending"}]}"#.into(),
+                        arguments: r#"{"todos":[{"id":"1","content":"once","status":"pending"}]}"#
+                            .into(),
                     }],
                 ),
             }]),
@@ -601,7 +602,8 @@ async fn v1_stop_reasons_stay_distinct() {
                 vec![ToolCall {
                     id: "todo-limit".into(),
                     name: "todo_write".into(),
-                    arguments: r#"{"merge":false,"todos":[{"id":"1","content":"once","status":"pending"}]}"#.into(),
+                    arguments: r#"{"todos":[{"id":"1","content":"once","status":"pending"}]}"#
+                        .into(),
                 }],
             ),
         }]),
@@ -1573,9 +1575,16 @@ async fn v1_background_wake_rejects_queued_prompt_when_it_needs_an_answer() {
         vec![ToolCall {
             id: "wake-question".into(),
             name: "ask_user".into(),
-            arguments: json!({"question":"continue?", "schema":{
-                "type":"object", "properties":{"answer":{"type":"string"}}, "required":["answer"]
-            }})
+            arguments: json!({
+                "questions": [{
+                    "header": "Continue",
+                    "question": "continue?",
+                    "options": [
+                        {"label": "Yes", "description": "Continue"},
+                        {"label": "No", "description": "Stop"}
+                    ]
+                }]
+            })
             .to_string(),
         }],
     );
@@ -1666,7 +1675,7 @@ async fn v1_get_task_output_waits_for_background_output_to_be_written() {
     let args = json!({
         "command": "while [ ! -f acp-release-wait-task ]; do sleep 0.02; done; printf 'BG-BARRIER-%s\\n' 'WITNESS'; sleep 0.1",
         "block_until_ms": 0,
-        "timeout_ms": 30_000,
+        "timeout": 30_000,
     });
     let first = ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),

@@ -565,6 +565,7 @@ mod tests {
         assert!(default.can_delegate);
         assert!(default.can_background_bash);
         assert_eq!(default.fork_turns, None);
+        assert_eq!(default.default_model, None);
         assert!(default.output.is_none());
         assert_eq!(default.tool_scope(), ToolScope::All);
 
@@ -578,7 +579,8 @@ mod tests {
             )
         );
         assert_eq!(explorer.default_reasoning_effort, Some(ThinkingLevel::Low));
-        assert_eq!(explorer.fork_turns, None);
+        assert_eq!(explorer.default_model.as_deref(), Some("@small"));
+        assert_eq!(explorer.fork_turns, Some(ForkTurns::None));
         assert!(!explorer.can_delegate);
         assert!(!explorer.can_background_bash);
         assert!(explorer.output.is_none());
@@ -613,6 +615,7 @@ mod tests {
             )
         );
         assert_eq!(reviewer.default_reasoning_effort, Some(ThinkingLevel::High));
+        assert_eq!(reviewer.default_model.as_deref(), Some("@default"));
         assert_eq!(reviewer.fork_turns, Some(ForkTurns::None));
         assert!(reviewer.can_delegate);
         assert!(!reviewer.can_background_bash);

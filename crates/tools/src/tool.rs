@@ -92,13 +92,7 @@ pub fn mutation_intent_for(
     args: &serde_json::Value,
 ) -> Option<MutationIntent> {
     match name {
-        "write_file" => args
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(|raw_path| MutationIntent::Write {
-                raw_path: raw_path.to_string(),
-            }),
-        "edit_file" => args
+        "write_file" | "edit_file" => args
             .get("file_path")
             .and_then(serde_json::Value::as_str)
             .map(|raw_path| MutationIntent::Write {
@@ -1176,7 +1170,7 @@ impl FileBackend for LocalToolFiles {
                 TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}
                 TextSnapshot::Present { .. } | TextSnapshot::Missing => {
                     return Err(BackendError::conflict(
-                        "revision changed; preview and authorize again before writing",
+                        "revision changed on disk; re-read with read_file and revise the change before retrying",
                     ));
                 }
             }
@@ -1228,8 +1222,6 @@ fn map_local_io(err: std::io::Error) -> BackendError {
 pub struct ToolRunResult {
     /// Applied by the session only when it accepts this successful result.
     pub file_read_evidence: Option<crate::FileReadEvidence>,
-    /// Process-local stat/revision hint populated alongside `file_read_evidence`.
-    pub local_cache: Option<crate::LocalReadCache>,
     pub ok: bool,
     pub prompt_text: String,
     pub summary: String,
@@ -1265,7 +1257,6 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
-            local_cache: None,
             outcome: if ok {
                 InvocationOutcome::Succeeded
             } else {
@@ -1279,11 +1270,6 @@ impl ToolRunResult {
 
     pub fn with_file_read_evidence(mut self, evidence: Option<crate::FileReadEvidence>) -> Self {
         self.file_read_evidence = evidence;
-        self
-    }
-
-    pub fn with_local_read_cache(mut self, cache: Option<crate::LocalReadCache>) -> Self {
-        self.local_cache = cache;
         self
     }
 
@@ -1311,7 +1297,6 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
-            local_cache: None,
             outcome,
             todo_list: None,
             images: Vec::new(),
@@ -1357,6 +1342,10 @@ pub trait Tool: Send + Sync + 'static {
     }
     fn parameters_schema(&self) -> serde_json::Value {
         crate::schema::generate_schema::<Self::Args>()
+    }
+    /// Format argument deserialization errors shown back to the model.
+    fn format_args_error(&self, _raw_args: &serde_json::Value, err: &serde_json::Error) -> String {
+        err.to_string()
     }
     /// Return a safety-only projection string for the approval classifier;
     /// defaults to empty so un-overridden tools never leak raw arguments.

@@ -15,18 +15,13 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EditFileArgs {
-    #[schemars(
-        description = "The path to the file to modify. You can use either a relative path in the workspace or an absolute path."
-    )]
+    #[schemars(description = "Workspace-relative or absolute file path.")]
     pub file_path: String,
-    #[schemars(
-        description = "The non-empty text to match exactly, including whitespace and indentation. Must be unique unless replace_all is true; no match is an error."
-    )]
+    #[schemars(description = "Non-empty exact text, including indentation.")]
     pub old_string: String,
-    #[schemars(
-        description = "The replacement text (pass an empty string to delete matched text)."
-    )]
+    #[schemars(description = "Replacement text. Empty deletes the match.")]
     pub new_string: String,
     #[serde(
         default,
@@ -34,6 +29,39 @@ pub struct EditFileArgs {
     )]
     #[schemars(description = "Replace all occurrences of old_string (default false)")]
     pub replace_all: bool,
+}
+
+pub(crate) fn format_zero_match_error(src: &str, old_string: &str, display_path: &str) -> String {
+    let hint = nearest_match_hint(src, old_string);
+    format!(
+        "old_string not found in {display_path}. Check exact whitespace and indentation (omit LINE_NUMBER| prefixes), or re-read {display_path} with read_file to verify current contents.{hint}"
+    )
+}
+
+fn nearest_match_hint(src: &str, old_string: &str) -> String {
+    let keyword = old_string
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|word| word.len() >= 3)
+        .max_by_key(|word| word.len())
+        .unwrap_or("");
+    if keyword.is_empty() {
+        return String::new();
+    }
+    src.lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(keyword))
+        .map(|(idx, line)| {
+            let full = format!("\nNearest match (line {}): {}", idx + 1, line.trim_end());
+            if full.len() > 200 {
+                format!("{}...", clamp_display_text(&full, 197))
+            } else {
+                full
+            }
+        })
+        .unwrap_or_default()
 }
 
 impl EditFileArgs {
@@ -54,7 +82,7 @@ impl EditFileArgs {
         }
         let count = src.matches(&self.old_string).count();
         if count == 0 {
-            return Err(format!("old_string not found in {display_path}"));
+            return Err(format_zero_match_error(src, &self.old_string, display_path));
         }
         if !self.replace_all && count > 1 {
             return Err(format!("old_string matched {count} times; pass replace_all=true or provide a larger unique string"));
@@ -83,12 +111,11 @@ impl Tool for EditFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Edit a file by exact string matching and replacement.\n\n\
-         - No prior read is required. If the file changed since a previous read or write, read it again with read_file before editing.\n\
-         - `read_file` prefixes each line with \"LINE_NUMBER|\". That prefix is not part of the file: match only what comes after the |, with its exact indentation.\n\
-         - `old_string` must match exactly one place in the file. If it appears more than once, add surrounding lines to make it unique, or set `replace_all` to change every occurrence (handy for renaming an identifier).\n\
-         - If `old_string` is not found, returns an error without changing the file. No fuzzy matching or free-form editing.\n\
-         - Empty old_string is illegal; use write_file to replace the whole file."
+        "Edit a file by exact string matching and replacement.\n\
+         Omit the LINE_NUMBER| prefix from read_file. \
+         Match once by including enough context or use replace_all for every match. Zero matches fail. \
+         No prior read is required. Re-read with read_file if the file changed since your last read or write. \
+         Use write_file for whole-file replacement."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -142,18 +169,16 @@ impl Tool for EditFileTool {
                 TextSnapshot::Present { text, revision }
             }
             EditPrecondition::Missing => TextSnapshot::Missing,
-            EditPrecondition::Untracked | EditPrecondition::VerifiedUnchanged { .. } => {
-                match ctx.read_text_snapshot(&path).await {
-                    Ok(snapshot) => snapshot,
-                    Err(err) => {
-                        return ToolRunResult::new(
-                            false,
-                            format!("failed to read {display_path}: {}", err.user_message()),
-                            String::new(),
-                        )
-                    }
+            EditPrecondition::Untracked => match ctx.read_text_snapshot(&path).await {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to read {display_path}: {}", err.user_message()),
+                        String::new(),
+                    )
                 }
-            }
+            },
             EditPrecondition::DeferredReadApproval | EditPrecondition::ConfidentialWrite => {
                 return EditGuardError::BlockedRead.tool_result("")
             }
@@ -177,7 +202,6 @@ impl Tool for EditFileTool {
 
         let key = ctx.file_read_key(&path);
         let mut evidence = None;
-        let mut local_cache = None;
         let mut failure_outcome = protocol::InvocationOutcome::Failed;
         let token = ctx.observe_change_before(&path).await;
         let write_result = match ctx
@@ -191,47 +215,13 @@ impl Tool for EditFileTool {
                         return None;
                     }
                     let before_digest = crate::file_read_digest(&src);
-                    let baseline = ctx.file_reads.as_ref()?.get(&key);
-                    let total_lines = new.lines().count();
-                    let retain_partial_ranges = baseline.is_some_and(|baseline| {
-                        baseline.digest == before_digest
-                            && !baseline.full_read
-                            && baseline.total_lines == total_lines
-                            && !args.old_string.contains('\n')
-                            && !args.new_string.contains('\n')
-                            && src.split_inclusive('\n').enumerate().all(|(index, line)| {
-                                !line.contains(&args.old_string)
-                                    || baseline
-                                        .covered_lines
-                                        .iter()
-                                        .any(|range| range.contains(&(index + 1)))
-                            })
-                    });
                     Some(FileReadEvidence::Replace {
                         key,
                         before_digest,
                         after_digest,
-                        total_lines,
-                        retain_partial_ranges,
+                        total_lines: new.lines().count(),
                     })
                 });
-                if let Some(FileReadEvidence::Replace {
-                    key, after_digest, ..
-                }) = &evidence
-                {
-                    if ctx.is_local_native_file_io() && !receipt.after_invalid {
-                        let revision = match &receipt.after {
-                            Some(TextSnapshot::Present { revision, .. }) => Some(revision.clone()),
-                            _ => None,
-                        };
-                        local_cache = Some(crate::LocalReadCache {
-                            key: key.clone(),
-                            digest: *after_digest,
-                            local_stat: crate::local_stat_if_matching_len(&path, new.len() as u64),
-                            revision,
-                        });
-                    }
-                }
                 Ok(())
             }
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
@@ -268,7 +258,6 @@ impl Tool for EditFileTool {
             format!("{display_path}\n{diff}"),
         )
         .with_file_read_evidence(evidence)
-        .with_local_read_cache(local_cache)
         .with_display(ToolDisplayData::Edit(EditDisplay {
             path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
             kind: EditKind::Update,
@@ -641,6 +630,28 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&sentinel).unwrap(),
             "TOCTOU-SENTINEL"
+        );
+    }
+
+    #[test]
+    fn zero_match_error_includes_guidance_and_nearest_match_hint() {
+        let src = "fn alpha() {\n    let timeout_ms = 500;\n}\n";
+        let args = EditFileArgs {
+            file_path: "src/lib.rs".into(),
+            old_string: "    let timeout_ms = 999;".into(),
+            new_string: "    let timeout_ms = 1000;".into(),
+            replace_all: false,
+        };
+        let err = args.apply_exact(src).unwrap_err();
+        assert!(
+            err.starts_with("old_string not found in src/lib.rs."),
+            "{err}"
+        );
+        assert!(err.contains("whitespace and indentation"), "{err}");
+        assert!(err.contains("read_file"), "{err}");
+        assert!(
+            err.contains("Nearest match (line 2):     let timeout_ms = 500;"),
+            "{err}"
         );
     }
 }

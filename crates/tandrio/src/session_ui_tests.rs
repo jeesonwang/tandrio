@@ -64,7 +64,7 @@ async fn responses_read_and_search_finish_on_their_original_tui_rows() {
     let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let read = tool_call("read", "read_file", r#"{"target_file":"fixture.txt"}"#);
+    let read = tool_call("read", "read_file", r#"{"file_path":"fixture.txt"}"#);
     let search = tool_call(
         "search|fc_search",
         "grep",
@@ -863,6 +863,8 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         queue: PromptQueueView::default(),
         active_ask: None,
         queued_asks: std::collections::VecDeque::new(),
+        active_question: None,
+        queued_questions: std::collections::VecDeque::new(),
         guidance_editing_prompt: None,
         cancel_wait: None,
         compact_rx: None,
@@ -4016,7 +4018,7 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
                 vec![tool_call(
                     "c1",
                     "write_file",
-                    r#"{"path":"created.txt","content":"secret"}"#,
+                    r#"{"file_path":"created.txt","content":"secret"}"#,
                 )],
             ),
             completed_with_calls(
@@ -4024,7 +4026,7 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
                 vec![tool_call(
                     "c2",
                     "write_file",
-                    r#"{"path":"second.txt","content":"still allowed"}"#,
+                    r#"{"file_path":"second.txt","content":"still allowed"}"#,
                 )],
             ),
             completed_text("done"),
@@ -4080,7 +4082,7 @@ async fn permission_a_grants_path_and_allows() {
                 vec![tool_call(
                     "c1",
                     "write_file",
-                    r#"{"path":"created.txt","content":"secret"}"#,
+                    r#"{"file_path":"created.txt","content":"secret"}"#,
                 )],
             ),
             completed_text("done"),
@@ -4151,7 +4153,7 @@ async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_byp
                 vec![tool_call(
                     "c1",
                     "write_file",
-                    r#"{"path":"created.txt","content":"secret"}"#,
+                    r#"{"file_path":"created.txt","content":"secret"}"#,
                 )],
             ),
             completed_with_calls(
@@ -4159,7 +4161,7 @@ async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_byp
                 vec![tool_call(
                     "c2",
                     "write_file",
-                    r#"{"path":"second.txt","content":"still allowed"}"#,
+                    r#"{"file_path":"second.txt","content":"still allowed"}"#,
                 )],
             ),
             completed_text("done"),
@@ -16978,7 +16980,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
                 "w1",
                 "write_file",
                 &format!(
-                    r#"{{"path":"{}","content":"---\nname: live-skill\ndescription: live\n---\nLIVE-BODY\n"}}"#,
+                    r#"{{"file_path":"{}","content":"---\nname: live-skill\ndescription: live\n---\nLIVE-BODY\n"}}"#,
                     live_skill.display()
                 ),
             )],
@@ -17094,7 +17096,7 @@ async fn mid_turn_queued_new_skill_resolves_without_deadlocking_active_permissio
                 "w1",
                 "write_file",
                 &format!(
-                    r#"{{"path":"{}","content":"---\nname: perm-skill\ndescription: perm\n---\nPERM-QUEUED-BODY\n"}}"#,
+                    r#"{{"file_path":"{}","content":"---\nname: perm-skill\ndescription: perm\n---\nPERM-QUEUED-BODY\n"}}"#,
                     skill_path.display()
                 ),
             )],
@@ -18972,7 +18974,7 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
     let row = wait_for_result(AgentStatus::Completed, Some(initial_turn.clone())).await;
     assert_eq!(row.truncated, Some(true));
     let tail = row.last_message.unwrap();
-    assert!(tail.starts_with("[已截断，仅保留最后 32 KiB]"));
+    assert!(tail.starts_with("[truncated, keeping last 32 KiB]"));
     assert!(tail.ends_with(TAIL));
     assert!(tail.len() <= 32 * 1024);
     let requests = child_probe.captured_requests();
@@ -19467,7 +19469,7 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
                     id: "call-barrier".into(),
                     name: "write_file".into(),
                     arguments: serde_json::json!({
-                        "path": target_file.to_string_lossy(),
+                        "file_path": target_file.to_string_lossy(),
                         "content": "barrier-content",
                     })
                     .to_string(),
@@ -19743,7 +19745,7 @@ async fn guidance_denial_dispatches_next_turn_in_same_session_ahead_of_queued_pr
         "call-write",
         "write_file",
         &serde_json::json!({
-            "path": target.to_string_lossy(),
+            "file_path": target.to_string_lossy(),
             "content": "blocked"
         })
         .to_string(),
@@ -19914,7 +19916,8 @@ async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_
                     vec![tool_call(
                         "w1",
                         "write_file",
-                        &serde_json::json!({ "path": "child_a.txt", "content": "a" }).to_string(),
+                        &serde_json::json!({ "file_path": "child_a.txt", "content": "a" })
+                            .to_string(),
                     )],
                 ),
             }]),
@@ -19925,7 +19928,8 @@ async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_
                     vec![tool_call(
                         "w2",
                         "write_file",
-                        &serde_json::json!({ "path": "child_b.txt", "content": "b" }).to_string(),
+                        &serde_json::json!({ "file_path": "child_b.txt", "content": "b" })
+                            .to_string(),
                     )],
                 ),
             }]),
@@ -19940,7 +19944,7 @@ async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_
                     vec![tool_call(
                         "ia-1",
                         "write_file",
-                        &serde_json::json!({ "path": "iso.txt", "content": "a1" }).to_string(),
+                        &serde_json::json!({ "file_path": "iso.txt", "content": "a1" }).to_string(),
                     )],
                 ),
             }]),
@@ -19951,7 +19955,7 @@ async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_
                     vec![tool_call(
                         "ia-2",
                         "write_file",
-                        &serde_json::json!({ "path": "iso.txt", "content": "a2" }).to_string(),
+                        &serde_json::json!({ "file_path": "iso.txt", "content": "a2" }).to_string(),
                     )],
                 ),
             }]),
@@ -19966,7 +19970,7 @@ async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_
                     vec![tool_call(
                         "ib-1",
                         "write_file",
-                        &serde_json::json!({ "path": "iso.txt", "content": "b1" }).to_string(),
+                        &serde_json::json!({ "file_path": "iso.txt", "content": "b1" }).to_string(),
                     )],
                 ),
             }]),
@@ -19981,7 +19985,8 @@ async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_
                     vec![tool_call(
                         "sa-1",
                         "write_file",
-                        &serde_json::json!({ "path": "stale.txt", "content": "s1" }).to_string(),
+                        &serde_json::json!({ "file_path": "stale.txt", "content": "s1" })
+                            .to_string(),
                     )],
                 ),
             }]),
@@ -20277,7 +20282,7 @@ async fn permission_w_does_not_enable_bypass_and_guidance_c_edits_and_runs_ahead
         "call-write-w",
         "write_file",
         &serde_json::json!({
-            "path": target.to_string_lossy(),
+            "file_path": target.to_string_lossy(),
             "content": "should-not-write"
         })
         .to_string(),
@@ -20385,9 +20390,21 @@ async fn permission_path_and_command_grants_scope_strictly_and_stale_actions_dro
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("w1", "write_file", r#"{"path":"a.rs","content":"one"}"#),
-                    tool_call("w2", "write_file", r#"{"path":"a.rs","content":"two"}"#),
-                    tool_call("w3", "write_file", r#"{"path":"b.rs","content":"three"}"#),
+                    tool_call(
+                        "w1",
+                        "write_file",
+                        r#"{"file_path":"a.rs","content":"one"}"#,
+                    ),
+                    tool_call(
+                        "w2",
+                        "write_file",
+                        r#"{"file_path":"a.rs","content":"two"}"#,
+                    ),
+                    tool_call(
+                        "w3",
+                        "write_file",
+                        r#"{"file_path":"b.rs","content":"three"}"#,
+                    ),
                 ],
             ),
             completed_with_calls(

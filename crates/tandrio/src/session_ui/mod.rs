@@ -63,8 +63,8 @@ pub(crate) use commands::{apply_setting_cycle, show_settings};
 pub use event_loop::run_session_loop;
 #[cfg(test)]
 pub(crate) use event_loop::run_session_loop_with_factory;
-pub(crate) use event_loop::run_session_loop_with_max_turns;
 use event_loop::spawn_crossterm_events;
+pub(crate) use event_loop::{run_session_loop_with_max_turns, run_session_loop_with_question_rx};
 #[cfg(test)]
 pub(crate) use event_loop::{CapturedTerminalEvent, TerminalEventCapture};
 #[cfg(test)]
@@ -277,6 +277,13 @@ pub async fn run_session_ui_with_input_options(
         startup_worktree_rollback,
     } = options;
     let mut wiring = wiring;
+    let question_rx = if input_rx.is_none() && !wiring.has_interaction() {
+        let (interactive_question, rx) = crate::question_ui::InteractiveQuestion::pair();
+        wiring = wiring.with_interaction(interactive_question);
+        Some(rx)
+    } else {
+        None
+    };
     let startup_trust = if input_rx.is_none() && config_path.is_some() {
         startup_trust::StartupTrust::install(&mut wiring)
     } else {
@@ -396,11 +403,12 @@ pub async fn run_session_ui_with_input_options(
                 return code;
             }
         }
-        run_session_loop_with_max_turns(
+        run_session_loop_with_question_rx(
             handle,
             events,
             permission,
             asks_rx,
+            question_rx,
             None,
             Some(term_rx),
             first_prompt,
@@ -4104,6 +4112,8 @@ models = [{ id = "a-model" }]
         queue: PromptQueueView::default(),
         active_ask: None,
         queued_asks: std::collections::VecDeque::new(),
+        active_question: None,
+        queued_questions: std::collections::VecDeque::new(),
         guidance_editing_prompt: None,
         cancel_wait: None,
         compact_rx: None,

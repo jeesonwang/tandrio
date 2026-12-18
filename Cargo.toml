@@ -47,6 +47,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml_ng = "0.10"
 sha2 = "0.10"
 similar = "2"
+strsim = "0.11"
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 tempfile = "3"
 thiserror = "2"

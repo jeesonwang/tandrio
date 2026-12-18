@@ -15,6 +15,7 @@ use crate::config::ThemePreference;
 use crate::tui::SLASH_SEL;
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
+pub(crate) const MAX_QUESTION_BODY_ROWS: usize = 16;
 
 /// Clear whole wide glyphs intersecting either edge before painting an overlay.
 /// A surviving glyph just outside the left edge would make terminal diffing
@@ -392,6 +393,7 @@ pub(crate) struct LayoutRequest {
     pub permission_footer_lines: u16,
     /// Keep a scrollable row below the title and tool name for MCP arguments.
     pub reserve_permission_body: bool,
+    pub question: bool,
     pub slash_rows: usize,
     /// Completion menus retain a row of the measured transcript.
     pub completion: bool,
@@ -1058,6 +1060,24 @@ pub(crate) fn layout_card(
     footer_lines: u16,
     body_scroll: usize,
 ) -> CardLayout {
+    layout_card_with_max_body(
+        area,
+        header_lines,
+        body_lines,
+        footer_lines,
+        body_scroll,
+        MAX_BODY_ROWS,
+    )
+}
+
+pub(crate) fn layout_card_with_max_body(
+    area: Rect,
+    header_lines: u16,
+    body_lines: usize,
+    footer_lines: u16,
+    body_scroll: usize,
+    max_body_rows: usize,
+) -> CardLayout {
     if area.width == 0 || area.height == 0 {
         let empty = Rect::new(area.x, area.y, area.width, 0);
         return CardLayout {
@@ -1081,7 +1101,7 @@ pub(crate) fn layout_card(
     let mut bottom = 1u16;
     let mut footer_h = footer_lines;
     let mut header_h = header_lines;
-    let mut body_h = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+    let mut body_h = (body_lines.min(max_body_rows) as u16).min(area.height);
 
     let fits = |top: u16, bottom: u16, header_h: u16, body_h: u16, footer_h: u16| {
         top.saturating_add(bottom)
@@ -1137,7 +1157,7 @@ pub(crate) fn layout_card(
         .saturating_add(body_h)
         .saturating_add(footer_h);
     let mut extra = area.height.saturating_sub(used);
-    let max_body = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+    let max_body = (body_lines.min(max_body_rows) as u16).min(area.height);
     let grow_body = max_body.saturating_sub(body_h).min(extra);
     body_h = body_h.saturating_add(grow_body);
     extra = extra.saturating_sub(grow_body);
@@ -1199,8 +1219,13 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
             .saturating_add(gap)
             .saturating_add(foot)
     } else if req.slash_rows > 0 {
+        let cap = if req.question {
+            MAX_QUESTION_BODY_ROWS
+        } else {
+            MAX_BODY_ROWS
+        };
         2u16.saturating_add(req.card_header_rows)
-            .saturating_add(req.slash_rows.min(MAX_BODY_ROWS) as u16)
+            .saturating_add(req.slash_rows.min(cap) as u16)
             .saturating_add(req.card_footer_rows)
     } else {
         0
@@ -1814,6 +1839,7 @@ pub(super) struct CardPresentation {
     pub(super) selected: Option<usize>,
     pub(super) is_permission: bool,
     pub(super) rename_cursor_col: Option<u16>,
+    pub(super) body_cursor_pos: Option<(u16, u16)>,
     pub(super) search_query: Option<String>,
     pub(super) scrollbar: Option<(usize, usize)>,
 }
@@ -2085,6 +2111,7 @@ mod tests {
             permission_body_lines: 0,
             permission_footer_lines: 1,
             reserve_permission_body: false,
+            question: false,
             slash_rows: 0,
             completion: false,
             card_header_rows: 0,

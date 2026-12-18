@@ -509,16 +509,35 @@ async fn sdk_plan_fork_replay_and_next_turn_keep_branch_entity_identity() {
     let storage = chat::SessionStorageLayout {
         root: home.path().into(),
     };
-    let factory=Arc::new(ShellSessionFactory::new(storage.clone()).with_sampler_factory(|| {
-        let mut scripts=vec![];
-        for index in 0..6 {
-            let calls=if index%2==0 {vec![protocol::ToolCall{id:format!("plan-call-{index}"),name:"todo_write".into(),arguments:r#"{"merge":false,"todos":[{"id":"1","content":"stable plan","status":"pending"}]}"#.into()}]} else {vec![]};
-            let mut response=protocol::ConversationResponse::assistant("plan answer",calls);
-            if index%2==1 {response.stop_reason=Some(protocol::StopReason::Stop);}
-            scripts.push(sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed{request_id:String::new(),response}]));
-        }
-        sampler::scripted_handle(scripts).0
-    }));
+    let factory = Arc::new(
+        ShellSessionFactory::new(storage.clone()).with_sampler_factory(|| {
+            let mut scripts = vec![];
+            for index in 0..6 {
+                let calls = if index % 2 == 0 {
+                    vec![protocol::ToolCall {
+                        id: format!("plan-call-{index}"),
+                        name: "todo_write".into(),
+                        arguments:
+                            r#"{"todos":[{"id":"1","content":"stable plan","status":"pending"}]}"#
+                                .into(),
+                    }]
+                } else {
+                    vec![]
+                };
+                let mut response = protocol::ConversationResponse::assistant("plan answer", calls);
+                if index % 2 == 1 {
+                    response.stop_reason = Some(protocol::StopReason::Stop);
+                }
+                scripts.push(sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response,
+                    },
+                ]));
+            }
+            sampler::scripted_handle(scripts).0
+        }),
+    );
     let mut rig =
         AcpTestRig::start_with_factory(ProtocolFlavor::V2, ServerLimits::default(), factory, home)
             .await;

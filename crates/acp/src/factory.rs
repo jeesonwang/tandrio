@@ -873,7 +873,7 @@ mod tests {
                                         vec![protocol::ToolCall {
                                             id: format!("list-{i}"),
                                             name: "list_dir".into(),
-                                            arguments: r#"{"target_directory":"."}"#.into(),
+                                            arguments: r#"{"file_path":"."}"#.into(),
                                         }],
                                     ),
                                 },

@@ -1567,14 +1567,14 @@ fn emits_tool_done_when_next_tool_index_starts_and_on_finish_reason() {
         "gpt-4o",
     ));
     let d0 = acc.apply_chunk(&serde_json::json!({
-        "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{\"target_file\":\"a\"}"}}]}}]
+        "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{\"file_path\":\"a\"}"}}]}}]
     }));
     assert!(d0
         .iter()
         .all(|d| !matches!(d, sampler::Delta::ToolDone { .. })));
 
     let d1 = acc.apply_chunk(&serde_json::json!({
-        "choices": [{"delta": {"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "read_file", "arguments": "{\"target_file\":\"b\"}"}}]}}]
+        "choices": [{"delta": {"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "read_file", "arguments": "{\"file_path\":\"b\"}"}}]}}]
     }));
     assert!(d1
         .iter()

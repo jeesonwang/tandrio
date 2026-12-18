@@ -1,27 +1,26 @@
-//! Ordinary questions. The model cannot choose the sensitivity class.
+//! Ordinary structured questions. The model cannot choose the sensitivity class.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::interaction::{
-    with_pattern_scope, FormSchema, InteractionError, InteractionHandle, NativeInteraction,
-    Sensitivity, UserAnswer, UserQuestion,
+    format_questions_fallback, InteractionError, InteractionHandle, NativeInteraction,
+    QuestionAnswer, QuestionItem, Sensitivity, UserAnswer, UserQuestion, MAX_ASK_USER_HEADER_CHARS,
+    MAX_ASK_USER_OPTIONS, MAX_ASK_USER_QUESTIONS, MAX_ASK_USER_QUESTION_CHARS,
+    MIN_ASK_USER_OPTIONS,
 };
 use crate::tool::{Tool, ToolContext, ToolControl, ToolRunResult};
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AskUserArgs {
-    /// Question shown to the user. This does not set a safety class.
-    pub question: String,
-    #[serde(default)]
-    #[schemars(
-        description = "Optional flat form JSON Schema: object with allowed top-level keys [type, properties, required, title, description, _meta]; type must be 'object'; properties entries support types [boolean, string, number, integer, array] (optional title, description, default, _meta, enum/oneOf/minLength/maxLength/pattern/format on string, minimum/maximum on numbers, items/minItems/maxItems on array). Omit for free-text questions. Never request secrets."
-    )]
-    pub schema: Option<Value>,
+    /// 1 to 4 questions to ask the user.
+    pub questions: Vec<QuestionItem>,
 }
 
 pub struct AskUserTool {
@@ -38,10 +37,14 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &'static str {
-        "Ask the user an ordinary question and wait until a later prompt continues the turn.\n\n\
-         When this returns 'Waiting for the user.', end the turn and wait for the user's answer in a later prompt; do not retry ask_user or invent an answer.\n\n\
-         Do not use this for API keys, tokens, passwords, or other secrets. \
-         Host detection is limited and cannot recognize every secret request."
+        "Ask only when only the user can decide and the answer changes the approach. \
+         Do not ask what you can check in files or reasonably assume. \
+         Provide 1-4 questions (question <= 500 chars, header <= 32 chars) with 2-4 concise options each; \
+         put any recommended option first with '(Recommended)', and the UI automatically adds a free-text Other option. \
+         Never use for permission requests, retrying denied actions, API keys, tokens, passwords or other secrets. \
+         On 'Waiting for the user.', end the turn and await their answer. \
+         On 'cancelled', do not assume an answer and do not immediately re-ask the same question. \
+         Do not invent an answer and do not retry ask_user."
     }
 
     fn should_defer(&self) -> bool {
@@ -49,17 +52,24 @@ impl Tool for AskUserTool {
     }
 
     fn search_hint(&self) -> &'static str {
-        "ask user question prompt confirm input form"
+        "ask user question choice decision confirm"
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        if let Err(reason) = validate_questions(&args.questions) {
+            return ToolRunResult::from_outcome(
+                protocol::InvocationOutcome::Failed,
+                reason,
+                reason,
+            );
+        }
         let interaction = self
             .interaction
             .lock()
             .expect("ask_user interaction")
             .clone()
             .unwrap_or_else(|| Arc::new(NativeInteraction) as Arc<dyn InteractionHandle>);
-        if question_may_request_secret(&args.question) {
+        if questions_may_request_secret(&args.questions) {
             return secret_question(
                 &interaction,
                 ctx,
@@ -67,60 +77,33 @@ impl Tool for AskUserTool {
             )
             .await;
         }
-        if args.schema.as_ref().is_some_and(schema_is_secret) {
-            return secret_question(&interaction, ctx, &args.question).await;
-        }
-        let Some(raw) = args.schema else {
-            return waiting(&args.question);
-        };
-        let session_id = ctx.execution_owner.session_id.clone();
-        let cancel = ctx.cancel.clone();
-        let schema_res = tokio::task::spawn_blocking(move || {
-            with_pattern_scope(&session_id, None, cancel, || FormSchema::new(raw))
-        })
-        .await;
-        let schema = match schema_res {
-            Ok(Ok(schema)) => schema,
-            Ok(Err(InteractionError::ExecutorUnavailable)) => {
-                return ToolRunResult::from_outcome(
-                    protocol::InvocationOutcome::Failed,
-                    "pattern executor unavailable",
-                    "pattern executor unavailable",
-                );
-            }
-            Ok(Err(InteractionError::BudgetExceeded)) => {
-                return ToolRunResult::from_outcome(
-                    protocol::InvocationOutcome::Failed,
-                    "interaction budget exceeded",
-                    "interaction budget exceeded",
-                );
-            }
-            Ok(Err(InteractionError::Cancelled)) => {
-                return ToolRunResult::from_outcome(
-                    protocol::InvocationOutcome::Cancelled,
-                    "interaction cancelled",
-                    "interaction cancelled",
-                );
-            }
-            Ok(Err(_)) | Err(_) => {
-                return ToolRunResult::from_outcome(
-                    protocol::InvocationOutcome::Failed,
-                    "invalid interaction schema",
-                    "invalid interaction schema",
-                );
-            }
-        };
-        let question = UserQuestion::Form {
-            message: args.question.clone(),
-            schema,
+        let fallback = format_questions_fallback(&args.questions);
+        let question = UserQuestion::Questions {
+            questions: args.questions,
             sensitivity: Sensitivity::Ordinary,
         };
-        match interaction.ask(question, ctx.cancel.clone()).await {
-            Ok(UserAnswer::NeedsFollowUp { message }) if message == args.question => {
-                waiting(&args.question)
-            }
-            Ok(UserAnswer::Accept(value)) => {
-                ToolRunResult::new(true, value.to_string(), "user answered the form")
+        match interaction.ask(question.clone(), ctx.cancel.clone()).await {
+            Ok(UserAnswer::NeedsFollowUp { message }) if message == fallback => waiting(&fallback),
+            Ok(UserAnswer::Questions(answers)) => {
+                let candidate = UserAnswer::Questions(answers.clone());
+                if question.validate_answer(&candidate).is_err() {
+                    return ToolRunResult::from_outcome(
+                        protocol::InvocationOutcome::Failed,
+                        "invalid interaction answer",
+                        "invalid interaction answer",
+                    );
+                }
+                let UserQuestion::Questions { questions, .. } = &question else {
+                    unreachable!("constructed Questions above");
+                };
+                match encode_question_answers(questions, &answers) {
+                    Ok(payload) => ToolRunResult::new(
+                        true,
+                        payload,
+                        format!("user answered {} question(s)", answers.len()),
+                    ),
+                    Err(reason) => ToolRunResult::new(false, reason, reason),
+                }
             }
             Ok(UserAnswer::Decline) => ToolRunResult::from_outcome(
                 protocol::InvocationOutcome::Denied,
@@ -134,7 +117,7 @@ impl Tool for AskUserTool {
                     "cancelled",
                 )
             }
-            Ok(UserAnswer::UrlAccepted { .. }) => rejected(),
+            Ok(UserAnswer::Accept(_) | UserAnswer::UrlAccepted { .. }) => rejected(),
             Ok(UserAnswer::NeedsFollowUp { .. }) | Err(InteractionError::InvalidAnswer) => {
                 ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Failed,
@@ -151,6 +134,104 @@ impl Tool for AskUserTool {
             ),
         }
     }
+}
+
+fn validate_questions(questions: &[QuestionItem]) -> Result<(), &'static str> {
+    if questions.is_empty() || questions.len() > MAX_ASK_USER_QUESTIONS {
+        return Err("questions must contain 1 to 4 items");
+    }
+    for item in questions {
+        let trimmed_question = item.question.trim();
+        if trimmed_question.is_empty() {
+            return Err("question text must not be empty");
+        }
+        if trimmed_question.chars().count() > MAX_ASK_USER_QUESTION_CHARS {
+            return Err("question text must be at most 500 characters");
+        }
+        let trimmed_header = item.header.trim();
+        if trimmed_header.is_empty() {
+            return Err("question header must not be empty");
+        }
+        if trimmed_header.chars().count() > MAX_ASK_USER_HEADER_CHARS {
+            return Err("question header must be at most 32 characters");
+        }
+        if item.options.len() < MIN_ASK_USER_OPTIONS || item.options.len() > MAX_ASK_USER_OPTIONS {
+            return Err("each question must provide 2 to 4 options");
+        }
+        let mut seen = HashSet::new();
+        for option in &item.options {
+            let label = option.label.trim();
+            if label.is_empty() || option.description.trim().is_empty() {
+                return Err("each option must have a non-empty label and description");
+            }
+            if !seen.insert(label) {
+                return Err("option labels within a question must be unique");
+            }
+        }
+    }
+    // The answer repeats the header, question and selected labels. Leave
+    // enough room for an ordinary selection before showing the card.
+    if serde_json::to_vec(questions).map_or(true, |body| body.len() > crate::MAX_DISPLAY_BYTES) {
+        return Err("Questions too long. Shorten the questions and options.");
+    }
+    Ok(())
+}
+
+/// Check the exact wire representation, including escaping and all questions,
+/// before a UI discards its draft or the shell truncates a successful result.
+pub fn encode_question_answers(
+    questions: &[QuestionItem],
+    answers: &[QuestionAnswer],
+) -> Result<String, &'static str> {
+    const TOO_LONG: &str =
+        "Answer too long. Shorten the custom text to fit 16 KiB including questions.";
+    if answers.iter().any(|a| {
+        a.other
+            .as_ref()
+            .is_some_and(|s| s.len() > crate::MAX_DISPLAY_BYTES)
+    }) {
+        return Err(TOO_LONG);
+    }
+    let items: Vec<Value> = questions
+        .iter()
+        .zip(answers.iter())
+        .map(|(q, a)| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("header".into(), json!(q.header));
+            obj.insert("question".into(), json!(q.question));
+            obj.insert("selected".into(), json!(a.selected));
+            if let Some(other) = &a.other {
+                obj.insert("other".into(), json!(other));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let encoded = json!({ "answers": items }).to_string();
+    if encoded.len() > crate::MAX_DISPLAY_BYTES {
+        return Err(TOO_LONG);
+    }
+    Ok(encoded)
+}
+
+/// Detect common requests for secret values across all fields of structured questions.
+pub fn questions_may_request_secret(questions: &[QuestionItem]) -> bool {
+    questions.iter().any(|item| {
+        question_may_request_secret(&item.question)
+            || contains_verification_code(&item.question)
+            || text_requests_or_names_secret(&item.header)
+            || item.options.iter().any(|option| {
+                question_may_request_secret(&option.label)
+                    || contains_verification_code(&option.label)
+                    || question_may_request_secret(&option.description)
+                    || contains_verification_code(&option.description)
+            })
+    })
+}
+
+fn text_requests_or_names_secret(text: &str) -> bool {
+    question_may_request_secret(text)
+        || contains_verification_code(text)
+        || (text.split_whitespace().take(4).count() <= 3 && contains_secret_subject(text))
 }
 
 /// Detect common requests for secret values before displaying model-supplied text.
@@ -294,7 +375,7 @@ fn contains_ascii_case_insensitive(text: &str, fragment: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(fragment.as_bytes()))
 }
 
-fn contains_secret_subject(text: &str) -> bool {
+pub(crate) fn contains_secret_subject(text: &str) -> bool {
     let words = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty());
@@ -331,7 +412,7 @@ fn contains_secret_subject(text: &str) -> bool {
             .any(|term| text.contains(term))
 }
 
-fn contains_verification_code(text: &str) -> bool {
+pub(crate) fn contains_verification_code(text: &str) -> bool {
     [
         "one-time code",
         "one time code",
@@ -397,7 +478,9 @@ async fn secret_question(
             "cancelled",
             "cancelled",
         ),
-        Ok(UserAnswer::NeedsFollowUp { .. }) | Ok(UserAnswer::Accept(_)) => rejected(),
+        Ok(UserAnswer::NeedsFollowUp { .. } | UserAnswer::Accept(_) | UserAnswer::Questions(_)) => {
+            rejected()
+        }
         Err(InteractionError::InvalidParams)
         | Err(InteractionError::SecureInteractionUnavailable)
         | Err(InteractionError::UnsupportedMode) => rejected(),
@@ -409,753 +492,274 @@ async fn secret_question(
     }
 }
 
-/// Check field names and user-visible labels before a form can be sent.
-pub fn schema_is_secret(schema: &Value) -> bool {
-    let label_is_secret = |value: &Value, token_count: bool| {
-        ["title", "description"]
-            .iter()
-            .filter_map(|key| value.get(key).and_then(Value::as_str))
-            .any(|text| {
-                let token_count_label = token_count
-                    && [
-                        "max token",
-                        "max tokens",
-                        "maximum token",
-                        "maximum tokens",
-                        "token limit",
-                        "maximum token count",
-                    ]
-                    .iter()
-                    .any(|label| text.trim().eq_ignore_ascii_case(label));
-                question_may_request_secret(text)
-                    || contains_verification_code(text)
-                    || (!token_count_label
-                        && text.split_whitespace().take(4).count() <= 3
-                        && contains_secret_subject(text))
-            })
-    };
-    label_is_secret(schema, false)
-        || schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .is_some_and(|properties| {
-                properties.iter().any(|(name, property)| {
-                    secret_name(name)
-                        || (token_suffix(name) && !valid_max_token_count(name, property))
-                        || label_is_secret(property, valid_max_token_count(name, property))
-                        || property
-                            .get("oneOf")
-                            .and_then(Value::as_array)
-                            .is_some_and(|choices| {
-                                choices.iter().any(|choice| label_is_secret(choice, false))
-                            })
-                        || property
-                            .pointer("/items/anyOf")
-                            .and_then(Value::as_array)
-                            .is_some_and(|choices| {
-                                choices.iter().any(|choice| label_is_secret(choice, false))
-                            })
-                })
-            })
-}
-
-fn token_suffix(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with("_token") || name.ends_with("Token")
-}
-
-fn valid_max_token_count(name: &str, property: &Value) -> bool {
-    (name.eq_ignore_ascii_case("max_token") || name == "maxToken")
-        && matches!(
-            property.get("type").and_then(Value::as_str),
-            Some("integer" | "number")
-        )
-        && FormSchema::new(serde_json::json!({
-            "type": "object", "properties": {"value": property}
-        }))
-        .is_ok()
-}
-
-fn secret_name(name: &str) -> bool {
-    let name = name
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .flat_map(|ch| ch.to_lowercase())
-        .collect::<String>();
-    matches!(
-        name.as_str(),
-        "apikey"
-            | "token"
-            | "password"
-            | "secret"
-            | "credential"
-            | "accesstoken"
-            | "refreshtoken"
-            | "authorization"
-            | "otp"
-            | "totp"
-            | "onetimecode"
-            | "verificationcode"
-            | "authenticatorcode"
-            | "twofactorcode"
-    ) || name.contains("password")
-        || name.contains("secret")
-        || name.contains("apikey")
-}
-
 #[cfg(test)]
-mod secret_token_field_tests {
+mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::interaction::QuestionOption;
     use tokio_util::sync::CancellationToken;
 
-    #[derive(Default)]
-    struct NoSecureEntry {
-        forms: Mutex<usize>,
-        secret_requests: Mutex<usize>,
-    }
-
-    #[async_trait]
-    impl InteractionHandle for NoSecureEntry {
-        async fn ask(
-            &self,
-            question: UserQuestion,
-            _: CancellationToken,
-        ) -> Result<UserAnswer, InteractionError> {
-            match question {
-                UserQuestion::Form { .. } => {
-                    *self.forms.lock().unwrap() += 1;
-                    Ok(UserAnswer::Decline)
-                }
-                UserQuestion::Url {
-                    sensitivity: Sensitivity::Secret,
-                    ..
-                } => {
-                    *self.secret_requests.lock().unwrap() += 1;
-                    Err(InteractionError::SecureInteractionUnavailable)
-                }
-                _ => panic!("unexpected interaction mode"),
-            }
+    fn option(label: &str, description: &str) -> QuestionOption {
+        QuestionOption {
+            label: label.into(),
+            description: description.into(),
         }
     }
 
-    fn schema(field: &str, field_type: &str) -> Value {
-        json!({"type": "object", "properties": {(field): {"type": field_type}}})
+    fn item(header: &str, question: &str, multi_select: bool) -> QuestionItem {
+        QuestionItem {
+            question: question.into(),
+            header: header.into(),
+            options: vec![
+                option("Alpha", "First approach"),
+                option("Beta", "Second approach"),
+            ],
+            multi_select,
+        }
     }
 
-    async fn rejects_without_form(field: &str) {
-        let handle = Arc::new(NoSecureEntry::default());
+    #[test]
+    fn legacy_question_and_schema_arguments_are_rejected() {
+        for legacy in [
+            json!({"question": "Which region?"}),
+            json!({"question": "Choose", "schema": {"type": "object", "properties": {}}}),
+            json!({"questions": [item("Env", "Which env?", false)], "extra": true}),
+        ] {
+            assert!(
+                serde_json::from_value::<AskUserArgs>(legacy).is_err(),
+                "legacy or extra fields must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_rejects_out_of_bounds_and_invalid_questions() {
         let tool = AskUserTool {
-            interaction: Arc::new(Mutex::new(Some(handle.clone()))),
+            interaction: Arc::new(Mutex::new(None)),
         };
         let ctx = ToolContext::new("/".into(), CancellationToken::new());
-        let result = tool
-            .run(
-                &ctx,
-                AskUserArgs {
-                    question: "Enter credential".into(),
-                    schema: Some(schema(field, "string")),
-                },
-            )
-            .await;
-        assert!(matches!(
-            result.control,
-            Some(ToolControl::Rejected { code: -32602, .. })
-        ));
-        assert_eq!(
-            *handle.forms.lock().unwrap(),
-            0,
-            "ordinary form must not be sent"
-        );
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn github_token_without_secure_entry_rejects_without_form() {
-        rejects_without_form("github_token").await;
-    }
-
-    #[tokio::test]
-    async fn api_key_without_secure_entry_still_rejects_without_form() {
-        rejects_without_form("apiKey").await;
-    }
-
-    #[tokio::test]
-    async fn ordinary_fields_still_reach_form() {
-        let handle = Arc::new(NoSecureEntry::default());
-        let tool = AskUserTool {
-            interaction: Arc::new(Mutex::new(Some(handle.clone()))),
-        };
-        let ctx = ToolContext::new("/".into(), CancellationToken::new());
-        let result = tool
-            .run(
-                &ctx,
-                AskUserArgs {
-                    question: "Choose settings".into(),
-                    schema: Some(json!({"type": "object", "properties": {
-                        "color": {"type": "string"}, "max_tokens": {"type": "integer"}
-                    }})),
-                },
-            )
-            .await;
-        assert_eq!(result.outcome, protocol::InvocationOutcome::Denied);
-        assert_eq!(*handle.forms.lock().unwrap(), 1);
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 0);
-    }
-
-    #[test]
-    fn token_field_classification_boundaries() {
-        for field in [
-            "github_token",
-            "GITHUB_TOKEN",
-            "apiKey",
-            "max_token",
-            "maxToken",
-        ] {
-            assert!(
-                schema_is_secret(&schema(field, "string")),
-                "expected secret: {field}"
-            );
-        }
-        for (field, field_type) in [
-            ("color", "string"),
-            ("max_tokens", "integer"),
-            ("max_token", "integer"),
-            ("maxToken", "integer"),
-            ("token_count", "integer"),
-            ("max_token_count", "integer"),
-            ("maxTokenCount", "integer"),
-        ] {
-            assert!(
-                !schema_is_secret(&schema(field, field_type)),
-                "expected ordinary: {field}"
-            );
-        }
-    }
-
-    #[test]
-    fn token_field_unknown_or_malformed_types_are_secret() {
-        for property in [
-            json!({}),
-            json!({"type": null}),
-            json!({"type": ["string", "null"]}),
-            json!({"type": "integer", "minimum": "invalid"}),
-            json!({"type": "integer"}),
-        ] {
-            assert!(
-                schema_is_secret(&json!({"type": "object", "properties": {
-                    "github_token": property
-                }})),
-                "credential-like field must not become an ordinary form"
-            );
-        }
-        assert!(
-            schema_is_secret(&json!({"type": "object", "properties": {
-                "max_token": {"type": "integer", "minimum": "invalid"}
-            }})),
-            "malformed numeric count must not be exempted"
-        );
-    }
-
-    #[test]
-    fn valid_numeric_token_counts_remain_ordinary() {
-        for field in ["max_token", "maxToken"] {
-            for kind in ["integer", "number"] {
-                assert!(
-                    !schema_is_secret(&schema(field, kind)),
-                    "ordinary count: {field}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn numeric_token_count_with_label_stays_ordinary() {
-        for title in ["Max token", "Token limit", "Maximum token count"] {
-            assert!(!schema_is_secret(&json!({"type":"object","properties":{
-                "max_token":{"type":"integer","title":title}
-            }})));
-        }
-    }
-
-    #[test]
-    fn choice_labels_cannot_request_secrets() {
-        for property in [
-            json!({"type":"string","oneOf":[{"const":"a","title":"Password"}]}),
-            json!({"type":"array","items":{"anyOf":[{"const":"a","title":"API key"}]}}),
-        ] {
-            assert!(schema_is_secret(
-                &json!({"type":"object","properties":{"value":property}})
-            ));
-        }
-    }
-
-    #[test]
-    fn numeric_token_count_cannot_hide_a_secret_request_in_its_description() {
-        for label in ["Please enter your password", "Password", "API key"] {
-            assert!(schema_is_secret(&json!({"type":"object","properties":{
-                "max_token":{"type":"integer","description":label}
-            }})));
-        }
-    }
-
-    #[test]
-    fn ambiguous_numeric_token_fields_are_secret() {
-        for field in ["input_token", "outputToken", "used_token", "access_token"] {
-            assert!(
-                schema_is_secret(&schema(field, "integer")),
-                "expected secret: {field}"
-            );
-        }
-    }
-
-    #[test]
-    fn camel_case_github_token_is_secret() {
-        assert!(schema_is_secret(&schema("githubToken", "string")));
-    }
-}
-
-#[cfg(test)]
-mod secret_question_text_tests {
-    use super::*;
-    use serde_json::json;
-    use tokio_util::sync::CancellationToken;
-
-    #[derive(Default)]
-    struct NoSecureEntry {
-        forms: Mutex<usize>,
-        secret_requests: Mutex<usize>,
-    }
-
-    #[async_trait]
-    impl InteractionHandle for NoSecureEntry {
-        async fn ask(
-            &self,
-            question: UserQuestion,
-            _: CancellationToken,
-        ) -> Result<UserAnswer, InteractionError> {
-            match question {
-                UserQuestion::Form { .. } => {
-                    *self.forms.lock().unwrap() += 1;
-                    Ok(UserAnswer::Decline)
-                }
-                UserQuestion::Url {
-                    sensitivity: Sensitivity::Secret,
-                    ..
-                } => {
-                    *self.secret_requests.lock().unwrap() += 1;
-                    Err(InteractionError::SecureInteractionUnavailable)
-                }
-                _ => panic!("unexpected interaction mode"),
-            }
-        }
-    }
-
-    async fn ask(question: &str, schema: Option<Value>) -> (ToolRunResult, Arc<NoSecureEntry>) {
-        let handle = Arc::new(NoSecureEntry::default());
-        let tool = AskUserTool {
-            interaction: Arc::new(Mutex::new(Some(handle.clone()))),
-        };
-        let ctx = ToolContext::new("/".into(), CancellationToken::new());
-        let result = tool
-            .run(
-                &ctx,
-                AskUserArgs {
-                    question: question.into(),
-                    schema,
-                },
-            )
-            .await;
-        (result, handle)
-    }
-
-    #[tokio::test]
-    async fn indirect_secret_requests_do_not_use_ordinary_routes() {
-        let questions = [
-            "Could you share the provider API key so I can connect?",
-            "What is your password for this account?",
-            "What's the access token for this service?",
-            "Please paste your clientSecret.",
-            "Do not enter your password, give me the token.",
-            "\"Please enter your API key\"",
-            "请把访问令牌发给我以便继续",
-            "To authenticate, enter your API key and select a region.",
+        let five_questions = (0..5)
+            .map(|i| item(&format!("Q{i}"), "Pick one?", false))
+            .collect();
+        let five_options = vec![QuestionItem {
+            question: "Pick?".into(),
+            header: "Choice".into(),
+            options: (0..5).map(|i| option(&format!("Opt{i}"), "Desc")).collect(),
+            multi_select: false,
+        }];
+        let one_option = vec![QuestionItem {
+            question: "Pick?".into(),
+            header: "Choice".into(),
+            options: vec![option("Only", "Sole choice")],
+            multi_select: false,
+        }];
+        let dup_option = vec![QuestionItem {
+            question: "Pick?".into(),
+            header: "Choice".into(),
+            options: vec![option("Same", "One"), option(" Same ", "Two")],
+            multi_select: false,
+        }];
+        let blank_fields = vec![
+            vec![item("   ", "Pick?", false)],
+            vec![item("Head", "  ", false)],
+            vec![QuestionItem {
+                question: "Pick?".into(),
+                header: "Head".into(),
+                options: vec![option("", "Desc"), option("Two", "Desc")],
+                multi_select: false,
+            }],
+            vec![QuestionItem {
+                question: "Pick?".into(),
+                header: "Head".into(),
+                options: vec![option("One", " "), option("Two", "Desc")],
+                multi_select: false,
+            }],
         ];
-        for question in questions {
-            for schema in [
-                None,
-                Some(json!({"type": "object", "properties": {
-                    "value": {"type": "string"}
-                }})),
-            ] {
-                let (result, handle) = ask(question, schema).await;
-                assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-                assert_eq!(*handle.forms.lock().unwrap(), 0);
-                assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-            }
+        let long_header = vec![item(&"H".repeat(33), "Pick?", false)];
+        let long_question = vec![item("Choice", &"Q".repeat(501), false)];
+        for questions in [
+            vec![],
+            five_questions,
+            five_options,
+            one_option,
+            dup_option,
+            long_header,
+            long_question,
+        ]
+        .into_iter()
+        .chain(blank_fields)
+        {
+            let res = tool.run(&ctx, AskUserArgs { questions }).await;
+            assert_eq!(res.outcome, protocol::InvocationOutcome::Failed);
+            assert!(res.control.is_none());
         }
+        assert!(tool.description().contains("On 'cancelled', do not assume"));
     }
 
     #[tokio::test]
-    async fn requests_for_a_secret_remain_blocked_in_chat_and_forms() {
-        for question in [
-            "Could I have your API key?",
-            "Could I have the API key?",
-            "能否给我你的密码？",
-            "Please provide an explanation of how your password is spelled.",
-            "Could you provide an example of how to spell your password?",
-            "Do not reveal your password. What are its characters?",
-        ] {
-            for schema in [
-                None,
-                Some(json!({"type": "object", "properties": {
-                    "value": {"type": "string"}
-                }})),
-            ] {
-                let (result, handle) = ask(question, schema).await;
-                assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-                assert_eq!(*handle.forms.lock().unwrap(), 0);
-                assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn authenticator_codes_do_not_use_chat_or_ordinary_forms() {
-        for question in [
-            "What is the code from your authenticator app?",
-            "Please enter your one-time code",
-            "请输入你的验证码",
-            "我的验证码是什么？",
-            "你的验证码多少？",
-        ] {
-            for schema in [
-                None,
-                Some(json!({"type":"object","properties":{
-                    "value":{"type":"string"}
-                }})),
-            ] {
-                let (result, handle) = ask(question, schema).await;
-                assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-                assert_eq!(*handle.forms.lock().unwrap(), 0);
-                assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-            }
-        }
-        let schema = json!({"type":"object","properties":{
-            "code":{"type":"string","title":"One-time code"}
-        }});
-        let (result, handle) = ask("Provide the requested details", Some(schema)).await;
-        assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-        assert_eq!(*handle.forms.lock().unwrap(), 0);
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-
-        let (result, handle) = ask(
-            "What is your postal code?",
-            Some(json!({"type":"object","properties":{
-                "code":{"type":"string","title":"Postal code"}
-            }})),
-        )
-        .await;
-        assert_eq!(result.outcome, protocol::InvocationOutcome::Denied);
-        assert_eq!(*handle.forms.lock().unwrap(), 1);
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn verification_fields_and_labels_do_not_enter_ordinary_forms() {
-        for field in ["otp", "one_time_code", "verification_code"] {
-            let schema = json!({"type":"object","properties":{
-                (field):{"type":"string"}
-            }});
-            let (result, handle) = ask("Provide the requested details", Some(schema)).await;
-            assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-            assert_eq!(*handle.forms.lock().unwrap(), 0);
-            assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-        }
-        let schema = json!({"type":"object","properties":{
-            "code":{"type":"string","title":"Your one-time verification code"}
-        }});
-        let (result, handle) = ask("Provide the requested details", Some(schema)).await;
-        assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-        assert_eq!(*handle.forms.lock().unwrap(), 0);
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn explanation_about_authenticator_remains_an_ordinary_question() {
-        let (result, handle) = ask(
-            "Please provide an explanation of how an authenticator works.",
-            None,
-        )
-        .await;
+    async fn native_interaction_returns_waiting_user_with_formatted_questions() {
+        let tool = AskUserTool {
+            interaction: Arc::new(Mutex::new(None)),
+        };
+        let ctx = ToolContext::new("/".into(), CancellationToken::new());
+        let questions = vec![item("Database", "Which database should we target?", false)];
+        let expected = format_questions_fallback(&questions);
+        let result = tool.run(&ctx, AskUserArgs { questions }).await;
         assert!(matches!(
             result.control,
-            Some(ToolControl::WaitingUser { .. })
+            Some(ToolControl::WaitingUser { ref message, .. }) if message == &expected
         ));
-        assert_eq!(*handle.forms.lock().unwrap(), 0);
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 0);
     }
 
-    #[tokio::test]
-    async fn generic_field_labeled_secret_does_not_use_an_ordinary_form() {
-        for schema in [
-            json!({"type":"object","properties":{
-                "value":{"type":"string","title":"API key"}
-            }}),
-            json!({"type":"object","properties":{
-                "value":{"type":"string","description":"Paste your password here"}
-            }}),
-            json!({"type":"object","description":"Please provide your access token",
-                "properties":{"value":{"type":"string"}}}),
-        ] {
-            let (result, handle) = ask("Provide the requested details", Some(schema)).await;
-            assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-            assert_eq!(*handle.forms.lock().unwrap(), 0);
-            assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
+    struct CannedHandle(Result<UserAnswer, InteractionError>);
+
+    #[async_trait]
+    impl InteractionHandle for CannedHandle {
+        async fn ask(
+            &self,
+            question: UserQuestion,
+            _: CancellationToken,
+        ) -> Result<UserAnswer, InteractionError> {
+            assert!(matches!(
+                question,
+                UserQuestion::Questions {
+                    sensitivity: Sensitivity::Ordinary,
+                    ..
+                }
+            ));
+            self.0.clone()
         }
     }
 
     #[tokio::test]
-    async fn explicit_api_key_request_without_schema_does_not_wait_for_chat() {
-        let (result, handle) = ask("Please enter your API key", None).await;
-        assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
-        assert!(
-            !matches!(result.control, Some(ToolControl::WaitingUser { .. })),
-            "TASK_8BH_CHAT_FALLBACK"
+    async fn oversized_answers_fail_before_shell_output_truncation() {
+        let ctx = ToolContext::new("/".into(), CancellationToken::new());
+        for text in ["x".repeat(20_000), "\"".repeat(9_000)] {
+            let handle = Arc::new(CannedHandle(Ok(UserAnswer::Questions(vec![
+                QuestionAnswer {
+                    selected: Vec::new(),
+                    other: Some(text),
+                },
+            ]))));
+            let tool = AskUserTool {
+                interaction: Arc::new(Mutex::new(Some(handle))),
+            };
+            let result = tool
+                .run(
+                    &ctx,
+                    AskUserArgs {
+                        questions: vec![item("Details", "Notes?", false)],
+                    },
+                )
+                .await;
+            assert!(!result.ok);
+            assert!(result.prompt_text.contains("too long"));
+            assert!(result.prompt_text.len() < 256);
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_answers_return_structured_json_and_revalidate() {
+        let handle = Arc::new(CannedHandle(Ok(UserAnswer::Questions(vec![
+            QuestionAnswer {
+                selected: vec!["Alpha".into()],
+                other: None,
+            },
+            QuestionAnswer {
+                selected: vec!["Alpha".into(), "Beta".into()],
+                other: Some("Gamma".into()),
+            },
+        ]))));
+        let tool = AskUserTool {
+            interaction: Arc::new(Mutex::new(Some(handle))),
+        };
+        let ctx = ToolContext::new("/".into(), CancellationToken::new());
+        let result = tool
+            .run(
+                &ctx,
+                AskUserArgs {
+                    questions: vec![
+                        item("Primary", "Choose primary mode", false),
+                        item("Extras", "Choose extra plugins", true),
+                    ],
+                },
+            )
+            .await;
+        assert!(result.ok);
+        assert_eq!(result.summary, "user answered 2 question(s)");
+        let parsed: Value = serde_json::from_str(&result.prompt_text).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "answers": [
+                    {
+                        "header": "Primary",
+                        "question": "Choose primary mode",
+                        "selected": ["Alpha"]
+                    },
+                    {
+                        "header": "Extras",
+                        "question": "Choose extra plugins",
+                        "selected": ["Alpha", "Beta"],
+                        "other": "Gamma"
+                    }
+                ]
+            })
         );
-        assert_eq!(*handle.forms.lock().unwrap(), 0);
-    }
 
-    #[tokio::test]
-    async fn explicit_api_key_request_with_generic_field_does_not_send_form() {
-        let (result, handle) = ask(
-            "Please enter your API key",
-            Some(json!({"type": "object", "properties": {"value": {"type": "string"}}})),
-        )
-        .await;
-        assert!(*handle.forms.lock().unwrap() == 0, "TASK_8BH_FORM_SENT");
-        assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
-        assert!(!matches!(
-            result.control,
-            Some(ToolControl::WaitingUser { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn ordinary_question_about_api_key_variable_still_waits() {
-        let question = "Which environment variable should hold the API key?";
-        let (result, handle) = ask(question, None).await;
-        assert!(matches!(
-            result.control,
-            Some(ToolControl::WaitingUser { ref message, .. }) if message == question
-        ));
-        assert_eq!(*handle.forms.lock().unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn example_requests_remain_ordinary_but_cannot_hide_secret_requests() {
-        let question = "Could you provide an example of how to rotate a password?";
-        let (result, handle) = ask(question, None).await;
-        assert!(matches!(
-            result.control,
-            Some(ToolControl::WaitingUser { ref message, .. }) if message == question
-        ));
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 0);
-
-        let (result, handle) = ask(
-            "Provide an example of how to rotate a password and send me your token",
-            None,
-        )
-        .await;
-        assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn supported_explicit_requests_fail_without_secure_entry_in_both_modes() {
-        for question in [
-            "  PLEASE\tENTER   YOUR API KEY!  ",
-            "Please provide the password.",
-            "Please paste your access token?",
-            "请输入您的 API 密钥！",
-            "请提供你的密码。",
-            "请粘贴访问令牌：",
-        ] {
-            for schema in [
-                None,
-                Some(json!({"type": "object", "properties": {
-                    "value": {"type": "string"}
-                }})),
-            ] {
-                let (result, handle) = ask(question, schema).await;
-                assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
-                assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-                assert_eq!(*handle.forms.lock().unwrap(), 0);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn explicit_requests_to_continue_do_not_reach_chat_or_form() {
-        for question in [
-            "Please enter your API key to continue",
-            "  PLEASE\tENTER  YOUR api KEY\nTO   CONTINUE!  ",
-            "Please provide the password to continue.",
-            "Please paste your access token to continue?",
-        ] {
-            for schema in [
-                None,
-                Some(json!({"type": "object", "properties": {
-                    "value": {"type": "string"}
-                }})),
-            ] {
-                let (result, handle) = ask(question, schema).await;
-                assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
-                assert!(matches!(result.control, Some(ToolControl::Rejected { .. })));
-                assert_eq!(*handle.forms.lock().unwrap(), 0);
-                assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn explicit_api_key_request_now_without_schema_does_not_wait_for_chat() {
-        for question in [
-            "Please enter your API key now",
-            "  PLEASE\tENTER  YOUR api KEY\nNOW!  ",
-        ] {
-            let (result, handle) = ask(question, None).await;
-            assert!(
-                matches!(result.control, Some(ToolControl::Rejected { .. })),
-                "expected secure-entry rejection for {question:?}"
-            );
-            assert_eq!(*handle.forms.lock().unwrap(), 0);
-            assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn explicit_api_key_request_now_with_generic_schema_does_not_send_form() {
-        for question in [
-            "Please enter your API key now",
-            "  PLEASE\tENTER  YOUR api KEY\nNOW!  ",
-        ] {
-            let (result, handle) = ask(
-                question,
-                Some(json!({"type": "object", "properties": {
-                    "value": {"type": "string"}
-                }})),
+        let bad_handle = Arc::new(CannedHandle(Ok(UserAnswer::Questions(vec![
+            QuestionAnswer {
+                selected: vec!["Unknown".into()],
+                other: None,
+            },
+        ]))));
+        let bad_tool = AskUserTool {
+            interaction: Arc::new(Mutex::new(Some(bad_handle))),
+        };
+        let bad_res = bad_tool
+            .run(
+                &ctx,
+                AskUserArgs {
+                    questions: vec![item("Primary", "Choose primary mode", false)],
+                },
             )
             .await;
-            assert!(
-                matches!(result.control, Some(ToolControl::Rejected { .. })),
-                "expected secure-entry rejection for {question:?}"
-            );
-            assert_eq!(*handle.forms.lock().unwrap(), 0);
-            assert_eq!(*handle.secret_requests.lock().unwrap(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn explanations_and_negations_about_api_key_now_remain_ordinary() {
-        for question in [
-            "Which environment variable should hold the API key now?",
-            "How should I configure the API key now?",
-            "Do not enter your API key now",
-        ] {
-            let (result, handle) = ask(question, None).await;
-            assert!(matches!(
-                result.control,
-                Some(ToolControl::WaitingUser { ref message, .. }) if message == question
-            ));
-            assert_eq!(*handle.forms.lock().unwrap(), 0);
-            assert_eq!(*handle.secret_requests.lock().unwrap(), 0);
-
-            let (result, handle) = ask(
-                question,
-                Some(json!({"type": "object", "properties": {
-                    "value": {"type": "string"}
-                }})),
-            )
-            .await;
-            assert_eq!(result.outcome, protocol::InvocationOutcome::Denied);
-            assert_eq!(*handle.forms.lock().unwrap(), 1);
-            assert_eq!(*handle.secret_requests.lock().unwrap(), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn explanations_about_credentials_to_continue_remain_ordinary() {
-        for question in [
-            "Which environment variable should hold the API key to continue?",
-            "How should I configure the API key to continue?",
-            "Do not enter your API key to continue",
-        ] {
-            let (result, handle) = ask(question, None).await;
-            assert!(matches!(
-                result.control,
-                Some(ToolControl::WaitingUser { ref message, .. }) if message == question
-            ));
-            assert_eq!(*handle.forms.lock().unwrap(), 0);
-            assert_eq!(*handle.secret_requests.lock().unwrap(), 0);
-        }
-        let (result, handle) = ask(
-            "How should I configure the API key to continue?",
-            Some(json!({"type": "object", "properties": {"value": {"type": "string"}}})),
-        )
-        .await;
-        assert_eq!(result.outcome, protocol::InvocationOutcome::Denied);
-        assert_eq!(*handle.forms.lock().unwrap(), 1);
-        assert_eq!(*handle.secret_requests.lock().unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn explanatory_and_negated_questions_remain_ordinary() {
-        for question in [
-            "What is an API key?",
-            "How should I configure the API key?",
-            "Which environment variable should hold the API key?",
-            "Do not enter your API key",
-            "Which region should I use?",
-        ] {
-            let (result, handle) = ask(question, None).await;
-            assert!(matches!(
-                result.control,
-                Some(ToolControl::WaitingUser { ref message, .. }) if message == question
-            ));
-            assert_eq!(*handle.forms.lock().unwrap(), 0);
-        }
-        let (result, handle) = ask(
-            "How should I configure the API key?",
-            Some(json!({"type": "object", "properties": {"value": {"type": "string"}}})),
-        )
-        .await;
-        assert_eq!(result.outcome, protocol::InvocationOutcome::Denied);
-        assert_eq!(*handle.forms.lock().unwrap(), 1);
+        assert_eq!(bad_res.outcome, protocol::InvocationOutcome::Failed);
+        assert_eq!(bad_res.prompt_text, "invalid interaction answer");
     }
 
     #[derive(Default)]
-    struct SecureEntry {
-        requests: Mutex<usize>,
+    struct SecretRecorder {
+        ordinary: Mutex<usize>,
+        secret: Mutex<usize>,
+        consent: bool,
     }
 
     #[async_trait]
-    impl InteractionHandle for SecureEntry {
+    impl InteractionHandle for SecretRecorder {
         async fn ask(
             &self,
             question: UserQuestion,
             _: CancellationToken,
         ) -> Result<UserAnswer, InteractionError> {
             match question {
+                UserQuestion::Questions { .. } => {
+                    *self.ordinary.lock().unwrap() += 1;
+                    Ok(UserAnswer::Decline)
+                }
                 UserQuestion::Url {
                     message,
                     sensitivity: Sensitivity::Secret,
                     ..
                 } => {
                     assert_eq!(message, "Continue using the secure authentication page.");
-                    *self.requests.lock().unwrap() += 1;
-                    Ok(UserAnswer::UrlAccepted {
-                        elicitation_id: "private-consent-id".into(),
-                    })
+                    *self.secret.lock().unwrap() += 1;
+                    if self.consent {
+                        Ok(UserAnswer::UrlAccepted {
+                            elicitation_id: "private-consent-id".into(),
+                        })
+                    } else {
+                        Err(InteractionError::SecureInteractionUnavailable)
+                    }
                 }
                 _ => panic!("unexpected interaction mode"),
             }
@@ -1163,110 +767,77 @@ mod secret_question_text_tests {
     }
 
     #[tokio::test]
-    async fn explicit_request_secure_consent_does_not_return_credential_or_complete_auth() {
-        for schema in [
-            None,
-            Some(json!({"type": "object", "properties": {
-                "value": {"type": "string"}
-            }})),
-        ] {
-            let handle = Arc::new(SecureEntry::default());
+    async fn secret_requests_are_intercepted_across_question_header_and_options() {
+        let cases = [
+            vec![item("Auth", "Please enter your API key", false)],
+            vec![item("Auth", "请输入你的密码", false)],
+            vec![item("API key", "Choose an option", false)],
+            vec![QuestionItem {
+                question: "Provide credentials".into(),
+                header: "Details".into(),
+                options: vec![
+                    option("Paste your password here", "Direct entry"),
+                    option("Skip", "Continue without"),
+                ],
+                multi_select: false,
+            }],
+            vec![QuestionItem {
+                question: "Verification".into(),
+                header: "Code".into(),
+                options: vec![
+                    option("Code", "Please enter your verification code"),
+                    option("Skip", "Skip"),
+                ],
+                multi_select: false,
+            }],
+        ];
+        for questions in cases {
+            let handle = Arc::new(SecretRecorder::default());
             let tool = AskUserTool {
                 interaction: Arc::new(Mutex::new(Some(handle.clone()))),
             };
             let ctx = ToolContext::new("/".into(), CancellationToken::new());
-            let result = tool
-                .run(
-                    &ctx,
-                    AskUserArgs {
-                        question: "Please enter your API key".into(),
-                        schema,
-                    },
-                )
-                .await;
-            assert_eq!(*handle.requests.lock().unwrap(), 1);
-            assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
-            assert!(result.control.is_none());
-            assert!(result
-                .prompt_text
-                .contains("authentication is not complete"));
-            assert!(!result.prompt_text.contains("private-consent-id"));
-            assert!(!result.summary.contains("private-consent-id"));
+            let result = tool.run(&ctx, AskUserArgs { questions }).await;
+            assert!(matches!(
+                result.control,
+                Some(ToolControl::Rejected { code: -32602, .. })
+            ));
+            assert_eq!(*handle.ordinary.lock().unwrap(), 0);
+            assert_eq!(*handle.secret.lock().unwrap(), 1);
         }
-    }
 
-    #[tokio::test]
-    async fn request_to_continue_with_schema_uses_secure_consent() {
-        let handle = Arc::new(SecureEntry::default());
+        // Architectural question about auth method with "Password" label remains ordinary.
+        let handle = Arc::new(SecretRecorder::default());
         let tool = AskUserTool {
             interaction: Arc::new(Mutex::new(Some(handle.clone()))),
         };
         let ctx = ToolContext::new("/".into(), CancellationToken::new());
-        let question = "Please enter your API key to continue";
         let result = tool
             .run(
                 &ctx,
                 AskUserArgs {
-                    question: question.into(),
-                    schema: Some(json!({"type": "object", "properties": {
-                        "value": {"type": "string"}
-                    }})),
+                    questions: vec![QuestionItem {
+                        question: "Which authentication flow should we implement?".into(),
+                        header: "Auth flow".into(),
+                        options: vec![
+                            option("Password", "Username and password login"),
+                            option("OAuth", "External SSO provider"),
+                        ],
+                        multi_select: false,
+                    }],
                 },
             )
             .await;
-
-        assert_eq!(*handle.requests.lock().unwrap(), 1);
-        assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
-        assert!(result.control.is_none());
-        assert!(result
-            .prompt_text
-            .contains("authentication is not complete"));
-        assert!(!result.prompt_text.contains(question));
-        assert!(!result.prompt_text.contains("private-consent-id"));
-        assert!(!result.summary.contains("private-consent-id"));
-    }
-}
-
-#[cfg(test)]
-mod followup_integrity_tests {
-    use super::*;
-    use serde_json::json;
-    use tokio_util::sync::CancellationToken;
-
-    struct FollowUp {
-        original: &'static str,
-        reply: &'static str,
-        calls: Mutex<usize>,
+        assert_eq!(result.outcome, protocol::InvocationOutcome::Denied);
+        assert_eq!(*handle.ordinary.lock().unwrap(), 1);
+        assert_eq!(*handle.secret.lock().unwrap(), 0);
     }
 
-    #[async_trait]
-    impl InteractionHandle for FollowUp {
-        async fn ask(
-            &self,
-            question: UserQuestion,
-            _: CancellationToken,
-        ) -> Result<UserAnswer, InteractionError> {
-            let UserQuestion::Form {
-                message,
-                sensitivity: Sensitivity::Ordinary,
-                ..
-            } = question
-            else {
-                panic!("TASK_8BI_EXPECTED_ORDINARY_FORM");
-            };
-            assert!(message == self.original, "TASK_8BI_FORM_MESSAGE_CHANGED");
-            *self.calls.lock().unwrap() += 1;
-            Ok(UserAnswer::NeedsFollowUp {
-                message: self.reply.into(),
-            })
-        }
-    }
-
-    async fn ask(original: &'static str, reply: &'static str) -> ToolRunResult {
-        let handle = Arc::new(FollowUp {
-            original,
-            reply,
-            calls: Mutex::new(0),
+    #[tokio::test]
+    async fn secret_consent_does_not_leak_id_or_complete_auth() {
+        let handle = Arc::new(SecretRecorder {
+            consent: true,
+            ..Default::default()
         });
         let tool = AskUserTool {
             interaction: Arc::new(Mutex::new(Some(handle.clone()))),
@@ -1276,72 +847,58 @@ mod followup_integrity_tests {
             .run(
                 &ctx,
                 AskUserArgs {
-                    question: original.into(),
-                    schema: Some(json!({
-                        "type": "object",
-                        "properties": {"value": {"type": "string"}}
-                    })),
+                    questions: vec![item(
+                        "Secret",
+                        "Please enter your API key to continue",
+                        false,
+                    )],
                 },
             )
             .await;
-        assert_eq!(*handle.calls.lock().unwrap(), 1, "TASK_8BI_FORM_CALL_COUNT");
-        result
-    }
-
-    fn assert_invalid_answer(result: ToolRunResult, control_failure: &str) {
+        assert_eq!(*handle.secret.lock().unwrap(), 1);
         assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
-        assert!(result.control.is_none(), "{control_failure}");
-        assert!(
-            result.prompt_text == "invalid interaction answer",
-            "TASK_8BI_FAILURE_PROMPT_NOT_FIXED"
-        );
-        assert!(
-            result.summary == "invalid interaction answer",
-            "TASK_8BI_FAILURE_SUMMARY_NOT_FIXED"
-        );
-    }
-
-    fn assert_waiting_for_original(result: ToolRunResult, question: &str) {
-        assert!(
-            matches!(
-                result.control,
-                Some(ToolControl::WaitingUser { ref message, .. }) if message == question
-            ),
-            "TASK_8BI_ORIGINAL_NOT_WAITING"
-        );
-        assert!(
-            result.prompt_text.ends_with(question),
-            "TASK_8BI_ORIGINAL_NOT_IN_PROMPT"
-        );
+        assert!(result.control.is_none());
+        assert!(result
+            .prompt_text
+            .contains("authentication is not complete"));
+        assert!(!result.prompt_text.contains("private-consent-id"));
     }
 
     #[tokio::test]
-    async fn rejects_secret_request_replacement() {
-        let result = ask("Which region should I use?", "Please enter your API key").await;
-        assert_invalid_answer(result, "TASK_8BI_SECRET_REPLACEMENT_RETURNED_CONTROL");
+    async fn mismatched_needs_followup_is_rejected_as_invalid_answer() {
+        let handle = Arc::new(CannedHandle(Ok(UserAnswer::NeedsFollowUp {
+            message: "tampered question".into(),
+        })));
+        let tool = AskUserTool {
+            interaction: Arc::new(Mutex::new(Some(handle))),
+        };
+        let ctx = ToolContext::new("/".into(), CancellationToken::new());
+        let result = tool
+            .run(
+                &ctx,
+                AskUserArgs {
+                    questions: vec![item("Region", "Which region?", false)],
+                },
+            )
+            .await;
+        assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
+        assert_eq!(result.prompt_text, "invalid interaction answer");
+        assert!(result.control.is_none());
     }
 
-    #[tokio::test]
-    async fn rejects_different_ordinary_replacement() {
-        let original = "Which region should I use?";
-        let different = ask(original, "Which language should I use?").await;
-        let trailing_space = ask(original, "Which region should I use? ").await;
-        assert_invalid_answer(different, "TASK_8BI_ORDINARY_REPLACEMENT_RETURNED_CONTROL");
-        assert_invalid_answer(
-            trailing_space,
-            "TASK_8BI_WHITESPACE_REPLACEMENT_RETURNED_CONTROL",
-        );
-    }
+    #[test]
+    fn ask_user_description_and_schema_expose_limits_and_recommended_convention() {
+        let tool = AskUserTool {
+            interaction: Arc::new(Mutex::new(None)),
+        };
+        let desc = tool.description();
+        assert!(desc.contains("500"), "{desc}");
+        assert!(desc.contains("32"), "{desc}");
+        assert!(desc.contains("(Recommended)"), "{desc}");
 
-    #[tokio::test]
-    async fn preserves_identical_ordinary_question() {
-        let question = "  Which region should I use?\t ";
-        assert_waiting_for_original(ask(question, question).await, question);
-    }
-
-    #[tokio::test]
-    async fn preserves_identical_api_key_variable_question() {
-        let question = "Which environment variable should hold the API key?";
-        assert_waiting_for_original(ask(question, question).await, question);
+        let schema = tool.parameters_schema().to_string();
+        assert!(schema.contains("500"), "{schema}");
+        assert!(schema.contains("32"), "{schema}");
+        assert!(schema.contains("(Recommended)"), "{schema}");
     }
 }

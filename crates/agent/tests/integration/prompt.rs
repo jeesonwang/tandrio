@@ -84,6 +84,63 @@ fn tool_descriptions_stay_small() {
 }
 
 #[test]
+fn overwrite_guidance_matches_line_based_read_file_schema() {
+    let specs = ToolBridge::mvp().tool_definitions();
+    let read = specs.iter().find(|spec| spec.name == "read_file").unwrap();
+    let properties = read.parameters["properties"].as_object().unwrap();
+    assert_eq!(properties.len(), 3);
+    for name in ["file_path", "offset", "limit"] {
+        assert!(properties.contains_key(name), "{properties:?}");
+    }
+    let write = specs.iter().find(|spec| spec.name == "write_file").unwrap();
+    assert!(write
+        .description
+        .contains("Before overwriting an existing file"));
+    assert!(write.description.contains("partial read"));
+    assert!(write.description.contains("empty-file read"));
+    assert!(write.description.contains("Prefer edit_file"));
+    assert!(!write.description.contains("normalized file hash"));
+    let prompt = render_system_prompt(&PromptProfile::default(), false, "");
+    assert!(prompt.contains("valid file attachment or confirmed `write_file`"));
+    assert!(prompt.contains("A partial read counts"));
+    assert!(prompt.contains("only when permitted"));
+    for text in [
+        read.description.as_str(),
+        write.description.as_str(),
+        prompt.as_str(),
+    ] {
+        assert!(!text.contains("byte_offset"));
+        assert!(!text.contains("byte_limit"));
+        assert!(!text.contains("entire current contents"));
+    }
+}
+
+#[test]
+fn ordinary_tool_guidance_limits_questions_reloads_and_task_lists() {
+    let mut bridge = ToolBridge::mvp();
+    bridge.register_skill_loader(Arc::new(tools::SkillCatalog::default()));
+    let specs = bridge.tool_definitions();
+    let description = |name: &str| {
+        specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .unwrap()
+            .description
+            .as_str()
+    };
+    let ask = description("ask_user");
+    assert!(ask.contains("only the user can decide"));
+    assert!(ask.contains("permission requests"));
+    assert!(ask.contains("do not retry ask_user"));
+    assert!(ask.contains("other secrets"));
+    let skill = description("load_skill");
+    assert!(skill.contains("exact catalog name"));
+    assert!(skill.contains("same arguments"));
+    assert!(skill.contains("grant extra tool permissions"));
+    assert!(description("todo_write").contains("routine lookups"));
+}
+
+#[test]
 fn compiler_puts_environment_context_in_bundle_not_system() {
     let tmp = tempdir().unwrap();
     let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
@@ -284,6 +341,103 @@ fn builtin_prompt_includes_git_safety_and_verification() {
 }
 
 #[test]
+fn git_conflicts_follow_the_available_interaction_channel() {
+    for mode in [
+        InteractionMode::Interactive,
+        InteractionMode::Acp,
+        InteractionMode::Headless,
+    ] {
+        let profile = PromptProfile {
+            interaction_mode: mode,
+            ..Default::default()
+        };
+        let root = render_system_prompt(&profile, true, "");
+        assert!(root.contains("git reset --hard"));
+        assert_eq!(
+            root.contains("stop and ask"),
+            mode != InteractionMode::Headless
+        );
+        if mode == InteractionMode::Headless {
+            assert!(root.contains("Never ask questions"));
+            assert!(root.contains("Continue independent work and report any conflicts"));
+        }
+        let child = agent::AgentCapabilities {
+            self_path: "/root/child".into(),
+            registered_tools: ["wait_agent".to_string()].into(),
+            ..Default::default()
+        };
+        let prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
+            &profile,
+            Some(&child),
+            "",
+            true,
+        );
+        assert!(prompt.contains("report conflicts to the parent agent"));
+        assert!(!prompt.contains("stop and ask"));
+        assert!(prompt.contains("`wait_agent`"));
+        assert!(!prompt.contains("new user input"));
+    }
+}
+
+#[test]
+fn role_guidance_follows_overrides_without_exposing_model_names() {
+    let mut roles = agent::RoleCatalog::builtin();
+    roles
+        .upsert_md_override(
+            agent::AgentRole {
+                name: "explorer".into(),
+                description: "Project worker".into(),
+                default_model: Some("inherit".into()),
+                fork_turns: Some(tools::ForkTurns::All),
+                ..Default::default()
+            },
+            ".tandrio/agents/explorer.md",
+        )
+        .unwrap();
+    roles
+        .register(agent::AgentRole {
+            name: "worker".into(),
+            description: "Project research".into(),
+            default_model: Some("private-route".into()),
+            fork_turns: Some(tools::ForkTurns::None),
+            ..Default::default()
+        })
+        .unwrap();
+    let caps = agent::AgentCapabilities {
+        self_path: "/root".into(),
+        registered_tools: ["spawn_agent".to_string()].into(),
+        max_resident_subagents: 2,
+        available_roles: roles.roles().into_iter().cloned().collect(),
+        ..Default::default()
+    };
+    let prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
+        &PromptProfile::default(),
+        Some(&caps),
+        "",
+        false,
+    );
+    assert!(prompt.contains("`explorer`: Project worker (fork_turns: `all`)"));
+    assert!(prompt.contains("`worker`: Project research (fork_turns: `none`, omit `model`)"));
+    assert!(!prompt.contains("private-route"));
+    assert!(!prompt.contains("broad, multi-file investigations"));
+}
+
+#[test]
+fn builtin_roles_distinguish_filename_search_and_read_only_work() {
+    let roles = agent::RoleCatalog::builtin();
+    let explorer = &roles.get("explorer").unwrap().instructions;
+    assert!(explorer.contains("`list_dir` for filenames"));
+    assert!(explorer.contains("`grep` for content regexes"));
+    assert!(!explorer.contains("literal patterns and paths"));
+    let reviewer = &roles.get("reviewer").unwrap().instructions;
+    assert!(reviewer.contains("read-only research role from the current catalog"));
+    assert!(!reviewer.contains("`explorer`"));
+    let default = &roles.get("default").unwrap().instructions;
+    assert!(default.contains("read-only unless edits are requested"));
+    assert!(!default.contains("Run long commands"));
+}
+
+#[test]
 fn builtin_prompt_is_the_template_file() {
     assert_eq!(
         BUILTIN_SYSTEM_PROMPT,
@@ -301,7 +455,7 @@ fn builtin_prompt_stays_under_size_budget() {
 }
 
 #[test]
-fn prompt_reflects_exact_registered_tools_roles_and_models() {
+fn prompt_shows_delegation_policy_and_roles_without_model_catalog() {
     use std::collections::BTreeSet;
 
     let catalog = agent::RoleCatalog::builtin();
@@ -406,10 +560,12 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
                 ..Default::default()
             },
         ],
-        available_models: vec![agent::ModelOptionInfo {
-            token: "deep-model".to_string(),
-            reasoning_efforts: vec![protocol::ThinkingLevel::High],
-        }],
+        available_models: (0..27)
+            .map(|i| agent::ModelOptionInfo {
+                token: format!("deep-model-{i}"),
+                reasoning_efforts: vec![protocol::ThinkingLevel::High],
+            })
+            .collect(),
         ..Default::default()
     };
 
@@ -427,9 +583,10 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
     assert!(root_prompt.contains("/root"));
     assert!(root_prompt.contains("shared") || root_prompt.contains("Shared"));
     assert!(root_prompt.contains("- Available roles:"));
-    assert!(root_prompt.contains("- Available models:"));
-    assert!(root_prompt.contains("deep-model"));
-    assert!(root_prompt.contains("explorer"));
+    assert!(!root_prompt.contains("- Available models:"));
+    assert!(!root_prompt.contains("deep-model-"));
+    assert!(root_prompt.contains("# Multi-Agent Coordination\n\nDelegation policy:\n"));
+    assert!(root_prompt.contains("broad, multi-file investigations"));
     assert!(root_prompt.contains("reviewer"));
     assert!(root_prompt.contains("fork_turns: `none`"));
     assert!(root_prompt.contains("output: structured JSON"));
@@ -551,6 +708,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
     assert!(!coord_prompt.contains("spawn_agent"));
     assert!(!coord_prompt.contains("interrupt_agent"));
     assert!(coord_prompt.contains("# Multi-Agent Coordination"));
+    assert!(!coord_prompt.contains("Delegation policy:"));
     assert!(coord_prompt.contains("Your canonical path in this agent tree is `/root/coordinator`."));
     assert!(coord_prompt.contains("Canonical paths start at `/root`"));
     assert!(coord_prompt.contains("`send_agent_message`:"));
@@ -592,6 +750,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
     assert!(!zero_prompt.contains("at most 0 subagents"));
     assert!(!zero_prompt.contains("spawn_agent"));
     assert!(zero_prompt.contains("# Multi-Agent Coordination"));
+    assert!(!zero_prompt.contains("Delegation policy:"));
     assert!(zero_prompt.contains("`send_agent_message`:"));
     assert!(zero_prompt.contains("`list_agents`:"));
 }
@@ -893,7 +1052,7 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
 }
 
 #[test]
-fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
+fn deferred_spawn_agent_keeps_delegation_policy_and_roles_without_models() {
     let catalog = agent::RoleCatalog::builtin();
     let caps = agent::AgentCapabilities {
         self_path: "/root".to_string(),
@@ -923,9 +1082,9 @@ fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
         false,
     );
     assert!(rendered.contains("- Available roles:"));
-    assert!(rendered.contains("- Available models:"));
-    assert!(rendered.contains("test-model"));
-    assert!(rendered.contains("# Multi-Agent Coordination"));
+    assert!(!rendered.contains("- Available models:"));
+    assert!(!rendered.contains("test-model"));
+    assert!(rendered.contains("# Multi-Agent Coordination\n\nDelegation policy:\n"));
     assert!(rendered.contains("`spawn_agent` (deferred)"));
     assert!(rendered.contains("explorer"));
 }

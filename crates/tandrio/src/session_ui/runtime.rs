@@ -22,6 +22,7 @@ use crate::config::{
     RunEditCards, ShowTimestamps, ThemePreference, WorktreePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::question_ui::QuestionAsk;
 use crate::settings_menu::StartupWrite;
 use crate::tui::{model_status_label, SystemKind};
 use crate::ui::{
@@ -823,6 +824,8 @@ pub(crate) struct SessionRuntime {
     pub queue: PromptQueueView,
     pub active_ask: Option<PermissionAsk>,
     pub queued_asks: VecDeque<PermissionAsk>,
+    pub active_question: Option<QuestionAsk>,
+    pub queued_questions: VecDeque<QuestionAsk>,
     pub guidance_editing_prompt: Option<uuid::Uuid>,
     pub cancel_wait: Option<CancelWait>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,

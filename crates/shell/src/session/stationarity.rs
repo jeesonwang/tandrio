@@ -259,7 +259,7 @@ mod tests {
         )]));
         assert!(!is_true_noop_step(&[call(
             "read_file",
-            r#"{"target_file":"README"}"#
+            r#"{"file_path":"README"}"#
         )]));
         assert!(!is_true_noop_step(&[
             call("bash", r#"{"command":"true"}"#),

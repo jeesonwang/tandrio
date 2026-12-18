@@ -47,11 +47,7 @@ pub struct ModelCapabilities {
     pub thinking_map: BTreeMap<ThinkingLevel, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelTokenError {
-    Unknown { token: String },
-    Ambiguous { token: String, choices: Vec<String> },
-}
+pub use protocol::ModelTokenError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModel {
@@ -425,52 +421,19 @@ pub fn resolve_model_token(
     catalog: &ProviderCatalog,
     token: &str,
 ) -> Result<ResolvedModel, ModelTokenError> {
-    if let Some((prefix, model_id)) = token.split_once('/') {
-        if let Some(provider) = catalog
-            .providers
-            .iter()
-            .find(|provider| provider.route_name == prefix)
-        {
-            if let Some(model) = provider.models.iter().find(|model| model.id == model_id) {
-                return Ok(ResolvedModel {
-                    route_name: provider.route_name.clone(),
-                    model: model.clone(),
-                });
-            }
-            return Err(ModelTokenError::Unknown {
-                token: token.to_string(),
-            });
-        }
-    }
-
-    let mut matches = Vec::new();
-    for provider in &catalog.providers {
-        for model in &provider.models {
-            if model.id == token {
-                matches.push(ResolvedModel {
-                    route_name: provider.route_name.clone(),
-                    model: model.clone(),
-                });
-            }
-        }
-    }
-    match matches.len() {
-        0 => Err(ModelTokenError::Unknown {
-            token: token.to_string(),
+    let (provider, model) = protocol::resolve_model_identity(
+        token,
+        catalog.providers.iter().map(|p| p.route_name.as_str()),
+        catalog.providers.iter().flat_map(|p| {
+            p.models
+                .iter()
+                .map(move |model| (p.route_name.as_str(), model.id.as_str(), (p, model)))
         }),
-        1 => Ok(matches.remove(0)),
-        _ => {
-            let choices = matches.iter().map(resolved_model_choice).collect();
-            Err(ModelTokenError::Ambiguous {
-                token: token.to_string(),
-                choices,
-            })
-        }
-    }
-}
-
-fn resolved_model_choice(resolved: &ResolvedModel) -> String {
-    format!("{}/{}", resolved.route_name, resolved.model.id)
+    )?;
+    Ok(ResolvedModel {
+        route_name: provider.route_name.clone(),
+        model: model.clone(),
+    })
 }
 
 pub(super) struct StartupWindows {

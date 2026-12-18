@@ -524,7 +524,17 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
             ToolCall {
                 id: "c5".into(),
                 name: "ask_user".into(),
-                arguments: r#"{"question":"Should I run tests?"}"#.into(),
+                arguments: serde_json::json!({
+                    "questions": [{
+                        "header": "Tests",
+                        "question": "Should I run tests?",
+                        "options": [
+                            {"label": "Yes", "description": "Run tests"},
+                            {"label": "No", "description": "Skip tests"}
+                        ]
+                    }]
+                })
+                .to_string(),
             },
         ],
     );
@@ -2512,15 +2522,32 @@ fn classifier_transcript_preserves_only_host_verified_local_answers() {
                 vec![ToolCall {
                     id: id.to_owned(),
                     name: "ask_user".into(),
-                    arguments: serde_json::json!({"question":"Which folder did you approve?"})
-                        .to_string(),
+                    arguments: serde_json::json!({
+                        "questions": [{
+                            "header": "Folder",
+                            "question": "Which folder did you approve?",
+                            "options": [
+                                {"label": "docs", "description": "Documentation folder"},
+                                {"label": "src", "description": "Source folder"}
+                            ]
+                        }]
+                    })
+                    .to_string(),
                 }],
             );
             let result = protocol::ToolResultItem {
             tool_call_id: id.into(),
             outcome: Some(protocol::InvocationOutcome::Succeeded),
             ok: Some(true),
-            content: serde_json::json!({"folder":response}).to_string(),
+            content: serde_json::json!({
+                "answers": [{
+                    "header": "Folder",
+                    "question": "Which folder did you approve?",
+                    "selected": [],
+                    "other": response
+                }]
+            })
+            .to_string(),
             display: origin.map(|origin| serde_json::json!({
                 "executed_tool": {"version":1,"name":"ask_user","origin":origin,"bridged":false}
             })),
@@ -2968,7 +2995,7 @@ fn pending_metadata_redacts_secrets_across_all_fast_path_escalation_variants() {
         } = case;
         let pending = PendingApprovalContext {
             tool_name: "write_file",
-            classifier_input: r#"{"path":"target","content_lines":1,"content_bytes":10}"#,
+            classifier_input: r#"{"file_path":"target","content_lines":1,"content_bytes":10}"#,
             truncated: false,
             resolved_target: Some(target.as_path()),
             fast_path_escalation: Some(&escalation),

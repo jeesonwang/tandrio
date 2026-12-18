@@ -186,37 +186,61 @@ async fn truncates_large_output_head_and_tail() {
 
 #[tokio::test]
 async fn drains_stdout_and_stderr_concurrently_without_pipe_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("drain.jsonl"),
+            tools::TaskLogConfig::default(),
+        )
+        .unwrap(),
+    );
+    let tool = fg_tool();
+    tool.tasks.set_log_store(Arc::clone(&store));
     let command = r#"
 ( printf 'STDOUT_HEAD'; dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'x'; printf 'STDOUT_TAIL' ) &
 ( printf 'STDERR_HEAD'; dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'y'; printf 'STDERR_TAIL' ) >&2 &
 wait
 "#;
     let start = Instant::now();
-    let out = tokio::time::timeout(Duration::from_secs(3), run(command, Some(10_000)))
-        .await
-        .expect("stdout/stderr drain deadlocked");
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        tool.run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: command.into(),
+                timeout: Some(10_000),
+                description: None,
+                block_until_ms: None,
+            },
+        ),
+    )
+    .await
+    .expect("stdout/stderr drain deadlocked");
     assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(out.ok, "{}", out.prompt_text);
     assert!(
-        out.prompt_text.contains("STDOUT_HEAD"),
-        "{}",
-        out.prompt_text
-    );
-    assert!(
-        out.prompt_text.contains("STDOUT_TAIL"),
-        "{}",
-        out.prompt_text
-    );
-    assert!(
-        out.prompt_text.contains("STDERR_HEAD"),
-        "{}",
-        out.prompt_text
-    );
-    assert!(
-        out.prompt_text.contains("STDERR_TAIL"),
-        "{}",
-        out.prompt_text
+        out.prompt_text.len() <= tools::MAX_DISPLAY_BYTES,
+        "len={}",
+        out.prompt_text.len()
     );
     assert!(out.prompt_text.contains("truncated"), "{}", out.prompt_text);
+    let marker = "Full output: ";
+    let start_idx = out
+        .prompt_text
+        .find(marker)
+        .expect("Full output path must appear")
+        + marker.len();
+    let path_str = out.prompt_text[start_idx..]
+        .split(". Use read_file")
+        .next()
+        .unwrap()
+        .trim();
+    let disk_content = std::fs::read_to_string(path_str).expect("read foreground log");
+    assert!(disk_content.contains("STDOUT_HEAD"));
+    assert!(disk_content.contains("STDOUT_TAIL"));
+    assert!(disk_content.contains("STDERR_HEAD"));
+    assert!(disk_content.contains("STDERR_TAIL"));
+    store.quiesce_for_delete().await;
 }
 
 #[tokio::test]
@@ -1458,6 +1482,32 @@ mod task_display {
 }
 
 #[test]
+fn bash_and_kill_task_args_reject_unknown_fields() {
+    for (name, payload) in [
+        (
+            "timeout_ms",
+            serde_json::json!({"command": "echo hi", "timeout_ms": 1000}),
+        ),
+        (
+            "is_background",
+            serde_json::json!({"command": "echo hi", "is_background": true}),
+        ),
+    ] {
+        let err = serde_json::from_value::<BashArgs>(payload)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown field"), "{name}: {err}");
+    }
+
+    let kill_err = serde_json::from_value::<tools::implementations::kill_task::KillTaskArgs>(
+        serde_json::json!({"task_id": "t1", "force": true}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(kill_err.contains("unknown field"), "{kill_err}");
+}
+
+#[test]
 fn bash_schema_omits_background_and_is_background_exposes_block_until_ms() {
     let schema = tools::generate_schema::<BashArgs>();
     let props = schema
@@ -1737,7 +1787,7 @@ async fn bash_natural_exit_eof_with_detached_pgid_grandchild_terminates_sleep_be
 }
 
 #[tokio::test]
-async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with_pagination() {
+async fn get_task_output_reports_output_file_and_read_file_recovers_full_output() {
     let dir = tempfile::tempdir().unwrap();
     let session_file = dir.path().join("test_session.jsonl");
     let log_store = Arc::new(
@@ -1763,15 +1813,16 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
     bridge.register(tools::implementations::task_output::TaskOutputTool {
         tasks: tasks.clone(),
     });
+    bridge.register(tools::implementations::read_file::ReadFileTool);
     let bridge = Arc::new(bridge);
 
-    // Generate > 100 KiB of deterministic output: 70000 'A's + newline + 50000 'B's + newline
+    // Generate > 30 KiB across 800 lines
     let started = bridge
         .call(
             ctx(dir.path()),
             "bash",
             serde_json::json!({
-                "command": "python3 -c 'import sys; sys.stdout.write(\"A\" * 70000 + \"\\n\" + \"B\" * 50000 + \"\\n\")'",
+                "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(f\"bg-line-{i:04}-payload-abcdefghijklmnopqrstuvwxyz\\n\" for i in range(1, 801)))'",
                 "block_until_ms": 0
             }),
             "c-large-output",
@@ -1780,7 +1831,7 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
     assert!(started.ok, "{}", started.prompt_text);
     let id = task_id(&started.prompt_text);
 
-    // Wait for the task to finish
+    // Wait for completion via get_task_output (no offset/length params)
     let done = bridge
         .call(
             ctx(dir.path()),
@@ -1790,77 +1841,73 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
         )
         .await;
     assert!(done.ok, "{}", done.prompt_text);
+    assert!(done.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(
+        done.prompt_text
+            .contains("[truncated - use read_file on output_file for full content]"),
+        "{}",
+        done.prompt_text
+    );
+    let output_file = done
+        .prompt_text
+        .lines()
+        .find_map(|l| l.strip_prefix("output_file: "))
+        .expect("output_file line must be present")
+        .trim()
+        .to_string();
 
-    // Page through completely with offset & length
-    let mut offset: u64 = 0;
-    let length: usize = 65536;
-    let mut collected = String::new();
-
-    loop {
-        let page_res = bridge
+    // Recover all 800 lines via read_file(offset, limit) pagination loop.
+    let mut offset = 1usize;
+    let mut all_pages = Vec::new();
+    for _ in 0..10 {
+        let read_res = bridge
             .call(
                 ctx(dir.path()),
-                "get_task_output",
-                serde_json::json!({
-                    "task_id": id.clone(),
-                    "offset": offset,
-                    "length": length
-                }),
-                "w-page",
+                "read_file",
+                serde_json::json!({"file_path": output_file, "offset": offset, "limit": 1000}),
+                "r-full-bg",
             )
             .await;
-        assert!(page_res.ok, "{}", page_res.prompt_text);
-        let parsed: serde_json::Value =
-            serde_json::from_str(&page_res.prompt_text).expect("page response JSON");
-        let content = parsed["content"].as_str().expect("content field");
-        collected.push_str(content);
-        let eof = parsed["eof"].as_bool().unwrap_or(false);
-        let next_offset = parsed["next_offset"].as_u64().expect("next_offset");
-        assert_eq!(parsed["completed"], true);
-        assert_eq!(parsed["cleanup_unconfirmed"], false);
-
-        if eof || next_offset == offset {
+        assert!(read_res.ok, "{}", read_res.prompt_text);
+        all_pages.push(read_res.prompt_text.clone());
+        if let Some(next) = read_res
+            .prompt_text
+            .split("Use offset=")
+            .nth(1)
+            .and_then(|s| s.split(" to continue.]").next())
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            assert!(next > offset);
+            offset = next;
+        } else {
             break;
         }
-        offset = next_offset;
     }
+    let joined = all_pages.join("\n");
+    assert!(joined.contains("1|bg-line-0001-payload"), "{joined}");
+    assert!(joined.contains("800|bg-line-0800-payload"), "{joined}");
 
-    let expected = format!("{}\n{}\n", "A".repeat(70000), "B".repeat(50000));
-    assert_eq!(
-        collected.len(),
-        expected.len(),
-        "collected bytes vs expected bytes"
-    );
-    assert_eq!(
-        collected, expected,
-        "exact concatenated content must match expected stdout"
-    );
-
-    // Rejection of multi-ID + pagination:
-    let multi_err = bridge
+    // Legacy offset/length arguments must now be rejected.
+    let rejected = bridge
         .call(
             ctx(dir.path()),
             "get_task_output",
             serde_json::json!({
-                "task_ids": [id.clone(), "b-other".to_string()],
+                "task_ids": [id.clone()],
                 "offset": 0,
                 "length": 100
             }),
-            "w-multi-err",
+            "w-legacy-err",
         )
         .await;
     assert!(
-        !multi_err.ok,
-        "multi-ID with pagination must fail validation"
-    );
-    assert!(
-        multi_err.prompt_text.to_lowercase().contains("pagination")
-            || multi_err.prompt_text.to_lowercase().contains("single"),
-        "{}",
-        multi_err.prompt_text
+        !rejected.ok,
+        "legacy offset/length parameters must fail validation: {}",
+        rejected.prompt_text
     );
 
     bridge.kill_all_background().await;
+    log_store.quiesce_for_delete().await;
 }
 
 #[tokio::test]
@@ -2877,41 +2924,24 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
 }
 
 #[tokio::test]
-async fn task_output_length_zero_and_continuous_utf8_json_cap_pagination_regressions() {
-    use tools::implementations::task_output::{TaskOutputArgs, TaskOutputTool};
-    use tools::{TaskLogConfig, TaskLogStore, TerminationReason, MAX_DISPLAY_BYTES};
+async fn task_log_store_continuous_utf8_pagination_and_rejects_removed_tool_params() {
+    use tools::implementations::task_output::TaskOutputArgs;
+    use tools::{TaskLogConfig, TaskLogStore, TerminationReason};
 
     let dir = tempfile::tempdir().unwrap();
     let session_file = dir.path().join("pagination.jsonl");
     let log_store =
         Arc::new(TaskLogStore::new_persistent(&session_file, TaskLogConfig::default()).unwrap());
-    let tasks = Arc::new(TaskRegistry::new().with_log_store(log_store.clone()));
-    let tool = TaskOutputTool {
-        tasks: Arc::clone(&tasks),
-    };
 
-    // 1. length == 0 returns "invalid arguments: length must be at least 1"
-    log_store.register_task("t-zero", None);
-    log_store.append_chunk("t-zero", b"hello");
-    log_store.flush().await.unwrap();
-    let err_zero = tool
-        .run(
-            &ctx(dir.path()),
-            TaskOutputArgs {
-                task_ids: vec!["t-zero".into()],
-                timeout: None,
-                offset: Some(0),
-                length: Some(0),
-            },
-        )
-        .await;
-    assert!(!err_zero.ok);
-    assert_eq!(
-        err_zero.prompt_text,
-        "invalid arguments: length must be at least 1"
-    );
+    // 1. Removed pagination arguments fail strict schema/deserialization.
+    assert!(serde_json::from_value::<TaskOutputArgs>(serde_json::json!({
+        "task_ids": ["t-zero"],
+        "offset": 0,
+        "length": 0
+    }))
+    .is_err());
 
-    // 2. Heavy JSON escapes + invalid UTF-8 + leading 4-byte UTF-8 + file_len < total_log_bytes.
+    // 2. Heavy escapes + invalid UTF-8 + leading 4-byte UTF-8 + file_len < total_log_bytes.
     log_store.register_task("t-heavy", None);
     let mut payload = Vec::new();
     payload.extend_from_slice("𝄞".as_bytes()); // 4-byte leading UTF-8
@@ -2925,7 +2955,6 @@ async fn task_output_length_zero_and_continuous_utf8_json_cap_pagination_regress
     }
     payload.extend_from_slice("尾汉字".as_bytes());
     log_store.append_chunk("t-heavy", &payload);
-    // Simulate higher stream/log byte expectation while file_len < total_log_bytes.
     log_store.mark_pre_promotion_loss("t-heavy", 500);
     log_store.mark_terminal("t-heavy", TerminationReason::Exited(0));
     log_store.flush().await.unwrap();
@@ -2936,36 +2965,18 @@ async fn task_output_length_zero_and_continuous_utf8_json_cap_pagination_regress
     loop {
         pages += 1;
         assert!(pages < 50, "pagination loop did not terminate");
-        let res = tool
-            .run(
-                &ctx(dir.path()),
-                TaskOutputArgs {
-                    task_ids: vec!["t-heavy".into()],
-                    timeout: None,
-                    offset: Some(off),
-                    length: Some(32_768),
-                },
-            )
-            .await;
-        assert!(res.ok, "{}", res.prompt_text);
+        let page = log_store.read_log_page("t-heavy", off, 4096).unwrap();
         assert!(
-            res.prompt_text.len() <= MAX_DISPLAY_BYTES,
-            "JSON page {} exceeded cap: {}",
-            pages,
-            res.prompt_text.len()
+            page.next_offset > off || page.eof,
+            "no progress at off={off}"
         );
-        let v: serde_json::Value = serde_json::from_str(&res.prompt_text).unwrap();
-        let next_off = v["next_offset"].as_u64().unwrap();
-        let eof = v["eof"].as_bool().unwrap();
-        let content = v["content"].as_str().unwrap();
-        assert!(next_off > off || eof, "no progress at off={off}");
-        decoded_all.push_str(content);
-        if eof {
+        decoded_all.push_str(&page.content);
+        if page.eof {
             break;
         }
-        off = next_off;
+        off = page.next_offset;
     }
-    assert!(pages >= 2, "expected multi-page JSON split");
+    assert!(pages >= 2, "expected multi-page split");
     assert!(decoded_all.starts_with('𝄞'));
     assert!(decoded_all.ends_with("尾汉字"));
 
@@ -2973,87 +2984,31 @@ async fn task_output_length_zero_and_continuous_utf8_json_cap_pagination_regress
     log_store.register_task("t-split", None);
     log_store.append_chunk("t-split", &[0xE4]);
     log_store.flush().await.unwrap();
-    let p1: serde_json::Value = serde_json::from_str(
-        &tool
-            .run(
-                &ctx(dir.path()),
-                TaskOutputArgs {
-                    task_ids: vec!["t-split".into()],
-                    timeout: None,
-                    offset: Some(0),
-                    length: Some(64),
-                },
-            )
-            .await
-            .prompt_text,
-    )
-    .unwrap();
-    assert_eq!(p1["content"], "");
-    assert_eq!(p1["next_offset"], 0);
-    assert_eq!(p1["eof"], false);
+    let p1 = log_store.read_log_page("t-split", 0, 64).unwrap();
+    assert_eq!(p1.content, "");
+    assert_eq!(p1.next_offset, 0);
+    assert!(!p1.eof);
 
     log_store.append_chunk("t-split", &[0xB8, 0xAD]);
     log_store.flush().await.unwrap();
-    let p2: serde_json::Value = serde_json::from_str(
-        &tool
-            .run(
-                &ctx(dir.path()),
-                TaskOutputArgs {
-                    task_ids: vec!["t-split".into()],
-                    timeout: None,
-                    offset: Some(0),
-                    length: Some(64),
-                },
-            )
-            .await
-            .prompt_text,
-    )
-    .unwrap();
-    assert_eq!(p2["content"], "中");
-    assert_eq!(p2["next_offset"], 3);
+    let p2 = log_store.read_log_page("t-split", 0, 64).unwrap();
+    assert_eq!(p2.content, "中");
+    assert_eq!(p2.next_offset, 3);
 
     // 4. Invalid byte followed by half char ([0xFF, 0xE4], then [0xB8, 0xAD])
     log_store.register_task("t-bad-half", None);
     log_store.append_chunk("t-bad-half", &[0xFF, 0xE4]);
     log_store.flush().await.unwrap();
-    let q1: serde_json::Value = serde_json::from_str(
-        &tool
-            .run(
-                &ctx(dir.path()),
-                TaskOutputArgs {
-                    task_ids: vec!["t-bad-half".into()],
-                    timeout: None,
-                    offset: Some(0),
-                    length: Some(64),
-                },
-            )
-            .await
-            .prompt_text,
-    )
-    .unwrap();
-    assert_eq!(q1["content"], "\u{FFFD}");
-    assert_eq!(q1["next_offset"], 1);
-    assert_eq!(q1["eof"], false);
+    let q1 = log_store.read_log_page("t-bad-half", 0, 64).unwrap();
+    assert_eq!(q1.content, "\u{FFFD}");
+    assert_eq!(q1.next_offset, 1);
+    assert!(!q1.eof);
 
     log_store.append_chunk("t-bad-half", &[0xB8, 0xAD]);
     log_store.flush().await.unwrap();
-    let q2: serde_json::Value = serde_json::from_str(
-        &tool
-            .run(
-                &ctx(dir.path()),
-                TaskOutputArgs {
-                    task_ids: vec!["t-bad-half".into()],
-                    timeout: None,
-                    offset: Some(1),
-                    length: Some(64),
-                },
-            )
-            .await
-            .prompt_text,
-    )
-    .unwrap();
-    assert_eq!(q2["content"], "中");
-    assert_eq!(q2["next_offset"], 4);
+    let q2 = log_store.read_log_page("t-bad-half", 1, 64).unwrap();
+    assert_eq!(q2.content, "中");
+    assert_eq!(q2.next_offset, 4);
 
     log_store.quiesce_for_delete().await;
 }
@@ -3189,4 +3144,445 @@ async fn bash_strips_internal_tandrio_env_vars() {
             res.prompt_text
         );
     }
+}
+
+#[tokio::test]
+async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_path = dir.path().join("fg_session.jsonl");
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(&session_path, tools::TaskLogConfig::default())
+            .unwrap(),
+    );
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+    let bash = BashTool {
+        registry: Arc::new(BashRegistry::new()),
+        state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_path_buf(),
+        ))),
+        tasks: Arc::clone(&tasks),
+        backend: Arc::new(NativeCommandBackend::new()),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: true,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
+    };
+    let read_tool = tools::implementations::read_file::ReadFileTool;
+
+    // Descriptions (both full and foreground-only) stay consistent with behavior.
+    let desc_bg = bash.dynamic_description();
+    assert!(desc_bg.contains("16KB (16384 bytes)"), "{desc_bg}");
+    assert!(
+        desc_bg.contains("when truncated and log storage is available"),
+        "{desc_bg}"
+    );
+    assert!(desc_bg.contains("up to 64MB"), "{desc_bg}");
+    assert!(desc_bg.contains("read_file"), "{desc_bg}");
+    assert!(desc_bg.contains("offset/limit"), "{desc_bg}");
+    let fg_only_desc = BashTool {
+        registry: Arc::new(BashRegistry::new()),
+        state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_path_buf(),
+        ))),
+        tasks: Arc::new(TaskRegistry::new()),
+        backend: Arc::new(NativeCommandBackend::new()),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: false,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
+    }
+    .dynamic_description();
+    assert!(
+        fg_only_desc.contains("16KB (16384 bytes)"),
+        "{fg_only_desc}"
+    );
+    assert!(
+        fg_only_desc.contains("when truncated and log storage is available"),
+        "{fg_only_desc}"
+    );
+    assert!(fg_only_desc.contains("up to 64MB"), "{fg_only_desc}");
+    assert!(fg_only_desc.contains("read_file"), "{fg_only_desc}");
+    assert!(!fg_only_desc.contains("get_task_output"), "{fg_only_desc}");
+
+    // 1. Small foreground command does NOT create a log file.
+    let small = bash
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "printf 'small-ok\\n'".into(),
+                timeout: None,
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(small.ok, "{}", small.prompt_text);
+    assert!(!small.prompt_text.contains("Full output:"));
+    let sidecar = tools::task_dir_for(&session_path);
+    assert_eq!(std::fs::read_dir(&sidecar).unwrap().count(), 0);
+
+    // 2. Large multiline foreground command (>32KB old capture cap) spills to disk and recovers every line via read_file.
+    let large = bash
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "python3 -c 'for i in range(1, 1501): print(f\"line-{i:04}-0123456789abcdef0123456789abcdef\")'".into(),
+                timeout: None,
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(large.ok, "{}", large.prompt_text);
+    assert!(large.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(large
+        .prompt_text
+        .contains("of 1500 (output truncated at 16KB). Full output: "));
+    assert!(large
+        .prompt_text
+        .contains("Use read_file with offset/limit to paginate."));
+    assert!(
+        tasks.known_ids().is_empty(),
+        "fg log must not appear in TaskRegistry"
+    );
+    assert!(tasks.record_snapshots().is_empty());
+
+    let log_path = large
+        .prompt_text
+        .split("Full output: ")
+        .nth(1)
+        .and_then(|s| s.split(". Use read_file").next())
+        .unwrap()
+        .trim()
+        .to_string();
+    let full_len = std::fs::metadata(&log_path).unwrap().len();
+    assert_eq!(full_len, 1500 * 43);
+    assert!(full_len > 32 * 1024);
+
+    let mut offset = 1usize;
+    let mut all_pages = Vec::new();
+    for _ in 0..20 {
+        let recovered = read_tool
+            .run(
+                &ctx(dir.path()),
+                serde_json::from_value(serde_json::json!({
+                    "file_path": log_path,
+                    "offset": offset,
+                    "limit": 1000
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert!(recovered.ok, "{}", recovered.prompt_text);
+        all_pages.push(recovered.prompt_text.clone());
+        if let Some(next) = recovered
+            .prompt_text
+            .split("Use offset=")
+            .nth(1)
+            .and_then(|s| s.split(" to continue.]").next())
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            assert!(next > offset);
+            offset = next;
+        } else {
+            break;
+        }
+    }
+    let joined = all_pages.join("\n");
+    assert!(joined.contains("1|line-0001-"), "{joined}");
+    assert!(joined.contains("750|line-0750-"), "{joined}");
+    assert!(joined.contains("1500|line-1500-"), "{joined}");
+
+    // 3. Single very long line emits single-line truncation notice and persists full line.
+    let long_line = bash
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "python3 -c 'import sys; sys.stdout.write(\"L\" * 25000)'".into(),
+                timeout: None,
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(long_line.ok, "{}", long_line.prompt_text);
+    assert!(long_line.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(
+        long_line.prompt_text.contains("of line 1 (line is "),
+        "{}",
+        long_line.prompt_text
+    );
+    assert!(long_line.prompt_text.contains("Full output: "));
+    let long_path = long_line
+        .prompt_text
+        .split("Full output: ")
+        .nth(1)
+        .and_then(|s| s.split(". Use read_file").next())
+        .unwrap()
+        .trim();
+    assert_eq!(std::fs::read_to_string(long_path).unwrap().len(), 25_000);
+
+    // 4. Without persistent TaskLogStore, reports unavailable instead of inventing a path or glob.
+    let no_store_out = run(
+        "python3 -c 'for i in range(1, 601): print(f\"line-{i:04}-0123456789abcdef0123456789abcdef\")'",
+        None,
+    )
+    .await;
+    assert!(no_store_out.ok);
+    assert!(no_store_out.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(no_store_out.prompt_text.contains("Full output unavailable"));
+    assert!(!no_store_out.prompt_text.contains("narrower path"));
+    assert!(!no_store_out.prompt_text.contains("glob"));
+
+    store.quiesce_for_delete().await;
+}
+
+#[tokio::test]
+async fn foreground_transfer_after_spill_preserves_full_background_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("transfer_spill.jsonl"),
+            tools::TaskLogConfig::default(),
+        )
+        .unwrap(),
+    );
+    let registry = Arc::new(BashRegistry::new());
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+    let tool = Arc::new(BashTool {
+        registry: Arc::clone(&registry),
+        state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_path_buf(),
+        ))),
+        tasks: Arc::clone(&tasks),
+        backend: Arc::new(NativeCommandBackend::new()),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: true,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let tool_run = Arc::clone(&tool);
+    let cwd = dir.path().to_path_buf();
+    let handle = tokio::spawn(async move {
+        tool_run
+            .run(
+                &ctx(&cwd),
+                BashArgs {
+                    command: "python3 -c 'import sys,time; sys.stdout.write(\"PRE_\" + \"a\"*24000 + \"\\n\"); sys.stdout.flush(); time.sleep(0.3); sys.stdout.write(\"POST_DONE\\n\"); sys.stdout.flush()'".into(),
+                    timeout: Some(5000),
+                    description: None,
+                    block_until_ms: None,
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !registry.active_calls().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let id = registry.transfer().await.unwrap();
+    let transferred = handle.await.unwrap();
+    assert!(transferred.ok, "{}", transferred.prompt_text);
+    assert!(transferred.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(transferred.prompt_text.contains(&format!("task_id: {id}")));
+
+    let waited = tasks.wait_all(std::slice::from_ref(&id), 5000).await;
+    assert_eq!(waited.len(), 1);
+    store.flush().await.unwrap();
+    let bg_path = store.log_path_for(&id).unwrap();
+    let full = std::fs::read_to_string(&bg_path).unwrap();
+    assert!(full.contains("PRE_"), "missing pre-transfer spill");
+    assert!(full.contains("POST_DONE"), "missing post-transfer output");
+    store.quiesce_for_delete().await;
+}
+
+#[tokio::test]
+async fn external_backend_without_raw_log_sink_marks_truncated_background_log_incomplete() {
+    struct SnapshotOnlyHandle;
+    #[async_trait::async_trait]
+    impl tools::CommandHandle for SnapshotOnlyHandle {
+        async fn output(
+            &self,
+            _: Option<tools::OutputCursor>,
+        ) -> tools::BackendResult<tools::CommandOutput> {
+            let mut out = tools::CommandOutput::empty(tools::OutputView::Snapshot);
+            out.stdout = vec![b'a'; 16 * 1024];
+            out.stdout_tail = vec![b'z'; 16 * 1024];
+            out.stdout_total = 40_000;
+            out.budget = 32 * 1024;
+            out.truncated = true;
+            Ok(out)
+        }
+        async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+            Ok(tools::CommandExit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+                shell: None,
+            })
+        }
+        fn request_kill(&self) {}
+        async fn kill(&self) -> tools::BackendResult<()> {
+            Ok(())
+        }
+        async fn release(&self) -> tools::BackendResult<()> {
+            Ok(())
+        }
+    }
+
+    struct SnapshotOnlyBackend;
+    #[async_trait::async_trait]
+    impl tools::CommandBackend for SnapshotOnlyBackend {
+        fn readonly_env_policy(&self) -> tools::ReadonlyEnvPolicy {
+            tools::ReadonlyEnvPolicy::CleanIsolated
+        }
+        async fn spawn(
+            &self,
+            _spec: tools::CommandSpec,
+            _cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+            // Deliberately ignores _spec.raw_log_sink and returns a truncated snapshot.
+            Ok(Arc::new(SnapshotOnlyHandle))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("snapshot_only.jsonl"),
+            tools::TaskLogConfig::default(),
+        )
+        .unwrap(),
+    );
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_path_buf(),
+        ))),
+        Arc::clone(&tasks),
+    )
+    .with_backend(Arc::new(SnapshotOnlyBackend));
+
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "echo big".into(),
+                timeout: Some(5000),
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    assert!(started.ok, "{}", started.prompt_text);
+    let task_id = started
+        .prompt_text
+        .lines()
+        .find_map(|line| line.strip_prefix("task_id: "))
+        .expect("task_id")
+        .trim()
+        .to_string();
+
+    use tools::implementations::task_output::{TaskOutputArgs, TaskOutputTool};
+    let output = TaskOutputTool {
+        tasks: Arc::clone(&tasks),
+    }
+    .run(
+        &ctx(dir.path()),
+        TaskOutputArgs {
+            task_ids: vec![task_id],
+            timeout: Some(5000),
+        },
+    )
+    .await;
+    assert!(output.ok, "{}", output.prompt_text);
+    assert!(
+        output
+            .prompt_text
+            .contains("log_availability: backend_capture_limit"),
+        "{}",
+        output.prompt_text
+    );
+    assert!(
+        output
+            .prompt_text
+            .contains("[truncated - partial log saved (backend_capture_limit)"),
+        "{}",
+        output.prompt_text
+    );
+    assert!(
+        !output.prompt_text.contains("for full content"),
+        "{}",
+        output.prompt_text
+    );
+    store.quiesce_for_delete().await;
+}
+
+#[tokio::test]
+async fn block_until_ms_completing_in_foreground_spills_full_log_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("block_fg.jsonl"),
+            tools::TaskLogConfig::default(),
+        )
+        .unwrap(),
+    );
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_path_buf(),
+        ))),
+        Arc::clone(&tasks),
+    );
+    let out = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "python3 -c 'import sys; sys.stdout.write(\"BLOCK_HEAD\\n\" + (\"x\"*90 + \"\\n\")*420 + \"BLOCK_TAIL\\n\")'".into(),
+                timeout: Some(10_000),
+                description: None,
+                block_until_ms: Some(5_000),
+            },
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(out.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(
+        out.prompt_text.contains("Full output: "),
+        "{}",
+        out.prompt_text
+    );
+    assert!(
+        !out.prompt_text.contains("Partial output"),
+        "{}",
+        out.prompt_text
+    );
+    let path_str = out
+        .prompt_text
+        .split("Full output: ")
+        .nth(1)
+        .and_then(|rest| rest.split(". Use read_file").next())
+        .expect("full output path");
+    let full = std::fs::read_to_string(path_str).unwrap();
+    assert!(full.contains("BLOCK_HEAD"));
+    assert!(full.contains("BLOCK_TAIL"));
+    assert!(
+        full.len() > 32 * 1024,
+        "expected >32KB full log, got {}",
+        full.len()
+    );
+    store.quiesce_for_delete().await;
 }

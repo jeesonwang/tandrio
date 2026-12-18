@@ -104,6 +104,11 @@ pub enum SamplingAccessError {
 
 pub trait SamplingAccess: Send + Sync {
     fn owner(&self) -> SamplingOwner;
+    /// Whether an automatic child route is already authorized for ordinary sampling.
+    /// This check must not log in, issue a permit or promote an auxiliary grant.
+    fn allows_child_model(&self, _provider: &str, _model: &str) -> bool {
+        false
+    }
     fn begin_turn(&self, scope: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError>;
     /// Revalidate discovery publication against current login/source generation.
     /// This does not invalidate already started model turns.

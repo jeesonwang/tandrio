@@ -37,13 +37,13 @@ fn base_items(args: &str) -> Vec<ConversationItem> {
 fn encode_matches_fixture() {
     let req = make_req(
         "gpt-5",
-        base_items(r#"{"target_file":"a.rs"}"#),
+        base_items(r#"{"file_path":"a.rs"}"#),
         vec![ToolSpec {
             name: "read_file".into(),
             description: "Read a file".into(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": { "target_file": { "type": "string" } }
+                "properties": { "file_path": { "type": "string" } }
             }),
         }],
     );
@@ -142,7 +142,7 @@ fn prompt_cache_key_is_never_forwarded() {
 fn cache_control_marks_system_last_tool_and_conversation() {
     let req = make_req(
         "gpt-5",
-        base_items(r#"{"target_file":"a.rs"}"#),
+        base_items(r#"{"file_path":"a.rs"}"#),
         vec![
             ToolSpec {
                 name: "read_file".into(),
@@ -755,7 +755,7 @@ fn tool_spec() -> ToolSpec {
         description: "Read a file".into(),
         parameters: serde_json::json!({
             "type": "object",
-            "properties": { "target_file": { "type": "string" } }
+            "properties": { "file_path": { "type": "string" } }
         }),
     }
 }

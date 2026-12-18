@@ -17,6 +17,7 @@ pub const MAX_MULTI_WAIT_IDS: usize = 20;
 const MAX_WAIT_MS: u64 = 300_000;
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TaskOutputArgs {
     #[serde(
         default,
@@ -37,39 +38,55 @@ pub struct TaskOutputArgs {
         description = "Max wait in milliseconds for those bash tasks, up to 300000. The default is 0. A positive value waits until the bash tasks finish; omit or pass 0 for a non-blocking status poll. This does not wait on subagents."
     )]
     pub timeout: Option<u64>,
-    #[serde(
-        default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
-    )]
-    #[schemars(
-        with = "IntegerSchema",
-        description = "Optional byte offset for paginated log reading (single task_id only; ignores timeout)."
-    )]
-    pub offset: Option<u64>,
-    #[serde(
-        default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
-    )]
-    #[schemars(
-        with = "IntegerSchema",
-        description = "Optional maximum bytes to read per log page (>= 1, single task_id only; ignores timeout; capped so the JSON response fits within 16 KiB)."
-    )]
-    pub length: Option<usize>,
 }
 
 pub struct TaskOutputTool {
     pub tasks: Arc<TaskRegistry>,
 }
 
-fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot) -> String {
-    let mut body = snap.output.clone();
-    if !body.is_empty() {
-        if !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push('\n');
+fn task_output_file(
+    tasks: &TaskRegistry,
+    id: &str,
+    rec: Option<&crate::tasks::TaskRecordSnapshot>,
+) -> Option<std::path::PathBuf> {
+    if rec.is_some_and(|r| {
+        matches!(
+            r.log_availability,
+            crate::tasks::LogAvailability::Evicted | crate::tasks::LogAvailability::Unavailable
+        )
+    }) {
+        return None;
     }
+    tasks.log_path(id).filter(|p| p.is_file())
+}
+
+fn trim_output_tail_for_budget(output: &str, budget: usize) -> &str {
+    if output.len() <= budget {
+        return output;
+    }
+    let start = crate::paths::ceil_char_boundary(output, output.len().saturating_sub(budget));
+    let tail = &output[start..];
+    if let Some(nl) = tail.find('\n') {
+        if nl <= tail.len() / 4 {
+            return &tail[nl + 1..];
+        }
+    }
+    tail
+}
+
+fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot, max_bytes: usize) -> String {
     let rec = tasks.record_snapshot(id);
+    let output_file = task_output_file(tasks, id, rec.as_ref());
+    let has_persistent_store = tasks.log_store().is_some_and(|store| store.is_persistent());
+    let effective_avail = rec.as_ref().map(|r| {
+        if !has_persistent_store && r.log_availability == crate::tasks::LogAvailability::Available {
+            crate::tasks::LogAvailability::Unavailable
+        } else {
+            r.log_availability.clone()
+        }
+    });
+
+    let mut meta = String::new();
     let status_line = if let Some(ref r) = rec {
         if r.phase == crate::tasks::TaskPhase::Draining {
             "draining".to_string()
@@ -79,9 +96,9 @@ fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot) -> String 
     } else {
         snap.status.as_line()
     };
-    body.push_str(&status_line);
+    meta.push_str(&status_line);
 
-    if let Some(r) = rec {
+    if let Some(ref r) = rec {
         if let Some(ref term) = r.termination {
             let term_str = match term {
                 crate::tasks::TerminationReason::Exited(c) => format!("exited ({c})"),
@@ -96,23 +113,84 @@ fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot) -> String 
                 crate::tasks::TerminationReason::WaitError(e) => format!("wait_error: {e}"),
                 crate::tasks::TerminationReason::Unknown => "unknown".to_string(),
             };
-            body.push_str(&format!("\ntermination_reason: {term_str}"));
+            meta.push_str(&format!("\ntermination_reason: {term_str}"));
         }
         if r.cleanup_unconfirmed {
-            body.push_str("\ncleanup_unconfirmed: true");
+            meta.push_str("\ncleanup_unconfirmed: true");
         }
         if r.output_drain_incomplete {
-            body.push_str("\noutput_drain_incomplete: true");
+            meta.push_str("\noutput_drain_incomplete: true");
         }
-        let log_avail_str = match &r.log_availability {
+        let log_avail_str = match effective_avail.as_ref().unwrap_or(&r.log_availability) {
             crate::tasks::LogAvailability::Available => "available",
             crate::tasks::LogAvailability::Unavailable => "unavailable",
             crate::tasks::LogAvailability::Incomplete(reason) => reason.as_str(),
             crate::tasks::LogAvailability::Evicted => "evicted",
         };
-        body.push_str(&format!("\nlog_availability: {log_avail_str}"));
+        meta.push_str(&format!("\nlog_availability: {log_avail_str}"));
     }
-    body
+    if let Some(ref path) = output_file {
+        meta.push_str(&format!("\noutput_file: {}", path.display()));
+    }
+
+    let already_truncated = rec
+        .as_ref()
+        .is_some_and(|r| r.output_bytes > snap.output.len() as u64)
+        || snap.output.contains("\n\n[truncated ");
+
+    let plain = if snap.output.is_empty() {
+        meta.clone()
+    } else if snap.output.ends_with('\n') {
+        format!("{}\n{meta}", snap.output)
+    } else {
+        format!("{}\n\n{meta}", snap.output)
+    };
+
+    if !already_truncated && plain.len() <= max_bytes {
+        return plain;
+    }
+
+    let notice = match (effective_avail.as_ref(), output_file.is_some()) {
+        (Some(crate::tasks::LogAvailability::Available) | None, true) => {
+            "[truncated - use read_file on output_file for full content]".to_string()
+        }
+        (Some(crate::tasks::LogAvailability::Incomplete(reason)), true) => format!(
+            "[truncated - partial log saved ({reason}); use read_file on output_file to inspect captured content]"
+        ),
+        (Some(crate::tasks::LogAvailability::Incomplete(reason)), false) => format!(
+            "[truncated - full output unavailable ({reason}); re-run with a narrower command or pipe through head/tail/grep]"
+        ),
+        (Some(crate::tasks::LogAvailability::Evicted), _) => {
+            "[truncated - full output unavailable (log evicted); re-run with a narrower command or pipe through head/tail/grep]"
+                .to_string()
+        }
+        (Some(crate::tasks::LogAvailability::Unavailable), _) | (None, false) => {
+            "[truncated - full output unavailable (no persistent log); re-run with a narrower command or pipe through head/tail/grep]"
+                .to_string()
+        }
+        (Some(crate::tasks::LogAvailability::Available), false) => {
+            "[truncated - full output unavailable (log file missing); re-run with a narrower command or pipe through head/tail/grep]"
+                .to_string()
+        }
+    };
+    let footer = format!("{notice}\n\n{meta}");
+    if footer.len() >= max_bytes {
+        return footer[..crate::paths::floor_char_boundary(&footer, max_bytes)].to_string();
+    }
+    let content_budget = max_bytes.saturating_sub(footer.len() + 1);
+    let trimmed = trim_output_tail_for_budget(&snap.output, content_budget);
+    let mut out = if trimmed.is_empty() {
+        footer
+    } else if trimmed.ends_with('\n') {
+        format!("{trimmed}{footer}")
+    } else {
+        format!("{trimmed}\n{footer}")
+    };
+    if out.len() > max_bytes {
+        let end = crate::paths::floor_char_boundary(&out, max_bytes);
+        out.truncate(end);
+    }
+    out
 }
 
 fn is_finished(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot) -> bool {
@@ -172,11 +250,11 @@ impl Tool for TaskOutputTool {
     }
 
     fn description(&self) -> &'static str {
-        "Get status/output snapshots from background bash tasks, or paginate full logs for a single task.\n\n\
+        "Get status and output snapshots from background bash tasks.\n\n\
          Usage notes:\n\
-         - Pass 1 to at most 20 ids via task_ids for bash tasks (does not wait on subagents). Snapshot mode returns current output tail, status, termination_reason, and log_availability.\n\
-         - Snapshot/wait mode (when offset and length are omitted): timeout defaults to 0 (non-blocking); positive timeout (up to 300000 ms) waits until all of those bash tasks complete.\n\
-         - Paginated log mode (when offset or length >= 1 is provided): requires a single task_id, ignores timeout (never waits), and returns JSON with task_id, offset, next_offset, total_log_bytes, total_stream_bytes, content, eof, completed, and log_availability (capped so each response fits under 16 KiB)."
+         - Pass 1 to at most 20 ids via task_ids for bash tasks (does not wait on subagents). Returns current output, status, termination_reason, log_availability, and output_file when a persistent log exists.\n\
+         - timeout defaults to 0 (non-blocking snapshot); positive timeout (up to 300000 ms) waits until all of those bash tasks complete.\n\
+         - Output is capped at 16KB (16384 bytes); when truncated and output_file is reported, use read_file with offset/limit to inspect it (check log_availability for whether the log is full or partial)."
     }
 
     fn should_defer(&self) -> bool {
@@ -187,27 +265,7 @@ impl Tool for TaskOutputTool {
         "task output log poll wait background bash status"
     }
 
-    fn parameters_schema(&self) -> serde_json::Value {
-        let mut schema = crate::schema::generate_schema::<Self::Args>();
-        if let Some(length) = schema
-            .get_mut("properties")
-            .and_then(serde_json::Value::as_object_mut)
-            .and_then(|props| props.get_mut("length"))
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            length.insert("minimum".to_string(), serde_json::json!(1));
-        }
-        schema
-    }
-
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        if args.length == Some(0) {
-            return ToolRunResult::new(
-                false,
-                "invalid arguments: length must be at least 1",
-                "invalid arguments",
-            );
-        }
         let ids = resolve_task_ids(&args.task_ids);
         if ids.is_empty() {
             return ToolRunResult::new(
@@ -225,183 +283,6 @@ impl Tool for TaskOutputTool {
                 "invalid arguments",
             );
         }
-        if ids.len() != 1 && (args.offset.is_some() || args.length.is_some()) {
-            return ToolRunResult::new(
-                false,
-                "invalid arguments: Pagination parameters (offset/length) are only supported for a single task ID.",
-                "invalid arguments",
-            );
-        }
-
-        if args.offset.is_some() || args.length.is_some() {
-            let id = &ids[0];
-            let Some(log_store) = self.tasks.log_store() else {
-                return ToolRunResult::new(
-                    false,
-                    format!("Task log unavailable for {id} (no log storage configured)"),
-                    "log unavailable",
-                );
-            };
-            let offset = args.offset.unwrap_or(0);
-            let length = args
-                .length
-                .unwrap_or(crate::task_logs::DEFAULT_SAFE_LOG_PAGE_BYTES)
-                .clamp(4, crate::task_logs::DEFAULT_SAFE_LOG_PAGE_BYTES);
-            return match log_store.read_log_page_raw(id, offset, length) {
-                Ok(raw) => {
-                    let page = raw.page;
-                    let snap = self.tasks.record_snapshot(id);
-                    let termination_reason = snap.as_ref().and_then(|s| s.termination.clone());
-                    let cleanup_unconfirmed = snap
-                        .as_ref()
-                        .map(|s| s.cleanup_unconfirmed)
-                        .unwrap_or(false);
-
-                    #[derive(Debug, serde::Serialize)]
-                    struct PaginatedResponse {
-                        task_id: String,
-                        offset: u64,
-                        next_offset: u64,
-                        total_log_bytes: u64,
-                        total_stream_bytes: u64,
-                        content: String,
-                        eof: bool,
-                        completed: bool,
-                        log_availability: crate::tasks::LogAvailability,
-                        integrity_note: Option<String>,
-                        termination_reason: Option<crate::tasks::TerminationReason>,
-                        cleanup_unconfirmed: bool,
-                    }
-
-                    let build_resp =
-                        |content: String,
-                         next_offset: u64,
-                         eof: bool,
-                         integrity_note: Option<String>| {
-                            PaginatedResponse {
-                                task_id: page.task_id.clone(),
-                                offset: page.offset,
-                                next_offset,
-                                total_log_bytes: page.total_log_bytes,
-                                total_stream_bytes: page.total_stream_bytes,
-                                content,
-                                eof,
-                                completed: page.completed,
-                                log_availability: page.log_availability.clone(),
-                                integrity_note,
-                                termination_reason: termination_reason.clone(),
-                                cleanup_unconfirmed,
-                            }
-                        };
-
-                    let mut raw_take = raw.raw_buf.len();
-                    let mut content = page.content;
-                    let mut integrity_note = page.integrity_note;
-                    let mut truncated_by_json_cap = false;
-
-                    let initial_next_offset = page.offset + raw_take as u64;
-                    let initial_eof = initial_next_offset >= raw.file_len;
-                    let initial_resp = build_resp(
-                        content.clone(),
-                        initial_next_offset,
-                        initial_eof,
-                        integrity_note.clone(),
-                    );
-                    if raw_take > 0
-                        && serde_json::to_string_pretty(&initial_resp)
-                            .is_ok_and(|s| s.len() > MAX_DISPLAY_BYTES)
-                    {
-                        let lo_floor =
-                            crate::task_logs::first_decodable_unit_len(&raw.raw_buf).min(raw_take);
-                        if lo_floor < raw_take {
-                            let mut lo = lo_floor;
-                            let mut hi = raw_take - 1;
-                            let mut best: Option<(String, usize, bool)> = None;
-                            while lo <= hi {
-                                let mid = lo + (hi - lo) / 2;
-                                let (cand_content, cand_take, cand_lossy) =
-                                    crate::task_logs::decode_log_prefix(&raw.raw_buf[..mid], false);
-                                if cand_take == 0 {
-                                    lo = mid + 1;
-                                    continue;
-                                }
-                                let cand_next = page.offset + cand_take as u64;
-                                let cand_note =
-                                    cand_lossy.then(|| "lossy_utf8_decoding".to_string());
-                                let cand_resp =
-                                    build_resp(cand_content.clone(), cand_next, false, cand_note);
-                                let fits = serde_json::to_string_pretty(&cand_resp)
-                                    .is_ok_and(|s| s.len() <= MAX_DISPLAY_BYTES);
-                                if fits {
-                                    best = Some((cand_content, cand_take, cand_lossy));
-                                    lo = mid + 1;
-                                } else if mid <= lo_floor {
-                                    break;
-                                } else {
-                                    hi = mid - 1;
-                                }
-                            }
-                            if let Some((cand_content, cand_take, cand_lossy)) = best {
-                                content = cand_content;
-                                raw_take = cand_take;
-                                integrity_note =
-                                    cand_lossy.then(|| "lossy_utf8_decoding".to_string());
-                                truncated_by_json_cap = true;
-                            }
-                        }
-                    }
-
-                    let next_offset = if raw.raw_buf.is_empty() {
-                        page.next_offset
-                    } else {
-                        page.offset + raw_take as u64
-                    };
-                    let eof = if raw.raw_buf.is_empty() {
-                        page.eof
-                    } else {
-                        !truncated_by_json_cap && next_offset >= raw.file_len
-                    };
-                    let resp = build_resp(content.clone(), next_offset, eof, integrity_note);
-
-                    let prompt_text = serde_json::to_string_pretty(&resp).unwrap_or_default();
-                    let result = ToolRunResult::new(
-                        true,
-                        prompt_text,
-                        format!("get_task_output {id} (offset {offset}..{next_offset})"),
-                    );
-                    with_task_display(
-                        result,
-                        vec![TaskItem {
-                            id: clamp_display_text(id, MAX_DISPLAY_BYTES),
-                            status: if page.completed {
-                                ToolDisplayStatus::Completed { exit_code: None }
-                            } else {
-                                ToolDisplayStatus::Running
-                            },
-                            output: content,
-                            output_truncated: false,
-                        }],
-                    )
-                }
-                Err(crate::task_logs::TaskLogError::NotFound(id)) => {
-                    let message = self.tasks.not_found_message(&id, false);
-                    with_task_display(
-                        ToolRunResult::new(false, message.clone(), "unknown task"),
-                        vec![task_item(&id, None, message)],
-                    )
-                }
-                Err(crate::task_logs::TaskLogError::Unavailable) => ToolRunResult::new(
-                    false,
-                    format!("Task log unavailable for {id}"),
-                    "log unavailable",
-                ),
-                Err(err) => ToolRunResult::new(
-                    false,
-                    format!("Failed to read task log for {id}: {err}"),
-                    "io error",
-                ),
-            };
-        }
 
         let waits = args.timeout.is_some_and(|ms| ms > 0);
         let timeout = args.timeout.unwrap_or(0).min(MAX_WAIT_MS);
@@ -413,13 +294,20 @@ impl Tool for TaskOutputTool {
                 .collect()
         };
 
+        if let Some(store) = self.tasks.log_store() {
+            if store.is_persistent() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), store.flush())
+                    .await;
+            }
+        }
+
         if ids.len() == 1 {
             let id = &ids[0];
             return match results.into_iter().next().and_then(|(_, snap)| snap) {
                 Some(snap) => with_task_display(
                     ToolRunResult::new(
                         true,
-                        snapshot_text(&self.tasks, id, &snap),
+                        snapshot_text(&self.tasks, id, &snap, MAX_DISPLAY_BYTES),
                         format!("get_task_output {id}"),
                     ),
                     vec![task_item(id, Some(&snap), String::new())],
@@ -443,22 +331,22 @@ impl Tool for TaskOutputTool {
             })
             .count();
         let mode = if waits { "wait_all" } else { "poll" };
+        let summary_line = format!("{completed}/{total} tasks completed ({mode})");
         let mut sections = Vec::new();
         let mut tasks = Vec::with_capacity(results.len());
-        // Keep every task's identity and terminal status within the model's
-        // result budget rather than letting one noisy task hide its peers.
-        let output_budget = (MAX_DISPLAY_BYTES / total.max(1)).saturating_sub(512);
+        // Reserve room for headers, separators, and summary so every task fits in 16 KiB.
+        let fixed_overhead = total * 80 + summary_line.len() + 32;
+        let per_task_budget = MAX_DISPLAY_BYTES
+            .saturating_sub(fixed_overhead)
+            .checked_div(total.max(1))
+            .unwrap_or(0)
+            .max(256);
         for (id, snap) in &results {
             match snap {
                 Some(snap) => {
-                    let mut bounded = snap.clone();
-                    bounded.output = crate::implementations::bash::truncate_head_tail(
-                        &snap.output,
-                        output_budget.saturating_sub(64),
-                    );
                     sections.push(format!(
                         "=== {id} ===\n{}",
-                        snapshot_text(&self.tasks, id, &bounded)
+                        snapshot_text(&self.tasks, id, snap, per_task_budget)
                     ));
                     tasks.push(task_item(id, Some(snap), String::new()));
                 }
@@ -469,13 +357,9 @@ impl Tool for TaskOutputTool {
                 }
             }
         }
-        sections.push(format!("{completed}/{total} tasks completed ({mode})"));
+        sections.push(summary_line.clone());
         with_task_display(
-            ToolRunResult::new(
-                true,
-                sections.join("\n\n"),
-                format!("{completed}/{total} tasks completed ({mode})"),
-            ),
+            ToolRunResult::new(true, sections.join("\n\n"), summary_line),
             tasks,
         )
     }
@@ -545,6 +429,8 @@ mod tests {
         assert!(props.contains_key("timeout"), "{schema}");
         assert!(!props.contains_key("timeout_ms"), "{schema}");
         assert!(!props.contains_key("task_id"), "{schema}");
+        assert!(!props.contains_key("offset"), "{schema}");
+        assert!(!props.contains_key("length"), "{schema}");
         let timeout = &props["timeout"];
         assert_eq!(timeout["type"], "integer", "{schema}");
         assert!(timeout.get("format").is_none(), "{schema}");
@@ -553,6 +439,37 @@ mod tests {
         assert!(
             !desc.contains("timeout_ms"),
             "schema description must not advertise parse-only aliases: {desc}"
+        );
+        assert!(
+            serde_json::from_value::<TaskOutputArgs>(serde_json::json!({
+                "task_ids": ["b-1"],
+                "offset": 0
+            }))
+            .is_err(),
+            "offset must be rejected as an unknown field"
+        );
+        assert!(
+            serde_json::from_value::<TaskOutputArgs>(serde_json::json!({
+                "task_ids": ["b-1"],
+                "length": 100
+            }))
+            .is_err(),
+            "length must be rejected as an unknown field"
+        );
+    }
+
+    #[test]
+    fn task_output_description_and_truncation_notice_stay_consistent() {
+        let tool = TaskOutputTool {
+            tasks: Arc::new(TaskRegistry::new()),
+        };
+        let desc = tool.description();
+        assert!(desc.contains("16KB (16384 bytes)"), "{desc}");
+        assert!(desc.contains("read_file"), "{desc}");
+        assert!(desc.contains("output_file"), "{desc}");
+        assert!(
+            !desc.contains("offset/length") && !desc.contains("offset and length"),
+            "{desc}"
         );
     }
 
@@ -574,8 +491,6 @@ mod tests {
                 TaskOutputArgs {
                     task_ids: vec![],
                     timeout: None,
-                    offset: None,
-                    length: None,
                 },
             )
             .await;
@@ -597,8 +512,6 @@ mod tests {
                 TaskOutputArgs {
                     task_ids: ids,
                     timeout: None,
-                    offset: None,
-                    length: None,
                 },
             )
             .await;
@@ -621,8 +534,6 @@ mod tests {
                 TaskOutputArgs {
                     task_ids: vec!["missing-a".into(), "missing-b".into()],
                     timeout: Some(0),
-                    offset: None,
-                    length: None,
                 },
             )
             .await;
@@ -634,5 +545,207 @@ mod tests {
             "{}",
             out.prompt_text
         );
+    }
+
+    #[tokio::test]
+    async fn single_and_multi_task_snapshots_report_output_file_and_unavailable_fallback() {
+        use crate::{TaskLogConfig, TaskLogStore, TaskStatus, TerminationReason};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            TaskLogStore::new_persistent(dir.path().join("sess.jsonl"), TaskLogConfig::default())
+                .unwrap(),
+        );
+        let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+        let large_a = (1..=600)
+            .map(|i| format!("line-{i:04}-payload-0123456789"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let large_b = "b".repeat(20_000);
+        let id_a = tasks.insert_test_task(
+            "gen a",
+            Arc::new(std::sync::Mutex::new(large_a.clone())),
+            TaskStatus::Exited(0),
+        );
+        let id_b = tasks.insert_test_task(
+            "gen b",
+            Arc::new(std::sync::Mutex::new(large_b.clone())),
+            TaskStatus::Exited(0),
+        );
+        store.append_chunk(&id_a, large_a.as_bytes());
+        store.append_chunk(&id_b, large_b.as_bytes());
+        store.flush().await.unwrap();
+        let _ = tasks.commit_terminal(&id_a, TerminationReason::Exited(0), false, false, None);
+        let _ = tasks.commit_terminal(&id_b, TerminationReason::Exited(0), false, false, None);
+
+        let tool = TaskOutputTool {
+            tasks: Arc::clone(&tasks),
+        };
+        let single = tool
+            .run(
+                &ctx(),
+                TaskOutputArgs {
+                    task_ids: vec![id_a.clone()],
+                    timeout: None,
+                },
+            )
+            .await;
+        assert!(single.ok);
+        assert!(single.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(
+            single
+                .prompt_text
+                .contains("[truncated - use read_file on output_file for full content]"),
+            "{}",
+            single.prompt_text
+        );
+        let expected_path_a = store.log_path_for(&id_a).unwrap();
+        assert!(
+            single
+                .prompt_text
+                .contains(&format!("output_file: {}", expected_path_a.display())),
+            "{}",
+            single.prompt_text
+        );
+
+        let multi = tool
+            .run(
+                &ctx(),
+                TaskOutputArgs {
+                    task_ids: vec![id_a.clone(), id_b.clone()],
+                    timeout: None,
+                },
+            )
+            .await;
+        assert!(multi.ok);
+        assert!(
+            multi.prompt_text.len() <= MAX_DISPLAY_BYTES,
+            "len={}",
+            multi.prompt_text.len()
+        );
+        assert!(multi
+            .prompt_text
+            .contains(&format!("output_file: {}", expected_path_a.display())));
+        let expected_path_b = store.log_path_for(&id_b).unwrap();
+        assert!(multi
+            .prompt_text
+            .contains(&format!("output_file: {}", expected_path_b.display())));
+
+        // Without persistent store (in-memory / unavailable log), snapshot warns file unavailable.
+        let mem_tasks = Arc::new(TaskRegistry::new());
+        let id_mem = mem_tasks.insert_test_task(
+            "mem",
+            Arc::new(std::sync::Mutex::new(large_b)),
+            TaskStatus::Exited(0),
+        );
+        let mem_tool = TaskOutputTool { tasks: mem_tasks };
+        let mem_out = mem_tool
+            .run(
+                &ctx(),
+                TaskOutputArgs {
+                    task_ids: vec![id_mem],
+                    timeout: None,
+                },
+            )
+            .await;
+        assert!(mem_out.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(
+            mem_out
+                .prompt_text
+                .contains("[truncated - full output unavailable (no persistent log); re-run with a narrower command or pipe through head/tail/grep]"),
+            "{}",
+            mem_out.prompt_text
+        );
+        assert!(!mem_out.prompt_text.contains("output_file:"));
+
+        // Incomplete log keeps output_file but accurately labels the saved log as partial.
+        store.mark_pre_promotion_loss(&id_a, 512);
+        let incomplete = tool
+            .run(
+                &ctx(),
+                TaskOutputArgs {
+                    task_ids: vec![id_a.clone()],
+                    timeout: None,
+                },
+            )
+            .await;
+        assert!(
+            incomplete.prompt_text.contains(
+                "[truncated - partial log saved (pre_promotion_limit); use read_file on output_file to inspect captured content]"
+            ),
+            "{}",
+            incomplete.prompt_text
+        );
+        assert!(
+            !incomplete.prompt_text.contains("for full content"),
+            "{}",
+            incomplete.prompt_text
+        );
+        assert!(
+            incomplete
+                .prompt_text
+                .contains(&format!("output_file: {}", expected_path_a.display())),
+            "{}",
+            incomplete.prompt_text
+        );
+
+        // Evicted log omits output_file and explains eviction.
+        let _ = store.mark_delivered(&id_b);
+        assert!(store.evict_delivered_log(&id_b));
+        let evicted = tool
+            .run(
+                &ctx(),
+                TaskOutputArgs {
+                    task_ids: vec![id_b.clone()],
+                    timeout: None,
+                },
+            )
+            .await;
+        assert!(
+            evicted.prompt_text.contains(
+                "[truncated - full output unavailable (log evicted); re-run with a narrower command or pipe through head/tail/grep]"
+            ),
+            "{}",
+            evicted.prompt_text
+        );
+        assert!(!evicted.prompt_text.contains("output_file:"));
+
+        // Missing file while metadata still claims Available reports log file missing cleanly.
+        let id_missing = tasks.insert_test_task(
+            "gen c",
+            Arc::new(std::sync::Mutex::new("c".repeat(20_000))),
+            TaskStatus::Exited(0),
+        );
+        store.append_chunk(&id_missing, &"c".repeat(20_000).into_bytes());
+        store.flush().await.unwrap();
+        let _ = tasks.commit_terminal(
+            &id_missing,
+            TerminationReason::Exited(0),
+            false,
+            false,
+            None,
+        );
+        let path_missing = store.log_path_for(&id_missing).unwrap();
+        std::fs::remove_file(&path_missing).unwrap();
+        let missing_out = tool
+            .run(
+                &ctx(),
+                TaskOutputArgs {
+                    task_ids: vec![id_missing],
+                    timeout: None,
+                },
+            )
+            .await;
+        assert!(
+            missing_out.prompt_text.contains(
+                "[truncated - full output unavailable (log file missing); re-run with a narrower command or pipe through head/tail/grep]"
+            ),
+            "{}",
+            missing_out.prompt_text
+        );
+        assert!(!missing_out.prompt_text.contains("output_file:"));
+
+        store.quiesce_for_delete().await;
     }
 }

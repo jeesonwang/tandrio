@@ -224,7 +224,16 @@ async fn responses_full_fork_reuses_parent_request_surface_and_delivers_structur
                 if tool_output(&request, ASK_CALL).is_some() {
                     message(&review_body)
                 } else {
-                    function(ASK_CALL, "ask_user", json!({"question":"Choose a color."}))
+                    function(ASK_CALL, "ask_user", json!({
+                        "questions": [{
+                            "header": "Color",
+                            "question": "Choose a color.",
+                            "options": [
+                                {"label": "Red", "description": "Warm color"},
+                                {"label": "Blue", "description": "Cool color"}
+                            ]
+                        }]
+                    }))
                 }
             } else if is_parent(&request) {
                 if request["input"].to_string().contains(CHILD_DONE)
@@ -1319,7 +1328,7 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
         }
         Some(Script::Tool) => {
             let body = sse(&[
-                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_list","type":"function","function":{"name":"list_dir","arguments":"{\"target_directory\":\".\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_list","type":"function","function":{"name":"list_dir","arguments":"{\"file_path\":\".\"}"}}]},"finish_reason":"tool_calls"}]}"#,
             ]);
             write_bytes(&mut socket, &sse_response(&body)).await
         }
@@ -1485,12 +1494,12 @@ fn write_script(path: &Path, content: &str) -> Script {
     file_tool_script(
         "call_w",
         "write_file",
-        json!({"path": path, "content": content}),
+        json!({"file_path": path, "content": content}),
     )
 }
 
 fn read_script(path: &Path) -> Script {
-    file_tool_script("call_r", "read_file", json!({"target_file": path}))
+    file_tool_script("call_r", "read_file", json!({"file_path": path}))
 }
 
 fn file_tool_script(id: &str, name: &str, arguments: Value) -> Script {

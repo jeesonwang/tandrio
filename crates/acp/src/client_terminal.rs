@@ -1027,7 +1027,9 @@ impl CommandHandle for ClientHandle {
         let response: v1::TerminalOutputResponse = serde_json::from_value(value)
             .map_err(|_| BackendError::io("terminal output response is invalid"))?;
         let _ = cursor;
-        Ok(authoritative_output(response.output.into_bytes()))
+        let mut out = authoritative_output(response.output.into_bytes());
+        out.truncated |= response.truncated;
+        Ok(out)
     }
 
     async fn wait(&self) -> BackendResult<CommandExit> {
@@ -2188,5 +2190,16 @@ mod helper_snapshot_fix_tests {
             native.readonly_env_policy(),
             tools::ReadonlyEnvPolicy::InheritsHostProcess
         );
+    }
+
+    #[test]
+    fn authoritative_output_preserves_remote_truncated_flag_when_combined() {
+        let mut out = authoritative_output(b"small".to_vec());
+        assert!(!out.truncated);
+        let response: v1::TerminalOutputResponse =
+            serde_json::from_value(serde_json::json!({"output": "small", "truncated": true}))
+                .unwrap();
+        out.truncated |= response.truncated;
+        assert!(out.truncated);
     }
 }

@@ -47,10 +47,10 @@ The names and quoted descriptions below are tool metadata supplied by the regist
 ### Built-in
 - "bash": "Run a shell command in a stateful session and return its output."
 - "edit_file": "Edit a file by exact string matching and replacement."
-- "get_task_output": "Get status/output snapshots from background bash tasks, or paginate full logs for a single task."
+- "get_task_output": "Get status and output snapshots from background bash tasks."
 - "grep": "Search file contents with regular expressions (ripgrep)."
 - "kill_task": "Terminate a running background task."
 - "list_dir": "Lists files and directories in a given path."
-- "todo_write": "Create and manage a structured task list. The user sees this list live — it is your primary way to show progress."
+- "todo_write": "Track progress on complex, multi-step work or when the user requests a task list."
 - "write_file": "Create or overwrite a file."
 </deferred_tools>

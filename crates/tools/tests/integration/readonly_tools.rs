@@ -38,7 +38,7 @@ async fn read_preview_hides_workspace_prefix() {
     let summary = preview_summary(
         &ctx_at(&dir),
         "read_file",
-        &serde_json::json!({ "target_file": absolute }),
+        &serde_json::json!({ "file_path": absolute }),
     )
     .await;
 
@@ -70,17 +70,23 @@ async fn read_file_offset_and_limit_use_original_line_numbers() {
         .run(
             &ctx_at(&dir),
             ReadFileArgs {
-                target_file: "notes.txt".into(),
+                file_path: "notes.txt".into(),
                 offset: Some(5),
                 limit: Some(3),
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;
     assert!(out.ok);
     let lines: Vec<&str> = out.prompt_text.lines().collect();
-    assert_eq!(lines, ["5|line-5", "6|line-6", "7|line-7"]);
+    assert_eq!(
+        lines,
+        [
+            "5|line-5",
+            "6|line-6",
+            "7|line-7",
+            "[13 more lines in file. Use offset=8 to continue.]"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -93,11 +99,9 @@ async fn read_file_result_summary_hides_workspace_prefix() {
         .run(
             &ctx_at(&dir),
             ReadFileArgs {
-                target_file: path.to_string_lossy().into_owned(),
+                file_path: path.to_string_lossy().into_owned(),
                 offset: None,
                 limit: None,
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;
@@ -117,11 +121,9 @@ async fn read_file_negative_offset_counts_from_end() {
         .run(
             &ctx_at(&dir),
             ReadFileArgs {
-                target_file: "tail.txt".into(),
+                file_path: "tail.txt".into(),
                 offset: Some(-2),
                 limit: None,
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;
@@ -133,7 +135,7 @@ async fn read_file_negative_offset_counts_from_end() {
 #[test]
 fn read_file_args_accept_string_offset_and_limit() {
     let args: ReadFileArgs = serde_json::from_value(serde_json::json!({
-        "target_file": "a.rs",
+        "file_path": "a.rs",
         "offset": "5",
         "limit": "3"
     }))
@@ -152,19 +154,21 @@ async fn read_file_defaults_to_1000_lines() {
         .run(
             &ctx_at(&dir),
             ReadFileArgs {
-                target_file: "big.txt".into(),
+                file_path: "big.txt".into(),
                 offset: None,
                 limit: None,
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;
     assert!(out.ok);
     let lines: Vec<&str> = out.prompt_text.lines().collect();
-    assert_eq!(lines.len(), 1000);
+    assert_eq!(lines.len(), 1001);
     assert_eq!(lines[0], "1|line-1");
     assert_eq!(lines[999], "1000|line-1000");
+    assert_eq!(
+        lines[1000],
+        "[Showing lines 1-1000 of 1200. Use offset=1001 to continue.]"
+    );
 }
 
 #[tokio::test]
@@ -186,7 +190,8 @@ async fn list_dir_skips_gitignore_and_does_not_expand_git() {
         .run(
             &ctx_at(&dir),
             ListDirArgs {
-                target_directory: ".".into(),
+                file_path: ".".into(),
+                limit: None,
             },
         )
         .await;
@@ -215,7 +220,8 @@ async fn list_dir_result_summary_hides_workspace_prefix() {
         .run(
             &ctx_at(&dir),
             ListDirArgs {
-                target_directory: src.to_string_lossy().into_owned(),
+                file_path: src.to_string_lossy().into_owned(),
+                limit: None,
             },
         )
         .await;
@@ -240,7 +246,8 @@ async fn list_dir_truncates_when_output_exceeds_budget() {
         .run(
             &ctx_at(&dir),
             ListDirArgs {
-                target_directory: ".".into(),
+                file_path: ".".into(),
+                limit: None,
             },
         )
         .await;
@@ -265,7 +272,8 @@ async fn list_dir_does_not_follow_symlink_directories() {
         .run(
             &ctx_at(&dir),
             ListDirArgs {
-                target_directory: ".".into(),
+                file_path: ".".into(),
+                limit: None,
             },
         )
         .await;
@@ -381,22 +389,6 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
         ctx_out.prompt_text
     );
 
-    let before = GrepTool
-        .run(
-            &ctx_at(&dir),
-            GrepArgs {
-                pattern: "needle".into(),
-                path: Some("ctx.rs".into()),
-                before_context: Some(1),
-                after_context: Some(1),
-                ..Default::default()
-            },
-        )
-        .await;
-    require_rg(&before);
-    assert!(before.prompt_text.contains("aaa"), "{}", before.prompt_text);
-    assert!(before.prompt_text.contains("bbb"), "{}", before.prompt_text);
-
     let typed = GrepTool
         .run(
             &ctx_at(&dir),
@@ -440,15 +432,15 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
     );
 
     let mut many = String::new();
-    for i in 0..2100 {
-        many.push_str(&format!("hit-{i}\n"));
+    for _ in 0..2100 {
+        many.push_str("h\n");
     }
     fs::write(dir.path().join("many.rs"), many).unwrap();
     let capped = GrepTool
         .run(
             &ctx_at(&dir),
             GrepArgs {
-                pattern: "hit-".into(),
+                pattern: "^h$".into(),
                 path: Some("many.rs".into()),
                 head_limit: Some(5000),
                 ..Default::default()
@@ -458,20 +450,92 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
     require_rg(&capped);
     assert!(capped.ok, "{}", capped.prompt_text);
     assert!(
+        capped.prompt_text.len() <= tools::MAX_DISPLAY_BYTES,
+        "{}",
+        capped.prompt_text.len()
+    );
+    assert!(
         capped.prompt_text.contains("at least") || capped.summary.contains("truncated"),
         "{}",
         capped.prompt_text
     );
-    let content_lines = capped
+    assert!(
+        capped
+            .prompt_text
+            .contains("[Output capped at 2000 matches. Narrow pattern, path, or glob.]"),
+        "{}",
+        capped.prompt_text
+    );
+    let match_lines = capped
         .prompt_text
         .lines()
         .skip(1)
-        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && trimmed.as_bytes().get(digits) == Some(&b':')
+        })
         .count();
     assert!(
-        content_lines <= 2000,
-        "head_limit cap 2000, got {content_lines}: {}",
+        match_lines <= 2000,
+        "head_limit cap 2000 matches, got {match_lines}: {}",
         capped.prompt_text.lines().count()
+    );
+
+    let mut byte_heavy = String::new();
+    for i in 0..400 {
+        byte_heavy.push_str(&format!("hit-{i} {}\n", "y".repeat(80)));
+    }
+    fs::write(dir.path().join("byte_heavy.rs"), byte_heavy).unwrap();
+    let byte_capped = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "hit-".into(),
+                path: Some("byte_heavy.rs".into()),
+                head_limit: Some(400),
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&byte_capped);
+    assert!(byte_capped.ok, "{}", byte_capped.prompt_text);
+    assert!(
+        byte_capped.prompt_text.len() <= tools::MAX_DISPLAY_BYTES,
+        "{}",
+        byte_capped.prompt_text.len()
+    );
+    assert!(
+        byte_capped
+            .prompt_text
+            .contains("Output truncated at 16KB limit"),
+        "{}",
+        byte_capped.prompt_text
+    );
+
+    fs::write(
+        dir.path().join("long.rs"),
+        format!("needle {}\n", "x".repeat(1200)),
+    )
+    .unwrap();
+    let long_out = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "needle".into(),
+                path: Some("long.rs".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&long_out);
+    assert!(long_out.ok, "{}", long_out.prompt_text);
+    assert!(
+        long_out.prompt_text.contains(
+            "[Some lines exceeded 1000 chars and were truncated; use read_file to inspect full lines.]"
+        ),
+        "{}",
+        long_out.prompt_text
     );
 }
 
@@ -518,7 +582,8 @@ mod structured_display {
             .run(
                 &ctx_at(&dir),
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
+                    limit: None,
                 },
             )
             .await

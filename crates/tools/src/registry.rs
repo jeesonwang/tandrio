@@ -20,7 +20,7 @@ pub enum PrepareError {
     InvalidArguments { message: String },
     #[error("unsupported access metadata: {message}")]
     UnsupportedAccess { message: String },
-    #[error("{0}")]
+    #[error("{}", crate::implementations::load_skill::render_model_skill_error(.0))]
     Skill(#[from] skills::SkillError),
 }
 
@@ -132,7 +132,7 @@ impl RegisteredTool {
                 invocation: PreparedInvocation::ToolArgs(args),
             }),
             (ToolOrigin::SkillLoader, RegistrationAccess::Skill { catalog }) => {
-                prepare_skill_access(catalog, args)
+                prepare_skill_access(catalog, session_home, args)
             }
             _ => Err(PrepareError::UnsupportedAccess {
                 message: format!("origin/access mismatch for {}", self.tool.id()),
@@ -143,29 +143,32 @@ impl RegisteredTool {
 
 fn prepare_skill_access(
     catalog: &Arc<SkillCatalog>,
+    session_home: Option<&Path>,
     args: serde_json::Value,
 ) -> Result<PreparedAccess, PrepareError> {
-    let name = args
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| PrepareError::InvalidArguments {
-            message: "missing skill name".into(),
+    let parsed: crate::implementations::load_skill::LoadSkillArgs = serde_json::from_value(args)
+        .map_err(|err| PrepareError::InvalidArguments {
+            message: err.to_string(),
         })?;
-    let skill_args = match args.get("args") {
-        None | Some(serde_json::Value::Null) => "",
-        Some(serde_json::Value::String(value)) => value.as_str(),
-        Some(_) => {
-            return Err(PrepareError::InvalidArguments {
-                message: "args must be a string".into(),
-            });
-        }
-    };
     let prepared = prepare_skill_call(
         Arc::clone(catalog),
-        name,
-        skill_args,
+        &parsed.name,
+        &parsed.args,
         InvocationSource::Model,
-    )?;
+    )
+    .map_err(|err| {
+        let enriched = crate::implementations::load_skill::enrich_model_skill_error(
+            err,
+            &parsed.name,
+            catalog,
+        );
+        match enriched {
+            skills::SkillError::NotFound(msg) => skills::SkillError::NotFound(
+                crate::paths::scrub_home_dir_text_with_mode(&msg, session_home, true),
+            ),
+            other => other,
+        }
+    })?;
     Ok(PreparedAccess {
         accesses: vec![ToolAccess::Read(Some(prepared.path.clone()))],
         invocation: PreparedInvocation::Skill(prepared),
@@ -281,6 +284,38 @@ impl ToolSnapshot {
 
     pub fn definitions(&self) -> Vec<ToolSpec> {
         self.plan_surface().active_specs.clone()
+    }
+
+    /// Upgrade obsolete built-in declarations in an in-memory full-history fork.
+    /// Keep the inherited set and order, including declarations restricted in the
+    /// child. Execution still goes through resolve_allowed and the child's scope.
+    pub fn migrate_inherited_declarations(&self, specs: &mut [ToolSpec]) {
+        for spec in specs {
+            let props = &spec.parameters["properties"];
+            let legacy = match spec.name.as_str() {
+                "read_file" => ["target_file", "byte_offset", "byte_limit"]
+                    .iter()
+                    .any(|key| props.get(*key).is_some()),
+                "list_dir" => props.get("target_directory").is_some(),
+                "write_file" => props.get("path").is_some(),
+                "ask_user" => props.get("question").is_some() || props.get("schema").is_some(),
+                "get_task_output" => props.get("offset").is_some() || props.get("length").is_some(),
+                "grep" => ["-B", "-A", "-C"]
+                    .iter()
+                    .any(|key| props.get(*key).is_some()),
+                "todo_write" => props.get("merge").is_some(),
+                _ => false,
+            };
+            if legacy {
+                if let Some(entry) = self
+                    .tools
+                    .get(&spec.name)
+                    .filter(|entry| entry.origin == ToolOrigin::Builtin)
+                {
+                    *spec = entry.tool.definition();
+                }
+            }
+        }
     }
 
     pub fn hidden_deferred_names(&self) -> BTreeSet<String> {

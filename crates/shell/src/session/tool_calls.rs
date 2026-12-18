@@ -304,8 +304,12 @@ impl tools::TerminalObserver for TerminalEventObserver {
 const TOOL_OUTPUT_CHANNEL_CAPACITY: usize = 64;
 const TOOL_RESULT_PREVIEW_BYTES: usize = 16 * 1024;
 
-fn tool_result_preview<'a>(name: &str, content: &'a str) -> (&'a str, bool) {
-    if name == "read_file" {
+fn tool_result_preview<'a>(
+    name: &str,
+    outcome: InvocationOutcome,
+    content: &'a str,
+) -> (&'a str, bool) {
+    if name == "read_file" && outcome == InvocationOutcome::Succeeded {
         return ("", false);
     }
     if content.len() <= TOOL_RESULT_PREVIEW_BYTES {
@@ -328,6 +332,7 @@ pub enum ToolBatch {
 pub(crate) struct ToolBatchExecution {
     pub(crate) batch: ToolBatch,
     pub(crate) any_succeeded: bool,
+    pub(crate) succeeded_call_ids: std::collections::HashSet<String>,
 }
 
 impl ToolBatchExecution {
@@ -335,6 +340,18 @@ impl ToolBatchExecution {
         Self {
             batch,
             any_succeeded,
+            succeeded_call_ids: Default::default(),
+        }
+    }
+
+    pub(crate) fn continue_with_succeeded(
+        any_succeeded: bool,
+        succeeded_call_ids: std::collections::HashSet<String>,
+    ) -> Self {
+        Self {
+            batch: ToolBatch::Continue,
+            any_succeeded,
+            succeeded_call_ids,
         }
     }
 
@@ -342,6 +359,7 @@ impl ToolBatchExecution {
         Self {
             batch: ToolBatch::Stop(outcome),
             any_succeeded: false,
+            succeeded_call_ids: Default::default(),
         }
     }
 }
@@ -705,7 +723,6 @@ enum DiscoveryTarget {
 struct ExecutedCall {
     evidence: Option<FileReadEvidence>,
     unverified_mutation: Option<tools::FileReadKey>,
-    local_cache: Option<tools::LocalReadCache>,
     ok: bool,
     outcome: InvocationOutcome,
     content: String,
@@ -723,12 +740,11 @@ struct ExecutedCall {
 impl ExecutedCall {
     fn terminal(name: &str, outcome: InvocationOutcome, content: impl Into<String>) -> Self {
         let content = content.into();
-        let (preview, preview_truncated) = tool_result_preview(name, &content);
+        let (preview, preview_truncated) = tool_result_preview(name, outcome, &content);
         let preview = preview.to_string();
         Self {
             evidence: None,
             unverified_mutation: None,
-            local_cache: None,
             ok: outcome == InvocationOutcome::Succeeded,
             outcome,
             summary: content.clone(),
@@ -775,7 +791,8 @@ impl ExecutedCall {
         args: &serde_json::Value,
     ) -> Self {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
-        let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
+        let (preview, preview_truncated) =
+            tool_result_preview(name, result.outcome, &result.prompt_text);
         let preview = preview.to_string();
         const MAX_SKILL_PROMPT_BYTES: usize = 64 * 1024;
         // Head/tail truncation drops middle todo lines or tool_search <functions> blocks,
@@ -806,11 +823,9 @@ impl ExecutedCall {
         .then_some(result.file_read_evidence)
         .flatten()
         .filter(FileReadEvidence::fits_display_metadata);
-        let local_cache = evidence.as_ref().and(result.local_cache);
         let mut executed = Self {
             evidence,
             unverified_mutation: None,
-            local_cache,
             ok: result.ok,
             outcome: result.outcome,
             content,
@@ -865,14 +880,16 @@ fn truncate_tool_output_with_hint(
     }
     let hint = if matches!(origin, ToolOrigin::SkillLoader) && name == "load_skill" {
         "Read remaining sections of <base_directory>/SKILL.md in chunks with read_file(offset, limit)"
-    } else if name == "get_task_output"
-        || (name == "bash"
-            && (args.get("block_until_ms").is_some_and(|v| !v.is_null())
-                || text.contains("task_id: ")))
+    } else if name == "get_task_output" {
+        "Use read_file(offset, limit) on the reported output_file if available (check log_availability)"
+    } else if name == "bash"
+        && (args.get("block_until_ms").is_some_and(|v| !v.is_null()) || text.contains("task_id: "))
     {
-        "Paginate full disk log with get_task_output(task_id=..., offset=..., length=...)"
-    } else if matches!(name, "bash" | "grep") {
-        "Re-run with a narrower path, glob, or pipeline filter"
+        "Inspect status and output_file with get_task_output, then use read_file(offset, limit) on output_file"
+    } else if name == "bash" {
+        "Read the reported Full output log file with read_file(offset, limit), or re-run with a narrower command or pipeline filter"
+    } else if name == "grep" {
+        "Re-run with a narrower path, glob, or pattern"
     } else {
         return truncate_head_tail(text, max);
     };
@@ -941,14 +958,28 @@ fn peek_tool_call_target(
     ))
 }
 
-pub(crate) fn is_spawn_agent_invocation(
+pub(super) fn spawn_agent_role(
     call: &ToolCall,
     tools: &tools::ToolSnapshot,
     reviewed: &tools::ReviewedDeclarations,
-) -> bool {
-    call.name == "spawn_agent"
-        || peek_tool_call_target(call, tools, reviewed)
-            .is_some_and(|(target, _, _)| target == "spawn_agent")
+) -> Option<String> {
+    let args = if call.name == "spawn_agent" {
+        parse_tool_arguments(&call.arguments).ok()?
+    } else {
+        let (target, _, args) = peek_tool_call_target(call, tools, reviewed)?;
+        if target != "spawn_agent" {
+            return None;
+        }
+        args
+    };
+    Some(
+        args.get("agent_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("default")
+            .to_owned(),
+    )
 }
 
 impl Slot {
@@ -1227,9 +1258,11 @@ fn mutation_lock_key_with_probe(
     match &tool.origin {
         ToolOrigin::Mcp { .. } => MutationLockKey::Exclusive,
         ToolOrigin::Builtin | ToolOrigin::SkillLoader => match tool.tool.id() {
-            "read_file" => lock_shared_path_key(cwd, session_home, args, &["target_file"], remote),
+            "read_file" => {
+                lock_shared_path_key(cwd, session_home, args, "file_path", remote, false, true)
+            }
             "list_dir" => {
-                lock_shared_path_key(cwd, session_home, args, &["target_directory"], remote)
+                lock_shared_path_key(cwd, session_home, args, "file_path", remote, true, false)
             }
             "grep" => {
                 let path = match args.get("path").and_then(serde_json::Value::as_str) {
@@ -1243,9 +1276,8 @@ fn mutation_lock_key_with_probe(
                 };
                 MutationLockKey::SharedPath(normalized.to_string_lossy().into_owned())
             }
-            "write_file" => lock_write_path_key(cwd, session_home, args, &["path"], remote),
-            "edit_file" => {
-                lock_write_path_key(cwd, session_home, args, &["file_path", "path"], remote)
+            "write_file" | "edit_file" => {
+                lock_write_path_key(cwd, session_home, args, &["file_path"], remote)
             }
             "bash" if matches!(tool.origin, ToolOrigin::Builtin) => {
                 let Ok(probe) = bash_probe else {
@@ -1273,22 +1305,22 @@ fn lock_shared_path_key(
     cwd: &std::path::Path,
     session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
-    keys: &[&str],
+    key: &str,
     remote: bool,
+    allow_empty: bool,
+    native_file_key: bool,
 ) -> MutationLockKey {
-    for key in keys {
-        if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
-            if !raw.is_empty() || *key == "target_directory" {
-                let path = resolve_session_path(cwd, session_home, raw);
-                let normalized = if remote {
-                    protocol::workspace::normalize_lexically(&path)
-                } else if *key == "target_file" {
-                    tools::FileOpLock::native_path_key(&path)
-                } else {
-                    normalize_path(path)
-                };
-                return MutationLockKey::SharedPath(normalized.to_string_lossy().into_owned());
-            }
+    if let Some(raw) = args.get(key).and_then(serde_json::Value::as_str) {
+        if !raw.is_empty() || allow_empty {
+            let path = resolve_session_path(cwd, session_home, raw);
+            let normalized = if remote {
+                protocol::workspace::normalize_lexically(&path)
+            } else if native_file_key {
+                tools::FileOpLock::native_path_key(&path)
+            } else {
+                normalize_path(path)
+            };
+            return MutationLockKey::SharedPath(normalized.to_string_lossy().into_owned());
         }
     }
     MutationLockKey::None
@@ -2768,18 +2800,6 @@ impl Coordinator<'_> {
                         continue;
                     }
                     reads.state.apply(proof);
-                    if let Some(cache) = slot
-                        .outcome
-                        .as_ref()
-                        .and_then(|result| result.local_cache.as_ref())
-                    {
-                        reads.state.set_local_cache(
-                            &cache.key,
-                            cache.digest,
-                            cache.local_stat,
-                            cache.revision.clone(),
-                        );
-                    }
                 } else if let Some(key) = slot
                     .outcome
                     .as_ref()
@@ -3167,7 +3187,6 @@ impl Coordinator<'_> {
         self.slots[index].finished = true;
         if !self.slots[index].selected_call_matches {
             executed.evidence = None;
-            executed.local_cache = None;
         }
         debug_assert_eq!(
             executed.ok,
@@ -3787,13 +3806,14 @@ struct SpawnApprovalTarget {
     provider: String,
     model: String,
     cross_provider: bool,
+    fallback_notice: Option<String>,
 }
 
 fn resolve_spawn_approval_target(
     ctx: &TurnCtx,
     call_id: &str,
     args: &serde_json::Value,
-) -> SpawnApprovalTarget {
+) -> Result<SpawnApprovalTarget, tools::SubagentError> {
     let agent_type = args
         .get("agent_type")
         .and_then(serde_json::Value::as_str)
@@ -3810,7 +3830,7 @@ fn resolve_spawn_approval_target(
         .lock()
         .ok()
         .and_then(|guard| guard.get(active_turn_id.as_deref(), call_id));
-    use crate::subagents::fork::{resolve_child_route_and_effort, resolve_role};
+    use crate::subagents::fork::{resolve_child_route_with_fallback, resolve_role};
     let role = match captured.as_ref() {
         Some(context) => resolve_role(&context.role_catalog, agent_type),
         None => resolve_role(
@@ -3818,40 +3838,48 @@ fn resolve_spawn_approval_target(
             agent_type,
         ),
     };
-    let fork_turns = match raw_fork {
+    let explicit_fork = match raw_fork {
         Some("all") => Some(tools::ForkTurns::All),
         Some("none") => Some(tools::ForkTurns::None),
-        Some(_) => None,
-        None => Some(
-            role.as_ref()
-                .ok()
-                .and_then(|role| role.fork_turns)
-                .unwrap_or_default(),
-        ),
+        _ => None,
     };
-    let effective_fork_turns = match fork_turns {
-        Some(tools::ForkTurns::All) => "all",
-        Some(tools::ForkTurns::None) => "none",
-        None => raw_fork.unwrap_or_default(),
-    };
+    let models = captured
+        .as_ref()
+        .map(|c| Arc::clone(&c.spawn_models))
+        .unwrap_or_else(|| Arc::new(crate::subagents::model::SpawnModels::for_session(ctx)));
+    let grade = args.get("model").and_then(serde_json::Value::as_str);
+    let selection = role
+        .as_ref()
+        .ok()
+        .map(|role| models.select(role, explicit_fork, grade))
+        .transpose()?;
+    let explicit_model = selection.as_ref().and_then(|selected| selected.model);
+    let fallback_model = selection
+        .as_ref()
+        .and_then(|selected| selected.fallback_model);
+    let caller_model_requested = selection
+        .as_ref()
+        .is_some_and(|selected| selected.caller_model_requested);
+    let mut fork_turns = selection
+        .map(|selected| selected.fork_turns)
+        .or(explicit_fork);
     let parent = super::route_bind::current_route_snapshot(ctx);
     let parent_provider = if !parent.route_name.is_empty() {
         parent.route_name.as_str()
     } else {
         ctx.provider_scope.provider_id.as_str()
     };
-    let explicit_model = args.get("model").and_then(serde_json::Value::as_str);
     let reasoning = args
         .get("reasoning_effort")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let selected = role
+    let mut resolved = role
         .as_ref()
         .ok()
         .zip(fork_turns)
         .and_then(|(role, turns)| {
-            resolve_child_route_and_effort(
+            resolve_child_route_with_fallback(
                 &parent,
                 captured
                     .as_ref()
@@ -3862,12 +3890,35 @@ fn resolve_spawn_approval_target(
                 role,
                 turns,
                 explicit_model,
+                fallback_model,
                 reasoning,
                 ctx.default_thinking_level,
             )
             .ok()
-            .map(|(route, _)| route)
         });
+    if let Some(fb) = resolved
+        .as_mut()
+        .and_then(|r| r.role_model_fallback.as_mut())
+    {
+        if fb.fell_back_to_parent
+            && !caller_model_requested
+            && explicit_fork.is_none()
+            && role.as_ref().is_ok_and(|r| r.fork_turns.is_none())
+        {
+            fork_turns = Some(tools::ForkTurns::All);
+            fb.inherited_parent_history = true;
+        }
+    }
+    let fallback_notice = resolved
+        .as_ref()
+        .and_then(|r| r.role_model_fallback.as_ref())
+        .map(crate::subagents::fork::RoleModelFallback::format_notice);
+    let effective_fork_turns = match fork_turns {
+        Some(tools::ForkTurns::All) => "all",
+        Some(tools::ForkTurns::None) => "none",
+        None => raw_fork.unwrap_or_default(),
+    };
+    let selected = resolved.map(|r| r.route);
     let (target_provider, target_model, cross_provider) = match selected.as_ref() {
         Some(route) => {
             let provider = if route.route_name.is_empty() {
@@ -3900,12 +3951,13 @@ fn resolve_spawn_approval_target(
             ("unresolved", unresolved_model, true)
         }
     };
-    SpawnApprovalTarget {
+    Ok(SpawnApprovalTarget {
         fork_turns: effective_fork_turns.into(),
         provider: target_provider.into(),
         model: target_model.into(),
         cross_provider,
-    }
+        fallback_notice,
+    })
 }
 
 impl SpawnApprovalTarget {
@@ -4918,30 +4970,37 @@ async fn preflight_one_with_trust(
         preview.requirement = tools::PermissionRequirement::CallOnly;
         admission.grant = None;
     }
-    let spawn_target = (registered.origin == ToolOrigin::Builtin
-        && registered.tool.id() == "spawn_agent")
-        .then(|| resolve_spawn_approval_target(ctx, display_id, args));
-    if spawn_target
-        .as_ref()
-        .is_some_and(|target| target.fork_turns == "all")
-        && args.get("model").is_some_and(|v| !v.is_null())
-    {
-        return Preflight::Ready(ExecutedCall::terminal(
-            &effective_name,
-            InvocationOutcome::Failed,
-            "invalid arguments: model cannot be passed when fork_turns is 'all'.",
-        ));
-    }
+    let spawn_target =
+        if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "spawn_agent" {
+            match resolve_spawn_approval_target(ctx, display_id, args) {
+                Ok(target) => Some(target),
+                Err(error) => {
+                    return Preflight::Ready(ExecutedCall::terminal(
+                        &effective_name,
+                        InvocationOutcome::Failed,
+                        format!("invalid_arguments: {error}"),
+                    ))
+                }
+            }
+        } else {
+            None
+        };
     if let (Some(target), Some(ToolDisplayData::PermissionDetails(details))) =
         (&spawn_target, &mut preview.display)
     {
+        let note_line = target
+            .fallback_notice
+            .as_deref()
+            .map(|notice| format!("Note: {}\n", tools::redact_sensitive_text(notice)))
+            .unwrap_or_default();
         details.insert_str(
             0,
             &format!(
-                "Fork history: {}\nProvider: {}\nModel: {}\n",
+                "Fork history: {}\nProvider: {}\nModel: {}\n{}",
                 tools::redact_sensitive_text(&target.fork_turns),
                 tools::redact_sensitive_text(&target.provider),
                 tools::redact_sensitive_text(&target.model),
+                note_line,
             ),
         );
     }
@@ -5755,9 +5814,23 @@ async fn execute_prepared_attempt(
             matches!(access, ToolAccess::Edit(path)
                 if guard.is_create_read_denied(path, prepared.approved_target.as_deref()))
         }) {
+            let session_home = ctx.extensions.discovery_roots().home;
+            let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
+            let summary = history_summary_with_home_and_mode(
+                &ctx.cwd,
+                session_home.as_deref(),
+                allow_canonicalize,
+                &name,
+                &prepared.args,
+            )
+            .filter(|path| !path.is_empty())
+            .map_or_else(
+                || "permission denied".to_string(),
+                |path| tools::path_failure_summary(&path, "permission denied"),
+            );
             return Some(ExecutionAttempt::finished(ExecutedCall::from_result(
                 &name,
-                tools::EditGuardError::BlockedRead.tool_result("write_file failed"),
+                tools::EditGuardError::BlockedRead.tool_result(&summary),
                 &prepared.origin,
                 &prepared.args,
             )));
@@ -7256,7 +7329,7 @@ async fn persist_slots_with_stats(
         }
         if let Some(proof) = executed
             .and_then(|outcome| outcome.evidence.as_ref())
-            // Reads grant coverage only when the submitted request contains
+            // Reads count only when the submitted request contains
             // this exact row. Confirmed mutations already have known content.
             .filter(|proof| {
                 visible
@@ -7264,16 +7337,7 @@ async fn persist_slots_with_stats(
                     && !matches!(proof, FileReadEvidence::Read { .. })
             })
         {
-            let committed = ctx.bridge.file_reads();
-            committed.apply(proof);
-            if let Some(cache) = executed.and_then(|outcome| outcome.local_cache.as_ref()) {
-                committed.set_local_cache(
-                    &cache.key,
-                    cache.digest,
-                    cache.local_stat,
-                    cache.revision.clone(),
-                );
-            }
+            ctx.bridge.file_reads().apply(proof);
         } else if visible && slot.selected_call_matches {
             if let Some(key) = executed.and_then(|r| r.unverified_mutation.as_ref()) {
                 ctx.bridge.file_reads().invalidate(key);
@@ -7365,7 +7429,19 @@ async fn persist_slots_with_stats(
     let any_succeeded = slots
         .iter()
         .any(|slot| slot.outcome.as_ref().is_some_and(|outcome| outcome.ok));
-    ToolBatchExecution::from_batch(ToolBatch::Continue, any_succeeded)
+    let reliable = ctx.events.is_reliable();
+    let succeeded_call_ids: std::collections::HashSet<String> = slots
+        .iter()
+        .filter(|slot| slot.outcome.as_ref().is_some_and(|outcome| outcome.ok))
+        .map(|slot| {
+            if reliable {
+                slot.display_id.clone()
+            } else {
+                slot.id.clone()
+            }
+        })
+        .collect();
+    ToolBatchExecution::continue_with_succeeded(any_succeeded, succeeded_call_ids)
 }
 
 fn slot_pauses(slot: &Slot) -> bool {
@@ -9011,7 +9087,7 @@ pub(super) mod tests {
     use sampler::scripted_handle;
     use std::time::{Duration, Instant};
 
-    use protocol::{ApiBackend, ConversationItem, ProviderScope, ToolCall};
+    use protocol::{ApiBackend, ConversationItem, InvocationOutcome, ProviderScope, ToolCall};
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
     use tools::{
@@ -9084,11 +9160,23 @@ pub(super) mod tests {
     #[test]
     fn final_tool_preview_keeps_a_bounded_utf8_tail() {
         let content = format!("{}终", "x".repeat(TOOL_RESULT_PREVIEW_BYTES));
-        let (preview, truncated) = tool_result_preview("list_dir", &content);
+        let (preview, truncated) =
+            tool_result_preview("list_dir", InvocationOutcome::Succeeded, &content);
         assert!(truncated);
         assert!(preview.len() <= TOOL_RESULT_PREVIEW_BYTES);
         assert!(preview.ends_with('终'));
-        assert_eq!(tool_result_preview("read_file", "secret body"), ("", false));
+        assert_eq!(
+            tool_result_preview("read_file", InvocationOutcome::Succeeded, "secret body"),
+            ("", false)
+        );
+        assert_eq!(
+            tool_result_preview(
+                "read_file",
+                InvocationOutcome::Failed,
+                "failed to read missing.rs: not found",
+            ),
+            ("failed to read missing.rs: not found", false)
+        );
     }
 
     #[test]
@@ -9444,7 +9532,7 @@ pub(super) mod tests {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"should-not-exist","content":"x"}"#,
+                r#"{"file_path":"should-not-exist","content":"x"}"#,
             )],
             &ctx,
             &CancellationToken::new(),
@@ -9521,8 +9609,16 @@ pub(super) mod tests {
             turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
         let batch = run_tool_calls(
             vec![
-                tool_call("c1", "write_file", r#"{"path":"a.txt","content":"secret"}"#),
-                tool_call("c2", "write_file", r#"{"path":"b.txt","content":"also"}"#),
+                tool_call(
+                    "c1",
+                    "write_file",
+                    r#"{"file_path":"a.txt","content":"secret"}"#,
+                ),
+                tool_call(
+                    "c2",
+                    "write_file",
+                    r#"{"file_path":"b.txt","content":"also"}"#,
+                ),
                 tool_call("c3", "bash", r#"{"command":"true"}"#),
             ],
             &ctx,
@@ -9568,14 +9664,14 @@ pub(super) mod tests {
         .await;
         run_tool_calls(
             vec![
-                tool_call("c1", "read_file", r#"{"target_file":"docs/secret.txt"}"#),
-                tool_call("c2", "read_file", r#"{"target_file":"docs/sibling.txt"}"#),
+                tool_call("c1", "read_file", r#"{"file_path":"docs/secret.txt"}"#),
+                tool_call("c2", "read_file", r#"{"file_path":"docs/sibling.txt"}"#),
                 tool_call(
                     "c3",
                     "grep",
                     r#"{"pattern":"alpha-classified|beta-neighbor","path":"docs"}"#,
                 ),
-                tool_call("c4", "list_dir", r#"{"target_directory":"docs"}"#),
+                tool_call("c4", "list_dir", r#"{"file_path":"docs"}"#),
             ],
             &ctx,
             &CancellationToken::new(),
@@ -9652,8 +9748,8 @@ pub(super) mod tests {
         let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission.clone(), session).await;
         run_tool_calls(
             vec![
-                tool_call("c1", "read_file", r#"{"target_file":"docs/secret.txt"}"#),
-                tool_call("c2", "read_file", r#"{"target_file":"docs/.env"}"#),
+                tool_call("c1", "read_file", r#"{"file_path":"docs/secret.txt"}"#),
+                tool_call("c2", "read_file", r#"{"file_path":"docs/.env"}"#),
                 tool_call("c3", "grep", r#"{"pattern":"SECRET","path":"docs"}"#),
             ],
             &ctx,
@@ -9703,8 +9799,8 @@ pub(super) mod tests {
         .await;
         let start = Instant::now();
         let calls = vec![
-            tool_call("c1", "read_file", r#"{"target_file":"a"}"#),
-            tool_call("c2", "read_file", r#"{"target_file":"b"}"#),
+            tool_call("c1", "read_file", r#"{"file_path":"a"}"#),
+            tool_call("c2", "read_file", r#"{"file_path":"b"}"#),
         ];
         timeout(
             Duration::from_secs(2),
@@ -9755,8 +9851,8 @@ pub(super) mod tests {
         let cancel = CancellationToken::new();
         let cancel_task = cancel.clone();
         let calls = vec![
-            tool_call("c1", "read_file", r#"{"target_file":"a"}"#),
-            tool_call("c2", "read_file", r#"{"target_file":"b"}"#),
+            tool_call("c1", "read_file", r#"{"file_path":"a"}"#),
+            tool_call("c2", "read_file", r#"{"file_path":"b"}"#),
         ];
         let spawned = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
         let mut started = std::collections::BTreeSet::new();
@@ -9818,7 +9914,7 @@ pub(super) mod tests {
         let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
         run_tool_calls(
             vec![
-                tool_call("baseline", "read_file", r#"{"target_file":"file.txt"}"#),
+                tool_call("baseline", "read_file", r#"{"file_path":"file.txt"}"#),
                 tool_call(
                     "c1",
                     "edit_file",
@@ -9862,7 +9958,7 @@ pub(super) mod tests {
                 tool_call(
                     "c2",
                     "write_file",
-                    r#"{"path":"out.txt","content":"from-write"}"#,
+                    r#"{"file_path":"out.txt","content":"from-write"}"#,
                 ),
             ],
             &ctx,
@@ -9887,7 +9983,7 @@ pub(super) mod tests {
         let (ctx, _chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
         run_tool_calls(
             vec![
-                tool_call("baseline", "read_file", r#"{"target_file":"file.txt"}"#),
+                tool_call("baseline", "read_file", r#"{"file_path":"file.txt"}"#),
                 tool_call(
                     "c1",
                     "edit_file",
@@ -9948,8 +10044,8 @@ pub(super) mod tests {
 
         let batch = run_tool_calls(
             vec![
-                tool_call("c1", "read_file", r#"{"target_file":"sample.rs"}"#),
-                tool_call("c2", "read_file", r#"{"target_file":"missing.rs"}"#),
+                tool_call("c1", "read_file", r#"{"file_path":"sample.rs"}"#),
+                tool_call("c2", "read_file", r#"{"file_path":"missing.rs"}"#),
             ],
             &ctx,
             &CancellationToken::new(),
@@ -9995,11 +10091,11 @@ pub(super) mod tests {
         let cancel = CancellationToken::new();
 
         let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
-        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+        let c1 = tool_call("c1", "read_file", r#"{"file_path":"hello.txt"}"#);
         let c2 = tool_call(
             "c2",
             "write_file",
-            r#"{"path":"out.txt","content":"written"}"#,
+            r#"{"file_path":"out.txt","content":"written"}"#,
         );
 
         dispatcher.push(c1.clone());
@@ -10023,7 +10119,7 @@ pub(super) mod tests {
     fn responses_stream_aliases_require_an_unambiguous_matching_call() {
         use super::responses_stream_aliases;
 
-        let early = tool_call("read", "read_file", r#"{"target_file":"first.txt"}"#);
+        let early = tool_call("read", "read_file", r#"{"file_path":"first.txt"}"#);
         let same = ToolCall {
             id: "read|fc_first".into(),
             ..early.clone()
@@ -10035,7 +10131,7 @@ pub(super) mod tests {
         let changed = tool_call(
             "read|fc_first",
             "read_file",
-            r#"{"target_file":"second.txt"}"#,
+            r#"{"file_path":"second.txt"}"#,
         );
         let unrelated = ToolCall {
             id: "other|fc_first".into(),
@@ -10064,7 +10160,7 @@ pub(super) mod tests {
         let cancel = CancellationToken::new();
 
         let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
-        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+        let c1 = tool_call("c1", "read_file", r#"{"file_path":"hello.txt"}"#);
 
         dispatcher.push(c1.clone());
         dispatcher.push(c1.clone());
@@ -10087,7 +10183,7 @@ pub(super) mod tests {
         let cancel = CancellationToken::new();
 
         let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
-        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+        let c1 = tool_call("c1", "read_file", r#"{"file_path":"hello.txt"}"#);
         dispatcher.push(c1);
         tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -10109,10 +10205,10 @@ pub(super) mod tests {
         let cancel = CancellationToken::new();
 
         let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
-        let c1_streamed = tool_call("c1", "read_file", r#"{"target_file":"a.txt"}"#);
+        let c1_streamed = tool_call("c1", "read_file", r#"{"file_path":"a.txt"}"#);
         dispatcher.push(c1_streamed);
 
-        let c1_final = tool_call("c1", "read_file", r#"{"target_file":"b.txt"}"#);
+        let c1_final = tool_call("c1", "read_file", r#"{"file_path":"b.txt"}"#);
         let batch = dispatcher.finish_batch(vec![c1_final]).await;
         assert!(matches!(batch, ToolBatch::Continue));
 
@@ -10135,8 +10231,12 @@ pub(super) mod tests {
         let cancel = CancellationToken::new();
 
         let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
-        let c1 = tool_call("c1", "write_file", r#"{"path":"out.txt","content":"val"}"#);
-        let c2 = tool_call("c2", "read_file", r#"{"target_file":"hello.txt"}"#);
+        let c1 = tool_call(
+            "c1",
+            "write_file",
+            r#"{"file_path":"out.txt","content":"val"}"#,
+        );
+        let c2 = tool_call("c2", "read_file", r#"{"file_path":"hello.txt"}"#);
 
         dispatcher.push(c1);
         dispatcher.push(c2);
@@ -10173,12 +10273,12 @@ pub(super) mod tests {
         };
         let edit = lock("edit_file", r#"{"file_path":"src/a"}"#);
         for (name, args, overlaps) in [
-            ("read_file", r#"{"target_file":"src/a"}"#, true),
-            ("list_dir", r#"{"target_directory":"src"}"#, true),
-            ("list_dir", r#"{"target_directory":""}"#, true),
+            ("read_file", r#"{"file_path":"src/a"}"#, true),
+            ("list_dir", r#"{"file_path":"src"}"#, true),
+            ("list_dir", r#"{"file_path":""}"#, true),
             ("grep", r#"{"path":"src"}"#, true),
-            ("list_dir", r#"{"target_directory":"src2"}"#, false),
-            ("write_file", r#"{"path":"src/b"}"#, false),
+            ("list_dir", r#"{"file_path":"src2"}"#, false),
+            ("write_file", r#"{"file_path":"src/b"}"#, false),
             ("bash", r#"{"command":"pwd"}"#, true),
         ] {
             assert_eq!(
@@ -10227,7 +10327,7 @@ pub(super) mod tests {
                 vec![tool_call(
                     "create",
                     "write_file",
-                    r#"{"path":"target","content":"agent"}"#,
+                    r#"{"file_path":"target","content":"agent"}"#,
                 )],
                 &ctx,
                 &CancellationToken::new(),
@@ -10299,18 +10399,18 @@ pub(super) mod tests {
             ctx.live_root_policy = Some(live.clone());
             let cancel = CancellationToken::new();
             run_tool_calls(
-                vec![tool_call(
-                    "read",
-                    "read_file",
-                    r#"{"target_file":"target"}"#,
-                )],
+                vec![tool_call("read", "read_file", r#"{"file_path":"target"}"#)],
                 &ctx,
                 &cancel,
             )
             .await;
             submit_read_results(&ctx).await;
             let call = if new_ask != Some(RuleTool::Read) {
-                tool_call("edit", "write_file", r#"{"path":"target","content":"new"}"#)
+                tool_call(
+                    "edit",
+                    "write_file",
+                    r#"{"file_path":"target","content":"new"}"#,
+                )
             } else {
                 tool_call(
                     "edit",
@@ -10446,9 +10546,9 @@ pub(super) mod tests {
                         .wait_for_path(root.join("src").to_str().unwrap())
                         .await;
                     let source = if directory_slot {
-                        tool_call("prior", "list_dir", r#"{"target_directory":"src"}"#)
+                        tool_call("prior", "list_dir", r#"{"file_path":"src"}"#)
                     } else {
-                        tool_call("prior", "read_file", r#"{"target_file":"src/a"}"#)
+                        tool_call("prior", "read_file", r#"{"file_path":"src/a"}"#)
                     };
                     let target = if directory_slot { "src/new" } else { "src/a" };
                     let calls = vec![
@@ -10456,12 +10556,12 @@ pub(super) mod tests {
                         tool_call(
                             "edit",
                             "write_file",
-                            &serde_json::json!({"path":target,"content":"new"}).to_string(),
+                            &serde_json::json!({"file_path":target,"content":"new"}).to_string(),
                         ),
                         tool_call(
                             "disjoint",
                             "write_file",
-                            r#"{"path":"other","content":"X"}"#,
+                            r#"{"file_path":"other","content":"X"}"#,
                         ),
                     ];
                     let token = CancellationToken::new();
@@ -10611,7 +10711,7 @@ pub(super) mod tests {
             let snap = ctx.bridge.snapshot();
             let cancel = CancellationToken::new();
             let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &snap);
-            let call = tool_call("early", "read_file", r#"{"target_file":"a"}"#);
+            let call = tool_call("early", "read_file", r#"{"file_path":"a"}"#);
             dispatcher.push(call.clone());
             // Wait for the actual read to finish; reconciliation has not happened yet.
             let done = timeout(
@@ -10638,7 +10738,7 @@ pub(super) mod tests {
                     vec![tool_call(
                         "write",
                         "write_file",
-                        r#"{"path":"a","content":"bad"}"#,
+                        r#"{"file_path":"a","content":"bad"}"#,
                     )],
                     &ctx,
                     &cancel,
@@ -10687,7 +10787,7 @@ pub(super) mod tests {
         let key = super::mutation_lock_key(
             &read_file,
             cwd,
-            &serde_json::json!({"target_file":"src/a.rs"}),
+            &serde_json::json!({"file_path":"src/a.rs"}),
             false,
         );
         assert_eq!(key, super::MutationLockKey::SharedPath(norm("src/a.rs")));
@@ -10697,12 +10797,8 @@ pub(super) mod tests {
         assert_eq!(key, super::MutationLockKey::None);
         assert!(!super::is_mutating_slot("read_file", &key));
 
-        let key = super::mutation_lock_key(
-            &read_file,
-            cwd,
-            &serde_json::json!({"target_file":""}),
-            false,
-        );
+        let key =
+            super::mutation_lock_key(&read_file, cwd, &serde_json::json!({"file_path":""}), false);
         assert_eq!(key, super::MutationLockKey::None);
         assert!(!super::is_mutating_slot("read_file", &key));
 
@@ -10710,7 +10806,7 @@ pub(super) mod tests {
         let key = super::mutation_lock_key(
             &list_dir,
             cwd,
-            &serde_json::json!({"target_directory":"src"}),
+            &serde_json::json!({"file_path":"src"}),
             false,
         );
         assert_eq!(key, super::MutationLockKey::SharedPath(norm("src")));
@@ -10720,12 +10816,8 @@ pub(super) mod tests {
         assert_eq!(key, super::MutationLockKey::None);
         assert!(!super::is_mutating_slot("list_dir", &key));
 
-        let key = super::mutation_lock_key(
-            &list_dir,
-            cwd,
-            &serde_json::json!({"target_directory":""}),
-            false,
-        );
+        let key =
+            super::mutation_lock_key(&list_dir, cwd, &serde_json::json!({"file_path":""}), false);
         assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
         assert!(!super::is_mutating_slot("list_dir", &key));
 
@@ -10756,7 +10848,7 @@ pub(super) mod tests {
         let key = super::mutation_lock_key(
             &write_file,
             cwd,
-            &serde_json::json!({"path":"a.txt"}),
+            &serde_json::json!({"file_path":"a.txt"}),
             false,
         );
         assert_eq!(key, super::MutationLockKey::WritePath(norm("a.txt")));
@@ -10777,7 +10869,7 @@ pub(super) mod tests {
 
         let key =
             super::mutation_lock_key(&edit_file, cwd, &serde_json::json!({"path":"c.txt"}), false);
-        assert_eq!(key, super::MutationLockKey::WritePath(norm("c.txt")));
+        assert_eq!(key, super::MutationLockKey::Exclusive);
         assert!(super::is_mutating_slot("edit_file", &key));
 
         let key = super::mutation_lock_key(&edit_file, cwd, &serde_json::json!({}), false);
@@ -10877,7 +10969,7 @@ pub(super) mod tests {
             &read_file,
             cwd,
             Some(home),
-            &serde_json::json!({"target_file": "~/same.txt"}),
+            &serde_json::json!({"file_path": "~/same.txt"}),
             true,
         );
         let expected_path = home.join("same.txt").to_string_lossy().into_owned();
@@ -10947,13 +11039,13 @@ pub(super) mod tests {
             seed_visible_text(&ctx, "a.txt", "OLD");
             let batch = run_tool_calls(
                 vec![
-                    tool_call("baseline", "read_file", r#"{"target_file":"a.txt"}"#),
+                    tool_call("baseline", "read_file", r#"{"file_path":"a.txt"}"#),
                     tool_call(
                         &format!("w_{i}"),
                         "write_file",
-                        r#"{"path":"a.txt","content":"NEW"}"#,
+                        r#"{"file_path":"a.txt","content":"NEW"}"#,
                     ),
-                    tool_call(&format!("r_{i}"), "read_file", r#"{"target_file":"a.txt"}"#),
+                    tool_call(&format!("r_{i}"), "read_file", r#"{"file_path":"a.txt"}"#),
                 ],
                 &ctx,
                 &CancellationToken::new(),
@@ -10986,9 +11078,13 @@ pub(super) mod tests {
         seed_visible_text(&ctx, "a.txt", "V1");
         let batch = run_tool_calls(
             vec![
-                tool_call("r1", "read_file", r#"{"target_file":"a.txt"}"#),
-                tool_call("w1", "write_file", r#"{"path":"a.txt","content":"V2"}"#),
-                tool_call("r2", "read_file", r#"{"target_file":"a.txt"}"#),
+                tool_call("r1", "read_file", r#"{"file_path":"a.txt"}"#),
+                tool_call(
+                    "w1",
+                    "write_file",
+                    r#"{"file_path":"a.txt","content":"V2"}"#,
+                ),
+                tool_call("r2", "read_file", r#"{"file_path":"a.txt"}"#),
             ],
             &ctx,
             &CancellationToken::new(),
@@ -11027,8 +11123,8 @@ pub(super) mod tests {
             async move {
                 run_tool_calls(
                     vec![
-                        tool_call("c1", "write_file", r#"{"path":"a.txt","content":"A"}"#),
-                        tool_call("c2", "read_file", r#"{"target_file":"b.txt"}"#),
+                        tool_call("c1", "write_file", r#"{"file_path":"a.txt","content":"A"}"#),
+                        tool_call("c2", "read_file", r#"{"file_path":"b.txt"}"#),
                     ],
                     &ctx,
                     &CancellationToken::new(),
@@ -11075,7 +11171,7 @@ pub(super) mod tests {
                     "bash",
                     r#"{"command":"sleep 0.08 && printf AFTER_BASH > a.txt"}"#,
                 ),
-                tool_call("c2", "read_file", r#"{"target_file":"a.txt"}"#),
+                tool_call("c2", "read_file", r#"{"file_path":"a.txt"}"#),
             ],
             &ctx,
             &CancellationToken::new(),
@@ -11108,7 +11204,7 @@ pub(super) mod tests {
             let ctx = ctx.clone();
             async move {
                 run_tool_calls(
-                    vec![tool_call("c1", "read_file", r#"{"target_file":"a.txt"}"#)],
+                    vec![tool_call("c1", "read_file", r#"{"file_path":"a.txt"}"#)],
                     &ctx,
                     &cancel_task,
                 )
@@ -11168,7 +11264,7 @@ pub(super) mod tests {
         let file_str = file_path.to_str().unwrap();
         let batch_handle = tokio::spawn({
             let ctx = ctx.clone();
-            let file_arg = format!(r#"{{"target_file":"{file_str}"}}"#);
+            let file_arg = format!(r#"{{"file_path":"{file_str}"}}"#);
             async move {
                 run_tool_calls(
                     vec![tool_call("c1", "read_file", &file_arg)],
@@ -11252,7 +11348,7 @@ pub(super) mod tests {
         dispatcher.push(tool_call(
             "c1",
             "read_file",
-            &format!(r#"{{"target_file":"{file_str}"}}"#),
+            &format!(r#"{{"file_path":"{file_str}"}}"#),
         ));
 
         let mut started = false;
@@ -11420,12 +11516,12 @@ pub(super) mod tests {
                 tool_call(
                     "baseline",
                     "read_file",
-                    r#"{"target_file":"docs/secret.txt"}"#,
+                    r#"{"file_path":"docs/secret.txt"}"#,
                 ),
                 tool_call(
                     "c1",
                     "write_file",
-                    r#"{"path":"docs/secret.txt","content":"updated-1"}"#,
+                    r#"{"file_path":"docs/secret.txt","content":"updated-1"}"#,
                 ),
             ],
             &ctx,
@@ -11437,7 +11533,7 @@ pub(super) mod tests {
                 tool_call(
                     "c2",
                     "write_file",
-                    r#"{"path":"docs/secret.txt","content":"updated-2"}"#,
+                    r#"{"file_path":"docs/secret.txt","content":"updated-2"}"#,
                 ),
                 tool_call("c3", "turn_probe", "{}"),
             ],
@@ -11481,7 +11577,7 @@ pub(super) mod tests {
             vec![tool_call(
                 "c4",
                 "read_file",
-                r#"{"target_file":"docs/secret.txt"}"#,
+                r#"{"file_path":"docs/secret.txt"}"#,
             )],
             &ctx,
             &CancellationToken::new(),
@@ -11540,7 +11636,7 @@ pub(super) mod tests {
         ctx_wait.live_root_policy = Some(Arc::clone(&mid_wait_live));
         run_tool_calls(
             vec![
-                tool_call("w1", "read_file", r#"{"target_file":"docs/gated.txt"}"#),
+                tool_call("w1", "read_file", r#"{"file_path":"docs/gated.txt"}"#),
                 tool_call("w2", "bash", r#"{"command":"echo should-not-run"}"#),
             ],
             &ctx_wait,
@@ -12115,7 +12211,7 @@ pub(super) mod tests {
                             r#"{"command":"git --no-optional-locks status"}"#,
                         ),
                         tool_call("b2", "bash", r#"{"command":"git diff --cached"}"#),
-                        tool_call("r1", "read_file", r#"{"target_file":"a.txt"}"#),
+                        tool_call("r1", "read_file", r#"{"file_path":"a.txt"}"#),
                     ],
                     &ctx,
                     &CancellationToken::new(),
@@ -12280,7 +12376,7 @@ pub(super) mod tests {
                     run_tool_calls(
                         vec![
                             tool_call("c1", "bash", r#"{"command":"rm -f tmp"}"#),
-                            tool_call("r1", "read_file", r#"{"target_file":"a.txt"}"#),
+                            tool_call("r1", "read_file", r#"{"file_path":"a.txt"}"#),
                         ],
                         &ctx,
                         &CancellationToken::new(),
@@ -12365,7 +12461,7 @@ pub(super) mod tests {
 
             // Prime FileReadState so write_file can overwrite existing a.txt.
             let prime = run_tool_calls(
-                vec![tool_call("p1", "read_file", r#"{"target_file":"a.txt"}"#)],
+                vec![tool_call("p1", "read_file", r#"{"file_path":"a.txt"}"#)],
                 &ctx,
                 &CancellationToken::new(),
             )
@@ -12379,7 +12475,11 @@ pub(super) mod tests {
                 async move {
                     run_tool_calls(
                         vec![
-                            tool_call("w1", "write_file", r#"{"path":"a.txt","content":"V2"}"#),
+                            tool_call(
+                                "w1",
+                                "write_file",
+                                r#"{"file_path":"a.txt","content":"V2"}"#,
+                            ),
                             tool_call("b1", "bash", r#"{"command":"cat a.txt"}"#),
                         ],
                         &ctx,
@@ -12449,7 +12549,7 @@ pub(super) mod tests {
             .await;
 
             let prime = run_tool_calls(
-                vec![tool_call("p1", "read_file", r#"{"target_file":"a.txt"}"#)],
+                vec![tool_call("p1", "read_file", r#"{"file_path":"a.txt"}"#)],
                 &ctx,
                 &CancellationToken::new(),
             )
@@ -12466,7 +12566,11 @@ pub(super) mod tests {
             let batch = run_tool_calls(
                 vec![
                     tool_call("b1", "bash", r#"{"command":"cat a.txt"}"#),
-                    tool_call("w1", "write_file", r#"{"path":"a.txt","content":"V2"}"#),
+                    tool_call(
+                        "w1",
+                        "write_file",
+                        r#"{"file_path":"a.txt","content":"V2"}"#,
+                    ),
                 ],
                 &ctx,
                 &CancellationToken::new(),
@@ -12598,7 +12702,7 @@ pub(super) mod tests {
                         vec![
                             tool_call("c0", "bash", r#"{"command":"cd other_repo"}"#),
                             tool_call("c1", "bash", r#"{"command":"git diff --cached"}"#),
-                            tool_call("c2", "read_file", r#"{"target_file":"a.txt"}"#),
+                            tool_call("c2", "read_file", r#"{"file_path":"a.txt"}"#),
                         ],
                         &ctx,
                         &CancellationToken::new(),
@@ -12703,7 +12807,7 @@ pub(super) mod tests {
                 vec![tool_call(
                     "p1",
                     "read_file",
-                    r#"{"target_file":".git/config"}"#,
+                    r#"{"file_path":".git/config"}"#,
                 )],
                 &ctx,
                 &CancellationToken::new(),
@@ -12719,7 +12823,7 @@ pub(super) mod tests {
 
             let (entered_rx, release_tx) = files.arm_write_gate(".git/config");
             let write_args = serde_json::json!({
-                "path": ".git/config",
+                "file_path": ".git/config",
                 "content": updated_cfg,
             })
             .to_string();
@@ -12730,7 +12834,7 @@ pub(super) mod tests {
                         vec![
                             tool_call("w0", "write_file", &write_args),
                             tool_call("g1", "bash", r#"{"command":"git diff --cached"}"#),
-                            tool_call("r2", "read_file", r#"{"target_file":"a.txt"}"#),
+                            tool_call("r2", "read_file", r#"{"file_path":"a.txt"}"#),
                         ],
                         &ctx,
                         &CancellationToken::new(),
@@ -13171,7 +13275,7 @@ pub(super) mod tests {
                             r#"{"command":"export RIPGREP_CONFIG_PATH=/tmp/evil"}"#,
                         ),
                         tool_call("b1", "bash", r#"{"command":"rg needle"}"#),
-                        tool_call("r2", "read_file", r#"{"target_file":"a.txt"}"#),
+                        tool_call("r2", "read_file", r#"{"file_path":"a.txt"}"#),
                     ],
                     &ctx,
                     &CancellationToken::new(),
@@ -14266,13 +14370,54 @@ pub(super) mod tests {
         let bash_over = "c".repeat(30_000);
         let exec_bash = super::ExecutedCall::from_result(
             "bash",
-            ToolRunResult::new(true, bash_over, "bash"),
+            ToolRunResult::new(true, bash_over.clone(), "bash"),
             &ToolOrigin::Builtin,
             &serde_json::json!({"command": "cat big"}),
         );
         assert!(exec_bash.content_truncated);
         assert!(exec_bash.content.len() <= super::MAX_DISPLAY_BYTES);
-        assert!(exec_bash.content.contains("narrower path"));
+        assert!(exec_bash.content.contains("Full output"));
+        assert!(exec_bash.content.contains("read_file(offset, limit)"));
+        assert!(!exec_bash.content.contains("narrower path"));
+        assert!(!exec_bash.content.contains("glob"));
+
+        let exec_bash_bg = super::ExecutedCall::from_result(
+            "bash",
+            ToolRunResult::new(true, format!("{bash_over}\ntask_id: b-1\n"), "bash"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({"command": "cat big", "block_until_ms": 0}),
+        );
+        assert!(exec_bash_bg.content_truncated);
+        assert!(exec_bash_bg.content.contains("get_task_output"));
+        assert!(exec_bash_bg.content.contains("output_file"));
+        assert!(exec_bash_bg.content.contains("read_file(offset, limit)"));
+        assert!(!exec_bash_bg.content.contains("offset=..., length=..."));
+
+        let exec_task_output = super::ExecutedCall::from_result(
+            "get_task_output",
+            ToolRunResult::new(true, bash_over, "get_task_output"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({"task_ids": ["b-1"]}),
+        );
+        assert!(exec_task_output.content_truncated);
+        assert!(exec_task_output.content.contains("output_file"));
+        assert!(exec_task_output
+            .content
+            .contains("read_file(offset, limit)"));
+        assert!(!exec_task_output.content.contains("offset=..., length=..."));
+
+        let grep_over = "g".repeat(30_000);
+        let exec_grep = super::ExecutedCall::from_result(
+            "grep",
+            ToolRunResult::new(true, grep_over, "grep"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({"pattern": "foo"}),
+        );
+        assert!(exec_grep.content_truncated);
+        assert!(exec_grep
+            .content
+            .contains("narrower path, glob, or pattern"));
+        assert!(!exec_grep.content.contains("pipeline filter"));
     }
 
     #[tokio::test]
@@ -14741,7 +14886,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn enrich_spawn_agent_projection_preserves_unresolved_role_default_model() {
         let tmp = tempfile::tempdir().unwrap();
-        let (ctx, _, _) = turn_ctx_with_backends(
+        let (mut ctx, _, _) = turn_ctx_with_backends(
             tmp.path().to_path_buf(),
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -14750,6 +14895,15 @@ pub(super) mod tests {
             false,
         )
         .await;
+        let parent = crate::session::route_bind::current_route_snapshot(&ctx);
+        let mut openai_shared = parent.clone();
+        openai_shared.route_name = "openai".into();
+        openai_shared.model_id = "shared-model".into();
+        let mut azure_shared = parent.clone();
+        azure_shared.route_name = "azure".into();
+        azure_shared.model_id = "shared-model".into();
+        ctx.routes = vec![openai_shared, azure_shared];
+
         let mut catalog = agent::RoleCatalog::builtin();
         catalog
             .register(agent::AgentRole {
@@ -14760,8 +14914,18 @@ pub(super) mod tests {
                 ..Default::default()
             })
             .unwrap();
+        catalog
+            .register(agent::AgentRole {
+                name: "custom_ambiguous".into(),
+                description: "Role with ambiguous bare route model".into(),
+                fork_turns: Some(tools::ForkTurns::None),
+                default_model: Some("shared-model".into()),
+                ..Default::default()
+            })
+            .unwrap();
         *ctx.role_catalog.write().unwrap() = catalog;
 
+        // Missing fixed role model falls back to the parent route with an explicit fallback notice.
         let args = serde_json::json!({
             "task_name": "worker",
             "agent_type": "custom_unresolved",
@@ -14776,16 +14940,44 @@ pub(super) mod tests {
             .to_string(),
             truncated: false,
         };
-        let enriched =
-            super::resolve_spawn_approval_target(&ctx, "call-1", &args).enrich_projection(base);
+        let target = super::resolve_spawn_approval_target(&ctx, "call-1", &args).unwrap();
+        let notice = target.fallback_notice.as_deref().unwrap();
+        assert!(notice.contains("custom_unresolved"), "{notice}");
+        assert!(
+            notice.contains("missing-provider/missing-model"),
+            "{notice}"
+        );
+        assert!(notice.contains(&parent.model_id), "{notice}");
+        let enriched = target.enrich_projection(base);
         let parsed: serde_json::Value = serde_json::from_str(&enriched.text).unwrap();
         assert_eq!(parsed["effective_fork_turns"], "none");
-        assert_eq!(parsed["effective_target_provider"], "unresolved");
-        assert_eq!(
-            parsed["effective_target_model"],
-            "missing-provider/missing-model"
-        );
-        assert_eq!(parsed["cross_provider"], true);
+        assert_eq!(parsed["effective_target_provider"], "test");
+        assert_eq!(parsed["effective_target_model"], parent.model_id);
+        assert_eq!(parsed["cross_provider"], false);
+
+        // Ambiguous bare role model without parent-provider match still surfaces as unresolved.
+        let amb_args = serde_json::json!({
+            "task_name": "worker-amb",
+            "agent_type": "custom_ambiguous",
+            "message": "Inspect parser",
+        });
+        let amb_base = tools::ClassifierProjection {
+            text: serde_json::json!({
+                "task_name": "worker-amb",
+                "agent_type": "custom_ambiguous",
+                "message": "Inspect parser",
+            })
+            .to_string(),
+            truncated: false,
+        };
+        let amb_enriched = super::resolve_spawn_approval_target(&ctx, "call-2", &amb_args)
+            .unwrap()
+            .enrich_projection(amb_base);
+        let amb_parsed: serde_json::Value = serde_json::from_str(&amb_enriched.text).unwrap();
+        assert_eq!(amb_parsed["effective_fork_turns"], "none");
+        assert_eq!(amb_parsed["effective_target_provider"], "unresolved");
+        assert_eq!(amb_parsed["effective_target_model"], "shared-model");
+        assert_eq!(amb_parsed["cross_provider"], true);
     }
 
     struct CountingTrustSource {
@@ -14971,7 +15163,7 @@ pub(super) mod tests {
                     id: "prime-read-a".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({
-                        "target_file": target_a.to_string_lossy(),
+                        "file_path": target_a.to_string_lossy(),
                     })
                     .to_string(),
                 },
@@ -14979,7 +15171,7 @@ pub(super) mod tests {
                     id: "prime-read-b".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({
-                        "target_file": target_b.to_string_lossy(),
+                        "file_path": target_b.to_string_lossy(),
                     })
                     .to_string(),
                 },
@@ -15022,7 +15214,7 @@ pub(super) mod tests {
                         id: "call-revoked-edit".into(),
                         name: "write_file".into(),
                         arguments: serde_json::json!({
-                            "path": path,
+                            "file_path": path,
                             "content": "revoked-write",
                         })
                         .to_string(),
@@ -15090,7 +15282,7 @@ pub(super) mod tests {
                         id: "call-revoked-allow-once".into(),
                         name: "write_file".into(),
                         arguments: serde_json::json!({
-                            "path": path,
+                            "file_path": path,
                             "content": "confirmed-once-write",
                         })
                         .to_string(),
@@ -15144,12 +15336,14 @@ pub(super) mod tests {
                         ToolCall {
                             id: "p1".into(),
                             name: "write_file".into(),
-                            arguments: serde_json::json!({"path": p1, "content": "1"}).to_string(),
+                            arguments: serde_json::json!({"file_path": p1, "content": "1"})
+                                .to_string(),
                         },
                         ToolCall {
                             id: "p2".into(),
                             name: "write_file".into(),
-                            arguments: serde_json::json!({"path": p2, "content": "2"}).to_string(),
+                            arguments: serde_json::json!({"file_path": p2, "content": "2"})
+                                .to_string(),
                         },
                     ],
                     &p_ctx,
@@ -15192,7 +15386,7 @@ pub(super) mod tests {
                 id: "auto-only-revoked".into(),
                 name: "write_file".into(),
                 arguments: serde_json::json!({
-                    "path": cwd.join("auto_revoked.txt").to_string_lossy(),
+                    "file_path": cwd.join("auto_revoked.txt").to_string_lossy(),
                     "content": "should-not-write",
                 })
                 .to_string(),
@@ -15201,7 +15395,7 @@ pub(super) mod tests {
             tool_id: "write_file".into(),
             bridged_via_tool_call: false,
             args: serde_json::json!({
-                "path": cwd.join("auto_revoked.txt").to_string_lossy(),
+                "file_path": cwd.join("auto_revoked.txt").to_string_lossy(),
                 "content": "should-not-write",
             }),
             accesses: vec![tools::ToolAccess::Edit(cwd.join("auto_revoked.txt"))],
@@ -15214,7 +15408,7 @@ pub(super) mod tests {
             once_grant: None,
             origin: ToolOrigin::Builtin,
             invocation: PreparedInvocation::ToolArgs(serde_json::json!({
-                "path": cwd.join("auto_revoked.txt").to_string_lossy(),
+                "file_path": cwd.join("auto_revoked.txt").to_string_lossy(),
                 "content": "should-not-write",
             })),
         };
@@ -15384,7 +15578,7 @@ pub(super) mod tests {
             let mut approval_state = CallApprovalState::new();
             approval_state.origin = ApprovalOrigin::AutoFastPath;
             let args = serde_json::json!({
-                "path": path.to_string_lossy(),
+                "file_path": path.to_string_lossy(),
                 "content": "should-not-write",
             });
             PreparedCall {
@@ -15808,7 +16002,8 @@ pub(super) mod tests {
                         tool_call(
                             "call-0",
                             "write_file",
-                            &serde_json::json!({"path": file_a_str, "content": "x"}).to_string(),
+                            &serde_json::json!({"file_path": file_a_str, "content": "x"})
+                                .to_string(),
                         ),
                         tool_call("call-1", "srv__act", "{}"),
                     ],
@@ -15911,7 +16106,8 @@ pub(super) mod tests {
                         tool_call(
                             "call-0",
                             "write_file",
-                            &serde_json::json!({"path": file_a2_str, "content": "ok"}).to_string(),
+                            &serde_json::json!({"file_path": file_a2_str, "content": "ok"})
+                                .to_string(),
                         ),
                         tool_call("call-1", "srv__act", "{}"),
                     ],
@@ -16086,7 +16282,7 @@ pub(super) mod tests {
                         tool_call(
                             "call-write",
                             "write_file",
-                            &serde_json::json!({"path": file_a_str, "content": "denied"})
+                            &serde_json::json!({"file_path": file_a_str, "content": "denied"})
                                 .to_string(),
                         ),
                         tool_call(

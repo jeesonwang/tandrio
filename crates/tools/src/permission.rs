@@ -123,14 +123,10 @@ fn grant_for_mode(
     remote: bool,
 ) -> Option<PermissionGrant> {
     match name {
-        "write_file" => args
-            .get("path")
-            .and_then(|value| value.as_str())
-            .map(|raw| path_grant(cwd, session_home, name, raw, remote)),
-        "edit_file" => args
+        "write_file" | "edit_file" => args
             .get("file_path")
             .and_then(|value| value.as_str())
-            .map(|raw| path_grant(cwd, session_home, "edit_file", raw, remote)),
+            .map(|raw| path_grant(cwd, session_home, name, raw, remote)),
         "bash" => args
             .get("command")
             .and_then(|value| value.as_str())

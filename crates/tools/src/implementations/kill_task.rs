@@ -12,6 +12,7 @@ use crate::tasks::{KillOutcome, TaskRegistry};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct KillTaskArgs {
     #[serde(deserialize_with = "crate::serde_lenient::deserialize_lenient_task_id")]
     #[schemars(description = "The task ID to terminate")]

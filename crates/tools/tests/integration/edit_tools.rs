@@ -105,7 +105,7 @@ async fn run_write_file(path: &str, content: &str) -> ToolRunResult {
         .run(
             &ctx_at(&dir),
             WriteFileArgs {
-                path: path.into(),
+                file_path: path.into(),
                 content: content.into(),
             },
         )
@@ -157,7 +157,7 @@ async fn write_file_creates_nested_path() {
         .run(
             &ctx_at(&dir),
             WriteFileArgs {
-                path: rel.into(),
+                file_path: rel.into(),
                 content: content.into(),
             },
         )
@@ -511,7 +511,7 @@ async fn protected_writes_keep_prior_existence_unknown() {
             .run(
                 &read_policy_ctx(dir.path(), RuleAction::Deny),
                 WriteFileArgs {
-                    path: "note".into(),
+                    file_path: "note".into(),
                     content: "replacement".into(),
                 },
             )
@@ -555,7 +555,7 @@ async fn edit_display_prior_existence_is_compatible_with_legacy_records() {
             .run(
                 context,
                 WriteFileArgs {
-                    path: "file".into(),
+                    file_path: "file".into(),
                     content: "text".into(),
                 },
             )
@@ -588,7 +588,7 @@ async fn changes_observer_records_only_confirmed_writes() {
         .run(
             &ctx,
             WriteFileArgs {
-                path: "created.txt".into(),
+                file_path: "created.txt".into(),
                 content: "created\n".into(),
             },
         )
@@ -620,7 +620,7 @@ async fn changes_observer_records_only_confirmed_writes() {
         .run(
             &ctx,
             WriteFileArgs {
-                path: "created.txt".into(),
+                file_path: "created.txt".into(),
                 content: "created\n".into(),
             },
         )
@@ -658,7 +658,7 @@ async fn changes_observer_records_only_confirmed_writes() {
         .run(
             &boundary_ctx(dir.path(), Some(guarded.clone())),
             WriteFileArgs {
-                path: target.to_string_lossy().into_owned(),
+                file_path: target.to_string_lossy().into_owned(),
                 content: "nope".into(),
             },
         )
@@ -680,7 +680,7 @@ async fn changes_observer_records_only_confirmed_writes() {
         .run(
             &ctx,
             WriteFileArgs {
-                path: "partial-nope.txt".into(),
+                file_path: "partial-nope.txt".into(),
                 content: "new".into(),
             },
         )
@@ -706,7 +706,7 @@ async fn changes_observer_records_verified_partial_write() {
         .run(
             &ctx_with(dir.path(), observer.clone()),
             WriteFileArgs {
-                path: "partial.txt".into(),
+                file_path: "partial.txt".into(),
                 content: "new".into(),
             },
         )
@@ -730,7 +730,7 @@ async fn changes_observer_failure_preserves_tool_result() {
         .run(
             &ctx_at(&dir),
             WriteFileArgs {
-                path: "plain.txt".into(),
+                file_path: "plain.txt".into(),
                 content: "hello\n".into(),
             },
         )
@@ -743,7 +743,7 @@ async fn changes_observer_failure_preserves_tool_result() {
         .run(
             &read_policy_ctx(dir.path(), RuleAction::Deny),
             WriteFileArgs {
-                path: "readable-guard.txt".into(),
+                file_path: "readable-guard.txt".into(),
                 content: "still written\n".into(),
             },
         )
@@ -765,7 +765,7 @@ async fn changes_observer_failure_preserves_tool_result() {
         .run(
             &ctx_with(dir.path(), silent.clone()),
             WriteFileArgs {
-                path: "plain.txt".into(),
+                file_path: "plain.txt".into(),
                 content: "hello again\n".into(),
             },
         )
@@ -785,7 +785,7 @@ async fn changes_observer_failure_preserves_tool_result() {
         .run(
             &ctx_with(dir.path(), panic_after.clone()),
             WriteFileArgs {
-                path: "panic.txt".into(),
+                file_path: "panic.txt".into(),
                 content: "kept\n".into(),
             },
         )
@@ -802,7 +802,7 @@ async fn changes_observer_failure_preserves_tool_result() {
         .run(
             &boundary_ctx(dir.path(), Some(guard.clone())),
             WriteFileArgs {
-                path: target.to_string_lossy().into_owned(),
+                file_path: target.to_string_lossy().into_owned(),
                 content: "secret".into(),
             },
         )
@@ -818,7 +818,7 @@ async fn changes_observer_failure_preserves_tool_result() {
 fn mutation_intent_covers_create_and_modify() {
     let cwd = std::path::Path::new("/tmp");
     assert!(matches!(
-        mutation_intent_for(cwd, "write_file", &serde_json::json!({"path": "a.txt"})),
+        mutation_intent_for(cwd, "write_file", &serde_json::json!({"file_path": "a.txt"})),
         Some(MutationIntent::Write { raw_path }) if raw_path == "a.txt"
     ));
     assert!(matches!(
@@ -832,19 +832,11 @@ fn mutation_intent_covers_create_and_modify() {
     assert!(
         mutation_intent_for(cwd, "delete_file", &serde_json::json!({"path": "c.txt"})).is_none()
     );
-    assert!(mutation_intent_for(
-        cwd,
-        "read_file",
-        &serde_json::json!({"target_file": "a.txt"})
-    )
-    .is_none());
+    assert!(
+        mutation_intent_for(cwd, "read_file", &serde_json::json!({"file_path": "a.txt"})).is_none()
+    );
     assert!(mutation_intent_for(cwd, "grep", &serde_json::json!({"pattern": "x"})).is_none());
-    assert!(mutation_intent_for(
-        cwd,
-        "list_dir",
-        &serde_json::json!({"target_directory": "."})
-    )
-    .is_none());
+    assert!(mutation_intent_for(cwd, "list_dir", &serde_json::json!({"file_path": "."})).is_none());
 }
 
 fn tracked(ctx: ToolContext) -> ToolContext {
@@ -859,7 +851,7 @@ async fn overwrite(ctx: &ToolContext, path: &str, content: &str) -> ToolRunResul
         .run(
             ctx,
             WriteFileArgs {
-                path: path.into(),
+                file_path: path.into(),
                 content: content.into(),
             },
         )
@@ -974,11 +966,9 @@ async fn read_note(ctx: &ToolContext, offset: Option<i64>, limit: Option<usize>)
             .run(
                 ctx,
                 ReadFileArgs {
-                    target_file: "note".into(),
+                    file_path: "note".into(),
                     offset,
                     limit,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await,
@@ -986,7 +976,7 @@ async fn read_note(ctx: &ToolContext, offset: Option<i64>, limit: Option<usize>)
 }
 
 #[tokio::test]
-async fn first_edit_records_version_without_coverage() {
+async fn first_edit_records_version_without_authorizing_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note");
     fs::write(&path, "old").unwrap();
@@ -1009,26 +999,33 @@ async fn first_edit_records_version_without_coverage() {
 }
 
 #[tokio::test]
-async fn read_before_edit_coverage_uses_numbered_model_output_and_real_empty_files() {
+async fn overwrite_requires_a_nonempty_selection_or_a_real_empty_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note");
-    let ctx = tracked(ctx_at(&dir));
-    fs::write(&path, "x".repeat(tools::MAX_DISPLAY_BYTES - 1)).unwrap();
-    let read = read_note(&ctx, None, None).await;
-    assert!(read.ok && read.prompt_text.len() > tools::MAX_DISPLAY_BYTES);
-    assert!(!overwrite(&ctx, "note", "new").await.ok);
     fs::write(&path, "old").unwrap();
-    assert!(read_note(&ctx, Some(2), None)
-        .await
-        .file_read_evidence
-        .is_none());
+    for (offset, limit) in [(Some(2), None), (Some(1), Some(0))] {
+        let ctx = tracked(ctx_at(&dir));
+        let read = read_note(&ctx, offset, limit).await;
+        assert!(read.ok && read.prompt_text.is_empty(), "{read:?}");
+        let denied = overwrite(&ctx, "note", "wrong").await;
+        assert!(!denied.ok, "{denied:?}");
+        assert_eq!(
+            denied.prompt_text,
+            "Read \"note\" with read_file before overwriting it. grep and shell output do not count."
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    let ctx = tracked(ctx_at(&dir));
     fs::write(&path, "").unwrap();
     assert!(read_note(&ctx, None, None).await.ok);
-    assert!(overwrite(&ctx, "note", "new").await.ok);
+    assert!(accept(&ctx, overwrite(&ctx, "note", "new").await).ok);
+    assert!(overwrite(&ctx, "note", "again").await.ok);
+    assert_eq!(fs::read(&path).unwrap(), b"again");
 }
 
 #[tokio::test]
-async fn read_before_edit_deleted_covered_lines_do_not_cover_shifted_lines() {
+async fn partial_read_allows_overwrite_after_a_confirmed_edit() {
     for delete in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("note"), "a\nb\nc\nd\ne\n").unwrap();
@@ -1040,9 +1037,66 @@ async fn read_before_edit_deleted_covered_lines_do_not_cover_shifted_lines() {
             replace_note(&ctx, "a", "A").await
         };
         assert!(accept(&ctx, edit).ok);
-        assert!(read_note(&ctx, Some(3), None).await.ok);
-        assert_eq!(overwrite(&ctx, "note", "new").await.ok, !delete);
+        let result = overwrite(&ctx, "note", "new").await;
+        assert!(result.ok, "delete={delete}: {result:?}");
+        assert_eq!(fs::read(dir.path().join("note")).unwrap(), b"new");
     }
+}
+
+#[tokio::test]
+async fn partial_read_checks_the_normalized_hash_of_the_entire_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    for (current, unchanged) in [
+        ("first\nvisible\nlast\n", true),
+        ("\u{feff}first\r\nvisible\r\nlast\r\n", true),
+        ("first\nvisible\nlost\n", false),
+        ("first\nvisible\nlast", false),
+    ] {
+        fs::write(&path, "first\nvisible\nlast\n").unwrap();
+        let ctx = tracked(ctx_at(&dir));
+        let read = read_note(&ctx, Some(2), Some(1)).await;
+        assert!(read.ok, "{read:?}");
+        assert_eq!(
+            read.prompt_text,
+            "2|visible\n[1 more line in file. Use offset=3 to continue.]"
+        );
+        fs::write(&path, current).unwrap();
+        let result = overwrite(&ctx, "note", "replacement").await;
+        assert_eq!(result.ok, unchanged, "{current:?}: {result:?}");
+        if unchanged {
+            assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        } else {
+            assert!(result.prompt_text.contains("changed since"), "{result:?}");
+            assert_eq!(fs::read(&path).unwrap(), current.as_bytes());
+        }
+    }
+}
+
+#[tokio::test]
+async fn truncated_line_still_checks_changes_in_the_hidden_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    let ctx = tracked(ctx_at(&dir));
+    let padding = "x".repeat(tools::MAX_DISPLAY_BYTES);
+    fs::write(&path, format!("{padding}before{padding}")).unwrap();
+    let read = read_note(&ctx, Some(1), Some(1)).await;
+    assert!(read.ok && read.prompt_text.starts_with("1|x"));
+    assert!(read
+        .prompt_text
+        .contains("exceeds 16KB (16384 bytes) limit"));
+    assert!(read.prompt_text.contains("truncation"));
+    assert!(read.prompt_text.contains("bash"));
+    assert!(!read.prompt_text.contains("before"));
+
+    let changed = format!("{padding}AFTER!{padding}");
+    fs::write(&path, &changed).unwrap();
+    let result = overwrite(&ctx, "note", "wrong").await;
+    assert!(
+        !result.ok && result.prompt_text.contains("changed since"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
 }
 
 #[tokio::test]

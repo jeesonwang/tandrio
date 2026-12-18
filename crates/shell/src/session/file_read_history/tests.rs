@@ -137,12 +137,12 @@ fn read(
 fn read_args(start: usize, limit: usize) -> ToolCall {
     call(
         "read_file",
-        serde_json::json!({"target_file":"f","offset":start,"limit":limit}),
+        serde_json::json!({"file_path":"f","offset":start,"limit":limit}),
     )
 }
 
 #[test]
-fn compact_ignores_full_write_and_ranges_from_old_versions() {
+fn compact_inherits_reads_only_across_matching_versions() {
     let scope = scope();
     let key = scope.key("f").unwrap();
     let mut lanes = std::array::from_fn(|_| ReplayLane {
@@ -152,7 +152,7 @@ fn compact_ignores_full_write_and_ranges_from_old_versions() {
     let mode = FileReadReplayMode::Compact;
     let write = call(
         "write_file",
-        serde_json::json!({"path":"f","content":"a\nb"}),
+        serde_json::json!({"file_path":"f","content":"a\nb"}),
     );
     apply_call(
         &mut lanes,
@@ -186,16 +186,18 @@ fn compact_ignores_full_write_and_ranges_from_old_versions() {
     };
     apply(&mut lanes, v1, 2, "b");
     apply(&mut lanes, v2, 1, "x");
-    assert_eq!(lanes[0].state.get(&key).unwrap().covered_lines, vec![1..=1]);
+    let latest = lanes[0].state.get(&key).unwrap();
+    assert_eq!(latest.digest, v2);
+    assert!(latest.has_read);
     apply(&mut lanes, v2, 2, "y");
-    assert!(lanes[0].state.get(&key).unwrap().full_read);
+    assert!(lanes[0].state.get(&key).unwrap().has_read);
     apply_call(
         &mut lanes,
         &scope,
         mode,
         &call(
             "write_file",
-            serde_json::json!({"path":"f","content":"x\ny"}),
+            serde_json::json!({"file_path":"f","content":"x\ny"}),
         ),
         &result("wrote", None, None),
     );
@@ -204,7 +206,6 @@ fn compact_ignores_full_write_and_ranges_from_old_versions() {
         before_digest: v1,
         after_digest: file_read_digest("z\ny"),
         total_lines: 2,
-        retain_partial_ranges: false,
     };
     let edit = call(
         "edit_file",
@@ -218,7 +219,7 @@ fn compact_ignores_full_write_and_ranges_from_old_versions() {
         &result("updated", None, Some(&orphan)),
     );
     let orphaned = lanes[0].state.get(&key).unwrap();
-    assert!(!orphaned.full_read && orphaned.covered_lines.is_empty());
+    assert!(!orphaned.has_read);
     let mut fork = Default::default();
     apply_call(
         &mut fork,
@@ -229,13 +230,12 @@ fn compact_ignores_full_write_and_ranges_from_old_versions() {
     );
     let first = fork[0].state.get(&key).unwrap();
     assert_eq!(first.digest, file_read_digest("z\ny"));
-    assert!(!first.full_read && first.covered_lines.is_empty());
+    assert!(!first.has_read);
     let renumber = FileReadEvidence::Replace {
         key: key.clone(),
         before_digest: v2,
         after_digest: file_read_digest("x\nnew\ny"),
         total_lines: 3,
-        retain_partial_ranges: false,
     };
     apply(&mut lanes, v2, 1, "x");
     apply_call(
@@ -248,7 +248,7 @@ fn compact_ignores_full_write_and_ranges_from_old_versions() {
         ),
         &result("updated", None, Some(&renumber)),
     );
-    assert!(lanes[0].state.get(&key).unwrap().covered_lines.is_empty());
+    assert!(lanes[0].state.get(&key).unwrap().has_read);
 }
 
 #[tokio::test]
@@ -261,7 +261,6 @@ async fn cold_replay_preserves_edit_file_read_state() {
             before_digest: file_read_digest("old"),
             after_digest: file_read_digest("new"),
             total_lines: 1,
-            retain_partial_ranges: false,
         };
         let items = vec![
             ConversationItem::assistant("", vec![read_args(1, 1)]),
@@ -298,7 +297,7 @@ async fn cold_replay_preserves_edit_file_read_state() {
         let restored = replay_file_reads(&bundle, &scope, FileReadReplayMode::Cold, &retained);
         let entry = restored.0[0].get(&key).expect("restored read baseline");
         assert_eq!(entry.digest, file_read_digest("new"), "proof={with_proof}");
-        assert!(entry.full_read, "proof={with_proof}");
+        assert!(entry.has_read, "proof={with_proof}");
         chat.shutdown_history().await.unwrap();
     }
 }
@@ -348,6 +347,59 @@ fn replay_ignores_edit_file_path_alias() {
 }
 
 #[test]
+fn pre_upgrade_file_arguments_replay_without_accepting_ambiguous_paths_or_byte_pages() {
+    let scope = scope();
+    let key = scope.key("f").unwrap();
+    let mode = FileReadReplayMode::Cold;
+    let proof = FileReadEvidence::Read {
+        key: key.clone(),
+        digest: file_read_digest("value\nsecond"),
+        total_lines: 2,
+        covered_range: Some(1..=1),
+        truncated_for_context: false,
+        raw_digest: None,
+        raw_len: None,
+        byte_range: None,
+        display_digest: None,
+    };
+    let row = read("value", 1, 2, "1|value", Some(&proof));
+    let mut lanes = Default::default();
+    let read_call = call(
+        "read_file",
+        serde_json::json!({"target_file":"f","limit":1}),
+    );
+    assert_eq!(
+        apply_call(&mut lanes, &scope, mode, &read_call, &row),
+        Some(key.clone())
+    );
+    assert!(lanes[0].state.get(&key).unwrap().has_read);
+    let write_call = call(
+        "tool_call",
+        serde_json::json!({"name":"write_file","arguments":{"path":"f","content":"after"}}),
+    );
+    let mut after = Default::default();
+    assert_eq!(
+        apply_call(
+            &mut after,
+            &scope,
+            mode,
+            &write_call,
+            &result("ok", None, None)
+        ),
+        Some(key.clone())
+    );
+    let entry = after[0].state.get(&key).unwrap();
+    assert!(entry.has_read);
+    assert_eq!(entry.digest, file_read_digest("after"));
+    for args in [
+        serde_json::json!({"target_file":"f","file_path":"g","limit":1}),
+        serde_json::json!({"target_file":"f","byte_offset":0}),
+    ] {
+        assert!(apply_call(&mut lanes, &scope, mode, &call("read_file", args), &row).is_none());
+    }
+}
+
+#[test]
 fn legacy_read_requires_exact_text_and_line_numbers() {
     let scope = scope();
     let key = scope.key("f").unwrap();
@@ -376,7 +428,7 @@ fn legacy_read_requires_exact_text_and_line_numbers() {
         &read_args(1, 5),
         &read("", 0, 0, "", None),
     );
-    assert!(lanes[0].state.get(&key).unwrap().full_read);
+    assert!(lanes[0].state.get(&key).unwrap().has_read);
 }
 
 #[tokio::test]
@@ -387,7 +439,7 @@ async fn alternative_terminal_newline_candidates_share_one_eviction_limit() {
             "",
             vec![call(
                 "write_file",
-                serde_json::json!({"path":format!("f{i}"),"content":"full"}),
+                serde_json::json!({"file_path":format!("f{i}"),"content":"full"}),
             )],
         ));
         rows.push(ConversationItem::ToolResult(result("ok", None, None)));
@@ -413,7 +465,7 @@ async fn alternative_terminal_newline_candidates_share_one_eviction_limit() {
 }
 
 #[tokio::test]
-async fn compact_does_not_revive_full_read_across_truncated_version() {
+async fn compact_keeps_the_latest_partial_read_after_a_version_change() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
         dir.path().into(),
@@ -480,8 +532,8 @@ async fn compact_does_not_revive_full_read_across_truncated_version() {
             .unwrap();
     }
     let before = ctx.bridge.file_reads().get(&key).unwrap();
-    assert!(!before.full_read);
-    assert_eq!(before.covered_lines, [1..=1]);
+    assert!(before.has_read);
+    assert_eq!(before.digest, file_read_digest(version_one));
 
     let snapshot = chat.snapshot_for_compact().await.unwrap();
     let tail = snapshot.items.to_vec();
@@ -501,12 +553,12 @@ async fn compact_does_not_revive_full_read_across_truncated_version() {
         .await
         .unwrap();
     let after = ctx.bridge.file_reads().get(&key).unwrap();
-    assert!(!after.full_read);
-    assert_eq!(after.covered_lines, [1..=1]);
+    assert!(after.has_read);
+    assert_eq!(after.digest, file_read_digest(version_one));
 }
 
 #[tokio::test]
-async fn compact_keeps_version_without_granting_coverage() {
+async fn compact_keeps_archived_version_without_granting_a_read() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
         dir.path().into(),
@@ -534,7 +586,7 @@ async fn compact_keeps_version_without_granting_coverage() {
             "",
             vec![call(
                 "write_file",
-                serde_json::json!({"path":name,"content":body}),
+                serde_json::json!({"file_path":name,"content":body}),
             )],
         ))
         .await
@@ -575,9 +627,8 @@ async fn compact_keeps_version_without_granting_coverage() {
     assert_eq!(snapshot.len(), 2);
     let archived = super::scope(&ctx).key("evicted").unwrap();
     assert_eq!(snapshot[&archived].digest, file_read_digest(&dropped));
-    assert!(!snapshot[&archived].full_read);
-    assert!(snapshot[&archived].covered_lines.is_empty());
-    assert!(snapshot[&super::scope(&ctx).key("retained").unwrap()].full_read);
+    assert!(!snapshot[&archived].has_read);
+    assert!(snapshot[&super::scope(&ctx).key("retained").unwrap()].has_read);
     *init = FileReadInitialization::Pending;
     drop(init);
     assert!(chat.replay_history_bundle().await.unwrap().items.len() > committed.items.len());
@@ -586,9 +637,8 @@ async fn compact_keeps_version_without_granting_coverage() {
     assert_eq!(snapshot.len(), 2);
     let archived = super::scope(&ctx).key("evicted").unwrap();
     assert_eq!(snapshot[&archived].digest, file_read_digest(&dropped));
-    assert!(!snapshot[&archived].full_read);
-    assert!(snapshot[&archived].covered_lines.is_empty());
-    assert!(snapshot[&super::scope(&ctx).key("retained").unwrap()].full_read);
+    assert!(!snapshot[&archived].has_read);
+    assert!(snapshot[&super::scope(&ctx).key("retained").unwrap()].has_read);
 }
 
 #[tokio::test]
@@ -619,7 +669,7 @@ async fn fork_reopens_with_only_committed_visible_versions_across_generations() 
                 "",
                 vec![call(
                     "write_file",
-                    serde_json::json!({"path":path,"content":body}),
+                    serde_json::json!({"file_path":path,"content":body}),
                 )],
             ))
             .await
@@ -710,7 +760,7 @@ async fn fork_reopens_with_only_committed_visible_versions_across_generations() 
             let key = super::scope(&ctx).key("kept").unwrap();
             assert_eq!(inherited.len(), 1);
             assert_eq!(inherited[&key].digest, expected[&key].digest);
-            assert!(inherited[&key].full_read);
+            assert!(inherited[&key].has_read);
         }
         // Rewind/compact to the original version and change the workspace to
         // match. The fork's newer committed digest still constrains this prefix.
@@ -741,7 +791,7 @@ async fn fork_reopens_with_only_committed_visible_versions_across_generations() 
         let key = super::scope(&ctx).key("kept").unwrap();
         let old = ctx.bridge.file_reads().get(&key).unwrap();
         assert_eq!(old.digest, file_read_digest("second"));
-        assert!(!old.full_read);
+        assert!(!old.has_read);
         *state = FileReadInitialization::Pending;
         drop(state);
         ensure_file_reads_restored(&ctx, &CancellationToken::new())
@@ -770,7 +820,7 @@ async fn refusal_preserves_a_visible_compacted_replace_for_targeted_edits() {
         "",
         vec![call(
             "write_file",
-            serde_json::json!({"path":"f","content":"before"}),
+            serde_json::json!({"file_path":"f","content":"before"}),
         )],
     ))
     .await
@@ -786,7 +836,6 @@ async fn refusal_preserves_a_visible_compacted_replace_for_targeted_edits() {
         before_digest: file_read_digest("before"),
         after_digest: file_read_digest("after"),
         total_lines: 1,
-        retain_partial_ranges: false,
     };
     chat.push_item(ConversationItem::assistant(
         "",
@@ -828,7 +877,7 @@ async fn refusal_preserves_a_visible_compacted_replace_for_targeted_edits() {
         .await
         .unwrap();
     drop(state);
-    assert!(!ctx.bridge.file_reads().get(&key).unwrap().full_read);
+    assert!(!ctx.bridge.file_reads().get(&key).unwrap().has_read);
     chat.push_indexed_user_message("unrelated refused prompt".into(), 3)
         .await
         .unwrap();
@@ -842,7 +891,7 @@ async fn refusal_preserves_a_visible_compacted_replace_for_targeted_edits() {
         .get(&key)
         .expect("untouched compacted targeted baseline");
     assert_eq!(kept.digest, file_read_digest("after"));
-    assert!(kept.covered_lines.is_empty() && !kept.full_read);
+    assert!(!kept.has_read);
 }
 
 #[tokio::test]
@@ -856,7 +905,7 @@ async fn overlong_fork_digest_metadata_rejects_replay_and_is_removed_on_copy() {
         "",
         vec![call(
             "write_file",
-            serde_json::json!({"path":"f","content":"body"}),
+            serde_json::json!({"file_path":"f","content":"body"}),
         )],
     );
     let mut r = result("wrote", None, None);
@@ -890,7 +939,7 @@ async fn overlong_fork_digest_metadata_rejects_replay_and_is_removed_on_copy() {
 }
 
 #[tokio::test]
-async fn fork_at_digest_limit_keeps_the_edit_version_without_omitted_coverage() {
+async fn fork_at_digest_limit_keeps_the_edit_version_without_omitted_reads() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
         dir.path().into(),
@@ -907,7 +956,7 @@ async fn fork_at_digest_limit_keeps_the_edit_version_without_omitted_coverage() 
         "",
         vec![call(
             "write_file",
-            serde_json::json!({"path":"f","content":"before"}),
+            serde_json::json!({"file_path":"f","content":"before"}),
         )],
     ))
     .await
@@ -927,7 +976,6 @@ async fn fork_at_digest_limit_keeps_the_edit_version_without_omitted_coverage() 
                 before_digest: before,
                 after_digest: after,
                 total_lines: 1,
-                retain_partial_ranges: true,
             };
             chat.push_item(ConversationItem::assistant(
                 "",
@@ -961,10 +1009,9 @@ async fn fork_at_digest_limit_keeps_the_edit_version_without_omitted_coverage() 
             .unwrap();
         if new_version {
             // The edit itself was copied. Only the omitted predecessor's
-            // coverage must be lost, never the confirmed after-digest.
+            // Drop read access but keep the confirmed after-digest.
             assert_eq!(state[&key].digest, after);
-            assert!(!state[&key].full_read);
-            assert!(state[&key].covered_lines.is_empty());
+            assert!(!state[&key].has_read);
             assert_eq!(r.get("file_read_evidence"), Some(&serde_json::Value::Null));
             assert!(r.get(FORK_DIGESTS).is_none());
             let path = dir.path().join("replay.jsonl");
@@ -987,10 +1034,10 @@ async fn fork_at_digest_limit_keeps_the_edit_version_without_omitted_coverage() 
                 &vec![true; b.items.len()],
             );
             assert_eq!(c.0[0][&key].digest, after);
-            assert!(!c.0[0][&key].full_read);
+            assert!(!c.0[0][&key].has_read);
             loaded.shutdown_history().await.unwrap();
         } else {
-            assert!(state[&key].full_read);
+            assert!(state[&key].has_read);
             assert_eq!(r[FORK_DIGESTS].as_array().unwrap().len(), MAX_FORK_DIGESTS);
         }
     }
@@ -1089,7 +1136,7 @@ async fn replay_rejects_mcp_write_file_from_server_named_mcp_and_accepts_bridged
             name: "tool_call".into(),
             arguments: serde_json::json!({
                 "name": "READ_FILE",
-                "arguments": {"target_file": "f.txt"}
+                "arguments": {"file_path": "f.txt"}
             })
             .to_string(),
         }],
@@ -1148,7 +1195,7 @@ async fn replay_rejects_mcp_write_file_from_server_named_mcp_and_accepts_bridged
         .iter()
         .find_map(|m| m.get(&key))
         .expect("bridged READ_FILE must restore read evidence");
-    assert!(entry.full_read);
+    assert!(entry.has_read);
     assert_eq!(entry.digest, file_read_digest("hello\n"));
 }
 
@@ -1201,7 +1248,7 @@ async fn home_path_read_replay_handles_legacy_physical_display_and_literal_home_
         vec![ToolCall {
             id: "r-legacy".into(),
             name: "read_file".into(),
-            arguments: serde_json::json!({"target_file": home_legacy_path.to_string_lossy()})
+            arguments: serde_json::json!({"file_path": home_legacy_path.to_string_lossy()})
                 .to_string(),
         }],
     ))
@@ -1223,8 +1270,9 @@ async fn home_path_read_replay_handles_legacy_physical_display_and_literal_home_
         vec![ToolCall {
             id: "w-literal".into(),
             name: "write_file".into(),
-            arguments: serde_json::json!({"path": "$HOME/foo.txt", "content": "ws-literal-home\n"})
-                .to_string(),
+            arguments:
+                serde_json::json!({"file_path": "$HOME/foo.txt", "content": "ws-literal-home\n"})
+                    .to_string(),
         }],
     ))
     .await
@@ -1301,13 +1349,11 @@ fn read_display_accepts_legacy_display_when_session_home_is_unset_without_proof(
         native_fallback: false,
     };
     let args = ReadFileArgs {
-        target_file: file.to_string_lossy().into_owned(),
+        file_path: file.to_string_lossy().into_owned(),
         offset: Some(1),
         limit: Some(10),
-        byte_offset: None,
-        byte_limit: None,
     };
-    let legacy_path = tools::workspace_display_path(&real_cwd, &args.target_file);
+    let legacy_path = tools::workspace_display_path(&real_cwd, &args.file_path);
     assert_ne!(legacy_path, "note.txt");
     let res = result(
         "1|hello",
@@ -1320,16 +1366,15 @@ fn read_display_accepts_legacy_display_when_session_home_is_unset_without_proof(
         })),
         None,
     );
-    assert!(read_display(&res, &args, &scope, None, false, false).is_some());
+    assert!(read_display(&res, &args, &scope, None, None).is_some());
 }
 
 #[tokio::test]
-async fn clipped_page_invalidates_instead_of_resetting_to_never_read() {
+async fn replay_accepts_tool_truncation_but_rejects_later_clipping() {
     use tools::implementations::read_file::ReadFileTool;
     use tools::Tool;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f");
-    std::fs::write(&path, "line one\nline two").unwrap();
     let ctx = tools::ToolContext::new(dir.path().into(), CancellationToken::new())
         .with_file_reads(FileReadPathMode::Native, FileReadState::default());
     let scope = ReplayScope {
@@ -1338,48 +1383,64 @@ async fn clipped_page_invalidates_instead_of_resetting_to_never_read() {
         ..scope()
     };
     let key = scope.key("f").unwrap();
-    for clipped in [false, true] {
-        let mut items = vec![ConversationItem::system("system")];
-        for (i, start) in [0, 9].into_iter().enumerate() {
-            let args = serde_json::json!({"target_file":"f","byte_offset":start,"byte_limit":9});
-            let page = ReadFileTool
-                .run(&ctx, serde_json::from_value(args.clone()).unwrap())
-                .await;
-            assert!(page.ok);
-            let mut c = call("read_file", args);
-            c.id = format!("c{i}");
-            let mut r = result(
-                &page.prompt_text,
-                page.display,
-                page.file_read_evidence.as_ref(),
-            );
-            r.tool_call_id = c.id.clone();
-            if clipped && i == 1 {
-                r.content.truncate(7);
+    for (case, second, limit) in [
+        ("ordinary", "line two".to_string(), 1),
+        ("long", "界".repeat(tools::MAX_DISPLAY_BYTES), 1),
+        ("many", "abcdefghijklmno\n".repeat(1000), 1000),
+    ] {
+        let body = format!("line one\n{second}");
+        std::fs::write(&path, &body).unwrap();
+        for clipped in [false, true] {
+            let mut items = vec![ConversationItem::system("system")];
+            for (i, (start, count)) in [(1, 1), (2, limit)].into_iter().enumerate() {
+                let args = serde_json::json!({"file_path":"f","offset":start,"limit":count});
+                let page = ReadFileTool
+                    .run(&ctx, serde_json::from_value(args.clone()).unwrap())
+                    .await;
+                assert!(page.ok);
+                let mut c = call("read_file", args);
+                c.id = format!("c{i}");
+                let mut r = result(
+                    &tools::truncate_head_tail(&page.prompt_text, tools::MAX_DISPLAY_BYTES),
+                    page.display,
+                    page.file_read_evidence.as_ref(),
+                );
+                r.tool_call_id = c.id.clone();
+                if i == 1 && case == "long" {
+                    assert!(r.content.contains("bash"));
+                }
+                if clipped && i == 1 {
+                    r.content.pop();
+                }
+                items.push(ConversationItem::assistant("", vec![c]));
+                items.push(ConversationItem::ToolResult(r));
             }
-            items.push(ConversationItem::assistant("", vec![c]));
-            items.push(ConversationItem::ToolResult(r));
-        }
-        let chat = chat::ChatStateHandle::spawn_forked(
-            dir.path().join(format!("clip-{clipped}.jsonl")),
-            items,
-        )
-        .await
-        .unwrap();
-        let (bundle, _) = chat.working_replay_bundle(true).await.unwrap();
-        for mode in [FileReadReplayMode::Cold, FileReadReplayMode::Compact] {
-            let proof = replay_file_reads(&bundle, &scope, mode, &vec![true; bundle.items.len()]);
-            let state = &proof.0[0];
-            if clipped {
-                assert!(!state.get(&key).is_some_and(|e| e.full_read));
-                let only_clipped =
-                    replay_file_reads(&bundle, &scope, mode, &[true, false, false, true, true]);
-                assert!(only_clipped.0[0].is_invalidated(&key));
-            } else {
-                assert!(state[&key].full_read);
+            let chat = chat::ChatStateHandle::spawn_forked(
+                dir.path().join(format!("clip-{case}-{clipped}.jsonl")),
+                items,
+            )
+            .await
+            .unwrap();
+            let (bundle, _) = chat.working_replay_bundle(true).await.unwrap();
+            for mode in [FileReadReplayMode::Cold, FileReadReplayMode::Compact] {
+                let proof =
+                    replay_file_reads(&bundle, &scope, mode, &vec![true; bundle.items.len()]);
+                let state = &proof.0[0];
+                if clipped {
+                    assert!(!state.get(&key).is_some_and(|e| e.has_read));
+                    let only_clipped =
+                        replay_file_reads(&bundle, &scope, mode, &[true, false, false, true, true]);
+                    assert!(only_clipped.0[0].is_invalidated(&key));
+                } else {
+                    assert!(state[&key].has_read);
+                    let latest =
+                        replay_file_reads(&bundle, &scope, mode, &[true, false, false, true, true]);
+                    assert!(latest.0[0][&key].has_read);
+                    assert_eq!(latest.0[0][&key].digest, file_read_digest(&body));
+                }
             }
+            chat.shutdown_history().await.unwrap();
         }
-        chat.shutdown_history().await.unwrap();
     }
 }
 
@@ -1393,11 +1454,14 @@ fn compact_requires_intact_write_arguments_not_a_full_preview() {
         digest: file_read_digest(&text),
         total_lines: 1,
     };
-    let mut c = call("write_file", serde_json::json!({"path":"f","content":text}));
+    let mut c = call(
+        "write_file",
+        serde_json::json!({"file_path":"f","content":text}),
+    );
     let r = result("wrote 1 line", None, Some(&proof));
     let mut lanes = Default::default();
     apply_call(&mut lanes, &scope, FileReadReplayMode::Compact, &c, &r);
-    assert!(lanes[0].state.get(&key).unwrap().full_read);
+    assert!(lanes[0].state.get(&key).unwrap().has_read);
     c.arguments.truncate(500);
     c.arguments.push_str("\n[... truncated 19525 bytes ...]");
     let mut clipped = Default::default();
@@ -1420,22 +1484,21 @@ fn line_proof(k: &FileReadKey, i: usize) -> FileReadEvidence {
 }
 
 #[test]
-fn partial_coverage_intersection_never_adds_unseen_lines() {
+fn reads_of_different_lines_match_when_the_version_is_unchanged() {
     let k = scope().key("f").unwrap();
     let current = FileReadState::default();
     current.apply(&line_proof(&k, 1));
     let tail = FileReadState::default();
     tail.apply(&line_proof(&k, 2));
-    let r = ReplayCandidates([tail.snapshot(), Default::default()]).compact(current.snapshot());
-    assert!(r[&k].covered_lines.is_empty());
-    tail.apply(&line_proof(&k, 1));
     let replay = ReplayCandidates([tail.snapshot(), Default::default()]);
-    let r = replay.compact(current.snapshot());
-    assert_eq!(r[&k].covered_lines, vec![1..=1]);
-    let inherited = replay.intersect(&current.snapshot());
-    assert!(!inherited[&k].full_read);
-    assert_eq!(inherited[&k].covered_lines, vec![1..=1]);
+    assert!(replay.compact(current.snapshot())[&k].has_read);
+    assert!(replay.intersect(&current.snapshot())[&k].has_read);
+
+    current.remember_version(&k, file_read_digest("new"), 1);
+    assert!(!replay.compact(current.snapshot())[&k].has_read);
+    assert!(!replay.intersect(&current.snapshot()).contains_key(&k));
 }
+
 #[test]
 fn invalid_or_legacy_partial_read_retires_previous_proof() {
     let s = scope();
@@ -1488,7 +1551,7 @@ async fn full_fork_preserves_version_or_requires_a_fresh_read() {
             .unwrap();
         let w = call(
             "write_file",
-            serde_json::json!({"path":"f","content":"old"}),
+            serde_json::json!({"file_path":"f","content":"old"}),
         );
         if mode != "digest" {
             chat.push_item(ConversationItem::assistant("", vec![w.clone()]))
@@ -1504,7 +1567,7 @@ async fn full_fork_preserves_version_or_requires_a_fresh_read() {
                 .unwrap();
         } else {
             let mut v = ctx.bridge.file_reads().snapshot();
-            v.get_mut(&k).unwrap().clear_coverage();
+            v.get_mut(&k).unwrap().has_read = false;
             ctx.bridge.file_reads().replace(v);
         }
         if mode == "evicted" {
@@ -1539,7 +1602,7 @@ async fn full_fork_preserves_version_or_requires_a_fresh_read() {
         if mode == "digest" {
             let entry = next.get(&k).unwrap();
             assert_eq!(entry.digest, file_read_digest("old"));
-            assert!(!entry.full_read);
+            assert!(!entry.has_read);
         }
         if matches!(mode, "evicted" | "mid" | "malformed") {
             assert!(next.is_invalidated(&k));
@@ -1583,7 +1646,7 @@ async fn cold_mismatch_preserves_verified_history_digest() {
     let key = super::scope(&ctx).key("f").unwrap();
     let w = call(
         "write_file",
-        serde_json::json!({"path":"f","content":"old"}),
+        serde_json::json!({"file_path":"f","content":"old"}),
     );
     chat.push_item(ConversationItem::assistant("", vec![w]))
         .await
@@ -1612,7 +1675,7 @@ async fn cold_mismatch_preserves_verified_history_digest() {
     .await
     .unwrap();
     assert_eq!(restored[&key].digest, file_read_digest("old"));
-    assert!(!restored[&key].full_read);
+    assert!(!restored[&key].has_read);
     let again = rebuild_file_reads_from_history(
         &ctx,
         &b,
@@ -1707,10 +1770,7 @@ async fn compact_never_admits_a_pending_read_before_submission() {
             })
             .collect::<Vec<_>>();
         assert_eq!(markers, vec![true, false]);
-        assert_eq!(
-            ctx.bridge.file_reads().get(&k).unwrap().covered_lines,
-            vec![1..=1]
-        );
+        assert!(ctx.bridge.file_reads().get(&k).unwrap().has_read);
         let snap = chat.snapshot_for_compact().await.unwrap();
         let mut tail = vec![snap.items[0].clone()];
         tail.extend_from_slice(&snap.items[if both { 1 } else { 4 }..]);
@@ -1730,11 +1790,7 @@ async fn compact_never_admits_a_pending_read_before_submission() {
             .await
             .unwrap();
         let e = ctx.bridge.file_reads().get(&k).unwrap();
-        if both {
-            assert_eq!(e.covered_lines, vec![1..=1]);
-        } else {
-            assert!(e.covered_lines.is_empty());
-        }
+        assert_eq!(e.has_read, both);
         let req = projection().await.unwrap();
         let published = super::super::mentions::request_reads(
             ctx.bridge.file_reads(),
@@ -1742,7 +1798,9 @@ async fn compact_never_admits_a_pending_read_before_submission() {
             req.live_rows.as_slice(),
             None,
         );
-        assert_eq!(published.get(&k).unwrap().full_read, both);
+        // The second line has now reached the model. It is sufficient even
+        // when compaction removed the first read.
+        assert!(published.get(&k).unwrap().has_read);
         chat.shutdown_history().await.unwrap();
     }
 }
@@ -1757,7 +1815,10 @@ async fn observed_mutation_without_proof_invalidates_but_discarded_slots_do_not(
         let scope = scope();
         let key = scope.key("f").unwrap();
         for id in ["first", "later"] {
-            let mut write = call("write_file", serde_json::json!({"path":"f","content":id}));
+            let mut write = call(
+                "write_file",
+                serde_json::json!({"file_path":"f","content":id}),
+            );
             write.id = id.into();
             chat.push_item(ConversationItem::assistant("", vec![write]))
                 .await
@@ -1782,10 +1843,7 @@ async fn observed_mutation_without_proof_invalidates_but_discarded_slots_do_not(
         );
         for lane in proof.0 {
             assert_eq!(lane.is_invalidated(&key), !excluded);
-            assert_eq!(
-                lane.get(&key).is_some_and(|entry| entry.full_read),
-                excluded
-            );
+            assert_eq!(lane.get(&key).is_some_and(|entry| entry.has_read), excluded);
         }
         chat.shutdown_history().await.unwrap();
     }

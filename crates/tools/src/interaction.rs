@@ -2,12 +2,90 @@
 mod formats;
 mod pattern;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use protocol::ExecutionOwner;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+pub const MAX_ASK_USER_QUESTIONS: usize = 4;
+pub const MIN_ASK_USER_OPTIONS: usize = 2;
+pub const MAX_ASK_USER_OPTIONS: usize = 4;
+pub const MAX_ASK_USER_HEADER_CHARS: usize = 32;
+pub const MAX_ASK_USER_QUESTION_CHARS: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionOption {
+    /// Short choice label shown to the user.
+    pub label: String,
+    /// Brief explanation of this choice.
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionItem {
+    /// Question text shown to the user (at most 500 characters).
+    pub question: String,
+    /// Short label/tag for the question (at most 32 characters).
+    pub header: String,
+    /// 2-4 concise choices. If recommending an option, place it first and suffix its label with "(Recommended)". The UI automatically adds a free-text Other option.
+    pub options: Vec<QuestionOption>,
+    /// Allow selecting multiple options (default false).
+    #[serde(default, rename = "multiSelect")]
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    #[serde(default)]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+}
+
+/// Format structured questions into plain text for non-interactive or chat follow-up fallback.
+pub fn format_questions_fallback(questions: &[QuestionItem]) -> String {
+    let multiple = questions.len() > 1;
+    let mut lines = Vec::new();
+    for (q_idx, item) in questions.iter().enumerate() {
+        if q_idx > 0 {
+            lines.push(String::new());
+        }
+        let header = item.header.trim();
+        let question = item.question.trim();
+        let title = if header.is_empty() {
+            question.to_string()
+        } else {
+            format!("[{header}] {question}")
+        };
+        if multiple {
+            lines.push(format!("{}. {title}", q_idx + 1));
+        } else {
+            lines.push(title);
+        }
+        for (opt_idx, opt) in item.options.iter().enumerate() {
+            let label = opt.label.trim();
+            let desc = opt.description.trim();
+            if desc.is_empty() {
+                lines.push(format!("  {}. {label}", opt_idx + 1));
+            } else {
+                lines.push(format!("  {}. {label} — {desc}", opt_idx + 1));
+            }
+        }
+        if item.multi_select {
+            lines.push("  (multiple selections allowed, or reply with your own answer)".into());
+        } else {
+            lines.push("  (or reply with your own answer)".into());
+        }
+    }
+    lines.join("\n")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sensitivity {
@@ -18,6 +96,10 @@ pub enum Sensitivity {
 // Deliberately no Debug: messages, schemas, answers and URLs may contain secrets.
 #[derive(Clone)]
 pub enum UserQuestion {
+    Questions {
+        questions: Vec<QuestionItem>,
+        sensitivity: Sensitivity,
+    },
     Form {
         message: String,
         schema: FormSchema,
@@ -32,6 +114,7 @@ pub enum UserQuestion {
 }
 #[derive(Clone, PartialEq)]
 pub enum UserAnswer {
+    Questions(Vec<QuestionAnswer>),
     Accept(Value),
     Decline,
     Cancel,
@@ -111,7 +194,11 @@ impl InteractionHandle for NativeInteraction {
             return Err(InteractionError::Cancelled);
         }
         match question {
-            UserQuestion::Form {
+            UserQuestion::Questions {
+                sensitivity: Sensitivity::Secret,
+                ..
+            }
+            | UserQuestion::Form {
                 sensitivity: Sensitivity::Secret,
                 ..
             }
@@ -119,6 +206,9 @@ impl InteractionHandle for NativeInteraction {
                 sensitivity: Sensitivity::Secret,
                 ..
             } => Err(InteractionError::SecureInteractionUnavailable),
+            UserQuestion::Questions { questions, .. } => Ok(UserAnswer::NeedsFollowUp {
+                message: format_questions_fallback(&questions),
+            }),
             UserQuestion::Form { message, .. } => Ok(UserAnswer::NeedsFollowUp { message }),
             UserQuestion::Url { .. } => Err(InteractionError::UnsupportedMode),
         }
@@ -140,7 +230,11 @@ impl UserQuestion {
                 },
             ) if !elicitation_id.is_empty() && elicitation_id == reply => Ok(()),
             (
-                Self::Form {
+                Self::Questions {
+                    sensitivity: Sensitivity::Secret,
+                    ..
+                }
+                | Self::Form {
                     sensitivity: Sensitivity::Secret,
                     ..
                 }
@@ -150,6 +244,14 @@ impl UserQuestion {
                 },
                 _,
             ) => Err(InteractionError::SecureInteractionUnavailable),
+            (Self::Questions { questions, .. }, UserAnswer::Questions(answers)) => {
+                validate_question_answers(questions, answers)
+            }
+            (Self::Questions { questions, .. }, UserAnswer::NeedsFollowUp { message: reply })
+                if reply == &format_questions_fallback(questions) =>
+            {
+                Ok(())
+            }
             (Self::Form { schema, .. }, UserAnswer::Accept(value)) => schema.validate(value),
             (Self::Form { message, .. }, UserAnswer::NeedsFollowUp { message: reply })
                 if message == reply =>
@@ -358,6 +460,137 @@ fn check_choices(schema: &Value, key: &str, titled: bool) -> Result<(), Interact
         }
     }
     Ok(())
+}
+
+fn validate_question_answers(
+    questions: &[QuestionItem],
+    answers: &[QuestionAnswer],
+) -> Result<(), InteractionError> {
+    if answers.len() != questions.len() {
+        return Err(InteractionError::InvalidAnswer);
+    }
+    for (item, answer) in questions.iter().zip(answers.iter()) {
+        if answer
+            .other
+            .as_deref()
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(InteractionError::InvalidAnswer);
+        }
+        let mut seen = HashSet::new();
+        for label in &answer.selected {
+            if !item.options.iter().any(|opt| opt.label == *label) || !seen.insert(label.as_str()) {
+                return Err(InteractionError::InvalidAnswer);
+            }
+        }
+        if item.multi_select {
+            if answer.selected.is_empty() && answer.other.is_none() {
+                return Err(InteractionError::InvalidAnswer);
+            }
+        } else if answer.selected.len() > 1
+            || (answer.selected.is_empty() && answer.other.is_none())
+        {
+            return Err(InteractionError::InvalidAnswer);
+        }
+    }
+    Ok(())
+}
+
+/// Check field names and user-visible labels before an MCP/ACP form can be sent.
+pub fn schema_is_secret(schema: &Value) -> bool {
+    use crate::implementations::ask_user::{
+        contains_secret_subject, contains_verification_code, question_may_request_secret,
+    };
+
+    let label_is_secret = |value: &Value, token_count: bool| {
+        ["title", "description"]
+            .iter()
+            .filter_map(|key| value.get(key).and_then(Value::as_str))
+            .any(|text| {
+                let token_count_label = token_count
+                    && [
+                        "max token",
+                        "max tokens",
+                        "maximum token",
+                        "maximum tokens",
+                        "token limit",
+                        "maximum token count",
+                    ]
+                    .iter()
+                    .any(|label| text.trim().eq_ignore_ascii_case(label));
+                question_may_request_secret(text)
+                    || contains_verification_code(text)
+                    || (!token_count_label
+                        && text.split_whitespace().take(4).count() <= 3
+                        && contains_secret_subject(text))
+            })
+    };
+    label_is_secret(schema, false)
+        || schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| {
+                properties.iter().any(|(name, property)| {
+                    secret_name(name)
+                        || (token_suffix(name) && !valid_max_token_count(name, property))
+                        || label_is_secret(property, valid_max_token_count(name, property))
+                        || property
+                            .get("oneOf")
+                            .and_then(Value::as_array)
+                            .is_some_and(|choices| {
+                                choices.iter().any(|choice| label_is_secret(choice, false))
+                            })
+                        || property
+                            .pointer("/items/anyOf")
+                            .and_then(Value::as_array)
+                            .is_some_and(|choices| {
+                                choices.iter().any(|choice| label_is_secret(choice, false))
+                            })
+                })
+            })
+}
+
+fn token_suffix(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with("_token") || name.ends_with("Token")
+}
+
+fn valid_max_token_count(name: &str, property: &Value) -> bool {
+    (name.eq_ignore_ascii_case("max_token") || name == "maxToken")
+        && matches!(
+            property.get("type").and_then(Value::as_str),
+            Some("integer" | "number")
+        )
+        && FormSchema::new(serde_json::json!({
+            "type": "object", "properties": {"value": property}
+        }))
+        .is_ok()
+}
+
+fn secret_name(name: &str) -> bool {
+    let name = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect::<String>();
+    matches!(
+        name.as_str(),
+        "apikey"
+            | "token"
+            | "password"
+            | "secret"
+            | "credential"
+            | "accesstoken"
+            | "refreshtoken"
+            | "authorization"
+            | "otp"
+            | "totp"
+            | "onetimecode"
+            | "verificationcode"
+            | "authenticatorcode"
+            | "twofactorcode"
+    ) || name.contains("password")
+        || name.contains("secret")
+        || name.contains("apikey")
 }
 fn choices_match(schema: &Value, key: &str, value: &Value, titled: bool) -> bool {
     present(schema, key).is_none_or(|choices| {
@@ -623,6 +856,198 @@ mod tests {
             json!({"ok":true,"name":"你"}),
         ] {
             assert!(schema.validate(&answer).is_err());
+        }
+    }
+
+    fn sample_questions(multi_select: bool) -> Vec<QuestionItem> {
+        vec![QuestionItem {
+            question: "Which backend should we use?".into(),
+            header: "Backend".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Postgres".into(),
+                    description: "Relational SQL database".into(),
+                },
+                QuestionOption {
+                    label: "SQLite".into(),
+                    description: "Embedded local database".into(),
+                },
+            ],
+            multi_select,
+        }]
+    }
+
+    #[tokio::test]
+    async fn questions_native_followup_and_secret_rejection() {
+        let ordinary = UserQuestion::Questions {
+            questions: sample_questions(false),
+            sensitivity: Sensitivity::Ordinary,
+        };
+        let answer = NativeInteraction
+            .ask(ordinary.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        let expected_fallback = format_questions_fallback(&sample_questions(false));
+        assert!(
+            matches!(&answer, UserAnswer::NeedsFollowUp { message } if message == &expected_fallback)
+        );
+        assert!(ordinary.validate_answer(&answer).is_ok());
+
+        let secret = UserQuestion::Questions {
+            questions: sample_questions(false),
+            sensitivity: Sensitivity::Secret,
+        };
+        assert!(matches!(
+            NativeInteraction
+                .ask(secret.clone(), CancellationToken::new())
+                .await,
+            Err(InteractionError::SecureInteractionUnavailable)
+        ));
+        assert!(matches!(
+            secret.validate_answer(&UserAnswer::Questions(vec![QuestionAnswer {
+                selected: vec!["Postgres".into()],
+                other: None,
+            }])),
+            Err(InteractionError::SecureInteractionUnavailable)
+        ));
+    }
+
+    #[test]
+    fn questions_validate_single_multi_and_other_answers() {
+        let single = UserQuestion::Questions {
+            questions: sample_questions(false),
+            sensitivity: Sensitivity::Ordinary,
+        };
+        assert!(single
+            .validate_answer(&UserAnswer::Questions(vec![QuestionAnswer {
+                selected: vec!["Postgres".into()],
+                other: None,
+            }]))
+            .is_ok());
+        assert!(single
+            .validate_answer(&UserAnswer::Questions(vec![QuestionAnswer {
+                selected: Vec::new(),
+                other: Some("DuckDB".into()),
+            }]))
+            .is_ok());
+        // Single-select allows an option with an optional custom note, or Other alone,
+        // and rejects empty, multiple selections, unknown labels, and blank other.
+        assert!(single
+            .validate_answer(&UserAnswer::Questions(vec![QuestionAnswer {
+                selected: vec!["Postgres".into()],
+                other: Some("DuckDB".into()),
+            }]))
+            .is_ok());
+        for bad in [
+            vec![],
+            vec![QuestionAnswer {
+                selected: Vec::new(),
+                other: None,
+            }],
+            vec![QuestionAnswer {
+                selected: vec!["Postgres".into(), "SQLite".into()],
+                other: None,
+            }],
+            vec![QuestionAnswer {
+                selected: Vec::new(),
+                other: Some("   ".into()),
+            }],
+            vec![QuestionAnswer {
+                selected: vec!["MySQL".into()],
+                other: None,
+            }],
+        ] {
+            assert!(single.validate_answer(&UserAnswer::Questions(bad)).is_err());
+        }
+
+        let multi = UserQuestion::Questions {
+            questions: sample_questions(true),
+            sensitivity: Sensitivity::Ordinary,
+        };
+        assert!(multi
+            .validate_answer(&UserAnswer::Questions(vec![QuestionAnswer {
+                selected: vec!["Postgres".into(), "SQLite".into()],
+                other: Some("DuckDB".into()),
+            }]))
+            .is_ok());
+        assert!(multi
+            .validate_answer(&UserAnswer::Questions(vec![QuestionAnswer {
+                selected: Vec::new(),
+                other: Some("DuckDB".into()),
+            }]))
+            .is_ok());
+        // Multi-select rejects empty, duplicate selections, or blank other.
+        for bad in [
+            vec![QuestionAnswer {
+                selected: Vec::new(),
+                other: None,
+            }],
+            vec![QuestionAnswer {
+                selected: vec!["Postgres".into(), "Postgres".into()],
+                other: None,
+            }],
+            vec![QuestionAnswer {
+                selected: vec!["Postgres".into()],
+                other: Some("  ".into()),
+            }],
+        ] {
+            assert!(multi.validate_answer(&UserAnswer::Questions(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn schema_is_secret_token_classification_boundaries() {
+        let schema = |field: &str, field_type: &str| json!({"type": "object", "properties": {(field): {"type": field_type}}});
+        for field in [
+            "github_token",
+            "GITHUB_TOKEN",
+            "apiKey",
+            "max_token",
+            "maxToken",
+            "githubToken",
+            "input_token",
+            "outputToken",
+            "used_token",
+            "access_token",
+        ] {
+            assert!(
+                schema_is_secret(&schema(field, "string")),
+                "expected secret: {field}"
+            );
+        }
+        for (field, field_type) in [
+            ("color", "string"),
+            ("max_tokens", "integer"),
+            ("max_token", "integer"),
+            ("maxToken", "integer"),
+            ("token_count", "integer"),
+            ("max_token_count", "integer"),
+            ("maxTokenCount", "integer"),
+            ("max_token", "number"),
+            ("maxToken", "number"),
+        ] {
+            assert!(
+                !schema_is_secret(&schema(field, field_type)),
+                "expected ordinary: {field} ({field_type})"
+            );
+        }
+        for title in ["Max token", "Token limit", "Maximum token count"] {
+            assert!(!schema_is_secret(&json!({"type":"object","properties":{
+                "max_token":{"type":"integer","title":title}
+            }})));
+        }
+        for property in [
+            json!({"type":"string","oneOf":[{"const":"a","title":"Password"}]}),
+            json!({"type":"array","items":{"anyOf":[{"const":"a","title":"API key"}]}}),
+        ] {
+            assert!(schema_is_secret(
+                &json!({"type":"object","properties":{"value":property}})
+            ));
+        }
+        for label in ["Please enter your password", "Password", "API key"] {
+            assert!(schema_is_secret(&json!({"type":"object","properties":{
+                "max_token":{"type":"integer","description":label}
+            }})));
         }
     }
 }

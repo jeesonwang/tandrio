@@ -610,7 +610,7 @@ impl FileBackend for NativeFileBackend {
                 TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}
                 TextSnapshot::Present { .. } | TextSnapshot::Missing => {
                     return Err(BackendError::conflict(
-                        "revision changed; preview and authorize again before writing",
+                        "revision changed on disk; re-read with read_file and revise the change before retrying",
                     ));
                 }
             }
@@ -794,7 +794,7 @@ mod tests {
                 .run(
                     &ctx,
                     WriteFileArgs {
-                        path: "note".into(),
+                        file_path: "note".into(),
                         content: "mine".into(),
                     },
                 )
@@ -874,7 +874,7 @@ mod tests {
                 .run(
                     &ctx,
                     WriteFileArgs {
-                        path: "alias".into(),
+                        file_path: "alias".into(),
                         content: "mine".into(),
                     },
                 )

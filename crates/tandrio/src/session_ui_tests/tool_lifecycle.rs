@@ -12,7 +12,7 @@ fn read(id: &str, path: &str) -> ToolCall {
     tool_call(
         id,
         "read_file",
-        &serde_json::json!({"target_file":path}).to_string(),
+        &serde_json::json!({"file_path":path}).to_string(),
     )
 }
 

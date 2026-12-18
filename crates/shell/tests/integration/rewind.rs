@@ -181,7 +181,7 @@ async fn write_file_persists_history_checkpoint_without_file_snapshots() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"hello.txt","content":"hello rewind"}"#,
+                r#"{"file_path":"hello.txt","content":"hello rewind"}"#,
             )],
         ),
         completed_text("done"),
@@ -221,7 +221,7 @@ async fn cancelled_turn_still_persists_checkpoint() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"hello.txt","content":"partial"}"#,
+                r#"{"file_path":"hello.txt","content":"partial"}"#,
             )],
         ),
         ScriptedResponse::Events(vec![SamplingEvent::Error {
@@ -285,7 +285,7 @@ async fn grep_and_list_dir_do_not_create_content_snapshots() {
         completed_with_calls(
             "",
             vec![
-                tool_call("c1", "list_dir", r#"{"target_directory":"."}"#),
+                tool_call("c1", "list_dir", r#"{"file_path":"."}"#),
                 tool_call("c2", "grep", r#"{"pattern":"hello"}"#),
             ],
         ),
@@ -320,7 +320,7 @@ async fn denied_write_does_not_snapshot() {
         vec![tool_call(
             "c1",
             "write_file",
-            r#"{"path":"secret.txt","content":"nope"}"#,
+            r#"{"file_path":"secret.txt","content":"nope"}"#,
         )],
     )]);
     let handle = AgentHost::new_session_with_handles(
@@ -343,18 +343,14 @@ async fn read_then_write_does_not_persist_file_snapshots() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
-            vec![tool_call(
-                "c1",
-                "read_file",
-                r#"{"target_file":"note.txt"}"#,
-            )],
+            vec![tool_call("c1", "read_file", r#"{"file_path":"note.txt"}"#)],
         ),
         completed_with_calls(
             "",
             vec![tool_call(
                 "c2",
                 "write_file",
-                r#"{"path":"note.txt","content":"v2"}"#,
+                r#"{"file_path":"note.txt","content":"v2"}"#,
             )],
         ),
         completed_text("updated"),
@@ -388,15 +384,19 @@ async fn read_file_of_oversized_file_does_not_block_unrelated_rewind() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"note.txt","content":"v1"}"#,
+                r#"{"file_path":"note.txt","content":"v1"}"#,
             )],
         ),
         completed_text("wrote v1"),
         completed_with_calls(
             "",
             vec![
-                tool_call("c2", "read_file", r#"{"target_file":"big.txt"}"#),
-                tool_call("c3", "write_file", r#"{"path":"note.txt","content":"v2"}"#),
+                tool_call("c2", "read_file", r#"{"file_path":"big.txt"}"#),
+                tool_call(
+                    "c3",
+                    "write_file",
+                    r#"{"file_path":"note.txt","content":"v2"}"#,
+                ),
             ],
         ),
         // History tool results are capped at 16KiB, so this oversized read no longer
@@ -531,7 +531,7 @@ async fn rewind_truncates_conversation_without_touching_files() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"a.txt","content":"one"}"#,
+                r#"{"file_path":"a.txt","content":"one"}"#,
             )],
         ),
         completed_text("wrote one"),
@@ -540,7 +540,7 @@ async fn rewind_truncates_conversation_without_touching_files() {
             vec![tool_call(
                 "c2",
                 "write_file",
-                r#"{"path":"a.txt","content":"two"}"#,
+                r#"{"file_path":"a.txt","content":"two"}"#,
             )],
         ),
         completed_text("wrote two"),
@@ -633,7 +633,7 @@ async fn rewind_keeps_workspace_files_unchanged() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"a.txt","content":"keep-me"}"#,
+                r#"{"file_path":"a.txt","content":"keep-me"}"#,
             )],
         ),
         completed_text("created"),
@@ -671,7 +671,7 @@ async fn rewind_keeps_workspace_files_unchanged() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"a.txt","content":"keep-me"}"#,
+                r#"{"file_path":"a.txt","content":"keep-me"}"#,
             )],
         ),
         completed_text("created"),
@@ -702,7 +702,7 @@ async fn rewind_truncates_conversation_when_file_modified_externally() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"a.txt","content":"one"}"#,
+                r#"{"file_path":"a.txt","content":"one"}"#,
             )],
         ),
         completed_text("wrote one"),
@@ -711,7 +711,7 @@ async fn rewind_truncates_conversation_when_file_modified_externally() {
             vec![tool_call(
                 "c2",
                 "write_file",
-                r#"{"path":"a.txt","content":"two"}"#,
+                r#"{"file_path":"a.txt","content":"two"}"#,
             )],
         ),
         completed_text("wrote two"),

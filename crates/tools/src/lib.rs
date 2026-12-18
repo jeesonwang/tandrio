@@ -102,11 +102,10 @@ pub use file_op_lock::{
     LocalFilePin, PendingFileOpLock, TrackedWorkspaceWrite, WorkspaceMutationCoordinator,
 };
 pub use file_read_state::{
-    admissible_track_key, file_read_digest, local_stat_if_matching_len, read_mention_text,
-    read_native_mention, track_key, validate_edit_precondition, EditGuardError, EditOpKind,
-    EditPrecondition, FileReadEntry, FileReadEvidence, FileReadKey, FileReadPathMode,
-    FileReadSnapshot, FileReadState, LocalFileStat, LocalReadCache, MentionRead, MentionReadError,
-    MAX_FILE_READS,
+    admissible_track_key, file_read_digest, read_mention_text, read_native_mention, track_key,
+    validate_edit_precondition, EditGuardError, EditOpKind, EditPrecondition, FileReadEntry,
+    FileReadEvidence, FileReadKey, FileReadPathMode, FileReadSnapshot, FileReadState, MentionRead,
+    MentionReadError, MAX_FILE_READS,
 };
 pub use implementations::bash::{truncate_head_tail, BashTool};
 pub use implementations::load_skill::LoadSkillTool;
@@ -144,9 +143,10 @@ pub use presentation::{
     SKILL_STATUS_LOADING, TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
-    history_summary, history_summary_with_home, history_summary_with_home_and_mode,
-    permission_preview, permission_preview_for_checked, permission_preview_for_checked_target,
-    plain_text_preview, preview_summary, tool_argument_summary,
+    compact_failure_reason, history_summary, history_summary_with_home,
+    history_summary_with_home_and_mode, path_failure_summary, permission_preview,
+    permission_preview_for_checked, permission_preview_for_checked_target, plain_text_preview,
+    preview_summary, tool_argument_summary,
 };
 pub use process_group::{
     pgid_has_live_members, reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid,

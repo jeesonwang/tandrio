@@ -718,7 +718,7 @@ mod tests {
 
     fn write_and_background_scripts() -> Vec<sampler::ScriptedResponse> {
         let write = serde_json::json!({
-            "path": "note.txt",
+            "file_path": "note.txt",
             "content": "one\ntwo\n",
         })
         .to_string();
@@ -1249,7 +1249,15 @@ mod tests {
     }
 
     fn waiting_user_script(question: &str) -> sampler::ScriptedResponse {
-        let args = serde_json::json!({ "question": question }).to_string();
+        let args = serde_json::json!({ "questions": [{
+            "header": "Continue",
+            "question": question,
+            "options": [
+                {"label":"Yes", "description":"Proceed"},
+                {"label":"No", "description":"Stop"}
+            ]
+        }] })
+        .to_string();
         scripted_call("c-ask", "ask_user", &args)
     }
 
@@ -1453,7 +1461,11 @@ mod tests {
         // 2b. Verify flush() is invoked on success for Completed and WaitingUser.
         for (label, is_waiting, expected_out) in [
             ("completed-ok", false, "success text\n"),
-            ("waiting-ok", true, "need input?\n"),
+            (
+                "waiting-ok",
+                true,
+                "[Continue] need input?\n  1. Yes — Proceed\n  2. No — Stop\n  (or reply with your own answer)\n",
+            ),
         ] {
             let scripts = if is_waiting {
                 vec![waiting_user_script("need input?")]

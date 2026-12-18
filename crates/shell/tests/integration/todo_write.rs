@@ -214,7 +214,7 @@ async fn todo_write_success_emits_snapshot_before_finish() {
     assert!(update_at < finish_at);
 
     let second = run(
-        r#"{"todos":[{"id":"a","status":"in_progress"}]}"#,
+        r#"{"todos":[{"id":"a","content":"read","status":"in_progress"},{"id":"b","content":"paint","status":"pending"}]}"#,
         "c2",
         &ctx,
         &cancel,
@@ -309,7 +309,7 @@ async fn todo_write_batch_keeps_each_snapshot_with_its_prompt() {
             ToolCall {
                 id: "c2".into(),
                 name: "todo_write".into(),
-                arguments: r#"{"merge":false,"todos":[{"id":"b","content":"two"}]}"#.into(),
+                arguments: r#"{"todos":[{"id":"b","content":"two"}]}"#.into(),
             },
         ],
         &ctx,

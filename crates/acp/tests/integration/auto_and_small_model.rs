@@ -672,7 +672,7 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
             body: chat_tool_call_sse(
                 "call_safe_edit",
                 "write_file",
-                &json!({"path": "/remote/ws/src/lib.rs", "content": "pub fn ok() {}"}).to_string(),
+                &json!({"file_path": "/remote/ws/src/lib.rs", "content": "pub fn ok() {}"}).to_string(),
             ),
         },
         ScriptedHttpReply {
@@ -680,7 +680,7 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
             body: chat_tool_call_sse(
                 "call_protected_edit",
                 "write_file",
-                &json!({"path": "/remote/ws/.git/hooks/pre-commit", "content": "#!/bin/sh\n"})
+                &json!({"file_path": "/remote/ws/.git/hooks/pre-commit", "content": "#!/bin/sh\n"})
                     .to_string(),
             ),
         },

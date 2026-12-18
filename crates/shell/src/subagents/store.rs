@@ -61,23 +61,37 @@ impl SubagentStore {
     pub fn open(parent_path: impl AsRef<Path>) -> Result<Self, SubagentError> {
         let parent_path = parent_path.as_ref();
         let parent = parent_path.parent().ok_or_else(|| {
-            SubagentError::Persistence("parent session path has no directory".into())
+            SubagentError::Persistence(format!(
+                "parent session path has no directory: {}",
+                parent_path.display()
+            ))
         })?;
         let stem = parent_path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|stem| !stem.is_empty())
             .ok_or_else(|| {
-                SubagentError::Persistence("parent session path has no file stem".into())
+                SubagentError::Persistence(format!(
+                    "parent session path has no file stem: {}",
+                    parent_path.display()
+                ))
             })?;
         let subagents = parent.join("subagents");
         ensure_no_symlink_dir(&subagents)?;
         let directory = subagents.join(stem);
         ensure_no_symlink_dir(&directory)?;
-        chat::ensure_private_session_dir(&subagents)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        chat::ensure_private_session_dir(&directory)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        chat::ensure_private_session_dir(&subagents).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot create subagents directory {}: {err}",
+                subagents.display()
+            ))
+        })?;
+        chat::ensure_private_session_dir(&directory).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot create subagents store directory {}: {err}",
+                directory.display()
+            ))
+        })?;
         Ok(Self {
             directory,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -85,8 +99,12 @@ impl SubagentStore {
     }
 
     pub fn open_directory(directory: PathBuf) -> Result<Self, SubagentError> {
-        chat::ensure_private_session_dir(&directory)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        chat::ensure_private_session_dir(&directory).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot create subagents store directory {}: {err}",
+                directory.display()
+            ))
+        })?;
         Ok(Self {
             directory,
             session_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -163,20 +181,25 @@ impl SubagentStore {
                 "invalid subagent session_id '{session_id}'"
             )));
         }
+        let path = self.meta_path(session_id)?;
         let lock = self.session_lock(session_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut record = self.read_record_unlocked(session_id)?;
         update(&mut record)?;
         if record.version != AGENT_RECORD_VERSION {
             return Err(SubagentError::Persistence(format!(
-                "unsupported subagent metadata version {}",
-                record.version
+                "unsupported subagent metadata version {} in {}",
+                record.version,
+                path.display()
             )));
         }
         if record.session_id != session_id {
-            return Err(SubagentError::Persistence(
-                "subagent metadata session_id mismatch".into(),
-            ));
+            return Err(SubagentError::Persistence(format!(
+                "subagent metadata session_id '{}' does not match filename '{}' in {}",
+                record.session_id,
+                session_id,
+                path.display()
+            )));
         }
         self.write_record_unlocked(&record)?;
         Ok(record)
@@ -187,11 +210,21 @@ impl SubagentStore {
         let entries = match std::fs::read_dir(&self.directory) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(SubagentError::Persistence(err.to_string())),
+            Err(err) => {
+                return Err(SubagentError::Persistence(format!(
+                    "cannot read subagents store directory {}: {err}",
+                    self.directory.display()
+                )));
+            }
         };
         let mut paths = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|err| SubagentError::Persistence(err.to_string()))?;
+            let entry = entry.map_err(|err| {
+                SubagentError::Persistence(format!(
+                    "cannot read directory entry in {}: {err}",
+                    self.directory.display()
+                ))
+            })?;
             let path = entry.path();
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
@@ -202,7 +235,12 @@ impl SubagentStore {
                     // A writer can publish a staging file after read_dir has listed it.
                     continue;
                 }
-                Err(err) => return Err(SubagentError::Persistence(err.to_string())),
+                Err(err) => {
+                    return Err(SubagentError::Persistence(format!(
+                        "cannot stat {}: {err}",
+                        path.display()
+                    )));
+                }
             };
             if meta.file_type().is_symlink() {
                 return Err(SubagentError::Persistence(format!(
@@ -244,13 +282,19 @@ impl SubagentStore {
         self.verify_store_dirs_no_symlinks_if_present()?;
         if let Err(err) = std::fs::remove_file(&surface_path) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(SubagentError::Persistence(err.to_string()));
+                return Err(SubagentError::Persistence(format!(
+                    "cannot remove fork surface {}: {err}",
+                    surface_path.display()
+                )));
             }
         }
         let res = match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(SubagentError::Persistence(err.to_string())),
+            Err(err) => Err(SubagentError::Persistence(format!(
+                "cannot remove subagent metadata {}: {err}",
+                path.display()
+            ))),
         };
         let lock_path = fork_surface_publish_lock_path(&surface_path);
         if std::fs::symlink_metadata(&lock_path)
@@ -285,13 +329,21 @@ impl SubagentStore {
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.verify_store_dirs_no_symlinks()?;
         let path = self.fork_surface_path(session_id)?;
-        let bytes = serde_json::to_vec(surface)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        let bytes = serde_json::to_vec(surface).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot encode fork surface for {}: {err}",
+                path.display()
+            ))
+        })?;
         match write_private_create_new(&path, &bytes) {
             Ok(()) => Ok(path),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let meta = std::fs::symlink_metadata(&path)
-                    .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+                let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                    SubagentError::Persistence(format!(
+                        "cannot stat fork surface {}: {e}",
+                        path.display()
+                    ))
+                })?;
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(SubagentError::Persistence(format!(
                         "fork surface path is a symlink or not a regular file: {}",
@@ -307,7 +359,10 @@ impl SubagentStore {
                     path.display()
                 )))
             }
-            Err(err) => Err(SubagentError::Persistence(err.to_string())),
+            Err(err) => Err(SubagentError::Persistence(format!(
+                "cannot write fork surface {}: {err}",
+                path.display()
+            ))),
         }
     }
 
@@ -323,7 +378,12 @@ impl SubagentStore {
         self.verify_store_dirs_no_symlinks()?;
         let path = self.fork_surface_path(session_id)?;
         let bytes = read_file_nofollow(&self.directory, &path)?;
-        serde_json::from_slice(&bytes).map_err(|err| SubagentError::Persistence(err.to_string()))
+        serde_json::from_slice(&bytes).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot parse fork surface {}: {err}",
+                path.display()
+            ))
+        })
     }
 
     pub fn remove_fork_surface(&self, session_id: &str) -> Result<(), SubagentError> {
@@ -342,7 +402,10 @@ impl SubagentStore {
         let res = match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(SubagentError::Persistence(err.to_string())),
+            Err(err) => Err(SubagentError::Persistence(format!(
+                "cannot remove fork surface {}: {err}",
+                path.display()
+            ))),
         };
         let lock_path = fork_surface_publish_lock_path(&path);
         if std::fs::symlink_metadata(&lock_path)
@@ -414,28 +477,44 @@ impl SubagentStore {
                 )));
             }
         }
-        let bytes = serde_json::to_vec(record)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        write_private_atomic(&path, &bytes)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))
+        let bytes = serde_json::to_vec(record).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot encode subagent metadata for {}: {err}",
+                path.display()
+            ))
+        })?;
+        write_private_atomic(&path, &bytes).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot write subagent metadata {}: {err}",
+                path.display()
+            ))
+        })
     }
 
     fn read_record_unlocked(&self, session_id: &str) -> Result<AgentRecord, SubagentError> {
         self.verify_store_dirs_no_symlinks()?;
         let path = self.meta_path(session_id)?;
         let bytes = read_file_nofollow(&self.directory, &path)?;
-        let record: AgentRecord = serde_json::from_slice(&bytes)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        let record: AgentRecord = serde_json::from_slice(&bytes).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot parse subagent metadata {}: {err}",
+                path.display()
+            ))
+        })?;
         if record.version != AGENT_RECORD_VERSION {
             return Err(SubagentError::Persistence(format!(
-                "unsupported subagent metadata version {}",
-                record.version
+                "unsupported subagent metadata version {} in {}",
+                record.version,
+                path.display()
             )));
         }
         if record.session_id != session_id {
-            return Err(SubagentError::Persistence(
-                "subagent metadata session_id mismatch".into(),
-            ));
+            return Err(SubagentError::Persistence(format!(
+                "subagent metadata session_id '{}' does not match filename '{}' in {}",
+                record.session_id,
+                session_id,
+                path.display()
+            )));
         }
         Ok(record)
     }
@@ -570,34 +649,50 @@ pub(crate) fn checked_transcript_path_in_store(
     path: &Path,
 ) -> Result<PathBuf, SubagentError> {
     let Some(subagents) = store.parent() else {
-        return Err(transcript_unavailable());
+        return Err(SubagentError::Persistence(format!(
+            "subagent store has no parent directory: {}",
+            store.display()
+        )));
     };
     if subagents.as_os_str().is_empty() {
-        return Err(transcript_unavailable());
+        return Err(SubagentError::Persistence(format!(
+            "subagent store parent directory is empty for {}",
+            store.display()
+        )));
     }
-    reject_symlink_dir(subagents, "subagents directory").map_err(|_| transcript_unavailable())?;
-    reject_symlink_dir(store, "subagents root directory").map_err(|_| transcript_unavailable())?;
+    reject_symlink_dir(subagents, "subagents directory")?;
+    reject_symlink_dir(store, "subagents root directory")?;
     let below = components_inside_store(store, path)?;
     let mut acc = store.to_path_buf();
     for (index, part) in below.iter().enumerate() {
         acc.push(part);
-        let meta = std::fs::symlink_metadata(&acc).map_err(|_| transcript_unavailable())?;
+        let meta = std::fs::symlink_metadata(&acc).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot stat transcript path {}: {err}",
+                acc.display()
+            ))
+        })?;
         if meta.file_type().is_symlink() {
-            return Err(transcript_unavailable());
+            return Err(SubagentError::Persistence(format!(
+                "transcript path is a symlink: {}",
+                acc.display()
+            )));
         }
         let last = index + 1 == below.len();
         if last && !meta.is_file() {
-            return Err(transcript_unavailable());
+            return Err(SubagentError::Persistence(format!(
+                "transcript path is not a regular file: {}",
+                acc.display()
+            )));
         }
         if !last && !meta.is_dir() {
-            return Err(transcript_unavailable());
+            return Err(SubagentError::Persistence(format!(
+                "transcript ancestor is not a directory: {}",
+                acc.display()
+            )));
         }
     }
     Ok(acc)
-}
-
-fn transcript_unavailable() -> SubagentError {
-    SubagentError::Persistence("transcript unavailable".into())
 }
 
 fn components_inside_store(
@@ -611,21 +706,32 @@ fn components_inside_store(
             (Some(left), Some(right)) if left == right => {}
             (None, Some(component)) => {
                 let mut below = Vec::new();
-                push_store_component(&mut below, component)?;
+                push_store_component(path, &mut below, component)?;
                 for component in path_parts {
-                    push_store_component(&mut below, component)?;
+                    push_store_component(path, &mut below, component)?;
                 }
                 if below.is_empty() {
-                    return Err(transcript_unavailable());
+                    return Err(SubagentError::Persistence(format!(
+                        "transcript path {} is outside subagents store {}",
+                        path.display(),
+                        store.display()
+                    )));
                 }
                 return Ok(below);
             }
-            _ => return Err(transcript_unavailable()),
+            _ => {
+                return Err(SubagentError::Persistence(format!(
+                    "transcript path {} is outside subagents store {}",
+                    path.display(),
+                    store.display()
+                )));
+            }
         }
     }
 }
 
 fn push_store_component(
+    path: &Path,
     below: &mut Vec<std::ffi::OsString>,
     component: std::path::Component<'_>,
 ) -> Result<(), SubagentError> {
@@ -634,7 +740,10 @@ fn push_store_component(
             below.push(part.to_os_string());
             Ok(())
         }
-        _ => Err(transcript_unavailable()),
+        _ => Err(SubagentError::Persistence(format!(
+            "transcript path {} contains disallowed path component",
+            path.display()
+        ))),
     }
 }
 
@@ -650,13 +759,17 @@ fn ensure_no_symlink_dir(path: &Path) -> Result<(), SubagentError> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(SubagentError::Persistence(err.to_string())),
+        Err(err) => Err(SubagentError::Persistence(format!(
+            "cannot stat subagent store path {}: {err}",
+            path.display()
+        ))),
     }
 }
 
 fn reject_symlink_dir(path: &Path, label: &str) -> Result<(), SubagentError> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|err| SubagentError::Persistence(format!("{label}: {err}")))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        SubagentError::Persistence(format!("cannot stat {label} {}: {err}", path.display()))
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(SubagentError::Persistence(format!(
             "{label} is a symlink or not a directory: {}",
@@ -680,13 +793,20 @@ fn read_file_nofollow(store_dir: &Path, path: &Path) -> Result<Vec<u8>, Subagent
         match open_snapshot_nofollow(store_dir, path) {
             Ok(SnapshotOpen::File(mut file)) => {
                 let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)
-                    .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+                file.read_to_end(&mut bytes).map_err(|err| {
+                    SubagentError::Persistence(format!("cannot read {}: {err}", path.display()))
+                })?;
                 Ok(bytes)
             }
             Ok(SnapshotOpen::Absent) => Err(SubagentError::NotFound),
-            Ok(SnapshotOpen::Unsupported(reason)) => Err(SubagentError::Persistence(reason)),
-            Err(err) => Err(SubagentError::Persistence(err.to_string())),
+            Ok(SnapshotOpen::Unsupported(reason)) => Err(SubagentError::Persistence(format!(
+                "cannot open {} safely: {reason}",
+                path.display()
+            ))),
+            Err(err) => Err(SubagentError::Persistence(format!(
+                "cannot open {}: {err}",
+                path.display()
+            ))),
         }
     }
     #[cfg(not(unix))]
@@ -695,7 +815,10 @@ fn read_file_nofollow(store_dir: &Path, path: &Path) -> Result<Vec<u8>, Subagent
         match std::fs::read(path) {
             Ok(bytes) => Ok(bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(SubagentError::NotFound),
-            Err(err) => Err(SubagentError::Persistence(err.to_string())),
+            Err(err) => Err(SubagentError::Persistence(format!(
+                "cannot read {}: {err}",
+                path.display()
+            ))),
         }
     }
 }

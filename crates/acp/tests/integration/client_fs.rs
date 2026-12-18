@@ -294,7 +294,7 @@ async fn macos_var_alias_read_file_tool_reads_unsaved_editor_buffer_and_survives
                 vec![ToolCall {
                     id: id.into(),
                     name: "read_file".into(),
-                    arguments: json!({"target_file": "note.txt"}).to_string(),
+                    arguments: json!({"file_path": "note.txt"}).to_string(),
                 }],
             ),
         }])
@@ -1016,11 +1016,9 @@ async fn client_file_read_errors_do_not_leak_into_tool_results_or_preview() {
                             .run(
                                 &ctx,
                                 tools::implementations::read_file::ReadFileArgs {
-                                    target_file: name,
+                                    file_path: name,
                                     offset: None,
                                     limit: None,
-                                    byte_offset: None,
-                                    byte_limit: None,
                                 },
                             )
                             .await
@@ -1031,7 +1029,7 @@ async fn client_file_read_errors_do_not_leak_into_tool_results_or_preview() {
                             .run(
                                 &ctx,
                                 tools::implementations::write_file::WriteFileArgs {
-                                    path: name,
+                                    file_path: name,
                                     content: "after".into(),
                                 },
                             )
@@ -1102,7 +1100,7 @@ async fn client_file_commit_errors_hide_secrets_and_keep_quarantine() {
                         .run(
                             &context,
                             tools::implementations::write_file::WriteFileArgs {
-                                path: name,
+                                file_path: name,
                                 content: "after".into(),
                             },
                         )
@@ -3888,7 +3886,7 @@ async fn write_only_ignores_read_only_mcp_for_local_and_remote() {
         .run(
             &remote_ctx,
             tools::implementations::write_file::WriteFileArgs {
-                path: "write-only-remote.txt".into(),
+                file_path: "write-only-remote.txt".into(),
                 content: "should-not-write".into(),
             },
         )
@@ -4108,11 +4106,11 @@ fn live_file_call(id: &str, name: &str, arguments: Value) -> protocol::ToolCall 
 }
 
 fn live_read(id: &str, path: &str) -> protocol::ToolCall {
-    live_file_call(id, "read_file", json!({"target_file":path}))
+    live_file_call(id, "read_file", json!({"file_path":path}))
 }
 
 fn live_write(id: &str, path: &str, text: &str) -> protocol::ToolCall {
-    live_file_call(id, "write_file", json!({"path":path,"content":text}))
+    live_file_call(id, "write_file", json!({"file_path":path,"content":text}))
 }
 
 async fn live_file_rig(

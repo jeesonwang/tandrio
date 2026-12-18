@@ -1249,7 +1249,7 @@ mod tests {
 
     #[test]
     fn write_preview_keeps_path_and_content_without_declaring_creation() {
-        let args = serde_json::json!({"path": "f", "content": "sample"});
+        let args = serde_json::json!({"file_path": "f", "content": "sample"});
         let display = tools::started_display("write_file", &args);
         let mut events = V2Events::default();
         events.set_cwd(PathBuf::from("/workspace"));

@@ -480,6 +480,10 @@ impl SessionWiring {
         self
     }
 
+    pub fn has_interaction(&self) -> bool {
+        self.workspace_config.interaction.is_some()
+    }
+
     pub fn with_backends(mut self, workspace: WorkspaceIdentity, backends: ToolBackends) -> Self {
         self.workspace_config.authorized_workspace = Some(workspace.clone());
         self.workspace_config.workspace = Some(workspace);
@@ -869,7 +873,8 @@ fn build_prompt_and_bridge(
     } else {
         wiring.workspace_config.tool_scope.clone()
     };
-    let effective_can_bg = wiring.workspace_config.can_background_bash && base_scope.allows("bash");
+    let effective_can_bg = wiring.workspace_config.can_background_bash
+        && subagent_fork::supports_background_bash(&base_scope);
     let narrowed_scope = subagent_fork::tighten_scope_for_max_resident(
         subagent_fork::tighten_scope_for_background_bash(base_scope, effective_can_bg),
         wiring.subagents.max_resident_subagents,
@@ -910,7 +915,30 @@ fn build_prompt_and_bridge(
             .iter()
             .any(|name| effective_scope.allows(name))
         {
-            bridge.register_agents(slot as Arc<dyn AgentControl>, wiring.subagents.wait_bounds);
+            let small_disabled = match &wiring.runtime.small_model {
+                crate::aux_model::SmallModelRoute::Available(route) => wiring
+                    .routing
+                    .disabled_providers
+                    .as_ref()
+                    .is_some_and(|reader| {
+                        let mut disabled = false;
+                        reader(&mut |set| {
+                            disabled = set.contains(&route.route_name);
+                        });
+                        disabled
+                    }),
+                _ => false,
+            };
+            let model_grades = !small_disabled
+                && wiring
+                    .runtime
+                    .small_model
+                    .allows_subagent_grade(wiring.routing.sampling_access.as_deref());
+            bridge.register_agents_with_grades(
+                slot as Arc<dyn AgentControl>,
+                wiring.subagents.wait_bounds,
+                model_grades,
+            );
         }
     }
     let bridge = Arc::new(bridge);
@@ -942,20 +970,6 @@ fn build_prompt_and_bridge(
     let deferred_tools: BTreeSet<String> = bridge.hidden_deferred_names();
     let can_spawn =
         registered_tools.contains("spawn_agent") && wiring.subagents.max_resident_subagents > 0;
-    let fallback_route = wiring
-        .routing
-        .active_route
-        .as_ref()
-        .or(wiring.routing.startup_route.as_ref())
-        .or_else(|| wiring.routing.routes.first());
-    let available_models = if can_spawn {
-        match fallback_route {
-            Some(route) => subagent_fork::available_model_options(&wiring.routing.routes, route),
-            None => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
     let available_roles = if can_spawn {
         wiring
             .subagents
@@ -975,7 +989,6 @@ fn build_prompt_and_bridge(
         max_resident_subagents: wiring.subagents.max_resident_subagents,
         wait_bounds: wiring.subagents.wait_bounds,
         available_roles,
-        available_models,
         registered_tools,
         deferred_tools,
         ..Default::default()
@@ -1880,6 +1893,7 @@ pub(crate) async fn load_child_chat(
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn AgentControl>>,
     inherited: Option<SessionInheritance>,
+    model_grades: bool,
     precomputed_overrides: Option<Option<subagent_fork::ChildBridgeOverrides>>,
     fork_identities: chat::ForkToolHistory,
 ) -> Result<LoadedChildChat, HostError> {
@@ -1893,10 +1907,16 @@ pub(crate) async fn load_child_chat(
         agent_path,
         role_catalog,
         child_control_slot,
+        model_grades,
         overrides,
     );
     let reload = matches!(&startup, ChildChatStartup::Reload { .. });
     if reload {
+        if let Some(surface) = config.fork_surface.as_mut() {
+            bridge
+                .snapshot()
+                .migrate_inherited_declarations(&mut surface.tool_specs);
+        }
         *bridge
             .file_read_initialization()
             .try_lock()
@@ -3223,7 +3243,7 @@ mod tests {
                     vec![ToolCall {
                         id: "child-read".into(),
                         name: "read_file".into(),
-                        arguments: serde_json::json!({"target_file": "probe.txt"}).to_string(),
+                        arguments: serde_json::json!({"file_path": "probe.txt"}).to_string(),
                     }],
                 ),
                 ScriptedResponse::AtRequestStart {
@@ -4518,7 +4538,7 @@ mod tests {
                     vec![ToolCall {
                         id: "r-read".into(),
                         name: "read_file".into(),
-                        arguments: serde_json::json!({ "target_file": "probe.txt" }).to_string(),
+                        arguments: serde_json::json!({ "file_path": "probe.txt" }).to_string(),
                     }],
                 )),
             },
@@ -4634,7 +4654,7 @@ mod tests {
                     vec![ToolCall {
                         id: "c-read".into(),
                         name: "read_file".into(),
-                        arguments: serde_json::json!({ "target_file": "probe.txt" }).to_string(),
+                        arguments: serde_json::json!({ "file_path": "probe.txt" }).to_string(),
                     }],
                 )),
             },
@@ -4695,6 +4715,7 @@ mod tests {
             &RoleCatalog::builtin(),
             None,
             Some(local_inherited.clone()),
+            false,
             None,
             Default::default(),
         )
@@ -4808,6 +4829,7 @@ mod tests {
             &RoleCatalog::builtin(),
             None,
             None,
+            false,
             None,
             Default::default(),
         )
@@ -5059,6 +5081,7 @@ mod tests {
             &RoleCatalog::builtin(),
             None,
             Some(remote_inherited.clone()),
+            false,
             None,
             Default::default(),
         )
@@ -5171,6 +5194,7 @@ mod tests {
             &RoleCatalog::builtin(),
             None,
             Some(remote_inherited.clone()),
+            false,
             None,
             Default::default(),
         )

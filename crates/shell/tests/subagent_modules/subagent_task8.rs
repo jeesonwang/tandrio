@@ -61,7 +61,7 @@ async fn subagent_e2e_spawn_send_wait_unload() {
             tool_call(
                 "call-write",
                 "write_file",
-                "{\"path\":\"child-write.txt\",\"content\":\"from-beta\"}",
+                "{\"file_path\":\"child-write.txt\",\"content\":\"from-beta\"}",
             ),
             gated_text(
                 Arc::clone(&beta_held_started),

@@ -555,10 +555,15 @@ command = "/original-mcp-command"
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_origins() {
+    // The role is present from startup. Only the refreshed catalog can resolve its model.
+    const GRANDCHILD_ROLE: &str = r#"
+[subagents.roles.grandchild]
+model = "b/b-model"
+"#;
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("config.toml");
     let parent_path = tmp.path().join("parent.jsonl");
-    std::fs::write(&path, INITIAL_PROVIDER).unwrap();
+    std::fs::write(&path, format!("{INITIAL_PROVIDER}{GRANDCHILD_ROLE}")).unwrap();
     std::fs::write(&parent_path, "").unwrap();
 
     let cli = Cli::try_parse_from(["tandrio"]).unwrap();
@@ -625,8 +630,7 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
                     serde_json::json!({
                         "task_name": "gc",
                         "message": "grandchild task",
-                        "agent_type": "default",
-                        "model": "b/b-model",
+                        "agent_type": "grandchild",
                         "fork_turns": "none"
                     }),
                 ),
@@ -655,7 +659,7 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
             "send_agent_message",
             serde_json::json!({
                 "target": "/root/c1",
-                "message": "spawn gc on b/b-model",
+                "message": "spawn gc using the grandchild role",
                 "mode": "queue"
             }),
         ),
@@ -736,7 +740,7 @@ providers = [
   { id = "b", api = "chat_completions", base_url = "https://added-b.example/v1", auth = "api_key", api_key = "updated-b-secret", model_discovery = false, models = [{ id = "b-model" }] }
 ]
 "#;
-    std::fs::write(&path, updated_toml).unwrap();
+    std::fs::write(&path, format!("{updated_toml}{GRANDCHILD_ROLE}")).unwrap();
     let updated_cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &path).unwrap();
     model_command(&handle, None, &path, &mut catalog, &mut memory, &mut status).await;
 
@@ -781,6 +785,8 @@ providers = [
     let gc_reloaded = resolver.resolve(&gc_rec.creation_config).await.expect(
         "grandchild spawned from reloaded child after /model refresh must remain reloadable",
     );
+    assert_eq!(gc_reloaded.route.route_name, "b");
+    assert_eq!(gc_reloaded.route.model_id, "b-model");
     assert_eq!(
         gc_reloaded.route.endpoint.base_url,
         "https://added-b.example/v1"

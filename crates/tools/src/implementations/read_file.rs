@@ -16,11 +16,10 @@ fn schema_default_offset() -> Option<i64> {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadFileArgs {
-    #[schemars(
-        description = "The path of the file to read. You can use either a relative path in the workspace or an absolute path. If an absolute path is provided, it will be preserved as is."
-    )]
-    pub target_file: String,
+    #[schemars(description = "Workspace-relative or absolute file path.")]
+    pub file_path: String,
     #[serde(
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_i64"
@@ -28,7 +27,7 @@ pub struct ReadFileArgs {
     #[schemars(
         with = "IntegerSchema",
         default = "schema_default_offset",
-        description = "Optional 1-based line number to start reading from (negative counts from the end, e.g. -20 reads the last 20 lines). Ignored for image files."
+        description = "First line (1-based, negative from end). Ignored for images."
     )]
     pub offset: Option<i64>,
     #[serde(
@@ -37,41 +36,25 @@ pub struct ReadFileArgs {
     )]
     #[schemars(
         with = "IntegerSchema",
-        description = "The number of lines to read. Only provide if the file is too large to read at once."
+        description = "Maximum lines to read (default 1000)."
     )]
     pub limit: Option<usize>,
-    #[serde(
-        default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
-    )]
-    #[schemars(
-        with = "IntegerSchema",
-        description = "Zero-based raw UTF-8 byte offset for long lines. Do not combine with offset or limit."
-    )]
-    pub byte_offset: Option<usize>,
-    #[serde(
-        default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
-    )]
-    #[schemars(
-        with = "IntegerSchema",
-        description = "Positive maximum number of bytes to read with byte_offset. Defaults to the remaining output budget."
-    )]
-    pub byte_limit: Option<usize>,
 }
 
+pub const DEFAULT_READ_LINE_LIMIT: usize = 1000;
+
 impl ReadFileArgs {
-    fn validate_selectors(&self) -> Result<(), &'static str> {
-        if self.byte_offset.is_some() && (self.offset.is_some() || self.limit.is_some()) {
-            return Err("Use byte_offset without line offset or limit.");
+    /// The zero-based half-open line selection, also used to validate replay.
+    pub fn line_range(&self, total: usize) -> std::ops::Range<usize> {
+        let start = match self.offset.unwrap_or(1) {
+            n if n < 0 => total.saturating_sub(n.unsigned_abs() as usize),
+            n => (n as usize).saturating_sub(1),
         }
-        if self.byte_offset.is_none() && self.byte_limit.is_some() {
-            return Err("byte_limit requires byte_offset.");
-        }
-        if self.byte_limit == Some(0) {
-            return Err("byte_limit must be positive.");
-        }
-        Ok(())
+        .min(total);
+        start
+            ..start
+                .saturating_add(self.limit.unwrap_or(DEFAULT_READ_LINE_LIMIT))
+                .min(total)
     }
 }
 
@@ -91,13 +74,8 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Read a file.\n\n\
-         Usage:\n\
-         - The target_file parameter can be a relative path in the workspace or an absolute path\n\
-         - By default, it reads up to 1000 lines starting from the beginning of the file\n\
-         - Line numbers (1-based) appear as LINE_NUMBER|LINE_CONTENT on every returned line. offset is 1-indexed; negative counts from the end\n\
-         - For long UTF-8 lines, use byte_offset=0 and optional positive byte_limit without offset or limit. Continue at next_byte_offset until it is absent. The first line is a header followed by the exact bytes\n\
-         - Supports text files (1-based LINE_NUMBER| prefix) and common images (PNG, JPEG, GIF, WebP)."
+        "Read a UTF-8 text file (as LINE|CONTENT) or view a PNG, JPEG, GIF, or WebP image. \
+         Output is truncated to 1000 lines or 16KB (16384 bytes) by default; use offset and limit to read further."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -105,14 +83,14 @@ impl Tool for ReadFileTool {
     }
 
     fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
-        let target_file = crate::classifier_input::redact_and_bound(
-            &args.target_file,
+        let file_path = crate::classifier_input::redact_and_bound(
+            &args.file_path,
             crate::classifier_input::MAX_STRING_CHARS,
         );
         let mut obj = serde_json::Map::new();
         obj.insert(
-            "target_file".into(),
-            serde_json::Value::String(target_file.text),
+            "file_path".into(),
+            serde_json::Value::String(file_path.text),
         );
         if let Some(offset) = args.offset {
             obj.insert("offset".into(), serde_json::json!(offset));
@@ -120,53 +98,43 @@ impl Tool for ReadFileTool {
         if let Some(limit) = args.limit {
             obj.insert("limit".into(), serde_json::json!(limit));
         }
-        if let Some(offset) = args.byte_offset {
-            obj.insert("byte_offset".into(), serde_json::json!(offset));
-        }
-        if let Some(limit) = args.byte_limit {
-            obj.insert("byte_limit".into(), serde_json::json!(limit));
-        }
         ClassifierProjection {
             text: serde_json::Value::Object(obj).to_string(),
-            truncated: target_file.truncated,
+            truncated: file_path.truncated,
         }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.target_file);
+        let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.file_path);
         if ctx
             .read_guard
             .as_ref()
             .is_some_and(|g| g.blocks_read(&path, &ctx.read_phase))
         {
-            return permission_denied("");
-        }
-        if let Err(message) = args.validate_selectors() {
-            return ToolRunResult::new(false, message, "read_file failed");
+            let display_path = ctx.format_display_path(&path);
+            let mut res = permission_denied("");
+            res.summary = crate::path_failure_summary(&display_path, "permission denied");
+            return res;
         }
         if let Some(observer) = ctx.snapshot.as_ref() {
-            let _ = observer.capture_read_with_home(
-                &ctx.cwd,
-                ctx.home_dir.as_deref(),
-                &args.target_file,
-            );
+            let _ =
+                observer.capture_read_with_home(&ctx.cwd, ctx.home_dir.as_deref(), &args.file_path);
         }
-        let (bytes, revision) = match ctx.read_binary_snapshot(&path).await {
-            Ok(bytes) => (bytes, None),
+        let bytes = match ctx.read_binary_snapshot(&path).await {
+            Ok(bytes) => bytes,
             // A client text file has no binary proof. Read the same backend's
             // text, which is the unsaved editor buffer when the client offers it.
             Err(err) if err.kind() == crate::BackendErrorKind::Cancelled => {
+                let display_path = ctx.format_display_path(&path);
                 return ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "cancelled",
-                    "cancelled",
+                    crate::path_failure_summary(&display_path, "cancelled"),
                 );
             }
             Err(err) if err.kind() == crate::BackendErrorKind::Unsupported => {
                 match ctx.read_text_snapshot(&path).await {
-                    Ok(crate::TextSnapshot::Present { text, revision }) => {
-                        (text.into_bytes(), Some(revision))
-                    }
+                    Ok(crate::TextSnapshot::Present { text, .. }) => text.into_bytes(),
                     Ok(crate::TextSnapshot::Missing) => {
                         return failed_read(
                             ctx,
@@ -175,10 +143,11 @@ impl Tool for ReadFileTool {
                         );
                     }
                     Err(err) if err.kind() == crate::BackendErrorKind::Cancelled => {
+                        let display_path = ctx.format_display_path(&path);
                         return ToolRunResult::from_outcome(
                             protocol::InvocationOutcome::Cancelled,
                             "cancelled",
-                            "cancelled",
+                            crate::path_failure_summary(&display_path, "cancelled"),
                         );
                     }
                     Err(err) => {
@@ -188,27 +157,28 @@ impl Tool for ReadFileTool {
             }
             Err(err) => return failed_read(ctx, &path, std::io::Error::other(err.user_message())),
         };
-        let image = image_magic(&bytes);
-        if image && args.byte_offset.is_none() {
+        if image_magic(&bytes) {
             return image_read_result(ctx, &path, &bytes);
         }
-        let Some(text) = std::str::from_utf8(&bytes).ok().filter(|_| !image) else {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
             let path = ctx.format_display_path(&path);
             let message = format!(
                 "\"{path}\" is not a supported UTF-8 text file. Use a tool for its file format."
             );
-            return ToolRunResult::new(false, message, "read_file failed");
+            let summary = crate::path_failure_summary(&path, "not UTF-8 text");
+            return ToolRunResult::new(false, message, summary);
         };
-        text_read_result(ctx, &args, &path, text, revision)
+        text_read_result(ctx, &args, &path, text)
     }
 }
 
 fn failed_read(ctx: &ToolContext, path: &std::path::Path, err: std::io::Error) -> ToolRunResult {
     let display_path = ctx.format_display_path(path);
+    let reason = err.to_string();
     ToolRunResult::new(
         false,
-        format!("failed to read {display_path}: {err}"),
-        "read_file failed",
+        format!("failed to read {display_path}: {reason}"),
+        crate::path_failure_summary(&display_path, &reason),
     )
 }
 
@@ -217,59 +187,26 @@ fn text_read_result(
     args: &ReadFileArgs,
     path: &std::path::Path,
     text: &str,
-    revision: Option<crate::TextRevision>,
 ) -> ToolRunResult {
     let display_path = ctx.format_display_path(path);
-    if let Some(start) = args.byte_offset {
-        let (span, prompt_text) = match byte_page(text, start, args.byte_limit) {
-            Ok(page) => page,
-            Err(message) => return ToolRunResult::new(false, message, "read_file failed"),
-        };
-        let result = ToolRunResult::new(
-            true,
-            prompt_text,
-            format!(
-                "{display_path} (bytes {start}..{} of {})",
-                span.end,
-                text.len()
-            ),
-        )
-        .with_display(ToolDisplayData::Read(ReadDisplay {
-            path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
-            start_line: 0,
-            total_lines: text.lines().count(),
-            content: text[span.clone()].to_owned(),
-            truncated: false,
-        }));
-        return with_read_proof(ctx, path, text, revision, None, span, result);
-    }
+    let local_command_path = ctx
+        .is_local_native_file_io()
+        .then(|| crate::paths::format_session_display_path(&ctx.cwd, None, path));
     let lines: Vec<_> = text.lines().collect();
     let total = lines.len();
-    let start = match args.offset {
-        None | Some(0) | Some(1) => 0usize,
-        Some(n) if n > 0 => (n as usize).saturating_sub(1),
-        Some(n) => {
-            let from_end = n.unsigned_abs() as usize;
-            total.saturating_sub(from_end)
-        }
-    };
-    let limit = args.limit.unwrap_or(1000);
-    let end = start.saturating_add(limit).min(lines.len());
-    let start = start.min(end);
-    let prompt_text = lines[start..end]
-        .iter()
-        .enumerate()
-        .map(|(i, line)| format!("{}|{line}", start + i + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let range = if start < end {
-        format!("{}-{end}", start + 1)
+    let std::ops::Range { start, end } = args.line_range(total);
+    let (prompt_text, content, last_shown, truncated) = render_lines(
+        &lines[start..end],
+        start + 1,
+        total,
+        args.limit.is_some(),
+        local_command_path.as_deref(),
+    );
+    let range = if start < end && last_shown > start {
+        format!("{}-{last_shown}", start + 1)
     } else {
         "0".to_string()
     };
-    let raw_content = lines[start..end].join("\n");
-    let truncated = raw_content.len() > MAX_DISPLAY_BYTES;
-    let content = clamp_display_text(&raw_content, MAX_DISPLAY_BYTES);
     let start_line = if start < end { start + 1 } else { 0 };
     let result = ToolRunResult::new(
         true,
@@ -283,112 +220,347 @@ fn text_read_result(
         content,
         truncated,
     }));
-    // Include each complete line's actual terminator, including CRLF.
-    let mut raw = text.split_inclusive('\n');
-    let first = raw.by_ref().take(start).map(str::len).sum::<usize>();
-    let past = first + raw.take(end - start).map(str::len).sum::<usize>();
     with_read_proof(
         ctx,
         path,
         text,
-        revision,
         (start < end).then_some(start + 1..=end),
-        first..past,
         result,
     )
 }
 
-fn byte_header(start: usize, end: usize, len: usize) -> String {
-    if end < len {
-        format!("[bytes {start}..{end} of {len}, next_byte_offset={end}]\n")
+/// Format the continuation footer for `read_file` and replay verification.
+pub fn continuation_notice(first: usize, last: usize, total: usize, user_limited: bool) -> String {
+    if user_limited && last < total {
+        let remaining = total - last;
+        let noun = if remaining == 1 { "line" } else { "lines" };
+        format!(
+            "[{remaining} more {noun} in file. Use offset={} to continue.]",
+            last + 1
+        )
     } else {
-        format!("[bytes {start}..{end} of {len}]\n")
+        format!(
+            "[Showing lines {first}-{last} of {total}. Use offset={} to continue.]",
+            last + 1
+        )
     }
 }
 
-fn byte_page(
-    text: &str,
-    start: usize,
-    limit: Option<usize>,
-) -> Result<(std::ops::Range<usize>, String), &'static str> {
-    if !text.is_char_boundary(start) {
-        return Err("byte_offset must be a UTF-8 character boundary within the file.");
+fn format_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 && bytes.is_multiple_of(1024) {
+        format!("{}KB", bytes / 1024)
+    } else if bytes >= 1024 {
+        format!("{:.1}KB ({bytes} bytes)", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} bytes")
     }
-    let budget = limit.unwrap_or(MAX_DISPLAY_BYTES).min(MAX_DISPLAY_BYTES);
-    let mut end = text.len().min(start.saturating_add(budget));
-    loop {
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == start && start < text.len() {
-            return Err("Increase byte_limit to fit at least one UTF-8 character.");
-        }
-        let mut header = byte_header(start, end, text.len());
-        let available = MAX_DISPLAY_BYTES - header.len();
-        if end - start <= available {
-            header.push_str(&text[start..end]);
-            return Ok((start..end, header));
-        }
-        end = start + available;
+}
+
+fn shell_quote_path(path: &str) -> String {
+    if path.is_empty() || path.len() > 512 || path.contains(['\n', '\r']) {
+        return "<file>".to_string();
     }
+    let safe = if path.starts_with('/') || path.starts_with("./") || path.starts_with("../") {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(format!("./{path}"))
+    };
+    format!("'{}'", safe.replace('\'', "'\\''"))
+}
+
+fn single_line_notice(
+    line_no: usize,
+    line_bytes: usize,
+    total: usize,
+    local_command_path: Option<&str>,
+    next_byte: usize,
+    budget_tight_for_notice: bool,
+) -> String {
+    let size = format_byte_size(line_bytes);
+    let limit_kb = format_byte_size(MAX_DISPLAY_BYTES);
+    let header = if budget_tight_for_notice {
+        format!(
+            "Line {line_no} is {size}, truncated to leave room for notice within {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit."
+        )
+    } else {
+        format!("Line {line_no} is {size}, exceeds {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit.")
+    };
+    let more = if line_no < total {
+        format!(" Use offset={} for remaining lines.", line_no + 1)
+    } else {
+        String::new()
+    };
+    match local_command_path {
+        Some(command_path) => {
+            let quoted = shell_quote_path(command_path);
+            format!(
+                "\n[{header} Use bash: sed -n '{line_no}p' {quoted} | tail -c +{next_byte} | head -c {MAX_DISPLAY_BYTES} \
+                 (if bash is unavailable, the rest of this line cannot be read; note this truncation in your response).{more}]"
+            )
+        }
+        None => format!(
+            "\n[{header} The rest of this line cannot be read via read_file on a non-local file backend; \
+             note this truncation in your response.{more}]"
+        ),
+    }
+}
+
+fn render_single_line_truncated(
+    numbered: &mut String,
+    raw: &mut String,
+    idx: usize,
+    number: usize,
+    line: &str,
+    fixed_notice: Option<&str>,
+    notice_params: Option<(usize, Option<&str>, bool)>,
+) {
+    let probe_notice;
+    let max_notice_len = match (fixed_notice, notice_params) {
+        (Some(n), _) => n.len(),
+        (None, Some((total, local_command_path, tight))) => {
+            probe_notice = single_line_notice(
+                number,
+                line.len(),
+                total,
+                local_command_path,
+                MAX_DISPLAY_BYTES + 1,
+                tight,
+            );
+            probe_notice.len()
+        }
+        (None, None) => 0,
+    };
+    let content_budget = MAX_DISPLAY_BYTES.saturating_sub(max_notice_len);
+    if idx != 0 {
+        numbered.push('\n');
+    }
+    numbered.push_str(&format!("{number}|"));
+    let slice_budget = content_budget.saturating_sub(numbered.len());
+    let end = crate::paths::floor_char_boundary(line, slice_budget);
+    numbered.push_str(&line[..end]);
+    if raw.len() <= MAX_DISPLAY_BYTES {
+        if idx != 0 {
+            raw.push('\n');
+        }
+        raw.push_str(&line[..end]);
+    }
+    if let Some(notice) = fixed_notice {
+        numbered.push_str(notice);
+    } else if let Some((total, local_command_path, tight)) = notice_params {
+        let notice = single_line_notice(
+            number,
+            line.len(),
+            total,
+            local_command_path,
+            end + 1,
+            tight,
+        );
+        numbered.push_str(&notice);
+    }
+    let raw_end = crate::paths::floor_char_boundary(raw, MAX_DISPLAY_BYTES);
+    raw.truncate(raw_end);
+}
+
+fn render_lines(
+    lines: &[&str],
+    first: usize,
+    total: usize,
+    user_limited: bool,
+    local_command_path: Option<&str>,
+) -> (String, String, usize, bool) {
+    if lines.is_empty() {
+        return (String::new(), String::new(), 0, false);
+    }
+
+    let mut numbered = String::new();
+    let mut raw = String::new();
+    let mut numbered_ends = Vec::with_capacity(lines.len());
+    let mut raw_ends = Vec::with_capacity(lines.len());
+
+    for (idx, line) in lines.iter().enumerate() {
+        let number = first + idx;
+        let prefix = format!("{number}|");
+        let sep = usize::from(idx != 0);
+        if prefix.len() + line.len() > MAX_DISPLAY_BYTES {
+            let probe = single_line_notice(
+                number,
+                line.len(),
+                total,
+                local_command_path,
+                MAX_DISPLAY_BYTES + 1,
+                false,
+            );
+            let content_budget = MAX_DISPLAY_BYTES.saturating_sub(probe.len());
+            if idx == 0 || content_budget.saturating_sub(numbered.len() + sep + prefix.len()) >= 64
+            {
+                render_single_line_truncated(
+                    &mut numbered,
+                    &mut raw,
+                    idx,
+                    number,
+                    line,
+                    None,
+                    Some((total, local_command_path, false)),
+                );
+                return (numbered, raw, number, true);
+            }
+            break;
+        }
+        if numbered.len() + sep + prefix.len() + line.len() > MAX_DISPLAY_BYTES {
+            break;
+        }
+        if idx != 0 {
+            numbered.push('\n');
+        }
+        numbered.push_str(&prefix);
+        numbered.push_str(line);
+        numbered_ends.push(numbered.len());
+        if raw.len() <= MAX_DISPLAY_BYTES {
+            if idx != 0 {
+                raw.push('\n');
+            }
+            raw.push_str(line);
+        }
+        raw_ends.push(raw.len());
+    }
+
+    let mut shown_count = numbered_ends.len();
+    let selected_end = first + lines.len() - 1;
+    if shown_count == lines.len() {
+        if selected_end >= total {
+            let raw_end = crate::paths::floor_char_boundary(&raw, MAX_DISPLAY_BYTES);
+            raw.truncate(raw_end);
+            return (numbered, raw, selected_end, false);
+        }
+        let footer = continuation_notice(first, selected_end, total, user_limited);
+        if numbered.len() + 1 + footer.len() <= MAX_DISPLAY_BYTES {
+            numbered.push('\n');
+            numbered.push_str(&footer);
+            let raw_end = crate::paths::floor_char_boundary(&raw, MAX_DISPLAY_BYTES);
+            raw.truncate(raw_end);
+            return (numbered, raw, selected_end, false);
+        }
+    }
+
+    while shown_count > 0 {
+        let last = first + shown_count - 1;
+        let footer = continuation_notice(first, last, total, false);
+        if numbered_ends[shown_count - 1] + 1 + footer.len() <= MAX_DISPLAY_BYTES {
+            numbered.truncate(numbered_ends[shown_count - 1]);
+            numbered.push('\n');
+            numbered.push_str(&footer);
+            let raw_cap = raw_ends[shown_count - 1].min(MAX_DISPLAY_BYTES);
+            let raw_end = crate::paths::floor_char_boundary(&raw, raw_cap);
+            raw.truncate(raw_end);
+            return (numbered, raw, last, true);
+        }
+        shown_count -= 1;
+    }
+
+    // Even line `first` alone plus a continuation notice could not fit.
+    numbered.clear();
+    raw.clear();
+    let limit_kb = format_byte_size(MAX_DISPLAY_BYTES);
+    if lines[0].len() > MAX_DISPLAY_BYTES {
+        render_single_line_truncated(
+            &mut numbered,
+            &mut raw,
+            0,
+            first,
+            lines[0],
+            None,
+            Some((total, local_command_path, false)),
+        );
+    } else if first < total {
+        render_single_line_truncated(
+            &mut numbered,
+            &mut raw,
+            0,
+            first,
+            lines[0],
+            None,
+            Some((total, local_command_path, true)),
+        );
+    } else {
+        let notice = format!(
+            "\n[Line {first} is {} and with prefix reaches {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit.]",
+            format_byte_size(lines[0].len()),
+        );
+        render_single_line_truncated(
+            &mut numbered,
+            &mut raw,
+            0,
+            first,
+            lines[0],
+            Some(&notice),
+            None,
+        );
+    }
+    (numbered, raw, first, true)
 }
 
 fn with_read_proof(
     ctx: &ToolContext,
     path: &std::path::Path,
     text: &str,
-    revision: Option<crate::TextRevision>,
     covered_range: Option<std::ops::RangeInclusive<usize>>,
-    span: std::ops::Range<usize>,
     result: ToolRunResult,
 ) -> ToolRunResult {
-    let Some(key) = ctx
-        .file_read_key(path)
-        .filter(|_| text.is_empty() || !span.is_empty())
-    else {
+    if !text.is_empty() && covered_range.is_none() {
+        return result;
+    }
+    let Some(key) = ctx.file_read_key(path) else {
         return result;
     };
     let Some(ToolDisplayData::Read(display)) = &result.display else {
         return result;
     };
     let digest = crate::file_read_digest(text);
-    let raw_digest = Sha256::digest(text).into();
-    let truncated_for_context = result.prompt_text.len() > MAX_DISPLAY_BYTES;
-    let local_cache = ctx
-        .is_local_native_file_io()
-        .then(|| crate::LocalReadCache {
-            key: key.clone(),
-            digest,
-            local_stat: crate::local_stat_if_matching_len(path, text.len() as u64),
-            revision,
-        });
+    // Match the shell's final ToolResultItem.content. A pre-clipped long line
+    // is already within budget, but still counts as truncated for replay.
+    let clipped = (result.prompt_text.len() > MAX_DISPLAY_BYTES)
+        .then(|| crate::truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES));
+    let truncated_for_context = display.truncated || clipped.is_some();
+    let display_digest = numbered_digest(
+        digest,
+        display.total_lines,
+        covered_range.as_ref(),
+        truncated_for_context,
+        clipped.as_deref().unwrap_or(&result.prompt_text),
+    );
     let proof = crate::FileReadEvidence::Read {
         key,
         digest,
         total_lines: display.total_lines,
         covered_range,
         truncated_for_context,
-        raw_digest: Some(raw_digest),
-        raw_len: Some(text.len()),
-        display_digest: (!truncated_for_context).then(|| {
-            page_digest(
-                digest,
-                raw_digest,
-                text.len(),
-                display.total_lines,
-                &span,
-                &result.prompt_text,
-            )
-        }),
-        byte_range: (!truncated_for_context).then_some(span),
+        raw_digest: None,
+        raw_len: None,
+        byte_range: None,
+        display_digest: Some(display_digest),
     };
-    result
-        .with_file_read_evidence(Some(proof))
-        .with_local_read_cache(local_cache)
+    result.with_file_read_evidence(Some(proof))
 }
 
-// Bind the visible page to its precise snapshot and coordinates. A partial
-// numbered result alone cannot reconstruct the file's original line endings.
+fn numbered_digest(
+    digest: [u8; 32],
+    total_lines: usize,
+    range: Option<&std::ops::RangeInclusive<usize>>,
+    truncated: bool,
+    content: &str,
+) -> [u8; 32] {
+    let mut hash = Sha256::new()
+        .chain_update(b"read_file:numbered:v1")
+        .chain_update(digest)
+        .chain_update([u8::from(truncated), u8::from(range.is_some())]);
+    let (start, end) = range.map_or((0, 0), |r| (*r.start(), *r.end()));
+    for n in [total_lines, start, end] {
+        hash.update((n as u64).to_le_bytes());
+    }
+    hash.chain_update(content).finalize().into()
+}
+
+// Older numbered reads also bound the raw snapshot and byte coordinates.
 fn page_digest(
     digest: [u8; 32],
     raw: [u8; 32],
@@ -405,11 +577,12 @@ fn page_digest(
 }
 
 impl crate::FileReadEvidence {
-    /// Verify a retained tool result before replaying its byte or line coverage.
+    /// Verify the retained model-visible text before admitting a numbered read.
     pub fn matches_read_content(&self, content: &str) -> bool {
         let Self::Read {
             digest,
             total_lines,
+            covered_range,
             raw_digest,
             raw_len,
             byte_range,
@@ -421,6 +594,16 @@ impl crate::FileReadEvidence {
             return false;
         };
         match (raw_digest, raw_len, byte_range, display_digest) {
+            (None, None, None, Some(expected)) => {
+                *expected
+                    == numbered_digest(
+                        *digest,
+                        *total_lines,
+                        covered_range.as_ref(),
+                        *truncated_for_context,
+                        content,
+                    )
+            }
             (None, None, None, None) => true, // Legacy numbered reads.
             (Some(_), Some(_), None, None) => *truncated_for_context,
             (Some(raw), Some(len), Some(span), Some(expected)) => {
@@ -435,46 +618,15 @@ impl crate::FileReadEvidence {
     }
 }
 
-impl ReadFileArgs {
-    /// Check the selector, exact byte framing, and raw body of a retained page.
-    pub fn matches_byte_page(
-        &self,
-        proof: &crate::FileReadEvidence,
-        body: &str,
-        content: &str,
-    ) -> bool {
-        let crate::FileReadEvidence::Read {
-            byte_range: Some(span),
-            raw_len: Some(len),
-            raw_digest: Some(raw),
-            covered_range: None,
-            total_lines,
-            digest,
-            ..
-        } = proof
-        else {
-            return false;
-        };
-        self.validate_selectors().is_ok()
-            && self.byte_offset == Some(span.start)
-            && span.start.checked_add(body.len()) == Some(span.end)
-            && span.end <= *len
-            && (!body.is_empty() || *len == 0)
-            && self.byte_limit.is_none_or(|n| body.len() <= n)
-            && content.strip_prefix(&byte_header(span.start, span.end, *len)) == Some(body)
-            && (body.len() != *len
-                || (crate::file_read_digest(body) == *digest
-                    && <[u8; 32]>::from(Sha256::digest(body)) == *raw
-                    && body.lines().count() == *total_lines))
-    }
-}
-
 fn image_read_result(ctx: &ToolContext, path: &std::path::Path, bytes: &[u8]) -> ToolRunResult {
+    let display_path = ctx.format_display_path(path);
     let fitted = match protocol::fit_image(bytes) {
         Ok(fitted) => fitted,
-        Err(message) => return ToolRunResult::new(false, message, "read_file failed"),
+        Err(message) => {
+            let summary = crate::path_failure_summary(&display_path, message);
+            return ToolRunResult::new(false, message, summary);
+        }
     };
-    let display_path = ctx.format_display_path(path);
     let prompt_text = format!(
         "{} {}x{}\n{display_path}",
         fitted.mime, fitted.decoded_width, fitted.decoded_height
@@ -492,7 +644,10 @@ fn image_read_result(ctx: &ToolContext, path: &std::path::Path, bytes: &[u8]) ->
                 )];
                 image_success(prompt_text, summary, &display_path, images)
             }
-            Err(message) => ToolRunResult::new(false, message, "read_file failed"),
+            Err(message) => {
+                let summary = crate::path_failure_summary(&display_path, &message);
+                ToolRunResult::new(false, message, summary)
+            }
         },
     }
 }
@@ -544,212 +699,418 @@ mod tests {
     use crate::ToolDisplayData;
     use tokio_util::sync::CancellationToken;
 
-    async fn read_page(ctx: &ToolContext, mut args: serde_json::Value) -> ToolRunResult {
-        args["target_file"] = "page".into();
+    #[test]
+    fn read_file_schema_only_exposes_file_and_line_selectors() {
+        let schema = ReadFileTool.parameters_schema();
+        let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(properties.len(), 3);
+        for field in ["file_path", "offset", "limit"] {
+            assert!(properties.contains_key(field));
+        }
+        assert_eq!(schema["required"], serde_json::json!(["file_path"]));
+        assert!(serde_json::from_value::<ReadFileArgs>(serde_json::json!({
+            "file_path": "input", "unknown_selector": 1
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<ReadFileArgs>(serde_json::json!({
+            "target_file": "input"
+        }))
+        .is_err());
+    }
+
+    async fn read_text(text: &str, offset: Option<i64>, limit: Option<usize>) -> ToolRunResult {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("input"), text).unwrap();
+        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
+            .with_file_reads(Default::default(), Default::default());
         ReadFileTool
-            .run(ctx, serde_json::from_value(args).unwrap())
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "input".into(),
+                    offset,
+                    limit,
+                },
+            )
             .await
     }
 
     #[tokio::test]
-    async fn byte_pages_preserve_utf8_boundaries_and_reject_invalid_selectors() {
-        use serde_json::json;
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
-            .with_file_reads(Default::default(), Default::default());
-        std::fs::write(dir.path().join("page"), "a界🙂z").unwrap();
-        let first = read_page(&ctx, json!({"byte_offset":0,"byte_limit":6})).await;
-        assert_eq!(
-            first.prompt_text,
-            "[bytes 0..4 of 9, next_byte_offset=4]\na界"
-        );
-        let last = read_page(&ctx, json!({"byte_offset":4})).await;
-        assert_eq!(last.prompt_text, "[bytes 4..9 of 9]\n🙂z");
-        for args in [
-            json!({"byte_limit":1}),
-            json!({"offset":1,"byte_offset":0}),
-            json!({"limit":1,"byte_offset":0}),
-            json!({"byte_offset":0,"byte_limit":0}),
-            json!({"byte_offset":2}),
-            json!({"byte_offset":4,"byte_limit":3}),
-            json!({"byte_offset":10}),
-        ] {
-            let out = read_page(&ctx, args.clone()).await;
-            assert!(!out.ok && out.file_read_evidence.is_none(), "{args}");
-            assert!(out.prompt_text.contains("byte_"), "{}", out.prompt_text);
+    async fn long_line_keeps_number_and_bash_hint_within_the_model_budget() {
+        let text = format!("first\r\n{}\r\nlast", "界🙂".repeat(6_000));
+        let out = read_text(&text, Some(2), Some(1)).await;
+        assert!(out.ok);
+        assert!(out.prompt_text.starts_with("2|界🙂"));
+        assert!(out.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(out.prompt_text.contains("exceeds 16KB (16384 bytes) limit"));
+        assert!(out
+            .prompt_text
+            .contains("Use bash: sed -n '2p' './input' | tail -c +"));
+        assert!(out.prompt_text.contains(" | head -c 16384"));
+        assert!(out.prompt_text.contains("if bash is unavailable"));
+        assert!(out.prompt_text.contains("Use offset=3 for remaining lines"));
+        let Some(ToolDisplayData::Read(display)) = out.display else {
+            panic!("expected read display");
+        };
+        assert!(display.truncated);
+        assert_eq!((display.start_line, display.total_lines), (2, 3));
+        let mut proof = out.file_read_evidence.unwrap();
+        assert!(proof.matches_read_content(&out.prompt_text));
+        assert!(!proof.matches_read_content("2|界🙂"));
+        assert!(matches!(
+            &proof,
+            crate::FileReadEvidence::Read {
+                digest,
+                total_lines: 3,
+                covered_range: Some(range),
+                truncated_for_context: true,
+                raw_digest: None,
+                raw_len: None,
+                byte_range: None,
+                display_digest: Some(_),
+                ..
+            } if *digest == crate::file_read_digest(&text) && *range == (2..=2)
+        ));
+        if let crate::FileReadEvidence::Read {
+            truncated_for_context,
+            ..
+        } = &mut proof
+        {
+            *truncated_for_context = false;
         }
-        let eof = read_page(&ctx, json!({"byte_offset":9})).await;
-        assert!(eof.file_read_evidence.is_none());
-        std::fs::write(dir.path().join("page"), [0xff]).unwrap();
-        let binary = read_page(&ctx, json!({"byte_offset":0})).await;
-        assert!(!binary.ok && binary.prompt_text.contains("UTF-8"));
+        assert!(!proof.matches_read_content(&out.prompt_text));
     }
 
     #[tokio::test]
-    async fn long_json_can_be_read_before_overwrite() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = crate::FileReadState::default();
-        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
-            .with_file_reads(Default::default(), state.clone());
-        let text = format!("\"{}ab\"", "🙂".repeat(12_374));
-        assert_eq!(text.len(), 49_500);
-        std::fs::write(dir.path().join("page"), &text).unwrap();
-        let clipped = read_page(&ctx, serde_json::json!({}))
-            .await
-            .file_read_evidence
-            .unwrap();
-        state.apply(&clipped);
-        assert_eq!(
-            state.get(clipped.key()).unwrap().missing_bytes(),
-            Some(0..49_500)
-        );
-        let mut body = String::new();
-        while body.len() < text.len() {
-            let start = body.len();
-            let out = read_page(&ctx, serde_json::json!({"byte_offset":start})).await;
-            assert!(out.ok && out.prompt_text.len() <= 16 * 1024);
-            let (header, chunk) = out.prompt_text.split_once('\n').unwrap();
-            assert!(!chunk.is_empty());
-            body.push_str(chunk);
-            let end = body.len();
-            let last = end == text.len();
-            if last {
-                assert_eq!(header, format!("[bytes {start}..49500 of 49500]"));
-            } else {
-                assert_eq!(
-                    header,
-                    format!("[bytes {start}..{end} of 49500, next_byte_offset={end}]")
-                );
-            }
-            let proof = out.file_read_evidence.unwrap();
-            state.apply(&proof);
-            assert_eq!(state.get(proof.key()).unwrap().full_read, last);
-        }
-        assert_eq!(body, text);
-        state.apply(&clipped);
-        assert!(state.get(clipped.key()).unwrap().full_read);
-    }
+    async fn long_line_cutoff_counts_line_numbers_and_preserves_the_first_line() {
+        let exact = "x".repeat(MAX_DISPLAY_BYTES - "1|".len());
+        let out = read_text(&exact, None, None).await;
+        assert_eq!(out.prompt_text.len(), MAX_DISPLAY_BYTES);
+        assert!(out.prompt_text.ends_with(&exact));
+        assert!(matches!(
+            out.file_read_evidence,
+            Some(crate::FileReadEvidence::Read {
+                truncated_for_context: false,
+                ..
+            })
+        ));
 
-    #[tokio::test]
-    async fn byte_pages_do_not_mix_raw_versions() {
-        use serde_json::json;
-        let dir = tempfile::tempdir().unwrap();
-        let state = crate::FileReadState::default();
-        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
-            .with_file_reads(Default::default(), state.clone());
-        let file = dir.path().join("page");
-        for old in ["\u{feff}a\nb\nc", "a\nb\r\nc", "a\nb\nc"] {
-            std::fs::write(&file, old).unwrap();
-            let head = read_page(&ctx, json!({"byte_offset":0,"byte_limit":3}))
-                .await
-                .file_read_evidence
-                .unwrap();
-            state.apply(&head);
-            let previous = state.get(head.key()).unwrap();
-            std::fs::write(&file, "a\r\nb\nc").unwrap();
-            let tail = read_page(&ctx, json!({"byte_offset":3}))
-                .await
-                .file_read_evidence
-                .unwrap();
-            state.apply(&tail);
-            let mut entry = state.get(head.key()).unwrap();
-            assert_eq!(entry.digest, previous.digest);
-            entry.merge_coverage(&previous);
-            assert_eq!(entry.missing_bytes(), Some(0..3));
-            let line = read_page(&ctx, json!({"offset":1,"limit":1}))
-                .await
-                .file_read_evidence
-                .unwrap();
-            state.apply(&line);
-            assert!(state.get(head.key()).unwrap().full_read);
-            state.remove(head.key());
-        }
-    }
-
-    #[tokio::test]
-    async fn byte_pages_replay_checks_retained_content_and_coordinates() {
-        use serde_json::json;
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
-            .with_file_reads(Default::default(), Default::default());
-        std::fs::write(dir.path().join("page"), "ab\r\ncd").unwrap();
-        let params = json!({"target_file":"page","byte_offset":1,"byte_limit":3});
-        let out = read_page(&ctx, params.clone()).await;
-        let mut args: ReadFileArgs = serde_json::from_value(params.clone()).unwrap();
-        let projected = ReadFileTool.classifier_projection(&args);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&projected.text).unwrap(),
-            params
-        );
+        let text = format!("{}{exact}\nlast", "short\n".repeat(9));
+        let out = read_text(&text, Some(9), None).await;
+        assert!(out.prompt_text.starts_with("9|short\n10|x"));
+        assert!(out.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(out.prompt_text.contains("exceeds 16KB (16384 bytes) limit"));
+        assert!(out
+            .prompt_text
+            .contains("Use bash: sed -n '10p' './input' | tail -c +"));
+        assert!(out.prompt_text.contains(" | head -c 16384"));
+        assert!(out
+            .prompt_text
+            .contains("Use offset=11 for remaining lines"));
+        assert_eq!(out.summary, "input (9-10 of 11)");
         let proof = out.file_read_evidence.unwrap();
         assert!(proof.matches_read_content(&out.prompt_text));
-        assert!(args.matches_byte_page(&proof, "b\r\n", &out.prompt_text));
-        assert!(!proof.matches_read_content(out.prompt_text.trim_end()));
-        assert!(!proof.matches_read_content(&out.prompt_text.replace("b\r\n", "x\r\n")));
-        assert!(!args.matches_byte_page(&proof, "b\n", &out.prompt_text));
-        args.byte_offset = Some(0);
-        assert!(!args.matches_byte_page(&proof, "b\r\n", &out.prompt_text));
-        let mut metadata = serde_json::to_value(proof).unwrap();
-        metadata["byte_range"]["start"] = json!(0);
-        let altered: crate::FileReadEvidence = serde_json::from_value(metadata).unwrap();
-        assert!(!altered.matches_read_content(&out.prompt_text));
+        assert!(matches!(
+            proof,
+            crate::FileReadEvidence::Read {
+                covered_range: Some(range),
+                truncated_for_context: true,
+                ..
+            } if range == (9..=11)
+        ));
     }
 
     #[tokio::test]
-    async fn byte_pages_drop_offsets_after_a_length_changing_edit() {
-        use serde_json::json;
-        let dir = tempfile::tempdir().unwrap();
-        let state = crate::FileReadState::default();
-        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
-            .with_file_reads(Default::default(), state.clone());
-        std::fs::write(dir.path().join("page"), "ab\ncd").unwrap();
-        let page = read_page(&ctx, json!({"byte_offset":0,"byte_limit":3}))
-            .await
-            .file_read_evidence
-            .unwrap();
-        state.apply(&page);
-        state.apply(&crate::FileReadEvidence::Replace {
-            key: page.key().clone(),
-            before_digest: crate::file_read_digest("ab\ncd"),
-            after_digest: crate::file_read_digest("xyz\ncd"),
-            total_lines: 2,
-            retain_partial_ranges: true,
-        });
-        let entry = state.get(page.key()).unwrap();
-        assert!(!entry.full_read);
-        assert_eq!(entry.missing_bytes(), None);
-    }
-
-    #[tokio::test]
-    async fn byte_pages_merge_only_delivered_ranges() {
-        use serde_json::json;
-        let dir = tempfile::tempdir().unwrap();
-        let state = crate::FileReadState::default();
-        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
-            .with_file_reads(Default::default(), state.clone());
-        std::fs::write(dir.path().join("page"), "a\r\nbcde\nz").unwrap();
-        let line = read_page(&ctx, json!({"offset":-1}))
-            .await
-            .file_read_evidence
-            .unwrap();
-        state.apply(&line);
-        assert_eq!(state.get(line.key()).unwrap().missing_bytes(), None);
-        for (start, limit, gap) in [
-            (4, 4, Some(0..4)),
-            (4, 4, Some(0..4)),
-            (0, 3, Some(3..4)),
-            (2, 4, None),
-        ] {
-            let page = read_page(&ctx, json!({"byte_offset":start,"byte_limit":limit})).await;
-            state.apply(&page.file_read_evidence.unwrap());
-            let entry = state.get(line.key()).unwrap();
-            assert_eq!(entry.missing_bytes(), gap);
-            assert_eq!(entry.full_read, gap.is_none());
+    async fn earlier_normal_lines_do_not_trigger_misleading_later_long_line_hint() {
+        let mut text = String::new();
+        for _ in 0..300 {
+            text.push_str(&"n".repeat(78));
+            text.push('\n');
         }
-        std::fs::write(dir.path().join("page"), "").unwrap();
-        let empty = read_page(&ctx, json!({"byte_offset":0})).await;
-        state.apply(&empty.file_read_evidence.unwrap());
-        assert!(state.get(line.key()).unwrap().full_read);
+        text.push_str(&"z".repeat(MAX_DISPLAY_BYTES + 2_000));
+
+        // Reading from line 1 exhausts MAX_DISPLAY_BYTES before line 301, so the byte-truncation
+        // footer points to continuation offset without claiming line 301 is rendered/clipped.
+        let full = read_text(&text, None, None).await;
+        assert!(full.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(!full.prompt_text.contains("Line 301 is "));
+        assert!(full.prompt_text.contains("[Showing lines 1-"));
+        assert!(full.prompt_text.contains("to continue.]"));
+
+        // Reading line 301 directly hits that line inside budget and emits the accurate bash hint.
+        let targeted = read_text(&text, Some(301), Some(1)).await;
+        assert!(targeted.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(targeted
+            .prompt_text
+            .contains("exceeds 16KB (16384 bytes) limit"));
+        assert!(targeted
+            .prompt_text
+            .contains("Use bash: sed -n '301p' './input' | tail -c +"));
+        assert!(targeted.prompt_text.contains(" | head -c 16384"));
+    }
+
+    #[tokio::test]
+    async fn multiline_read_digest_and_continuation_footer_fit_within_display_budget() {
+        let text = "abcdefghijklmno\n".repeat(1_000);
+        let out = read_text(&text, None, None).await;
+        assert!(out.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(out.prompt_text.contains("[Showing lines 1-"));
+        assert!(out.prompt_text.contains("of 1000. Use offset="));
+        let proof = out.file_read_evidence.unwrap();
+        assert!(proof.matches_read_content(&out.prompt_text));
+        assert!(!proof.matches_read_content("1|abcdefghijklmno"));
+        assert!(matches!(
+            proof,
+            crate::FileReadEvidence::Read {
+                truncated_for_context: true,
+                display_digest: Some(_),
+                byte_range: None,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_file_description_and_truncation_notices_stay_consistent() {
+        let desc = ReadFileTool.description();
+        assert!(
+            desc.contains(&format!("{DEFAULT_READ_LINE_LIMIT} lines")),
+            "{desc}"
+        );
+        assert!(
+            desc.contains(&format_byte_size(MAX_DISPLAY_BYTES)),
+            "{desc}"
+        );
+        assert!(
+            desc.contains(&format!("{MAX_DISPLAY_BYTES} bytes")),
+            "{desc}"
+        );
+        assert!(desc.contains("offset") && desc.contains("limit"), "{desc}");
+        assert!(!desc.contains("bash"), "{desc}");
+
+        // 1. User limit stops early (plural and singular), without byte truncation.
+        let five_lines = "a\nb\nc\nd\ne\n";
+        let plural = read_text(five_lines, Some(1), Some(2)).await;
+        assert_eq!(
+            plural.prompt_text,
+            "1|a\n2|b\n[3 more lines in file. Use offset=3 to continue.]"
+        );
+        let singular = read_text(five_lines, Some(1), Some(4)).await;
+        assert_eq!(
+            singular.prompt_text,
+            "1|a\n2|b\n3|c\n4|d\n[1 more line in file. Use offset=5 to continue.]"
+        );
+        let eof = read_text(five_lines, Some(4), Some(10)).await;
+        assert_eq!(eof.prompt_text, "4|d\n5|e");
+
+        // 2. Single long line on final line with space in path quotes properly and omits extra offset.
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("my file.txt");
+        let single_long = format!("head-{}", "x".repeat(MAX_DISPLAY_BYTES + 100));
+        std::fs::write(&spaced, &single_long).unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let long_out = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "my file.txt".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(long_out.prompt_text.starts_with("1|head-"));
+        assert!(long_out.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(long_out
+            .prompt_text
+            .contains("Use bash: sed -n '1p' './my file.txt' | tail -c +"));
+        assert!(long_out.prompt_text.contains(" | head -c 16384"));
+        assert!(long_out.prompt_text.contains("if bash is unavailable"));
+        assert!(!long_out.prompt_text.contains("Use offset="));
+    }
+
+    #[tokio::test]
+    async fn outside_workspace_home_file_uses_expanded_single_quoted_path_in_sed_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("workspace");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(home.join(".agents")).unwrap();
+        std::fs::create_dir_all(home.join("my docs")).unwrap();
+
+        let big = home.join(".agents").join("big.json");
+        let big_line = format!(
+            "BIG-PREFIX-{}-BIG-TAIL",
+            "a".repeat(MAX_DISPLAY_BYTES + 200)
+        );
+        std::fs::write(&big, &big_line).unwrap();
+
+        let spaced = home.join("my docs").join("it's big.json");
+        let spaced_line = format!(
+            "SPACED-PREFIX-{}-SPACED-TAIL",
+            "b".repeat(MAX_DISPLAY_BYTES + 200)
+        );
+        std::fs::write(&spaced, &spaced_line).unwrap();
+
+        let near = home.join(".agents").join("near.json");
+        let near_line = format!(
+            "NEAR-PREFIX-{}-NEAR-TAIL",
+            "c".repeat(MAX_DISPLAY_BYTES - 24)
+        );
+        std::fs::write(&near, format!("{near_line}\nsecond-line\n")).unwrap();
+
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_home_dir(Some(home.clone()));
+
+        for (raw_arg, abs_file, expected_prefix, expected_tail) in [
+            ("$HOME/.agents/big.json", &big, "1|BIG-PREFIX-", "-BIG-TAIL"),
+            (
+                "~/my docs/it's big.json",
+                &spaced,
+                "1|SPACED-PREFIX-",
+                "-SPACED-TAIL",
+            ),
+            (
+                "$HOME/.agents/near.json",
+                &near,
+                "1|NEAR-PREFIX-",
+                "-NEAR-TAIL",
+            ),
+        ] {
+            let out = ReadFileTool
+                .run(
+                    &ctx,
+                    ReadFileArgs {
+                        file_path: raw_arg.into(),
+                        offset: None,
+                        limit: None,
+                    },
+                )
+                .await;
+            assert!(out.ok, "{raw_arg}: {}", out.prompt_text);
+            assert!(
+                out.prompt_text.starts_with(expected_prefix),
+                "{}",
+                out.prompt_text
+            );
+            assert!(out.summary.starts_with("$HOME/"), "{}", out.summary);
+            let Some(ToolDisplayData::Read(display)) = &out.display else {
+                panic!("expected read display");
+            };
+            assert!(display.path.starts_with("$HOME/"), "{}", display.path);
+            assert!(!out.prompt_text.contains("'$HOME/"), "{}", out.prompt_text);
+            assert!(!out.prompt_text.contains("'~/"), "{}", out.prompt_text);
+
+            let resolved_abs = crate::paths::format_session_display_path(&cwd, None, abs_file);
+            assert!(
+                std::path::Path::new(&resolved_abs).is_absolute(),
+                "expected expanded absolute path: {resolved_abs}"
+            );
+            let expected_quoted = shell_quote_path(&resolved_abs);
+            let expected_prefix_cmd = format!("sed -n '1p' {expected_quoted} | tail -c +");
+            let bash_start = out
+                .prompt_text
+                .find("Use bash: ")
+                .unwrap_or_else(|| panic!("missing bash hint in {}", out.prompt_text))
+                + "Use bash: ".len();
+            let bash_end = out.prompt_text[bash_start..]
+                .find(" (if bash is unavailable")
+                .map(|off| bash_start + off)
+                .unwrap_or_else(|| panic!("missing bash hint suffix in {}", out.prompt_text));
+            let actual_cmd = &out.prompt_text[bash_start..bash_end];
+            assert!(
+                actual_cmd.starts_with(&expected_prefix_cmd)
+                    && actual_cmd.ends_with(&format!(" | head -c {MAX_DISPLAY_BYTES}")),
+                "raw={raw_arg}\nexpected prefix={expected_prefix_cmd}\nactual={actual_cmd}"
+            );
+
+            #[cfg(unix)]
+            {
+                let cmd_out = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(actual_cmd)
+                    .current_dir(&cwd)
+                    .output()
+                    .unwrap();
+                assert!(
+                    cmd_out.status.success(),
+                    "{actual_cmd}: {}",
+                    String::from_utf8_lossy(&cmd_out.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&cmd_out.stdout);
+                assert!(stdout.contains(expected_tail), "stdout={stdout}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn numbered_read_evidence_requires_a_selection_or_an_empty_file() {
+        let text = "\u{feff}a\r\n\r\nb";
+        let out = read_text(text, Some(2), Some(1)).await;
+        let expected = "2|\n[1 more line in file. Use offset=3 to continue.]";
+        assert_eq!(out.prompt_text, expected);
+        let mut proof = out.file_read_evidence.unwrap();
+        assert!(proof.matches_read_content(expected));
+        assert!(!proof.matches_read_content("2|"));
+        assert!(!proof.matches_read_content(""));
+        assert!(!proof.matches_read_content("2|other"));
+        let crate::FileReadEvidence::Read {
+            digest,
+            covered_range,
+            ..
+        } = &mut proof
+        else {
+            panic!("expected a numbered read");
+        };
+        assert_eq!(*digest, crate::file_read_digest("a\n\nb"));
+        assert_eq!(*covered_range, Some(2..=2));
+        *covered_range = Some(1..=2);
+        assert!(!proof.matches_read_content(expected));
+
+        let empty = read_text("", None, None).await;
+        let proof = empty.file_read_evidence.unwrap();
+        assert!(proof.matches_read_content(""));
+        assert!(matches!(
+            proof,
+            crate::FileReadEvidence::Read {
+                total_lines: 0,
+                covered_range: None,
+                truncated_for_context: false,
+                ..
+            }
+        ));
+        for (offset, limit) in [(Some(4), None), (None, Some(0))] {
+            let out = read_text(text, offset, limit).await;
+            assert!(out.prompt_text.is_empty());
+            assert!(out.file_read_evidence.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_numbered_read_verifies_page_digest_and_coordinates() {
+        let text = "a\r\nb\r\n";
+        let out = read_text(text, Some(2), None).await;
+        let mut proof = crate::FileReadEvidence::Read {
+            key: out.file_read_evidence.unwrap().key().clone(),
+            digest: crate::file_read_digest(text),
+            total_lines: 2,
+            covered_range: Some(2..=2),
+            truncated_for_context: false,
+            raw_digest: Some(Sha256::digest(text).into()),
+            raw_len: Some(text.len()),
+            byte_range: Some(3..6),
+            // Frozen legacy digest for the numbered result "2|b" over bytes 3..6.
+            display_digest: Some([
+                139, 191, 182, 229, 101, 92, 215, 191, 6, 20, 165, 141, 243, 167, 201, 75, 65, 231,
+                57, 252, 200, 55, 179, 60, 74, 147, 184, 49, 54, 106, 69, 65,
+            ]),
+        };
+        assert!(proof.matches_read_content("2|b"));
+        assert!(!proof.matches_read_content("2|x"));
+        if let crate::FileReadEvidence::Read { byte_range, .. } = &mut proof {
+            *byte_range = Some(2..6);
+        }
+        assert!(!proof.matches_read_content("2|b"));
     }
 
     async fn read_lines_2_3_of_three_line_rust_file() -> ToolRunResult {
@@ -763,11 +1124,9 @@ mod tests {
             .run(
                 &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
                 ReadFileArgs {
-                    target_file: "app.rs".into(),
+                    file_path: "app.rs".into(),
                     offset: Some(2),
                     limit: Some(2),
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await
@@ -839,11 +1198,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: ".env".into(),
+                    file_path: ".env".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -914,11 +1271,9 @@ mod tests {
             .run(
                 &preview,
                 ReadFileArgs {
-                    target_file: "secret.txt".into(),
+                    file_path: "secret.txt".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -936,11 +1291,9 @@ mod tests {
             .run(
                 &execute,
                 ReadFileArgs {
-                    target_file: "secret.txt".into(),
+                    file_path: "secret.txt".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -950,11 +1303,9 @@ mod tests {
             .run(
                 &execute,
                 ReadFileArgs {
-                    target_file: "sibling.txt".into(),
+                    file_path: "sibling.txt".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1039,11 +1390,9 @@ mod tests {
             .run(
                 &execute,
                 ReadFileArgs {
-                    target_file: "secret.txt".into(),
+                    file_path: "secret.txt".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1094,11 +1443,9 @@ mod tests {
             .run(
                 &denied,
                 ReadFileArgs {
-                    target_file: ".env".into(),
+                    file_path: ".env".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1264,11 +1611,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: target.to_string_lossy().into_owned(),
+                    file_path: target.to_string_lossy().into_owned(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1339,11 +1684,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: target.to_string_lossy().into_owned(),
+                    file_path: target.to_string_lossy().into_owned(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1407,11 +1750,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: target.to_string_lossy().into_owned(),
+                    file_path: target.to_string_lossy().into_owned(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1447,11 +1788,9 @@ mod tests {
             .run(
                 &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
                 ReadFileArgs {
-                    target_file: "app.rs".into(),
+                    file_path: "app.rs".into(),
                     offset: Some(10),
                     limit: Some(5),
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1475,11 +1814,9 @@ mod tests {
             .run(
                 &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
                 ReadFileArgs {
-                    target_file: "app.rs".into(),
+                    file_path: "app.rs".into(),
                     offset: Some(3),
                     limit: Some(1),
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1536,11 +1873,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: "pic.png".into(),
+                    file_path: "pic.png".into(),
                     offset: Some(2),
                     limit: Some(1),
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1576,11 +1911,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: "wide.png".into(),
+                    file_path: "wide.png".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1629,11 +1962,9 @@ mod tests {
                         crate::FileReadState::default(),
                     ),
                 ReadFileArgs {
-                    target_file: "pic.png".into(),
+                    file_path: "pic.png".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1663,11 +1994,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: "pic.png".into(),
+                    file_path: "pic.png".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1689,11 +2018,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: "pic.png".into(),
+                    file_path: "pic.png".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1716,11 +2043,9 @@ mod tests {
             .run(
                 &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
                 ReadFileArgs {
-                    target_file: "big.txt".into(),
+                    file_path: "big.txt".into(),
                     offset: Some(-1),
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1760,11 +2085,9 @@ mod tests {
             .run(
                 &tool_ctx,
                 ReadFileArgs {
-                    target_file: "real/pic.png".into(),
+                    file_path: "real/pic.png".into(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1851,11 +2174,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: real.join("pic.png").to_string_lossy().into_owned(),
+                    file_path: real.join("pic.png").to_string_lossy().into_owned(),
                     offset: None,
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1876,11 +2197,9 @@ mod tests {
             .run(
                 &ctx,
                 ReadFileArgs {
-                    target_file: "a.txt".into(),
+                    file_path: "a.txt".into(),
                     offset: Some(i64::MIN),
                     limit: None,
-                    byte_offset: None,
-                    byte_limit: None,
                 },
             )
             .await;
@@ -1894,6 +2213,249 @@ mod tests {
             result.prompt_text.contains("2|second"),
             "{}",
             result.prompt_text
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_failure_summaries_include_path_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        std::fs::write(cwd.join("bin.dat"), [0xff, 0xfe, 0xfd]).unwrap();
+        // PNG signature followed by corrupt payload triggers fit_image failure.
+        std::fs::write(cwd.join("bad.png"), b"\x89PNG\r\n\x1a\nnot-a-valid-png").unwrap();
+
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new());
+
+        let missing = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "src/missing.rs".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!missing.ok);
+        assert!(
+            missing.summary.starts_with("src/missing.rs ("),
+            "{}",
+            missing.summary
+        );
+        assert!(
+            !missing.summary.contains("read_file failed"),
+            "{}",
+            missing.summary
+        );
+        assert!(
+            !missing.summary.contains("(os error"),
+            "{}",
+            missing.summary
+        );
+
+        let non_utf8 = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "bin.dat".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!non_utf8.ok);
+        assert_eq!(non_utf8.summary, "bin.dat (not UTF-8 text)");
+
+        let bad_img = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "bad.png".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!bad_img.ok);
+        assert!(
+            bad_img.summary.starts_with("bad.png ("),
+            "{}",
+            bad_img.summary
+        );
+        assert!(
+            !bad_img.summary.contains("read_file failed"),
+            "{}",
+            bad_img.summary
+        );
+
+        let session = crate::rules::SessionPolicy {
+            policy: crate::rules::PermissionPolicy::compile(&[crate::rules::PermissionRule {
+                action: crate::rules::RuleAction::Deny,
+                tool: crate::rules::RuleTool::Read,
+                pattern: Some("secret.txt".into()),
+            }])
+            .unwrap(),
+            ..crate::rules::SessionPolicy::default()
+        };
+        let guarded_ctx = ToolContext::new(cwd.clone(), CancellationToken::new()).with_guards(
+            Some(crate::rules::ReadPathGuard::from_policy(&session, cwd)),
+            None,
+        );
+        let denied = ReadFileTool
+            .run(
+                &guarded_ctx,
+                ReadFileArgs {
+                    file_path: "secret.txt".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!denied.ok);
+        assert_eq!(denied.summary, "secret.txt (permission denied)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leading_dash_filename_uses_dot_slash_prefix_and_reads_continuation_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_name = "-e1p;e touch pwned";
+        let prefix = "HEAD_PART-";
+        let tail = "-CONTINUATION_MARKER";
+        let full_line = format!("{prefix}{}{tail}", "x".repeat(MAX_DISPLAY_BYTES + 200));
+        std::fs::write(dir.path().join(file_name), &full_line).unwrap();
+
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let out = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: file_name.into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(out.ok, "{}", out.prompt_text);
+        let bash_start = out.prompt_text.find("Use bash: ").unwrap() + "Use bash: ".len();
+        let bash_end = bash_start
+            + out.prompt_text[bash_start..]
+                .find(" (if bash is unavailable")
+                .unwrap();
+        let cmd = &out.prompt_text[bash_start..bash_end];
+        assert!(
+            cmd.contains("'./-e1p;e touch pwned'"),
+            "missing ./ prefix in sed command: {cmd}"
+        );
+        assert!(cmd.contains("| tail -c +"), "{cmd}");
+
+        let cmd_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            cmd_out.status.success(),
+            "{cmd}: {}",
+            String::from_utf8_lossy(&cmd_out.stderr)
+        );
+        assert!(
+            !dir.path().join("pwned").exists(),
+            "sed must not interpret filename as script option"
+        );
+        let stdout = String::from_utf8_lossy(&cmd_out.stdout);
+        assert!(
+            stdout.starts_with("xxx"),
+            "expected continuation slice, got: {stdout}"
+        );
+        assert!(stdout.contains(tail), "stdout={stdout}");
+    }
+
+    #[tokio::test]
+    async fn non_local_backend_omits_local_sed_command_on_truncated_line() {
+        struct RemoteLongLineBackend(String);
+
+        #[async_trait::async_trait]
+        impl crate::FileBackend for RemoteLongLineBackend {
+            fn authority(&self) -> String {
+                "remote-host".to_string()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: crate::FileIntent,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::PathIdentity> {
+                Ok(crate::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn list_dir(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<crate::DirectoryEntry>> {
+                Err(crate::BackendError::unsupported("list"))
+            }
+            async fn read_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::TextSnapshot> {
+                Ok(crate::TextSnapshot::Present {
+                    text: self.0.clone(),
+                    revision: crate::TextRevision { token: "r1".into() },
+                })
+            }
+            async fn write_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &str,
+                _: crate::WritePrecondition,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::WriteReceipt> {
+                Err(crate::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<u8>> {
+                Err(crate::BackendError::unsupported("bin"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let long_line = format!("1-{}", "a".repeat(MAX_DISPLAY_BYTES + 500));
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()).with_files(
+            std::sync::Arc::new(RemoteLongLineBackend(format!("{long_line}\nsecond"))),
+        );
+        let out = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "remote.log".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(out.ok, "{}", out.prompt_text);
+        assert!(!out.prompt_text.contains("sed -n"), "{}", out.prompt_text);
+        assert!(
+            out.prompt_text.contains("non-local file backend"),
+            "{}",
+            out.prompt_text
+        );
+        assert!(
+            out.prompt_text
+                .contains("Use offset=2 for remaining lines."),
+            "{}",
+            out.prompt_text
         );
     }
 }

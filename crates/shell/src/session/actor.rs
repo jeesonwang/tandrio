@@ -13752,7 +13752,7 @@ mod tests {
                 id: "call-denied".into(),
                 name: "write_file".into(),
                 arguments: serde_json::json!({
-                    "path": path.to_string_lossy(),
+                    "file_path": path.to_string_lossy(),
                     "content": "blocked"
                 })
                 .to_string(),
@@ -13795,7 +13795,7 @@ mod tests {
                                     id: "call-denied".into(),
                                     name: "write_file".into(),
                                     arguments: serde_json::json!({
-                                        "path": write_target.to_string_lossy(),
+                                        "file_path": write_target.to_string_lossy(),
                                         "content": "blocked"
                                     })
                                     .to_string(),
@@ -14384,7 +14384,7 @@ mod tests {
                                     id: "call-write".into(),
                                     name: "write_file".into(),
                                     arguments: serde_json::json!({
-                                        "path": write_target.to_string_lossy(),
+                                        "file_path": write_target.to_string_lossy(),
                                         "content": "blocked"
                                     })
                                     .to_string(),
@@ -14612,7 +14612,7 @@ mod tests {
             id: id.into(),
             name: "write_file".into(),
             arguments: serde_json::json!({
-                "path": path.to_string_lossy(),
+                "file_path": path.to_string_lossy(),
                 "content": content
             })
             .to_string(),
@@ -14620,7 +14620,17 @@ mod tests {
         let ask_call = |id: &str, q: &str| protocol::ToolCall {
             id: id.into(),
             name: "ask_user".into(),
-            arguments: serde_json::json!({ "question": q }).to_string(),
+            arguments: serde_json::json!({
+                "questions": [{
+                    "header": "Question",
+                    "question": q,
+                    "options": [
+                        {"label": "Yes", "description": "Proceed"},
+                        {"label": "No", "description": "Stop"}
+                    ]
+                }]
+            })
+            .to_string(),
         };
 
         let (mut actor, cmd_tx, _rewind, _probe, mut ev_rx) = build_actor_for_test(
@@ -14863,7 +14873,7 @@ mod tests {
                             id: "call-write".into(),
                             name: "write_file".into(),
                             arguments: serde_json::json!({
-                                "path": write_target.to_string_lossy(),
+                                "file_path": write_target.to_string_lossy(),
                                 "content": "x"
                             })
                             .to_string(),
@@ -15095,7 +15105,7 @@ mod tests {
                         id: "call-1".into(),
                         name: "write_file".into(),
                         arguments: serde_json::json!({
-                            "path": write_target.to_string_lossy(),
+                            "file_path": write_target.to_string_lossy(),
                             "content": "v1"
                         })
                         .to_string(),
@@ -15114,7 +15124,7 @@ mod tests {
                         id: "call-2".into(),
                         name: "write_file".into(),
                         arguments: serde_json::json!({
-                            "path": write_target.to_string_lossy(),
+                            "file_path": write_target.to_string_lossy(),
                             "content": "v2"
                         })
                         .to_string(),
@@ -15377,7 +15387,7 @@ mod tests {
                                 id: id.into(),
                                 name: "write_file".into(),
                                 arguments: serde_json::json!({
-                                    "path": write_target.to_string_lossy(),
+                                    "file_path": write_target.to_string_lossy(),
                                     "content": "blocked"
                                 })
                                 .to_string(),

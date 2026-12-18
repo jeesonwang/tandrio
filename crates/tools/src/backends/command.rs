@@ -52,6 +52,7 @@ pub struct ByteSpan {
 }
 
 pub type ByteStream = Arc<dyn Fn(Vec<u8>, String) + Send + Sync>;
+pub type RawLogSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct CommandSpec {
@@ -75,6 +76,8 @@ pub struct CommandSpec {
     pub shell_dispatch_check: Option<Arc<dyn Fn() -> ShellDispatchCheck + Send + Sync>>,
     pub stream: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub byte_stream: Option<ByteStream>,
+    /// Optional raw stdout/stderr tap for foreground log persistence.
+    pub raw_log_sink: Option<RawLogSink>,
     /// Optional reliable output path; native preview callbacks remain best effort.
     pub output_observer: Option<Arc<dyn crate::tool::ToolOutputObserver>>,
     pub live_output: Option<Arc<std::sync::Mutex<String>>>,
@@ -105,6 +108,7 @@ impl CommandSpec {
             shell_dispatch_check: None,
             stream: None,
             byte_stream: None,
+            raw_log_sink: None,
             output_observer: None,
             live_output: None,
             clean_readonly_env: false,

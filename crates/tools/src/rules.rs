@@ -1255,7 +1255,7 @@ pub fn accesses_for_with_home(
 ) -> Vec<ToolAccess> {
     match tool {
         "write_file" => args
-            .get("path")
+            .get("file_path")
             .and_then(|v| v.as_str())
             .map(|p| {
                 vec![ToolAccess::Edit(crate::paths::resolve_session_path(
@@ -1279,19 +1279,8 @@ pub fn accesses_for_with_home(
             .map(|c| vec![ToolAccess::Bash(c.to_string())])
             .unwrap_or_default(),
         "get_task_output" | "kill_task" => vec![],
-        "read_file" => args
-            .get("target_file")
-            .and_then(|v| v.as_str())
-            .map(|p| {
-                vec![ToolAccess::Read(Some(crate::paths::resolve_session_path(
-                    cwd,
-                    session_home,
-                    p,
-                )))]
-            })
-            .unwrap_or_default(),
-        "list_dir" => args
-            .get("target_directory")
+        "read_file" | "list_dir" => args
+            .get("file_path")
             .and_then(|v| v.as_str())
             .map(|p| {
                 vec![ToolAccess::Read(Some(crate::paths::resolve_session_path(

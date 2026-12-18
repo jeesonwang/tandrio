@@ -27,7 +27,7 @@
           "type": "tool_use",
           "id": "c1",
           "name": "read_file",
-          "input": { "target_file": "a.rs" }
+          "input": { "file_path": "a.rs" }
         }
       ]
     },
@@ -49,7 +49,7 @@
       "description": "Read a file",
       "input_schema": {
         "type": "object",
-        "properties": { "target_file": { "type": "string" } }
+        "properties": { "file_path": { "type": "string" } }
       },
       "cache_control": { "type": "ephemeral" }
     }

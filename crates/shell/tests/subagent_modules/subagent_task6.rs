@@ -1727,12 +1727,12 @@ impl ChildPlan {
                 tool_call_response(
                     "call-write-1",
                     "write_file",
-                    "{\"path\":\"child-write.txt\",\"content\":\"one\"}",
+                    "{\"file_path\":\"child-write.txt\",\"content\":\"one\"}",
                 ),
                 tool_call_response(
                     "call-write-2",
                     "write_file",
-                    "{\"path\":\"child-write.txt\",\"content\":\"two\"}",
+                    "{\"file_path\":\"child-write.txt\",\"content\":\"two\"}",
                 ),
                 super::completed(&text),
             ],

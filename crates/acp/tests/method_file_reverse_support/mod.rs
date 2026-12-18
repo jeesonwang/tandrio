@@ -697,7 +697,7 @@ fn call(id: &str, name: &str, arguments: Value) -> ScriptedResponse {
     }])
 }
 fn read(id: &str) -> ScriptedResponse {
-    call(id, "read_file", json!({"target_file":FILE}))
+    call(id, "read_file", json!({"file_path":FILE}))
 }
 fn replace(id: &str, before: &str, after: &str) -> ScriptedResponse {
     call(
@@ -747,7 +747,7 @@ pub async fn both_capabilities() {
             call(
                 "editor-write-full",
                 "write_file",
-                json!({"path":FILE,"content":FINAL}),
+                json!({"file_path":FILE,"content":FINAL}),
             ),
             read("editor-read-final"),
             done(),
@@ -930,7 +930,7 @@ pub async fn text_with_image_suffix_still_uses_editor() {
             call(
                 "text-image-name",
                 "read_file",
-                json!({"target_file":"not-image.png"}),
+                json!({"file_path":"not-image.png"}),
             ),
             done(),
         ],
@@ -956,7 +956,7 @@ pub async fn editor_text_error_never_falls_back_to_disk() {
             call(
                 "failed-editor-read",
                 "read_file",
-                json!({"target_file":"editor-error.txt"}),
+                json!({"file_path":"editor-error.txt"}),
             ),
             done(),
         ],
@@ -1083,7 +1083,7 @@ async fn binary_image_in_namespace(write: bool, namespace: &str, expected_succes
             call(
                 "readonly-picture",
                 "read_file",
-                json!({"target_file":"picture.png"}),
+                json!({"file_path":"picture.png"}),
             ),
             done(),
         ],
@@ -1352,7 +1352,7 @@ pub async fn rooted_path_mapping() {
             call(
                 "mapped-read",
                 "read_file",
-                json!({"target_file":"nested/../note.txt"}),
+                json!({"file_path":"nested/../note.txt"}),
             ),
             call(
                 "mapped-edit",
@@ -1401,10 +1401,10 @@ pub async fn outside_root_is_denied(write: bool) {
         call(
             "outside-call",
             "write_file",
-            json!({"path":path,"content":"UNAUTHORIZED_CHANGE"}),
+            json!({"file_path":path,"content":"UNAUTHORIZED_CHANGE"}),
         )
     } else {
-        call("outside-call", "read_file", json!({"target_file":path}))
+        call("outside-call", "read_file", json!({"file_path":path}))
     };
     let mut scene = Scene::start(true, true, vec![request, done()]).await;
     scene.turn("OUTSIDE_ROOT_BOUNDARY").await;

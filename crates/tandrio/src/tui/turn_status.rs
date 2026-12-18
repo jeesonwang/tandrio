@@ -7,6 +7,7 @@ use shell::{SessionEvent, SessionOperation};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::transcript::subagent_action;
 use super::{fmt_tokens, theme_paint};
 use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
@@ -46,8 +47,7 @@ struct ActivityState {
 
 struct RunningToolState {
     call_id: String,
-    name: String,
-    summary: String,
+    label: String,
     started_at: Instant,
 }
 
@@ -643,7 +643,7 @@ impl TurnStatus {
                 spinner,
                 color: rgb(colors.ok),
                 accent: colors.ok,
-                label: running_tool_label(tool),
+                label: tool.label.clone(),
                 can_shorten: true,
                 started_at: tool.started_at,
                 show_stop: true,
@@ -701,8 +701,7 @@ impl TurnStatus {
         self.running_tools.retain(|tool| tool.call_id != call_id);
         self.running_tools.push(RunningToolState {
             call_id: call_id.to_string(),
-            name: name.to_string(),
-            summary: summary.to_string(),
+            label: running_tool_label(name, summary),
             started_at: now,
         });
         self.animation_tick = 0;
@@ -753,14 +752,16 @@ fn activity_style_and_label(
     }
 }
 
-fn running_tool_label(tool: &RunningToolState) -> String {
-    let subject = tool
-        .summary
+fn running_tool_label(name: &str, summary: &str) -> String {
+    if let Some(action) = subagent_action(name, summary) {
+        return format!("{action}…");
+    }
+    let subject = summary
         .lines()
         .next()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .unwrap_or(&tool.name);
+        .unwrap_or(name);
     format!("Running {subject}…")
 }
 
@@ -772,7 +773,10 @@ fn writing_tool_label(name: Option<&str>) -> String {
             "Writing command…".to_string()
         }
         Some("todo_write") => "Updating todos…".to_string(),
-        Some(name) => format!("Preparing {}…", name.replace('_', " ")),
+        Some(name) => match subagent_action(name, "") {
+            Some(action) => format!("{action}…"),
+            None => format!("Preparing {}…", name.replace('_', " ")),
+        },
         None => "Preparing tool…".to_string(),
     }
 }

@@ -27,14 +27,36 @@ impl SubagentBoot {
         root_path: PathBuf,
         resolver: &dyn ChildConfigResolver,
     ) -> Result<Self, SubagentError> {
+        let res = Self::load_inner(&root_path, resolver).await;
+        if let Err(SubagentError::Persistence(ref detail)) = res {
+            let sanitized = tools::redact_sensitive_text(detail.trim());
+            tracing::warn!(
+                root_path = %root_path.display(),
+                category = "persistence",
+                reason = sanitized.as_str(),
+                "subagent boot persistence failed: {sanitized}"
+            );
+        }
+        res
+    }
+
+    async fn load_inner(
+        root_path: &Path,
+        resolver: &dyn ChildConfigResolver,
+    ) -> Result<Self, SubagentError> {
         let root_session_id = root_path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|stem| !stem.is_empty())
-            .ok_or_else(|| SubagentError::Persistence("root session path has no file stem".into()))?
+            .ok_or_else(|| {
+                SubagentError::Persistence(format!(
+                    "root session path has no file stem: {}",
+                    root_path.display()
+                ))
+            })?
             .to_string();
 
-        let store = SubagentStore::open(&root_path)?;
+        let store = SubagentStore::open(root_path)?;
         validate_store_directory(store.directory())?;
 
         let mut records = Vec::new();
@@ -43,7 +65,10 @@ impl SubagentBoot {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| {
-                    SubagentError::Persistence("metadata filename is not valid UTF-8".into())
+                    SubagentError::Persistence(format!(
+                        "metadata filename is not valid UTF-8: {}",
+                        path.display()
+                    ))
                 })?;
 
             // Exact chat usage sidecar `<valid session ID>.jsonl.meta.json` MUST be skipped.
@@ -52,7 +77,8 @@ impl SubagentBoot {
                     continue;
                 }
                 return Err(SubagentError::Persistence(format!(
-                    "malformed subagent metadata filename: {name}"
+                    "malformed subagent metadata filename: {}",
+                    path.display()
                 )));
             }
 
@@ -61,16 +87,17 @@ impl SubagentBoot {
             };
             if !valid_session_id(session_id) {
                 return Err(SubagentError::Persistence(format!(
-                    "malformed subagent session id in metadata filename: {name}"
+                    "malformed subagent session id in metadata filename: {}",
+                    path.display()
                 )));
             }
 
             let record = store.read_record(session_id)?;
-            validate_loaded_record(&store, &root_session_id, session_id, &record)?;
+            validate_loaded_record(&store, &path, &root_session_id, session_id, &record)?;
             records.push(record);
         }
 
-        validate_tree_graph(&root_session_id, &records)?;
+        validate_tree_graph(store.directory(), &root_session_id, &records)?;
 
         records.sort_by(|left, right| {
             let left_depth = AgentPath::parse_absolute(&left.canonical_path)
@@ -97,18 +124,29 @@ impl SubagentBoot {
 
 fn validate_store_directory(directory: &Path) -> Result<(), SubagentError> {
     let subagents = directory.parent().ok_or_else(|| {
-        SubagentError::Persistence("subagent store has no parent directory".into())
+        SubagentError::Persistence(format!(
+            "subagent store has no parent directory: {}",
+            directory.display()
+        ))
     })?;
-    let subagents_meta = std::fs::symlink_metadata(subagents)
-        .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+    let subagents_meta = std::fs::symlink_metadata(subagents).map_err(|err| {
+        SubagentError::Persistence(format!(
+            "cannot stat subagents directory {}: {err}",
+            subagents.display()
+        ))
+    })?;
     if subagents_meta.file_type().is_symlink() || !subagents_meta.is_dir() {
         return Err(SubagentError::Persistence(format!(
             "subagents directory is a symlink or not a directory: {}",
             subagents.display()
         )));
     }
-    let dir_meta = std::fs::symlink_metadata(directory)
-        .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+    let dir_meta = std::fs::symlink_metadata(directory).map_err(|err| {
+        SubagentError::Persistence(format!(
+            "cannot stat subagents root directory {}: {err}",
+            directory.display()
+        ))
+    })?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Err(SubagentError::Persistence(format!(
             "subagents root directory is a symlink or not a directory: {}",
@@ -116,16 +154,27 @@ fn validate_store_directory(directory: &Path) -> Result<(), SubagentError> {
         )));
     }
 
-    let entries =
-        std::fs::read_dir(directory).map_err(|err| SubagentError::Persistence(err.to_string()))?;
+    let entries = std::fs::read_dir(directory).map_err(|err| {
+        SubagentError::Persistence(format!(
+            "cannot read subagents store directory {}: {err}",
+            directory.display()
+        ))
+    })?;
     for entry in entries {
-        let entry = entry.map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        let meta = std::fs::symlink_metadata(entry.path())
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        let entry = entry.map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot read directory entry in {}: {err}",
+                directory.display()
+            ))
+        })?;
+        let entry_path = entry.path();
+        let meta = std::fs::symlink_metadata(&entry_path).map_err(|err| {
+            SubagentError::Persistence(format!("cannot stat {}: {err}", entry_path.display()))
+        })?;
         if meta.file_type().is_symlink() {
             return Err(SubagentError::Persistence(format!(
                 "symlink found inside subagents store: {}",
-                entry.path().display()
+                entry_path.display()
             )));
         }
     }
@@ -134,53 +183,70 @@ fn validate_store_directory(directory: &Path) -> Result<(), SubagentError> {
 
 fn validate_loaded_record(
     store: &SubagentStore,
+    meta_path: &Path,
     root_session_id: &str,
     expected_session_id: &str,
     record: &AgentRecord,
 ) -> Result<(), SubagentError> {
     if record.version != AGENT_RECORD_VERSION {
         return Err(SubagentError::Persistence(format!(
-            "unsupported subagent metadata version {}",
-            record.version
+            "unsupported subagent metadata version {} in {}",
+            record.version,
+            meta_path.display()
         )));
     }
     if record.root_session_id != root_session_id {
         return Err(SubagentError::Persistence(format!(
-            "subagent metadata root_session_id '{}' does not match '{root_session_id}'",
-            record.root_session_id
+            "subagent metadata root_session_id '{}' does not match '{root_session_id}' in {}",
+            record.root_session_id,
+            meta_path.display()
         )));
     }
     if record.session_id != expected_session_id {
         return Err(SubagentError::Persistence(format!(
-            "subagent metadata session_id '{}' does not match filename '{expected_session_id}'",
-            record.session_id
+            "subagent metadata session_id '{}' does not match filename '{expected_session_id}' in {}",
+            record.session_id,
+            meta_path.display()
         )));
     }
     if record.session_id == root_session_id {
-        return Err(SubagentError::Persistence(
-            "subagent session_id cannot equal root_session_id".into(),
-        ));
+        return Err(SubagentError::Persistence(format!(
+            "subagent session_id cannot equal root_session_id in {}",
+            meta_path.display()
+        )));
     }
     if record.parent_session_id == record.session_id {
-        return Err(SubagentError::Persistence(
-            "subagent metadata cannot be its own parent".into(),
-        ));
+        return Err(SubagentError::Persistence(format!(
+            "subagent metadata cannot be its own parent in {}",
+            meta_path.display()
+        )));
     }
     if record.creation_config.version != AGENT_RECORD_VERSION {
         return Err(SubagentError::Persistence(format!(
-            "unsupported creation_config version {}",
-            record.creation_config.version
+            "unsupported creation_config version {} in {}",
+            record.creation_config.version,
+            meta_path.display()
         )));
     }
 
-    AgentPath::validate_task_name(&record.task_name)
-        .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-    let parsed_path = AgentPath::parse_absolute(&record.canonical_path)
-        .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+    AgentPath::validate_task_name(&record.task_name).map_err(|err| {
+        SubagentError::Persistence(format!(
+            "invalid task_name in {}: {err}",
+            meta_path.display()
+        ))
+    })?;
+    let parsed_path = AgentPath::parse_absolute(&record.canonical_path).map_err(|err| {
+        SubagentError::Persistence(format!(
+            "invalid canonical_path in {}: {err}",
+            meta_path.display()
+        ))
+    })?;
     if parsed_path.is_root() || parsed_path.task_name() != Some(record.task_name.as_str()) {
         return Err(SubagentError::Persistence(format!(
-            "canonical_path '{}' does not match task_name '{}'",
-            record.canonical_path, record.task_name
+            "canonical_path '{}' does not match task_name '{}' in {}",
+            record.canonical_path,
+            record.task_name,
+            meta_path.display()
         )));
     }
 
@@ -195,8 +261,9 @@ fn validate_loaded_record(
         || record.snapshot.last_turn_id != record.last_turn_id
     {
         return Err(SubagentError::Persistence(format!(
-            "subagent snapshot fields disagree with record '{}'",
-            record.session_id
+            "subagent snapshot fields disagree with record '{}' in {}",
+            record.session_id,
+            meta_path.display()
         )));
     }
 
@@ -209,8 +276,9 @@ fn validate_loaded_record(
             || record.snapshot.resident)
     {
         return Err(SubagentError::Persistence(format!(
-            "history-only subagent '{}' cannot be runnable or resumable",
-            record.session_id
+            "history-only subagent '{}' cannot be runnable or resumable in {}",
+            record.session_id,
+            meta_path.display()
         )));
     }
 
@@ -225,8 +293,9 @@ fn validate_loaded_record(
             || (record.status == AgentStatus::Shutdown && !record.resumable);
         if !valid_without_transcript {
             return Err(SubagentError::Persistence(format!(
-                "subagent '{}' is missing its session_path",
-                record.session_id
+                "subagent '{}' is missing its session_path in {}",
+                record.session_id,
+                meta_path.display()
             )));
         }
     }
@@ -235,6 +304,7 @@ fn validate_loaded_record(
 }
 
 fn validate_tree_graph(
+    store_dir: &Path,
     root_session_id: &str,
     records: &[AgentRecord],
 ) -> Result<(), SubagentError> {
@@ -244,14 +314,16 @@ fn validate_tree_graph(
     for (idx, record) in records.iter().enumerate() {
         if by_session.insert(record.session_id.as_str(), idx).is_some() {
             return Err(SubagentError::Persistence(format!(
-                "duplicate subagent session_id '{}'",
-                record.session_id
+                "duplicate subagent session_id '{}' in {}",
+                record.session_id,
+                store_dir.display()
             )));
         }
         if !seen_paths.insert(record.canonical_path.as_str()) {
             return Err(SubagentError::Persistence(format!(
-                "duplicate subagent canonical_path '{}'",
-                record.canonical_path
+                "duplicate subagent canonical_path '{}' in {}",
+                record.canonical_path,
+                store_dir.display()
             )));
         }
     }
@@ -270,8 +342,9 @@ fn validate_tree_graph(
             }
             if visit_state[cursor] == 1 {
                 return Err(SubagentError::Persistence(format!(
-                    "cycle detected in subagent parent graph at '{}'",
-                    records[cursor].session_id
+                    "cycle detected in subagent parent graph at '{}' in {}",
+                    records[cursor].session_id,
+                    store_dir.display()
                 )));
             }
             visit_state[cursor] = 1;
@@ -283,8 +356,10 @@ fn validate_tree_graph(
             }
             let Some(&parent_idx) = by_session.get(parent_id) else {
                 return Err(SubagentError::Persistence(format!(
-                    "subagent '{}' references missing parent_session_id '{}'",
-                    records[cursor].session_id, parent_id
+                    "subagent '{}' references missing parent_session_id '{}' in {}",
+                    records[cursor].session_id,
+                    parent_id,
+                    store_dir.display()
                 )));
             };
             cursor = parent_idx;
@@ -306,8 +381,10 @@ fn validate_tree_graph(
         };
         if record.canonical_path != expected_path {
             return Err(SubagentError::Persistence(format!(
-                "subagent '{}' canonical_path '{}' does not match expected '{expected_path}'",
-                record.session_id, record.canonical_path
+                "subagent '{}' canonical_path '{}' does not match expected '{expected_path}' in {}",
+                record.session_id,
+                record.canonical_path,
+                store_dir.display()
             )));
         }
     }
@@ -1365,5 +1442,93 @@ mod tests {
                 Some("missing_fork_surface")
             );
         }
+    }
+
+    struct BootLogVisitor(String);
+
+    impl tracing::field::Visit for BootLogVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value}", field.name()));
+        }
+    }
+
+    struct BootLogSubscriber(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for BootLogSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = BootLogVisitor(String::new());
+            event.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(visitor.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn boot_persistence_failure_logs_and_returns_reason_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let sub_dir = dir.path().join("subagents").join("root-1");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let bad_meta = sub_dir.join("malformed-id.meta.json");
+        std::fs::write(&bad_meta, "{}").unwrap();
+
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = BootLogSubscriber(std::sync::Arc::clone(&logs));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(SubagentBoot::load(root_path.clone(), &NoopResolver))
+        });
+
+        let err = match result {
+            Ok(_) => panic!("expected malformed subagent metadata filename to fail"),
+            Err(err) => err,
+        };
+        let detail = match &err {
+            SubagentError::Persistence(detail) => detail.clone(),
+            other => panic!("expected Persistence error, got {other:?}"),
+        };
+        assert!(
+            detail.contains("malformed subagent session id in metadata filename"),
+            "{detail}"
+        );
+        assert!(detail.contains(&bad_meta.display().to_string()), "{detail}");
+        assert!(err.to_string().contains(&detail), "{err}");
+
+        let recorded = logs.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            recorded.iter().any(|entry| entry.contains(&detail)),
+            "expected tracing::warn! with `{detail}`, got: {recorded:?}"
+        );
     }
 }

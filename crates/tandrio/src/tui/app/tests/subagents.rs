@@ -1154,6 +1154,226 @@ fn subagent_row_replaces_the_tool_card() {
 }
 
 #[test]
+fn subagent_footer_names_the_action_without_exposing_tool_summaries() {
+    for (tool, args, expected) in [
+        (
+            "spawn_agent",
+            serde_json::json!({"task_name":"reviewer-tests","message":"PRIVATE"}),
+            r#"Starting agent "reviewer-tests"…"#,
+        ),
+        (
+            "send_agent_message",
+            serde_json::json!({"target":"/root/build/reviewer-tests","mode":"steer","message":"PRIVATE"}),
+            r#"Sending message to "reviewer-tests"…"#,
+        ),
+        (
+            "interrupt_agent",
+            serde_json::json!({"target":"reviewer-tests"}),
+            r#"Interrupting agent "reviewer-tests"…"#,
+        ),
+        (
+            "wait_agent",
+            serde_json::json!({"timeout_ms":30000}),
+            "Waiting for agents…",
+        ),
+        ("list_agents", serde_json::json!({}), "Listing agents…"),
+    ] {
+        let mut v = TuiView::headless_for_test(110, 24);
+        v.begin_turn();
+        let summary =
+            tools::history_summary(Path::new("."), tool, &args).unwrap_or_else(|| tool.to_string());
+        v.apply_event(&prepared("c1", tool, &summary));
+        v.draw().unwrap();
+        let (_, line) = row_above_input(&v);
+        assert!(line.contains(expected), "{line}");
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: tool.into(),
+            summary,
+            display: None,
+        });
+        v.draw().unwrap();
+        let (_, line) = row_above_input(&v);
+        assert!(line.contains(expected), "{line}");
+        assert!(
+            !line.contains(tool) && !line.contains('{') && !line.contains("PRIVATE"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn subagent_footer_falls_back_to_the_action_while_arguments_are_incomplete() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.begin_turn();
+    v.apply_event(&SessionEvent::ToolCallWriting {
+        tool_index: 0,
+        name: Some("spawn_agent".into()),
+    });
+    v.draw().unwrap();
+    assert!(row_above_input(&v).1.contains("Starting agent…"));
+    for summary in [
+        "spawn_agent",
+        r#"{"task_name":"unfinished"#,
+        r#"{"message":"PRIVATE"}"#,
+        r#"{"task_name":"bad\nname"}"#,
+        r#"{"task_name":"build/tests"}"#,
+        r#"{"task_name":"22222222-2222-4222-8222-222222222222"}"#,
+    ] {
+        v.apply_event(&prepared("spawn", "spawn_agent", summary));
+        v.draw().unwrap();
+        let (_, line) = row_above_input(&v);
+        assert!(line.contains("Starting agent…"), "{line}");
+        assert!(
+            !line.contains(summary) && !line.contains("PRIVATE"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn subagent_coordination_activity_shows_the_same_action_in_all_three_views() {
+    let mut child = snapshot("worker", AgentStatus::Running);
+    child.activity_name = Some("send_agent_message".into());
+    child.activity_summary =
+        Some(r#"{"target":"/root/worker/tests","mode":"steer","message":"PRIVATE"}"#.into());
+    let mut v = TuiView::headless_for_test(140, 24);
+    v.apply_event(&prepared("spawn", "spawn_agent", "spawn_agent"));
+    v.apply_event(&finished(
+        "spawn",
+        "spawn_agent",
+        true,
+        &spawn_preview("worker", "running", "msg"),
+    ));
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().unwrap();
+    let parent = row_text(&v, "worker");
+    let list = render_lines(ThemePreference::Oscura, std::slice::from_ref(&child), 140);
+    v.open_live_subagent(child.canonical_path);
+    v.draw().unwrap();
+    let header = row_text(&v, "worker");
+    for line in [&parent, &list[0], &header] {
+        assert!(line.contains(r#"Sending message to "tests""#), "{line}");
+        assert!(!line.contains('{') && !line.contains("PRIVATE"), "{line}");
+    }
+}
+
+#[test]
+fn subagent_compact_titles_keep_different_tasks_identifiable() {
+    let mut v = TuiView::headless_for_test(22, 24);
+    for (name, state) in [
+        ("reviewer-tests", "completed"),
+        ("reviewer-architecture", "interrupted"),
+        ("reviewer-correctness", "errored"),
+    ] {
+        v.apply_event(&prepared(name, "spawn_agent", "spawn_agent"));
+        v.apply_event(&finished(
+            name,
+            "spawn_agent",
+            true,
+            &spawn_preview(name, state, name),
+        ));
+    }
+    v.draw().unwrap();
+    for (tail, state) in [
+        ("tests", "finished"),
+        ("ure", "interrupted"),
+        ("ness", "failed"),
+    ] {
+        let line = row_text(&v, state);
+        assert!(line.contains(tail) && !line.contains("Agent"), "{line}");
+    }
+}
+
+#[test]
+fn subagent_short_failure_keeps_the_reason_accessible_when_clipped() {
+    let target = "reviewer-architecture";
+    let args = serde_json::json!({"target":target});
+    let summary = tools::history_summary(Path::new("."), "interrupt_agent", &args).unwrap();
+    let message = "No subagent with that id exists in this session.";
+    let preview = serde_json::json!({"error":"not_found","message":message}).to_string();
+    for width in [42, 68, 80] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        v.apply_event(&prepared("agent", "spawn_agent", "spawn_agent"));
+        v.apply_event(&finished(
+            "agent",
+            "spawn_agent",
+            true,
+            &spawn_preview(target, "running", "t1"),
+        ));
+        v.apply_event(&SessionEvent::SubagentUpdated {
+            snapshot: snapshot(target, AgentStatus::Running),
+        });
+        v.apply_event(&prepared("int", "interrupt_agent", &summary));
+        v.apply_event(&finished("int", "interrupt_agent", false, &preview));
+        v.draw().unwrap();
+        let line = row_text(&v, "failed");
+        assert!(line.contains("ure") && line.contains("No sub"), "{line}");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        v.draw().unwrap();
+        let area = v.geometry.transcript_area;
+        let body = (area.y..area.bottom())
+            .map(|y| buffer_row_in(&v, area, y))
+            .filter(|s| s.contains('│'))
+            .map(|s| s.trim().trim_start_matches('│').trim().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            body.contains(message),
+            "{width}: {body}\n{}",
+            buffer_text(&v)
+        );
+        assert!(row_text(&v, "running").contains("ure"));
+        v.handle_crossterm(key_code(KeyCode::Enter));
+        v.draw().unwrap();
+        assert_eq!(row_text(&v, "failed"), line);
+        assert!(!buffer_has(&v, "this session."));
+    }
+}
+
+#[test]
+fn subagent_short_failure_replays_and_expands_after_narrowing_the_terminal() {
+    let message = "No such agent";
+    let mut failure = ConversationItem::tool_result("send", message);
+    if let ConversationItem::ToolResult(result) = &mut failure {
+        result.ok = Some(false);
+        result.outcome = Some(protocol::InvocationOutcome::Failed);
+    }
+    let mut v = TuiView::headless_for_test(120, 24);
+    v.replace_items(&[
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "send".into(),
+                name: "send_agent_message".into(),
+                arguments:
+                    r#"{"target":"reviewer-architecture","mode":"queue","message":"PRIVATE"}"#
+                        .into(),
+            }],
+        ),
+        failure,
+    ]);
+    v.draw().unwrap();
+    assert!(row_text(&v, "failed").contains(message));
+    v.test_backend_mut().resize(22, 24);
+    v.handle_crossterm(crossterm::event::Event::Resize(22, 24));
+    v.draw().unwrap();
+    let compact = row_text(&v, "failed");
+    assert!(
+        compact.contains("cture") && !compact.contains(message),
+        "{compact}"
+    );
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    v.draw().unwrap();
+    assert!(row_text(&v, message).contains('│'));
+    assert!(!buffer_has(&v, "PRIVATE"));
+}
+
+#[test]
 fn subagent_spinner_uses_ten_frames_and_freezes_on_persisted_completion() {
     let mut v = TuiView::headless_for_test(120, 24);
     let title = "reviewer-tests";
@@ -1263,16 +1483,24 @@ fn spawn_approval_and_denial_have_exactly_one_outcome() {
         });
         v.draw().unwrap();
         let text = buffer_text(&v);
-        assert_eq!(
-            text.matches("Spawn failed").count(),
-            usize::from(!allowed),
-            "{text}"
-        );
-        assert_eq!(
-            text.matches("Agent \"reviewer-tests\"").count(),
-            usize::from(allowed),
-            "{text}"
-        );
+        assert!(!text.contains("Spawn"), "{text}");
+        assert!(!text.contains("spawn_agent"), "{text}");
+        assert!(!text.contains("Subagent"), "{text}");
+        if allowed {
+            assert_eq!(
+                text.matches(r#"Agent "reviewer-tests""#).count(),
+                1,
+                "{text}"
+            );
+            assert!(!text.contains("failed"), "{text}");
+        } else {
+            assert_eq!(
+                text.matches(r#"Agent "reviewer-tests" failed"#).count(),
+                1,
+                "{text}"
+            );
+            assert!(text.contains("permission denied"), "{text}");
+        }
     }
 }
 
@@ -1499,12 +1727,17 @@ fn subagent_failures_identify_the_task_and_cancelled_wait_is_not_a_failure() {
     v.draw().expect("draw");
     let live = row_text(&v, "review--tests");
     assert!(
-        live.contains("Spawn failed  review--tests · task name rejected"),
+        live.contains(r#"◈ Agent "review--tests" failed · task name rejected"#),
         "{live}"
     );
+    assert!(!buffer_has(&v, "Spawn"), "{}", buffer_text(&v));
+    assert!(!buffer_has(&v, "spawn_agent"), "{}", buffer_text(&v));
+    assert!(!buffer_has(&v, "Subagent"), "{}", buffer_text(&v));
     assert!(!buffer_has(&v, "invalid agent path"));
     assert!(v.transcript.entries().iter().any(|entry| matches!(
-        entry, TranscriptEntry::Tool { output, .. } if output.contains("invalid segment 'review--tests'")
+        entry,
+        TranscriptEntry::SubagentFailure { detail, .. }
+            if detail.contains("invalid segment 'review--tests'")
     )));
     assert!(row_text(&v, "Wait interrupted").contains("◆ Wait interrupted"));
 
@@ -1551,8 +1784,20 @@ fn subagent_failures_identify_the_task_and_cancelled_wait_is_not_a_failure() {
         rejected.draw().expect("draw");
         let row = row_text(&rejected, bad_name);
         assert!(
-            row.contains(&format!("Spawn failed  {bad_name} · task name rejected")),
+            row.contains(&format!(
+                r#"◈ Agent "{bad_name}" failed · task name rejected"#
+            )),
             "{row}"
+        );
+        assert!(
+            !buffer_has(&rejected, "Spawn"),
+            "{}",
+            buffer_text(&rejected)
+        );
+        assert!(
+            !buffer_has(&rejected, "spawn_agent"),
+            "{}",
+            buffer_text(&rejected)
         );
     }
 }
@@ -2078,12 +2323,16 @@ fn subagent_row_list_adds_no_row() {
     ));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
+    assert!(painted.contains("◈ Agent failed"), "{painted}");
     assert!(
         painted.contains("The subagent limit has been reached."),
         "{painted}"
     );
     assert!(!painted.contains("capacity_exceeded"), "{painted}");
     assert!(!painted.contains("\"error\""), "{painted}");
+    assert!(!painted.contains("List agents"), "{painted}");
+    assert!(!painted.contains("list_agents"), "{painted}");
+    assert!(!painted.contains("Subagent"), "{painted}");
 
     v.apply_event(&prepared(
         "send-1",
@@ -2109,6 +2358,9 @@ fn subagent_row_list_adds_no_row() {
     );
     assert!(!painted.contains("not_resumable"), "{painted}");
     assert!(!painted.contains("send_agent_message"), "{painted}");
+    assert!(!painted.contains("Message failed"), "{painted}");
+    assert!(!painted.contains("List agents"), "{painted}");
+    assert!(!painted.contains("Subagent"), "{painted}");
 }
 
 const OPEN_AGENT: &str = "/root/aa11fd156033";
@@ -3514,7 +3766,7 @@ async fn subagent_transcript_replays_file() {
         vec![protocol::ToolCall {
             id: "call-read".into(),
             name: "read_file".into(),
-            arguments: "{\"target_file\":\"src/auth.rs\"}".into(),
+            arguments: "{\"file_path\":\"src/auth.rs\"}".into(),
         }],
     );
     let body = format!(
@@ -5358,7 +5610,14 @@ fn early_dispatch_permission_block_and_out_of_order_finish_replay_without_stuck_
         .transcript
         .entries()
         .iter()
-        .filter(|e| matches!(e, TranscriptEntry::Tool { call_id: Some(cid), .. } if cid == "c-nested-sub"))
+        .filter(|e| {
+            matches!(
+                e,
+                TranscriptEntry::Tool { call_id: Some(cid), .. }
+                    | TranscriptEntry::SubagentFailure { call_id: Some(cid), .. }
+                    if cid == "c-nested-sub"
+            )
+        })
         .count();
     assert_eq!(
         nested_slot_count, 1,
@@ -5539,7 +5798,7 @@ fn fork_context_all_unclosed_parent_tools_stay_failed_not_running_on_reload_repl
     assert!(
         open_view.transcript.entries().iter().any(|e| matches!(
             e,
-            TranscriptEntry::Tool { call_id: Some(cid), status: ToolStatus::Failed, .. }
+            TranscriptEntry::SubagentFailure { call_id: Some(cid), .. }
                 if cid == "c-parent-spawn"
         )),
         "inherited parent spawn_agent call before fork_boundary must not be removed"
@@ -8533,4 +8792,475 @@ async fn hidden_subagent_tasks_and_visible_successes_do_not_notify_the_parent() 
     assert!(!v.transcript.entries().iter().any(|entry| matches!(
         entry, TranscriptEntry::System { text, .. } if text.contains("build target")
     )));
+}
+
+#[test]
+fn pre_acceptance_spawn_persistence_and_coordination_failures_use_agent_row_without_tool_names() {
+    let reason = "cannot create subagents directory /tmp/demo/subagents: Permission denied";
+    let persistence_preview = serde_json::json!({
+        "error": "persistence",
+        "message": format!("Subagent state could not be saved: {reason}"),
+    })
+    .to_string();
+    let spawn_args = serde_json::json!({
+        "task_name": "explorer",
+        "message": "inspect auth",
+        "agent_type": "explorer",
+    });
+    let spawn_summary = tools::history_summary(Path::new("."), "spawn_agent", &spawn_args).unwrap();
+
+    let mut v = TuiView::headless_for_test(140, 24);
+    v.begin_turn();
+    v.apply_event(&prepared("spawn-fail", "spawn_agent", &spawn_summary));
+    v.apply_event(&finished(
+        "spawn-fail",
+        "spawn_agent",
+        false,
+        &persistence_preview,
+    ));
+    v.draw().unwrap();
+
+    let live = buffer_text(&v);
+    assert!(
+        live.contains(&format!(r#"◈ Agent "explorer" failed · {reason}"#)),
+        "{live}"
+    );
+    assert!(!live.contains("Spawn"), "{live}");
+    assert!(!live.contains("spawn_agent"), "{live}");
+    assert!(!live.contains("Subagent"), "{live}");
+    assert!(
+        !live.contains("Subagent state could not be saved:"),
+        "{live}"
+    );
+
+    // Expanding the failed row reveals the full persistence message.
+    let failure_id = v
+        .transcript
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptEntry::SubagentFailure { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("subagent failure entry");
+    v.transcript.toggle_collapsed(failure_id);
+    v.draw().unwrap();
+    let expanded = buffer_text(&v);
+    assert!(
+        expanded.contains(&format!("Subagent state could not be saved: {reason}")),
+        "{expanded}"
+    );
+
+    // History replay renders the exact same Agent failure row.
+    let mut failure_item = ConversationItem::tool_result("spawn-fail", &persistence_preview);
+    if let ConversationItem::ToolResult(result) = &mut failure_item {
+        result.ok = Some(false);
+        result.outcome = Some(protocol::InvocationOutcome::Failed);
+    }
+    let mut replayed = TuiView::headless_for_test(140, 24);
+    replayed.replace_items(&[
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "spawn-fail".into(),
+                name: "spawn_agent".into(),
+                arguments: spawn_args.to_string(),
+            }],
+        ),
+        failure_item,
+    ]);
+    replayed.draw().unwrap();
+    let replay_text = buffer_text(&replayed);
+    assert!(
+        replay_text.contains(&format!(r#"◈ Agent "explorer" failed · {reason}"#)),
+        "{replay_text}"
+    );
+    assert!(!replay_text.contains("Spawn"), "{replay_text}");
+    assert!(!replay_text.contains("spawn_agent"), "{replay_text}");
+    assert!(!replay_text.contains("Subagent"), "{replay_text}");
+
+    // All four coordination tools keep the Agent shape on failure with zero tool names or raw labels.
+    let mut coord = TuiView::headless_for_test(140, 24);
+    let send_args = serde_json::json!({"target": "worker_a", "mode": "steer", "message": "go"});
+    let send_summary =
+        tools::history_summary(Path::new("."), "send_agent_message", &send_args).unwrap();
+    let interrupt_args = serde_json::json!({"target": "worker_b"});
+    let interrupt_summary =
+        tools::history_summary(Path::new("."), "interrupt_agent", &interrupt_args).unwrap();
+
+    coord.apply_event(&prepared("c-send", "send_agent_message", &send_summary));
+    coord.apply_event(&finished(
+        "c-send",
+        "send_agent_message",
+        false,
+        r#"{"error":"not_found","message":"No subagent with that id exists in this session."}"#,
+    ));
+    coord.apply_event(&prepared("c-int", "interrupt_agent", &interrupt_summary));
+    coord.apply_event(&finished(
+        "c-int",
+        "interrupt_agent",
+        false,
+        r#"{"error":"not_found","message":"No subagent with that id exists in this session."}"#,
+    ));
+    coord.apply_event(&prepared("c-wait", "wait_agent", "{}"));
+    coord.apply_event(&finished(
+        "c-wait",
+        "wait_agent",
+        false,
+        r#"{"error":"runtime","message":"wait backend failed"}"#,
+    ));
+    coord.apply_event(&prepared("c-list", "list_agents", "{}"));
+    coord.apply_event(&finished(
+        "c-list",
+        "list_agents",
+        false,
+        r#"{"error":"result_too_large","message":"Agent list exceeds 64 KiB; retry with a narrower path_prefix."}"#,
+    ));
+    coord.draw().unwrap();
+    let coord_text = buffer_text(&coord);
+    assert!(
+        coord_text.contains(
+            r#"◈ Agent "worker_a" failed · No subagent with that id exists in this session."#
+        ),
+        "{coord_text}"
+    );
+    assert!(
+        coord_text.contains(
+            r#"◈ Agent "worker_b" failed · No subagent with that id exists in this session."#
+        ),
+        "{coord_text}"
+    );
+    assert!(
+        coord_text.contains("◈ Agent wait failed · wait backend failed"),
+        "{coord_text}"
+    );
+    assert!(
+        coord_text.contains("◈ Agent failed · Agent list exceeds 64 KiB"),
+        "{coord_text}"
+    );
+    for forbidden in [
+        "spawn_agent",
+        "send_agent_message",
+        "interrupt_agent",
+        "wait_agent",
+        "list_agents",
+        "Spawn",
+        "Message",
+        "Interrupt",
+        "List agents",
+        "Subagent",
+    ] {
+        assert!(
+            !coord_text.contains(forbidden),
+            "forbidden `{forbidden}` in:\n{coord_text}"
+        );
+    }
+
+    // Normal subagent spawn and elapsed display remain unchanged.
+    let mut normal = TuiView::headless_for_test(140, 24);
+    normal.apply_event(&prepared("spawn-ok", "spawn_agent", &spawn_summary));
+    normal.apply_event(&finished(
+        "spawn-ok",
+        "spawn_agent",
+        true,
+        r#"{"task_name":"/root/explorer","message_id":"m-1"}"#,
+    ));
+    let mut snap = snapshot("explorer", AgentStatus::Completed);
+    snap.segment_elapsed_ms = Some(12_000);
+    normal.apply_event(&SessionEvent::SubagentUpdated { snapshot: snap });
+    normal.draw().unwrap();
+    let normal_text = buffer_text(&normal);
+    assert!(
+        normal_text.contains(r#"◈ Agent "explorer" finished · 12s"#),
+        "{normal_text}"
+    );
+}
+
+#[test]
+fn subagent_failure_ignores_error_category_summaries_and_maps_empty_previews() {
+    for (call_id, tool, category, raw_msg, expected_reason) in [
+        (
+            "c-persist",
+            "spawn_agent",
+            "persistence",
+            "Subagent state could not be saved: cannot stat /tmp/subagents: Permission denied",
+            "cannot stat /tmp/subagents: Permission denied",
+        ),
+        (
+            "c-invalid",
+            "spawn_agent",
+            "invalid_arguments",
+            "task_name must not be empty",
+            "task_name must not be empty",
+        ),
+        (
+            "c-cap",
+            "spawn_agent",
+            "capacity_exceeded",
+            "The subagent limit has been reached.",
+            "The subagent limit has been reached.",
+        ),
+        (
+            "c-notfound",
+            "send_agent_message",
+            "not_found",
+            "No subagent with that id exists in this session.",
+            "No subagent with that id exists in this session.",
+        ),
+    ] {
+        let mut v = TuiView::headless_for_test(140, 24);
+        v.begin_turn();
+        // ToolCallPrepared without a task_name/target, followed by real shell
+        // ToolFinished where summary equals the error category name.
+        v.apply_event(&prepared(call_id, tool, tool));
+        v.apply_event(&SessionEvent::tool_finished(
+            call_id,
+            tool,
+            protocol::InvocationOutcome::Failed,
+            category,
+            serde_json::json!({ "error": category, "message": raw_msg }).to_string(),
+            false,
+            None,
+        ));
+        v.draw().unwrap();
+        let text = buffer_text(&v);
+        assert!(
+            text.contains(&format!("◈ Agent failed · {expected_reason}")),
+            "{category}: {text}"
+        );
+        assert!(
+            !text.contains(&format!(r#"Agent "{category}" failed"#)),
+            "error category `{category}` misparsed as task name:\n{text}"
+        );
+    }
+
+    // Empty preview with category summary renders human-readable text without underscores.
+    let mut empty_preview = TuiView::headless_for_test(140, 24);
+    empty_preview.begin_turn();
+    empty_preview.apply_event(&prepared("c-empty", "spawn_agent", "spawn_agent"));
+    empty_preview.apply_event(&SessionEvent::tool_finished(
+        "c-empty",
+        "spawn_agent",
+        protocol::InvocationOutcome::Failed,
+        "capacity_exceeded",
+        "",
+        false,
+        None,
+    ));
+    empty_preview.draw().unwrap();
+    let empty_text = buffer_text(&empty_preview);
+    assert!(
+        empty_text.contains("◈ Agent failed · subagent limit reached"),
+        "{empty_text}"
+    );
+    assert!(!empty_text.contains("capacity_exceeded"), "{empty_text}");
+}
+
+#[test]
+fn subagent_failure_is_navigable_in_child_view_redacts_secrets_and_handles_narrow_widths() {
+    // 1. Child view containing only a SubagentFailure is navigable via Tab/Enter.
+    let mut v = TuiView::headless_for_test(120, 24);
+    push_parent_row(&mut v);
+    v.open_live_subagent(OPEN_AGENT.into());
+    let nested_reason = "cannot create /tmp/child/subagents with sk-proj-secret123456: EACCES";
+    let nested_preview = serde_json::json!({
+        "error": "persistence",
+        "message": format!("Subagent state could not be saved: {nested_reason}"),
+    })
+    .to_string();
+    v.apply_event(&child_stream_event(prepared(
+        "child-fail",
+        "spawn_agent",
+        r#"{"task_name":"leaf"}"#,
+    )));
+    v.apply_event(&child_stream_event(SessionEvent::tool_finished(
+        "child-fail",
+        "spawn_agent",
+        protocol::InvocationOutcome::Failed,
+        "persistence",
+        nested_preview,
+        false,
+        None,
+    )));
+    v.draw().unwrap();
+    let child_buf = buffer_text(&v);
+    assert!(
+        child_buf.contains(r#"◈ Agent "leaf" failed · cannot create /tmp/child/subagents"#),
+        "{child_buf}"
+    );
+    assert!(!child_buf.contains("sk-proj-secret123456"), "{child_buf}");
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    v.draw().unwrap();
+    let expanded = buffer_text(&v);
+    assert!(
+        expanded.contains("Subagent state could not be saved:")
+            && expanded.contains("[REDACTED]")
+            && expanded.contains("/tmp/child/subagents"),
+        "{expanded}"
+    );
+    assert!(!expanded.contains("sk-proj-secret123456"), "{expanded}");
+
+    // 2. Narrow widths preserve `failed` cleanly without double spaces or truncating `failed`.
+    let mut narrow_wait = TuiView::headless_for_test(16, 12);
+    narrow_wait.apply_event(&prepared("w-narrow", "wait_agent", "{}"));
+    narrow_wait.apply_event(&SessionEvent::tool_finished(
+        "w-narrow",
+        "wait_agent",
+        protocol::InvocationOutcome::Failed,
+        "runtime",
+        r#"{"error":"runtime","message":"timeout"}"#,
+        false,
+        None,
+    ));
+    narrow_wait.draw().unwrap();
+    let wait_line = row_text(&narrow_wait, "failed");
+    assert!(wait_line.contains("◈ Agent failed"), "{wait_line}");
+    assert!(!wait_line.contains("◈  failed"), "{wait_line}");
+
+    let mut narrow_exact = TuiView::headless_for_test(11, 12);
+    narrow_exact.apply_event(&prepared(
+        "s-narrow-exact",
+        "spawn_agent",
+        r#"{"task_name":"explorer"}"#,
+    ));
+    narrow_exact.apply_event(&SessionEvent::tool_finished(
+        "s-narrow-exact",
+        "spawn_agent",
+        protocol::InvocationOutcome::Failed,
+        "runtime",
+        r#"{"error":"runtime","message":"boom"}"#,
+        false,
+        None,
+    ));
+    narrow_exact.draw().unwrap();
+    let narrow_exact_line = row_text(&narrow_exact, "failed");
+    assert!(
+        narrow_exact_line.contains("◈ failed"),
+        "{narrow_exact_line}"
+    );
+    assert!(
+        !narrow_exact_line.contains("◈  failed"),
+        "{narrow_exact_line}"
+    );
+
+    let mut ultra_narrow = TuiView::headless_for_test(9, 12);
+    ultra_narrow.apply_event(&prepared(
+        "s-narrow",
+        "spawn_agent",
+        r#"{"task_name":"explorer"}"#,
+    ));
+    ultra_narrow.apply_event(&SessionEvent::tool_finished(
+        "s-narrow",
+        "spawn_agent",
+        protocol::InvocationOutcome::Failed,
+        "runtime",
+        r#"{"error":"runtime","message":"boom"}"#,
+        false,
+        None,
+    ));
+    ultra_narrow.draw().unwrap();
+    let ultra_line = row_text(&ultra_narrow, "failed");
+    assert!(ultra_line.contains("failed"), "{ultra_line}");
+    assert!(!ultra_line.contains("◈failed"), "{ultra_line}");
+    assert!(!ultra_line.contains("◈  failed"), "{ultra_line}");
+}
+
+#[test]
+fn nested_subagent_relative_target_shows_action_in_all_three_views() {
+    let mut child = snapshot("/root/build/worker", AgentStatus::Running);
+    child.activity_name = Some("send_agent_message".into());
+    child.activity_summary = Some(r#"{"target":"leaf","mode":"steer","message":"PRIVATE"}"#.into());
+    let mut v = TuiView::headless_for_test(140, 24);
+    v.apply_event(&prepared("spawn", "spawn_agent", "spawn_agent"));
+    v.apply_event(&finished(
+        "spawn",
+        "spawn_agent",
+        true,
+        &spawn_preview("/root/build/worker", "running", "msg"),
+    ));
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().unwrap();
+    let parent = row_text(&v, "worker");
+    let list = render_lines(ThemePreference::Oscura, std::slice::from_ref(&child), 140);
+    v.open_live_subagent(child.canonical_path);
+    v.draw().unwrap();
+    let header = row_text(&v, "worker");
+    for line in [&parent, &list[0], &header] {
+        assert!(line.contains(r#"Sending message to "leaf""#), "{line}");
+        assert!(!line.contains('{') && !line.contains("PRIVATE"), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn spawn_tool_started_with_permission_preview_summary_keeps_task_name() {
+    let args = serde_json::json!({"task_name": "reviewer-tests", "message": "PRIVATE"});
+    let ctx = tools::ToolContext::new(
+        PathBuf::from("."),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let preview = tools::permission_preview(&ctx, "c-preview", "spawn_agent", &args).await;
+    assert_eq!(preview.summary, "reviewer-tests");
+
+    let mut v = TuiView::headless_for_test(110, 24);
+    v.begin_turn();
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c-preview".into(),
+        name: "spawn_agent".into(),
+        summary: preview.summary,
+        display: preview.display,
+    });
+    v.draw().unwrap();
+    let (_, line) = row_above_input(&v);
+    assert!(
+        line.contains(r#"Starting agent "reviewer-tests"…"#),
+        "expected task name in executing footer, got: {line}"
+    );
+}
+
+#[test]
+fn subagent_view_ctrl_c_with_open_question_cancels_question_not_root_turn() {
+    use tools::interaction::{QuestionItem, QuestionOption};
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    let mut snap = snapshot("/root/worker", AgentStatus::Running);
+    snap.session_id = "sid-worker".into();
+    v.set_subagents(&[snap]);
+    v.open_live_subagent("/root/worker".into());
+
+    let pid = uuid::Uuid::now_v7();
+    v.set_question_card(Some(&crate::ui::QuestionCardSnapshot {
+        prompt_id: pid,
+        questions: vec![QuestionItem {
+            question: "Pick mode?".into(),
+            header: "Mode".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Fast".into(),
+                    description: "Quick".into(),
+                },
+                QuestionOption {
+                    label: "Deep".into(),
+                    description: "Thorough".into(),
+                },
+            ],
+            multi_select: false,
+        }],
+    }));
+    v.draw().unwrap();
+
+    let ev = v.handle_crossterm(crate::tui::test_support::key_mod(
+        KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert_eq!(
+        ev,
+        Some(InputEvent::QuestionAction {
+            prompt_id: pid,
+            action: crate::ui::QuestionAction::Cancel,
+        })
+    );
 }

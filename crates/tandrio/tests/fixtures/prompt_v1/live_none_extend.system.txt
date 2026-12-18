@@ -26,7 +26,7 @@ When working in a git repository (which may have uncommitted changes):
 - Never revert changes you did not make unless the user explicitly asks.
 - Do not amend, commit, or create branches unless asked.
 - Never run destructive commands (`git reset --hard`, `git checkout --`, `git push --force`) unless the user specifically requests them.
-- If unexpected changes appear that you did not make, stop and ask how to proceed.
+- Preserve unexpected changes and report conflicts to the parent agent.
 
 ## Tools
 

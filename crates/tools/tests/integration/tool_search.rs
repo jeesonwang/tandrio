@@ -676,7 +676,7 @@ async fn resolve_deferred_tool_call_enforces_review_and_fingerprint_currency() {
     let active_err = resolve_deferred_tool_call(
         &bridge.snapshot(),
         bridge.reviewed_declarations(),
-        &json!({"name": "read_file", "arguments": {"target_file": "a"}}),
+        &json!({"name": "read_file", "arguments": {"file_path": "a"}}),
     )
     .err()
     .expect("active tool cannot go through tool_call");
@@ -1226,7 +1226,7 @@ fn resolve_persisted_tool_call_guards_refusal_truncation_and_case_variants() {
     let bridged_todo = protocol::ToolCall {
         id: "c1".into(),
         name: "tool_call".into(),
-        arguments: r#"{"name":"todo_write","arguments":{"merge":false,"todos":[]}}"#.into(),
+        arguments: r#"{"name":"todo_write","arguments":{"todos":[]}}"#.into(),
     };
     let refused_even_with_stale_meta = protocol::ToolResultItem {
         tool_call_id: "c1".into(),

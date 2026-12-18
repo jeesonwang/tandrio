@@ -16,8 +16,9 @@ use tokio::sync::{mpsc, oneshot};
 use tools::{AgentSnapshot, AgentStatus};
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::question_ui::QuestionAsk;
 use crate::tui::skill_slash_entries;
-use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
+use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, QuestionCardSnapshot, SessionView};
 
 use super::overlay_build::session_operation_error;
 use super::restore::{plan_restore, RestoreApply, RestoreCapture};
@@ -1276,6 +1277,7 @@ pub(crate) fn apply_replaced_session_to_view(
 ) {
     view.set_queue(queue);
     view.set_permission_card(None);
+    view.set_question_card(None);
     view.set_subagents(&[]);
     view.set_running_tasks(&[]);
     view.bind_rail_tasks("", 0);
@@ -1395,6 +1397,79 @@ pub(crate) fn promote_permission_ask(rt: &mut SessionRuntime, view: &mut dyn Ses
         return;
     }
     view.set_permission_card(None);
+}
+
+fn show_question_ask(view: &mut dyn SessionView, ask: Option<&QuestionAsk>) {
+    match ask {
+        Some(ask) => {
+            let snapshot = QuestionCardSnapshot {
+                prompt_id: ask.prompt_id,
+                questions: ask.questions.clone(),
+            };
+            view.set_question_card(Some(&snapshot));
+        }
+        None => view.set_question_card(None),
+    }
+}
+
+pub(crate) fn queue_question_ask(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+    ask: QuestionAsk,
+) {
+    if ask.is_closed() {
+        return;
+    }
+    if rt.active_question.is_some() {
+        rt.queued_questions.push_back(ask);
+        return;
+    }
+    show_question_ask(view, Some(&ask));
+    rt.active_question = Some(ask);
+}
+
+pub(crate) fn promote_question_ask(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    rt.queued_questions.retain(|ask| !ask.is_closed());
+    while let Some(next) = rt.queued_questions.pop_front() {
+        if next.is_closed() {
+            continue;
+        }
+        show_question_ask(view, Some(&next));
+        rt.active_question = Some(next);
+        return;
+    }
+    view.set_question_card(None);
+}
+
+pub(crate) fn settle_idle_questions(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    let dropped_active = if rt
+        .active_question
+        .as_ref()
+        .is_some_and(QuestionAsk::is_closed)
+    {
+        rt.active_question.take();
+        true
+    } else {
+        false
+    };
+    rt.queued_questions.retain(|ask| !ask.is_closed());
+    if rt.active_question.is_some() {
+        return;
+    }
+    if !dropped_active && rt.queued_questions.is_empty() {
+        return;
+    }
+    promote_question_ask(rt, view);
+}
+
+pub(crate) fn cancel_all_question_asks(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    if let Some(ask) = rt.active_question.take() {
+        ask.cancel();
+    }
+    while let Some(ask) = rt.queued_questions.pop_front() {
+        ask.cancel();
+    }
+    view.set_question_card(None);
 }
 
 pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn SessionView) {

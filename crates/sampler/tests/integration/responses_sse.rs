@@ -448,7 +448,7 @@ async fn accumulates_tool_arguments_by_output_index() {
         ),
         (
             "response.function_call_arguments.delta",
-            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"target_file\":\"a.rs\"}"}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"file_path\":\"a.rs\"}"}"#,
         ),
         ("response.completed", r#"{"type":"response.completed"}"#),
     ]);
@@ -474,7 +474,7 @@ async fn accumulates_tool_arguments_by_output_index() {
             assert_eq!(response.tool_calls()[0].name, "read_file");
             assert_eq!(
                 response.tool_calls()[0].arguments,
-                r#"{"target_file":"a.rs"}"#
+                r#"{"file_path":"a.rs"}"#
             );
         }
         other => panic!("{other:?}"),
@@ -1079,7 +1079,7 @@ fn emits_tool_call_ready_on_output_item_done_before_response_completed() {
         "openai",
         "gpt-5",
     ));
-    let done_raw = r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"target_file\":\"a.rs\"}"}}"#;
+    let done_raw = r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"file_path\":\"a.rs\"}"}}"#;
     let done_val: serde_json::Value = serde_json::from_str(done_raw).unwrap();
     let deltas = acc
         .apply("response.output_item.done", &done_val, done_raw)
@@ -1089,7 +1089,7 @@ fn emits_tool_call_ready_on_output_item_done_before_response_completed() {
         sampler::Delta::ToolDone { index, call } => {
             assert_eq!(*index, 0);
             assert_eq!(call.name, "read_file");
-            assert_eq!(call.arguments, r#"{"target_file":"a.rs"}"#);
+            assert_eq!(call.arguments, r#"{"file_path":"a.rs"}"#);
         }
         other => panic!("expected ToolDone, got {other:?}"),
     }

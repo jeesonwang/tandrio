@@ -97,7 +97,7 @@ async fn public_history_crosses_both_protocols_with_typed_tools_plans_and_shared
         let factory=std::sync::Arc::new(acp::ShellSessionFactory::new(storage.clone()).with_sampler_factory(||{
             let mut response=protocol::ConversationResponse::assistant("firstsecond",vec![]);response.stop_reason=Some(protocol::StopReason::Stop);
             sampler::scripted_handle(vec![
-                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::ReasoningDelta{request_id:String::new(),text:"cross-thought".into()},sampler::SamplingEvent::Completed{request_id:String::new(),response:protocol::ConversationResponse::assistant("",vec![protocol::ToolCall{id:"repeated-provider-call".into(),name:"todo_write".into(),arguments:r#"{"merge":false,"todos":[{"id":"1","content":"Cross plan","status":"pending"}]}"#.into()}])}]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::ReasoningDelta{request_id:String::new(),text:"cross-thought".into()},sampler::SamplingEvent::Completed{request_id:String::new(),response:protocol::ConversationResponse::assistant("",vec![protocol::ToolCall{id:"repeated-provider-call".into(),name:"todo_write".into(),arguments:r#"{"todos":[{"id":"1","content":"Cross plan","status":"pending"}]}"#.into()}])}]),
                 sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::TextDelta{request_id:String::new(),text:"first".into()},sampler::SamplingEvent::TextDelta{request_id:String::new(),text:"second".into()},sampler::SamplingEvent::Completed{request_id:String::new(),response}])
             ]).0
         }));
@@ -458,7 +458,7 @@ async fn replay_retains_thought_tool_plan_without_sampling_or_permission() {
     let factory=std::sync::Arc::new(acp::ShellSessionFactory::new(acp::SessionStorageLayout{root:home.path().to_path_buf()}).with_sampler_factory(move ||{
         let mut final_response=protocol::ConversationResponse::assistant("done",vec![]);final_response.stop_reason=Some(protocol::StopReason::Stop);
         let (handle,probe)=sampler::scripted_handle(vec![
-            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::ReasoningDelta{request_id:String::new(),text:"public-thought".into()},sampler::SamplingEvent::Completed{request_id:String::new(),response:protocol::ConversationResponse::assistant("",vec![protocol::ToolCall{id:"todo-public".into(),name:"todo_write".into(),arguments:r#"{"merge":false,"todos":[{"id":"1","content":"Public plan","status":"pending"}]}"#.into()}])}]),
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::ReasoningDelta{request_id:String::new(),text:"public-thought".into()},sampler::SamplingEvent::Completed{request_id:String::new(),response:protocol::ConversationResponse::assistant("",vec![protocol::ToolCall{id:"todo-public".into(),name:"todo_write".into(),arguments:r#"{"todos":[{"id":"1","content":"Public plan","status":"pending"}]}"#.into()}])}]),
             sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::TextDelta{request_id:String::new(),text:"done".into()},sampler::SamplingEvent::Completed{request_id:String::new(),response:final_response}]),
         ]);captured.lock().unwrap().push(probe);handle
     }));
@@ -678,9 +678,43 @@ async fn missing_middle_assistant_precedes_retained_later_assistant() {
 async fn partial_multi_history(remove_third: bool, remove_second: bool) {
     let home = tempfile::tempdir().unwrap();
     let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let factory=std::sync::Arc::new(LegacyFactory{shell:acp::ShellSessionFactory::new(acp::SessionStorageLayout{root:home.path().into()}).with_sampler_factory(||{
-        let mut scripts=Vec::new();for index in 0..3{let calls=if index<2{vec![protocol::ToolCall{id:"same-provider-call".into(),name:"todo_write".into(),arguments:r#"{"merge":false,"todos":[{"id":"1","content":"same plan","status":"pending"}]}"#.into()}]}else{vec![]};let mut response=protocol::ConversationResponse::assistant("same",calls);if index==2{response.stop_reason=Some(protocol::StopReason::Stop);}scripts.push(sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::TextDelta{request_id:String::new(),text:"same".into()},sampler::SamplingEvent::Completed{request_id:String::new(),response}]));}sampler::scripted_handle(scripts).0
-    }),handles:handles.clone()});
+    let factory = std::sync::Arc::new(LegacyFactory {
+        shell: acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let mut scripts = Vec::new();
+            for index in 0..3 {
+                let calls = if index < 2 {
+                    vec![protocol::ToolCall {
+                        id: "same-provider-call".into(),
+                        name: "todo_write".into(),
+                        arguments:
+                            r#"{"todos":[{"id":"1","content":"same plan","status":"pending"}]}"#
+                                .into(),
+                    }]
+                } else {
+                    vec![]
+                };
+                let mut response = protocol::ConversationResponse::assistant("same", calls);
+                if index == 2 {
+                    response.stop_reason = Some(protocol::StopReason::Stop);
+                }
+                scripts.push(sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "same".into(),
+                    },
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response,
+                    },
+                ]));
+            }
+            sampler::scripted_handle(scripts).0
+        }),
+        handles: handles.clone(),
+    });
     let mut rig = AcpTestRig::start_with_factory(
         ProtocolFlavor::V2,
         acp::ServerLimits::default(),
@@ -896,7 +930,7 @@ async fn missing_final_body_keeps_public_thought_and_plan_predecessors_in_order(
                         let calls = if multiple && index == 0 {
                             vec![protocol::ToolCall {
                                 id: "same-call".into(), name: "todo_write".into(),
-                                arguments: r#"{"merge":false,"todos":[{"id":"1","content":"public predecessor plan","status":"pending"}]}"#.into(),
+                                arguments: r#"{"todos":[{"id":"1","content":"public predecessor plan","status":"pending"}]}"#.into(),
                             }]
                         } else { vec![] };
                         let mut response = protocol::ConversationResponse::assistant("same", calls);
@@ -1982,26 +2016,43 @@ async fn idle_native_tool_barrier_waits_for_real_write_then_continues() {
     let home = tempfile::tempdir().unwrap();
     let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let factory = std::sync::Arc::new(LegacyFactory {
-        shell: acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: home.path().into() })
-            .with_sampler_factory(|| {
-                let call = protocol::ToolCall {
-                    id: "idle-barrier-call".into(), name: "todo_write".into(),
-                    arguments: r#"{"merge":false,"todos":[{"id":"1","content":"idle plan","status":"pending"}]}"#.into(),
-                };
-                let first = protocol::ConversationResponse::assistant("before tool", vec![call]);
-                let mut second = protocol::ConversationResponse::assistant("after tool", vec![]);
-                second.stop_reason = Some(protocol::StopReason::Stop);
-                sampler::scripted_handle(vec![
-                    sampler::ScriptedResponse::Events(vec![
-                        sampler::SamplingEvent::TextDelta { request_id: String::new(), text: "before tool".into() },
-                        sampler::SamplingEvent::Completed { request_id: String::new(), response: first },
-                    ]),
-                    sampler::ScriptedResponse::Events(vec![
-                        sampler::SamplingEvent::TextDelta { request_id: String::new(), text: "after tool".into() },
-                        sampler::SamplingEvent::Completed { request_id: String::new(), response: second },
-                    ]),
-                ]).0
-            }),
+        shell: acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let call = protocol::ToolCall {
+                id: "idle-barrier-call".into(),
+                name: "todo_write".into(),
+                arguments: r#"{"todos":[{"id":"1","content":"idle plan","status":"pending"}]}"#
+                    .into(),
+            };
+            let first = protocol::ConversationResponse::assistant("before tool", vec![call]);
+            let mut second = protocol::ConversationResponse::assistant("after tool", vec![]);
+            second.stop_reason = Some(protocol::StopReason::Stop);
+            sampler::scripted_handle(vec![
+                sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "before tool".into(),
+                    },
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: first,
+                    },
+                ]),
+                sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "after tool".into(),
+                    },
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: second,
+                    },
+                ]),
+            ])
+            .0
+        }),
         handles: handles.clone(),
     });
     let writer = std::sync::Arc::new(common::write_gate::FinalGate {
@@ -3323,7 +3374,7 @@ async fn native_history_replay_unwraps_bridged_write_file_and_keeps_unclassified
                 name: "tool_call".into(),
                 arguments: json!({
                     "name": "write_file",
-                    "arguments": {"path": "foo.txt", "content": "hello\n"}
+                    "arguments": {"file_path": "foo.txt", "content": "hello\n"}
                 })
                 .to_string(),
             }],
@@ -3382,7 +3433,7 @@ async fn native_history_replay_unwraps_bridged_write_file_and_keeps_unclassified
         .expect("replayed pending tool update");
     assert_eq!(tc["name"], "write_file", "{tc}");
     assert_eq!(tc["kind"], "edit", "{tc}");
-    assert_eq!(tc["rawInput"]["path"], "foo.txt", "{tc}");
+    assert_eq!(tc["rawInput"]["file_path"], "foo.txt", "{tc}");
     let upd = updates
         .iter()
         .find(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed")

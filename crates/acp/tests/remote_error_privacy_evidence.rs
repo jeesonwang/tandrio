@@ -165,9 +165,12 @@ fn route() -> RouteSnapshot {
 
 fn scripts(case: Case) -> Vec<ScriptedResponse> {
     let (name, args) = if case.write() {
-        ("write_file", json!({"path":FILE,"content":PUBLIC_AFTER}))
+        (
+            "write_file",
+            json!({"file_path":FILE,"content":PUBLIC_AFTER}),
+        )
     } else {
-        ("read_file", json!({"target_file":FILE}))
+        ("read_file", json!({"file_path":FILE}))
     };
     let call = ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
@@ -201,7 +204,7 @@ fn scripts(case: Case) -> Vec<ScriptedResponse> {
                 vec![ToolCall {
                     id: "privacy-baseline".into(),
                     name: "read_file".into(),
-                    arguments: json!({"target_file":FILE}).to_string(),
+                    arguments: json!({"file_path":FILE}).to_string(),
                 }],
             ),
         }]));

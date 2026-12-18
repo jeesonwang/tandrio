@@ -34,12 +34,13 @@ use super::runtime::{
 };
 use super::runtime::{RewindOperation, RewindUpdate};
 use super::session_ops::{
-    apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
-    current_agent_should_drop_permissions, delete_pending, derive_auto_fork_title,
-    dismiss_delete_overlay, drop_agent_permission_asks_for_session, finish_session_loop,
-    format_retained_worktree_error, handle_exit_with_warnings, host_session_factory,
-    install_prepared_session, maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
-    queue_permission_ask, remember_exit_after_cancel, settle_idle_permissions,
+    apply_after_cancel, apply_restore_rows, cancel_all_question_asks, cancellable_busy,
+    clear_replace_ui, current_agent_should_drop_permissions, delete_pending,
+    derive_auto_fork_title, dismiss_delete_overlay, drop_agent_permission_asks_for_session,
+    finish_session_loop, format_retained_worktree_error, handle_exit_with_warnings,
+    host_session_factory, install_prepared_session, maybe_enter_creating_from_cancel,
+    maybe_enter_creating_from_waiting, queue_permission_ask, queue_question_ask,
+    remember_exit_after_cancel, settle_idle_permissions, settle_idle_questions,
     shutdown_exit_with_warnings, take_turn_ended_restore, PostReplaceAction, SessionFactory,
     SessionReplacePhase, TurnEndedRestore,
 };
@@ -196,8 +197,6 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     .await
 }
 
-const LEGACY_KEY_IDLE_UNLOCK: Duration = Duration::from_millis(750);
-
 #[derive(Clone, Copy)]
 struct BoundPermissionKey {
     prompt_id: uuid::Uuid,
@@ -308,7 +307,7 @@ impl TerminalEventCapture {
                             }
                             Some(entry) => {
                                 if now.saturating_duration_since(entry.last_seen)
-                                    >= LEGACY_KEY_IDLE_UNLOCK
+                                    >= crate::ui::LEGACY_KEY_IDLE_UNLOCK
                                 {
                                     entry.prompt_id = current;
                                     entry.last_seen = now;
@@ -607,9 +606,67 @@ async fn prompt_workspace_root(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     handle: SessionHandle,
+    events: SessionEventReceiver,
+    permission: Arc<InteractivePermission>,
+    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+    term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
+    first_prompt: Option<String>,
+    sampler: SamplerConfig,
+    branch: Option<String>,
+    factory: SessionFactory,
+    config_path: Option<PathBuf>,
+    follow_up: FollowUpBehavior,
+    skill_user_dir: Option<PathBuf>,
+    skill_home: Option<PathBuf>,
+    live_auto_compact_threshold: Arc<AtomicU8>,
+    theme: ThemePreference,
+    run_edit: RunEditCards,
+    show_timestamps: ShowTimestamps,
+    route_memory: RouteMemory,
+    provider_catalog: Option<ProviderCatalog>,
+    endpoint_override_notice: Option<&'static str>,
+    worktree: WorktreeConfig,
+    startup_notices: Vec<String>,
+    view: &mut V,
+) -> i32 {
+    run_session_loop_with_question_rx(
+        handle,
+        events,
+        permission,
+        asks_rx,
+        None,
+        input_rx,
+        term_rx,
+        first_prompt,
+        sampler,
+        branch,
+        factory,
+        config_path,
+        follow_up,
+        skill_user_dir,
+        skill_home,
+        live_auto_compact_threshold,
+        theme,
+        run_edit,
+        show_timestamps,
+        route_memory,
+        provider_catalog,
+        endpoint_override_notice,
+        worktree,
+        startup_notices,
+        view,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalEvents>(
+    handle: SessionHandle,
     mut events: SessionEventReceiver,
     permission: Arc<InteractivePermission>,
     mut asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
+    mut question_rx: Option<mpsc::UnboundedReceiver<crate::question_ui::QuestionAsk>>,
     mut input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
     mut term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
     first_prompt: Option<String>,
@@ -654,6 +711,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         queue: PromptQueueView::default(),
         active_ask: None,
         queued_asks: std::collections::VecDeque::new(),
+        active_question: None,
+        queued_questions: std::collections::VecDeque::new(),
         guidance_editing_prompt: None,
         cancel_wait: None,
         compact_rx: None,
@@ -811,6 +870,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         rt.flush_due_task_completions(view);
         rt.sync_resume_overlay_open(view);
         settle_idle_permissions(&mut rt, view);
+        settle_idle_questions(&mut rt, view);
         rt.publish_presented_permission(view);
         if view.take_rail_task_refresh_request() {
             rail_tasks.invalidate();
@@ -841,6 +901,22 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 if !ask.reply.is_closed() {
                     dismiss_delete_overlay(&mut rt.pending_delete, view);
                     queue_permission_ask(&mut rt, view, ask);
+                }
+            },
+            q_ask = async {
+                match question_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if question_rx.is_some() => match q_ask {
+                Some(ask) => {
+                    if !ask.is_closed() {
+                        dismiss_delete_overlay(&mut rt.pending_delete, view);
+                        queue_question_ask(&mut rt, view, ask);
+                    }
+                }
+                None => {
+                    question_rx = None;
                 }
             },
             event = events.recv(), if rt.delete_rx.is_none() => match event {
@@ -1422,6 +1498,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             branch.as_deref(),
                         )
                         .await;
+                        cancel_all_question_asks(&mut rt, view);
+                        if let Some(rx) = question_rx.as_mut() {
+                            while rx.try_recv().is_ok() {}
+                        }
                         rail_tasks.bind_view(&rt.handle, view);
                         if let Some(warning) = abandon_warning {
                             session_operation_error(view, &warning);

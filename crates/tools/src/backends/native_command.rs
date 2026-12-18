@@ -19,7 +19,7 @@ use crate::ShellEnvironmentEvidence;
 use super::command::{
     command_model_text, ensure_command_sandbox, ByteSpan, ByteStream, CommandBackend,
     CommandCompletion, CommandExit, CommandHandle, CommandOutput, CommandSpec, OutputCursor,
-    OutputView,
+    OutputView, RawLogSink,
 };
 use super::{BackendError, BackendResult};
 
@@ -257,6 +257,7 @@ impl NativeCommandBackend {
         let sinks = StreamSinks {
             text: spec.stream,
             bytes: spec.byte_stream,
+            raw_log_sink: spec.raw_log_sink,
             observer: spec.output_observer,
             cancel: cancel.clone(),
             stop: shared.kill.clone(),
@@ -651,6 +652,7 @@ fn publish_live(shared: &Shared) {
 struct StreamSinks {
     text: Option<Arc<dyn Fn(String) + Send + Sync>>,
     bytes: Option<ByteStream>,
+    raw_log_sink: Option<RawLogSink>,
     observer: Option<Arc<dyn crate::tool::ToolOutputObserver>>,
     cancel: CancellationToken,
     stop: CancellationToken,
@@ -747,6 +749,9 @@ async fn read_pipe_inner(
                         shared.stdout.lock().expect("stdout")
                     };
                     acc.push(&buf[..n]);
+                }
+                if let Some(sink) = &sinks.raw_log_sink {
+                    sink(&buf[..n]);
                 }
                 publish_live(&shared);
                 if let Err(reason) = push_stream(&mut pending, &buf[..n], &sinks).await {

@@ -22,7 +22,10 @@ use super::activity_header::ActivityHeader;
 use super::markdown::parse_markdown_lines;
 use super::text_selection::{SelectableLine, SelectionJoiner};
 use super::tool_display::{render_tool_body, RenderToolContext, ToolLogicalLine};
-use super::transcript::{sanitize_user_visible, status_is_terminal, subagent_task_name};
+use super::transcript::{
+    sanitize_user_visible, status_is_terminal, subagent_action_for, subagent_task_name,
+    SubagentToolKind,
+};
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::TranscriptModel;
 use super::{
@@ -585,6 +588,21 @@ pub(crate) fn render_entry_painted_with_timestamps(
             painted_subagent_row(snapshot, width, chrono::Local::now())
         }
         TranscriptEntry::SubagentWait { phase, .. } => painted_subagent_wait(*phase, width),
+        TranscriptEntry::SubagentFailure {
+            kind,
+            task_name,
+            reason,
+            detail,
+            collapsed,
+            ..
+        } => painted_subagent_failure(
+            *kind,
+            task_name.as_deref(),
+            reason,
+            detail,
+            *collapsed,
+            width,
+        ),
         TranscriptEntry::SubagentSlot { .. } => Vec::new(),
     };
     normalize_entry_selection_joiners(&mut lines);
@@ -825,12 +843,22 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
         | TranscriptEntry::Tool { .. }
         | TranscriptEntry::AgentMessage { .. }
         | TranscriptEntry::SubagentRow { .. }
-        | TranscriptEntry::SubagentWait { .. } => Some(InteractionTarget::Member(entry.id())),
+        | TranscriptEntry::SubagentWait { .. }
+        | TranscriptEntry::SubagentFailure { .. } => Some(InteractionTarget::Member(entry.id())),
         _ => None,
     };
     let header = match entry {
         TranscriptEntry::SubagentRow { status, .. } => Some(subagent_row_header(*status)),
         TranscriptEntry::SubagentWait { phase, .. } => Some(subagent_wait_header(*phase)),
+        TranscriptEntry::SubagentFailure {
+            detail, collapsed, ..
+        } => Some(HeaderPresentation {
+            expanded: !detail.is_empty() && !*collapsed,
+            group: false,
+            status_diamond: true,
+            pulse_diamond: false,
+            keep_expanded_bright: true,
+        }),
         TranscriptEntry::Tool {
             name, collapsed, ..
         } => Some(HeaderPresentation {
@@ -883,7 +911,8 @@ fn is_card_header_line(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
         TranscriptEntry::Tool { .. }
         | TranscriptEntry::AgentMessage { .. }
         | TranscriptEntry::SubagentRow { .. }
-        | TranscriptEntry::SubagentWait { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
+        | TranscriptEntry::SubagentWait { .. }
+        | TranscriptEntry::SubagentFailure { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
         TranscriptEntry::Thought { .. } => {
             matches!(line.anchor, AnchorPoint::Header)
                 && !line
@@ -1097,7 +1126,7 @@ fn tool_header_spans(
         let mut spans = vec![
             md_role("◈", SpanRole::AgentIndicator),
             md_plain(" "),
-            verb_span(name),
+            bold_header_span("Agent"),
             md_role(" failed", SpanRole::ToolFailed),
         ];
         if !header.is_empty() {
@@ -1118,12 +1147,12 @@ fn tool_header_spans(
                 .saturating_add(2)
                 .saturating_add(suffix_cols),
         );
-        header = compact_search_summary(&header, summary_budget);
+        header = compact_search_summary(&header, summary_budget, status == ToolStatus::Failed);
     }
     let mut spans = vec![indicator_span(), md_plain(" "), verb_span(name)];
     if !header.is_empty() {
         spans.push(md_plain("  "));
-        spans.extend(header_detail_spans(name, &header));
+        spans.extend(header_detail_spans(name, &header, status));
     }
     if let Some(suffix) = suffix {
         spans.push(suffix);
@@ -1131,10 +1160,10 @@ fn tool_header_spans(
     spans
 }
 
-fn header_detail_spans(name: &str, header: &str) -> Vec<MdSpan> {
+fn header_detail_spans(name: &str, header: &str, status: ToolStatus) -> Vec<MdSpan> {
     match name {
         "read_file" | "list_dir" | "write_file" => split_path_and_detail(header),
-        "grep" => split_search_summary(header),
+        "grep" => split_search_summary(header, status == ToolStatus::Failed),
         _ => vec![md_plain(header)],
     }
 }
@@ -1152,8 +1181,8 @@ fn split_path_and_detail(header: &str) -> Vec<MdSpan> {
     }
 }
 
-fn split_search_summary(header: &str) -> Vec<MdSpan> {
-    let (body, result_suffix) = split_match_suffix(header);
+fn split_search_summary(header: &str, failed: bool) -> Vec<MdSpan> {
+    let (body, result_suffix) = split_search_suffix(header, failed);
     let mut spans = Vec::new();
     if let Some((pattern, location)) = body.rsplit_once(" in ") {
         spans.push(md_role(pattern, SpanRole::ToolString));
@@ -1313,6 +1342,24 @@ fn painted_agent_message(
     lines
 }
 
+const MIN_TASK_COLS: usize = 6;
+const AGENT_TITLE_OVERHEAD: usize = "Agent \"\"".len();
+
+fn subagent_title(task: &str, width: usize) -> String {
+    let task_cols = display_cols(task);
+    let name_cols = width.saturating_sub(AGENT_TITLE_OVERHEAD);
+    if name_cols >= task_cols.min(MIN_TASK_COLS) {
+        return format!(r#"Agent "{}""#, truncate_middle(task, name_cols));
+    }
+    // On very narrow terminals, common prefixes like "reviewer-" are
+    // less useful than the suffix that distinguishes the tasks.
+    if task_cols <= width || width <= 1 {
+        take_suffix_cols(task, width).to_string()
+    } else {
+        format!("…{}", take_suffix_cols(task, width - 1))
+    }
+}
+
 pub(super) fn painted_subagent_row(
     entry: &TranscriptEntry,
     width: usize,
@@ -1349,17 +1396,18 @@ pub(super) fn painted_subagent_row(
     let time = duration
         .map(|value| format!(" · {}", format_worked(value)))
         .unwrap_or_default();
-    let budget = width.saturating_sub(display_cols(r#"◈ Agent "" "#) + display_cols(state));
-    let time = if budget >= display_cols(&time) + display_cols(title).min(10) {
+    let budget = width.saturating_sub(display_cols(icon) + 2 + display_cols(state));
+    let time = if budget >= AGENT_TITLE_OVERHEAD + display_cols(&time) + display_cols(title).min(10)
+    {
         &time[..]
     } else {
         ""
     };
-    let available = budget.saturating_sub(display_cols(time));
-    let label = if available == 0 {
+    let title = subagent_title(title, budget.saturating_sub(display_cols(time)));
+    let label = if title.is_empty() {
         state.to_string()
     } else {
-        format!(r#"Agent "{}" {state}"#, truncate_middle(title, available))
+        format!("{title} {state}")
     };
     let mut remaining = width.saturating_sub(2 + display_cols(&label) + display_cols(time));
     let mut spans = vec![
@@ -1374,9 +1422,11 @@ pub(super) fn painted_subagent_row(
         let delivery = subagent_delivery_text(*status, *follow_up)
             .map(|mode| format!("  · {mode}"))
             .unwrap_or_default();
-        if let Some(activity) =
-            subagent_activity_text(activity_name.as_deref(), activity_summary.as_deref())
-        {
+        if let Some(activity) = subagent_activity_text(
+            Some(agent_id),
+            activity_name.as_deref(),
+            activity_summary.as_deref(),
+        ) {
             let text = truncate_ellipsis(
                 &activity,
                 remaining
@@ -1415,9 +1465,90 @@ fn painted_subagent_wait(phase: SubagentWaitPhase, width: usize) -> Vec<PaintedL
     )
 }
 
-fn subagent_activity_text(name: Option<&str>, summary: Option<&str>) -> Option<String> {
+fn painted_subagent_failure(
+    kind: SubagentToolKind,
+    task_name: Option<&str>,
+    reason: &str,
+    detail: &str,
+    collapsed: bool,
+    width: usize,
+) -> Vec<PaintedLine> {
+    let budget = width.saturating_sub(display_cols("◈ ") + display_cols(" failed"));
+    let separator = display_cols(" · ");
+    let reason_cols = display_cols(reason);
+    let min_preview = separator + reason_cols.min(6);
+    let head_label = match (task_name, kind) {
+        (Some(task), _) => {
+            // Reserve a readable preview without sacrificing the task suffix.
+            let spare = budget.saturating_sub(display_cols(task).min(MIN_TASK_COLS));
+            let preview = if !reason.is_empty() && spare >= min_preview {
+                spare.min(separator + reason_cols.min(12))
+            } else {
+                0
+            };
+            subagent_title(task, budget - preview)
+        }
+        (None, SubagentToolKind::Wait) => {
+            if budget >= display_cols("Agent wait") {
+                "Agent wait".to_string()
+            } else if budget >= display_cols("Agent") {
+                "Agent".to_string()
+            } else {
+                String::new()
+            }
+        }
+        (None, _) => {
+            if budget >= display_cols("Agent") {
+                "Agent".to_string()
+            } else {
+                String::new()
+            }
+        }
+    };
+    let mut spans = vec![md_role("◈", SpanRole::AgentIndicator)];
+    if !head_label.is_empty() {
+        spans.push(md_plain(" "));
+        spans.push(md_role(&head_label, SpanRole::AgentLabel));
+        spans.push(md_role(" failed", SpanRole::ToolFailed));
+    } else {
+        spans.push(md_role(" failed", SpanRole::ToolFailed));
+    }
+    let remaining = budget.saturating_sub(display_cols(&head_label));
+    if !reason.is_empty() && remaining >= min_preview {
+        let short = truncate_ellipsis(reason, remaining - separator);
+        if !short.is_empty() {
+            spans.push(md_role(format!(" · {short}"), SpanRole::ToolAuxiliary));
+        }
+    }
+    let mut lines = painted_single_header(spans, ToolStatus::Failed, width);
+    if !collapsed && !detail.is_empty() {
+        let frame = tool_frame(ToolStatus::Failed, BODY_RAIL_INDENT);
+        let body_width = width.saturating_sub(frame.cols()).max(1);
+        let mut rows = wrap_plain(
+            detail,
+            body_width,
+            dim_style(),
+            LineStyle::Plain,
+            Some(0),
+            true,
+        );
+        apply_frame_to_lines(&mut rows, frame);
+        lines.push(tool_output_spacer(tool_frame(ToolStatus::Failed, 0)));
+        lines.extend(rows);
+    }
+    lines
+}
+
+pub(super) fn subagent_activity_text(
+    owner: Option<&str>,
+    name: Option<&str>,
+    summary: Option<&str>,
+) -> Option<String> {
     let name = name.filter(|name| !name.is_empty())?;
-    let summary = summary.map(first_summary_line)?;
+    if let Some(action) = subagent_action_for(owner, name, summary.unwrap_or_default()) {
+        return Some(action);
+    }
+    let summary = sanitize_user_visible(first_summary_line(summary?));
     if summary.is_empty() {
         Some(tool_label(name).to_string())
     } else {
@@ -1579,11 +1710,11 @@ fn infer_anchor(style: LineStyle, spans: &[PaintedSpan]) -> AnchorPoint {
     }
 }
 
-fn compact_search_summary(summary: &str, max_cols: usize) -> String {
+fn compact_search_summary(summary: &str, max_cols: usize, failed: bool) -> String {
     if display_cols(summary) <= max_cols {
         return summary.to_string();
     }
-    let (body, result_suffix) = split_match_suffix(summary);
+    let (body, result_suffix) = split_search_suffix(summary, failed);
     let result_width = display_cols(result_suffix);
     if let Some((pattern, location)) = body.rsplit_once(" in ") {
         let separator = " in ";
@@ -1643,6 +1774,22 @@ fn split_match_suffix(summary: &str) -> (&str, &str) {
     }
 }
 
+fn split_search_suffix(summary: &str, failed: bool) -> (&str, &str) {
+    let (body, matched) = split_match_suffix(summary);
+    if !matched.is_empty() || !failed || !summary.ends_with(')') {
+        return (body, matched);
+    }
+    let Some(index) = summary.rfind(" (") else {
+        return (summary, "");
+    };
+    let prefix = &summary[..index];
+    if prefix.ends_with('"') || prefix.contains(" in ") || !prefix.starts_with('"') {
+        (prefix, &summary[index..])
+    } else {
+        (summary, "")
+    }
+}
+
 fn read_header(
     summary: &str,
     display: Option<&ToolDisplayData>,
@@ -1690,13 +1837,14 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
         "todo_write" => "Todos",
+        "load_skill" => "Skill",
         "tool_search" => "Tool Search",
         "tool_call" => "Tool Call",
-        "spawn_agent" => "Spawn",
-        "send_agent_message" => "Message",
+        "spawn_agent" => "Agent",
+        "send_agent_message" => "Agent",
         "wait_agent" => "Wait",
-        "interrupt_agent" => "Interrupt",
-        "list_agents" => "List agents",
+        "interrupt_agent" => "Agent",
+        "list_agents" => "Agent",
         _ => name,
     }
 }
@@ -6339,12 +6487,12 @@ diff --git a/script.sql b/script.sql
             ),
             (
                 "write_file",
-                serde_json::json!({"path":"a.rs", "content":"proposed content"}),
+                serde_json::json!({"file_path":"a.rs", "content":"proposed content"}),
                 "failed to write a.rs: denied",
             ),
             (
                 "list_dir",
-                serde_json::json!({"target_directory":"missing"}),
+                serde_json::json!({"file_path":"missing"}),
                 "not a directory: missing",
             ),
             (
@@ -6591,5 +6739,165 @@ diff --git a/script.sql b/script.sql
     #[test]
     fn tool_label_todo_write_is_todos() {
         assert_eq!(tool_label("todo_write"), "Todos");
+    }
+
+    #[test]
+    fn failed_read_and_list_cards_render_path_reason_and_expanded_body() {
+        let mut t = TranscriptModel::default();
+        let now = chrono::Local::now();
+        let tick = std::time::Instant::now();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "r1".into(),
+                name: "read_file".into(),
+                summary: "src/missing.rs".into(),
+                display: None,
+            },
+            now,
+            tick,
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "r1".into(),
+                name: "read_file".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "src/missing.rs (No such file or directory)".into(),
+                preview: "failed to read src/missing.rs: No such file or directory (os error 2)"
+                    .into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now,
+            tick,
+        );
+        let read_id = t.entries()[0].id();
+        let collapsed_read: String = render_entry_painted(&t.entries()[0], 80)
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            collapsed_read.contains("Read  missing.rs (No such file or directory) failed"),
+            "{collapsed_read}"
+        );
+        assert!(
+            !collapsed_read.contains("read_file failed"),
+            "{collapsed_read}"
+        );
+        assert!(
+            !collapsed_read.contains("failed failed"),
+            "{collapsed_read}"
+        );
+
+        t.set_collapsed(read_id, false);
+        let expanded_read: String = render_entry_painted(&t.entries()[0], 80)
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            expanded_read.contains("Read  src/missing.rs (No such file or directory) failed"),
+            "{expanded_read}"
+        );
+        assert!(
+            expanded_read.contains("failed to read src/missing.rs: No such file or directory"),
+            "{expanded_read}"
+        );
+
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "l1".into(),
+                name: "list_dir".into(),
+                summary: "src/nope".into(),
+                display: None,
+            },
+            now,
+            tick,
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "l1".into(),
+                name: "list_dir".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "src/nope (not a directory)".into(),
+                preview: "not a directory: src/nope".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now,
+            tick,
+        );
+        let collapsed_list: String = render_entry_painted(&t.entries()[1], 80)
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            collapsed_list.contains("List  src/nope (not a directory) failed"),
+            "{collapsed_list}"
+        );
+        assert!(
+            !collapsed_list.contains("list_dir failed"),
+            "{collapsed_list}"
+        );
+    }
+
+    #[test]
+    fn load_skill_label_and_failed_search_header_rendering() {
+        assert_eq!(tool_label("load_skill"), "Skill");
+
+        let mut t = TranscriptModel::default();
+        let now = chrono::Local::now();
+        let tick = std::time::Instant::now();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "g1".into(),
+                name: "grep".into(),
+                summary: r#""foo (bar)" in src"#.into(),
+                display: None,
+            },
+            now,
+            tick,
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "g1".into(),
+                name: "grep".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "path not found".into(),
+                preview: "path not found: src".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now,
+            tick,
+        );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let text = painted
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(r#"Search  "foo (bar)" in src (path not found) failed"#),
+            "{text}"
+        );
+        assert!(!text.contains("grep failed"), "{text}");
+        assert!(
+            painted[0].spans.iter().any(|span| {
+                span.text == " (path not found)" && span.style.role == SpanRole::ToolAuxiliary
+            }),
+            "{:?}",
+            painted[0].spans
+        );
+
+        let spans_no_suffix =
+            tool_header_spans("grep", r#""foo (bar)""#, ToolStatus::Failed, 80, true);
+        assert!(spans_no_suffix.iter().any(|span| {
+            span.text == r#""foo (bar)""# && span.style.role == SpanRole::ToolString
+        }));
     }
 }

@@ -654,8 +654,14 @@ async fn review_cursor_from_another_connection_is_rejected() {
                             id: "ask-url".into(),
                             name: "ask_user".into(),
                             arguments: serde_json::json!({
-                                "question": "Sign in",
-                                "schema": {"type":"object","properties":{"apiKey":{"type":"string"}},"required":["apiKey"]}
+                                "questions": [{
+                                    "header": "API key",
+                                    "question": "Please enter your API key to sign in.",
+                                    "options": [
+                                        {"label": "Enter", "description": "Provide credential"},
+                                        {"label": "Skip", "description": "Cancel sign-in"}
+                                    ]
+                                }]
                             })
                             .to_string(),
                         }],

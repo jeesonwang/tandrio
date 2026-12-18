@@ -376,7 +376,7 @@ async fn accumulates_tool_use_arguments() {
         ),
         (
             "content_block_delta",
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"target_file\":\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a.rs\"}"}}"#,
         ),
         ("message_stop", r#"{"type":"message_stop"}"#),
     ]);
@@ -403,7 +403,7 @@ async fn accumulates_tool_use_arguments() {
             assert_eq!(response.tool_calls()[0].name, "read_file");
             assert_eq!(
                 response.tool_calls()[0].arguments,
-                r#"{"target_file":"a.rs"}"#
+                r#"{"file_path":"a.rs"}"#
             );
         }
         other => panic!("{other:?}"),
@@ -485,7 +485,7 @@ async fn mixed_text_and_tool_blocks_do_not_pad_placeholder_tools() {
         ),
         (
             "content_block_delta",
-            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"target_file\":\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a.rs\"}"}}"#,
         ),
         ("message_stop", r#"{"type":"message_stop"}"#),
     ]);
@@ -513,7 +513,7 @@ async fn mixed_text_and_tool_blocks_do_not_pad_placeholder_tools() {
             assert_eq!(response.tool_calls()[0].name, "read_file");
             assert_eq!(
                 response.tool_calls()[0].arguments,
-                r#"{"target_file":"a.rs"}"#
+                r#"{"file_path":"a.rs"}"#
             );
             assert!(response
                 .tool_calls()
@@ -926,7 +926,7 @@ fn emits_tool_done_on_content_block_stop_before_message_stop() {
     ).unwrap();
     acc.apply(
         "content_block_delta",
-        &serde_json::json!({"index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"target_directory\":\".\"}"}}),
+        &serde_json::json!({"index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"file_path\":\".\"}"}}),
     ).unwrap();
     let deltas = acc
         .apply("content_block_stop", &serde_json::json!({"index": 0}))
@@ -937,7 +937,7 @@ fn emits_tool_done_on_content_block_stop_before_message_stop() {
             assert_eq!(*index, 0);
             assert_eq!(call.id, "tu_1");
             assert_eq!(call.name, "list_dir");
-            assert_eq!(call.arguments, r#"{"target_directory":"."}"#);
+            assert_eq!(call.arguments, r#"{"file_path":"."}"#);
         }
         other => panic!("expected ToolDone, got {other:?}"),
     }

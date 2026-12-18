@@ -513,7 +513,7 @@ fn read_started(
     allow_canonicalize: bool,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
-    let raw = args.get("target_file")?.as_str()?;
+    let raw = args.get("file_path")?.as_str()?;
     let path = clamp_display_text(
         &format_started_path(cwd, session_home, allow_canonicalize, raw),
         MAX_DISPLAY_BYTES,
@@ -538,7 +538,7 @@ fn list_started(
     allow_canonicalize: bool,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
-    let raw = args.get("target_directory")?.as_str()?;
+    let raw = args.get("file_path")?.as_str()?;
     Some(ToolDisplayData::List(ListDisplay {
         root: clamp_display_text(
             &format_started_path(cwd, session_home, allow_canonicalize, raw),
@@ -579,7 +579,7 @@ fn write_started(
     allow_canonicalize: bool,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
-    let raw = args.get("path")?.as_str()?;
+    let raw = args.get("file_path")?.as_str()?;
     let path = clamp_display_text(
         &format_started_path(cwd, session_home, allow_canonicalize, raw),
         MAX_DISPLAY_BYTES,

@@ -18,7 +18,7 @@ use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const LIST_AGENTS_MAX_MESSAGE_BYTES: usize = 32 * 1024;
 pub const LIST_AGENTS_MAX_RESPONSE_BYTES: usize = 64 * 1024;
-pub const LIST_AGENTS_TRUNCATION_PREFIX: &str = "[已截断，仅保留最后 32 KiB]";
+pub const LIST_AGENTS_TRUNCATION_PREFIX: &str = "[truncated, keeping last 32 KiB]";
 
 /// Bounds a single ended turn's last assistant message for `list_agents` to at most
 /// `LIST_AGENTS_MAX_MESSAGE_BYTES` (32 KiB) of UTF-8 bytes, keeping the trailing portion
@@ -154,9 +154,12 @@ pub enum SubagentError {
     Cancelled,
     #[error("subagents are shutting down")]
     ShuttingDown,
-    /// Stored for callers. Display and model text omit the raw string so a
-    /// persistence failure cannot echo credentials.
-    #[error("subagent persistence failed")]
+    /// Persistence failure with diagnostic detail (validation rule, I/O error,
+    /// and affected local path). Surfaced to logs, model tool results, and TUI.
+    #[error(
+        "subagent persistence failed: {}",
+        crate::classifier_input::redact_sensitive_text(.0.trim())
+    )]
     Persistence(String),
     /// Stored for callers. Display and model text omit the raw string so a
     /// runtime failure cannot echo credentials.
@@ -195,6 +198,10 @@ fn invalid_arguments(message: &str) -> ToolRunResult {
 }
 
 fn tool_error(err: SubagentError) -> ToolRunResult {
+    tool_error_for("subagent", err)
+}
+
+fn tool_error_for(tool: &str, err: SubagentError) -> ToolRunResult {
     let (category, message) = match &err {
         SubagentError::InvalidArguments(detail) => ("invalid_arguments", detail.clone()),
         SubagentError::NotFound => (
@@ -236,10 +243,21 @@ fn tool_error(err: SubagentError) -> ToolRunResult {
         SubagentError::ShuttingDown => {
             ("shutting_down", "Subagents are shutting down.".to_string())
         }
-        SubagentError::Persistence(_) => (
-            "persistence",
-            "Subagent state could not be saved.".to_string(),
-        ),
+        SubagentError::Persistence(detail) => {
+            let trimmed = crate::classifier_input::redact_sensitive_text(detail.trim());
+            let message = if trimmed.is_empty() {
+                "Subagent state could not be saved.".to_string()
+            } else {
+                format!("Subagent state could not be saved: {trimmed}")
+            };
+            tracing::warn!(
+                tool,
+                category = "persistence",
+                reason = trimmed.as_str(),
+                "{message}"
+            );
+            ("persistence", message)
+        }
         SubagentError::Runtime(_) => ("runtime", "The subagent runtime failed.".to_string()),
     };
     let text = error_json(category, &message);
@@ -759,27 +777,25 @@ pub trait AgentControl: Send + Sync {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnAgentArgs {
-    #[schemars(
-        description = "Lowercase task name under the caller, e.g. reviewer-tests or reviewer_tests. Use [a-z0-9_]+(-[a-z0-9_]+)*. Avoid 'root' and agent IDs."
-    )]
+    #[schemars(description = "Use [a-z0-9_]+(-[a-z0-9_]+)*, excluding 'root' and agent IDs.")]
     pub task_name: String,
-    #[schemars(
-        description = "Initial task text. Must be non-blank and at most 64 KiB of UTF-8 bytes. Spaces and newlines are preserved."
-    )]
+    #[schemars(description = "Non-blank task instructions, at most 64 KiB of UTF-8.")]
     pub message: String,
     #[serde(default)]
-    #[schemars(description = "Optional agent role name from the available role catalog.")]
+    #[schemars(description = "Role from the current catalog.")]
     pub agent_type: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional context fork mode: 'all' (default, inherit parent prefix up to this call) or 'none' (fresh context)."
+        description = "Omit for role defaults. 'none' starts fresh. 'all' shares history and forbids model."
     )]
     pub fork_turns: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional model override token.")]
+    #[schemars(skip)]
     pub model: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional reasoning effort override.")]
+    #[schemars(
+        description = "Optional reasoning effort override; omit to use role or parent default. Must be supported by the target model."
+    )]
     pub reasoning_effort: Option<String>,
 }
 
@@ -790,7 +806,7 @@ impl SpawnAgentArgs {
         validate_message(&self.message)?;
         match self.fork_turns.as_deref().map(str::trim) {
             Some("all") if self.model.is_some() => {
-                Err("model cannot be passed when fork_turns is 'all'.".into())
+                Err("model cannot be passed when fork_turns is 'all'. Omit model or use fork_turns='none' for a fresh context.".into())
             }
             Some("all") => Ok(Some(ForkTurns::All)),
             Some("none") => Ok(Some(ForkTurns::None)),
@@ -805,26 +821,17 @@ impl SpawnAgentArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendAgentMessageArgs {
-    #[schemars(
-        description = "Canonical or relative path of the target agent in this tree (for example '/root/build', 'recovery', or '/root')."
-    )]
+    #[schemars(description = "Agent path, e.g. '/root/build' or 'build'.")]
     pub target: String,
-    #[schemars(
-        description = "Message text. Must be non-blank and at most 64 KiB of UTF-8 bytes. Spaces and newlines are preserved."
-    )]
+    #[schemars(description = "Non-blank message, at most 64 KiB of UTF-8.")]
     pub message: String,
-    #[schemars(
-        description = "Delivery mode: 'steer', 'queue', or 'note'. Required with no default."
-    )]
     pub mode: AgentMessageMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptAgentArgs {
-    #[schemars(
-        description = "Canonical or relative path of the non-root, non-self agent in this tree whose active turn should be interrupted."
-    )]
+    #[schemars(description = "Another agent's relative or canonical path, excluding '/root'.")]
     pub target: String,
 }
 
@@ -832,9 +839,7 @@ pub struct InterruptAgentArgs {
 #[serde(deny_unknown_fields)]
 pub struct ListAgentsArgs {
     #[serde(default)]
-    #[schemars(
-        description = "Optional canonical or relative path prefix to filter resident agents (matches target and descendants by full path segment)."
-    )]
+    #[schemars(description = "Relative or canonical agent path, including descendants.")]
     pub path_prefix: Option<String>,
 }
 
@@ -851,6 +856,7 @@ pub struct WaitAgentArgs {
 
 pub struct SpawnAgentTool {
     pub(crate) control: Arc<dyn AgentControl>,
+    pub(crate) model_grades: bool,
 }
 
 pub struct SendAgentMessageTool {
@@ -871,8 +877,42 @@ pub struct WaitAgentTool {
 }
 
 impl SpawnAgentTool {
+    /// Guidance shared by the system prompt and the tool declaration.
+    pub const DELEGATION_POLICY: &str = include_str!("../templates/delegation_policy.md");
+
+    /// Guidance shared by current and inherited declarations.
+    pub const DESCRIPTION: &str = concat!(
+        "Spawn a child and return its path on acceptance.\n\n",
+        include_str!("../templates/delegation_policy.md"),
+        "\nUse the returned path. Active names are reserved and reused names get a suffix. \
+        Omit fork_turns and model to follow the role. 'none' gives no parent history. \
+        'all' inherits the parent model and forbids the model argument. If the user names a model, \
+        set fork_turns='none' and let the host resolve it. Never pass a real model name."
+    );
+
+    /// Apply the current session's model grades even to inherited tool declarations.
+    pub fn set_model_grades(schema: &mut serde_json::Value, enabled: bool) {
+        if let Some(properties) = schema
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if enabled {
+                properties.insert("model".into(), serde_json::json!({
+                    "type": "string",
+                    "enum": ["small", "default"],
+                    "description": "Only valid with fork_turns='none'. Omit for any role with a configured model or grade. For an unbound role, 'small' uses the configured small model and 'default' inherits the parent model."
+                }));
+            } else {
+                properties.remove("model");
+            }
+        }
+    }
+
     pub fn new(control: Arc<dyn AgentControl>) -> Self {
-        Self { control }
+        Self {
+            control,
+            model_grades: false,
+        }
     }
 }
 
@@ -897,13 +937,9 @@ impl ListAgentsTool {
 impl WaitAgentTool {
     /// Guidance shared by current and inherited tool declarations.
     pub const DESCRIPTION: &str =
-        "Wait for incoming agent messages, direct subagent turn completions, or new user input (/root only).\n\n\
-         Usage notes:\n\
-         - Accepts only the optional integer timeout_ms.\n\
-         - As a subagent, return your finished work directly in your final response. Use wait_agent only when expecting an incoming message or the completion of a subagent you spawned.\n\
-         - Non-negative values smaller than the minimum clamp up to the minimum, with the actual wait reported.\n\
-         - For background Bash completions, call get_task_output. Use a shorter timeout_ms if you are also waiting for agent activity.\n\
-         - Returns an activity summary and timed_out boolean without consuming message bodies.";
+        "Wait for a message or direct child completion when asked or blocked. New user input can interrupt /root only.\n\
+         Prefer a longer wait over polling. A timeout does not mean the child finished. Check timed_out and keep waiting if requested. \
+         This does not wait for background Bash. Subagents should return finished work directly.";
 
     pub fn new(control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) -> Self {
         Self {
@@ -943,13 +979,7 @@ impl Tool for SpawnAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Spawn a child agent under the caller and return once its path and initial task are accepted.\n\n\
-         Usage notes:\n\
-         - Active names are reserved. Reusing a finished task_name adds a numeric suffix. Use the returned path for follow-ups. Use lowercase letters, digits, underscores and single internal hyphens. 'root' and agent IDs are reserved.\n\
-         - message must be non-blank and at most 64 KiB of UTF-8 bytes; newlines are preserved.\n\
-         - fork_turns defaults to the role's fork_turns or 'all' (inherit parent prefix up to this call) or can be 'none'.\n\
-         - For a full-history fork, state the task and refer to files or line ranges instead of repeating diffs already in the parent conversation.\n\
-         - model cannot be passed when effective fork_turns is 'all'."
+        Self::DESCRIPTION
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -1040,6 +1070,19 @@ impl Tool for SpawnAgentTool {
             fork_turns.insert("type".to_string(), serde_json::json!("string"));
             fork_turns.insert("enum".to_string(), serde_json::json!(["all", "none"]));
         }
+        if let Some(effort) = schema
+            .get_mut("properties")
+            .and_then(|p| p.get_mut("reasoning_effort"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let levels: Vec<&str> = protocol::ThinkingLevel::ORDER
+                .iter()
+                .map(|level| level.as_str())
+                .collect();
+            effort.insert("type".to_string(), serde_json::json!("string"));
+            effort.insert("enum".to_string(), serde_json::json!(levels));
+        }
+        Self::set_model_grades(&mut schema, self.model_grades);
         schema
     }
 
@@ -1049,7 +1092,17 @@ impl Tool for SpawnAgentTool {
             Err(reason) => return invalid_arguments(&reason),
         };
         let agent_type = normalize_optional_trimmed(args.agent_type);
-        let model = args.model.as_deref().map(str::trim);
+        let model = args.model.as_deref();
+        if let Some(grade) = model {
+            if !self.model_grades {
+                return invalid_arguments("No model grades configured. Omit model.");
+            }
+            if !matches!(grade, "small" | "default") {
+                return invalid_arguments(
+                    "unknown model grade. Use 'small', 'default', or omit model.",
+                );
+            }
+        }
         let reasoning_effort = normalize_optional_trimmed(args.reasoning_effort);
         let call_id = match require_call_id(ctx) {
             Ok(id) => id,
@@ -1071,7 +1124,7 @@ impl Tool for SpawnAgentTool {
             .await
         {
             Ok(result) => success_json(&result, "spawn_agent"),
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1090,11 +1143,9 @@ impl Tool for SendAgentMessageTool {
     }
 
     fn description(&self) -> &'static str {
-        "Send a message to an agent in this tree by canonical or relative path.\n\n\
-         Usage notes:\n\
-         - mode is required with no default: 'steer' (inject into current turn or start one), 'queue' (start after current turn finishes, or immediately if idle), or 'note' (deliver to inbox without waking an idle recipient).\n\
-         - Target '/root' accepts only 'note'. Non-path IDs return not_found.\n\
-         - Returns accepted and message_id without echoing the message body."
+        "Message an agent by path.\n\
+         Use 'queue' for the next task, 'steer' to redirect work or start a turn, \
+         or 'note' to inform without waking. Only 'note' can target '/root'. Returns accepted and message_id."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -1122,7 +1173,7 @@ impl Tool for SendAgentMessageTool {
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         match AgentPath::root().resolve(&args.target) {
             Ok(_) => {}
-            Err(PathError::NonPathId) => return tool_error(SubagentError::NotFound),
+            Err(PathError::NonPathId) => return tool_error_for(self.id(), SubagentError::NotFound),
             Err(PathError::InvalidPath(msg)) => return invalid_arguments(&msg),
         }
         if let Err(rejected) = validate_message(&args.message) {
@@ -1145,7 +1196,7 @@ impl Tool for SendAgentMessageTool {
             .await
         {
             Ok(result) => success_json(&result, "send_agent_message"),
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1160,10 +1211,7 @@ impl Tool for InterruptAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Interrupt the active turn of another non-root agent in this tree without unloading it.\n\n\
-         Usage notes:\n\
-         - Pass target as a canonical or relative path. Targeting '/root' or self is invalid.\n\
-         - Preserves the target agent's background Bash tasks."
+        "Cancel another agent's current turn. The agent stays loaded and background tasks continue."
     }
 
     fn should_defer(&self) -> bool {
@@ -1177,7 +1225,7 @@ impl Tool for InterruptAgentTool {
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         match AgentPath::root().resolve(&args.target) {
             Ok(_) => {}
-            Err(PathError::NonPathId) => return tool_error(SubagentError::NotFound),
+            Err(PathError::NonPathId) => return tool_error_for(self.id(), SubagentError::NotFound),
             Err(PathError::InvalidPath(msg)) => return invalid_arguments(&msg),
         }
         let call_id = match require_call_id(ctx) {
@@ -1190,7 +1238,7 @@ impl Tool for InterruptAgentTool {
             .await
         {
             Ok(result) => success_json(&result, "interrupt_agent"),
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1205,12 +1253,9 @@ impl Tool for ListAgentsTool {
     }
 
     fn description(&self) -> &'static str {
-        "List resident agents in this tree, optionally filtered by a path_prefix.\n\n\
-         Usage notes:\n\
-         - Only currently resident agents are listed (unloaded or evicted agents are omitted until reloaded).\n\
-         - Prefer passing path_prefix to inspect only the target subtree and keep responses within the 64 KiB cap.\n\
-         - path_prefix matches by full path segment (canonical or relative to caller).\n\
-         - For agents whose latest turn has ended (completed, errored, interrupted, or shutdown), rows include last_turn_id (a logical turn identifier, not a UI display ID) and, when assistant text was produced, last_message (tail-capped at 32 KiB) with truncated."
+        "List resident agents.\n\
+         Avoid polling. Use path_prefix after a truncated notice or to fit the 64 KiB limit. \
+         Finished turns include last_turn_id and, when available, last_message (last 32 KiB) with truncated."
     }
 
     fn should_defer(&self) -> bool {
@@ -1225,7 +1270,9 @@ impl Tool for ListAgentsTool {
         if let Some(prefix) = args.path_prefix.as_deref() {
             match AgentPath::root().resolve(prefix) {
                 Ok(_) => {}
-                Err(PathError::NonPathId) => return tool_error(SubagentError::NotFound),
+                Err(PathError::NonPathId) => {
+                    return tool_error_for(self.id(), SubagentError::NotFound)
+                }
                 Err(PathError::InvalidPath(msg)) => return invalid_arguments(&msg),
             }
         }
@@ -1234,14 +1281,18 @@ impl Tool for ListAgentsTool {
                 Ok(text) if text.len() <= LIST_AGENTS_MAX_RESPONSE_BYTES => {
                     ToolRunResult::new(true, text, "list_agents")
                 }
-                Ok(_) => tool_error(SubagentError::ResultTooLarge(
-                    "Agent list exceeds 64 KiB; retry with a narrower path_prefix.".to_string(),
-                )),
-                Err(_) => tool_error(SubagentError::Runtime(
-                    "agent list result could not be encoded".to_string(),
-                )),
+                Ok(_) => tool_error_for(
+                    self.id(),
+                    SubagentError::ResultTooLarge(
+                        "Agent list exceeds 64 KiB; retry with a narrower path_prefix.".to_string(),
+                    ),
+                ),
+                Err(_) => tool_error_for(
+                    self.id(),
+                    SubagentError::Runtime("agent list result could not be encoded".to_string()),
+                ),
             },
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1277,10 +1328,8 @@ impl Tool for WaitAgentTool {
             timeout.insert(
                 "description".to_string(),
                 serde_json::Value::String(format!(
-                    "Optional wait timeout in milliseconds. Default {}. Minimum {} (smaller non-negative values clamp to minimum). Maximum {}.",
-                    self.wait_bounds.default_ms,
-                    self.wait_bounds.min_ms,
-                    self.wait_bounds.max_ms
+                    "Milliseconds. Default {}. Minimum {} (smaller non-negative values clamp). Maximum {}.",
+                    self.wait_bounds.default_ms, self.wait_bounds.min_ms, self.wait_bounds.max_ms
                 )),
             );
         }
@@ -1311,7 +1360,7 @@ impl Tool for WaitAgentTool {
                 }
                 success_bounded_wait(result)
             }
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1452,7 +1501,7 @@ mod tests {
         assert!(truncated);
         assert!(msg.len() <= 32_768);
         assert_eq!(msg.len(), 32_768);
-        assert!(msg.starts_with("[已截断，仅保留最后 32 KiB]"));
+        assert!(msg.starts_with("[truncated, keeping last 32 KiB]"));
         assert!(msg.ends_with("_TAIL"));
         assert!(!msg.contains("HEAD_"));
 
@@ -1467,7 +1516,7 @@ mod tests {
             assert!(truncated);
             assert!(msg.len() <= 32_768, "pad={pad} len={}", msg.len());
             let tail = msg
-                .strip_prefix("[已截断，仅保留最后 32 KiB]")
+                .strip_prefix("[truncated, keeping last 32 KiB]")
                 .expect("truncation prefix");
             assert!(text.ends_with(tail), "tail mismatch for pad={pad}");
             assert!(msg.ends_with("_TAIL_结尾🦀"));
@@ -1544,5 +1593,274 @@ mod tests {
         let msg = err_json["message"].as_str().expect("error message");
         assert!(msg.contains("path_prefix"), "{msg}");
         assert!(msg.contains("64 KiB"), "{msg}");
+    }
+
+    struct CaptureVisitor(String);
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value}", field.name()));
+        }
+    }
+
+    struct CaptureSubscriber(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = CaptureVisitor(String::new());
+            event.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(visitor.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct MockPersistenceFailControl(String);
+
+    #[async_trait]
+    impl AgentControl for MockPersistenceFailControl {
+        async fn spawn_agent(
+            &self,
+            _: &str,
+            _: String,
+            _: Option<&str>,
+            _: Option<ForkTurns>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentSpawnResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn send_agent_message(
+            &self,
+            _: &str,
+            _: String,
+            _: AgentMessageMode,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentSendResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn interrupt_agent(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentInterruptResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn list_agents(&self, _: Option<&str>) -> Result<AgentListResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn wait_agent(
+            &self,
+            _: u64,
+            _: &CancellationToken,
+        ) -> Result<AgentWaitResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn terminate_agent(&self, _: &str) -> Result<TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError> {
+            Ok(Vec::new())
+        }
+
+        fn has_open_agents(&self) -> bool {
+            false
+        }
+
+        fn read_transcript(&self, _: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+            Err(SubagentError::NotFound)
+        }
+
+        async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+            Ok(Vec::new())
+        }
+
+        async fn read_tree_task_log_page(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: u64,
+            _: usize,
+        ) -> Result<TaskLogPage, SubagentError> {
+            Err(SubagentError::NotFound)
+        }
+
+        async fn kill_tree_task(
+            &self,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<KillOutcome, SubagentError> {
+            Ok(KillOutcome::NotFound)
+        }
+    }
+
+    #[test]
+    fn persistence_error_surfaces_detail_in_tool_result_and_tracing_log() {
+        let detail = "cannot create subagents directory /tmp/demo/subagents: Permission denied";
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber(std::sync::Arc::clone(&logs));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let tool =
+                    SpawnAgentTool::new(Arc::new(MockPersistenceFailControl(detail.to_string())));
+                let ctx = ToolContext::new(std::path::PathBuf::from("."), CancellationToken::new())
+                    .with_call_id("call-persist-1");
+                tool.run(
+                    &ctx,
+                    SpawnAgentArgs {
+                        task_name: "explorer".into(),
+                        message: "inspect repository".into(),
+                        agent_type: Some("explorer".into()),
+                        fork_turns: None,
+                        model: None,
+                        reasoning_effort: None,
+                    },
+                )
+                .await
+            })
+        });
+
+        assert!(!res.ok);
+        assert_eq!(res.summary, "persistence");
+        let err_json: serde_json::Value =
+            serde_json::from_str(&res.prompt_text).expect("valid error json");
+        assert_eq!(err_json["error"], "persistence");
+        let message = err_json["message"].as_str().expect("error message");
+        assert!(message.contains(detail), "{message}");
+        assert!(
+            message.starts_with("Subagent state could not be saved: "),
+            "{message}"
+        );
+
+        let recorded = logs.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            recorded
+                .iter()
+                .any(|entry| entry.contains(detail) && entry.contains("spawn_agent")),
+            "expected tracing::warn! with detail `{detail}`, got: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn persistence_error_redacts_secrets_across_tool_result_display_and_log() {
+        let raw_detail =
+            "cannot write /tmp/demo/subagents/a.meta.json: Authorization: Bearer sk-proj-secret123456";
+        let err = SubagentError::Persistence(raw_detail.to_string());
+        let displayed = err.to_string();
+        assert!(!displayed.contains("sk-proj-secret123456"), "{displayed}");
+        assert!(
+            displayed.contains("/tmp/demo/subagents/a.meta.json"),
+            "{displayed}"
+        );
+        assert!(displayed.contains("[REDACTED]"), "{displayed}");
+
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber(std::sync::Arc::clone(&logs));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let tool = SpawnAgentTool::new(Arc::new(MockPersistenceFailControl(
+                    raw_detail.to_string(),
+                )));
+                let ctx = ToolContext::new(std::path::PathBuf::from("."), CancellationToken::new())
+                    .with_call_id("call-persist-redact");
+                tool.run(
+                    &ctx,
+                    SpawnAgentArgs {
+                        task_name: "explorer".into(),
+                        message: "inspect repository".into(),
+                        agent_type: Some("explorer".into()),
+                        fork_turns: None,
+                        model: None,
+                        reasoning_effort: None,
+                    },
+                )
+                .await
+            })
+        });
+
+        let err_json: serde_json::Value =
+            serde_json::from_str(&res.prompt_text).expect("valid error json");
+        let message = err_json["message"].as_str().expect("error message");
+        assert!(!message.contains("sk-proj-secret123456"), "{message}");
+        assert!(
+            message.contains("/tmp/demo/subagents/a.meta.json"),
+            "{message}"
+        );
+        assert!(message.contains("[REDACTED]"), "{message}");
+
+        let recorded = logs.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            recorded
+                .iter()
+                .all(|entry| !entry.contains("sk-proj-secret123456")),
+            "secret leaked to tracing log: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|entry| entry.contains("[REDACTED]")
+                && entry.contains("/tmp/demo/subagents/a.meta.json")),
+            "expected redacted reason with local path in tracing log: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_agent_schema_exposes_reasoning_effort_enum() {
+        let tool = SpawnAgentTool::new(Arc::new(MockPersistenceFailControl(String::new())));
+        let schema = tool.parameters_schema();
+        assert_eq!(
+            schema["properties"]["reasoning_effort"]["enum"],
+            serde_json::json!(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+        );
     }
 }

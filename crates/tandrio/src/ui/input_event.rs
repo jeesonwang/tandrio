@@ -63,6 +63,13 @@ pub enum PermissionAction {
     SubmitGuidance(String),
 }
 
+/// User intent emitted by the interactive question card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionAction {
+    Submit(Vec<tools::interaction::QuestionAnswer>),
+    Cancel,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputEvent {
     /// An ordinary input line. To capture a permission answer, use
@@ -77,6 +84,11 @@ pub enum InputEvent {
     PermissionAction {
         prompt_id: uuid::Uuid,
         action: PermissionAction,
+    },
+    /// User response to a presented `ask_user` interactive question card.
+    QuestionAction {
+        prompt_id: uuid::Uuid,
+        action: QuestionAction,
     },
     ComposerSubmit(Submission),
     ResumeSession(PathBuf),

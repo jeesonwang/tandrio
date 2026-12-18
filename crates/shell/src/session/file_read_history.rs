@@ -136,14 +136,14 @@ impl ReplayCandidates {
             .find(|e| e.digest == digest && e.total_lines == lines)
             .cloned()
     }
-    // Compaction can withdraw coverage but must never erase the version
+    // Compaction can withdraw a read but must never erase the version
     // against which the next exact edit is checked.
     fn compact(&self, mut current: FileReadSnapshot) -> FileReadSnapshot {
         for (key, entry) in current.iter_mut() {
             if let Some(replayed) = self.matching(key, entry.digest, entry.total_lines) {
-                entry.intersect_coverage(&replayed);
+                entry.intersect_read(&replayed);
             } else {
-                entry.clear_coverage();
+                entry.has_read = false;
             }
         }
         self.inherit_invalidations(&mut current);
@@ -161,7 +161,7 @@ impl ReplayCandidates {
             .iter()
             .filter_map(|(key, entry)| {
                 let mut replayed = self.matching(key, entry.digest, entry.total_lines)?;
-                replayed.intersect_coverage(entry);
+                replayed.intersect_read(entry);
                 Some((key.clone(), replayed))
             })
             .collect();
@@ -262,7 +262,7 @@ fn retained_rows(items: &[ConversationItem], excluded: &BTreeSet<u64>) -> Vec<bo
 }
 
 // A result can be persisted before the next sampling request. Confirmed
-// mutations already count, but an unseen read cannot grant any coverage.
+// mutations already count. An unseen read cannot authorize an overwrite.
 fn excluded_file_observation(
     bundle: &ReplayHistoryBundle,
     row: usize,
@@ -460,16 +460,14 @@ fn read_display(
     args: &ReadFileArgs,
     scope: &ReplayScope<'_>,
     effective_session_home: Option<&Path>,
-    has_proof: bool,
-    truncated_for_context: bool,
+    proof: Option<&FileReadEvidence>,
 ) -> Option<(tools::ReadDisplay, Option<std::ops::RangeInclusive<usize>>)> {
     let ToolDisplayData::Read(display) =
         ToolDisplayData::deserialize(result.display.as_ref()?).ok()?
     else {
         return None;
     };
-    let resolved =
-        tools::resolve_session_path(scope.cwd, effective_session_home, &args.target_file);
+    let resolved = tools::resolve_session_path(scope.cwd, effective_session_home, &args.file_path);
     let expected_modern = if matches!(scope.path_mode, FileReadPathMode::Logical) {
         tools::format_session_display_path_lexical(scope.cwd, effective_session_home, &resolved)
     } else {
@@ -478,30 +476,23 @@ fn read_display(
     let expected_legacy = tools::workspace_display_path(scope.cwd, &resolved.to_string_lossy());
     if !result.images.is_empty()
         || (display.path != expected_modern
-            && !((has_proof || effective_session_home.is_none())
+            && !((proof.is_some() || effective_session_home.is_none())
                 && display.path == expected_legacy))
     {
         return None;
     }
     let total = display.total_lines;
-    if args.byte_offset.is_some() {
-        return (has_proof
-            && !truncated_for_context
-            && !display.truncated
-            && display.start_line == 0
-            && display.content.len() <= tools::MAX_DISPLAY_BYTES
-            && result.content.len() <= tools::MAX_DISPLAY_BYTES)
-            .then_some((display, None));
-    }
-    if args.byte_limit.is_some() {
+    let truncated_for_context = matches!(
+        proof,
+        Some(FileReadEvidence::Read {
+            truncated_for_context: true,
+            ..
+        })
+    );
+    if proof.is_some_and(|p| !p.matches_read_content(&result.content)) {
         return None;
     }
-    let start = match args.offset.unwrap_or(1) {
-        n if n < 0 => total.saturating_sub(n.unsigned_abs() as usize),
-        n => (n as usize).saturating_sub(1),
-    }
-    .min(total);
-    let end = start.saturating_add(args.limit.unwrap_or(1000)).min(total);
+    let std::ops::Range { start, end } = args.line_range(total);
     if start == end {
         return (!truncated_for_context
             && !display.truncated
@@ -516,10 +507,17 @@ fn read_display(
     }
     let range = Some(start + 1..=end);
     if truncated_for_context {
-        // The numbered output has a bounded head/tail marker after truncation.
-        // Neither its partial text nor the display prefix can prove any range.
+        // Oversized single lines have a bound, in-budget truncation notice.
+        // The shell's head/tail marker can also extend beyond the byte budget.
         let bytes = result.content.len();
-        return (bytes > tools::MAX_DISPLAY_BYTES
+        let bound = matches!(
+            proof,
+            Some(FileReadEvidence::Read {
+                display_digest: Some(_),
+                ..
+            })
+        );
+        return ((bound || bytes > tools::MAX_DISPLAY_BYTES)
             && bytes <= tools::MAX_DISPLAY_BYTES + 64
             && result.content.starts_with(&format!("{}|", start + 1)))
         .then_some((display, range));
@@ -535,7 +533,26 @@ fn read_display(
             return None;
         }
     }
-    (lines.next().is_none() && raw.next().is_none()).then_some((display, range))
+    if raw.next().is_some() {
+        return None;
+    }
+    match lines.next() {
+        None => Some((display, range)),
+        Some(footer)
+            if end < total
+                && lines.next().is_none()
+                && footer
+                    == tools::implementations::read_file::continuation_notice(
+                        start + 1,
+                        end,
+                        total,
+                        args.limit.is_some(),
+                    ) =>
+        {
+            Some((display, range))
+        }
+        _ => None,
+    }
 }
 
 fn builtin_args<T: serde::de::DeserializeOwned>(call: &ToolCall) -> Result<T, serde_json::Error> {
@@ -567,6 +584,24 @@ fn canonical_builtin_file_tool(name: &str, allow_ascii_case_fold: bool) -> Optio
     }
 }
 
+// Normalize only persisted calls, after resolving the actual builtin. Keep
+// conflicting fields and byte selectors invalid under today's strict decoder.
+fn replay_args(name: &str, mut args: serde_json::Value) -> serde_json::Value {
+    let old_key = match name {
+        "read_file" => "target_file",
+        "write_file" => "path",
+        _ => return args,
+    };
+    if let Some(fields) = args.as_object_mut() {
+        if !fields.contains_key("file_path") {
+            if let Some(value) = fields.remove(old_key) {
+                fields.insert("file_path".into(), value);
+            }
+        }
+    }
+    args
+}
+
 fn effective_observed_file_tool_call(
     call: &ToolCall,
     result: &ToolResultItem,
@@ -591,7 +626,7 @@ fn effective_observed_file_tool_call(
         } else {
             builtin_args(call).ok()?
         };
-        return Some((canonical, args));
+        return Some((canonical, replay_args(canonical, args)));
     }
     effective_file_tool_call(call)
 }
@@ -600,11 +635,14 @@ fn effective_file_tool_call(call: &ToolCall) -> Option<(&'static str, serde_json
     if call.name == "tool_call" {
         let envelope: tools::ToolCallArgs = builtin_args(call).ok()?;
         let name = canonical_builtin_file_tool(&envelope.name, true)?;
-        return Some((name, serde_json::Value::Object(envelope.arguments)));
+        return Some((
+            name,
+            replay_args(name, serde_json::Value::Object(envelope.arguments)),
+        ));
     }
     let name = canonical_builtin_file_tool(&call.name, false)?;
     let args = builtin_args(call).ok()?;
-    Some((name, args))
+    Some((name, replay_args(name, args)))
 }
 
 fn apply_call(
@@ -633,7 +671,7 @@ fn apply_call(
                 return None;
             };
             let proof_key = proof.as_ref().map(FileReadEvidence::key);
-            let (key, effective_home) = scope.resolve_call_key(&args.target_file, proof_key)?;
+            let (key, effective_home) = scope.resolve_call_key(&args.file_path, proof_key)?;
             if proof_key.is_some_and(|prior| prior != &key) {
                 return None;
             }
@@ -644,45 +682,8 @@ fn apply_call(
                     ..
                 })
             );
-            let (display, range) = read_display(
-                result,
-                &args,
-                scope,
-                effective_home,
-                proof.is_some(),
-                truncated_for_context,
-            )?;
-            if let Some(p) = &proof {
-                if !p.matches_read_content(&result.content) {
-                    return None;
-                }
-            }
-            if args.byte_offset.is_some() {
-                let p = proof.as_ref()?;
-                let FileReadEvidence::Read {
-                    total_lines,
-                    raw_len: Some(len),
-                    ..
-                } = p
-                else {
-                    return None;
-                };
-                if p.key() != &key
-                    || *total_lines != display.total_lines
-                    || !args.matches_byte_page(p, &display.content, &result.content)
-                {
-                    return None;
-                }
-                for lane in lanes {
-                    if display.content.len() == *len {
-                        lane.remember_full(&key, &display.content);
-                    } else {
-                        lane.bodies.remove(&key);
-                        lane.state.apply(p);
-                    }
-                }
-                return Some(key);
-            }
+            let (display, range) =
+                read_display(result, &args, scope, effective_home, proof.as_ref())?;
             let full = !truncated_for_context
                 && (display.total_lines == 0 || range == Some(1..=display.total_lines));
             let terminated = if full && display.total_lines > 0 {
@@ -697,23 +698,9 @@ fn apply_call(
                         digest,
                         total_lines,
                         covered_range: ref covered,
-                        truncated_for_context,
                         ..
                     },
                 ) if *k == key && covered == &range && total_lines == display.total_lines => {
-                    if truncated_for_context {
-                        // Keep prior same-version coverage. A different version
-                        // replaces the old baseline without adding any coverage.
-                        for lane in lanes {
-                            if lane.state.get(&key).is_none_or(|entry| {
-                                entry.digest != digest || entry.total_lines != total_lines
-                            }) {
-                                lane.bodies.remove(&key);
-                            }
-                            lane.state.apply(p);
-                        }
-                        return Some(key);
-                    }
                     let full_body = full
                         .then(|| {
                             [&display.content, &terminated].into_iter().find(|body| {
@@ -757,7 +744,7 @@ fn apply_call(
                 return None;
             };
             let proof_key = proof.as_ref().map(FileReadEvidence::key);
-            let (key, _) = scope.resolve_call_key(&args.path, proof_key)?;
+            let (key, _) = scope.resolve_call_key(&args.file_path, proof_key)?;
             if let Some(p) = proof {
                 if !matches!(p,FileReadEvidence::Write{key:ref k,digest,total_lines} if *k == key && digest == file_read_digest(&args.content) && total_lines == args.content.lines().count())
                 {
@@ -786,7 +773,7 @@ fn apply_call(
                 let body = lane.bodies.remove(&key).filter(|s| {
                     predecessor
                         .as_ref()
-                        .is_some_and(|p| p.full_read && p.digest == file_read_digest(s))
+                        .is_some_and(|p| p.has_read && p.digest == file_read_digest(s))
                 });
                 let after = body.and_then(|s| args.apply_exact(&s).ok());
                 match proof {
@@ -796,16 +783,9 @@ fn apply_call(
                             before_digest,
                             after_digest,
                             total_lines,
-                            retain_partial_ranges,
                         },
                     ) if *k == key => {
-                        if retain_partial_ranges
-                            && (args.old_string.contains('\n') || args.new_string.contains('\n'))
-                        {
-                            lane.invalidate(&key);
-                            continue;
-                        }
-                        // A first edit establishes a version without any coverage.
+                        // A first edit alone establishes only the version.
                         // Forks intersect this version with the committed parent.
                         if let FileReadReplayMode::AfterExclusion(prior) = mode {
                             let retained_version = prior.get(&key).is_some_and(|entry| {
@@ -911,7 +891,7 @@ async fn rebuild_file_reads_from_history(
         &retained_rows(&bundle.items, excluded),
     );
     // The rewind archive includes rows removed by compaction. It
-    // can supply a version for a missing key, never model-visible coverage.
+    // can supply a version for a missing key, never a model-visible read.
     let history = tokio::select! {
         biased;
         _ = cancel.cancelled()=>return Err(TurnOutcome::Cancelled),
@@ -962,13 +942,12 @@ async fn rebuild_file_reads_from_history(
                     .any(|map| map.contains_key(key) || map.is_invalidated(key));
                 if let Some(entry) = visible {
                     restored.insert(key.clone(), entry);
-                } else if let Some(mut version) = archived
+                } else if let Some(version) = archived
                     .as_ref()
                     .filter(|_| !known)
                     .and_then(|c| c.matching(key, digest, lines))
                 {
-                    version.clear_coverage();
-                    restored.insert(key.clone(), version);
+                    restored.insert(key.clone(), version.version_only());
                 } else if let Some(mut prior) = (if known {
                     Some(&candidates)
                 } else {
@@ -1033,9 +1012,7 @@ pub(crate) async fn exclude_file_read_turn(
     surviving.inherit_invalidations(prior);
     for (key, entry) in prior.iter() {
         if !surviving.contains_key(key) {
-            let mut version = entry.clone();
-            version.clear_coverage();
-            surviving.insert(key.clone(), version);
+            surviving.insert(key.clone(), entry.version_only());
         }
     }
     ctx.bridge.file_reads().replace(surviving);
@@ -1171,11 +1148,7 @@ impl ForkReadHistory {
         // A compacted parent can still know a version even when its
         // supporting result no longer occurs in the working tail.
         for (key, entry) in self.committed.iter() {
-            if !inherited.contains_key(key)
-                && !entry.full_read
-                && entry.covered_lines.is_empty()
-                && !inherited.is_invalidated(key)
-            {
+            if !inherited.contains_key(key) && !entry.has_read && !inherited.is_invalidated(key) {
                 inherited.insert(key.clone(), entry.version_only());
                 // This version has no supporting row in the child JSONL.
                 // On reload require a read instead of assuming NeverRead.
@@ -1321,12 +1294,12 @@ fn key_from_effective_call(
 ) -> Option<FileReadKey> {
     let (name, args) = effective?;
     let path = match name {
-        "read_file" => {
-            serde_json::from_value::<ReadFileArgs>(args)
+        "read_file" => serde_json::from_value::<ReadFileArgs>(args).ok()?.file_path,
+        "write_file" => {
+            serde_json::from_value::<WriteFileArgs>(args)
                 .ok()?
-                .target_file
+                .file_path
         }
-        "write_file" => serde_json::from_value::<WriteFileArgs>(args).ok()?.path,
         "edit_file" => serde_json::from_value::<EditFileArgs>(args).ok()?.file_path,
         _ => return None,
     };
@@ -1376,7 +1349,7 @@ fn open_edit_keys(bundle: &ReplayHistoryBundle, scope: &ReplayScope<'_>) -> Vec<
                             .map(|a| a.file_path),
                         "write_file" => serde_json::from_value::<WriteFileArgs>(args)
                             .ok()
-                            .map(|a| a.path),
+                            .map(|a| a.file_path),
                         _ => None,
                     });
                     if let Some(path) = path {

@@ -2,9 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agent::{
-    AgentCapabilities, AgentRole, ModelOptionInfo, PromptBundle, PromptProfile, RoleCatalog,
-};
+use agent::{AgentCapabilities, AgentRole, PromptBundle, PromptProfile, RoleCatalog};
 use protocol::{
     AgentMessageItem, AgentMessageKind, ApiBackend, ConversationItem, ConversationRequest,
     ImageRef, ReasoningRequest, ThinkingLevel, ToolSpec, TurnAbortedItem,
@@ -48,12 +46,21 @@ pub fn resolve_child_tool_scope(parent_scope: &ToolScope, role: &AgentRole) -> T
     parent_scope.intersect(&role.tool_scope())
 }
 
+/// A background process needs a way to collect its output and to stop it.
+pub(crate) fn supports_background_bash(scope: &ToolScope) -> bool {
+    ["bash", "get_task_output", "kill_task"]
+        .iter()
+        .all(|name| scope.allows(name))
+}
+
 pub fn resolve_can_background_bash(
     parent_can_background_bash: bool,
     role: &AgentRole,
     effective_scope: &ToolScope,
 ) -> bool {
-    parent_can_background_bash && role.can_background_bash && effective_scope.allows("bash")
+    parent_can_background_bash
+        && role.can_background_bash
+        && supports_background_bash(effective_scope)
 }
 
 pub fn tighten_scope_for_background_bash(scope: ToolScope, can_background_bash: bool) -> ToolScope {
@@ -113,6 +120,49 @@ pub fn tighten_session_policy(saved: &SessionPolicy, live_root: &SessionPolicy) 
     saved.tighten_with(live_root)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoleModelFallback {
+    pub role_name: String,
+    pub requested_model: String,
+    pub fallback_model: String,
+    pub fell_back_to_parent: bool,
+    pub inherited_parent_history: bool,
+}
+
+impl RoleModelFallback {
+    pub(crate) fn format_notice(&self) -> String {
+        if self.inherited_parent_history {
+            format!(
+                "Role '{}' model '{}' not found; fell back to parent model '{}' (fork_turns='all', inheriting full parent history).",
+                self.role_name, self.requested_model, self.fallback_model
+            )
+        } else if self.fell_back_to_parent {
+            format!(
+                "Role '{}' model '{}' not found; fell back to parent model '{}'.",
+                self.role_name, self.requested_model, self.fallback_model
+            )
+        } else {
+            format!(
+                "Role '{}' model '{}' not found; fell back to model '{}'.",
+                self.role_name, self.requested_model, self.fallback_model
+            )
+        }
+    }
+}
+
+pub(crate) struct ResolvedChildRoute {
+    pub route: RouteSnapshot,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub from_catalog: bool,
+    pub role_model_fallback: Option<RoleModelFallback>,
+}
+
+enum RouteLookupError {
+    Invalid(SubagentError),
+    Unknown(String),
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_child_route_and_effort(
     parent_route: &RouteSnapshot,
@@ -124,7 +174,7 @@ pub fn resolve_child_route_and_effort(
     explicit_reasoning_effort: Option<&str>,
     default_thinking_level: ThinkingLevel,
 ) -> Result<(RouteSnapshot, Option<ThinkingLevel>), SubagentError> {
-    let (route, effort, _) = resolve_child_route_and_effort_with_source(
+    let resolved = resolve_child_route_detailed(
         parent_route,
         parent_thinking,
         routes,
@@ -134,7 +184,7 @@ pub fn resolve_child_route_and_effort(
         explicit_reasoning_effort,
         default_thinking_level,
     )?;
-    Ok((route, effort))
+    Ok((resolved.route, resolved.thinking_level))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,41 +198,132 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
     explicit_reasoning_effort: Option<&str>,
     default_thinking_level: ThinkingLevel,
 ) -> Result<(RouteSnapshot, Option<ThinkingLevel>, bool), SubagentError> {
+    let resolved = resolve_child_route_detailed(
+        parent_route,
+        parent_thinking,
+        routes,
+        role,
+        fork_turns,
+        explicit_model,
+        explicit_reasoning_effort,
+        default_thinking_level,
+    )?;
+    Ok((
+        resolved.route,
+        resolved.thinking_level,
+        resolved.from_catalog,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_child_route_detailed(
+    parent_route: &RouteSnapshot,
+    parent_thinking: Option<ThinkingLevel>,
+    routes: &[RouteSnapshot],
+    role: &AgentRole,
+    fork_turns: ForkTurns,
+    explicit_model: Option<&str>,
+    explicit_reasoning_effort: Option<&str>,
+    default_thinking_level: ThinkingLevel,
+) -> Result<ResolvedChildRoute, SubagentError> {
+    resolve_child_route_with_fallback(
+        parent_route,
+        parent_thinking,
+        routes,
+        role,
+        fork_turns,
+        explicit_model,
+        None,
+        explicit_reasoning_effort,
+        default_thinking_level,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_child_route_with_fallback(
+    parent_route: &RouteSnapshot,
+    parent_thinking: Option<ThinkingLevel>,
+    routes: &[RouteSnapshot],
+    role: &AgentRole,
+    fork_turns: ForkTurns,
+    explicit_model: Option<&str>,
+    caller_fallback_model: Option<&str>,
+    explicit_reasoning_effort: Option<&str>,
+    default_thinking_level: ThinkingLevel,
+) -> Result<ResolvedChildRoute, SubagentError> {
     if fork_turns == ForkTurns::All && explicit_model.is_some() {
         return Err(SubagentError::InvalidArguments(
             "explicit `model` (including \"inherit\" or empty) is not allowed when `fork_turns` is \"all\""
                 .into(),
         ));
     }
-    let normalized_explicit_model = explicit_model
-        .map(str::trim)
-        .filter(|token| !token.is_empty());
-    let explicit_is_inherit =
-        normalized_explicit_model.is_some_and(|token| token.eq_ignore_ascii_case("inherit"));
-    let effective_explicit_model = if explicit_is_inherit {
-        None
-    } else {
-        normalized_explicit_model
-    };
-    let effective_role_model = agent::normalize_role_model(role.default_model.as_deref());
-    let (selected_route, from_catalog) = if explicit_is_inherit {
-        (parent_route.clone(), false)
-    } else {
-        match effective_explicit_model {
-            Some(token) => (
-                find_route_by_token(routes, parent_route, token)?,
-                !routes.is_empty(),
-            ),
-            None => match fork_turns {
-                ForkTurns::All => (parent_route.clone(), false),
-                ForkTurns::None => match effective_role_model.as_deref() {
-                    Some(role_model) => (
-                        find_route_by_token(routes, parent_route, role_model)?,
-                        !routes.is_empty(),
-                    ),
-                    None => (parent_route.clone(), false),
-                },
-            },
+    // At this boundary the host has resolved the requested grade or user directive.
+    let (selected_route, from_catalog, role_model_fallback, switched_model) = match fork_turns {
+        ForkTurns::All => (parent_route.clone(), false, None, false),
+        ForkTurns::None => {
+            if let Some(role_token) = super::model::fixed_role_model(role) {
+                match lookup_route_by_token(routes, parent_route, role_token) {
+                    Ok(route) => (route, !routes.is_empty(), None, true),
+                    Err(RouteLookupError::Unknown(missing)) => {
+                        if let Some(token) = caller_fallback_model.map(str::trim).filter(|name| {
+                            !name.is_empty() && !name.eq_ignore_ascii_case("inherit")
+                        }) {
+                            let route = lookup_route_by_token(routes, parent_route, token)
+                                .map_err(|err| match err {
+                                    RouteLookupError::Invalid(e) => e,
+                                    RouteLookupError::Unknown(t) => {
+                                        SubagentError::InvalidArguments(format!(
+                                            "unknown model '{t}'"
+                                        ))
+                                    }
+                                })?;
+                            let fallback_model = super::model::route_token(&route);
+                            (
+                                route,
+                                !routes.is_empty(),
+                                Some(RoleModelFallback {
+                                    role_name: role.name.clone(),
+                                    requested_model: missing,
+                                    fallback_model,
+                                    fell_back_to_parent: false,
+                                    inherited_parent_history: false,
+                                }),
+                                true,
+                            )
+                        } else {
+                            (
+                                parent_route.clone(),
+                                false,
+                                Some(RoleModelFallback {
+                                    role_name: role.name.clone(),
+                                    requested_model: missing,
+                                    fallback_model: super::model::route_token(parent_route),
+                                    fell_back_to_parent: true,
+                                    inherited_parent_history: false,
+                                }),
+                                false,
+                            )
+                        }
+                    }
+                    Err(RouteLookupError::Invalid(err)) => return Err(err),
+                }
+            } else if let Some(token) = explicit_model
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("inherit"))
+            {
+                let route =
+                    lookup_route_by_token(routes, parent_route, token).map_err(
+                        |err| match err {
+                            RouteLookupError::Invalid(e) => e,
+                            RouteLookupError::Unknown(t) => {
+                                SubagentError::InvalidArguments(format!("unknown model '{t}'"))
+                            }
+                        },
+                    )?;
+                (route, !routes.is_empty(), None, true)
+            } else {
+                (parent_route.clone(), false, None, false)
+            }
         }
     };
 
@@ -204,11 +345,21 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
                 selected_route.model_id
             )));
         }
-        return Ok((selected_route, Some(level), from_catalog));
+        return Ok(ResolvedChildRoute {
+            route: selected_route,
+            thinking_level: Some(level),
+            from_catalog,
+            role_model_fallback,
+        });
     }
 
     if !selected_route.reasoning {
-        return Ok((selected_route, None, from_catalog));
+        return Ok(ResolvedChildRoute {
+            route: selected_route,
+            thinking_level: None,
+            from_catalog,
+            role_model_fallback,
+        });
     }
 
     let available: Vec<ThinkingLevel> = ThinkingLevel::ORDER
@@ -216,135 +367,68 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
         .copied()
         .filter(|level| selected_route.thinking_map.contains_key(level))
         .collect();
-    let switched_route = selected_route.route_name != parent_route.route_name
-        || selected_route.model_id != parent_route.model_id;
-
     let preferred = match fork_turns {
-        ForkTurns::All => {
-            if switched_route {
-                selected_route
-                    .startup_thinking
-                    .or(parent_thinking)
-                    .unwrap_or(default_thinking_level)
-            } else {
-                parent_thinking
-                    .or(selected_route.startup_thinking)
-                    .unwrap_or(default_thinking_level)
-            }
-        }
-        ForkTurns::None => {
-            if effective_explicit_model.is_some() {
-                selected_route
-                    .startup_thinking
-                    .or(role.default_reasoning_effort)
-                    .or(parent_thinking)
-                    .unwrap_or(default_thinking_level)
-            } else if !explicit_is_inherit && effective_role_model.is_some() {
-                role.default_reasoning_effort
-                    .or(selected_route.startup_thinking)
-                    .or(parent_thinking)
-                    .unwrap_or(default_thinking_level)
-            } else {
-                role.default_reasoning_effort
-                    .or(parent_thinking)
-                    .or(selected_route.startup_thinking)
-                    .unwrap_or(default_thinking_level)
-            }
-        }
-    };
+        ForkTurns::All => parent_thinking.or(selected_route.startup_thinking),
+        ForkTurns::None if switched_model => role
+            .default_reasoning_effort
+            .or(selected_route.startup_thinking)
+            .or(parent_thinking),
+        ForkTurns::None => role
+            .default_reasoning_effort
+            .or(parent_thinking)
+            .or(selected_route.startup_thinking),
+    }
+    .unwrap_or(default_thinking_level);
 
     let resolved = protocol::clamp_thinking_level(preferred, &available);
-    Ok((selected_route, resolved, from_catalog))
+    Ok(ResolvedChildRoute {
+        route: selected_route,
+        thinking_level: resolved,
+        from_catalog,
+        role_model_fallback,
+    })
 }
 
-fn find_route_by_token(
+fn lookup_route_by_token(
     routes: &[RouteSnapshot],
     parent_route: &RouteSnapshot,
     raw_token: &str,
-) -> Result<RouteSnapshot, SubagentError> {
+) -> Result<RouteSnapshot, RouteLookupError> {
     let token = raw_token.trim();
     if token.is_empty() {
-        return Err(SubagentError::InvalidArguments(
+        return Err(RouteLookupError::Invalid(SubagentError::InvalidArguments(
             "model must not be empty".to_string(),
-        ));
-    }
-
-    let fallback = [parent_route.clone()];
-    let candidates: &[RouteSnapshot] = if routes.is_empty() { &fallback } else { routes };
-
-    if let Some(route) = candidates
-        .iter()
-        .find(|r| !r.route_name.is_empty() && format!("{}/{}", r.route_name, r.model_id) == token)
-    {
-        return Ok(route.clone());
-    }
-
-    let by_model: Vec<&RouteSnapshot> = candidates.iter().filter(|r| r.model_id == token).collect();
-    if by_model.len() == 1 {
-        return Ok(by_model[0].clone());
-    }
-    if by_model.len() > 1 {
-        if let Some(same_provider) = by_model
-            .iter()
-            .find(|r| r.route_name == parent_route.route_name)
-        {
-            return Ok((*same_provider).clone());
-        }
-        return Err(SubagentError::InvalidArguments(format!(
-            "ambiguous model '{token}'; specify provider/model"
         )));
     }
 
-    let by_route_name: Vec<&RouteSnapshot> = candidates
-        .iter()
-        .filter(|r| !r.route_name.is_empty() && r.route_name == token)
-        .collect();
-    if by_route_name.len() == 1 {
-        return Ok(by_route_name[0].clone());
-    }
-
-    Err(SubagentError::InvalidArguments(format!(
-        "unknown model '{token}'"
-    )))
-}
-
-pub fn available_model_options(
-    routes: &[RouteSnapshot],
-    fallback_route: &RouteSnapshot,
-) -> Vec<ModelOptionInfo> {
-    let fallback = [fallback_route.clone()];
-    let source: &[RouteSnapshot] = if routes.is_empty() { &fallback } else { routes };
-    let mut model_counts: HashMap<&str, usize> = HashMap::with_capacity(source.len());
-    for route in source {
-        *model_counts.entry(route.model_id.as_str()).or_insert(0) += 1;
-    }
-    source
-        .iter()
-        .map(|route| {
-            let count = model_counts
-                .get(route.model_id.as_str())
-                .copied()
-                .unwrap_or(0);
-            let token = if count > 1 && !route.route_name.is_empty() {
-                format!("{}/{}", route.route_name, route.model_id)
-            } else {
-                route.model_id.clone()
-            };
-            let reasoning_efforts = if route.reasoning {
-                ThinkingLevel::ORDER
-                    .iter()
-                    .copied()
-                    .filter(|level| route.thinking_map.contains_key(level))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            ModelOptionInfo {
-                token,
-                reasoning_efforts,
+    let candidates = if routes.is_empty() {
+        std::slice::from_ref(parent_route)
+    } else {
+        routes
+    };
+    match super::model::resolve_route_preferring_provider(
+        candidates,
+        Some(parent_route.route_name.as_str()),
+        token,
+    ) {
+        Ok(route) => Ok(route.clone()),
+        Err(protocol::ModelTokenError::Ambiguous { choices, .. }) => Err(
+            RouteLookupError::Invalid(SubagentError::InvalidArguments(format!(
+                "ambiguous model '{token}'; specify provider/model (candidates: {})",
+                choices.join(", ")
+            ))),
+        ),
+        Err(protocol::ModelTokenError::Unknown { .. }) => {
+            // Preserve the legacy single-model provider alias for role files only.
+            if !token.contains('/') {
+                let mut matching = candidates.iter().filter(|r| r.route_name == token);
+                if let (Some(route), None) = (matching.next(), matching.next()) {
+                    return Ok(route.clone());
+                }
             }
-        })
-        .collect()
+            Err(RouteLookupError::Unknown(token.to_string()))
+        }
+    }
 }
 
 pub fn build_child_capabilities(
@@ -365,11 +449,6 @@ pub fn build_child_capabilities(
     } else {
         Vec::new()
     };
-    let available_models = if can_spawn {
-        available_model_options(&config.routes, &config.route)
-    } else {
-        Vec::new()
-    };
     AgentCapabilities {
         self_path: agent_path.to_string(),
         role_name: config.role.name.clone(),
@@ -380,7 +459,7 @@ pub fn build_child_capabilities(
         max_resident_subagents,
         wait_bounds: config.reload_spec.wait_bounds,
         available_roles,
-        available_models,
+        available_models: Vec::new(),
         role_output: config.role.output.clone(),
     }
 }
@@ -558,6 +637,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt(
         agent_path,
         role_catalog,
         child_control_slot,
+        false,
         None,
     )
 }
@@ -568,9 +648,11 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
     agent_path: &str,
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
+    model_grades: bool,
     overrides: Option<ChildBridgeOverrides>,
 ) -> (PromptBundle, Arc<ToolBridge>) {
-    let effective_can_bg = config.can_background_bash && config.effective_tool_scope.allows("bash");
+    let effective_can_bg =
+        config.can_background_bash && supports_background_bash(&config.effective_tool_scope);
     let effective_scope = tighten_scope_for_max_resident(
         tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
         config.reload_spec.max_resident_subagents,
@@ -620,7 +702,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
         .any(|name| effective_scope.allows(name));
     if coord_allowed {
         if let Some(slot) = child_control_slot {
-            bridge.register_agents(slot, config.reload_spec.wait_bounds);
+            bridge.register_agents_with_grades(slot, config.reload_spec.wait_bounds, model_grades);
         }
     }
     let bridge = Arc::new(bridge);
@@ -666,6 +748,7 @@ pub(crate) fn preview_child_agent_surface_with(
     agent_path: &str,
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
+    model_grades: bool,
     overrides: Option<ChildBridgeOverrides>,
 ) -> (String, String, Vec<ToolSpec>) {
     let (bundle, bridge) = build_child_tool_bridge_and_prompt_with(
@@ -674,6 +757,7 @@ pub(crate) fn preview_child_agent_surface_with(
         agent_path,
         role_catalog,
         child_control_slot,
+        model_grades,
         overrides,
     );
     let tool_defs = bridge.tool_definitions();
@@ -689,7 +773,14 @@ pub(crate) fn preview_child_agent_surface(
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
 ) -> (String, String, Vec<ToolSpec>) {
-    preview_child_agent_surface_with(config, agent_path, role_catalog, child_control_slot, None)
+    preview_child_agent_surface_with(
+        config,
+        agent_path,
+        role_catalog,
+        child_control_slot,
+        false,
+        None,
+    )
 }
 
 /// Builds the child's immutable execution restrictions & output schema summary for `<fork_context>`.
@@ -930,7 +1021,10 @@ pub fn copy_inherited_images_nofollow_with_roots(
                     .and_then(|name| name.to_str())
                     .filter(|name| !name.is_empty() && *name != "." && *name != "..")
                     .ok_or_else(|| {
-                        SubagentError::Persistence("invalid inherited image file name".into())
+                        SubagentError::Persistence(format!(
+                            "invalid inherited image file name: {}",
+                            src.display()
+                        ))
                     })?;
                 let target_name = allocate_unique_filename(file_name, &mut used_names);
                 let dst = child_images_dir.join(target_name);
@@ -987,14 +1081,28 @@ fn ensure_private_real_dir(dir: &Path) -> Result<(), SubagentError> {
                 std::fs::DirBuilder::new()
                     .mode(0o700)
                     .create(dir)
-                    .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+                    .map_err(|e| {
+                        SubagentError::Persistence(format!(
+                            "cannot create child image directory {}: {e}",
+                            dir.display()
+                        ))
+                    })?;
             }
             #[cfg(not(unix))]
             {
-                std::fs::create_dir(dir).map_err(|e| SubagentError::Persistence(e.to_string()))?;
+                std::fs::create_dir(dir).map_err(|e| {
+                    SubagentError::Persistence(format!(
+                        "cannot create child image directory {}: {e}",
+                        dir.display()
+                    ))
+                })?;
             }
-            let meta = std::fs::symlink_metadata(dir)
-                .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+            let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+                SubagentError::Persistence(format!(
+                    "cannot stat child image directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(SubagentError::Persistence(format!(
                     "image directory is a symlink or not a directory: {}",
@@ -1003,7 +1111,10 @@ fn ensure_private_real_dir(dir: &Path) -> Result<(), SubagentError> {
             }
             Ok(())
         }
-        Err(err) => Err(SubagentError::Persistence(err.to_string())),
+        Err(err) => Err(SubagentError::Persistence(format!(
+            "cannot stat child image directory {}: {err}",
+            dir.display()
+        ))),
     }
 }
 
@@ -1047,8 +1158,12 @@ fn copy_image_file_nofollow(
             src.display()
         )));
     };
-    tools::write_nofollow_with_mode(child_images_dir, dst, &bytes, Some(0o600))
-        .map_err(|err| SubagentError::Persistence(err.to_string()))
+    tools::write_nofollow_with_mode(child_images_dir, dst, &bytes, Some(0o600)).map_err(|err| {
+        SubagentError::Persistence(format!(
+            "cannot write inherited image {}: {err}",
+            dst.display()
+        ))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1776,7 +1891,7 @@ mod tests {
             );
         }
 
-        // ForkTurns::None uses explicit > role.default > parent.
+        // A fresh context honors the configured role model.
         let (r_none, e_none) = resolve_child_route_and_effort(
             &parent_route,
             Some(ThinkingLevel::High),
@@ -1791,8 +1906,8 @@ mod tests {
         assert_eq!(r_none.model_id, "mini-reason");
         assert_eq!(e_none, Some(ThinkingLevel::Low));
 
-        // Overriding model under ForkTurns::None to a non-reasoning route while omitting reasoning_effort resolves to None.
-        let (r_non_reason, e_non_reason) = resolve_child_route_and_effort(
+        // A resolved grade never overrides a pinned role.
+        let (r_pinned, e_pinned) = resolve_child_route_and_effort(
             &parent_route,
             Some(ThinkingLevel::High),
             &routes,
@@ -1803,8 +1918,8 @@ mod tests {
             ThinkingLevel::Medium,
         )
         .unwrap();
-        assert_eq!(r_non_reason.model_id, "fast-plain");
-        assert_eq!(e_non_reason, None);
+        assert_eq!(r_pinned.model_id, "mini-reason");
+        assert_eq!(e_pinned, Some(ThinkingLevel::Low));
 
         // Overriding model under ForkTurns::None to a different-effort route while omitting reasoning_effort resolves cleanly via target default / clamp.
         let (r_diff, e_diff) = resolve_child_route_and_effort(
@@ -1854,7 +1969,7 @@ mod tests {
             SubagentError::InvalidArguments(_)
         ));
 
-        // `model = "inherit"` (either explicit or on role.default_model) resolves to parent_route.
+        // Legacy inherit selects the parent only when the role has no fixed model.
         let mut inherit_role = role_with_defaults.clone();
         inherit_role.default_model = Some("INHERIT".to_string());
         let (r_role_inherit, _) = resolve_child_route_and_effort(
@@ -1881,7 +1996,139 @@ mod tests {
             ThinkingLevel::Medium,
         )
         .unwrap();
-        assert_eq!(r_explicit_inherit.model_id, "gpt-5");
+        assert_eq!(r_explicit_inherit.model_id, "mini-reason");
+
+        // Unknown fixed role model falls back to parent model with RoleModelFallback,
+        // while an unknown explicit model fails loudly.
+        let missing_role = AgentRole {
+            name: "missing_model_role".to_string(),
+            description: "Role with unavailable fixed model".to_string(),
+            default_model: Some("nonexistent-model".to_string()),
+            ..Default::default()
+        };
+        let resolved_fb = resolve_child_route_detailed(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            &missing_role,
+            ForkTurns::None,
+            None,
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(resolved_fb.route.model_id, parent_route.model_id);
+        assert_eq!(resolved_fb.thinking_level, Some(ThinkingLevel::High));
+        assert!(!resolved_fb.from_catalog);
+        assert_eq!(
+            resolved_fb.role_model_fallback,
+            Some(RoleModelFallback {
+                role_name: "missing_model_role".to_string(),
+                requested_model: "nonexistent-model".to_string(),
+                fallback_model: crate::subagents::model::route_token(&parent_route),
+                fell_back_to_parent: true,
+                inherited_parent_history: false,
+            })
+        );
+        let fallback_grade_fb = resolve_child_route_with_fallback(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            &missing_role,
+            ForkTurns::None,
+            None,
+            Some("mini-reason"),
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(fallback_grade_fb.route.model_id, "mini-reason");
+        assert!(fallback_grade_fb.from_catalog);
+        assert_eq!(
+            fallback_grade_fb.role_model_fallback,
+            Some(RoleModelFallback {
+                role_name: "missing_model_role".to_string(),
+                requested_model: "nonexistent-model".to_string(),
+                fallback_model: "mini/mini-reason".to_string(),
+                fell_back_to_parent: false,
+                inherited_parent_history: false,
+            })
+        );
+        let explicit_missing = resolve_child_route_detailed(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            default_role,
+            ForkTurns::None,
+            Some("nonexistent-model"),
+            None,
+            ThinkingLevel::Medium,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            explicit_missing,
+            SubagentError::InvalidArguments(msg) if msg.contains("unknown model")
+        ));
+
+        // Ambiguous bare model prefers parent provider, otherwise errors with candidates.
+        let mut alt_provider_parent = parent_route.clone();
+        alt_provider_parent.route_name = "anthropic".to_string();
+        let openai_shared = test_route(
+            "openai",
+            "shared-m",
+            ApiBackend::ChatCompletions,
+            true,
+            None,
+            &[ThinkingLevel::Medium],
+            64_000,
+            false,
+        );
+        let mut anthropic_shared = openai_shared.clone();
+        anthropic_shared.route_name = "anthropic".to_string();
+        let mut azure_shared = openai_shared.clone();
+        azure_shared.route_name = "azure".to_string();
+        let shared_routes = [openai_shared.clone(), anthropic_shared];
+        let shared_role = AgentRole {
+            name: "shared_role".to_string(),
+            description: "Shared bare model".to_string(),
+            default_model: Some("shared-m".to_string()),
+            ..Default::default()
+        };
+        let preferred = resolve_child_route_detailed(
+            &alt_provider_parent,
+            Some(ThinkingLevel::Medium),
+            &shared_routes,
+            &shared_role,
+            ForkTurns::None,
+            None,
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(preferred.route.route_name, "anthropic");
+        assert!(preferred.role_model_fallback.is_none());
+
+        let foreign_routes = [openai_shared, azure_shared];
+        let ambiguous_err = resolve_child_route_detailed(
+            &alt_provider_parent,
+            Some(ThinkingLevel::Medium),
+            &foreign_routes,
+            &shared_role,
+            ForkTurns::None,
+            None,
+            None,
+            ThinkingLevel::Medium,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            ambiguous_err,
+            SubagentError::InvalidArguments(msg)
+                if msg.contains("ambiguous model 'shared-m'")
+                    && msg.contains("openai/shared-m")
+                    && msg.contains("azure/shared-m")
+        ));
 
         // tighten_session_policy verification.
         let tmp = tempfile::tempdir().unwrap();

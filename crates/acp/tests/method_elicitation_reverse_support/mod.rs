@@ -345,7 +345,7 @@ impl Scene {
                             assert!(!self.rig.gateway().complete_elicitation(elicitation));
                             json!({"action":"decline"})
                         } else if self.action == "accept" {
-                            json!({"action":"accept","content":{"answer":ACCEPTED}})
+                            json!({"action":"accept","content":{"q1":ACCEPTED}})
                         } else {
                             json!({"action":self.action})
                         };
@@ -577,7 +577,7 @@ impl Scene {
             let request = self.observed_elicitation.as_ref().unwrap().request.clone();
             self.reply(
                 &request,
-                json!({"action":"accept","content":{"answer":ACCEPTED}}),
+                json!({"action":"accept","content":{"q1":ACCEPTED}}),
             )
             .await;
         }
@@ -621,7 +621,7 @@ impl Scene {
             assert!(observed
                 .finished_reply(
                     &self.rig,
-                    &json!({"action":"accept","content":{"answer":ACCEPTED}})
+                    &json!({"action":"accept","content":{"q1":ACCEPTED}})
                 )
                 .is_none());
         } else {
@@ -633,7 +633,7 @@ impl Scene {
             .as_ref()
             .filter(|_| !self.duplicate_at_eof)
         {
-            let result = json!({"action":"accept","content":{"answer":ACCEPTED}});
+            let result = json!({"action":"accept","content":{"q1":ACCEPTED}});
             let position = observed
                 .finished_reply(&self.rig, &result)
                 .expect("exact client reply flushed");
@@ -796,16 +796,57 @@ fn frames(input: &[Value]) -> Vec<&Value> {
     }
     result
 }
-fn schema(secret: bool) -> Value {
+fn expected_projected_form_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "q1": {
+                "type": "string",
+                "title": "Choice",
+                "description": "Choose an ordinary answer",
+                "oneOf": [
+                    {"const": ACCEPTED, "title": ACCEPTED, "description": "Primary option"},
+                    {"const": "Alternate", "title": "Alternate", "description": "Secondary option"},
+                    {"const": "__other__", "title": "Other", "description": "Type a custom answer below"}
+                ]
+            },
+            "q1_other": {
+                "type": "string",
+                "title": "Choice (Other)",
+                "description": "Required if you selected Other; optional note otherwise"
+            }
+        },
+        "required": ["q1"]
+    })
+}
+fn ask_user_questions(secret: bool) -> Value {
     if secret {
-        json!({"type":"object","properties":{"apiKey":{"type":"string"}},"required":["apiKey"]})
+        json!({
+            "questions": [{
+                "header": "API key",
+                "question": "Please enter your API key to continue",
+                "options": [
+                    {"label": "Enter", "description": "Enter credential"},
+                    {"label": "Skip", "description": "Skip"}
+                ]
+            }]
+        })
     } else {
-        json!({"type":"object","properties":{"answer":{"type":"string","minLength":1,"maxLength":128}},"required":["answer"]})
+        json!({
+            "questions": [{
+                "header": "Choice",
+                "question": "Choose an ordinary answer",
+                "options": [
+                    {"label": ACCEPTED, "description": "Primary option"},
+                    {"label": "Alternate", "description": "Secondary option"}
+                ]
+            }]
+        })
     }
 }
 fn ask_and_bash(secret: bool) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {request_id:String::new(),response:ConversationResponse::assistant("",vec![
-        ToolCall {id:"elicit-ask".into(),name:"ask_user".into(),arguments:json!({"question":if secret {"A secure entry is required"} else {"Choose an ordinary answer"},"schema":schema(secret)}).to_string()},
+        ToolCall {id:"elicit-ask".into(),name:"ask_user".into(),arguments:ask_user_questions(secret).to_string()},
         ToolCall {id:"elicit-after".into(),name:"bash".into(),arguments:json!({"command":"printf ELICITATION_REAL_EFFECT > elicitation-side-effect.ran"}).to_string()},
     ])}])
 }
@@ -827,7 +868,7 @@ fn assert_form_request(evidence: &Evidence) {
     assert_eq!(evidence.requests.len(), 1, "one actual reverse request");
     let params = &evidence.requests[0]["params"];
     assert_eq!(params["mode"], "form");
-    assert_eq!(params["requestedSchema"], schema(false));
+    assert_eq!(params["requestedSchema"], expected_projected_form_schema());
     assert!(params.get("url").is_none() && params.get("elicitationId").is_none());
     assert!(
         frames(&evidence.frames)
@@ -951,7 +992,10 @@ async fn run_form_action(flavor: ProtocolFlavor, action: &str, duplicate_at_eof:
     );
     if action == "accept" {
         let answer: Value = serde_json::from_str(&evidence.results["elicit-ask"].content).unwrap();
-        assert_eq!(answer, json!({"answer":ACCEPTED}));
+        assert_eq!(
+            answer,
+            json!({"answers": [{"header": "Choice", "question": "Choose an ordinary answer", "selected": [ACCEPTED]}]})
+        );
         assert!(evidence
             .model_inputs
             .iter()
@@ -1015,7 +1059,7 @@ pub async fn late_reply(flavor: ProtocolFlavor) {
     scene
         .reply(
             &request,
-            json!({"action":"accept","content":{"answer":LATE}}),
+            json!({"action":"accept","content":{"q1":"__other__","q1_other":LATE}}),
         )
         .await;
     let next = scene.followup().await;

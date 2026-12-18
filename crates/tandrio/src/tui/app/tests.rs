@@ -1253,7 +1253,7 @@ fn readonly_group_items(user: &str, files: &[&str]) -> Vec<ConversationItem> {
         .map(|(index, path)| protocol::ToolCall {
             id: format!("r{index}"),
             name: "read_file".into(),
-            arguments: serde_json::json!({ "target_file": path }).to_string(),
+            arguments: serde_json::json!({ "file_path": path }).to_string(),
         })
         .collect::<Vec<_>>();
     let mut items = vec![

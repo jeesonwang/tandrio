@@ -1,4 +1,4 @@
-use super::{schema, AcpTestRig, ACCEPTED};
+use super::{expected_projected_form_schema, AcpTestRig, ACCEPTED};
 use crate::method_executor::{Direction, RpcLedger};
 use serde_json::{json, Value};
 
@@ -89,13 +89,13 @@ fn select(version: u32, sent: &[Value], received: &[Value], dispatched: &[usize]
     if session.trim().is_empty()
         || form["params"]["sessionId"].as_str() != Some(session)
         || form["params"]["mode"] != "form"
-        || form["params"]["requestedSchema"] != schema(false)
+        || form["params"]["requestedSchema"] != expected_projected_form_schema()
         || form["params"].get("url").is_some()
         || form["params"].get("elicitationId").is_some()
     {
         return None;
     }
-    let expected = json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{"answer":ACCEPTED}}});
+    let expected = json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{"q1":ACCEPTED}}});
     (actual == &expected).then_some(reply_tx + 1)
 }
 

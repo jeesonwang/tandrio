@@ -220,7 +220,7 @@ async fn v2_acceptance_and_upserts() {
             vec![tool(
                 "todo-1",
                 "todo_write",
-                r#"{"merge":false,"todos":[{"id":"1","content":"Inspect the crate","status":"pending"}]}"#,
+                r#"{"todos":[{"id":"1","content":"Inspect the crate","status":"pending"}]}"#,
             )],
         ),
         finish(
@@ -240,7 +240,7 @@ async fn v2_acceptance_and_upserts() {
                 tool(
                     "write-1",
                     "write_file",
-                    r#"{"path":"note.txt","content":"preview"}"#,
+                    r#"{"file_path":"note.txt","content":"preview"}"#,
                 ),
             ],
         ),
@@ -598,7 +598,7 @@ async fn v2_cancelled_todo_is_plan_status_cancelled() {
             vec![tool(
                 "todo-1",
                 "todo_write",
-                r#"{"merge":false,"todos":[{"id":"1","content":"Drop this","status":"cancelled"}]}"#,
+                r#"{"todos":[{"id":"1","content":"Drop this","status":"cancelled"}]}"#,
             )],
         ),
         finish(vec![], "done", vec![]),
@@ -1894,7 +1894,7 @@ async fn v2_get_task_output_waits_for_background_output_to_be_written() {
     let args = json!({
         "command": "while [ ! -f acp-release-wait-task ]; do sleep 0.02; done; printf 'BG-BARRIER-%s\\n' 'WITNESS'; sleep 0.1",
         "block_until_ms": 0,
-        "timeout_ms": 30_000,
+        "timeout": 30_000,
     });
     let started = Arc::new(Notify::new());
     let (events_tx, events_rx) = oneshot::channel();

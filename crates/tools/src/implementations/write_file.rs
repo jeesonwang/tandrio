@@ -11,11 +11,12 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WriteFileArgs {
     #[schemars(
         description = "The path of the file to write. Relative to the workspace or absolute."
     )]
-    pub path: String,
+    pub file_path: String,
     #[schemars(description = "The full file content to write.")]
     pub content: String,
 }
@@ -36,9 +37,10 @@ impl Tool for WriteFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Create or overwrite a file.\n\n\
-         - Before overwriting an existing file, review its entire current contents with read_file in an earlier response. For a partial edit use edit_file.\n\
-         - Parent directories are created for you."
+        "Create or overwrite a file.\n\
+         Parent directories are created as needed. \
+         Before overwriting an existing file, read it first with read_file in this conversation (even a partial read, empty-file read, or file attachment counts; grep, bash output, and prior blind edit_file calls do not), and re-read if the file changed since your last read or write. \
+         Check what to preserve before replacing a file. Prefer edit_file for targeted changes."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -46,88 +48,44 @@ impl Tool for WriteFileTool {
     }
 
     fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
-        let path = crate::classifier_input::redact_and_bound(
-            &args.path,
+        let file_path = crate::classifier_input::redact_and_bound(
+            &args.file_path,
             crate::classifier_input::MAX_STRING_CHARS,
         );
         let text = serde_json::json!({
-            "path": path.text,
+            "file_path": file_path.text,
             "content_lines": args.content.lines().count(),
             "content_bytes": args.content.len(),
         })
         .to_string();
         ClassifierProjection {
             text,
-            truncated: path.truncated,
+            truncated: file_path.truncated,
         }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.path);
+        let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.file_path);
         let display_path = ctx.format_display_path(&path);
         let checked = match validate_edit_precondition(ctx, &path, EditOpKind::WriteFile).await {
             Ok(checked) => checked,
-            Err(error) => return error.tool_result_for(ctx, &path, "write_file failed"),
+            Err(error) => {
+                let summary = crate::path_failure_summary(&display_path, &error.to_string());
+                return error.tool_result_for(ctx, &path, &summary);
+            }
         };
         let (kind, precondition) = match checked {
-            EditPrecondition::Verified { revision, .. }
-            | EditPrecondition::VerifiedUnchanged {
-                revision: Some(revision),
-            } => (
+            EditPrecondition::Verified { revision, .. } => (
                 Some(EditKind::Update),
                 WritePrecondition::CheckRevision(revision),
             ),
-            EditPrecondition::VerifiedUnchanged { revision: None } => {
-                match ctx.read_text_snapshot(&path).await {
-                    Ok(TextSnapshot::Present { text, revision }) => {
-                        if let Some(reads) = &ctx.file_reads {
-                            let Some(key) = ctx.file_read_key(&path) else {
-                                return EditGuardError::Backend(crate::BackendError::denied(
-                                    "use a path without '..' for a tracked edit with the local file backend",
-                                ))
-                                .tool_result("write_file failed");
-                            };
-                            if reads
-                                .get(&key)
-                                .is_none_or(|base| base.digest != crate::file_read_digest(&text))
-                            {
-                                return EditGuardError::Stale.tool_result_for(
-                                    ctx,
-                                    &path,
-                                    "write_file failed",
-                                );
-                            }
-                        }
-                        (
-                            Some(EditKind::Update),
-                            WritePrecondition::CheckRevision(revision),
-                        )
-                    }
-                    Ok(TextSnapshot::Missing) => {
-                        (Some(EditKind::Create), WritePrecondition::CreateIfAbsent)
-                    }
-                    Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-                        return ToolRunResult::from_outcome(
-                            protocol::InvocationOutcome::Cancelled,
-                            "cancelled",
-                            "write_file failed",
-                        );
-                    }
-                    Err(err) => {
-                        return ToolRunResult::new(
-                            false,
-                            format!("failed to read {display_path}: {}", err.user_message()),
-                            "write_file failed",
-                        )
-                    }
-                }
-            }
             EditPrecondition::Missing => {
                 (Some(EditKind::Create), WritePrecondition::CreateIfAbsent)
             }
             EditPrecondition::ConfidentialWrite => (None, WritePrecondition::None),
             EditPrecondition::DeferredReadApproval => {
-                return EditGuardError::BlockedRead.tool_result("write_file failed")
+                let summary = crate::path_failure_summary(&display_path, "permission denied");
+                return EditGuardError::BlockedRead.tool_result(&summary);
             }
             EditPrecondition::Untracked => {
                 if ctx
@@ -149,15 +107,16 @@ impl Tool for WriteFileTool {
                             return ToolRunResult::from_outcome(
                                 protocol::InvocationOutcome::Cancelled,
                                 "cancelled",
-                                "write_file failed",
+                                crate::path_failure_summary(&display_path, "cancelled"),
                             );
                         }
                         Err(err) => {
+                            let reason = err.user_message();
                             return ToolRunResult::new(
                                 false,
-                                format!("failed to read {display_path}: {}", err.user_message()),
-                                "write_file failed",
-                            )
+                                format!("failed to read {display_path}: {reason}"),
+                                crate::path_failure_summary(&display_path, &reason),
+                            );
                         }
                     }
                 }
@@ -172,7 +131,6 @@ impl Tool for WriteFileTool {
         let key = ctx.file_read_key(&path);
         let token = ctx.observe_change_before(&path).await;
         let mut evidence = None;
-        let mut local_cache = None;
         let mut failure_outcome = protocol::InvocationOutcome::Failed;
         let write_result = match commit_ctx
             .commit_text(&path, &args.content, precondition)
@@ -189,47 +147,41 @@ impl Tool for WriteFileTool {
                             total_lines: args.content.lines().count(),
                         })
                 });
-                if let Some(FileReadEvidence::Write { key, digest, .. }) = &evidence {
-                    if ctx.is_local_native_file_io() && !receipt.after_invalid {
-                        let revision = match &receipt.after {
-                            Some(TextSnapshot::Present { revision, .. }) => Some(revision.clone()),
-                            _ => None,
-                        };
-                        local_cache = Some(crate::LocalReadCache {
-                            key: key.clone(),
-                            digest: *digest,
-                            local_stat: crate::local_stat_if_matching_len(
-                                &path,
-                                args.content.len() as u64,
-                            ),
-                            revision,
-                        });
-                    }
-                }
                 Ok(())
             }
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                 return ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "cancelled",
-                    "write_file failed",
+                    crate::path_failure_summary(&display_path, "cancelled"),
                 );
             }
             Err(err) => {
                 if err.kind() == BackendErrorKind::Denied {
                     failure_outcome = protocol::InvocationOutcome::Denied;
                 }
-                Err(std::io::Error::other(err.user_message()))
+                let mut message = err.user_message();
+                if kind == Some(EditKind::Update)
+                    && err.kind() == BackendErrorKind::Conflict
+                    && message.starts_with("revision changed")
+                    && !message.contains("read_file")
+                {
+                    message.push_str(
+                        ". Read it again with read_file and revise the change before retrying.",
+                    );
+                }
+                Err(std::io::Error::other(message))
             }
         };
         let write_result = crate::changes::apply_write_fault(&path, write_result);
         let write_ok = write_result.is_ok();
         ctx.observe_change_after(token, write_ok).await;
         if let Err(err) = write_result {
+            let reason = err.to_string();
             return ToolRunResult::from_outcome(
                 failure_outcome,
-                format!("failed to write {display_path}: {err}"),
-                "write_file failed",
+                format!("failed to write {display_path}: {reason}"),
+                crate::path_failure_summary(&display_path, &reason),
             );
         }
 
@@ -240,7 +192,6 @@ impl Tool for WriteFileTool {
             format!("{display_path} ({n} lines)"),
         )
         .with_file_read_evidence(evidence)
-        .with_local_read_cache(local_cache)
         .with_display(ToolDisplayData::Edit(EditDisplay {
             path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
             kind: kind.unwrap_or(EditKind::Update),
@@ -260,6 +211,74 @@ mod tests {
     use crate::rules::{PermissionPolicy, SessionPolicy, WritePathGuard};
     use crate::tool::Tool;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn write_file_rejects_legacy_path_alias() {
+        assert!(serde_json::from_value::<WriteFileArgs>(serde_json::json!({
+            "path": "note",
+            "content": "x"
+        }))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn write_conflicts_request_a_reread_only_for_changed_revisions() {
+        struct ConcurrentWriter;
+
+        #[async_trait]
+        impl crate::FileChangeObserver for ConcurrentWriter {
+            async fn before_write(
+                &self,
+                _ctx: &ToolContext,
+                path: &std::path::Path,
+            ) -> Option<crate::FileChangeToken> {
+                tokio::fs::write(path, "other").await.unwrap();
+                None
+            }
+
+            async fn after_write(
+                &self,
+                _ctx: &ToolContext,
+                _token: crate::FileChangeToken,
+                _write_ok: bool,
+            ) {
+            }
+        }
+
+        for existing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            let target = cwd.join("note");
+            let reads = crate::FileReadState::default();
+            let ctx = ToolContext::new(cwd, CancellationToken::new())
+                .with_file_reads(Default::default(), reads.clone());
+            let args = || WriteFileArgs {
+                file_path: "note".into(),
+                content: "draft".into(),
+            };
+            if existing {
+                let created = WriteFileTool.run(&ctx, args()).await;
+                assert!(created.ok, "{}", created.prompt_text);
+                reads.apply(&created.file_read_evidence.unwrap());
+            }
+            let ctx = ctx.with_changes(std::sync::Arc::new(ConcurrentWriter));
+            let result = WriteFileTool.run(&ctx, args()).await;
+            assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
+            assert!(result.file_read_evidence.is_none());
+            let reason = if existing {
+                "revision changed"
+            } else {
+                "file already exists"
+            };
+            assert!(
+                result.prompt_text.contains(reason),
+                "{}",
+                result.prompt_text
+            );
+            assert_eq!(result.prompt_text.contains("read_file"), existing);
+            assert_eq!(tokio::fs::read_to_string(target).await.unwrap(), "other");
+        }
+    }
 
     #[tokio::test]
     async fn write_file_calls_write_guard_before_create_dir_all() {
@@ -315,7 +334,7 @@ mod tests {
             .run(
                 &ctx,
                 WriteFileArgs {
-                    path: target.to_string_lossy().into_owned(),
+                    file_path: target.to_string_lossy().into_owned(),
                     content: "nope".into(),
                 },
             )
@@ -324,5 +343,46 @@ mod tests {
         assert!(result.prompt_text.starts_with("permission denied"));
         assert!(!target.exists());
         assert!(!outside.path().join("escape").exists());
+        assert!(
+            result.summary.contains("escape/nested.txt ("),
+            "{}",
+            result.summary
+        );
+        assert!(
+            !result.summary.contains("write_file failed"),
+            "{}",
+            result.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_failure_summary_includes_path_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, "before").unwrap();
+
+        let mut ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        ctx.file_reads = Some(crate::FileReadState::default());
+
+        let unread = WriteFileTool
+            .run(
+                &ctx,
+                WriteFileArgs {
+                    file_path: "existing.txt".into(),
+                    content: "after".into(),
+                },
+            )
+            .await;
+        assert!(!unread.ok);
+        assert!(
+            unread.summary.starts_with("existing.txt ("),
+            "{}",
+            unread.summary
+        );
+        assert!(
+            !unread.summary.contains("write_file failed"),
+            "{}",
+            unread.summary
+        );
     }
 }

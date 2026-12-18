@@ -911,6 +911,10 @@ fn compact_header(entry: &TranscriptEntry) -> bool {
             entry,
             TranscriptEntry::SubagentRow { .. } | TranscriptEntry::SubagentWait { .. }
         )
+        || matches!(
+            entry,
+            TranscriptEntry::SubagentFailure { collapsed, .. } if *collapsed
+        )
 }
 
 fn display_entries<'a>(
@@ -1180,6 +1184,7 @@ mod tests {
                 Some(TranscriptEntry::SubagentRow { .. }) => "subagent",
                 Some(TranscriptEntry::SubagentWait { .. }) => "wait",
                 Some(TranscriptEntry::SubagentSlot { .. }) => "slot",
+                Some(TranscriptEntry::SubagentFailure { .. }) => "subagent_failure",
                 None => "missing",
             })
             .collect();

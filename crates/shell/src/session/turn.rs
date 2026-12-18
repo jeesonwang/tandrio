@@ -42,6 +42,7 @@ use super::{
     SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey, TurnOutcome,
     TurnPreparation, TurnRequest,
 };
+use crate::subagents::{model::SpawnModels, ModelDirectives};
 
 #[cfg(any(test, feature = "test-support"))]
 static NEXT_TURN_PANIC: AtomicBool = AtomicBool::new(false);
@@ -942,6 +943,7 @@ fn request_has_compaction_continuation(items: &[ConversationItem]) -> bool {
 /// * `ctx` - Shared session state and services, including chat persistence, the
 ///   sampler, tools, permissions, model configuration, and event reporting.
 pub(crate) struct TurnExecution {
+    spawn_models: SpawnModels,
     tools: tools::ToolSnapshot,
     extension_context: String,
 }
@@ -952,6 +954,15 @@ impl TurnExecution {
             return self.tools.definitions();
         };
         let mut specs = surface.tool_specs.clone();
+        if ctx.bridge.agent_control().is_some() && self.tools.contains("spawn_agent") {
+            if let Some(spawn) = specs.iter_mut().find(|spec| spec.name == "spawn_agent") {
+                tools::SpawnAgentTool::set_model_grades(
+                    &mut spawn.parameters,
+                    self.spawn_models.has_grades(),
+                );
+                spawn.description = tools::SpawnAgentTool::DESCRIPTION.to_string();
+            }
+        }
         // Refresh the inherited wait declaration while preserving its timeout bounds and tool order.
         if let Some(wait) = specs.iter_mut().find(|spec| spec.name == "wait_agent") {
             if let Some(properties) = wait
@@ -1102,6 +1113,7 @@ async fn inject_at_safe_point(
     target: &TurnKey,
     cancel: &CancellationToken,
     identical_tool_calls: &mut IdenticalToolCallRun,
+    directives: &mut ModelDirectives,
     close_if_empty: bool,
 ) -> Result<SafePointInjection, TurnOutcome> {
     let injection = if let Some(drainer) = &ctx.inbox_drainer {
@@ -1111,6 +1123,7 @@ async fn inject_at_safe_point(
             cancel,
             false,
             !close_if_empty,
+            directives,
         )
         .await?;
         if cancel.is_cancelled() {
@@ -1129,7 +1142,7 @@ async fn inject_at_safe_point(
             > 0;
         if close_if_empty && !user_steer && !agent_message {
             let late_user = super::steer::inject_pending_steers_with_empty_pause(
-                ctx, target, cancel, true, true,
+                ctx, target, cancel, true, true, directives,
             )
             .await?;
             if late_user {
@@ -1147,8 +1160,15 @@ async fn inject_at_safe_point(
         }
     } else {
         SafePointInjection {
-            user_steer: super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty)
-                .await?,
+            user_steer: super::steer::inject_pending_steers_with_empty_pause(
+                ctx,
+                target,
+                cancel,
+                close_if_empty,
+                true,
+                directives,
+            )
+            .await?,
             agent_message: false,
         }
     };
@@ -1338,6 +1358,9 @@ async fn process_conversation_turn_inner(
         None
     };
 
+    // Human interjections are bound when their lease is persisted. Do not scan
+    // inherited history or treat parent-agent messages as human instructions.
+    let mut directives = ModelDirectives::default();
     ctx.compact.begin_prompt();
     let attached = if !input.is_background_wake {
         let attached = match &input.mention_input {
@@ -1345,20 +1368,20 @@ async fn process_conversation_turn_inner(
             None => AttachResult::default(),
         };
         if input.persisted_prompt_index.is_none() {
-            if let Err(error) = ctx
-                .chat
-                .push_item(ConversationItem::User(UserItem {
-                    client_message: None,
-                    content: input.content,
-                    images: input.images,
-                    prompt_index,
-                    skill_invocation: input.skill_invocation,
-                    created_at: None,
-                    interjection: false,
-                    user_authored_text: input.user_authored_text,
-                }))
-                .await
-            {
+            let user = UserItem {
+                client_message: None,
+                content: input.content,
+                images: input.images,
+                prompt_index,
+                skill_invocation: input.skill_invocation,
+                created_at: None,
+                interjection: false,
+                user_authored_text: input.user_authored_text,
+            };
+            if exec.tools.contains("spawn_agent") {
+                directives.apply_user(&user, &ctx.routes, Some(ctx.route_name.as_str()));
+            }
+            if let Err(error) = ctx.chat.push_item(ConversationItem::User(user)).await {
                 ctx.rewind
                     .mark_taint(CheckpointTaint::IncompleteCheckpoint {
                         reason: "indexed user persistence failed".into(),
@@ -1369,6 +1392,22 @@ async fn process_conversation_turn_inner(
                     };
                 }
                 return persistence_outcome(&ctx.events, error);
+            }
+        } else if exec.tools.contains("spawn_agent") {
+            let items = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+                res = ctx.chat.items() => res.ok(),
+            };
+            if cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
+            }
+            if let Some(ConversationItem::User(user)) = items.as_deref().and_then(|snap| {
+                snap.iter().rev().find(
+                    |i| matches!(i, ConversationItem::User(u) if u.prompt_index == prompt_index),
+                )
+            }) {
+                directives.apply_user(user, &ctx.routes, Some(ctx.route_name.as_str()));
             }
         }
         emit_attach_skip_notices(&ctx.events, &attached.skips);
@@ -1389,7 +1428,16 @@ async fn process_conversation_turn_inner(
     };
     let images_omitted_emitted = AtomicBool::new(false);
     loop {
-        match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, false).await {
+        match inject_at_safe_point(
+            &ctx,
+            &target,
+            &cancel,
+            &mut identical_tool_calls,
+            &mut directives,
+            false,
+        )
+        .await
+        {
             Ok(injection) if injection.user_steer => {
                 paused_turn_continuations = 0;
                 last_paused_text = None;
@@ -1587,12 +1635,6 @@ async fn process_conversation_turn_inner(
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         );
-        let step_context = super::CapturedRequestContext {
-            cache_policy: binding.fork_policy(),
-            surface: step_surface,
-            role_catalog: step_role_catalog,
-            parent_history_len: sample_anchor.item_count as usize,
-        };
         let agent_message_ids: Vec<String> = req
             .items
             .iter()
@@ -1629,14 +1671,8 @@ async fn process_conversation_turn_inner(
         let surface_batch_guard = super::ActiveSurfaceBatchGuard::enter(&ctx.request_surfaces);
         let batch_id = surface_batch_guard.batch_id();
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
-        let stream_dispatch = (!ctx.events.is_reliable()).then_some((
-            &ctx,
-            &exec,
-            &reads,
-            &mut stream_dispatcher,
-            batch_id,
-            &step_context,
-        ));
+        let stream_dispatch =
+            (!ctx.events.is_reliable()).then_some((&ctx, &exec, &reads, &mut stream_dispatcher));
         let (mut response, opened_text) = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
@@ -1839,8 +1875,15 @@ async fn process_conversation_turn_inner(
                 }
                 return empty_or_last_paused(&last_paused_text);
             }
-            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
-                .await
+            match inject_at_safe_point(
+                &ctx,
+                &target,
+                &cancel,
+                &mut identical_tool_calls,
+                &mut directives,
+                true,
+            )
+            .await
             {
                 Ok(injection) if injection.any() => {
                     if injection.user_steer {
@@ -1859,6 +1902,7 @@ async fn process_conversation_turn_inner(
                 Err(outcome) => return outcome,
             }
         }
+        let parent_history_len = sample_anchor.item_count as usize;
         let committed_batch = match persist_sample_response(
             &ctx,
             sample_anchor,
@@ -2008,8 +2052,15 @@ async fn process_conversation_turn_inner(
                 }
                 return terminal_outcome(&last_paused_text);
             }
-            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
-                .await
+            match inject_at_safe_point(
+                &ctx,
+                &target,
+                &cancel,
+                &mut identical_tool_calls,
+                &mut directives,
+                true,
+            )
+            .await
             {
                 Ok(injection) if injection.any() => {
                     if injection.user_steer {
@@ -2070,33 +2121,49 @@ async fn process_conversation_turn_inner(
             .as_ref()
             .filter(|_| ctx.events.is_reliable());
         let bind_turn_id = active_turn_id(&ctx);
-        if let Ok(mut slot) = ctx.request_surfaces.lock() {
-            let reviewed = ctx.bridge.reviewed_declarations();
-            for (index, call) in tool_calls.iter().enumerate() {
-                if !super::tool_calls::is_spawn_agent_invocation(call, &exec.tools, reviewed) {
-                    continue;
-                }
-                // Reliable dispatch passes the reserved display ID to ToolContext.
-                // Native dispatch uses the provider ID, including for early calls.
-                let execution_call_id = if let Some(batch) = reliable_batch {
-                    let Some(display_id) = batch
-                        .entries
-                        .get(index)
-                        .filter(|entry| entry.selected && entry.provider_call_id == call.id)
-                        .and_then(|entry| entry.display_id.as_deref())
+        let mut consumed_ordered: Vec<(String, crate::subagents::TakenOrderedDirective)> =
+            Vec::new();
+        if stop_reason != Some(StopReason::MaxTokens) {
+            if let Ok(mut slot) = ctx.request_surfaces.lock() {
+                let reviewed = ctx.bridge.reviewed_declarations();
+                for (index, call) in tool_calls.iter().enumerate() {
+                    let Some(role) =
+                        super::tool_calls::spawn_agent_role(call, &exec.tools, reviewed)
                     else {
                         continue;
                     };
-                    display_id
-                } else {
-                    &call.id
-                };
-                slot.record_in_batch(
-                    batch_id,
-                    bind_turn_id.clone(),
-                    execution_call_id,
-                    step_context.clone(),
-                );
+                    // Reliable dispatch passes the reserved display ID to ToolContext.
+                    // Native dispatch uses the provider ID, including for early calls.
+                    let execution_call_id = if let Some(batch) = reliable_batch {
+                        let Some(display_id) = batch
+                            .entries
+                            .get(index)
+                            .filter(|entry| entry.selected && entry.provider_call_id == call.id)
+                            .and_then(|entry| entry.display_id.as_deref())
+                        else {
+                            continue;
+                        };
+                        display_id
+                    } else {
+                        &call.id
+                    };
+                    let (requested, ordered) = directives.take_for_role_tracked(&role);
+                    if let Some(taken) = ordered {
+                        consumed_ordered.push((execution_call_id.to_owned(), taken));
+                    }
+                    slot.record_in_batch(
+                        batch_id,
+                        bind_turn_id.clone(),
+                        execution_call_id,
+                        super::CapturedRequestContext {
+                            cache_policy: binding.fork_policy(),
+                            spawn_models: Arc::new(exec.spawn_models.with_request(requested)),
+                            surface: Arc::clone(&step_surface),
+                            role_catalog: Arc::clone(&step_role_catalog),
+                            parent_history_len,
+                        },
+                    );
+                }
             }
         }
 
@@ -2156,7 +2223,13 @@ async fn process_conversation_turn_inner(
             super::tool_calls::ToolBatchExecution {
                 batch: ToolBatch::Continue,
                 any_succeeded,
+                succeeded_call_ids,
             } => {
+                for (call_id, taken) in consumed_ordered.into_iter().rev() {
+                    if !succeeded_call_ids.contains(&call_id) {
+                        directives.restore_ordered(taken);
+                    }
+                }
                 if any_succeeded {
                     paused_turn_continuations = 0;
                 }
@@ -2225,8 +2298,6 @@ pub(crate) type StreamDispatchCtx<'a> = (
     &'a TurnExecution,
     &'a BatchFileReads,
     &'a mut Option<StreamToolDispatcher>,
-    u64,
-    &'a super::CapturedRequestContext,
 );
 
 /// Bounded tail of one root sample. A new sample receives a distinct buffer.
@@ -2296,7 +2367,7 @@ pub(crate) async fn drain_sample(
                     return SampleOut::Outcome(outcome);
                 }
                 sampler.cancel(request_id);
-                if let Some((_, _, _, ref mut dispatcher, _, _)) = stream_dispatch {
+                if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                     if let Some(d) = dispatcher.take() {
                         d.abort_discard().await;
                     }
@@ -2380,24 +2451,10 @@ pub(crate) async fn drain_sample(
                                 exec,
                                 reads,
                                 ref mut dispatcher,
-                                batch_id,
-                                step_context,
                             )) = stream_dispatch
                             {
-                                if super::tool_calls::is_spawn_agent_invocation(
-                                    call,
-                                    &exec.tools,
-                                    ctx.bridge.reviewed_declarations(),
-                                ) {
-                                    if let Ok(mut slot) = ctx.request_surfaces.lock() {
-                                        slot.record_in_batch(
-                                            batch_id,
-                                            active_turn_id(ctx),
-                                            call.id.clone(),
-                                            (*step_context).clone(),
-                                        );
-                                    }
-                                }
+                                // Only file reads can dispatch early. Spawn bindings
+                                // are assigned once, in the final response's call order.
                                 let d = dispatcher.get_or_insert_with(|| {
                                     StreamToolDispatcher::with_reads(
                                         ctx,
@@ -2410,7 +2467,7 @@ pub(crate) async fn drain_sample(
                             }
                         }
                         SamplingEvent::Retrying { .. } => {
-                            if let Some((_, _, _, ref mut dispatcher, _, _)) = stream_dispatch {
+                            if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                                 if let Some(d) = dispatcher.take() {
                                     d.abort_discard().await;
                                 }
@@ -2428,7 +2485,7 @@ pub(crate) async fn drain_sample(
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     sampler.release_lagged(skipped);
-                    if let Some((_, _, _, ref mut dispatcher, _, _)) = stream_dispatch {
+                    if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                         if let Some(d) = dispatcher.take() {
                             d.abort_discard().await;
                         }
@@ -2436,7 +2493,7 @@ pub(crate) async fn drain_sample(
                     return sample_error(events, SamplingError::Lagged);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    if let Some((_, _, _, ref mut dispatcher, _, _)) = stream_dispatch {
+                    if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                         if let Some(d) = dispatcher.take() {
                             d.abort_discard().await;
                         }
@@ -2996,6 +3053,8 @@ pub(crate) fn spawn_turn_supervisor(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
+        let spawn_models = SpawnModels::for_session(&ctx);
+        ctx.bridge.refresh_spawn_grades(spawn_models.has_grades());
         let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
         let extension_context = if ctx.inherited_fork_surface.is_some() {
             String::new()
@@ -3003,6 +3062,7 @@ pub(crate) fn spawn_turn_supervisor(
             snapshot.extension_context
         };
         let exec = TurnExecution {
+            spawn_models,
             tools: snapshot.tools,
             extension_context,
         };
@@ -4772,7 +4832,7 @@ mod tests {
                     vec![ToolCall {
                         id: format!("c-{i}"),
                         name: "list_dir".into(),
-                        arguments: format!(r#"{{"path":"d{i}"}}"#),
+                        arguments: format!(r#"{{"file_path":"d{i}"}}"#),
                     }],
                 ),
             }]));
@@ -6216,6 +6276,7 @@ mod tests {
             CancellationToken::new(),
             ctx,
             super::TurnExecution {
+                spawn_models: Default::default(),
                 tools: tools::ToolSnapshot::default(),
                 extension_context: String::new(),
             },
@@ -6239,5 +6300,123 @@ mod tests {
             item,
             ConversationItem::AgentMessage(msg) if msg.message_id == "note-3"
         )));
+    }
+
+    #[tokio::test]
+    async fn leaf_forked_subagent_preserves_inherited_spawn_agent_spec() {
+        use std::sync::Mutex;
+        use tools::ErasedTool as _;
+
+        let mut spawn_spec = tools::ToolAdapter(tools::SpawnAgentTool::new(
+            crate::subagents::AgentControlSlot::new(),
+        ))
+        .definition();
+        tools::SpawnAgentTool::set_model_grades(&mut spawn_spec.parameters, true);
+        assert!(
+            spawn_spec.parameters["properties"].get("model").is_some(),
+            "parent spec must advertise model grades"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("leaf.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _probe) = scripted_handle_with_limits(vec![], 100_000, 100);
+        let (events, _rx) = crate::session::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::new());
+        let rewind = Arc::new(crate::session::RewindState::new(jsonl));
+        let current_turn_id = Arc::new(Mutex::new(None));
+        let change_turn = crate::session::TurnCtx::idle_change_turn();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge,
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::Responses, "test", "gpt-5"),
+            policy: tools::SessionPolicy::default(),
+            events,
+            max_turns: Some(100),
+            rewind,
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx,
+            test_hooks: crate::session::TurnTestHooks::default(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "sess-leaf".into(),
+            change_turn,
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id,
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: Some(Arc::new(crate::subagents::ForkRequestSurface {
+                effective_system_prompt: String::new(),
+                tool_specs: vec![spawn_spec.clone()],
+                inherited_environment_context: None,
+                effective_route: crate::subagents::PersistedRouteSettings {
+                    provider_id: "test".into(),
+                    model_id: "gpt-5".into(),
+                    api_backend: ApiBackend::Responses,
+                    auth_scheme: protocol::AuthScheme::None,
+                    base_url: "https://example.invalid".into(),
+                    context_window: 100_000,
+                    max_completion_tokens: 4096,
+                    context_window_overridden: false,
+                    max_completion_tokens_overridden: false,
+                    parallel_tool_calls: None,
+                    accepts_images: true,
+                    reasoning: false,
+                    thinking_level: None,
+                    thinking_map: std::collections::BTreeMap::new(),
+                    model_discovery: false,
+                    prompt_cache_overrides: None,
+                    include_stream_options: false,
+                },
+                effective_thinking_level: None,
+            })),
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+        };
+        let exec = super::TurnExecution {
+            spawn_models: Default::default(),
+            tools: tools::ToolSnapshot::default(),
+            extension_context: String::new(),
+        };
+        let tools_out = exec.request_tools(&ctx);
+        assert_eq!(tools_out, vec![spawn_spec]);
     }
 }

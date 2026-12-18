@@ -45,6 +45,13 @@ pub struct PermissionCardSnapshot {
     pub grant_label: Option<String>,
 }
 
+/// Snapshot of an active `ask_user` prompt passed to the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionCardSnapshot {
+    pub prompt_id: uuid::Uuid,
+    pub questions: Vec<tools::interaction::QuestionItem>,
+}
+
 pub trait SessionView: Send {
     fn echo_user(&mut self, text: &str);
     fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
@@ -79,6 +86,7 @@ pub trait SessionView: Send {
         }
     }
     fn set_permission_guidance(&mut self, _prompt_id: uuid::Uuid, _active: bool) {}
+    fn set_question_card(&mut self, _card: Option<&QuestionCardSnapshot>) {}
     /// Text hosts present synchronously. The terminal waits for a committed frame.
     fn permission_presented(&self) -> bool {
         true

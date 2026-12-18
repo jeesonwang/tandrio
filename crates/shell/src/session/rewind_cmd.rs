@@ -610,7 +610,7 @@ mod tests {
             } else {
                 assert!(report.message.contains("rolled back"), "{report:?}");
                 assert_eq!(chat.items().await.unwrap(), original);
-                assert!(ctx.bridge.file_reads().get(&key).unwrap().full_read);
+                assert!(ctx.bridge.file_reads().get(&key).unwrap().has_read);
                 assert_eq!(
                     *ctx.bridge.file_read_initialization().lock().await,
                     FileReadInitialization::Ready

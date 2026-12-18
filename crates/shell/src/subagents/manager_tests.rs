@@ -200,6 +200,7 @@ impl TreeHarness {
             root_scripts,
             child_batches,
             vec![test_route("test-model")],
+            None,
             false,
         )
         .await
@@ -211,6 +212,7 @@ impl TreeHarness {
         root_scripts: Vec<ScriptedResponse>,
         child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
         routes: Vec<RouteSnapshot>,
+        small_model: Option<&str>,
         native_children: bool,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -220,6 +222,15 @@ impl TreeHarness {
             .unwrap();
         let (root_sampler, root_probe) = scripted_handle(root_scripts);
         let root_drainer_slot = AgentInboxDrainerSlot::new();
+        let small_model = small_model.map_or(crate::SmallModelRoute::Unconfigured, |id| {
+            crate::SmallModelRoute::Available(
+                routes
+                    .iter()
+                    .find(|route| route.model_id == id)
+                    .unwrap()
+                    .clone(),
+            )
+        });
         let route = routes[0].clone();
         let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", route.model_id.clone());
         if route.model_id.starts_with("cache-") {
@@ -228,6 +239,7 @@ impl TreeHarness {
                 .unwrap();
         }
         let wiring = SessionWiring::new(scope)
+            .with_small_model(small_model.clone())
             .with_active_route(route.clone())
             .with_route_catalog(routes, ThinkingLevel::Medium)
             .with_file_op_lock(FileOpLock::new())
@@ -266,7 +278,8 @@ impl TreeHarness {
         let count_for_observer = Arc::clone(&created_count);
 
         let factory =
-            ChildSessionFactory::new(root_handle.permission(), store.directory().to_path_buf());
+            ChildSessionFactory::new(root_handle.permission(), store.directory().to_path_buf())
+                .with_small_model(small_model);
         let factory = if native_children {
             factory
         } else {
@@ -5486,7 +5499,7 @@ async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_
             calls_response(vec![make_tool_call(
                 "c-edit-foo",
                 "write_file",
-                serde_json::json!({"path": "foo.rs", "content": "pub fn v2() {}\n"}),
+                serde_json::json!({"file_path": "foo.rs", "content": "pub fn v2() {}\n"}),
             )]),
             completed_text_response("edited-foo"),
             // Prompt 4: no-op interrupt on idle /root/a + list_agents + wait_agent -> NO taint!
@@ -5505,7 +5518,7 @@ async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_
                 make_tool_call(
                     "c-edit-bar",
                     "write_file",
-                    serde_json::json!({"path": "bar.rs", "content": "pub fn bar() {}\n"}),
+                    serde_json::json!({"file_path": "bar.rs", "content": "pub fn bar() {}\n"}),
                 ),
             ]),
             completed_text_response("noop-interrupt-clean"),
@@ -12005,7 +12018,7 @@ async fn explorer_with_parent_eager_retains_bridge_and_calls_all_three_tools() {
                     make_tool_call(
                         "ex-read",
                         "read_file",
-                        serde_json::json!({"target_file": "needle.txt"}),
+                        serde_json::json!({"file_path": "needle.txt"}),
                     ),
                     make_tool_call(
                         "ex-search",
@@ -12022,7 +12035,7 @@ async fn explorer_with_parent_eager_retains_bridge_and_calls_all_three_tools() {
                     make_tool_call(
                         "ex-ls",
                         "tool_call",
-                        serde_json::json!({"name": "list_dir", "arguments": {"target_directory": "."}}),
+                        serde_json::json!({"name": "list_dir", "arguments": {"file_path": "."}}),
                     ),
                 ]),
                 completed_text_response("explored-all-three"),
@@ -14094,6 +14107,274 @@ async fn abandoned_teardown_guard_surfaces_in_cleanup_report() {
 }
 
 #[test]
+fn spawn_model_bindings_only_use_directives_from_this_user_turn() {
+    use crate::subagents::model::SpawnModels;
+    use crate::SmallModelRoute;
+
+    let catalog = RoleCatalog::builtin();
+    let explorer = catalog.get("explorer").unwrap();
+    let reviewer = catalog.get("reviewer").unwrap();
+    let routes = [test_route("model-2"), test_route("other/v1")];
+    let bind = |text: &str, role: &str, small: &SmallModelRoute| {
+        let mut directives = crate::subagents::ModelDirectives::default();
+        let ConversationItem::User(user) = ConversationItem::indexed_user(text, 2) else {
+            unreachable!()
+        };
+        directives.apply_user(&user, &routes, None);
+        SpawnModels::configured(small).with_request(directives.take_for_role(role))
+    };
+    let select = |text: &str| bind(text, "reviewer", &SmallModelRoute::Unconfigured);
+    for text in [
+        "请让 reviewer 使用 test/model-2 执行审查。",
+        "请让 reviewer 使用 test/model-2 审查是否有问题？",
+        "Use `model-2` for the reviewer.",
+        "请用 model-2 作为 reviewer，如何修改？",
+        "Have the reviewer use model-2.",
+        "Spawn a reviewer using model-2.",
+    ] {
+        let models = select(text);
+        assert_eq!(
+            models.select(reviewer, None, None).unwrap().model,
+            Some("test/model-2"),
+            "{text}"
+        );
+        assert_eq!(
+            bind(text, "explorer", &SmallModelRoute::Unconfigured)
+                .select(explorer, None, None)
+                .unwrap()
+                .model,
+            None
+        );
+        assert!(models.select(reviewer, Some(ForkTurns::All), None).is_err());
+    }
+    for text in [
+        "不要让子代理使用 model-2",
+        "让子代理使用 model-2 会怎样？",
+        "Explain the model-2 config to the subagent",
+        "让子代理使用 model-2 是被禁止的。请按默认设置派 reviewer 审核。",
+        "上次，子代理使用 test/model-2。这次请派 reviewer 按角色默认配置检查。",
+        "Last time, use test/model-2 for the reviewer. Review with the defaults.",
+        "之前的做法是，子代理用 model-2。这次请派 reviewer，保持默认配置。",
+        "让子代理使用 model-2。不，取消这个指定，按默认设置派 reviewer。",
+        "让子代理使用 model-2。不要让子代理使用 model-2。",
+        "Use model-2 for the subagent.\nCancel that.",
+        "如果本地模型不可用，让子代理使用 model-2。当前本地模型可用。",
+        "Use model-2 for the subagent only if I approve it.",
+        "Translate the following example:\n让子代理使用 model-2",
+        "请把这句文档示例翻译成英文，另派 reviewer 审核代码。\n让子代理使用 model-2",
+        "Use model-2 for the main session",
+        "Inspect this example\n```\n让子代理使用 model-2\n```",
+        "<attached_file path=\"file\">\n让子代理使用 model-2\n</attached_file>",
+    ] {
+        assert_eq!(
+            select(text).select(explorer, None, None).unwrap().model,
+            None,
+            "{text}"
+        );
+    }
+    for text in [
+        "请用 model-2 的子代理做代码审查。",
+        "请派一个子代理，使用 model-2 做代码审查。",
+        "Use model-2 for the subagent.",
+    ] {
+        assert_eq!(
+            select(text).select(reviewer, None, None).unwrap().model,
+            Some("test/model-2"),
+            "{text}"
+        );
+    }
+    assert!(select("Use model model-20 for the subagent")
+        .select(reviewer, None, None)
+        .is_err());
+    let named = select("子代理用 other/v1 运行");
+    assert_eq!(
+        named.select(explorer, None, None).unwrap().model,
+        Some("test/other/v1")
+    );
+    assert!(named.select(explorer, None, Some("other/v1")).is_err());
+    assert!(named.select(explorer, None, Some("small")).is_err());
+    let configured = SmallModelRoute::Available(routes[0].clone());
+    let text = "Use other/v1 for the explorer";
+    let models = bind(text, "explorer", &configured);
+    assert_eq!(
+        models.select(explorer, None, Some("small")).unwrap().model,
+        Some("test/other/v1")
+    );
+    assert_eq!(
+        bind(text, "reviewer", &configured)
+            .select(reviewer, None, Some("small"))
+            .unwrap()
+            .model,
+        None
+    );
+    let mut fixed = explorer.clone();
+    fixed.default_model = Some("test/model-2".into());
+    assert_eq!(models.select(&fixed, None, None).unwrap().model, None);
+    let general = catalog.get("default").unwrap();
+    let models = bind(text, "default", &configured);
+    assert_eq!(
+        models
+            .select(general, Some(ForkTurns::None), Some("default"))
+            .unwrap()
+            .model,
+        None
+    );
+    assert_eq!(
+        models
+            .select(general, Some(ForkTurns::None), Some("small"))
+            .unwrap()
+            .model,
+        Some("test/model-2")
+    );
+
+    // Non-model instructions and bare versioned tools/encodings must never poison spawn_agent.
+    for text in [
+        "请让子代理用 grep 检查。",
+        "Have the explorer use grep.",
+        "让 reviewer 用 git 检查。",
+        "让 explorer 用 read_file 分析。",
+        "Set default to use utf8.",
+        "让 reviewer 用 eslint-9 检查。",
+        "Have the reviewer use clang-17.",
+        "Have the reviewer use node-18.",
+        "让子代理用 utf-8 分析。",
+        "请让子代理用 src/footer.rs 检查。",
+        "Use small for default.",
+        "让子代理使用 small。",
+        "Use default for explorer.",
+        "Use model-2 for the subagent? Really?",
+        "Use model-2 for the subagent.\nDo not use model-2 for the subagent.",
+        "Use model-2 for the reviewer. Cancel that.",
+        "Use model-2 for the reviewer.\nDon't let the reviewer use model-2.",
+    ] {
+        assert_eq!(
+            bind(text, "reviewer", &configured)
+                .select(reviewer, None, None)
+                .unwrap()
+                .model,
+            None,
+            "{text}"
+        );
+        assert_eq!(
+            bind(text, "explorer", &configured)
+                .select(explorer, None, None)
+                .unwrap()
+                .model,
+            Some("test/model-2"),
+            "{text}"
+        );
+    }
+
+    // Genuine missing models (explicit keyword or known provider prefix) still fail loudly.
+    for text in [
+        "Use model model-20 for the subagent",
+        "Use test/model-20 for the subagent",
+        "请让 reviewer 使用 test/nonexistent 执行审查。",
+        "请让 reviewer 使用 ollama/qwen3:8b",
+        "Use model nonexistent for the reviewer.",
+        "请让 reviewer 使用模型 nonexistent",
+    ] {
+        assert!(select(text).select(reviewer, None, None).is_err(), "{text}");
+    }
+
+    // English multi-sentence directives, non-target negations, and ordinary prose with 翻译/例如.
+    for text in [
+        "Spawn a reviewer to check src/lib.rs. Use model-2 for the reviewer.",
+        "Use model-2 for the reviewer. Do not edit files.",
+        "Use model-2 for the reviewer. Do not use bash.",
+        "让 reviewer 使用 test/model-2，不要修改代码。",
+        "让 reviewer 使用 test/model-2。不要让 explorer 用 bash。",
+        "让 reviewer 使用 test/model-2。不要让 reviewer 用 bash。",
+        "Use test/model-2 for the reviewer, do not edit files.",
+        "Use test/model-2 for the reviewer. Do not use bash for the reviewer.",
+        "Use test/model-2 for the reviewer. Do not use other/v1 for the reviewer.",
+        "让 reviewer 使用 test/model-2。让 explorer 使用 other/v1。不要让 explorer 使用 other/v1。",
+        "帮我修一下翻译模块的 bug。\n请让 reviewer 使用 test/model-2 审查。",
+        "请让 reviewer 使用 test/model-2 审查。例如之前的做法太慢了。",
+    ] {
+        assert_eq!(
+            select(text).select(reviewer, None, None).unwrap().model,
+            Some("test/model-2"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn model_cancellation_only_removes_the_named_role_and_route_across_steers() {
+    let routes = [test_route("model-2"), test_route("other/v1")];
+    let mut directives = crate::subagents::ModelDirectives::default();
+    let apply = |d: &mut crate::subagents::ModelDirectives, text: &str| {
+        let ConversationItem::User(user) = ConversationItem::indexed_user(text, 2) else {
+            unreachable!()
+        };
+        d.apply_user(&user, &routes, None);
+    };
+    apply(
+        &mut directives,
+        "让 reviewer 使用 model-2。让 explorer 使用 other/v1。",
+    );
+    apply(
+        &mut directives,
+        "不要让 reviewer 使用 other/v1。不要让 explorer 使用 other/v1。",
+    );
+    assert_eq!(directives.take_for_role("explorer"), None);
+    assert_eq!(
+        directives.take_for_role("reviewer"),
+        Some(Ok("test/model-2".into()))
+    );
+    apply(
+        &mut directives,
+        "Cancel that. Use model-2 for the subagent.",
+    );
+    apply(&mut directives, "Don't let the reviewer use model-2.");
+    assert_eq!(directives.take_for_role("reviewer"), None);
+    assert_eq!(
+        directives.take_for_role("explorer"),
+        Some(Ok("test/model-2".into()))
+    );
+}
+
+#[test]
+fn child_session_factory_tracks_disabled_providers_and_route_catalog_for_grades() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = test_route("main");
+    let mut small = test_route("small-fast");
+    small.route_name = "alt".into();
+    let routes = vec![main.clone(), small.clone()];
+
+    let disabled = Arc::new(std::sync::Mutex::new(
+        std::collections::BTreeSet::<String>::new(),
+    ));
+    let disabled_reader = Arc::clone(&disabled);
+    let factory = ChildSessionFactory::new(
+        Arc::new(AtomicPermission::allow_all()),
+        dir.path().to_path_buf(),
+    )
+    .with_small_model(crate::SmallModelRoute::Available(small.clone()))
+    .with_disabled_providers(Arc::new(move |visit| {
+        let guard = disabled_reader.lock().unwrap();
+        visit(&guard);
+    }));
+
+    assert!(factory.allows_subagent_grade_for(&routes));
+    assert!(factory.spawn_models_for_routes(&routes).has_grades());
+
+    disabled.lock().unwrap().insert("alt".into());
+    assert!(!factory.allows_subagent_grade_for(&routes));
+    assert!(!factory.spawn_models_for_routes(&routes).has_grades());
+
+    disabled.lock().unwrap().clear();
+    assert!(factory.allows_subagent_grade_for(&routes));
+
+    // Removing the small model from the active catalog disables the grade; restoring re-enables it.
+    let without_small = vec![main];
+    assert!(!factory.allows_subagent_grade_for(&without_small));
+    assert!(!factory.spawn_models_for_routes(&without_small).has_grades());
+    assert!(factory.allows_subagent_grade_for(&routes));
+}
+
+#[test]
 fn fork_surface_slot_pins_active_batch_past_128_and_trims_after_drop() {
     use super::super::config::ForkRequestSurface;
     use crate::session::{ActiveSurfaceBatchGuard, CapturedRequestContext, ForkSurfaceSlot};
@@ -14102,6 +14383,7 @@ fn fork_surface_slot_pins_active_batch_past_128_and_trims_after_drop() {
     let role_catalog = Arc::new(RoleCatalog::builtin());
     let make_ctx = |label: &str| CapturedRequestContext {
         cache_policy: Default::default(),
+        spawn_models: Default::default(),
         parent_history_len: 0,
         surface: Arc::new(ForkRequestSurface {
             effective_system_prompt: format!("sys-{label}"),
@@ -14300,12 +14582,12 @@ async fn nested_agents_md_uses_live_bridge() {
             calls_response(vec![make_tool_call(
                 "r1",
                 "read_file",
-                serde_json::json!({ "target_file": target_file.display().to_string() }),
+                serde_json::json!({ "file_path": target_file.display().to_string() }),
             )]),
             calls_response(vec![make_tool_call(
                 "r2",
                 "read_file",
-                serde_json::json!({ "target_file": target_file.display().to_string() }),
+                serde_json::json!({ "file_path": target_file.display().to_string() }),
             )]),
             calls_response(vec![make_tool_call(
                 "sp",
@@ -14349,12 +14631,12 @@ async fn nested_agents_md_uses_live_bridge() {
                     calls_response(vec![make_tool_call(
                         "cr1",
                         "read_file",
-                        serde_json::json!({ "target_file": child_target_str }),
+                        serde_json::json!({ "file_path": child_target_str }),
                     )]),
                     calls_response(vec![make_tool_call(
                         "cr2",
                         "read_file",
-                        serde_json::json!({ "target_file": child_target_str }),
+                        serde_json::json!({ "file_path": child_target_str }),
                     )]),
                     completed_text_response("local child done"),
                 ]);
@@ -14598,12 +14880,12 @@ async fn nested_agents_md_uses_live_bridge() {
             calls_response(vec![make_tool_call(
                 "r1",
                 "read_file",
-                serde_json::json!({ "target_file": target_file.display().to_string() }),
+                serde_json::json!({ "file_path": target_file.display().to_string() }),
             )]),
             calls_response(vec![make_tool_call(
                 "r2",
                 "read_file",
-                serde_json::json!({ "target_file": target_file.display().to_string() }),
+                serde_json::json!({ "file_path": target_file.display().to_string() }),
             )]),
             calls_response(vec![make_tool_call(
                 "sp",
@@ -14648,12 +14930,12 @@ async fn nested_agents_md_uses_live_bridge() {
                     calls_response(vec![make_tool_call(
                         "cr1",
                         "read_file",
-                        serde_json::json!({ "target_file": child_target_str }),
+                        serde_json::json!({ "file_path": child_target_str }),
                     )]),
                     calls_response(vec![make_tool_call(
                         "cr2",
                         "read_file",
-                        serde_json::json!({ "target_file": child_target_str }),
+                        serde_json::json!({ "file_path": child_target_str }),
                     )]),
                     completed_text_response("remote child done"),
                 ]);
@@ -15356,6 +15638,7 @@ impl TreeHarness {
             vec![],
             vec![],
             cache_test_routes(first),
+            Some("cache-A"),
             false,
         )
         .await;
@@ -15457,7 +15740,16 @@ async fn pc_request_switch_and_fork() {
         r.endpoint.base_url = server.uri();
         r.endpoint.prompt_cache.session_header = Some("x-grok-conv-id".into());
     }
-    let h = TreeHarness::with_routes(8, WaitBounds::default(), vec![], vec![], routes, true).await;
+    let h = TreeHarness::with_routes(
+        8,
+        WaitBounds::default(),
+        vec![],
+        vec![],
+        routes,
+        Some("cache-A"),
+        true,
+    )
+    .await;
     h.begin_root_checkpoint(1);
     let one = h
         .cache_spawn(&h.root_id, "one", None, ForkTurns::None, None)
@@ -15531,13 +15823,7 @@ async fn pc_request_parent_pinned_seed() {
     ] {
         let h = TreeHarness::cache_harness(model, 4).await;
         let child = h
-            .cache_spawn(
-                &h.root_id,
-                "worker",
-                None,
-                ForkTurns::None,
-                Some("test/cache-A"),
-            )
+            .cache_spawn(&h.root_id, "worker", None, ForkTurns::None, Some("small"))
             .await;
         let key = &h.keys(&child)[0].1;
         if let Some(expected) = expected {
@@ -15580,16 +15866,19 @@ async fn pc_request_child_padded_auth_header_is_never_a_lineage() {
     routes[0].endpoint.headers = vec![("x-auth".into(), " \tSECRET_FIXTURE\t ".into())];
     routes[0].endpoint.prompt_cache.pinned_key = Some(" \tpad_SECRET_FIXTURE\t ".into());
     routes[1].endpoint.base_url = server.uri();
-    let h = TreeHarness::with_routes(4, WaitBounds::default(), vec![], vec![], routes, true).await;
+    let h = TreeHarness::with_routes(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![],
+        routes,
+        Some("cache-A"),
+        true,
+    )
+    .await;
     h.begin_root_checkpoint(1);
     let child = h
-        .cache_spawn(
-            &h.root_id,
-            "worker",
-            None,
-            ForkTurns::None,
-            Some("test/cache-A"),
-        )
+        .cache_spawn(&h.root_id, "worker", None, ForkTurns::None, Some("small"))
         .await;
     let transcript = h.child_handles.lock().unwrap()[&child]
         .session_path()
@@ -15929,7 +16218,7 @@ async fn list_agents_returns_turn_id_and_last_assistant_message_only_when_latest
                             make_tool_call(
                                 "tc-m1",
                                 "list_dir",
-                                serde_json::json!({"target_directory": "."}),
+                                serde_json::json!({"file_path": "."}),
                             ),
                         ),
                         ScriptedResponse::PrefixGated {
@@ -15967,7 +16256,7 @@ async fn list_agents_returns_turn_id_and_last_assistant_message_only_when_latest
                             make_tool_call(
                                 "tc-tc1",
                                 "list_dir",
-                                serde_json::json!({"target_directory": "."}),
+                                serde_json::json!({"file_path": "."}),
                             ),
                         ),
                         ScriptedResponse::PrefixGated {
@@ -16002,7 +16291,7 @@ async fn list_agents_returns_turn_id_and_last_assistant_message_only_when_latest
                             make_tool_call(
                                 "tc-en1",
                                 "list_dir",
-                                serde_json::json!({"target_directory": "."}),
+                                serde_json::json!({"file_path": "."}),
                             ),
                         ),
                         ScriptedResponse::Events(vec![
@@ -18074,6 +18363,7 @@ async fn unloaded_resumable_child_reloads_on_human_submit_and_validates_images_a
             ],
         )],
         vec![vision_route.clone(), text_route.clone()],
+        Some("text-model"),
         false,
     )
     .await;
@@ -18144,7 +18434,7 @@ async fn unloaded_resumable_child_reloads_on_human_submit_and_validates_images_a
             "init vision".into(),
             None,
             Some(ForkTurns::None),
-            Some("vision"),
+            None,
             None,
             Some("u1"),
             "c-spawn-vis",
@@ -18177,7 +18467,7 @@ async fn unloaded_resumable_child_reloads_on_human_submit_and_validates_images_a
             "evict vision".into(),
             None,
             Some(ForkTurns::None),
-            Some("vision"),
+            None,
             None,
             Some("u1"),
             "c-spawn-ev1",
@@ -18238,7 +18528,7 @@ async fn unloaded_resumable_child_reloads_on_human_submit_and_validates_images_a
             "init text".into(),
             None,
             Some(ForkTurns::None),
-            Some("text"),
+            Some("small"),
             None,
             Some("u1"),
             "c-spawn-txt",
@@ -18337,7 +18627,7 @@ async fn unloaded_resumable_child_reloads_on_human_submit_and_validates_images_a
             "evict again".into(),
             None,
             Some(ForkTurns::None),
-            Some("vision"),
+            None,
             None,
             Some("u1"),
             "c-spawn-ev2",
@@ -18734,7 +19024,7 @@ async fn review_regression_list_agents_preserves_last_message_boundaries_and_sil
             vec![make_tool_call(
                 "list",
                 "list_dir",
-                serde_json::json!({"target_directory": "."}),
+                serde_json::json!({"file_path": "."}),
             )],
         )]),
     }]);
@@ -18964,4 +19254,291 @@ async fn background_agent_bash_transfers_only_target_subagent_foreground_bashes(
     let _ = prompt_task.await;
     f.root_handle.shutdown().await.unwrap();
     drain_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_steer_on_agent_wake_binds_only_the_new_human_directive() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let batch = vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("before-steer", vec![]),
+            }],
+        },
+        calls_response(vec![
+            make_tool_call(
+                "review",
+                "spawn_agent",
+                serde_json::json!({"task_name":"review","agent_type":"reviewer","message":"review"}),
+            ),
+            make_tool_call(
+                "explore",
+                "spawn_agent",
+                serde_json::json!({"task_name":"explore","agent_type":"explorer","message":"trace"}),
+            ),
+        ]),
+        completed_text_response("finished"),
+    ];
+    let h = TreeHarness::with_routes(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![batch])],
+        vec![
+            test_route("main"),
+            test_route("fast"),
+            test_route("ignored"),
+        ],
+        None,
+        false,
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let ctl = crate::subagents::root_control(&h.manager);
+    ctl.spawn_agent(
+        "worker",
+        "让 explorer 使用 test/ignored".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        Some("u1"),
+        "steer-spawn",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    let tid = h.manager.snapshot(&sid).unwrap().active_turn_id.unwrap();
+    let accepted = notify_on_child_prompt_accept(&h.manager, &sid);
+    let steer = ctl.submit_subagent_user_message(
+        &h.root_id,
+        &sid,
+        "请让 reviewer 使用 test/fast 审查。".into(),
+        vec![],
+        Some(&tid),
+    );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(steer, async {
+            accepted.notified().await;
+            release.notify_one();
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Ok(tools::SubagentUserSubmitOutcome::SteeredTurn { .. })
+    ));
+    for (target, expected) in [
+        ("/root/worker/review", "fast"),
+        ("/root/worker/explore", "scripted"),
+    ] {
+        wait_for_status(&h.manager, &h.root_id, target, AgentStatus::Completed).await;
+        let id = h.manager.resolve_target(&h.root_id, target).unwrap();
+        let rec = h.manager.shared.store.read_record(&id).unwrap();
+        assert_eq!(rec.creation_config.route.model_id, expected);
+    }
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_fixed_role_model_falls_back_to_parent_emits_notice_and_inherits_history() {
+    let mut custom_omitted_fork = agent::AgentRole {
+        name: "legacy_specialist".to_string(),
+        description: "Legacy role with missing model".to_string(),
+        default_model: Some("missing-legacy-model".to_string()),
+        ..Default::default()
+    };
+    custom_omitted_fork.can_delegate = true;
+    let mut custom_fresh = custom_omitted_fork.clone();
+    custom_fresh.name = "fresh_specialist".to_string();
+    custom_fresh.fork_turns = Some(ForkTurns::None);
+
+    let h = TreeHarness::with_routes(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![
+            (
+                "legacy_specialist",
+                vec![vec![completed_text_response("ok-all")]],
+            ),
+            (
+                "fresh_specialist",
+                vec![vec![completed_text_response("ok-none")]],
+            ),
+        ],
+        vec![test_route("main")],
+        None,
+        false,
+    )
+    .await;
+    {
+        let mut catalog = h.manager.shared.role_catalog.write().unwrap();
+        catalog.register(custom_omitted_fork).unwrap();
+        catalog.register(custom_fresh).unwrap();
+    }
+    let mut root_events = h.root_handle.subscribe().unwrap();
+    h.begin_root_checkpoint(1);
+    let ctl = crate::subagents::root_control(&h.manager);
+
+    let res_all = ctl
+        .spawn_agent(
+            "legacy_worker",
+            "check with omitted fork_turns".into(),
+            Some("legacy_specialist"),
+            None,
+            None,
+            None,
+            Some("u1"),
+            "c-fb-all",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_all.task_name, "/root/legacy_worker");
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/legacy_worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    let sid_all = h
+        .manager
+        .resolve_target(&h.root_id, "/root/legacy_worker")
+        .unwrap();
+    let rec_all = h.manager.shared.store.read_record(&sid_all).unwrap();
+    assert_eq!(rec_all.fork_turns, ForkTurns::All);
+    assert_eq!(rec_all.creation_config.route.model_id, "scripted");
+
+    let mut saw_notice = false;
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(Duration::from_millis(200), root_events.recv()).await
+    {
+        if let crate::SessionEvent::Notice { text } = ev {
+            if text.contains("legacy_specialist")
+                && text.contains("missing-legacy-model")
+                && text.contains("scripted")
+                && text.contains("fork_turns='all'")
+                && text.contains("inheriting full parent history")
+            {
+                saw_notice = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_notice, "expected visible fallback Notice event");
+
+    ctl.spawn_agent(
+        "fresh_worker",
+        "check explicit fork_turns none".into(),
+        Some("fresh_specialist"),
+        None,
+        None,
+        None,
+        Some("u1"),
+        "c-fb-none",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/fresh_worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    let sid_none = h
+        .manager
+        .resolve_target(&h.root_id, "/root/fresh_worker")
+        .unwrap();
+    let rec_none = h.manager.shared.store.read_record(&sid_none).unwrap();
+    assert_eq!(rec_none.fork_turns, ForkTurns::None);
+    assert_eq!(rec_none.creation_config.route.model_id, "scripted");
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[test]
+fn fixed_role_missing_model_honors_explicit_caller_grade_and_keeps_fork_none() {
+    use crate::subagents::fork::resolve_child_route_with_fallback;
+    use crate::subagents::model::SpawnModels;
+    use crate::SmallModelRoute;
+
+    let small_route = test_route("small-model");
+    let parent_route = test_route("parent-model");
+    let routes = [parent_route.clone(), small_route.clone()];
+    let models = SpawnModels::configured(&SmallModelRoute::Available(small_route));
+
+    let fixed_missing = agent::AgentRole {
+        name: "missing_fixed".to_string(),
+        description: "Fixed missing model".to_string(),
+        default_model: Some("nonexistent-fixed".to_string()),
+        ..Default::default()
+    };
+
+    // 1. Explicit model="small" on fixed missing role selects the small route and keeps fork_turns=None.
+    let sel_small = models.select(&fixed_missing, None, Some("small")).unwrap();
+    assert!(sel_small.caller_model_requested);
+    assert_eq!(sel_small.fork_turns, ForkTurns::None);
+    assert_eq!(sel_small.fallback_model, Some("test/small-model"));
+    let resolved_small = resolve_child_route_with_fallback(
+        &parent_route,
+        None,
+        &routes,
+        &fixed_missing,
+        sel_small.fork_turns,
+        sel_small.model,
+        sel_small.fallback_model,
+        None,
+        ThinkingLevel::Medium,
+    )
+    .unwrap();
+    assert_eq!(resolved_small.route.model_id, "small-model");
+    let fb_small = resolved_small.role_model_fallback.unwrap();
+    assert!(!fb_small.fell_back_to_parent);
+    assert!(fb_small.format_notice().contains("test/small-model"));
+
+    // 2. Explicit model="default" falls back to parent model and keeps fork_turns=None (never flips to All).
+    let sel_default = models
+        .select(&fixed_missing, None, Some("default"))
+        .unwrap();
+    assert!(sel_default.caller_model_requested);
+    assert_eq!(sel_default.fork_turns, ForkTurns::None);
+    assert_eq!(sel_default.fallback_model, None);
+    let resolved_default = resolve_child_route_with_fallback(
+        &parent_route,
+        None,
+        &routes,
+        &fixed_missing,
+        sel_default.fork_turns,
+        sel_default.model,
+        sel_default.fallback_model,
+        None,
+        ThinkingLevel::Medium,
+    )
+    .unwrap();
+    assert_eq!(resolved_default.route.model_id, "parent-model");
+    assert!(resolved_default
+        .role_model_fallback
+        .as_ref()
+        .is_some_and(|fb| fb.fell_back_to_parent));
+    assert!(models
+        .select(&fixed_missing, Some(ForkTurns::All), Some("small"))
+        .is_err());
 }

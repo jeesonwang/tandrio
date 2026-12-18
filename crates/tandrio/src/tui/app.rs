@@ -68,10 +68,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
-    allocate_screen, layout_card, layout_permission_card, mention_row, outer_hpad, outer_vpad,
-    paint_overlay_scrollbar, permission_content_width, render_card, render_permission_card,
-    scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
-    PermissionFocus, MAX_BODY_ROWS,
+    allocate_screen, layout_card, layout_card_with_max_body, layout_permission_card, mention_row,
+    outer_hpad, outer_vpad, paint_overlay_scrollbar, permission_content_width, render_card,
+    render_permission_card, scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest,
+    PermissionCardState, PermissionFocus, MAX_BODY_ROWS, MAX_QUESTION_BODY_ROWS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 #[cfg(test)]
@@ -88,10 +88,10 @@ use super::overlays::{
     help as help_overlay, mcps as mcps_overlay, model as model_overlay,
     overlay_blocks_modified_char, permission as permission_overlay,
     permissions as permissions_overlay, prompt_history as prompt_history_overlay,
-    queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
-    rewind as rewind_overlay, settings as settings_overlay, skills as skills_overlay,
-    subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx, OverlayHost, OverlayLayout,
-    QueueState, RewindState,
+    question as question_overlay, queue as queue_overlay, rename as rename_overlay,
+    resume as resume_overlay, rewind as rewind_overlay, settings as settings_overlay,
+    skills as skills_overlay, subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx,
+    OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{Edge, TextHit, TextPoint, TextSelection};
@@ -386,6 +386,8 @@ pub struct TuiView {
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
     pub(crate) permission_frame_drawn: bool,
+    pub(crate) question: Option<question_overlay::QuestionCardState>,
+    last_question_shortcut: Option<(KeyCode, Instant)>,
     subagents: Vec<tools::AgentSnapshot>,
     changes: tools::TurnDiffSnapshot,
     bound_changes_session: String,
@@ -600,6 +602,8 @@ impl TuiView {
             editing_queue: None,
             permission: None,
             permission_frame_drawn: false,
+            question: None,
+            last_question_shortcut: None,
             subagents: Vec::new(),
             changes: empty_turn_diff(),
             bound_changes_session: String::new(),

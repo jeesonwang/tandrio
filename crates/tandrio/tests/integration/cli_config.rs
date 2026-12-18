@@ -1402,7 +1402,10 @@ async fn empty_app_config_allows_bash_and_enforces_write_boundary() {
 
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("escaped.txt");
-    let write_args = format!(r#"{{"path":"{}","content":"escaped"}}"#, target.display());
+    let write_args = format!(
+        r#"{{"file_path":"{}","content":"escaped"}}"#,
+        target.display()
+    );
     let cwd = dir.path().to_path_buf();
     let policy = session_policy_from_app_config(&empty_cfg(), &cwd).unwrap();
     let chat = ChatStateHandle::spawn(cwd.join("empty-exec.jsonl"), "sys".into())
@@ -1413,7 +1416,7 @@ async fn empty_app_config_allows_bash_and_enforces_write_boundary() {
             "",
             vec![
                 tool_call("c1", "bash", r#"{"command":"echo hi"}"#),
-                tool_call("c2", "read_file", r#"{"target_file":".env"}"#),
+                tool_call("c2", "read_file", r#"{"file_path":".env"}"#),
                 tool_call("c3", "write_file", &write_args),
             ],
         ),

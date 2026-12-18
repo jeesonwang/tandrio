@@ -270,8 +270,6 @@ async fn native_foreground_and_background_state() {
             TaskOutputArgs {
                 task_ids: vec![immediate_id.clone()],
                 timeout: Some(0),
-                offset: None,
-                length: None,
             },
         )
         .await;
@@ -305,8 +303,6 @@ async fn native_foreground_and_background_state() {
             TaskOutputArgs {
                 task_ids: vec![immediate_id.clone()],
                 timeout: Some(2_000),
-                offset: None,
-                length: None,
             },
         )
         .await;
@@ -2093,22 +2089,30 @@ async fn external_background_bash_writes_task_log_store_for_paginated_output() {
     let output_tool = TaskOutputTool {
         tasks: Arc::clone(&tasks),
     };
-    let page_res = output_tool
+    let snap_res = output_tool
         .run(
             &ctx(dir.path()),
             TaskOutputArgs {
                 task_ids: vec![task_id.clone()],
                 timeout: None,
-                offset: Some(0),
-                length: Some(64),
             },
         )
         .await;
     assert!(
-        page_res.ok && page_res.prompt_text.contains("external-line-1"),
+        snap_res.ok && snap_res.prompt_text.contains("external-line-1"),
         "{}",
-        page_res.prompt_text
+        snap_res.prompt_text
     );
+    let expected_path = store.log_path_for(&task_id).unwrap();
+    assert!(
+        snap_res
+            .prompt_text
+            .contains(&format!("output_file: {}", expected_path.display())),
+        "{}",
+        snap_res.prompt_text
+    );
+    let page = store.read_log_page(&task_id, 0, 64).unwrap();
+    assert!(page.content.contains("external-line-1"), "{}", page.content);
     let snap = store.record_snapshot(&task_id).expect("log store snapshot");
     assert!(snap.output_bytes > 0);
     store.quiesce_for_delete().await;

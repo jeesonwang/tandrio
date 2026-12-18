@@ -18,11 +18,12 @@ use super::runtime::{
     AfterCancel, RewindOperation, SessionRuntime, SubagentCancelResult, SubagentSubmitResult,
 };
 use super::session_ops::{
-    cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
-    delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
-    handle_exit_with_warnings, reject_rewind_message, remember_exit_after_cancel, request_cancel,
-    request_session_replace, session_busy, session_is_empty, settle_idle_permissions,
-    start_fork_replace, start_rewind, SessionReplacePhase, SessionReplaceRequest,
+    cancel_active_permission_ask, cancel_all_question_asks, cancellable_busy, confirm_delete,
+    ctrl_c_work_outstanding, delete_pending, dismiss_delete_overlay, drop_root_permission_asks,
+    handle_ctrl_c, handle_exit_with_warnings, promote_question_ask, reject_rewind_message,
+    remember_exit_after_cancel, request_cancel, request_session_replace, session_busy,
+    session_is_empty, settle_idle_permissions, settle_idle_questions, start_fork_replace,
+    start_rewind, SessionReplacePhase, SessionReplaceRequest,
 };
 use super::UiOperation;
 
@@ -168,6 +169,29 @@ impl SessionRuntime {
                     && !delete_pending(&self.delete_rx, &self.after_cancel)
                 {
                     self.answer_permission_action(prompt_id, action, view);
+                }
+                None
+            }
+            InputEvent::QuestionAction { prompt_id, action } => {
+                if self.replace_phase.is_none()
+                    && !delete_pending(&self.delete_rx, &self.after_cancel)
+                    && self
+                        .active_question
+                        .as_ref()
+                        .is_some_and(|ask| ask.prompt_id == prompt_id)
+                {
+                    if let Some(ask) = self.active_question.take() {
+                        let reply = match action {
+                            crate::ui::QuestionAction::Submit(answers) => {
+                                tools::interaction::UserAnswer::Questions(answers)
+                            }
+                            crate::ui::QuestionAction::Cancel => {
+                                tools::interaction::UserAnswer::Cancel
+                            }
+                        };
+                        ask.respond(reply);
+                        promote_question_ask(self, view);
+                    }
                 }
                 None
             }
@@ -938,7 +962,7 @@ impl SessionRuntime {
                     abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
                     return None;
                 }
-                if self.active_ask.is_some() {
+                if self.active_ask.is_some() || self.active_question.is_some() {
                     dismiss_delete_overlay(&mut self.pending_delete, view);
                 } else if std::mem::take(&mut self.pending_delete) {
                     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
@@ -974,17 +998,21 @@ impl SessionRuntime {
                     return None;
                 }
                 settle_idle_permissions(self, view);
+                settle_idle_questions(self, view);
                 let has_root_ask = self
                     .active_ask
                     .as_ref()
                     .is_some_and(PermissionAsk::is_root_ask)
-                    || self.queued_asks.iter().any(PermissionAsk::is_root_ask);
+                    || self.queued_asks.iter().any(PermissionAsk::is_root_ask)
+                    || self.active_question.is_some()
+                    || !self.queued_questions.is_empty();
                 if self.compact_rx.is_some() {
                     self.queue.clear_unconfirmed();
                     if queue_edit_aborted {
                         restore_edit_stash(view, &edit_stash);
                     }
                     drop_root_permission_asks(self, view);
+                    cancel_all_question_asks(self, view);
                     if let Some(code) =
                         handle_ctrl_c(&self.handle, &mut self.cancel_wait, true, true, false, None)
                     {
@@ -1009,6 +1037,7 @@ impl SessionRuntime {
                 {
                     self.queue.clear_unconfirmed();
                     drop_root_permission_asks(self, view);
+                    cancel_all_question_asks(self, view);
                     let capture = RestoreCapture {
                         s0,
                         editing_prompt_id,
@@ -1029,12 +1058,15 @@ impl SessionRuntime {
                     }
                     return None;
                 }
-                if self.active_ask.is_some() {
+                if self.active_ask.is_some() || self.active_question.is_some() {
                     if queue_edit_aborted {
                         restore_edit_stash(view, &edit_stash);
                         self.handle.queue_abort_edit(false);
                     }
-                    cancel_active_permission_ask(self, view);
+                    if self.active_ask.is_some() {
+                        cancel_active_permission_ask(self, view);
+                    }
+                    cancel_all_question_asks(self, view);
                     return None;
                 }
                 if queue_edit_aborted {

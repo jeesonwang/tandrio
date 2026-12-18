@@ -805,7 +805,7 @@ pub(crate) fn request_reads(
                 .get_mut(&key)
                 .filter(|entry| entry.digest == latest.digest)
             {
-                entry.merge_coverage(&latest);
+                entry.has_read |= latest.has_read;
             } else if Some(latest.digest) != at_capture || !result.contains_key(&key) {
                 // A later confirmed version is absent from this projected attachment chain.
                 result.insert(key, latest);
@@ -813,7 +813,7 @@ pub(crate) fn request_reads(
             }
         }
         // Only the version survives removal of a private attachment. Keep
-        // ordinary coverage if it already describes this same version.
+        // an ordinary read if it already describes this same version.
         if let Some(entry) = result.get(&key) {
             committed.remember_version(&key, entry.digest, entry.total_lines);
         }
@@ -1262,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_bounds_mention_does_not_record_coverage() {
+    fn out_of_bounds_mention_does_not_record_a_read() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes"), "1\n2\n3\n4\n5\n6\n7\n8").unwrap();
         std::fs::write(dir.path().join("empty"), "").unwrap();

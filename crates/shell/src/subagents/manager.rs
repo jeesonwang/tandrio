@@ -771,6 +771,7 @@ struct AcceptedSpawnContext {
     caller_session_id: String,
     waiting_counter: Arc<AtomicUsize>,
     canonical_path: String,
+    role_model_fallback: Option<fork::RoleModelFallback>,
 }
 
 /// RAII guard for uncommitted child spawns; dropping without `disarm()` either finishes
@@ -3433,7 +3434,8 @@ impl AgentTreeManager {
         let raw_model = model.map(str::trim).filter(|s| !s.is_empty());
 
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
+        let op_key =
+            IdempotencyKey::new(caller_session_id, caller_call_id).with_turn_id(caller_turn_id);
         let op_fp = OpFingerprint::spawn(
             caller_session_id,
             task_name,
@@ -3516,32 +3518,45 @@ impl AgentTreeManager {
                     .clone()
             });
         let role = fork::resolve_role(&role_catalog_snapshot, agent_type)?;
-        let effective_fork_turns = fork_turns.or(role.fork_turns).unwrap_or(ForkTurns::All);
-        let normalized_model = match (effective_fork_turns, raw_model) {
-            (ForkTurns::All, _) if model.is_some() => {
-                return Err(SubagentError::InvalidArguments(
-                    "explicit `model` (including \"inherit\" or empty) is not allowed when `fork_turns` is \"all\""
-                        .into(),
-                ));
-            }
-            (ForkTurns::None, Some(trimmed)) => Some(trimmed),
-            (_, None) => None,
-            (ForkTurns::All, Some(_)) => unreachable!(),
-        };
+        let models = captured_ctx
+            .as_ref()
+            .map(|ctx| Arc::clone(&ctx.spawn_models))
+            .unwrap_or_else(|| {
+                Arc::new(
+                    self.shared
+                        .factory
+                        .spawn_models_for_routes(&fork_snap.child_config.routes),
+                )
+            });
+        let selection = models.select(&role, fork_turns, model)?;
+        let mut effective_fork_turns = selection.fork_turns;
+        let normalized_model = selection.model;
         if let Some(captured) = captured_ctx.as_ref() {
             fork_snap.child_config.thinking_level = captured.surface.effective_thinking_level;
         }
 
-        fork::resolve_child_route_and_effort(
+        let mut resolved = fork::resolve_child_route_with_fallback(
             &fork_snap.child_config.route,
             fork_snap.child_config.thinking_level,
             &fork_snap.child_config.routes,
             &role,
             effective_fork_turns,
             normalized_model,
+            selection.fallback_model,
             reasoning_effort,
             self.shared.default_thinking_level,
         )?;
+        if let Some(fb) = resolved.role_model_fallback.as_mut() {
+            if fb.fell_back_to_parent
+                && !selection.caller_model_requested
+                && fork_turns.is_none()
+                && role.fork_turns.is_none()
+            {
+                effective_fork_turns = ForkTurns::All;
+                fb.inherited_parent_history = true;
+            }
+        }
+        let role_model_fallback = resolved.role_model_fallback;
 
         let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
             OpAdmission::Accepted(CachedOpResult::Spawn(res)) => return Ok(res),
@@ -3976,6 +3991,7 @@ impl AgentTreeManager {
             caller_session_id: caller_session_id.to_string(),
             waiting_counter,
             canonical_path,
+            role_model_fallback,
         };
         pending.set_accept_pending(accept_rx, ctx.clone());
 
@@ -4112,7 +4128,8 @@ impl AgentTreeManager {
         }
 
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
+        let op_key =
+            IdempotencyKey::new(caller_session_id, caller_call_id).with_turn_id(caller_turn_id);
         let op_fp = OpFingerprint::send(caller_session_id, target, mode, &message);
         let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
             OpAdmission::Accepted(CachedOpResult::Send(res)) => return Ok(res),
@@ -5744,7 +5761,8 @@ impl AgentTreeManager {
         }
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
 
-        let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
+        let op_key =
+            IdempotencyKey::new(caller_session_id, caller_call_id).with_turn_id(caller_turn_id);
         let op_fp = OpFingerprint::interrupt(caller_session_id, target);
 
         enum InterruptSetup {
@@ -9574,6 +9592,20 @@ async fn commit_accepted_spawn_parts(
             return Err(err);
         }
     };
+
+    if let Some(fb) = &ctx.role_model_fallback {
+        let notice = fb.format_notice();
+        tracing::warn!(
+            role = %fb.role_name,
+            requested_model = %fb.requested_model,
+            fallback_model = %fb.fallback_model,
+            inherited_parent_history = fb.inherited_parent_history,
+            "{notice}"
+        );
+        if let Some(events) = shared.root_ref.event_sender() {
+            let _ = events.send(SessionEvent::Notice { text: notice });
+        }
+    }
 
     let child_permission = shared
         .live_handles

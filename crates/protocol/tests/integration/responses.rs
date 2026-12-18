@@ -30,7 +30,7 @@ fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
             description: "Read a file".into(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": { "target_file": { "type": "string" } }
+                "properties": { "file_path": { "type": "string" } }
             }),
         }],
     )
@@ -38,7 +38,7 @@ fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
 
 #[test]
 fn encode_matches_fixture() {
-    let got = encode_responses(&sample_req(r#"{"target_file":"a.rs"}"#, "")).unwrap();
+    let got = encode_responses(&sample_req(r#"{"file_path":"a.rs"}"#, "")).unwrap();
     let expected: serde_json::Value = serde_json::from_str(include_str!(
         "../fixtures/responses/request_text_and_tools.json"
     ))
@@ -47,8 +47,99 @@ fn encode_matches_fixture() {
 }
 
 #[test]
+fn optional_tool_arguments_remain_omittable_on_responses() {
+    let mut request = sample_req("{}", "");
+    for (name, required, optional) in [
+        ("read_file", "file_path", "limit"),
+        ("spawn_agent", "message", "model"),
+    ] {
+        request.tools[0].name = name.into();
+        request.tools[0].parameters = serde_json::json!({
+            "type": "object",
+            "properties": { (required): {"type": "string"}, (optional): {"type": "string"} },
+            "required": [required],
+            "additionalProperties": false
+        });
+        let wire = encode_responses(&request).unwrap();
+        assert_eq!(wire["tools"][0]["strict"], false);
+        assert_eq!(wire["tools"][0]["parameters"], request.tools[0].parameters);
+
+        request.tools[0].parameters["required"] = serde_json::json!([required, optional]);
+        let wire = encode_responses(&request).unwrap();
+        assert!(wire["tools"][0].get("strict").is_none());
+
+        request.tools[0]
+            .parameters
+            .as_object_mut()
+            .unwrap()
+            .remove("additionalProperties");
+        let wire = encode_responses(&request).unwrap();
+        assert_eq!(wire["tools"][0]["strict"], false);
+    }
+
+    // Open nested objects (tool_call) and optional array-item properties (todo_write)
+    // must also keep strict=false even when all top-level keys are required.
+    for schema in [
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "arguments": {"type": "object"}
+            },
+            "required": ["name", "arguments"],
+            "additionalProperties": false
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "note": {"type": "string"}
+                        },
+                        "required": ["id"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["todos"],
+            "additionalProperties": false
+        }),
+    ] {
+        request.tools[0].parameters = schema;
+        let wire = encode_responses(&request).unwrap();
+        assert_eq!(wire["tools"][0]["strict"], false);
+    }
+
+    request.tools[0].parameters = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "todos": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "note": {"type": "string"}
+                    },
+                    "required": ["id", "note"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["todos"],
+        "additionalProperties": false
+    });
+    let wire = encode_responses(&request).unwrap();
+    assert!(wire["tools"][0].get("strict").is_none());
+}
+
+#[test]
 fn assistant_text_emitted_before_function_call() {
-    let got = encode_responses(&sample_req(r#"{"target_file":"a.rs"}"#, "working")).unwrap();
+    let got = encode_responses(&sample_req(r#"{"file_path":"a.rs"}"#, "working")).unwrap();
     assert_eq!(got["input"][1]["type"], "message");
     assert_eq!(got["input"][1]["role"], "assistant");
     assert_eq!(got["input"][2]["type"], "function_call");
@@ -242,7 +333,7 @@ fn tool_spec() -> ToolSpec {
         description: "Read a file".into(),
         parameters: serde_json::json!({
             "type": "object",
-            "properties": { "target_file": { "type": "string" } }
+            "properties": { "file_path": { "type": "string" } }
         }),
     }
 }
@@ -272,7 +363,7 @@ fn named_tool_choice_forces_one_tool_even_when_parallel_is_enabled() {
     );
     assert_eq!(
         body["tools"],
-        serde_json::json!([{"type":"function", "name":"respond_approval", "description":"Return the approval verdict", "parameters":{"type":"object"}}])
+        serde_json::json!([{"type":"function", "name":"respond_approval", "strict": false, "description":"Return the approval verdict", "parameters":{"type":"object"}}])
     );
     assert_eq!(body["parallel_tool_calls"], false);
 }
@@ -549,7 +640,7 @@ fn reasoning_tool_history(source_scope: ProviderScope) -> Vec<ConversationItem> 
             vec![ToolCall {
                 id: "c1|fc_abc".into(),
                 name: "read_file".into(),
-                arguments: r#"{"target_file":"a.rs"}"#.into(),
+                arguments: r#"{"file_path":"a.rs"}"#.into(),
             }],
         ),
         ConversationItem::tool_result("c1|fc_abc", "ok"),
@@ -575,7 +666,7 @@ fn function_call_omits_fc_item_id_after_scope_change() {
         assert_eq!(call["call_id"], "c1");
         assert!(call.get("id").is_none(), "{call}");
         assert_eq!(call["name"], "read_file");
-        assert_eq!(call["arguments"], r#"{"target_file":"a.rs"}"#);
+        assert_eq!(call["arguments"], r#"{"file_path":"a.rs"}"#);
         let output = input
             .iter()
             .find(|item| item["type"] == "function_call_output")

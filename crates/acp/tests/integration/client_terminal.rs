@@ -294,8 +294,6 @@ async fn terminal_cancel_and_background_ownership() {
         TaskOutputArgs {
             task_ids: vec![task_id.clone()],
             timeout: Some(0),
-            offset: None,
-            length: None,
         },
     )
     .await;
@@ -1543,11 +1541,9 @@ async fn private_script_stays_outside_the_workspace() {
         .run(
             &ctx,
             tools::implementations::read_file::ReadFileArgs {
-                target_file: ".tandrio/terminals".into(),
+                file_path: ".tandrio/terminals".into(),
                 offset: None,
                 limit: None,
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;

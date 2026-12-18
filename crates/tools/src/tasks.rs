@@ -528,6 +528,10 @@ impl TaskRegistry {
         self.inner.lock().expect("task registry").log_store.clone()
     }
 
+    pub fn log_path(&self, id: &str) -> Option<std::path::PathBuf> {
+        self.log_store()?.log_path_for(id)
+    }
+
     pub fn read_task_log_page(
         &self,
         task_id: &str,

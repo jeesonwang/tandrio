@@ -10,6 +10,8 @@ pub mod display;
 pub mod error;
 pub mod file_mention;
 pub mod image;
+mod model_token;
+pub use model_token::{resolve_model_identity, ModelTokenError};
 mod prompt_cache;
 pub mod thinking;
 pub mod types;

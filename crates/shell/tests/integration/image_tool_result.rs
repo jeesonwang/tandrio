@@ -148,12 +148,12 @@ async fn tool_result_keeps_image_ref_apart_from_text() {
             ToolCall {
                 id: "img".into(),
                 name: "read_file".into(),
-                arguments: r#"{"target_file":"a.png"}"#.into(),
+                arguments: r#"{"file_path":"a.png"}"#.into(),
             },
             ToolCall {
                 id: "txt".into(),
                 name: "list_dir".into(),
-                arguments: r#"{"target_directory":"."}"#.into(),
+                arguments: r#"{"file_path":"."}"#.into(),
             },
         ],
         &ctx,
