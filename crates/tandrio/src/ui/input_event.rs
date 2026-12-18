@@ -67,7 +67,6 @@ pub enum PermissionAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuestionAction {
     Submit(Vec<tools::interaction::QuestionAnswer>),
-    Decline,
     Cancel,
 }
 

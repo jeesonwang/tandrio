@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_ASK_USER_QUESTIONS: usize = 4;
 pub const MIN_ASK_USER_OPTIONS: usize = 2;
 pub const MAX_ASK_USER_OPTIONS: usize = 4;
+pub const MAX_ASK_USER_HEADER_CHARS: usize = 32;
+pub const MAX_ASK_USER_QUESTION_CHARS: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -28,11 +30,11 @@ pub struct QuestionOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionItem {
-    /// Question text shown to the user.
+    /// Question text shown to the user (at most 500 characters).
     pub question: String,
-    /// Short label/tag for the question.
+    /// Short label/tag for the question (at most 32 characters).
     pub header: String,
-    /// 2-4 concise choices; the UI automatically adds a free-text Other option.
+    /// 2-4 concise choices. If recommending an option, place it first and suffix its label with "(Recommended)". The UI automatically adds a free-text Other option.
     pub options: Vec<QuestionOption>,
     /// Allow selecting multiple options (default false).
     #[serde(default, rename = "multiSelect")]
@@ -485,12 +487,10 @@ fn validate_question_answers(
             if answer.selected.is_empty() && answer.other.is_none() {
                 return Err(InteractionError::InvalidAnswer);
             }
-        } else {
-            let valid_option = answer.selected.len() == 1 && answer.other.is_none();
-            let valid_other = answer.selected.is_empty() && answer.other.is_some();
-            if !valid_option && !valid_other {
-                return Err(InteractionError::InvalidAnswer);
-            }
+        } else if answer.selected.len() > 1
+            || (answer.selected.is_empty() && answer.other.is_none())
+        {
+            return Err(InteractionError::InvalidAnswer);
         }
     }
     Ok(())
@@ -930,7 +930,14 @@ mod tests {
                 other: Some("DuckDB".into()),
             }]))
             .is_ok());
-        // Single-select rejects empty, duplicate, unknown, both selected+other, and blank other.
+        // Single-select allows an option with an optional custom note, or Other alone,
+        // and rejects empty, multiple selections, unknown labels, and blank other.
+        assert!(single
+            .validate_answer(&UserAnswer::Questions(vec![QuestionAnswer {
+                selected: vec!["Postgres".into()],
+                other: Some("DuckDB".into()),
+            }]))
+            .is_ok());
         for bad in [
             vec![],
             vec![QuestionAnswer {
@@ -940,10 +947,6 @@ mod tests {
             vec![QuestionAnswer {
                 selected: vec!["Postgres".into(), "SQLite".into()],
                 other: None,
-            }],
-            vec![QuestionAnswer {
-                selected: vec!["Postgres".into()],
-                other: Some("DuckDB".into()),
             }],
             vec![QuestionAnswer {
                 selected: Vec::new(),

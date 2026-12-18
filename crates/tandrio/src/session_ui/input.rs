@@ -185,9 +185,6 @@ impl SessionRuntime {
                             crate::ui::QuestionAction::Submit(answers) => {
                                 tools::interaction::UserAnswer::Questions(answers)
                             }
-                            crate::ui::QuestionAction::Decline => {
-                                tools::interaction::UserAnswer::Decline
-                            }
                             crate::ui::QuestionAction::Cancel => {
                                 tools::interaction::UserAnswer::Cancel
                             }

@@ -433,7 +433,7 @@ impl TuiView {
             && card
                 .layout
                 .as_ref()
-                .is_some_and(|layout| !layout.header.is_empty() && !layout.body.is_empty());
+                .is_some_and(|layout| !layout.body.is_empty());
         let overlay: Vec<Line<'static>> = Vec::new();
         let input_focused = self.composer_has_focus() || self.editing_permission_draft();
         let input_highlights = self.input_highlights(&input_layout);

@@ -402,10 +402,18 @@ impl QuestionCardState {
     }
 
     pub(crate) fn header_lines(&self, width: usize) -> Vec<String> {
+        self.header_lines_capped(width, usize::MAX).0
+    }
+
+    pub(crate) fn header_lines_capped(
+        &self,
+        width: usize,
+        max_header_rows: usize,
+    ) -> (Vec<String>, bool) {
         let Some(item) = self.questions.get(self.active_question) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        let mut lines = Vec::new();
+        let mut tab_line = None;
         if self.questions.len() > 1 {
             let tabs = self
                 .questions
@@ -425,16 +433,39 @@ impl QuestionCardState {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            lines.push(truncate_width(&tabs, width.max(1)));
+            tab_line = Some(truncate_width(&tabs, width.max(1)));
         }
-        lines.extend(wrap_card_lines(&item.question, width.max(1)));
-        lines
+        let wrapped_q = wrap_card_lines(&item.question, width.max(1));
+        let total = usize::from(tab_line.is_some()) + wrapped_q.len();
+        if total <= max_header_rows {
+            let mut lines = Vec::with_capacity(total);
+            if let Some(tab) = tab_line {
+                lines.push(tab);
+            }
+            lines.extend(wrapped_q);
+            (lines, false)
+        } else {
+            let mut lines = Vec::new();
+            if let Some(tab) = tab_line.filter(|_| max_header_rows >= 1) {
+                lines.push(tab);
+            }
+            (lines, true)
+        }
     }
 
     pub(crate) fn render_body(
         &self,
         theme: ThemePreference,
         width: usize,
+    ) -> (Vec<Line<'static>>, usize, Option<(usize, u16)>) {
+        self.render_body_with_question(theme, width, false)
+    }
+
+    pub(crate) fn render_body_with_question(
+        &self,
+        theme: ThemePreference,
+        width: usize,
+        include_question: bool,
     ) -> (Vec<Line<'static>>, usize, Option<(usize, u16)>) {
         let Some(item) = self.questions.get(self.active_question) else {
             return (Vec::new(), 0, None);
@@ -445,6 +476,14 @@ impl QuestionCardState {
         let colors = theme.colors();
         let width = width.max(1);
         let mut lines = Vec::new();
+        if include_question {
+            let q_style = Style::default()
+                .fg(rgb(colors.fg))
+                .add_modifier(Modifier::BOLD);
+            for q_line in wrap_card_lines(&item.question, width) {
+                lines.push(Line::from(Span::styled(q_line, q_style)));
+            }
+        }
         let mut focused_row = 0usize;
         let mut cursor_pos = None;
         let other_idx = item.options.len();

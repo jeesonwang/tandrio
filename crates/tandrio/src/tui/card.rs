@@ -1157,7 +1157,7 @@ pub(crate) fn layout_card_with_max_body(
         .saturating_add(body_h)
         .saturating_add(footer_h);
     let mut extra = area.height.saturating_sub(used);
-    let max_body = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+    let max_body = (body_lines.min(max_body_rows) as u16).min(area.height);
     let grow_body = max_body.saturating_sub(body_h).min(extra);
     body_h = body_h.saturating_add(grow_body);
     extra = extra.saturating_sub(grow_body);

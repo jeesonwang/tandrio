@@ -813,7 +813,7 @@ fn expected_projected_form_schema() -> Value {
             "q1_other": {
                 "type": "string",
                 "title": "Choice (Other)",
-                "description": "Required if you selected Other"
+                "description": "Required if you selected Other; optional note otherwise"
             }
         },
         "required": ["q1"]

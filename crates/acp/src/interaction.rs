@@ -407,14 +407,20 @@ impl AcpInteraction {
             UserAnswer::Cancel => Ok(UserAnswer::Cancel),
             UserAnswer::NeedsFollowUp { .. } => Ok(UserAnswer::NeedsFollowUp { message: fallback }),
             UserAnswer::Accept(content) => {
-                let answers = decode_projected_answers(questions, &projected.sentinels, &content)?;
-                let reply = UserAnswer::Questions(answers);
-                UserQuestion::Questions {
-                    questions: questions.to_vec(),
-                    sensitivity: Sensitivity::Ordinary,
+                match decode_projected_answers(questions, &projected.sentinels, &content)? {
+                    DecodedProjection::Incomplete => {
+                        Ok(UserAnswer::NeedsFollowUp { message: fallback })
+                    }
+                    DecodedProjection::Complete(answers) => {
+                        let reply = UserAnswer::Questions(answers);
+                        UserQuestion::Questions {
+                            questions: questions.to_vec(),
+                            sensitivity: Sensitivity::Ordinary,
+                        }
+                        .validate_answer(&reply)?;
+                        Ok(reply)
+                    }
                 }
-                .validate_answer(&reply)?;
-                Ok(reply)
             }
             UserAnswer::Questions(_) | UserAnswer::UrlAccepted { .. } => {
                 Err(InteractionError::InvalidAnswer)
@@ -638,7 +644,7 @@ fn project_questions_to_form(
                 json!({
                     "type": "string",
                     "title": format!("{} (Other)", q.header),
-                    "description": "Required if you selected Other",
+                    "description": "Required if you selected Other; optional note otherwise",
                 }),
             );
         }
@@ -655,13 +661,20 @@ fn project_questions_to_form(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DecodedProjection {
+    Complete(Vec<QuestionAnswer>),
+    Incomplete,
+}
+
 fn decode_projected_answers(
     questions: &[QuestionItem],
     sentinels: &[Option<String>],
     content: &Value,
-) -> Result<Vec<QuestionAnswer>, InteractionError> {
+) -> Result<DecodedProjection, InteractionError> {
     let object = content.as_object().ok_or(InteractionError::InvalidAnswer)?;
     let mut answers = Vec::with_capacity(questions.len());
+    let mut incomplete = false;
     for (i, sentinel) in sentinels.iter().enumerate() {
         let key = format!("q{}", i + 1);
         let other_key = format!("q{}_other", i + 1);
@@ -678,18 +691,18 @@ fn decode_projected_answers(
                 .and_then(Value::as_str)
                 .ok_or(InteractionError::InvalidAnswer)?;
             if choice == sentinel {
-                let text = raw_other.ok_or(InteractionError::InvalidAnswer)?;
+                let Some(text) = raw_other else {
+                    incomplete = true;
+                    continue;
+                };
                 answers.push(QuestionAnswer {
                     selected: Vec::new(),
                     other: Some(text),
                 });
             } else {
-                if raw_other.is_some() {
-                    return Err(InteractionError::InvalidAnswer);
-                }
                 answers.push(QuestionAnswer {
                     selected: vec![choice.to_string()],
-                    other: None,
+                    other: raw_other,
                 });
             }
         } else {
@@ -702,13 +715,21 @@ fn decode_projected_answers(
                     .ok_or(InteractionError::InvalidAnswer)?,
                 Some(_) => return Err(InteractionError::InvalidAnswer),
             };
+            if selected.is_empty() && raw_other.is_none() {
+                incomplete = true;
+                continue;
+            }
             answers.push(QuestionAnswer {
                 selected,
                 other: raw_other,
             });
         }
     }
-    Ok(answers)
+    if incomplete {
+        Ok(DecodedProjection::Incomplete)
+    } else {
+        Ok(DecodedProjection::Complete(answers))
+    }
 }
 
 fn contains_pattern(value: &Value) -> bool {
@@ -1070,8 +1091,27 @@ fn optional_other_accepts_blank_fields_only_with_an_answer() {
     };
     let answers = decode(json!({"q1":"A","q1_other":"","q2":["B"],"q2_other":"  "})).unwrap();
     assert_eq!(answers, decode(json!({"q1":"A","q2":["B"]})).unwrap());
-    assert!(decode(json!({"q1":"__other__","q1_other":" ","q2":["B"]})).is_err());
-    assert!(decode(json!({"q1":"A","q1_other":"unexpected","q2":["B"]})).is_err());
+    assert_eq!(
+        decode(json!({"q1":"A","q1_other":"supplemental note","q2":["B"]})).unwrap(),
+        DecodedProjection::Complete(vec![
+            QuestionAnswer {
+                selected: vec!["A".into()],
+                other: Some("supplemental note".into()),
+            },
+            QuestionAnswer {
+                selected: vec!["B".into()],
+                other: None,
+            },
+        ])
+    );
+    assert_eq!(
+        decode(json!({"q1":"__other__","q1_other":" ","q2":["B"]})).unwrap(),
+        DecodedProjection::Incomplete
+    );
+    assert_eq!(
+        decode(json!({"q1":"A","q2":[],"q2_other":""})).unwrap(),
+        DecodedProjection::Incomplete
+    );
 }
 
 #[cfg(test)]

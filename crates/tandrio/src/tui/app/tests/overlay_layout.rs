@@ -1206,3 +1206,56 @@ fn question_card_renders_and_handles_selection_and_other_input() {
     v.set_question_card(None);
     assert!(!v.modal_overlay_open());
 }
+
+#[test]
+fn long_question_in_short_terminal_keeps_options_visible_and_esc_unblocked_when_tiny() {
+    use tools::interaction::{QuestionAnswer, QuestionItem, QuestionOption};
+
+    let pid = uuid::Uuid::now_v7();
+    let long_q = "Long prompt segment ".repeat(20);
+    let snapshot = crate::ui::QuestionCardSnapshot {
+        prompt_id: pid,
+        questions: vec![QuestionItem {
+            question: long_q,
+            header: "Scope".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Fast".into(),
+                    description: "Quick path".into(),
+                },
+                QuestionOption {
+                    label: "Full".into(),
+                    description: "Complete path".into(),
+                },
+            ],
+            multi_select: false,
+        }],
+    };
+
+    let mut v = TuiView::headless_for_test(40, 12);
+    v.set_question_card(Some(&snapshot));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Fast"), "{}", v.test_backend());
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Char('1'))),
+        Some(InputEvent::QuestionAction {
+            prompt_id: pid,
+            action: crate::ui::QuestionAction::Submit(vec![QuestionAnswer {
+                selected: vec!["Fast".into()],
+                other: None,
+            }]),
+        })
+    );
+
+    // Tiny terminal where the card cannot render must still let Esc cancel immediately.
+    let mut tiny = TuiView::headless_for_test(18, 5);
+    tiny.set_question_card(Some(&snapshot));
+    tiny.draw().unwrap();
+    assert_eq!(
+        tiny.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::QuestionAction {
+            prompt_id: pid,
+            action: crate::ui::QuestionAction::Cancel,
+        })
+    );
+}

@@ -18974,7 +18974,7 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
     let row = wait_for_result(AgentStatus::Completed, Some(initial_turn.clone())).await;
     assert_eq!(row.truncated, Some(true));
     let tail = row.last_message.unwrap();
-    assert!(tail.starts_with("[已截断，仅保留最后 32 KiB]"));
+    assert!(tail.starts_with("[truncated, keeping last 32 KiB]"));
     assert!(tail.ends_with(TAIL));
     assert!(tail.len() <= 32 * 1024);
     let requests = child_probe.captured_requests();

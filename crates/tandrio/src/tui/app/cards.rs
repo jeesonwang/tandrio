@@ -83,7 +83,9 @@ impl TuiView {
             card_is_permission = true;
             card_layout = Some(layout);
         } else if let Some(state) = self.question.as_ref().filter(|_| screen.card.height > 0) {
-            let header_lines = state.header_lines(inner_w);
+            let max_header_rows = screen.card.height.saturating_sub(4).min(4) as usize;
+            let (header_lines, question_in_body) =
+                state.header_lines_capped(inner_w, max_header_rows);
             let header_rows = header_lines.len() as u16;
             let footer_rows = 1u16;
             let probe = layout_card_with_max_body(
@@ -95,12 +97,13 @@ impl TuiView {
                 MAX_QUESTION_BODY_ROWS,
             );
             let vis_guess = probe.body.height as usize;
-            let (probe_lines, probe_focused, probe_cursor) = state.render_body(self.theme, inner_w);
+            let (probe_lines, probe_focused, probe_cursor) =
+                state.render_body_with_question(self.theme, inner_w, question_in_body);
             let content_w = inner_w.saturating_sub(usize::from(probe_lines.len() > vis_guess));
             let (lines, focused_row, other_cursor) = if content_w == inner_w {
                 (probe_lines, probe_focused, probe_cursor)
             } else {
-                state.render_body(self.theme, content_w)
+                state.render_body_with_question(self.theme, content_w, question_in_body)
             };
             let n = lines.len();
             let vis = layout_card_with_max_body(

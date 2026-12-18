@@ -219,7 +219,9 @@ impl TuiView {
         if let Some(question) = self.question.as_mut().filter(|_| self.permission.is_none()) {
             match &event {
                 Event::Resize(..) => question.note_frame(false),
-                Event::Key(key) if ctrl_char(key, 'c') => {}
+                Event::Key(key)
+                    if ctrl_char(key, 'c')
+                        || (key.code == KeyCode::Esc && key.kind != KeyEventKind::Repeat) => {}
                 Event::Key(key)
                     if key.kind == KeyEventKind::Repeat && !question.is_editing_other() =>
                 {

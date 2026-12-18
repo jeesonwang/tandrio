@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 
 use crate::interaction::{
     format_questions_fallback, InteractionError, InteractionHandle, NativeInteraction,
-    QuestionAnswer, QuestionItem, Sensitivity, UserAnswer, UserQuestion, MAX_ASK_USER_OPTIONS,
-    MAX_ASK_USER_QUESTIONS, MIN_ASK_USER_OPTIONS,
+    QuestionAnswer, QuestionItem, Sensitivity, UserAnswer, UserQuestion, MAX_ASK_USER_HEADER_CHARS,
+    MAX_ASK_USER_OPTIONS, MAX_ASK_USER_QUESTIONS, MAX_ASK_USER_QUESTION_CHARS,
+    MIN_ASK_USER_OPTIONS,
 };
 use crate::tool::{Tool, ToolContext, ToolControl, ToolRunResult};
 
@@ -38,9 +39,12 @@ impl Tool for AskUserTool {
     fn description(&self) -> &'static str {
         "Ask only when only the user can decide and the answer changes the approach. \
          Do not ask what you can check in files or reasonably assume. \
-         Provide 1-4 questions with 2-4 concise options each; the UI automatically adds a free-text Other option. \
+         Provide 1-4 questions (question <= 500 chars, header <= 32 chars) with 2-4 concise options each; \
+         put any recommended option first with '(Recommended)', and the UI automatically adds a free-text Other option. \
          Never use for permission requests, retrying denied actions, API keys, tokens, passwords or other secrets. \
-         On 'Waiting for the user.', end the turn and await their answer. Do not invent an answer and do not retry ask_user."
+         On 'Waiting for the user.', end the turn and await their answer. \
+         On 'cancelled', do not assume an answer and do not immediately re-ask the same question. \
+         Do not invent an answer and do not retry ask_user."
     }
 
     fn should_defer(&self) -> bool {
@@ -137,11 +141,19 @@ fn validate_questions(questions: &[QuestionItem]) -> Result<(), &'static str> {
         return Err("questions must contain 1 to 4 items");
     }
     for item in questions {
-        if item.question.trim().is_empty() {
+        let trimmed_question = item.question.trim();
+        if trimmed_question.is_empty() {
             return Err("question text must not be empty");
         }
-        if item.header.trim().is_empty() {
+        if trimmed_question.chars().count() > MAX_ASK_USER_QUESTION_CHARS {
+            return Err("question text must be at most 500 characters");
+        }
+        let trimmed_header = item.header.trim();
+        if trimmed_header.is_empty() {
             return Err("question header must not be empty");
+        }
+        if trimmed_header.chars().count() > MAX_ASK_USER_HEADER_CHARS {
+            return Err("question header must be at most 32 characters");
         }
         if item.options.len() < MIN_ASK_USER_OPTIONS || item.options.len() > MAX_ASK_USER_OPTIONS {
             return Err("each question must provide 2 to 4 options");
@@ -562,14 +574,25 @@ mod tests {
                 multi_select: false,
             }],
         ];
-        for questions in [vec![], five_questions, five_options, one_option, dup_option]
-            .into_iter()
-            .chain(blank_fields)
+        let long_header = vec![item(&"H".repeat(33), "Pick?", false)];
+        let long_question = vec![item("Choice", &"Q".repeat(501), false)];
+        for questions in [
+            vec![],
+            five_questions,
+            five_options,
+            one_option,
+            dup_option,
+            long_header,
+            long_question,
+        ]
+        .into_iter()
+        .chain(blank_fields)
         {
             let res = tool.run(&ctx, AskUserArgs { questions }).await;
             assert_eq!(res.outcome, protocol::InvocationOutcome::Failed);
             assert!(res.control.is_none());
         }
+        assert!(tool.description().contains("On 'cancelled', do not assume"));
     }
 
     #[tokio::test]
@@ -861,5 +884,21 @@ mod tests {
         assert_eq!(result.outcome, protocol::InvocationOutcome::Failed);
         assert_eq!(result.prompt_text, "invalid interaction answer");
         assert!(result.control.is_none());
+    }
+
+    #[test]
+    fn ask_user_description_and_schema_expose_limits_and_recommended_convention() {
+        let tool = AskUserTool {
+            interaction: Arc::new(Mutex::new(None)),
+        };
+        let desc = tool.description();
+        assert!(desc.contains("500"), "{desc}");
+        assert!(desc.contains("32"), "{desc}");
+        assert!(desc.contains("(Recommended)"), "{desc}");
+
+        let schema = tool.parameters_schema().to_string();
+        assert!(schema.contains("500"), "{schema}");
+        assert!(schema.contains("32"), "{schema}");
+        assert!(schema.contains("(Recommended)"), "{schema}");
     }
 }
