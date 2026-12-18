@@ -154,9 +154,12 @@ pub enum SubagentError {
     Cancelled,
     #[error("subagents are shutting down")]
     ShuttingDown,
-    /// Stored for callers. Display and model text omit the raw string so a
-    /// persistence failure cannot echo credentials.
-    #[error("subagent persistence failed")]
+    /// Persistence failure with diagnostic detail (validation rule, I/O error,
+    /// and affected local path). Surfaced to logs, model tool results, and TUI.
+    #[error(
+        "subagent persistence failed: {}",
+        crate::classifier_input::redact_sensitive_text(.0.trim())
+    )]
     Persistence(String),
     /// Stored for callers. Display and model text omit the raw string so a
     /// runtime failure cannot echo credentials.
@@ -195,6 +198,10 @@ fn invalid_arguments(message: &str) -> ToolRunResult {
 }
 
 fn tool_error(err: SubagentError) -> ToolRunResult {
+    tool_error_for("subagent", err)
+}
+
+fn tool_error_for(tool: &str, err: SubagentError) -> ToolRunResult {
     let (category, message) = match &err {
         SubagentError::InvalidArguments(detail) => ("invalid_arguments", detail.clone()),
         SubagentError::NotFound => (
@@ -236,10 +243,21 @@ fn tool_error(err: SubagentError) -> ToolRunResult {
         SubagentError::ShuttingDown => {
             ("shutting_down", "Subagents are shutting down.".to_string())
         }
-        SubagentError::Persistence(_) => (
-            "persistence",
-            "Subagent state could not be saved.".to_string(),
-        ),
+        SubagentError::Persistence(detail) => {
+            let trimmed = crate::classifier_input::redact_sensitive_text(detail.trim());
+            let message = if trimmed.is_empty() {
+                "Subagent state could not be saved.".to_string()
+            } else {
+                format!("Subagent state could not be saved: {trimmed}")
+            };
+            tracing::warn!(
+                tool,
+                category = "persistence",
+                reason = trimmed.as_str(),
+                "{message}"
+            );
+            ("persistence", message)
+        }
         SubagentError::Runtime(_) => ("runtime", "The subagent runtime failed.".to_string()),
     };
     let text = error_json(category, &message);
@@ -1092,7 +1110,7 @@ impl Tool for SpawnAgentTool {
             .await
         {
             Ok(result) => success_json(&result, "spawn_agent"),
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1141,7 +1159,7 @@ impl Tool for SendAgentMessageTool {
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         match AgentPath::root().resolve(&args.target) {
             Ok(_) => {}
-            Err(PathError::NonPathId) => return tool_error(SubagentError::NotFound),
+            Err(PathError::NonPathId) => return tool_error_for(self.id(), SubagentError::NotFound),
             Err(PathError::InvalidPath(msg)) => return invalid_arguments(&msg),
         }
         if let Err(rejected) = validate_message(&args.message) {
@@ -1164,7 +1182,7 @@ impl Tool for SendAgentMessageTool {
             .await
         {
             Ok(result) => success_json(&result, "send_agent_message"),
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1193,7 +1211,7 @@ impl Tool for InterruptAgentTool {
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         match AgentPath::root().resolve(&args.target) {
             Ok(_) => {}
-            Err(PathError::NonPathId) => return tool_error(SubagentError::NotFound),
+            Err(PathError::NonPathId) => return tool_error_for(self.id(), SubagentError::NotFound),
             Err(PathError::InvalidPath(msg)) => return invalid_arguments(&msg),
         }
         let call_id = match require_call_id(ctx) {
@@ -1206,7 +1224,7 @@ impl Tool for InterruptAgentTool {
             .await
         {
             Ok(result) => success_json(&result, "interrupt_agent"),
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1238,7 +1256,9 @@ impl Tool for ListAgentsTool {
         if let Some(prefix) = args.path_prefix.as_deref() {
             match AgentPath::root().resolve(prefix) {
                 Ok(_) => {}
-                Err(PathError::NonPathId) => return tool_error(SubagentError::NotFound),
+                Err(PathError::NonPathId) => {
+                    return tool_error_for(self.id(), SubagentError::NotFound)
+                }
                 Err(PathError::InvalidPath(msg)) => return invalid_arguments(&msg),
             }
         }
@@ -1247,14 +1267,18 @@ impl Tool for ListAgentsTool {
                 Ok(text) if text.len() <= LIST_AGENTS_MAX_RESPONSE_BYTES => {
                     ToolRunResult::new(true, text, "list_agents")
                 }
-                Ok(_) => tool_error(SubagentError::ResultTooLarge(
-                    "Agent list exceeds 64 KiB; retry with a narrower path_prefix.".to_string(),
-                )),
-                Err(_) => tool_error(SubagentError::Runtime(
-                    "agent list result could not be encoded".to_string(),
-                )),
+                Ok(_) => tool_error_for(
+                    self.id(),
+                    SubagentError::ResultTooLarge(
+                        "Agent list exceeds 64 KiB; retry with a narrower path_prefix.".to_string(),
+                    ),
+                ),
+                Err(_) => tool_error_for(
+                    self.id(),
+                    SubagentError::Runtime("agent list result could not be encoded".to_string()),
+                ),
             },
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1322,7 +1346,7 @@ impl Tool for WaitAgentTool {
                 }
                 success_bounded_wait(result)
             }
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_for(self.id(), err),
         }
     }
 }
@@ -1555,5 +1579,264 @@ mod tests {
         let msg = err_json["message"].as_str().expect("error message");
         assert!(msg.contains("path_prefix"), "{msg}");
         assert!(msg.contains("64 KiB"), "{msg}");
+    }
+
+    struct CaptureVisitor(String);
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value}", field.name()));
+        }
+    }
+
+    struct CaptureSubscriber(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = CaptureVisitor(String::new());
+            event.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(visitor.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct MockPersistenceFailControl(String);
+
+    #[async_trait]
+    impl AgentControl for MockPersistenceFailControl {
+        async fn spawn_agent(
+            &self,
+            _: &str,
+            _: String,
+            _: Option<&str>,
+            _: Option<ForkTurns>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentSpawnResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn send_agent_message(
+            &self,
+            _: &str,
+            _: String,
+            _: AgentMessageMode,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentSendResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn interrupt_agent(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentInterruptResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn list_agents(&self, _: Option<&str>) -> Result<AgentListResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn wait_agent(
+            &self,
+            _: u64,
+            _: &CancellationToken,
+        ) -> Result<AgentWaitResult, SubagentError> {
+            Err(SubagentError::Persistence(self.0.clone()))
+        }
+
+        async fn terminate_agent(&self, _: &str) -> Result<TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError> {
+            Ok(Vec::new())
+        }
+
+        fn has_open_agents(&self) -> bool {
+            false
+        }
+
+        fn read_transcript(&self, _: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+            Err(SubagentError::NotFound)
+        }
+
+        async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+            Ok(Vec::new())
+        }
+
+        async fn read_tree_task_log_page(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: u64,
+            _: usize,
+        ) -> Result<TaskLogPage, SubagentError> {
+            Err(SubagentError::NotFound)
+        }
+
+        async fn kill_tree_task(
+            &self,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<KillOutcome, SubagentError> {
+            Ok(KillOutcome::NotFound)
+        }
+    }
+
+    #[test]
+    fn persistence_error_surfaces_detail_in_tool_result_and_tracing_log() {
+        let detail = "cannot create subagents directory /tmp/demo/subagents: Permission denied";
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber(std::sync::Arc::clone(&logs));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let tool =
+                    SpawnAgentTool::new(Arc::new(MockPersistenceFailControl(detail.to_string())));
+                let ctx = ToolContext::new(std::path::PathBuf::from("."), CancellationToken::new())
+                    .with_call_id("call-persist-1");
+                tool.run(
+                    &ctx,
+                    SpawnAgentArgs {
+                        task_name: "explorer".into(),
+                        message: "inspect repository".into(),
+                        agent_type: Some("explorer".into()),
+                        fork_turns: None,
+                        model: None,
+                        reasoning_effort: None,
+                    },
+                )
+                .await
+            })
+        });
+
+        assert!(!res.ok);
+        assert_eq!(res.summary, "persistence");
+        let err_json: serde_json::Value =
+            serde_json::from_str(&res.prompt_text).expect("valid error json");
+        assert_eq!(err_json["error"], "persistence");
+        let message = err_json["message"].as_str().expect("error message");
+        assert!(message.contains(detail), "{message}");
+        assert!(
+            message.starts_with("Subagent state could not be saved: "),
+            "{message}"
+        );
+
+        let recorded = logs.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            recorded
+                .iter()
+                .any(|entry| entry.contains(detail) && entry.contains("spawn_agent")),
+            "expected tracing::warn! with detail `{detail}`, got: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn persistence_error_redacts_secrets_across_tool_result_display_and_log() {
+        let raw_detail =
+            "cannot write /tmp/demo/subagents/a.meta.json: Authorization: Bearer sk-proj-secret123456";
+        let err = SubagentError::Persistence(raw_detail.to_string());
+        let displayed = err.to_string();
+        assert!(!displayed.contains("sk-proj-secret123456"), "{displayed}");
+        assert!(
+            displayed.contains("/tmp/demo/subagents/a.meta.json"),
+            "{displayed}"
+        );
+        assert!(displayed.contains("[REDACTED]"), "{displayed}");
+
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber(std::sync::Arc::clone(&logs));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let tool = SpawnAgentTool::new(Arc::new(MockPersistenceFailControl(
+                    raw_detail.to_string(),
+                )));
+                let ctx = ToolContext::new(std::path::PathBuf::from("."), CancellationToken::new())
+                    .with_call_id("call-persist-redact");
+                tool.run(
+                    &ctx,
+                    SpawnAgentArgs {
+                        task_name: "explorer".into(),
+                        message: "inspect repository".into(),
+                        agent_type: Some("explorer".into()),
+                        fork_turns: None,
+                        model: None,
+                        reasoning_effort: None,
+                    },
+                )
+                .await
+            })
+        });
+
+        let err_json: serde_json::Value =
+            serde_json::from_str(&res.prompt_text).expect("valid error json");
+        let message = err_json["message"].as_str().expect("error message");
+        assert!(!message.contains("sk-proj-secret123456"), "{message}");
+        assert!(
+            message.contains("/tmp/demo/subagents/a.meta.json"),
+            "{message}"
+        );
+        assert!(message.contains("[REDACTED]"), "{message}");
+
+        let recorded = logs.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            recorded
+                .iter()
+                .all(|entry| !entry.contains("sk-proj-secret123456")),
+            "secret leaked to tracing log: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|entry| entry.contains("[REDACTED]")
+                && entry.contains("/tmp/demo/subagents/a.meta.json")),
+            "expected redacted reason with local path in tracing log: {recorded:?}"
+        );
     }
 }

@@ -323,14 +323,15 @@ fn child_activity(row: &tools::AgentSnapshot, width: usize) -> Option<String> {
         return None;
     }
     let name = row.activity_name.as_deref().filter(|s| !s.is_empty())?;
-    // A bash summary can include the full command after the first line.
-    let summary = row
-        .activity_summary
-        .as_deref()
-        .and_then(|text| text.lines().next())
-        .unwrap_or_default();
-    let label = crate::tui::tool_label(name);
-    let activity = child_diagnostic(&format!("{label} {summary}"));
+    let summary = row.activity_summary.as_deref().unwrap_or_default();
+    let activity =
+        crate::tui::transcript::subagent_action_for(Some(&row.canonical_path), name, summary)
+            .unwrap_or_else(|| {
+                // A bash summary can include the full command after the first line.
+                let summary = summary.lines().next().unwrap_or_default();
+                let label = crate::tui::tool_label(name);
+                child_diagnostic(&format!("{label} {summary}"))
+            });
     (!activity.is_empty()).then(|| truncate_ellipsis(&activity, width))
 }
 
@@ -423,6 +424,7 @@ impl SubagentTranscriptView {
                 entry,
                 TranscriptEntry::SubagentRow { .. }
                     | TranscriptEntry::AgentMessage { .. }
+                    | TranscriptEntry::SubagentFailure { .. }
                     | TranscriptEntry::Tool { .. }
                     | TranscriptEntry::Thought { .. }
             )
@@ -3943,9 +3945,11 @@ mod tests {
         assert!(
             !transcript.entries().iter().any(|entry| matches!(
                 entry,
-                TranscriptEntry::Tool { call_id: Some(id), .. } if id == "c-spawn"
+                TranscriptEntry::Tool { call_id: Some(id), .. }
+                    | TranscriptEntry::SubagentFailure { call_id: Some(id), .. }
+                    if id == "c-spawn"
             )),
-            "inflight bridged spawn_agent must not leave orphan Subagent card: {:?}",
+            "inflight bridged spawn_agent must not leave orphan Agent failure or Subagent card: {:?}",
             transcript.entries()
         );
     }

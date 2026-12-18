@@ -625,10 +625,19 @@ impl ChildSessionFactory {
                 req.default_thinking_level,
             )?;
 
-        chat::ensure_private_session_dir(&self.sessions_dir)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        chat::ensure_private_session_dir(&self.sessions_dir).map_err(|err| {
+            SubagentError::Persistence(format!(
+                "cannot create subagents directory {}: {err}",
+                self.sessions_dir.display()
+            ))
+        })?;
         let (child_session_id, child_session_path) = chat::create_session_file(&self.sessions_dir)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+            .map_err(|err| {
+                SubagentError::Persistence(format!(
+                    "cannot create child session file in {}: {err}",
+                    self.sessions_dir.display()
+                ))
+            })?;
         let child_images_dir = chat::image_dir_for(&child_session_path);
         let mut files_guard =
             StagedSpawnFilesGuard::new(child_session_path.clone(), child_images_dir.clone());
@@ -659,15 +668,27 @@ impl ChildSessionFactory {
         prepare_child_discovery(&mut config, self.inherited.as_ref())
             .await
             .map_err(|err| match err {
-                HostError::Io(e) => SubagentError::Persistence(e.to_string()),
-                HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+                HostError::Io(e) => SubagentError::Persistence(format!(
+                    "cannot prepare child discovery for {}: {e}",
+                    child_session_path.display()
+                )),
+                HostError::Chat(e) => SubagentError::Persistence(format!(
+                    "cannot prepare child discovery for {}: {e}",
+                    child_session_path.display()
+                )),
                 other => SubagentError::Runtime(other.to_string()),
             })?;
         let overrides = build_child_bridge_overrides(&config, self.inherited.as_ref())
             .await
             .map_err(|err| match err {
-                HostError::Io(e) => SubagentError::Persistence(e.to_string()),
-                HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+                HostError::Io(e) => SubagentError::Persistence(format!(
+                    "cannot initialize child tool overrides for {}: {e}",
+                    child_session_path.display()
+                )),
+                HostError::Chat(e) => SubagentError::Persistence(format!(
+                    "cannot initialize child tool overrides for {}: {e}",
+                    child_session_path.display()
+                )),
                 other => SubagentError::Runtime(other.to_string()),
             })?;
         let (child_system_prompt, child_env_context, tool_defs) =
@@ -897,8 +918,14 @@ impl ChildSessionFactory {
             )
             .await
             .map_err(|err| match err {
-                HostError::Io(e) => SubagentError::Persistence(e.to_string()),
-                HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+                HostError::Io(e) => SubagentError::Persistence(format!(
+                    "cannot start child session {}: {e}",
+                    artifacts.session_path.display()
+                )),
+                HostError::Chat(e) => SubagentError::Persistence(format!(
+                    "cannot start child session {}: {e}",
+                    artifacts.session_path.display()
+                )),
                 other => SubagentError::Runtime(other.to_string()),
             })?;
         {
@@ -931,6 +958,7 @@ impl ChildSessionFactory {
         let caller_taint = req
             .caller_taint
             .or_else(|| Some(Arc::new(CallerTaintSession::new(req.session_id.clone()))));
+        let reload_path = req.session_path.clone();
         self.enforce_host_constraints(&mut req.config);
         self.start(
             &mut req.config,
@@ -957,8 +985,14 @@ impl ChildSessionFactory {
         )
         .await
         .map_err(|err| match err {
-            HostError::Io(e) => SubagentError::Persistence(e.to_string()),
-            HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+            HostError::Io(e) => SubagentError::Persistence(format!(
+                "cannot reload child session {}: {e}",
+                reload_path.display()
+            )),
+            HostError::Chat(e) => SubagentError::Persistence(format!(
+                "cannot reload child session {}: {e}",
+                reload_path.display()
+            )),
             other => SubagentError::Runtime(other.to_string()),
         })
     }

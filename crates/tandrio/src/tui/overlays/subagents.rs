@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
-use crate::tui::tool_label;
+use crate::tui::render::subagent_activity_text;
 use crate::ui::InputEvent;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -383,8 +383,12 @@ fn row_rest(snap: &AgentSnapshot) -> String {
     if let Some(quote) = task_quote(snap.task_line.as_deref()) {
         parts.push(quote);
     }
-    if let Some(activity) = activity_tail(snap) {
-        parts.push(activity);
+    if let Some(activity) = subagent_activity_text(
+        Some(&snap.canonical_path),
+        snap.activity_name.as_deref(),
+        snap.activity_summary.as_deref(),
+    ) {
+        parts.push(format!("· {activity}"));
     }
     parts.push(if snap.resident {
         "resident".to_string()
@@ -416,25 +420,6 @@ fn task_quote(task_line: Option<&str>) -> Option<String> {
     } else {
         Some(format!("“{trimmed}”"))
     }
-}
-
-fn activity_tail(snap: &AgentSnapshot) -> Option<String> {
-    let name = snap
-        .activity_name
-        .as_deref()
-        .filter(|name| !name.is_empty())?;
-    let summary = snap.activity_summary.as_deref()?;
-    let label = tool_label(name);
-    let summary = sanitize_display_text(first_summary_line(summary));
-    if summary.is_empty() {
-        Some(format!("· {label}"))
-    } else {
-        Some(format!("· {label} {summary}"))
-    }
-}
-
-fn first_summary_line(summary: &str) -> &str {
-    summary.lines().next().unwrap_or("").trim()
 }
 
 pub(crate) fn status_word(status: AgentStatus) -> &'static str {

@@ -224,6 +224,10 @@ pub fn history_summary_with_home_and_mode(
             let mode = args.get("mode")?.as_str()?;
             Some(serde_json::json!({ "target": target, "mode": mode }).to_string())
         }
+        "interrupt_agent" => {
+            let target = args.get("target")?.as_str()?;
+            Some(serde_json::json!({ "target": target }).to_string())
+        }
         _ => None,
     }
 }

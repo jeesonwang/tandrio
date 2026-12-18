@@ -852,7 +852,10 @@ pub fn copy_inherited_images_nofollow_with_roots(
                     .and_then(|name| name.to_str())
                     .filter(|name| !name.is_empty() && *name != "." && *name != "..")
                     .ok_or_else(|| {
-                        SubagentError::Persistence("invalid inherited image file name".into())
+                        SubagentError::Persistence(format!(
+                            "invalid inherited image file name: {}",
+                            src.display()
+                        ))
                     })?;
                 let target_name = allocate_unique_filename(file_name, &mut used_names);
                 let dst = child_images_dir.join(target_name);
@@ -909,14 +912,28 @@ fn ensure_private_real_dir(dir: &Path) -> Result<(), SubagentError> {
                 std::fs::DirBuilder::new()
                     .mode(0o700)
                     .create(dir)
-                    .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+                    .map_err(|e| {
+                        SubagentError::Persistence(format!(
+                            "cannot create child image directory {}: {e}",
+                            dir.display()
+                        ))
+                    })?;
             }
             #[cfg(not(unix))]
             {
-                std::fs::create_dir(dir).map_err(|e| SubagentError::Persistence(e.to_string()))?;
+                std::fs::create_dir(dir).map_err(|e| {
+                    SubagentError::Persistence(format!(
+                        "cannot create child image directory {}: {e}",
+                        dir.display()
+                    ))
+                })?;
             }
-            let meta = std::fs::symlink_metadata(dir)
-                .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+            let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+                SubagentError::Persistence(format!(
+                    "cannot stat child image directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(SubagentError::Persistence(format!(
                     "image directory is a symlink or not a directory: {}",
@@ -925,7 +942,10 @@ fn ensure_private_real_dir(dir: &Path) -> Result<(), SubagentError> {
             }
             Ok(())
         }
-        Err(err) => Err(SubagentError::Persistence(err.to_string())),
+        Err(err) => Err(SubagentError::Persistence(format!(
+            "cannot stat child image directory {}: {err}",
+            dir.display()
+        ))),
     }
 }
 
@@ -969,8 +989,12 @@ fn copy_image_file_nofollow(
             src.display()
         )));
     };
-    tools::write_nofollow_with_mode(child_images_dir, dst, &bytes, Some(0o600))
-        .map_err(|err| SubagentError::Persistence(err.to_string()))
+    tools::write_nofollow_with_mode(child_images_dir, dst, &bytes, Some(0o600)).map_err(|err| {
+        SubagentError::Persistence(format!(
+            "cannot write inherited image {}: {err}",
+            dst.display()
+        ))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

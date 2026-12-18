@@ -133,6 +133,17 @@ pub enum TranscriptEntry {
         target_started_at: Option<String>,
         target_was_active: bool,
     },
+    /// Pre-acceptance or coordination failure for a subagent tool call.
+    /// Rendered in the Agent row shape (`◈ Agent "<task>" failed · <reason>`).
+    SubagentFailure {
+        id: EntryId,
+        call_id: Option<String>,
+        kind: SubagentToolKind,
+        task_name: Option<String>,
+        reason: String,
+        detail: String,
+        collapsed: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +176,8 @@ impl TranscriptEntry {
             | Self::AgentMessage { id, .. }
             | Self::SubagentRow { id, .. }
             | Self::SubagentWait { id, .. }
-            | Self::SubagentSlot { id, .. } => *id,
+            | Self::SubagentSlot { id, .. }
+            | Self::SubagentFailure { id, .. } => *id,
         }
     }
 
@@ -179,6 +191,7 @@ impl TranscriptEntry {
                 | Self::AgentMessage { .. }
                 | Self::SubagentRow { .. }
                 | Self::SubagentWait { .. }
+                | Self::SubagentFailure { .. }
         )
     }
 
@@ -187,6 +200,9 @@ impl TranscriptEntry {
             Self::Tool { collapsed, .. }
             | Self::Thought { collapsed, .. }
             | Self::AgentMessage { collapsed, .. } => Some(*collapsed),
+            Self::SubagentFailure {
+                detail, collapsed, ..
+            } if !detail.is_empty() => Some(*collapsed),
             _ => None,
         }
     }
@@ -342,6 +358,14 @@ impl TranscriptModel {
                 *flag = collapsed;
                 true
             }
+            Some(TranscriptEntry::SubagentFailure {
+                detail,
+                collapsed: flag,
+                ..
+            }) if !detail.is_empty() && *flag != collapsed => {
+                *flag = collapsed;
+                true
+            }
             _ => false,
         };
         if changed {
@@ -354,6 +378,12 @@ impl TranscriptModel {
             Some(TranscriptEntry::AgentMessage { collapsed, .. })
             | Some(TranscriptEntry::Thought { collapsed, .. })
             | Some(TranscriptEntry::Tool { collapsed, .. }) => {
+                *collapsed = !*collapsed;
+                true
+            }
+            Some(TranscriptEntry::SubagentFailure {
+                detail, collapsed, ..
+            }) if !detail.is_empty() => {
                 *collapsed = !*collapsed;
                 true
             }
@@ -475,7 +505,7 @@ impl TranscriptModel {
                     return;
                 }
                 if subagent_tool(name).is_some() {
-                    self.finish_subagent_call(call_id, name, *outcome, preview);
+                    self.finish_subagent_call(call_id, name, *outcome, summary, preview);
                     return;
                 }
                 self.finish_running(
@@ -832,13 +862,41 @@ impl TranscriptModel {
     }
 
     fn reserve_subagent_call(&mut self, call_id: &str, name: &str, summary: &str) {
-        if self.subagent_call_index(call_id).is_some() {
-            return;
-        }
         let Some(kind) = subagent_tool(name) else {
             return;
         };
         let parsed = parse_subagent_args(&self.owner_agent_path, name, summary);
+        if let Some(index) = self.subagent_call_index(call_id) {
+            let target_snapshot = parsed
+                .agent_id
+                .as_deref()
+                .and_then(|id| self.subagent_snapshots.get(id))
+                .cloned();
+            if let Some(TranscriptEntry::SubagentSlot {
+                agent_id,
+                task_line,
+                delivery,
+                target_started_at,
+                target_was_active,
+                ..
+            }) = self.entries.get_mut(index)
+            {
+                if agent_id.is_none() && parsed.agent_id.is_some() {
+                    *agent_id = parsed.agent_id;
+                    if let Some(snapshot) = target_snapshot.as_ref() {
+                        *target_started_at = snapshot.segment_started_at.clone();
+                        *target_was_active = !status_is_terminal(snapshot.status);
+                    }
+                }
+                if task_line.is_none() && parsed.task_line.is_some() {
+                    *task_line = parsed.task_line;
+                }
+                if delivery.is_none() && parsed.delivery.is_some() {
+                    *delivery = parsed.delivery;
+                }
+            }
+            return;
+        }
         let id = self.alloc_id();
         if kind == SubagentToolKind::Wait {
             self.push_entry(TranscriptEntry::SubagentWait {
@@ -869,6 +927,7 @@ impl TranscriptModel {
         call_id: &str,
         name: &str,
         outcome: InvocationOutcome,
+        summary: &str,
         preview: &str,
     ) {
         let Some(kind) = subagent_tool(name) else {
@@ -878,7 +937,7 @@ impl TranscriptModel {
         let cancelled_wait =
             kind == SubagentToolKind::Wait && outcome == InvocationOutcome::Cancelled;
         if outcome != InvocationOutcome::Succeeded && !cancelled_wait {
-            self.replace_subagent_failure(index, call_id, name, preview);
+            self.replace_subagent_failure(index, call_id, name, summary, preview);
             return;
         }
         match kind {
@@ -922,7 +981,7 @@ impl TranscriptModel {
                     self.bump_revision();
                 }
             }
-            SubagentToolKind::Spawn => self.finish_spawn(index, call_id, preview),
+            SubagentToolKind::Spawn => self.finish_spawn(index, call_id, summary, preview),
         }
     }
 
@@ -970,7 +1029,7 @@ impl TranscriptModel {
         }
     }
 
-    fn finish_spawn(&mut self, index: Option<usize>, call_id: &str, preview: &str) {
+    fn finish_spawn(&mut self, index: Option<usize>, call_id: &str, summary: &str, preview: &str) {
         let parsed = serde_json::from_str::<serde_json::Value>(preview).ok();
         let agent_id = parsed.as_ref().and_then(|value| {
             value
@@ -980,7 +1039,7 @@ impl TranscriptModel {
                 .filter(|id| !id.is_empty())
         });
         let Some(agent_id) = agent_id else {
-            self.replace_subagent_failure(index, call_id, "spawn_agent", "");
+            self.replace_subagent_failure(index, call_id, "spawn_agent", summary, preview);
             return;
         };
         let submission_id = parsed.as_ref().and_then(|value| {
@@ -1044,17 +1103,32 @@ impl TranscriptModel {
         index: Option<usize>,
         call_id: &str,
         name: &str,
+        summary: &str,
         preview: &str,
     ) {
         let id = index
             .and_then(|index| self.entries.get(index).map(TranscriptEntry::id))
             .unwrap_or_else(|| self.alloc_id());
-        let target = match index.and_then(|index| self.entries.get(index)) {
-            Some(TranscriptEntry::SubagentSlot { agent_id, .. }) => agent_id.as_deref(),
+        let slot_target = match index.and_then(|index| self.entries.get(index)) {
+            Some(TranscriptEntry::SubagentSlot { agent_id, .. }) => agent_id.clone(),
             _ => None,
         };
+        let fallback_target = if slot_target.is_none() && summary.trim_start().starts_with('{') {
+            parse_subagent_args(&self.owner_agent_path, name, summary).agent_id
+        } else {
+            None
+        };
+        let target = slot_target.or(fallback_target);
         let owner = self.owner_agent_path.clone();
-        let entry = subagent_failure_entry(id, call_id, &owner, name, target, preview);
+        let entry = subagent_failure_entry(
+            id,
+            call_id,
+            &owner,
+            name,
+            target.as_deref(),
+            summary,
+            preview,
+        );
         if let Some(index) = index {
             self.entries[index] = entry;
             self.bump_revision();
@@ -1549,6 +1623,7 @@ impl TranscriptModel {
                 &owner,
                 &call.name,
                 parsed.agent_id.as_deref(),
+                "",
                 preview,
             ));
             return;
@@ -1599,6 +1674,7 @@ impl TranscriptModel {
                 "spawn_agent",
                 parsed.agent_id.as_deref(),
                 "",
+                preview,
             ));
             return;
         };
@@ -1956,6 +2032,9 @@ impl TranscriptModel {
                 TranscriptEntry::Tool {
                     call_id: Some(id),
                     ..
+                } | TranscriptEntry::SubagentFailure {
+                    call_id: Some(id),
+                    ..
                 } if id == call_id
             )
         })
@@ -2145,10 +2224,12 @@ impl TranscriptModel {
         if let Some(idx) = self.tool_index_by_call_id(call_id) {
             if matches!(
                 self.entries.get(idx),
-                Some(TranscriptEntry::Tool {
-                    status: ToolStatus::Failed,
-                    ..
-                })
+                Some(
+                    TranscriptEntry::Tool {
+                        status: ToolStatus::Failed,
+                        ..
+                    } | TranscriptEntry::SubagentFailure { .. }
+                )
             ) {
                 self.entries.remove(idx);
                 self.bump_revision();
@@ -2545,6 +2626,54 @@ fn subagent_tool(name: &str) -> Option<SubagentToolKind> {
     }
 }
 
+/// Only structured, validated targets are safe to display. Older summaries
+/// may contain the instructions themselves or just the raw tool name.
+pub(super) fn subagent_action(name: &str, summary: &str) -> Option<String> {
+    subagent_action_for(None, name, summary)
+}
+
+pub(super) fn subagent_action_for(
+    owner: Option<&str>,
+    name: &str,
+    summary: &str,
+) -> Option<String> {
+    let kind = subagent_tool(name)?;
+    let (action, field) = match kind {
+        SubagentToolKind::Spawn => ("Starting agent", "task_name"),
+        SubagentToolKind::Send => ("Sending message", "target"),
+        SubagentToolKind::Interrupt => ("Interrupting agent", "target"),
+        SubagentToolKind::Wait => return Some("Waiting for agents".into()),
+        SubagentToolKind::List => return Some("Listing agents".into()),
+    };
+    if summary.is_empty() {
+        return Some(action.to_string());
+    }
+    let base = owner
+        .and_then(|path| tools::AgentPath::parse_absolute(path).ok())
+        .unwrap_or_else(tools::AgentPath::root);
+    let target = serde_json::from_str::<serde_json::Value>(summary)
+        .ok()
+        .and_then(|value| {
+            let raw = value.get(field)?.as_str()?;
+            if kind == SubagentToolKind::Spawn {
+                base.child(raw).ok()
+            } else {
+                base.resolve(raw).ok()
+            }
+        });
+    // Redact before adding presentation quotes. Diagnostic sanitization
+    // treats all quoted literals as potential configuration values.
+    let task = target
+        .as_ref()
+        .and_then(tools::AgentPath::task_name)
+        .filter(|task| crate::config::sanitize_config_diagnostic(task) == *task);
+    Some(match task {
+        Some(task) if kind == SubagentToolKind::Send => format!(r#"{action} to "{task}""#),
+        Some(task) => format!(r#"{action} "{task}""#),
+        None => action.to_string(),
+    })
+}
+
 fn first_task_line(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
@@ -2578,6 +2707,15 @@ fn parse_subagent_args(owner: &tools::AgentPath, name: &str, raw: &str) -> Parse
             .map(|raw_id| resolve_agent_target(owner, raw_id))
             .filter(|id| !id.is_empty())
     });
+    if agent_id.is_none() && name == "spawn_agent" && value.is_none() && raw != name {
+        let line = first_task_line(raw);
+        if !line.is_empty() && !line.contains(char::is_whitespace) {
+            let resolved = resolve_agent_target(owner, &line);
+            if !resolved.is_empty() {
+                agent_id = Some(resolved);
+            }
+        }
+    }
     let mut delivery = value.as_ref().and_then(|value| {
         value
             .get("mode")
@@ -2661,18 +2799,76 @@ fn subagent_failure_label(owner: &tools::AgentPath, target: &str) -> Option<Stri
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-fn subagent_failure_text(preview: &str) -> String {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(preview) else {
-        return String::new();
+fn subagent_failure_reason_and_detail(
+    name: &str,
+    preview: &str,
+    fallback_summary: &str,
+) -> (String, String) {
+    let clean_reason = |text: &str| {
+        let first = first_task_line(text);
+        sanitize_user_visible(&tools::redact_sensitive_text(&first))
     };
-    if value.get("error").and_then(|error| error.as_str()) == Some("not_resumable") {
-        return "not resumable".to_string();
+    let clean_detail = |text: &str| {
+        let (redacted, _) = tools::redact_sensitive_text_multiline(text);
+        sanitize_user_visible(&redacted)
+    };
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(preview) {
+        let error_code = value.get("error").and_then(|error| error.as_str());
+        let raw_message = value
+            .get("message")
+            .and_then(|message| message.as_str())
+            .unwrap_or_default()
+            .trim();
+        // Even a short reason can be clipped after a resize or when the
+        // sidebar opens. Keep the full message available for expansion.
+        let reason = match error_code {
+            Some("not_resumable") => "not resumable",
+            Some("persistence") => raw_message
+                .strip_prefix("Subagent state could not be saved: ")
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or(raw_message),
+            _ if name == "spawn_agent" && raw_message.starts_with("invalid agent path:") => {
+                "task name rejected"
+            }
+            _ => raw_message,
+        };
+        return (
+            clean_reason(reason),
+            clean_detail(if raw_message.is_empty() {
+                reason
+            } else {
+                raw_message
+            }),
+        );
     }
-    let message = value
-        .get("message")
-        .and_then(|message| message.as_str())
-        .unwrap_or_default();
-    sanitize_user_visible(&first_task_line(message))
+
+    let trimmed_preview = preview.trim();
+    if !trimmed_preview.is_empty() && trimmed_preview != name {
+        return (clean_reason(trimmed_preview), clean_detail(trimmed_preview));
+    }
+
+    let trimmed_summary = fallback_summary.trim();
+    if let Some(mapped) = match trimmed_summary {
+        "not_resumable" => Some("not resumable"),
+        "not_found" => Some("agent not found"),
+        "persistence" => Some("subagent state could not be saved"),
+        "capacity_exceeded" => Some("subagent limit reached"),
+        "invalid_arguments" => Some("invalid arguments"),
+        "cancelled" => Some("cancelled"),
+        "shutting_down" => Some("subagents are shutting down"),
+        "runtime" => Some("subagent runtime failed"),
+        "result_too_large" => Some("result too large"),
+        _ => None,
+    } {
+        return (mapped.to_string(), mapped.to_string());
+    }
+    if !trimmed_summary.is_empty() && trimmed_summary != name && !trimmed_summary.starts_with('{') {
+        return (clean_reason(trimmed_summary), clean_detail(trimmed_summary));
+    }
+
+    (String::new(), String::new())
 }
 
 fn wait_phase_from_preview(preview: &str, cancelled: bool) -> SubagentWaitPhase {
@@ -2708,30 +2904,20 @@ fn subagent_failure_entry(
     owner: &tools::AgentPath,
     name: &str,
     target: Option<&str>,
+    fallback_summary: &str,
     preview: &str,
 ) -> TranscriptEntry {
-    let message = subagent_failure_text(preview);
-    let (message, output) = if name == "spawn_agent" && message.starts_with("invalid agent path:") {
-        ("task name rejected".to_string(), message)
-    } else {
-        (message, String::new())
-    };
-    let summary = match target.and_then(|target| subagent_failure_label(owner, target)) {
-        Some(task) if message.is_empty() => task,
-        Some(task) => format!("{task} · {message}"),
-        None => message,
-    };
-    TranscriptEntry::Tool {
+    let kind = subagent_tool(name).unwrap_or(SubagentToolKind::Spawn);
+    let task_name = target.and_then(|target| subagent_failure_label(owner, target));
+    let (reason, detail) = subagent_failure_reason_and_detail(name, preview, fallback_summary);
+    TranscriptEntry::SubagentFailure {
         id,
         call_id: Some(call_id.to_string()),
-        name: name.to_string(),
-        summary,
-        output,
-        output_base_offset: 0,
-        output_truncated: false,
+        kind,
+        task_name,
+        reason,
+        detail,
         collapsed: true,
-        status: ToolStatus::Failed,
-        display: None,
     }
 }
 
@@ -3350,7 +3536,8 @@ mod tests {
             | TranscriptEntry::AgentMessage { id, .. }
             | TranscriptEntry::SubagentRow { id, .. }
             | TranscriptEntry::SubagentWait { id, .. }
-            | TranscriptEntry::SubagentSlot { id, .. } => *id,
+            | TranscriptEntry::SubagentSlot { id, .. }
+            | TranscriptEntry::SubagentFailure { id, .. } => *id,
         }
     }
 

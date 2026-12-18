@@ -3826,6 +3826,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tools",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "uuid",
