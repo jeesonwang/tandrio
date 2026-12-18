@@ -304,8 +304,12 @@ impl tools::TerminalObserver for TerminalEventObserver {
 const TOOL_OUTPUT_CHANNEL_CAPACITY: usize = 64;
 const TOOL_RESULT_PREVIEW_BYTES: usize = 16 * 1024;
 
-fn tool_result_preview<'a>(name: &str, content: &'a str) -> (&'a str, bool) {
-    if name == "read_file" {
+fn tool_result_preview<'a>(
+    name: &str,
+    outcome: InvocationOutcome,
+    content: &'a str,
+) -> (&'a str, bool) {
+    if name == "read_file" && outcome == InvocationOutcome::Succeeded {
         return ("", false);
     }
     if content.len() <= TOOL_RESULT_PREVIEW_BYTES {
@@ -736,7 +740,7 @@ struct ExecutedCall {
 impl ExecutedCall {
     fn terminal(name: &str, outcome: InvocationOutcome, content: impl Into<String>) -> Self {
         let content = content.into();
-        let (preview, preview_truncated) = tool_result_preview(name, &content);
+        let (preview, preview_truncated) = tool_result_preview(name, outcome, &content);
         let preview = preview.to_string();
         Self {
             evidence: None,
@@ -787,7 +791,8 @@ impl ExecutedCall {
         args: &serde_json::Value,
     ) -> Self {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
-        let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
+        let (preview, preview_truncated) =
+            tool_result_preview(name, result.outcome, &result.prompt_text);
         let preview = preview.to_string();
         const MAX_SKILL_PROMPT_BYTES: usize = 64 * 1024;
         // Head/tail truncation drops middle todo lines or tool_search <functions> blocks,
@@ -5775,9 +5780,23 @@ async fn execute_prepared_attempt(
             matches!(access, ToolAccess::Edit(path)
                 if guard.is_create_read_denied(path, prepared.approved_target.as_deref()))
         }) {
+            let session_home = ctx.extensions.discovery_roots().home;
+            let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
+            let summary = history_summary_with_home_and_mode(
+                &ctx.cwd,
+                session_home.as_deref(),
+                allow_canonicalize,
+                &name,
+                &prepared.args,
+            )
+            .filter(|path| !path.is_empty())
+            .map_or_else(
+                || "permission denied".to_string(),
+                |path| tools::path_failure_summary(&path, "permission denied"),
+            );
             return Some(ExecutionAttempt::finished(ExecutedCall::from_result(
                 &name,
-                tools::EditGuardError::BlockedRead.tool_result("write_file failed"),
+                tools::EditGuardError::BlockedRead.tool_result(&summary),
                 &prepared.origin,
                 &prepared.args,
             )));
@@ -9034,7 +9053,7 @@ pub(super) mod tests {
     use sampler::scripted_handle;
     use std::time::{Duration, Instant};
 
-    use protocol::{ApiBackend, ConversationItem, ProviderScope, ToolCall};
+    use protocol::{ApiBackend, ConversationItem, InvocationOutcome, ProviderScope, ToolCall};
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
     use tools::{
@@ -9107,11 +9126,23 @@ pub(super) mod tests {
     #[test]
     fn final_tool_preview_keeps_a_bounded_utf8_tail() {
         let content = format!("{}终", "x".repeat(TOOL_RESULT_PREVIEW_BYTES));
-        let (preview, truncated) = tool_result_preview("list_dir", &content);
+        let (preview, truncated) =
+            tool_result_preview("list_dir", InvocationOutcome::Succeeded, &content);
         assert!(truncated);
         assert!(preview.len() <= TOOL_RESULT_PREVIEW_BYTES);
         assert!(preview.ends_with('终'));
-        assert_eq!(tool_result_preview("read_file", "secret body"), ("", false));
+        assert_eq!(
+            tool_result_preview("read_file", InvocationOutcome::Succeeded, "secret body"),
+            ("", false)
+        );
+        assert_eq!(
+            tool_result_preview(
+                "read_file",
+                InvocationOutcome::Failed,
+                "failed to read missing.rs: not found",
+            ),
+            ("failed to read missing.rs: not found", false)
+        );
     }
 
     #[test]

@@ -79,7 +79,9 @@ impl Tool for ListDirTool {
             .as_ref()
             .is_some_and(|g| g.blocks_read(&root, &ctx.read_phase))
         {
-            return crate::tool::permission_denied("");
+            let mut res = crate::tool::permission_denied("");
+            res.summary = crate::path_failure_summary(&summary_path, "permission denied");
+            return res;
         }
         let authority = ctx.file_backend().authority();
         if authority != "native" && authority != "local" {
@@ -89,7 +91,7 @@ impl Tool for ListDirTool {
             return ToolRunResult::from_outcome(
                 protocol::InvocationOutcome::Cancelled,
                 "cancelled",
-                "cancelled",
+                crate::path_failure_summary(&summary_path, "cancelled"),
             );
         }
         if authority == "native" {
@@ -102,18 +104,23 @@ impl Tool for ListDirTool {
                     BackendErrorKind::Cancelled => ToolRunResult::from_outcome(
                         protocol::InvocationOutcome::Cancelled,
                         "cancelled",
-                        "cancelled",
+                        crate::path_failure_summary(&summary_path, "cancelled"),
                     ),
-                    BackendErrorKind::Denied => crate::tool::permission_denied(""),
+                    BackendErrorKind::Denied => {
+                        let mut res = crate::tool::permission_denied("");
+                        res.summary =
+                            crate::path_failure_summary(&summary_path, "permission denied");
+                        res
+                    }
                     BackendErrorKind::NotFound => ToolRunResult::new(
                         false,
                         format!("not a directory: {summary_path}"),
-                        "list_dir failed",
+                        crate::path_failure_summary(&summary_path, "not a directory"),
                     ),
                     _ => ToolRunResult::new(
                         false,
                         format!("Error calling tool: {}", err.message),
-                        "list_dir failed",
+                        crate::path_failure_summary(&summary_path, &err.message),
                     ),
                 };
             }
@@ -137,7 +144,7 @@ impl Tool for ListDirTool {
                 return WalkOutcome::Failed(Box::new(ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "cancelled",
-                    "cancelled",
+                    crate::path_failure_summary(&walk_summary, "cancelled"),
                 )));
             }
             let meta = match std::fs::symlink_metadata(&walk_root) {
@@ -146,7 +153,7 @@ impl Tool for ListDirTool {
                     return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                         false,
                         format!("not a directory: {walk_summary}"),
-                        "list_dir failed",
+                        crate::path_failure_summary(&walk_summary, "not a directory"),
                     )));
                 }
             };
@@ -154,14 +161,14 @@ impl Tool for ListDirTool {
                 return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                     false,
                     format!("Path is a symlink: {walk_summary}"),
-                    "list_dir failed",
+                    crate::path_failure_summary(&walk_summary, "symlink"),
                 )));
             }
             if !meta.is_dir() {
                 return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                     false,
                     format!("not a directory: {walk_summary}"),
-                    "list_dir failed",
+                    crate::path_failure_summary(&walk_summary, "not a directory"),
                 )));
             }
             if let Some(anchor) = anchor {
@@ -170,13 +177,13 @@ impl Tool for ListDirTool {
                         return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                             false,
                             format!("Path traverses a symlink: {walk_summary}"),
-                            "list_dir failed",
+                            crate::path_failure_summary(&walk_summary, "traverses symlink"),
                         )));
                     }
                     return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                         false,
                         format!("not a directory: {walk_summary}"),
-                        "list_dir failed",
+                        crate::path_failure_summary(&walk_summary, "not a directory"),
                     )));
                 }
             }
@@ -186,7 +193,7 @@ impl Tool for ListDirTool {
                 return WalkOutcome::Failed(Box::new(ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "cancelled",
-                    "cancelled",
+                    crate::path_failure_summary(&walk_summary, "cancelled"),
                 )));
             }
             WalkOutcome::Ready(tree, truncated)
@@ -196,10 +203,11 @@ impl Tool for ListDirTool {
             Ok(WalkOutcome::Ready(tree, truncated)) => (tree, truncated),
             Ok(WalkOutcome::Failed(result)) => return *result,
             Err(err) => {
+                let err_msg = err.to_string();
                 return ToolRunResult::new(
                     false,
-                    format!("list_dir failed: {err}"),
-                    "list_dir failed",
+                    format!("list_dir failed: {err_msg}"),
+                    crate::path_failure_summary(&summary_path, &err_msg),
                 );
             }
         };
@@ -245,10 +253,11 @@ async fn list_via_backend(
     let entries = match ctx.list_backend_dir(root).await {
         Ok(entries) => entries,
         Err(err) => {
+            let reason = err.user_message();
             return ToolRunResult::new(
                 false,
-                format!("failed to list {summary_path}: {}", err.user_message()),
-                "list_dir failed",
+                format!("failed to list {summary_path}: {reason}"),
+                crate::path_failure_summary(summary_path, &reason),
             );
         }
     };
@@ -1201,5 +1210,76 @@ mod tests {
         };
         assert!(display.truncated);
         assert_eq!(display.entry_count, 600);
+    }
+
+    #[tokio::test]
+    async fn list_dir_failure_summaries_include_path_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        std::fs::write(cwd.join("plain.txt"), "hello").unwrap();
+        let link_target = cwd.join("target_dir");
+        std::fs::create_dir(&link_target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&link_target, cwd.join("link_dir")).unwrap();
+
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new());
+
+        let missing = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    file_path: "src/nope".into(),
+                },
+            )
+            .await;
+        assert!(!missing.ok);
+        assert_eq!(missing.summary, "src/nope (not a directory)");
+
+        let file_res = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    file_path: "plain.txt".into(),
+                },
+            )
+            .await;
+        assert!(!file_res.ok);
+        assert_eq!(file_res.summary, "plain.txt (not a directory)");
+
+        #[cfg(unix)]
+        {
+            let sym_res = ListDirTool
+                .run(
+                    &ctx,
+                    ListDirArgs {
+                        file_path: "link_dir".into(),
+                    },
+                )
+                .await;
+            assert!(!sym_res.ok);
+            assert_eq!(sym_res.summary, "link_dir (symlink)");
+        }
+
+        let session = crate::rules::SessionPolicy {
+            policy: crate::rules::PermissionPolicy::compile(&[crate::rules::PermissionRule {
+                action: crate::rules::RuleAction::Deny,
+                tool: crate::rules::RuleTool::Read,
+                pattern: Some("private/*".into()),
+            }])
+            .unwrap(),
+            ..crate::rules::SessionPolicy::default()
+        };
+        let guarded_ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_guards(Some(ReadPathGuard::from_policy(&session, cwd)), None);
+        let denied = ListDirTool
+            .run(
+                &guarded_ctx,
+                ListDirArgs {
+                    file_path: "private/sub".into(),
+                },
+            )
+            .await;
+        assert!(!denied.ok);
+        assert_eq!(denied.summary, "private/sub (permission denied)");
     }
 }

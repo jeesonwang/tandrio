@@ -70,7 +70,10 @@ impl Tool for WriteFileTool {
         let display_path = ctx.format_display_path(&path);
         let checked = match validate_edit_precondition(ctx, &path, EditOpKind::WriteFile).await {
             Ok(checked) => checked,
-            Err(error) => return error.tool_result_for(ctx, &path, "write_file failed"),
+            Err(error) => {
+                let summary = crate::path_failure_summary(&display_path, &error.to_string());
+                return error.tool_result_for(ctx, &path, &summary);
+            }
         };
         let (kind, precondition) = match checked {
             EditPrecondition::Verified { revision, .. } => (
@@ -82,7 +85,8 @@ impl Tool for WriteFileTool {
             }
             EditPrecondition::ConfidentialWrite => (None, WritePrecondition::None),
             EditPrecondition::DeferredReadApproval => {
-                return EditGuardError::BlockedRead.tool_result("write_file failed")
+                let summary = crate::path_failure_summary(&display_path, "permission denied");
+                return EditGuardError::BlockedRead.tool_result(&summary);
             }
             EditPrecondition::Untracked => {
                 if ctx
@@ -104,15 +108,16 @@ impl Tool for WriteFileTool {
                             return ToolRunResult::from_outcome(
                                 protocol::InvocationOutcome::Cancelled,
                                 "cancelled",
-                                "write_file failed",
+                                crate::path_failure_summary(&display_path, "cancelled"),
                             );
                         }
                         Err(err) => {
+                            let reason = err.user_message();
                             return ToolRunResult::new(
                                 false,
-                                format!("failed to read {display_path}: {}", err.user_message()),
-                                "write_file failed",
-                            )
+                                format!("failed to read {display_path}: {reason}"),
+                                crate::path_failure_summary(&display_path, &reason),
+                            );
                         }
                     }
                 }
@@ -149,7 +154,7 @@ impl Tool for WriteFileTool {
                 return ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "cancelled",
-                    "write_file failed",
+                    crate::path_failure_summary(&display_path, "cancelled"),
                 );
             }
             Err(err) => {
@@ -172,10 +177,11 @@ impl Tool for WriteFileTool {
         let write_ok = write_result.is_ok();
         ctx.observe_change_after(token, write_ok).await;
         if let Err(err) = write_result {
+            let reason = err.to_string();
             return ToolRunResult::from_outcome(
                 failure_outcome,
-                format!("failed to write {display_path}: {err}"),
-                "write_file failed",
+                format!("failed to write {display_path}: {reason}"),
+                crate::path_failure_summary(&display_path, &reason),
             );
         }
 
@@ -337,5 +343,46 @@ mod tests {
         assert!(result.prompt_text.starts_with("permission denied"));
         assert!(!target.exists());
         assert!(!outside.path().join("escape").exists());
+        assert!(
+            result.summary.contains("escape/nested.txt ("),
+            "{}",
+            result.summary
+        );
+        assert!(
+            !result.summary.contains("write_file failed"),
+            "{}",
+            result.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_failure_summary_includes_path_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, "before").unwrap();
+
+        let mut ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        ctx.file_reads = Some(crate::FileReadState::default());
+
+        let unread = WriteFileTool
+            .run(
+                &ctx,
+                WriteFileArgs {
+                    file_path: "existing.txt".into(),
+                    content: "after".into(),
+                },
+            )
+            .await;
+        assert!(!unread.ok);
+        assert!(
+            unread.summary.starts_with("existing.txt ("),
+            "{}",
+            unread.summary
+        );
+        assert!(
+            !unread.summary.contains("write_file failed"),
+            "{}",
+            unread.summary
+        );
     }
 }

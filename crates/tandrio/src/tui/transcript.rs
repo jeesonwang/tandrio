@@ -1512,6 +1512,12 @@ impl TranscriptModel {
                             {
                                 append_summary_detail(&mut summary, &result_summary);
                             }
+                        } else if effective_name == "grep" && status == ToolStatus::Failed {
+                            if let Some(result_summary) =
+                                result.and_then(|result| grep_failure_summary(&result.content))
+                            {
+                                append_summary_detail(&mut summary, &result_summary);
+                            }
                         } else if effective_name == "list_dir" && status == ToolStatus::Ok {
                             if let Some(result_summary) =
                                 result.and_then(|result| list_dir_result_summary(&result.content))
@@ -1522,6 +1528,18 @@ impl TranscriptModel {
                             if let Some(result_summary) = result
                                 .and_then(|result| tool_search_result_summary(&result.content))
                             {
+                                append_summary_detail(&mut summary, &result_summary);
+                            }
+                        } else if matches!(effective_name.as_str(), "read_file" | "list_dir")
+                            && status == ToolStatus::Failed
+                        {
+                            if let Some(result_summary) = result.and_then(|result| {
+                                path_tool_failure_summary(
+                                    &effective_name,
+                                    &summary,
+                                    &result.content,
+                                )
+                            }) {
                                 append_summary_detail(&mut summary, &result_summary);
                             }
                         }
@@ -2388,9 +2406,72 @@ impl TranscriptModel {
             } else if let Some(ToolDisplayData::Skill(skill)) = stored_display {
                 *summary = skill_header_summary(&skill.name, skill_status_label(outcome));
             } else if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
-                *summary = final_summary.to_string();
+                if succeeded || summary.is_empty() {
+                    *summary = final_summary.to_string();
+                } else {
+                    let is_generic_failure = matches!(
+                        final_summary,
+                        "read_file failed"
+                            | "list_dir failed"
+                            | "permission denied"
+                            | "cancelled"
+                            | "skipped"
+                    ) || (matches!(
+                        outcome,
+                        InvocationOutcome::Denied
+                            | InvocationOutcome::Cancelled
+                            | InvocationOutcome::Skipped
+                    ) && !final_summary.contains(summary.as_str()))
+                        || final_summary.starts_with("Tool call ");
+                    if is_generic_failure {
+                        let detail = match outcome {
+                            InvocationOutcome::Denied => "permission denied".to_string(),
+                            InvocationOutcome::Cancelled => "cancelled".to_string(),
+                            InvocationOutcome::Skipped => "skipped".to_string(),
+                            _ if matches!(
+                                final_summary,
+                                "read_file failed" | "list_dir failed"
+                            ) =>
+                            {
+                                path_tool_failure_summary(name, summary, preview)
+                                    .unwrap_or_default()
+                            }
+                            _ => tools::compact_failure_reason(final_summary),
+                        };
+                        if !detail.is_empty() {
+                            append_summary_detail(summary, &detail);
+                        }
+                    } else {
+                        *summary = final_summary.to_string();
+                    }
+                }
             } else if matches!(name, "grep" | "tool_search") && !final_summary.is_empty() {
-                append_summary_detail(summary, final_summary);
+                if succeeded {
+                    append_summary_detail(summary, final_summary);
+                } else {
+                    let detail = if matches!(
+                        outcome,
+                        InvocationOutcome::Denied
+                            | InvocationOutcome::Cancelled
+                            | InvocationOutcome::Skipped
+                    ) && (final_summary.starts_with("Tool call ")
+                        || final_summary.contains('\n'))
+                    {
+                        match outcome {
+                            InvocationOutcome::Denied => "permission denied".to_string(),
+                            InvocationOutcome::Cancelled => "cancelled".to_string(),
+                            InvocationOutcome::Skipped => "skipped".to_string(),
+                            _ => String::new(),
+                        }
+                    } else if name == "grep" && final_summary == "grep failed" {
+                        grep_failure_summary(preview).unwrap_or_default()
+                    } else {
+                        tools::compact_failure_reason(final_summary)
+                    };
+                    if !detail.is_empty() {
+                        append_summary_detail(summary, &detail);
+                    }
+                }
             }
             let preview_already_present = if preview_truncated {
                 output.ends_with(preview)
@@ -3393,6 +3474,75 @@ fn append_summary_detail(summary: &mut String, detail: &str) {
         summary.push_str(detail);
         summary.push(')');
     }
+}
+
+fn path_tool_failure_summary(name: &str, display_path: &str, content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let extracted = if name == "read_file" {
+        if trimmed.ends_with("is not a supported UTF-8 text file. Use a tool for its file format.")
+        {
+            "not UTF-8 text"
+        } else if let Some(rest) = (!display_path.is_empty())
+            .then(|| trimmed.strip_prefix(&format!("failed to read {display_path}: ")))
+            .flatten()
+        {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("failed to read ") {
+            rest.split_once(": ").map_or(trimmed, |(_, reason)| reason)
+        } else {
+            trimmed
+        }
+    } else if let Some(rest) = (!display_path.is_empty())
+        .then(|| trimmed.strip_prefix(&format!("failed to list {display_path}: ")))
+        .flatten()
+    {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("failed to list ") {
+        rest.split_once(": ").map_or(trimmed, |(_, reason)| reason)
+    } else if trimmed.starts_with("not a directory: ") {
+        "not a directory"
+    } else if trimmed.starts_with("Path is a symlink: ") {
+        "symlink"
+    } else if trimmed.starts_with("Path traverses a symlink: ") {
+        "traverses symlink"
+    } else if let Some(reason) = trimmed.strip_prefix("Error calling tool: ") {
+        reason
+    } else if let Some(reason) = trimmed.strip_prefix("list_dir failed: ") {
+        reason
+    } else {
+        trimmed
+    };
+    let compact = tools::compact_failure_reason(extracted);
+    (!compact.is_empty()).then_some(compact)
+}
+
+fn grep_failure_summary(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let extracted = if trimmed.starts_with("path not found: ") {
+        "path not found"
+    } else if trimmed == "rg not found; install ripgrep" {
+        "rg not found"
+    } else if trimmed.starts_with("Ripgrep search timed out")
+        || trimmed.starts_with("remote grep timed out")
+    {
+        "timed out"
+    } else if trimmed == "grep cancelled" {
+        "cancelled"
+    } else if trimmed == "grep unavailable: unconfirmed rg cleanup limit reached" {
+        "cleanup limit reached"
+    } else if let Some(reason) = trimmed.strip_prefix("Error calling tool: ") {
+        reason.strip_suffix(" (exit 2)").unwrap_or(reason)
+    } else {
+        trimmed
+    };
+    let compact = tools::compact_failure_reason(extracted);
+    (!compact.is_empty()).then_some(compact)
 }
 
 fn grep_result_summary(content: &str) -> Option<String> {
@@ -8501,6 +8651,298 @@ mod tests {
                 duration: Some(d),
                 ..
             } if *d == Duration::from_millis(3000)
+        ));
+    }
+
+    #[test]
+    fn failed_read_and_list_preserve_path_reason_and_body_live_and_on_replay() {
+        let mut live = TranscriptModel::default();
+        let t0 = Instant::now();
+        live.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "r-missing".into(),
+                name: "read_file".into(),
+                summary: "src/missing.rs".into(),
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "r-missing".into(),
+                name: "read_file".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "src/missing.rs (No such file or directory)".into(),
+                preview: "failed to read src/missing.rs: No such file or directory (os error 2)"
+                    .into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "r-denied".into(),
+                name: "read_file".into(),
+                summary: "src/secret.env".into(),
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "r-denied".into(),
+                name: "read_file".into(),
+                ok: false,
+                outcome: InvocationOutcome::Denied,
+                summary: "permission denied".into(),
+                preview: "permission denied".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "r-legacy".into(),
+                name: "read_file".into(),
+                summary: "bin.dat".into(),
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "r-legacy".into(),
+                name: "read_file".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "read_file failed".into(),
+                preview: "\"bin.dat\" is not a supported UTF-8 text file. Use a tool for its file format.".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "l-fail".into(),
+                name: "list_dir".into(),
+                summary: "src/nope".into(),
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "l-fail".into(),
+                name: "list_dir".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "src/nope (not a directory)".into(),
+                preview: "not a directory: src/nope".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            t0,
+        );
+
+        assert!(matches!(
+            &live.entries()[0],
+            TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
+                if summary == "src/missing.rs (No such file or directory)"
+                    && output.contains("No such file or directory")
+        ));
+        assert!(matches!(
+            &live.entries()[1],
+            TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
+                if summary == "src/secret.env (permission denied)"
+                    && output == "permission denied"
+        ));
+        assert!(matches!(
+            &live.entries()[2],
+            TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
+                if summary == "bin.dat (not UTF-8 text)"
+                    && output.contains("not a supported UTF-8 text file")
+        ));
+        assert!(matches!(
+            &live.entries()[3],
+            TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
+                if summary == "src/nope (not a directory)"
+                    && output == "not a directory: src/nope"
+        ));
+
+        let mut r_missing = ConversationItem::tool_result(
+            "c1",
+            "failed to read src/missing.rs: No such file or directory (os error 2)",
+        );
+        if let ConversationItem::ToolResult(res) = &mut r_missing {
+            res.ok = Some(false);
+            res.outcome = Some(InvocationOutcome::Failed);
+        }
+        let mut l_fail = ConversationItem::tool_result("c2", "not a directory: src/nope");
+        if let ConversationItem::ToolResult(res) = &mut l_fail {
+            res.ok = Some(false);
+            res.outcome = Some(InvocationOutcome::Failed);
+        }
+        let mut replay = TranscriptModel::default();
+        replay.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"file_path":"src/missing.rs"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c2".into(),
+                        name: "list_dir".into(),
+                        arguments: r#"{"file_path":"src/nope"}"#.into(),
+                    },
+                ],
+            ),
+            r_missing,
+            l_fail,
+        ]);
+        assert!(matches!(
+            &replay.entries()[0],
+            TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
+                if summary == "src/missing.rs (No such file or directory)"
+                    && output.contains("No such file or directory")
+        ));
+        assert!(matches!(
+            &replay.entries()[1],
+            TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
+                if summary == "src/nope (not a directory)"
+                    && output == "not a directory: src/nope"
+        ));
+    }
+
+    #[test]
+    fn failed_grep_and_colon_read_preserve_reason_live_and_on_replay() {
+        let mut live = TranscriptModel::default();
+        let t0 = Instant::now();
+        live.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "g-missing".into(),
+                name: "grep".into(),
+                summary: r#""foo" in src"#.into(),
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "g-missing".into(),
+                name: "grep".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "path not found".into(),
+                preview: "path not found: src".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "g-denied".into(),
+                name: "grep".into(),
+                summary: r#""secret" in .env"#.into(),
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "g-denied".into(),
+                name: "grep".into(),
+                ok: false,
+                outcome: InvocationOutcome::Denied,
+                summary: "Tool call \"grep\" was not executed: denied\nextra".into(),
+                preview: "permission denied".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "r-colon".into(),
+                name: "read_file".into(),
+                summary: "a: b.txt".into(),
+                display: None,
+            },
+            now(),
+            t0,
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "r-colon".into(),
+                name: "read_file".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "read_file failed".into(),
+                preview: "failed to read a: b.txt: permission refused".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            t0,
+        );
+
+        assert!(matches!(
+            &live.entries()[0],
+            TranscriptEntry::Tool { summary, status: ToolStatus::Failed, .. }
+                if summary == r#""foo" in src (path not found)"#
+        ));
+        assert!(matches!(
+            &live.entries()[1],
+            TranscriptEntry::Tool { summary, status: ToolStatus::Failed, .. }
+                if summary == r#""secret" in .env (permission denied)"#
+        ));
+        assert!(matches!(
+            &live.entries()[2],
+            TranscriptEntry::Tool { summary, status: ToolStatus::Failed, .. }
+                if summary == "a: b.txt (permission refused)"
+        ));
+
+        let mut g_replay = ConversationItem::tool_result("c1", "path not found: src");
+        if let ConversationItem::ToolResult(res) = &mut g_replay {
+            res.ok = Some(false);
+            res.outcome = Some(InvocationOutcome::Failed);
+        }
+        let mut replay = TranscriptModel::default();
+        replay.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c1".into(),
+                    name: "grep".into(),
+                    arguments: r#"{"pattern":"foo","path":"src"}"#.into(),
+                }],
+            ),
+            g_replay,
+        ]);
+        assert!(matches!(
+            &replay.entries()[0],
+            TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
+                if summary == r#""foo" in src (path not found)"#
+                    && output == "path not found: src"
         ));
     }
 }

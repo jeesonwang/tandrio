@@ -107,7 +107,10 @@ impl Tool for ReadFileTool {
             .as_ref()
             .is_some_and(|g| g.blocks_read(&path, &ctx.read_phase))
         {
-            return permission_denied("");
+            let display_path = ctx.format_display_path(&path);
+            let mut res = permission_denied("");
+            res.summary = crate::path_failure_summary(&display_path, "permission denied");
+            return res;
         }
         if let Some(observer) = ctx.snapshot.as_ref() {
             let _ =
@@ -118,10 +121,11 @@ impl Tool for ReadFileTool {
             // A client text file has no binary proof. Read the same backend's
             // text, which is the unsaved editor buffer when the client offers it.
             Err(err) if err.kind() == crate::BackendErrorKind::Cancelled => {
+                let display_path = ctx.format_display_path(&path);
                 return ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "cancelled",
-                    "cancelled",
+                    crate::path_failure_summary(&display_path, "cancelled"),
                 );
             }
             Err(err) if err.kind() == crate::BackendErrorKind::Unsupported => {
@@ -135,10 +139,11 @@ impl Tool for ReadFileTool {
                         );
                     }
                     Err(err) if err.kind() == crate::BackendErrorKind::Cancelled => {
+                        let display_path = ctx.format_display_path(&path);
                         return ToolRunResult::from_outcome(
                             protocol::InvocationOutcome::Cancelled,
                             "cancelled",
-                            "cancelled",
+                            crate::path_failure_summary(&display_path, "cancelled"),
                         );
                     }
                     Err(err) => {
@@ -156,7 +161,8 @@ impl Tool for ReadFileTool {
             let message = format!(
                 "\"{path}\" is not a supported UTF-8 text file. Use a tool for its file format."
             );
-            return ToolRunResult::new(false, message, "read_file failed");
+            let summary = crate::path_failure_summary(&path, "not UTF-8 text");
+            return ToolRunResult::new(false, message, summary);
         };
         text_read_result(ctx, &args, &path, text)
     }
@@ -164,10 +170,11 @@ impl Tool for ReadFileTool {
 
 fn failed_read(ctx: &ToolContext, path: &std::path::Path, err: std::io::Error) -> ToolRunResult {
     let display_path = ctx.format_display_path(path);
+    let reason = err.to_string();
     ToolRunResult::new(
         false,
-        format!("failed to read {display_path}: {err}"),
-        "read_file failed",
+        format!("failed to read {display_path}: {reason}"),
+        crate::path_failure_summary(&display_path, &reason),
     )
 }
 
@@ -377,11 +384,14 @@ impl crate::FileReadEvidence {
 }
 
 fn image_read_result(ctx: &ToolContext, path: &std::path::Path, bytes: &[u8]) -> ToolRunResult {
+    let display_path = ctx.format_display_path(path);
     let fitted = match protocol::fit_image(bytes) {
         Ok(fitted) => fitted,
-        Err(message) => return ToolRunResult::new(false, message, "read_file failed"),
+        Err(message) => {
+            let summary = crate::path_failure_summary(&display_path, message);
+            return ToolRunResult::new(false, message, summary);
+        }
     };
-    let display_path = ctx.format_display_path(path);
     let prompt_text = format!(
         "{} {}x{}\n{display_path}",
         fitted.mime, fitted.decoded_width, fitted.decoded_height
@@ -399,7 +409,10 @@ fn image_read_result(ctx: &ToolContext, path: &std::path::Path, bytes: &[u8]) ->
                 )];
                 image_success(prompt_text, summary, &display_path, images)
             }
-            Err(message) => ToolRunResult::new(false, message, "read_file failed"),
+            Err(message) => {
+                let summary = crate::path_failure_summary(&display_path, &message);
+                ToolRunResult::new(false, message, summary)
+            }
         },
     }
 }
@@ -1751,5 +1764,104 @@ mod tests {
             "{}",
             result.prompt_text
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_failure_summaries_include_path_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        std::fs::write(cwd.join("bin.dat"), [0xff, 0xfe, 0xfd]).unwrap();
+        // PNG signature followed by corrupt payload triggers fit_image failure.
+        std::fs::write(cwd.join("bad.png"), b"\x89PNG\r\n\x1a\nnot-a-valid-png").unwrap();
+
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new());
+
+        let missing = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "src/missing.rs".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!missing.ok);
+        assert!(
+            missing.summary.starts_with("src/missing.rs ("),
+            "{}",
+            missing.summary
+        );
+        assert!(
+            !missing.summary.contains("read_file failed"),
+            "{}",
+            missing.summary
+        );
+        assert!(
+            !missing.summary.contains("(os error"),
+            "{}",
+            missing.summary
+        );
+
+        let non_utf8 = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "bin.dat".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!non_utf8.ok);
+        assert_eq!(non_utf8.summary, "bin.dat (not UTF-8 text)");
+
+        let bad_img = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "bad.png".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!bad_img.ok);
+        assert!(
+            bad_img.summary.starts_with("bad.png ("),
+            "{}",
+            bad_img.summary
+        );
+        assert!(
+            !bad_img.summary.contains("read_file failed"),
+            "{}",
+            bad_img.summary
+        );
+
+        let session = crate::rules::SessionPolicy {
+            policy: crate::rules::PermissionPolicy::compile(&[crate::rules::PermissionRule {
+                action: crate::rules::RuleAction::Deny,
+                tool: crate::rules::RuleTool::Read,
+                pattern: Some("secret.txt".into()),
+            }])
+            .unwrap(),
+            ..crate::rules::SessionPolicy::default()
+        };
+        let guarded_ctx = ToolContext::new(cwd.clone(), CancellationToken::new()).with_guards(
+            Some(crate::rules::ReadPathGuard::from_policy(&session, cwd)),
+            None,
+        );
+        let denied = ReadFileTool
+            .run(
+                &guarded_ctx,
+                ReadFileArgs {
+                    file_path: "secret.txt".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!denied.ok);
+        assert_eq!(denied.summary, "secret.txt (permission denied)");
     }
 }

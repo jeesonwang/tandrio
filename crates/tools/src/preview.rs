@@ -170,6 +170,43 @@ pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> Str
     }
 }
 
+pub fn compact_failure_reason(raw: &str) -> String {
+    let redacted = crate::classifier_input::redact_sensitive_text(raw);
+    let first_line = redacted.lines().next().unwrap_or("").trim();
+    let without_os_err = match first_line.rfind(" (os error ") {
+        Some(idx) if first_line.ends_with(')') => first_line[..idx].trim_end(),
+        _ => first_line,
+    };
+    let normalized: String = without_os_err
+        .chars()
+        .map(|ch| match ch {
+            '(' => '[',
+            ')' => ']',
+            _ => ch,
+        })
+        .collect();
+    const MAX_REASON_CHARS: usize = 80;
+    let mut iter = normalized.char_indices();
+    if let Some((cutoff, _)) = iter.nth(MAX_REASON_CHARS) {
+        let prev = normalized[..cutoff]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+        format!("{}…", normalized[..prev].trim_end())
+    } else {
+        normalized
+    }
+}
+
+pub fn path_failure_summary(display_path: &str, reason: &str) -> String {
+    let short = compact_failure_reason(reason);
+    if short.is_empty() {
+        display_path.to_string()
+    } else {
+        format!("{display_path} ({short})")
+    }
+}
+
 pub fn history_summary(cwd: &std::path::Path, name: &str, args: &Value) -> Option<String> {
     history_summary_with_home(cwd, None, name, args)
 }

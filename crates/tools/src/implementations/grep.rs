@@ -372,18 +372,18 @@ async fn stop_local_grep_and_readers(
     .await;
     match (kind, reaped) {
         (LocalGrepStopKind::Cancelled, true) => {
-            ToolRunResult::new(false, "grep cancelled", "grep cancelled")
+            ToolRunResult::new(false, "grep cancelled", "cancelled")
         }
         (LocalGrepStopKind::Cancelled, false) => ToolRunResult::new(
             false,
             "grep cancelled; rg cleanup was not confirmed",
-            "grep failed",
+            "cancelled; cleanup unconfirmed",
         ),
         (LocalGrepStopKind::TimedOut, true) => grep_timeout_result(),
         (LocalGrepStopKind::TimedOut, false) => ToolRunResult::new(
             false,
             "grep timed out; rg cleanup was not confirmed",
-            "grep failed",
+            "timed out; cleanup unconfirmed",
         ),
     }
 }
@@ -485,12 +485,12 @@ impl Tool for GrepTool {
                     BackendErrorKind::NotFound => ToolRunResult::new(
                         false,
                         format!("path not found: {display_root}"),
-                        "grep failed",
+                        "path not found",
                     ),
                     _ => ToolRunResult::new(
                         false,
                         format!("Error calling tool: {}", err.message),
-                        "grep failed",
+                        grep_error_summary(&err.message),
                     ),
                 };
             }
@@ -524,11 +524,15 @@ async fn run_local_grep_with_program(
             return ToolRunResult::new(
                 false,
                 format!("path not found: {display_root}"),
-                "grep failed",
+                "path not found",
             );
         }
         Err(err) => {
-            return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+            return ToolRunResult::new(
+                false,
+                format!("Error calling tool: {err}"),
+                grep_error_summary(&err.to_string()),
+            );
         }
     };
     if meta.file_type().is_symlink() {
@@ -551,13 +555,13 @@ async fn run_local_grep_with_program(
                     return ToolRunResult::new(
                         false,
                         format!("path not found: {display_root}"),
-                        "grep failed",
+                        "path not found",
                     );
                 }
                 return ToolRunResult::new(
                     false,
                     format!("Error calling tool: {err}"),
-                    "grep failed",
+                    grep_error_summary(&err.to_string()),
                 );
             }
         }
@@ -570,14 +574,14 @@ async fn run_local_grep_with_program(
                 return ToolRunResult::new(
                     false,
                     format!("path not found: {display_root}"),
-                    "grep failed",
+                    "path not found",
                 );
             }
             Err(err) => {
                 return ToolRunResult::new(
                     false,
                     format!("Error calling tool: {err}"),
-                    "grep failed",
+                    grep_error_summary(&err.to_string()),
                 );
             }
         }
@@ -590,7 +594,7 @@ async fn run_local_grep_with_program(
         return ToolRunResult::new(
             false,
             "grep unavailable: unconfirmed rg cleanup limit reached",
-            "grep failed",
+            "cleanup limit reached",
         );
     }
 
@@ -653,10 +657,14 @@ async fn run_local_grep_with_program(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return ToolRunResult::new(false, "rg not found; install ripgrep", "grep failed");
+            return ToolRunResult::new(false, "rg not found; install ripgrep", "rg not found");
         }
         Err(err) => {
-            return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+            return ToolRunResult::new(
+                false,
+                format!("Error calling tool: {err}"),
+                grep_error_summary(&err.to_string()),
+            );
         }
     };
 
@@ -737,14 +745,18 @@ async fn run_local_grep_with_program(
                 let _ = tokio::join!(stdout_task, stderr_task);
             })
             .await;
-            return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+            return ToolRunResult::new(
+                false,
+                format!("Error calling tool: {err}"),
+                grep_error_summary(&err.to_string()),
+            );
         }
     };
     let ((stdout, read_capped), stderr) =
         match finish_grep_readers(stdout_task, stderr_task, &ctx.cancel, deadline.as_mut()).await {
             Ok(output) => output,
             Err(GrepReaderStop::Cancelled) => {
-                return ToolRunResult::new(false, "grep cancelled", "grep cancelled")
+                return ToolRunResult::new(false, "grep cancelled", "cancelled")
             }
             Err(GrepReaderStop::TimedOut) => return grep_timeout_result(),
         };
@@ -766,10 +778,16 @@ async fn run_local_grep_with_program(
     }
     if code == 2 {
         let scrubbed_stderr = scrub_home_dir_text(stderr.trim(), ctx.home_dir.as_deref());
+        let short = crate::compact_failure_reason(&scrubbed_stderr);
+        let summary = if short.is_empty() {
+            "rg error".to_string()
+        } else {
+            short
+        };
         return ToolRunResult::new(
             false,
             format!("Error calling tool: {scrubbed_stderr} (exit 2)"),
-            "grep failed",
+            summary,
         );
     }
     let stopped_for_limit = read_capped
@@ -779,7 +797,7 @@ async fn run_local_grep_with_program(
         return ToolRunResult::new(
             false,
             format!("Error calling tool: unknown error (exit {code})"),
-            "grep failed",
+            format!("exit {code}"),
         );
     }
 
@@ -821,23 +839,18 @@ fn no_matches() -> ToolRunResult {
 async fn grep_via_backend(ctx: &ToolContext, args: &GrepArgs, root: &Path) -> ToolRunResult {
     match remote_grep(ctx, args, root).await {
         Ok(result) => result,
-        Err(RemoteGrepError::Cancelled) => {
-            ToolRunResult::new(false, "grep cancelled", "grep cancelled")
-        }
+        Err(RemoteGrepError::Cancelled) => ToolRunResult::new(false, "grep cancelled", "cancelled"),
         Err(RemoteGrepError::Timeout) => ToolRunResult::new(
             false,
             format!(
                 "remote grep timed out after {} seconds",
                 GREP_TIMEOUT.as_secs()
             ),
-            "grep failed",
+            "timed out",
         ),
         Err(RemoteGrepError::Failure(message) | RemoteGrepError::Backend(_, message)) => {
-            ToolRunResult::new(
-                false,
-                format!("Error calling tool: {message}"),
-                "grep failed",
-            )
+            let summary = grep_error_summary(&message);
+            ToolRunResult::new(false, format!("Error calling tool: {message}"), summary)
         }
     }
 }
@@ -1892,6 +1905,15 @@ enum GrepReaderStop {
     TimedOut,
 }
 
+fn grep_error_summary(raw: &str) -> String {
+    let short = crate::compact_failure_reason(raw);
+    if short.is_empty() {
+        "search error".to_string()
+    } else {
+        short
+    }
+}
+
 fn grep_timeout_result() -> ToolRunResult {
     ToolRunResult::new(
         false,
@@ -1901,7 +1923,7 @@ fn grep_timeout_result() -> ToolRunResult {
              Try searching a more specific path or pattern.",
             GREP_TIMEOUT.as_secs()
         ),
-        "grep failed",
+        "timed out",
     )
 }
 
@@ -2979,7 +3001,7 @@ mod tests {
             blocked.prompt_text,
             "grep unavailable: unconfirmed rg cleanup limit reached"
         );
-        assert_eq!(blocked.summary, "grep failed");
+        assert_eq!(blocked.summary, "cleanup limit reached");
         assert!(
             !spawn_marker.exists(),
             "fail-closed must prevent spawning child process"
@@ -3064,7 +3086,7 @@ mod tests {
             .expect("cancelled grep must finish boundedly");
         assert!(!cancelled.ok);
         assert_eq!(cancelled.prompt_text, "grep cancelled");
-        assert_eq!(cancelled.summary, "grep cancelled");
+        assert_eq!(cancelled.summary, "cancelled");
         assert_eq!(reaper.pending_count(), 0);
 
         // 2. Timeout branch stops the controlled script and reaps cleanly.
@@ -3094,7 +3116,7 @@ mod tests {
             "script should have started before timeout"
         );
         assert!(!timed_out.ok);
-        assert_eq!(timed_out.summary, "grep failed");
+        assert_eq!(timed_out.summary, "timed out");
         assert!(
             timed_out.prompt_text.contains("timed out"),
             "unexpected timeout prompt: {}",
@@ -3189,5 +3211,43 @@ mod tests {
                 .await;
             assert!(!link_res.prompt_text.contains("leak.txt"), "{link_res:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn grep_failure_summaries_report_specific_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+
+        let missing = GrepTool
+            .run(
+                &ctx,
+                GrepArgs {
+                    pattern: "needle".into(),
+                    path: Some("src/missing".into()),
+                    ..GrepArgs::default()
+                },
+            )
+            .await;
+        assert!(!missing.ok);
+        assert_eq!(missing.summary, "path not found");
+        assert!(!missing.summary.contains("grep failed"));
+
+        let reaper: BoundedGrepReaper<tokio::process::Child> = BoundedGrepReaper::new(1);
+        let missing_rg = run_local_grep_with_program(
+            &ctx,
+            &GrepArgs {
+                pattern: "needle".into(),
+                ..GrepArgs::default()
+            },
+            dir.path(),
+            Path::new("nonexistent-rg-binary-for-test"),
+            tokio::time::sleep(GREP_TIMEOUT),
+            LOCAL_RG_REAP_TIMEOUT,
+            &reaper,
+        )
+        .await;
+        assert!(!missing_rg.ok);
+        assert_eq!(missing_rg.summary, "rg not found");
+        assert!(!missing_rg.summary.contains("grep failed"));
     }
 }

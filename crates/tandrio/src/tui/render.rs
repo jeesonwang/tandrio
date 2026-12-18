@@ -1147,12 +1147,12 @@ fn tool_header_spans(
                 .saturating_add(2)
                 .saturating_add(suffix_cols),
         );
-        header = compact_search_summary(&header, summary_budget);
+        header = compact_search_summary(&header, summary_budget, status == ToolStatus::Failed);
     }
     let mut spans = vec![indicator_span(), md_plain(" "), verb_span(name)];
     if !header.is_empty() {
         spans.push(md_plain("  "));
-        spans.extend(header_detail_spans(name, &header));
+        spans.extend(header_detail_spans(name, &header, status));
     }
     if let Some(suffix) = suffix {
         spans.push(suffix);
@@ -1160,10 +1160,10 @@ fn tool_header_spans(
     spans
 }
 
-fn header_detail_spans(name: &str, header: &str) -> Vec<MdSpan> {
+fn header_detail_spans(name: &str, header: &str, status: ToolStatus) -> Vec<MdSpan> {
     match name {
         "read_file" | "list_dir" | "write_file" => split_path_and_detail(header),
-        "grep" => split_search_summary(header),
+        "grep" => split_search_summary(header, status == ToolStatus::Failed),
         _ => vec![md_plain(header)],
     }
 }
@@ -1181,8 +1181,8 @@ fn split_path_and_detail(header: &str) -> Vec<MdSpan> {
     }
 }
 
-fn split_search_summary(header: &str) -> Vec<MdSpan> {
-    let (body, result_suffix) = split_match_suffix(header);
+fn split_search_summary(header: &str, failed: bool) -> Vec<MdSpan> {
+    let (body, result_suffix) = split_search_suffix(header, failed);
     let mut spans = Vec::new();
     if let Some((pattern, location)) = body.rsplit_once(" in ") {
         spans.push(md_role(pattern, SpanRole::ToolString));
@@ -1710,11 +1710,11 @@ fn infer_anchor(style: LineStyle, spans: &[PaintedSpan]) -> AnchorPoint {
     }
 }
 
-fn compact_search_summary(summary: &str, max_cols: usize) -> String {
+fn compact_search_summary(summary: &str, max_cols: usize, failed: bool) -> String {
     if display_cols(summary) <= max_cols {
         return summary.to_string();
     }
-    let (body, result_suffix) = split_match_suffix(summary);
+    let (body, result_suffix) = split_search_suffix(summary, failed);
     let result_width = display_cols(result_suffix);
     if let Some((pattern, location)) = body.rsplit_once(" in ") {
         let separator = " in ";
@@ -1774,6 +1774,22 @@ fn split_match_suffix(summary: &str) -> (&str, &str) {
     }
 }
 
+fn split_search_suffix(summary: &str, failed: bool) -> (&str, &str) {
+    let (body, matched) = split_match_suffix(summary);
+    if !matched.is_empty() || !failed || !summary.ends_with(')') {
+        return (body, matched);
+    }
+    let Some(index) = summary.rfind(" (") else {
+        return (summary, "");
+    };
+    let prefix = &summary[..index];
+    if prefix.ends_with('"') || prefix.contains(" in ") || !prefix.starts_with('"') {
+        (prefix, &summary[index..])
+    } else {
+        (summary, "")
+    }
+}
+
 fn read_header(
     summary: &str,
     display: Option<&ToolDisplayData>,
@@ -1821,6 +1837,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
         "todo_write" => "Todos",
+        "load_skill" => "Skill",
         "tool_search" => "Tool Search",
         "tool_call" => "Tool Call",
         "spawn_agent" => "Agent",
@@ -6722,5 +6739,165 @@ diff --git a/script.sql b/script.sql
     #[test]
     fn tool_label_todo_write_is_todos() {
         assert_eq!(tool_label("todo_write"), "Todos");
+    }
+
+    #[test]
+    fn failed_read_and_list_cards_render_path_reason_and_expanded_body() {
+        let mut t = TranscriptModel::default();
+        let now = chrono::Local::now();
+        let tick = std::time::Instant::now();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "r1".into(),
+                name: "read_file".into(),
+                summary: "src/missing.rs".into(),
+                display: None,
+            },
+            now,
+            tick,
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "r1".into(),
+                name: "read_file".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "src/missing.rs (No such file or directory)".into(),
+                preview: "failed to read src/missing.rs: No such file or directory (os error 2)"
+                    .into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now,
+            tick,
+        );
+        let read_id = t.entries()[0].id();
+        let collapsed_read: String = render_entry_painted(&t.entries()[0], 80)
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            collapsed_read.contains("Read  missing.rs (No such file or directory) failed"),
+            "{collapsed_read}"
+        );
+        assert!(
+            !collapsed_read.contains("read_file failed"),
+            "{collapsed_read}"
+        );
+        assert!(
+            !collapsed_read.contains("failed failed"),
+            "{collapsed_read}"
+        );
+
+        t.set_collapsed(read_id, false);
+        let expanded_read: String = render_entry_painted(&t.entries()[0], 80)
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            expanded_read.contains("Read  src/missing.rs (No such file or directory) failed"),
+            "{expanded_read}"
+        );
+        assert!(
+            expanded_read.contains("failed to read src/missing.rs: No such file or directory"),
+            "{expanded_read}"
+        );
+
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "l1".into(),
+                name: "list_dir".into(),
+                summary: "src/nope".into(),
+                display: None,
+            },
+            now,
+            tick,
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "l1".into(),
+                name: "list_dir".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "src/nope (not a directory)".into(),
+                preview: "not a directory: src/nope".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now,
+            tick,
+        );
+        let collapsed_list: String = render_entry_painted(&t.entries()[1], 80)
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            collapsed_list.contains("List  src/nope (not a directory) failed"),
+            "{collapsed_list}"
+        );
+        assert!(
+            !collapsed_list.contains("list_dir failed"),
+            "{collapsed_list}"
+        );
+    }
+
+    #[test]
+    fn load_skill_label_and_failed_search_header_rendering() {
+        assert_eq!(tool_label("load_skill"), "Skill");
+
+        let mut t = TranscriptModel::default();
+        let now = chrono::Local::now();
+        let tick = std::time::Instant::now();
+        t.apply_event(
+            &SessionEvent::ToolStarted {
+                call_id: "g1".into(),
+                name: "grep".into(),
+                summary: r#""foo (bar)" in src"#.into(),
+                display: None,
+            },
+            now,
+            tick,
+        );
+        t.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "g1".into(),
+                name: "grep".into(),
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+                summary: "path not found".into(),
+                preview: "path not found: src".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now,
+            tick,
+        );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let text = painted
+            .iter()
+            .map(painted_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(r#"Search  "foo (bar)" in src (path not found) failed"#),
+            "{text}"
+        );
+        assert!(!text.contains("grep failed"), "{text}");
+        assert!(
+            painted[0].spans.iter().any(|span| {
+                span.text == " (path not found)" && span.style.role == SpanRole::ToolAuxiliary
+            }),
+            "{:?}",
+            painted[0].spans
+        );
+
+        let spans_no_suffix =
+            tool_header_spans("grep", r#""foo (bar)""#, ToolStatus::Failed, 80, true);
+        assert!(spans_no_suffix.iter().any(|span| {
+            span.text == r#""foo (bar)""# && span.style.role == SpanRole::ToolString
+        }));
     }
 }
