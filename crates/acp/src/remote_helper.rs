@@ -331,6 +331,11 @@ async fn monitor(
         ] {
             let text = decode_stream(bytes, pending, output.eof);
             if !bytes.is_empty() || !text.is_empty() {
+                if !bytes.is_empty() {
+                    if let Some(raw_log) = &spec.raw_log_sink {
+                        raw_log(bytes);
+                    }
+                }
                 if let Some(observer) = &spec.output_observer {
                     let delta = tools::ToolOutputDelta {
                         text: text.clone(),
@@ -847,6 +852,104 @@ mod tests {
         let exit = handle.wait().await.unwrap();
         assert!(exit.shell.is_none());
         assert_eq!(helper.state_calls.load(Ordering::SeqCst), 0);
+        handle.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_helper_streams_chunks_to_raw_log_sink() {
+        struct ChunkHelper;
+        #[async_trait]
+        impl TerminalHelper for ChunkHelper {
+            async fn prepare(&self, spec: CommandSpec) -> BackendResult<PreparedShellJob> {
+                Ok(PreparedShellJob {
+                    program: "helper".into(),
+                    args: vec![],
+                    cwd: spec.cwd,
+                    job: HelperJobId {
+                        lease_id: "lease".into(),
+                        owner: spec.owner,
+                        namespace: "remote".into(),
+                        token: "token".into(),
+                    },
+                })
+            }
+            async fn start(
+                &self,
+                _: &HelperJobId,
+                _: CancellationToken,
+                admit: tools::CommandStartAdmission<'_>,
+            ) -> BackendResult<()> {
+                admit(&mut || {}).map_err(|err| *err)
+            }
+            async fn status(&self, _: &HelperJobId) -> BackendResult<HelperJobStatus> {
+                Ok(HelperJobStatus::Exited {
+                    exit: HelperExit {
+                        code: Some(0),
+                        signal: None,
+                        timed_out: false,
+                        state_captured: false,
+                    },
+                })
+            }
+            async fn output(
+                &self,
+                _: &HelperJobId,
+                cursor: OutputCursor,
+            ) -> BackendResult<HelperOutput> {
+                if cursor.stdout == 0 {
+                    Ok(HelperOutput {
+                        stdout: b"hello-".to_vec(),
+                        stderr: b"err!".to_vec(),
+                        cursor: OutputCursor {
+                            stdout: 6,
+                            stderr: 4,
+                        },
+                        eof: true,
+                        snapshot: None,
+                    })
+                } else {
+                    Ok(HelperOutput {
+                        stdout: vec![],
+                        stderr: vec![],
+                        cursor,
+                        eof: true,
+                        snapshot: None,
+                    })
+                }
+            }
+            async fn state(&self, _: &HelperJobId) -> BackendResult<tools::ShellStateSnapshot> {
+                unreachable!()
+            }
+            async fn kill(&self, _: &HelperJobId) -> BackendResult<()> {
+                Ok(())
+            }
+            async fn release(&self, _: &HelperJobId) -> BackendResult<()> {
+                Ok(())
+            }
+        }
+
+        let registry = ResourceRegistry::new(
+            crate::transport::ConnectionId::fresh(),
+            CancellationToken::new(),
+        );
+        let backend = RemoteHelperBackend::new(
+            Arc::new(ChunkHelper),
+            registry,
+            None,
+            Duration::from_secs(5),
+        );
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink_buf = Arc::clone(&captured);
+        let mut s = spec();
+        s.raw_log_sink = Some(Arc::new(move |chunk: &[u8]| {
+            sink_buf.lock().unwrap().extend_from_slice(chunk);
+        }));
+        let handle = backend.spawn(s, CancellationToken::new()).await.unwrap();
+        let exit = handle.wait().await.unwrap();
+        assert_eq!(exit.code, Some(0));
+        let recorded = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(recorded.contains("hello-"), "{recorded}");
+        assert!(recorded.contains("err!"), "{recorded}");
         handle.release().await.unwrap();
     }
 }

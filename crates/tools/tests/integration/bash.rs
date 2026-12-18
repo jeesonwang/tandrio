@@ -3404,3 +3404,185 @@ async fn foreground_transfer_after_spill_preserves_full_background_log() {
     assert!(full.contains("POST_DONE"), "missing post-transfer output");
     store.quiesce_for_delete().await;
 }
+
+#[tokio::test]
+async fn external_backend_without_raw_log_sink_marks_truncated_background_log_incomplete() {
+    struct SnapshotOnlyHandle;
+    #[async_trait::async_trait]
+    impl tools::CommandHandle for SnapshotOnlyHandle {
+        async fn output(
+            &self,
+            _: Option<tools::OutputCursor>,
+        ) -> tools::BackendResult<tools::CommandOutput> {
+            let mut out = tools::CommandOutput::empty(tools::OutputView::Snapshot);
+            out.stdout = vec![b'a'; 16 * 1024];
+            out.stdout_tail = vec![b'z'; 16 * 1024];
+            out.stdout_total = 40_000;
+            out.budget = 32 * 1024;
+            out.truncated = true;
+            Ok(out)
+        }
+        async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+            Ok(tools::CommandExit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+                shell: None,
+            })
+        }
+        fn request_kill(&self) {}
+        async fn kill(&self) -> tools::BackendResult<()> {
+            Ok(())
+        }
+        async fn release(&self) -> tools::BackendResult<()> {
+            Ok(())
+        }
+    }
+
+    struct SnapshotOnlyBackend;
+    #[async_trait::async_trait]
+    impl tools::CommandBackend for SnapshotOnlyBackend {
+        fn readonly_env_policy(&self) -> tools::ReadonlyEnvPolicy {
+            tools::ReadonlyEnvPolicy::CleanIsolated
+        }
+        async fn spawn(
+            &self,
+            _spec: tools::CommandSpec,
+            _cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+            // Deliberately ignores _spec.raw_log_sink and returns a truncated snapshot.
+            Ok(Arc::new(SnapshotOnlyHandle))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("snapshot_only.jsonl"),
+            tools::TaskLogConfig::default(),
+        )
+        .unwrap(),
+    );
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_path_buf(),
+        ))),
+        Arc::clone(&tasks),
+    )
+    .with_backend(Arc::new(SnapshotOnlyBackend));
+
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "echo big".into(),
+                timeout: Some(5000),
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    assert!(started.ok, "{}", started.prompt_text);
+    let task_id = started
+        .prompt_text
+        .lines()
+        .find_map(|line| line.strip_prefix("task_id: "))
+        .expect("task_id")
+        .trim()
+        .to_string();
+
+    use tools::implementations::task_output::{TaskOutputArgs, TaskOutputTool};
+    let output = TaskOutputTool {
+        tasks: Arc::clone(&tasks),
+    }
+    .run(
+        &ctx(dir.path()),
+        TaskOutputArgs {
+            task_ids: vec![task_id],
+            timeout: Some(5000),
+        },
+    )
+    .await;
+    assert!(output.ok, "{}", output.prompt_text);
+    assert!(
+        output
+            .prompt_text
+            .contains("log_availability: backend_capture_limit"),
+        "{}",
+        output.prompt_text
+    );
+    assert!(
+        output
+            .prompt_text
+            .contains("[truncated - partial log saved (backend_capture_limit)"),
+        "{}",
+        output.prompt_text
+    );
+    assert!(
+        !output.prompt_text.contains("for full content"),
+        "{}",
+        output.prompt_text
+    );
+    store.quiesce_for_delete().await;
+}
+
+#[tokio::test]
+async fn block_until_ms_completing_in_foreground_spills_full_log_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("block_fg.jsonl"),
+            tools::TaskLogConfig::default(),
+        )
+        .unwrap(),
+    );
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_path_buf(),
+        ))),
+        Arc::clone(&tasks),
+    );
+    let out = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "python3 -c 'import sys; sys.stdout.write(\"BLOCK_HEAD\\n\" + (\"x\"*90 + \"\\n\")*420 + \"BLOCK_TAIL\\n\")'".into(),
+                timeout: Some(10_000),
+                description: None,
+                block_until_ms: Some(5_000),
+            },
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(out.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(
+        out.prompt_text.contains("Full output: "),
+        "{}",
+        out.prompt_text
+    );
+    assert!(
+        !out.prompt_text.contains("Partial output"),
+        "{}",
+        out.prompt_text
+    );
+    let path_str = out
+        .prompt_text
+        .split("Full output: ")
+        .nth(1)
+        .and_then(|rest| rest.split(". Use read_file").next())
+        .expect("full output path");
+    let full = std::fs::read_to_string(path_str).unwrap();
+    assert!(full.contains("BLOCK_HEAD"));
+    assert!(full.contains("BLOCK_TAIL"));
+    assert!(
+        full.len() > 32 * 1024,
+        "expected >32KB full log, got {}",
+        full.len()
+    );
+    store.quiesce_for_delete().await;
+}

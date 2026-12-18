@@ -124,6 +124,10 @@ const MAX_CLOSEST_SKILLS: usize = 20;
 const WHOLE_NAME_MIN_SIMILARITY: f64 = 0.6;
 const SEGMENT_MIN_SIMILARITY: f64 = 0.75;
 const MAX_DISPLAY_SKILL_NAME_BYTES: usize = 128;
+const MAX_FUZZY_RAW_NAME_BYTES: usize = 1024;
+const MAX_FUZZY_SKILL_NAME_BYTES: usize = 256;
+const MAX_FUZZY_SEGMENTS: usize = 32;
+const MAX_FUZZY_SEG_BYTES: usize = 64;
 
 pub(crate) fn enrich_model_skill_error(
     err: SkillError,
@@ -179,26 +183,39 @@ fn format_model_skill_not_found(raw_name: &str, catalog: &SkillCatalog) -> Strin
 }
 
 fn closest_skill_matches<'a>(raw_name: &str, available: &[&'a str]) -> Vec<&'a str> {
-    let norm_query = skills::normalize_skill_name(raw_name);
-    if norm_query.is_empty() {
+    if raw_name.len() > MAX_FUZZY_RAW_NAME_BYTES {
         return Vec::new();
     }
-    let q_segs: Vec<&str> = norm_query.split('-').filter(|s| !s.is_empty()).collect();
+    let norm_query = skills::normalize_skill_name(raw_name);
+    if norm_query.is_empty() || norm_query.len() > MAX_FUZZY_SKILL_NAME_BYTES {
+        return Vec::new();
+    }
+    let q_chars = norm_query.chars().count();
+    let q_segs: Vec<&str> = norm_query
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .take(MAX_FUZZY_SEGMENTS)
+        .collect();
 
     let mut ranked: Vec<(u8, usize, usize, &'a str)> = Vec::new();
     for &cand in available {
         let norm_cand = skills::normalize_skill_name(cand);
-        if norm_cand.is_empty() {
+        if norm_cand.is_empty() || norm_cand.len() > MAX_FUZZY_SKILL_NAME_BYTES {
             continue;
         }
         let dist = strsim::damerau_levenshtein(&norm_query, &norm_cand);
-        let norm_sim = strsim::normalized_damerau_levenshtein(&norm_query, &norm_cand);
+        let max_chars = q_chars.max(norm_cand.chars().count()).max(1);
+        let norm_sim = 1.0 - (dist as f64) / (max_chars as f64);
         if norm_sim >= WHOLE_NAME_MIN_SIMILARITY || is_kebab_containment(&norm_query, &norm_cand) {
             ranked.push((0, 0, dist, cand));
             continue;
         }
 
-        let c_segs: Vec<&str> = norm_cand.split('-').filter(|s| !s.is_empty()).collect();
+        let c_segs: Vec<&str> = norm_cand
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .take(MAX_FUZZY_SEGMENTS)
+            .collect();
         let matched_segs = q_segs
             .iter()
             .filter(|&&q_seg| {
@@ -207,6 +224,8 @@ fn closest_skill_matches<'a>(raw_name: &str, available: &[&'a str]) -> Vec<&'a s
                         && (q_seg.len() >= 3 || norm_query == q_seg || norm_cand == c_seg))
                         || (q_seg.len() >= 4
                             && c_seg.len() >= 4
+                            && q_seg.len() <= MAX_FUZZY_SEG_BYTES
+                            && c_seg.len() <= MAX_FUZZY_SEG_BYTES
                             && strsim::normalized_damerau_levenshtein(q_seg, c_seg)
                                 >= SEGMENT_MIN_SIMILARITY)
                 })

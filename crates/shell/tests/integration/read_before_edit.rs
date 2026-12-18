@@ -1989,7 +1989,10 @@ async fn truncated_single_line_suggests_bash_and_allows_overwrite() {
     assert!(line.content.len() <= tools::MAX_DISPLAY_BYTES);
     assert!(line
         .content
-        .contains("Use bash: sed -n '1p' 'payload.json' | head -c 16384"));
+        .contains("Use bash: sed -n '1p' './payload.json' | tail -c +"));
+    assert!(line
+        .content
+        .contains(&format!(" | head -c {}", tools::MAX_DISPLAY_BYTES)));
     assert!(line.content.contains("if bash is unavailable"));
     assert!(!line.content.contains("HIDDEN_MIDDLE"));
     let requests = probe.captured_requests();

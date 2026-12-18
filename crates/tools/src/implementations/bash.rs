@@ -1130,6 +1130,7 @@ impl Drop for ForegroundGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_external_waiter(
     id: String,
     handle: Arc<dyn CommandHandle>,
@@ -1138,6 +1139,7 @@ fn spawn_external_waiter(
     tasks: Arc<TaskRegistry>,
     pump_handle: Option<JoinHandle<()>>,
     out_tx: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
+    fg_sink: Arc<Mutex<ForegroundOutputSink>>,
 ) -> JoinHandle<()> {
     let stop_notify = tasks.stop_notify(&id);
     tokio::spawn(async move {
@@ -1175,6 +1177,7 @@ fn spawn_external_waiter(
                 (handle.wait_completion().await, false, true)
             }
         };
+        let streamed = fg_sink.lock().unwrap().total_bytes > 0;
         let completion = match completion {
             Ok(completion) => completion,
             Err(_) => {
@@ -1186,10 +1189,11 @@ fn spawn_external_waiter(
                     text.push_str("command completion unconfirmed");
                     text.clone()
                 };
-                if !final_text.is_empty() {
+                if !streamed && !final_text.is_empty() {
                     tasks.append_log_chunk(&id, final_text.as_bytes());
                 }
                 if let Some(store) = tasks.log_store() {
+                    store.mark_incomplete(&id, "completion_unconfirmed");
                     if !matches!(
                         tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
                         Ok(Ok(()))
@@ -1202,9 +1206,9 @@ fn spawn_external_waiter(
                 return;
             }
         };
-        let mut text = match handle.output(None).await {
-            Ok(out) => command_model_text(&out),
-            Err(_) => String::new(),
+        let (mut text, out_truncated, snapshot_failed) = match handle.output(None).await {
+            Ok(out) => (command_model_text(&out), out.truncated, false),
+            Err(_) => (String::new(), false, true),
         };
         if completion.output_failed {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -1223,10 +1227,15 @@ fn spawn_external_waiter(
                 text.push_str("command cleanup unconfirmed");
                 text.clone()
             };
-            if !final_text.is_empty() {
+            if !streamed && !final_text.is_empty() {
                 tasks.append_log_chunk(&id, final_text.as_bytes());
             }
             if let Some(store) = tasks.log_store() {
+                if !streamed && out_truncated {
+                    store.mark_incomplete(&id, "backend_capture_limit");
+                } else {
+                    store.mark_incomplete(&id, "cleanup_unconfirmed");
+                }
                 if !matches!(
                     tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
                     Ok(Ok(()))
@@ -1247,10 +1256,21 @@ fn spawn_external_waiter(
             );
             return;
         }
-        if !text.is_empty() {
+        if !streamed && !text.is_empty() {
             tasks.append_log_chunk(&id, text.as_bytes());
         }
         if let Some(store) = tasks.log_store() {
+            if !streamed {
+                if out_truncated {
+                    store.mark_incomplete(&id, "backend_capture_limit");
+                } else if snapshot_failed {
+                    store.mark_incomplete(&id, "output_snapshot_unavailable");
+                } else if completion.output_failed {
+                    store.mark_incomplete(&id, "output_delivery_failed");
+                }
+            } else if completion.output_failed {
+                store.mark_incomplete(&id, "output_delivery_failed");
+            }
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
                 Ok(Ok(()))
@@ -1352,6 +1372,7 @@ impl BashTool {
         summary: String,
         handle: Arc<dyn CommandHandle>,
         output: Arc<Mutex<String>>,
+        fg_sink: Arc<Mutex<ForegroundOutputSink>>,
         timeout_ms: Option<u64>,
     ) -> ToolRunResult {
         let terminal_id = handle.terminal_label();
@@ -1371,6 +1392,7 @@ impl BashTool {
             ctx.call_id.clone(),
             Some(ctx.cwd.to_string_lossy().to_string()),
         );
+        fg_sink.lock().unwrap().attach_background(&self.tasks, &id);
         let pump_handle = ctx
             .output_pump_slot
             .as_ref()
@@ -1384,6 +1406,7 @@ impl BashTool {
             self.tasks.clone(),
             pump_handle,
             out_tx,
+            fg_sink,
         );
         self.tasks.attach_waiter(&id, waiter);
         let existing = output.lock().expect("task output").clone();
@@ -1404,11 +1427,13 @@ impl BashTool {
         backend_truncated: bool,
     ) -> String {
         let plain = prompt_text_from_combined(combined.clone(), outcome);
+        let streamed = sink.lock().unwrap().total_bytes > 0;
+        let effective_backend_truncated = !streamed && backend_truncated;
         let needs_truncation = {
             let guard = sink.lock().unwrap();
             guard.is_spilled()
                 || guard.has_dropped()
-                || backend_truncated
+                || effective_backend_truncated
                 || plain.len() > MAX_DISPLAY_BYTES
         };
         if !needs_truncation {
@@ -1430,7 +1455,7 @@ impl BashTool {
                 },
             ) {
                 LogSink::ForegroundSpilled { store, id } => {
-                    if backend_truncated {
+                    if effective_backend_truncated {
                         store.mark_incomplete(&id, "backend_capture_limit");
                     }
                     Some((store, id))
@@ -1446,7 +1471,7 @@ impl BashTool {
                         }
                         if dropped > 0 {
                             store.mark_pre_promotion_loss(&id, dropped);
-                        } else if backend_truncated {
+                        } else if effective_backend_truncated {
                             store.mark_incomplete(&id, "backend_capture_limit");
                         }
                         Some((store, id))
@@ -1706,20 +1731,16 @@ impl BashTool {
         } else {
             None
         };
-        let fg_sink = if !immediate_bg && !has_wait {
-            Some(Arc::new(Mutex::new(ForegroundOutputSink::new_foreground(
-                self.tasks.log_store(),
-                true,
-            ))))
-        } else {
-            None
-        };
-        let raw_log_sink = fg_sink.as_ref().map(|sink| {
-            let sink = Arc::clone(sink);
-            Arc::new(move |chunk: &[u8]| {
+        let fg_sink = Arc::new(Mutex::new(ForegroundOutputSink::new_foreground(
+            self.tasks.log_store(),
+            true,
+        )));
+        let raw_log_sink = {
+            let sink = Arc::clone(&fg_sink);
+            Some(Arc::new(move |chunk: &[u8]| {
                 sink.lock().unwrap().push(chunk);
-            }) as RawLogSink
-        });
+            }) as RawLogSink)
+        };
         let build_spec = |state: &ShellState| {
             let command = if self.backend.accepts_shell_wrapper() {
                 state.wrap_restore_only(&args.command)
@@ -1825,6 +1846,7 @@ impl BashTool {
                             summary,
                             spawned,
                             output,
+                            fg_sink,
                             timeout_ms,
                         );
                     }
@@ -1842,7 +1864,7 @@ impl BashTool {
                                 command: &args.command,
                                 timeout_ms,
                                 read_only_bash: ctx.read_only_bash,
-                                fg_sink: None,
+                                fg_sink: Some(fg_sink),
                             },
                         )
                         .await
@@ -1873,7 +1895,7 @@ impl BashTool {
                         command: &args.command,
                         timeout_ms,
                         read_only_bash: ctx.read_only_bash,
-                        fg_sink,
+                        fg_sink: Some(fg_sink),
                     },
                 )
                 .await;
@@ -1908,6 +1930,7 @@ impl BashTool {
             summary,
             handle,
             output,
+            fg_sink,
             timeout_ms,
         )
     }

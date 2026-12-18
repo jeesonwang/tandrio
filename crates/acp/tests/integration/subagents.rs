@@ -7156,7 +7156,7 @@ async fn child_background_output_keeps_its_original_turn_after_idle_and_reuse() 
                     id: "child-background".into(), name: "bash".into(),
                     arguments: json!({
                         "command":"while [ ! -f acp-release-child-bg ]; do sleep 0.02; done; printf 'CHILD-BG-%s\\n' 'WITNESS' > acp-child-bg-bytes.tmp; mv acp-child-bg-bytes.tmp acp-child-bg-bytes; cat acp-child-bg-bytes",
-                        "block_until_ms":0, "timeout_ms":30_000,
+                        "block_until_ms":0, "timeout":30_000,
                     }).to_string(),
                 }]),
             };
@@ -7416,7 +7416,7 @@ async fn child_background_output_survives_compaction_in_its_turn() {
                 id: "compact-bg".into(), name: "bash".into(),
                 arguments: json!({
                     "command":"while [ ! -f acp-release-compact-bg ]; do sleep 0.02; done; printf 'COMPACT-BG-%s\\n' 'WITNESS' > acp-compact-bg-bytes.tmp; mv acp-compact-bg-bytes.tmp acp-compact-bg-bytes; cat acp-compact-bg-bytes",
-                    "block_until_ms":0, "timeout_ms":30_000,
+                    "block_until_ms":0, "timeout":30_000,
                 }).to_string(),
             }]),
         }],
@@ -8311,7 +8311,7 @@ async fn agent_events_preserves_turn_id_for_late_background_output_and_replay() 
                                     arguments: json!({
                                         "command": "while [ ! -f acp-release-turn1-bg ]; do sleep 0.02; done; printf 'TURN1_BG_WITNESS\\n'",
                                         "block_until_ms": 0,
-                                        "timeout_ms": 30_000,
+                                        "timeout": 30_000,
                                     })
                                     .to_string(),
                                 }],
@@ -8335,7 +8335,7 @@ async fn agent_events_preserves_turn_id_for_late_background_output_and_replay() 
                                     name: "bash".into(),
                                     arguments: json!({
                                         "command": "printf 'TURN2_FG_WITNESS\\n'",
-                                        "timeout_ms": 30_000,
+                                        "timeout": 30_000,
                                     })
                                     .to_string(),
                                 }],

@@ -1675,7 +1675,7 @@ async fn v1_get_task_output_waits_for_background_output_to_be_written() {
     let args = json!({
         "command": "while [ ! -f acp-release-wait-task ]; do sleep 0.02; done; printf 'BG-BARRIER-%s\\n' 'WITNESS'; sleep 0.1",
         "block_until_ms": 0,
-        "timeout_ms": 30_000,
+        "timeout": 30_000,
     });
     let first = ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),

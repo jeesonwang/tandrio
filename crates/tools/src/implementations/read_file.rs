@@ -189,11 +189,9 @@ fn text_read_result(
     text: &str,
 ) -> ToolRunResult {
     let display_path = ctx.format_display_path(path);
-    let command_path = if ctx.is_local_native_file_io() {
-        crate::paths::format_session_display_path(&ctx.cwd, None, path)
-    } else {
-        crate::paths::format_session_display_path_lexical(&ctx.cwd, None, path)
-    };
+    let local_command_path = ctx
+        .is_local_native_file_io()
+        .then(|| crate::paths::format_session_display_path(&ctx.cwd, None, path));
     let lines: Vec<_> = text.lines().collect();
     let total = lines.len();
     let std::ops::Range { start, end } = args.line_range(total);
@@ -202,7 +200,7 @@ fn text_read_result(
         start + 1,
         total,
         args.limit.is_some(),
-        &command_path,
+        local_command_path.as_deref(),
     );
     let range = if start < end && last_shown > start {
         format!("{}-{last_shown}", start + 1)
@@ -262,28 +260,49 @@ fn shell_quote_path(path: &str) -> String {
     if path.is_empty() || path.len() > 512 || path.contains(['\n', '\r']) {
         return "<file>".to_string();
     }
-    format!("'{}'", path.replace('\'', "'\\''"))
+    let safe = if path.starts_with('/') || path.starts_with("./") || path.starts_with("../") {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(format!("./{path}"))
+    };
+    format!("'{}'", safe.replace('\'', "'\\''"))
 }
 
 fn single_line_notice(
     line_no: usize,
     line_bytes: usize,
     total: usize,
-    command_path: &str,
+    local_command_path: Option<&str>,
+    next_byte: usize,
+    budget_tight_for_notice: bool,
 ) -> String {
     let size = format_byte_size(line_bytes);
     let limit_kb = format_byte_size(MAX_DISPLAY_BYTES);
-    let quoted = shell_quote_path(command_path);
+    let header = if budget_tight_for_notice {
+        format!(
+            "Line {line_no} is {size}, truncated to leave room for notice within {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit."
+        )
+    } else {
+        format!("Line {line_no} is {size}, exceeds {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit.")
+    };
     let more = if line_no < total {
         format!(" Use offset={} for remaining lines.", line_no + 1)
     } else {
         String::new()
     };
-    format!(
-        "\n[Line {line_no} is {size}, exceeds {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit. \
-         Use bash: sed -n '{line_no}p' {quoted} | head -c {MAX_DISPLAY_BYTES} \
-         (if bash is unavailable, the rest of this line cannot be read; note this truncation in your response).{more}]"
-    )
+    match local_command_path {
+        Some(command_path) => {
+            let quoted = shell_quote_path(command_path);
+            format!(
+                "\n[{header} Use bash: sed -n '{line_no}p' {quoted} | tail -c +{next_byte} | head -c {MAX_DISPLAY_BYTES} \
+                 (if bash is unavailable, the rest of this line cannot be read; note this truncation in your response).{more}]"
+            )
+        }
+        None => format!(
+            "\n[{header} The rest of this line cannot be read via read_file on a non-local file backend; \
+             note this truncation in your response.{more}]"
+        ),
+    }
 }
 
 fn render_single_line_truncated(
@@ -292,9 +311,26 @@ fn render_single_line_truncated(
     idx: usize,
     number: usize,
     line: &str,
-    notice: &str,
+    fixed_notice: Option<&str>,
+    notice_params: Option<(usize, Option<&str>, bool)>,
 ) {
-    let content_budget = MAX_DISPLAY_BYTES.saturating_sub(notice.len());
+    let probe_notice;
+    let max_notice_len = match (fixed_notice, notice_params) {
+        (Some(n), _) => n.len(),
+        (None, Some((total, local_command_path, tight))) => {
+            probe_notice = single_line_notice(
+                number,
+                line.len(),
+                total,
+                local_command_path,
+                MAX_DISPLAY_BYTES + 1,
+                tight,
+            );
+            probe_notice.len()
+        }
+        (None, None) => 0,
+    };
+    let content_budget = MAX_DISPLAY_BYTES.saturating_sub(max_notice_len);
     if idx != 0 {
         numbered.push('\n');
     }
@@ -308,7 +344,19 @@ fn render_single_line_truncated(
         }
         raw.push_str(&line[..end]);
     }
-    numbered.push_str(notice);
+    if let Some(notice) = fixed_notice {
+        numbered.push_str(notice);
+    } else if let Some((total, local_command_path, tight)) = notice_params {
+        let notice = single_line_notice(
+            number,
+            line.len(),
+            total,
+            local_command_path,
+            end + 1,
+            tight,
+        );
+        numbered.push_str(&notice);
+    }
     let raw_end = crate::paths::floor_char_boundary(raw, MAX_DISPLAY_BYTES);
     raw.truncate(raw_end);
 }
@@ -318,7 +366,7 @@ fn render_lines(
     first: usize,
     total: usize,
     user_limited: bool,
-    command_path: &str,
+    local_command_path: Option<&str>,
 ) -> (String, String, usize, bool) {
     if lines.is_empty() {
         return (String::new(), String::new(), 0, false);
@@ -334,11 +382,26 @@ fn render_lines(
         let prefix = format!("{number}|");
         let sep = usize::from(idx != 0);
         if prefix.len() + line.len() > MAX_DISPLAY_BYTES {
-            let notice = single_line_notice(number, line.len(), total, command_path);
-            let content_budget = MAX_DISPLAY_BYTES.saturating_sub(notice.len());
+            let probe = single_line_notice(
+                number,
+                line.len(),
+                total,
+                local_command_path,
+                MAX_DISPLAY_BYTES + 1,
+                false,
+            );
+            let content_budget = MAX_DISPLAY_BYTES.saturating_sub(probe.len());
             if idx == 0 || content_budget.saturating_sub(numbered.len() + sep + prefix.len()) >= 64
             {
-                render_single_line_truncated(&mut numbered, &mut raw, idx, number, line, &notice);
+                render_single_line_truncated(
+                    &mut numbered,
+                    &mut raw,
+                    idx,
+                    number,
+                    line,
+                    None,
+                    Some((total, local_command_path, false)),
+                );
                 return (numbered, raw, number, true);
             }
             break;
@@ -398,25 +461,41 @@ fn render_lines(
     numbered.clear();
     raw.clear();
     let limit_kb = format_byte_size(MAX_DISPLAY_BYTES);
-    let notice = if lines[0].len() > MAX_DISPLAY_BYTES {
-        single_line_notice(first, lines[0].len(), total, command_path)
+    if lines[0].len() > MAX_DISPLAY_BYTES {
+        render_single_line_truncated(
+            &mut numbered,
+            &mut raw,
+            0,
+            first,
+            lines[0],
+            None,
+            Some((total, local_command_path, false)),
+        );
     } else if first < total {
-        format!(
-            "\n[Line {first} is {}, truncated to leave room for notice within {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit. \
-             Use bash: sed -n '{first}p' {} | head -c {MAX_DISPLAY_BYTES} \
-             (if bash is unavailable, the rest of this line cannot be read; note this truncation in your response). \
-             Use offset={} for remaining lines.]",
-            format_byte_size(lines[0].len()),
-            shell_quote_path(command_path),
-            first + 1
-        )
+        render_single_line_truncated(
+            &mut numbered,
+            &mut raw,
+            0,
+            first,
+            lines[0],
+            None,
+            Some((total, local_command_path, true)),
+        );
     } else {
-        format!(
+        let notice = format!(
             "\n[Line {first} is {} and with prefix reaches {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit.]",
             format_byte_size(lines[0].len()),
-        )
-    };
-    render_single_line_truncated(&mut numbered, &mut raw, 0, first, lines[0], &notice);
+        );
+        render_single_line_truncated(
+            &mut numbered,
+            &mut raw,
+            0,
+            first,
+            lines[0],
+            Some(&notice),
+            None,
+        );
+    }
     (numbered, raw, first, true)
 }
 
@@ -666,7 +745,8 @@ mod tests {
         assert!(out.prompt_text.contains("exceeds 16KB (16384 bytes) limit"));
         assert!(out
             .prompt_text
-            .contains("Use bash: sed -n '2p' 'input' | head -c 16384"));
+            .contains("Use bash: sed -n '2p' './input' | tail -c +"));
+        assert!(out.prompt_text.contains(" | head -c 16384"));
         assert!(out.prompt_text.contains("if bash is unavailable"));
         assert!(out.prompt_text.contains("Use offset=3 for remaining lines"));
         let Some(ToolDisplayData::Read(display)) = out.display else {
@@ -722,7 +802,8 @@ mod tests {
         assert!(out.prompt_text.contains("exceeds 16KB (16384 bytes) limit"));
         assert!(out
             .prompt_text
-            .contains("Use bash: sed -n '10p' 'input' | head -c 16384"));
+            .contains("Use bash: sed -n '10p' './input' | tail -c +"));
+        assert!(out.prompt_text.contains(" | head -c 16384"));
         assert!(out
             .prompt_text
             .contains("Use offset=11 for remaining lines"));
@@ -764,7 +845,8 @@ mod tests {
             .contains("exceeds 16KB (16384 bytes) limit"));
         assert!(targeted
             .prompt_text
-            .contains("Use bash: sed -n '301p' 'input' | head -c 16384"));
+            .contains("Use bash: sed -n '301p' './input' | tail -c +"));
+        assert!(targeted.prompt_text.contains(" | head -c 16384"));
     }
 
     #[tokio::test]
@@ -841,7 +923,8 @@ mod tests {
         assert!(long_out.prompt_text.len() <= MAX_DISPLAY_BYTES);
         assert!(long_out
             .prompt_text
-            .contains("Use bash: sed -n '1p' 'my file.txt' | head -c 16384"));
+            .contains("Use bash: sed -n '1p' './my file.txt' | tail -c +"));
+        assert!(long_out.prompt_text.contains(" | head -c 16384"));
         assert!(long_out.prompt_text.contains("if bash is unavailable"));
         assert!(!long_out.prompt_text.contains("Use offset="));
     }
@@ -856,24 +939,43 @@ mod tests {
         std::fs::create_dir_all(home.join("my docs")).unwrap();
 
         let big = home.join(".agents").join("big.json");
-        let big_line = format!("BIG-PREFIX-{}", "a".repeat(MAX_DISPLAY_BYTES + 200));
+        let big_line = format!(
+            "BIG-PREFIX-{}-BIG-TAIL",
+            "a".repeat(MAX_DISPLAY_BYTES + 200)
+        );
         std::fs::write(&big, &big_line).unwrap();
 
         let spaced = home.join("my docs").join("it's big.json");
-        let spaced_line = format!("SPACED-PREFIX-{}", "b".repeat(MAX_DISPLAY_BYTES + 200));
+        let spaced_line = format!(
+            "SPACED-PREFIX-{}-SPACED-TAIL",
+            "b".repeat(MAX_DISPLAY_BYTES + 200)
+        );
         std::fs::write(&spaced, &spaced_line).unwrap();
 
         let near = home.join(".agents").join("near.json");
-        let near_line = format!("NEAR-PREFIX-{}", "c".repeat(MAX_DISPLAY_BYTES - 24));
+        let near_line = format!(
+            "NEAR-PREFIX-{}-NEAR-TAIL",
+            "c".repeat(MAX_DISPLAY_BYTES - 24)
+        );
         std::fs::write(&near, format!("{near_line}\nsecond-line\n")).unwrap();
 
         let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
             .with_home_dir(Some(home.clone()));
 
-        for (raw_arg, abs_file, expected_prefix) in [
-            ("$HOME/.agents/big.json", &big, "1|BIG-PREFIX-"),
-            ("~/my docs/it's big.json", &spaced, "1|SPACED-PREFIX-"),
-            ("$HOME/.agents/near.json", &near, "1|NEAR-PREFIX-"),
+        for (raw_arg, abs_file, expected_prefix, expected_tail) in [
+            ("$HOME/.agents/big.json", &big, "1|BIG-PREFIX-", "-BIG-TAIL"),
+            (
+                "~/my docs/it's big.json",
+                &spaced,
+                "1|SPACED-PREFIX-",
+                "-SPACED-TAIL",
+            ),
+            (
+                "$HOME/.agents/near.json",
+                &near,
+                "1|NEAR-PREFIX-",
+                "-NEAR-TAIL",
+            ),
         ] {
             let out = ReadFileTool
                 .run(
@@ -905,31 +1007,38 @@ mod tests {
                 "expected expanded absolute path: {resolved_abs}"
             );
             let expected_quoted = shell_quote_path(&resolved_abs);
-            let expected_cmd =
-                format!("sed -n '1p' {expected_quoted} | head -c {MAX_DISPLAY_BYTES}");
+            let expected_prefix_cmd = format!("sed -n '1p' {expected_quoted} | tail -c +");
+            let bash_start = out
+                .prompt_text
+                .find("Use bash: ")
+                .unwrap_or_else(|| panic!("missing bash hint in {}", out.prompt_text))
+                + "Use bash: ".len();
+            let bash_end = out.prompt_text[bash_start..]
+                .find(" (if bash is unavailable")
+                .map(|off| bash_start + off)
+                .unwrap_or_else(|| panic!("missing bash hint suffix in {}", out.prompt_text));
+            let actual_cmd = &out.prompt_text[bash_start..bash_end];
             assert!(
-                out.prompt_text
-                    .contains(&format!("Use bash: {expected_cmd}")),
-                "raw={raw_arg}\nexpected={expected_cmd}\nactual={}",
-                out.prompt_text
+                actual_cmd.starts_with(&expected_prefix_cmd)
+                    && actual_cmd.ends_with(&format!(" | head -c {MAX_DISPLAY_BYTES}")),
+                "raw={raw_arg}\nexpected prefix={expected_prefix_cmd}\nactual={actual_cmd}"
             );
 
             #[cfg(unix)]
             {
                 let cmd_out = std::process::Command::new("sh")
                     .arg("-c")
-                    .arg(&expected_cmd)
+                    .arg(actual_cmd)
                     .current_dir(&cwd)
                     .output()
                     .unwrap();
                 assert!(
                     cmd_out.status.success(),
-                    "{expected_cmd}: {}",
+                    "{actual_cmd}: {}",
                     String::from_utf8_lossy(&cmd_out.stderr)
                 );
                 let stdout = String::from_utf8_lossy(&cmd_out.stdout);
-                let raw_prefix = expected_prefix.strip_prefix("1|").unwrap();
-                assert!(stdout.starts_with(raw_prefix), "{stdout}");
+                assert!(stdout.contains(expected_tail), "stdout={stdout}");
             }
         }
     }
@@ -2204,5 +2313,149 @@ mod tests {
             .await;
         assert!(!denied.ok);
         assert_eq!(denied.summary, "secret.txt (permission denied)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leading_dash_filename_uses_dot_slash_prefix_and_reads_continuation_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_name = "-e1p;e touch pwned";
+        let prefix = "HEAD_PART-";
+        let tail = "-CONTINUATION_MARKER";
+        let full_line = format!("{prefix}{}{tail}", "x".repeat(MAX_DISPLAY_BYTES + 200));
+        std::fs::write(dir.path().join(file_name), &full_line).unwrap();
+
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let out = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: file_name.into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(out.ok, "{}", out.prompt_text);
+        let bash_start = out.prompt_text.find("Use bash: ").unwrap() + "Use bash: ".len();
+        let bash_end = bash_start
+            + out.prompt_text[bash_start..]
+                .find(" (if bash is unavailable")
+                .unwrap();
+        let cmd = &out.prompt_text[bash_start..bash_end];
+        assert!(
+            cmd.contains("'./-e1p;e touch pwned'"),
+            "missing ./ prefix in sed command: {cmd}"
+        );
+        assert!(cmd.contains("| tail -c +"), "{cmd}");
+
+        let cmd_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            cmd_out.status.success(),
+            "{cmd}: {}",
+            String::from_utf8_lossy(&cmd_out.stderr)
+        );
+        assert!(
+            !dir.path().join("pwned").exists(),
+            "sed must not interpret filename as script option"
+        );
+        let stdout = String::from_utf8_lossy(&cmd_out.stdout);
+        assert!(
+            stdout.starts_with("xxx"),
+            "expected continuation slice, got: {stdout}"
+        );
+        assert!(stdout.contains(tail), "stdout={stdout}");
+    }
+
+    #[tokio::test]
+    async fn non_local_backend_omits_local_sed_command_on_truncated_line() {
+        struct RemoteLongLineBackend(String);
+
+        #[async_trait::async_trait]
+        impl crate::FileBackend for RemoteLongLineBackend {
+            fn authority(&self) -> String {
+                "remote-host".to_string()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: crate::FileIntent,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::PathIdentity> {
+                Ok(crate::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn list_dir(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<crate::DirectoryEntry>> {
+                Err(crate::BackendError::unsupported("list"))
+            }
+            async fn read_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::TextSnapshot> {
+                Ok(crate::TextSnapshot::Present {
+                    text: self.0.clone(),
+                    revision: crate::TextRevision { token: "r1".into() },
+                })
+            }
+            async fn write_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &str,
+                _: crate::WritePrecondition,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::WriteReceipt> {
+                Err(crate::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<u8>> {
+                Err(crate::BackendError::unsupported("bin"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let long_line = format!("1-{}", "a".repeat(MAX_DISPLAY_BYTES + 500));
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()).with_files(
+            std::sync::Arc::new(RemoteLongLineBackend(format!("{long_line}\nsecond"))),
+        );
+        let out = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "remote.log".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(out.ok, "{}", out.prompt_text);
+        assert!(!out.prompt_text.contains("sed -n"), "{}", out.prompt_text);
+        assert!(
+            out.prompt_text.contains("non-local file backend"),
+            "{}",
+            out.prompt_text
+        );
+        assert!(
+            out.prompt_text
+                .contains("Use offset=2 for remaining lines."),
+            "{}",
+            out.prompt_text
+        );
     }
 }

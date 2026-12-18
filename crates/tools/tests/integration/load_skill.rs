@@ -935,3 +935,40 @@ async fn user_home_skill_redacts_all_outlets_and_supports_home_read_file() {
     );
     assert!(fail.prompt_text.contains("$HOME/"), "{}", fail.prompt_text);
 }
+
+#[tokio::test]
+async fn load_skill_oversized_name_skips_fuzzy_distance_without_stalling() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_skill(tmp.path(), "lint", "LINT-BODY");
+    let catalog = Arc::new(catalog_at(tmp.path(), SkillsConfig::default()));
+    let mut bridge = ToolBridge::new();
+    bridge.register_skill_loader(Arc::clone(&catalog));
+    let ctx = ToolContext::new(tmp.path().to_path_buf(), CancellationToken::new());
+
+    let huge_name = "a-".repeat(50_000);
+    let started = std::time::Instant::now();
+    let res = bridge
+        .call(
+            ctx,
+            "load_skill",
+            serde_json::json!({"name": huge_name}),
+            "c-huge",
+        )
+        .await;
+    assert!(!res.ok);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "load_skill took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !res.prompt_text.contains("Closest matches:"),
+        "{}",
+        res.prompt_text
+    );
+    assert!(
+        res.prompt_text.contains("1 skill available"),
+        "{}",
+        res.prompt_text
+    );
+}

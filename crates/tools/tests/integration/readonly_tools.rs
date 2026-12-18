@@ -432,15 +432,15 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
     );
 
     let mut many = String::new();
-    for i in 0..2100 {
-        many.push_str(&format!("hit-{i}\n"));
+    for _ in 0..2100 {
+        many.push_str("h\n");
     }
     fs::write(dir.path().join("many.rs"), many).unwrap();
     let capped = GrepTool
         .run(
             &ctx_at(&dir),
             GrepArgs {
-                pattern: "hit-".into(),
+                pattern: "^h$".into(),
                 path: Some("many.rs".into()),
                 head_limit: Some(5000),
                 ..Default::default()
@@ -449,6 +449,11 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
         .await;
     require_rg(&capped);
     assert!(capped.ok, "{}", capped.prompt_text);
+    assert!(
+        capped.prompt_text.len() <= tools::MAX_DISPLAY_BYTES,
+        "{}",
+        capped.prompt_text.len()
+    );
     assert!(
         capped.prompt_text.contains("at least") || capped.summary.contains("truncated"),
         "{}",
@@ -475,6 +480,37 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
         match_lines <= 2000,
         "head_limit cap 2000 matches, got {match_lines}: {}",
         capped.prompt_text.lines().count()
+    );
+
+    let mut byte_heavy = String::new();
+    for i in 0..400 {
+        byte_heavy.push_str(&format!("hit-{i} {}\n", "y".repeat(80)));
+    }
+    fs::write(dir.path().join("byte_heavy.rs"), byte_heavy).unwrap();
+    let byte_capped = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "hit-".into(),
+                path: Some("byte_heavy.rs".into()),
+                head_limit: Some(400),
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&byte_capped);
+    assert!(byte_capped.ok, "{}", byte_capped.prompt_text);
+    assert!(
+        byte_capped.prompt_text.len() <= tools::MAX_DISPLAY_BYTES,
+        "{}",
+        byte_capped.prompt_text.len()
+    );
+    assert!(
+        byte_capped
+            .prompt_text
+            .contains("Output truncated at 16KB limit"),
+        "{}",
+        byte_capped.prompt_text
     );
 
     fs::write(
