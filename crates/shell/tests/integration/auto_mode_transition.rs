@@ -633,18 +633,14 @@ async fn policy_precedence_deny_ask_allow_default_and_forced_ask_beats_remembere
                 tool_call(
                     "deny-1",
                     "write_file",
-                    r#"{"path":"blocked.txt","content":"x"}"#,
+                    r#"{"file_path":"blocked.txt","content":"x"}"#,
                 ),
                 tool_call(
                     "ask-write-1",
                     "write_file",
-                    r#"{"path":"ask_write.txt","content":"ok"}"#,
+                    r#"{"file_path":"ask_write.txt","content":"ok"}"#,
                 ),
-                tool_call(
-                    "ask-read-1",
-                    "read_file",
-                    r#"{"target_file":"ask_read.txt"}"#,
-                ),
+                tool_call("ask-read-1", "read_file", r#"{"file_path":"ask_read.txt"}"#),
                 tool_call("allow-bash-1", "bash", r#"{"command":"echo allowed"}"#),
             ],
             &ctx,
@@ -784,9 +780,9 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
             tool_call(
                 "w-new",
                 "write_file",
-                r#"{"path":"src/new.rs","content":"fn created() {}\n"}"#,
+                r#"{"file_path":"src/new.rs","content":"fn created() {}\n"}"#,
             ),
-            tool_call("r-1", "read_file", r#"{"target_file":"src/existing.rs"}"#),
+            tool_call("r-1", "read_file", r#"{"file_path":"src/existing.rs"}"#),
             tool_call(
                 "todo-1",
                 "todo_write",
@@ -841,7 +837,7 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
             tool_call(
                 "p1",
                 "write_file",
-                r#"{"path":".tandrio/config.toml","content":"x=1"}"#,
+                r#"{"file_path":".tandrio/config.toml","content":"x=1"}"#,
             ),
         ),
         (
@@ -849,7 +845,7 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
             tool_call(
                 "p2",
                 "write_file",
-                r#"{"path":".agents/skills/x/SKILL.md","content":"x"}"#,
+                r#"{"file_path":".agents/skills/x/SKILL.md","content":"x"}"#,
             ),
         ),
         (
@@ -858,7 +854,7 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
                 "p3",
                 "write_file",
                 &serde_json::json!({
-                    "path": repo.join(".git/hooks/x"),
+                    "file_path": repo.join(".git/hooks/x"),
                     "content": "echo pwn"
                 })
                 .to_string(),
@@ -870,7 +866,7 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
                 "ext1",
                 "write_file",
                 &serde_json::json!({
-                    "path": extra_root.join("outside.txt"),
+                    "file_path": extra_root.join("outside.txt"),
                     "content": "ext"
                 })
                 .to_string(),
@@ -948,7 +944,7 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
         vec![tool_call(
             "rw1",
             "write_file",
-            r#"{"path":"src/new.rs","content":"fn remote_new() {}\n"}"#,
+            r#"{"file_path":"src/new.rs","content":"fn remote_new() {}\n"}"#,
         )],
         &remote_ctx,
         &CancellationToken::new(),
@@ -983,11 +979,11 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
         });
     let remote_overwrite = execute_tool_calls(
         vec![
-            tool_call("rr1", "read_file", r#"{"target_file":"src/existing.rs"}"#),
+            tool_call("rr1", "read_file", r#"{"file_path":"src/existing.rs"}"#),
             tool_call(
                 "rw2",
                 "write_file",
-                r#"{"path":"src/existing.rs","content":"fn r_new() {}\n"}"#,
+                r#"{"file_path":"src/existing.rs","content":"fn r_new() {}\n"}"#,
             ),
         ],
         &remote_ctx,
@@ -1007,7 +1003,7 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
         vec![tool_call(
             "rw-prot",
             "write_file",
-            r#"{"path":".git/hooks/pre-commit","content":"bad"}"#,
+            r#"{"file_path":".git/hooks/pre-commit","content":"bad"}"#,
         )],
         &remote_ctx,
         &CancellationToken::new(),
@@ -1145,18 +1141,18 @@ async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
         tool_call(
             "esc-tandrio",
             "write_file",
-            r#"{"path":".tandrio/config.toml","content":"x=1"}"#,
+            r#"{"file_path":".tandrio/config.toml","content":"x=1"}"#,
         ),
         tool_call(
             "esc-git",
             "write_file",
-            r#"{"path":".git/hooks/pre-commit","content":"x"}"#,
+            r#"{"file_path":".git/hooks/pre-commit","content":"x"}"#,
         ),
         tool_call(
             "esc-outside",
             "write_file",
             &serde_json::json!({
-                "path": extra_root.join("note.txt"),
+                "file_path": extra_root.join("note.txt"),
                 "content": "x"
             })
             .to_string(),
@@ -1213,7 +1209,7 @@ async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
     let remote_edit = tool_call(
         "remote-edit-1",
         "write_file",
-        r#"{"path":"src/lib.rs","content":"pub fn ok() {}"}"#,
+        r#"{"file_path":"src/lib.rs","content":"pub fn ok() {}"}"#,
     );
     assert!(
         !call_is_automatic_for_test(&remote_edit, &remote_ctx, &remote_snap).unwrap(),
@@ -1548,16 +1544,16 @@ async fn reordered_auto_edit_recheck_refuses_when_auto_approve_disabled() {
         .await;
 
     let calls = vec![
-        tool_call("c0-read", "read_file", r#"{"target_file":"src/a"}"#),
+        tool_call("c0-read", "read_file", r#"{"file_path":"src/a"}"#),
         tool_call(
             "c1-edit-a",
             "write_file",
-            r#"{"path":"src/a","content":"new-a"}"#,
+            r#"{"file_path":"src/a","content":"new-a"}"#,
         ),
         tool_call(
             "c2-other",
             "write_file",
-            r#"{"path":"other","content":"new-other"}"#,
+            r#"{"file_path":"other","content":"new-other"}"#,
         ),
     ];
 

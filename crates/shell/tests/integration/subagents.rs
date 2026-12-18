@@ -3510,7 +3510,7 @@ async fn child_file_read_waits_for_publication_and_cannot_run_after_cancel() {
                 vec![ToolCall {
                     id: "child-early-read".into(),
                     name: "read_file".into(),
-                    arguments: serde_json::json!({"target_file":"child-read.txt"}).to_string(),
+                    arguments: serde_json::json!({"file_path":"child-read.txt"}).to_string(),
                 }],
             ),
         }]);

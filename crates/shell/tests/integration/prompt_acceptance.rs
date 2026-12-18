@@ -869,8 +869,29 @@ async fn prompt_v1_request_surface() {
 
         let root_reqs = root_probe.captured_requests();
         assert!(!root_reqs.is_empty());
+        // Count the rendered prompt and tool schemas together. The same policy
+        // appears in both, and an 8K session must be able to start without compacting.
+        let estimate = sampler::estimate_request_token_budget(&root_reqs[0]);
+        let tokens = estimate
+            .input_tokens()
+            .max(estimate.conservative_input_tokens());
+        assert!(
+            tokens * 100 < 8192 * u64::from(sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT),
+            "initial prompt and tools already trigger auto-compaction at 8K ({tokens} tokens)"
+        );
         let root_extract = extract_request_surface(&root_reqs[0]);
         assert_eq!(root_extract.user_tasks, vec!["root task interactive"]);
+        let policy = tools::SpawnAgentTool::DELEGATION_POLICY.trim_end();
+        assert!(root_extract.system.contains(policy));
+        let spawn = root_reqs[0]
+            .tools
+            .iter()
+            .find(|tool| tool.name == "spawn_agent")
+            .unwrap();
+        assert!(spawn.description.contains(policy));
+        assert!(!root_extract.system.contains("a-model"));
+        assert!(spawn.parameters["properties"].get("model").is_none());
+        assert!(!root_extract.system.contains("- Available models:"));
 
         let (none_reqs, all_reqs) = {
             let captured_children = child_probes.lock().unwrap();

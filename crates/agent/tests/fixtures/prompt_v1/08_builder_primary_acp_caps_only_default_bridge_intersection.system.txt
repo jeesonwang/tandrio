@@ -39,7 +39,8 @@ When working in a git repository (which may have uncommitted changes):
 
 - ACP host mode: the host client relays approvals, file operations, and user interactions.
 - Explore with `read_file`. Prefer them over `cat` / `head` / `tail` / `ls` / `find` / `grep` in shell commands.
-- Before overwriting an existing file with `write_file`, review its entire current contents with `read_file` in an earlier response.
+- Before overwriting existing text with `write_file`, you need a visible `read_file` result, valid file attachment or confirmed `write_file`. A partial read counts. The normalized file hash must still match. Re-read after changes.
+- If a long line is truncated, use `bash` to inspect a slice only when permitted. Search results and shell output do not count as prior reads.
 - Use `bash` only when a real shell is required (foreground only). Never use shell output (`echo`, `printf`) to talk to the user; reply directly.
 - When a specialized tool exists for an action, use it instead of shell.
 

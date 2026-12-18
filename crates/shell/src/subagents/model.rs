@@ -1,0 +1,151 @@
+//! Resolve model grades and explicit user requests before approval or child creation.
+use super::model_directives::Choice;
+use agent::AgentRole;
+use tools::{ForkTurns, SubagentError};
+
+use crate::{RouteSnapshot, SmallModelRoute};
+
+/// Only catalog identifiers are retained. Neither prompt text nor endpoint credentials
+/// are copied into the per-call capture or the persisted fork surface.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpawnModels {
+    small: Option<String>,
+    requested: Option<Choice>,
+}
+
+pub(crate) struct SpawnSelection<'a> {
+    pub fork_turns: ForkTurns,
+    pub model: Option<&'a str>,
+}
+
+pub(super) fn fixed_role_model(role: &AgentRole) -> Option<&str> {
+    role.default_model.as_deref().map(str::trim).filter(|name| {
+        !matches!(*name, "" | "@default" | "@small") && !name.eq_ignore_ascii_case("inherit")
+    })
+}
+
+pub(super) fn route_token(route: &RouteSnapshot) -> String {
+    if route.route_name.is_empty() {
+        route.model_id.clone()
+    } else {
+        format!("{}/{}", route.route_name, route.model_id)
+    }
+}
+
+pub(super) fn resolve_route<'a>(
+    routes: &'a [RouteSnapshot],
+    token: &str,
+) -> Result<&'a RouteSnapshot, protocol::ModelTokenError> {
+    protocol::resolve_model_identity(
+        token,
+        routes.iter().map(|r| r.route_name.as_str()),
+        routes
+            .iter()
+            .map(|r| (r.route_name.as_str(), r.model_id.as_str(), r)),
+    )
+}
+
+impl SpawnModels {
+    pub(crate) fn configured(small: &SmallModelRoute) -> Self {
+        Self {
+            small: match small {
+                SmallModelRoute::Available(route) => Some(route_token(route)),
+                _ => None,
+            },
+            requested: None,
+        }
+    }
+
+    pub(crate) fn for_session(ctx: &crate::TurnCtx) -> Self {
+        if ctx.bridge.agent_control().is_none() {
+            return Self::default();
+        }
+        let small = ctx.aux_model.small_model();
+        if let SmallModelRoute::Available(route) = &small {
+            if ctx.aux_model.is_provider_disabled(&route.route_name)
+                || !ctx
+                    .sampler
+                    .allows_child_model(&route.route_name, &route.model_id)
+            {
+                return Self::default();
+            }
+        }
+        Self::configured(&small)
+    }
+
+    pub(crate) fn has_grades(&self) -> bool {
+        self.small.is_some()
+    }
+
+    pub(crate) fn with_request(&self, requested: Option<Choice>) -> Self {
+        Self {
+            small: self.small.clone(),
+            requested,
+        }
+    }
+
+    pub(crate) fn select<'a>(
+        &'a self,
+        role: &AgentRole,
+        fork: Option<ForkTurns>,
+        grade: Option<&str>,
+    ) -> Result<SpawnSelection<'a>, SubagentError> {
+        let role_model = role.default_model.as_deref().map(str::trim);
+        let fixed = fixed_role_model(role).is_some();
+        let requested = if fixed {
+            None
+        } else {
+            self.requested
+                .as_ref()
+                .map(|choice| {
+                    choice
+                        .as_deref()
+                        .map_err(|reason| SubagentError::InvalidArguments((*reason).into()))
+                })
+                .transpose()?
+        };
+        let fork_turns = fork.or(role.fork_turns).unwrap_or_else(|| {
+            if requested.is_some() || fixed || role_model == Some("@small") {
+                ForkTurns::None
+            } else {
+                ForkTurns::All
+            }
+        });
+        if fork_turns == ForkTurns::All {
+            if grade.is_some() || requested.is_some() {
+                return Err(SubagentError::InvalidArguments(
+                    "model cannot be passed when fork_turns is 'all'. Use fork_turns='none'."
+                        .into(),
+                ));
+            }
+            return Ok(SpawnSelection {
+                fork_turns,
+                model: None,
+            });
+        }
+        let caller_choice = match grade {
+            Some(_) if self.small.is_none() => {
+                return Err(SubagentError::InvalidArguments(
+                    "No model grades configured. Omit model.".into(),
+                ))
+            }
+            Some("small") => self.small.as_deref(),
+            Some("default") | None => None,
+            Some(_) => {
+                return Err(SubagentError::InvalidArguments(
+                    "unknown model grade. Use 'small', 'default', or omit model.".into(),
+                ))
+            }
+        };
+        // A pinned role is resolved by the route resolver. A caller-supplied grade
+        // only applies to roles without their own binding.
+        let model = match role_model {
+            _ if fixed => None,
+            _ if requested.is_some() => requested,
+            Some("@small") => self.small.as_deref(),
+            Some("@default") => None,
+            _ => caller_choice,
+        };
+        Ok(SpawnSelection { fork_turns, model })
+    }
+}

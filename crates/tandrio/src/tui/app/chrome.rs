@@ -462,6 +462,20 @@ impl TuiView {
                     ActionHints::new(full, compact)
                 }
             }
+        } else if let Some(state) = &self.question {
+            if state.is_editing_other() {
+                ActionHints::new("Enter confirm · Esc back", "Esc back")
+            } else if state.is_multi_select() {
+                ActionHints::new(
+                    "↑/↓ move · Space toggle · Enter submit · Esc cancel",
+                    "Space toggle · Enter · Esc",
+                )
+            } else {
+                ActionHints::new(
+                    "↑/↓ select · 1-5 pick · Enter choose · Esc cancel",
+                    "Enter choose · Esc",
+                )
+            }
         } else if self.overlays.delete.is_some() {
             ActionHints::new(
                 "↑/↓ select · Enter choose · y delete · n/Esc cancel",

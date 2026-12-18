@@ -649,7 +649,7 @@ async fn headless_unconfirmed_grandchild_cleanup_prints_path_to_stderr_and_exits
             completed_calls(vec![(
                 "c-recovery-list",
                 "list_dir",
-                serde_json::json!({ "target_directory": "." }),
+                serde_json::json!({ "file_path": "." }),
             )]),
             completed("RECOVERY_FINAL_TEXT"),
         ],

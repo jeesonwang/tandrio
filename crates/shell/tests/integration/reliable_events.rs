@@ -346,8 +346,8 @@ async fn reliable_events_preserve_identity_and_stop() {
                     response: ConversationResponse::assistant(
                         "",
                         vec![
-                            tool_call("prov-same", "read_file", r#"{"target_file":"README"}"#),
-                            tool_call("prov-same", "read_file", r#"{"target_file":"OTHER"}"#),
+                            tool_call("prov-same", "read_file", r#"{"file_path":"README"}"#),
+                            tool_call("prov-same", "read_file", r#"{"file_path":"OTHER"}"#),
                         ],
                     ),
                 },
@@ -357,7 +357,7 @@ async fn reliable_events_preserve_identity_and_stop() {
         completed_with_calls(vec![tool_call(
             "prov-same",
             "read_file",
-            r#"{"target_file":"README"}"#,
+            r#"{"file_path":"README"}"#,
         )]),
         completed_text("done-b"),
         oversize,

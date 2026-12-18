@@ -13,6 +13,7 @@ mod headless;
 mod input;
 mod permission_headless;
 mod permission_ui;
+mod question_ui;
 mod session_ui;
 #[cfg(test)]
 mod session_ui_tests;
@@ -72,6 +73,7 @@ pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, Slash
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
+pub use question_ui::{InteractiveQuestion, QuestionAsk};
 pub use session_ui::{
     handle_clear, handle_exit, run_session_loop, run_session_ui_with_input,
     run_session_ui_with_input_options, run_session_ui_with_options, ComposerDraft, InputEvent,

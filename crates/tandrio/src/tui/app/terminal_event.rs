@@ -184,6 +184,12 @@ impl TuiView {
             let norm = repeat_key_id(key.code);
             match key.kind {
                 KeyEventKind::Release => {
+                    if self
+                        .last_question_shortcut
+                        .is_some_and(|(code, _)| code == norm)
+                    {
+                        self.last_question_shortcut = None;
+                    }
                     self.suppressed_permission_repeats.remove(&norm);
                     return None;
                 }
@@ -209,6 +215,22 @@ impl TuiView {
         if self.permission.is_none() && self.stale_confirmation_input(&event, captured_at) {
             self.dirty = true;
             return None;
+        }
+        if let Some(question) = self.question.as_mut().filter(|_| self.permission.is_none()) {
+            match &event {
+                Event::Resize(..) => question.note_frame(false),
+                Event::Key(key) if ctrl_char(key, 'c') => {}
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Repeat && !question.is_editing_other() =>
+                {
+                    return None
+                }
+                Event::Key(_) | Event::Paste(_) if !question.accepts_input(captured_at) => {
+                    self.dirty = true;
+                    return None;
+                }
+                _ => {}
+            }
         }
         if self.permission.is_none()
             && self
@@ -316,12 +338,13 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
-                if self.dismiss_completion() {
+                if self.question.is_none() && self.dismiss_completion() {
                     return None;
                 }
                 // Dismiss informational overlays before interrupting a running turn.
                 // Permission, delete and rewind have their own runtime cancellation paths.
                 if self.permission.is_none()
+                    && self.question.is_none()
                     && self.overlays.delete.is_none()
                     && self.overlays.rewind.is_none()
                     && self.modal_card_open()
@@ -332,7 +355,7 @@ impl TuiView {
                     self.sync_queue_card_slot();
                     return None;
                 }
-                if !self.subagent_view_stack.is_empty() {
+                if !self.subagent_view_stack.is_empty() && self.question.is_none() {
                     self.cancel_esc_arm();
                     if self.permission.is_none() {
                         if self.overlays.delete.is_some() {
@@ -394,6 +417,7 @@ impl TuiView {
             }
             Event::Key(key) if ctrl_char(&key, '.') => {
                 if self.permission.is_some()
+                    || self.question.is_some()
                     || self.overlays.delete.is_some()
                     || self.overlays.rewind.is_some()
                 {
@@ -437,6 +461,16 @@ impl TuiView {
             }
             event @ Event::Paste(_) if self.permission.is_some() => {
                 self.edit_behind_permission(&event);
+                None
+            }
+            Event::Paste(text) if self.question.is_some() => {
+                self.cancel_esc_arm();
+                if let Some(state) = self.question.as_mut() {
+                    if state.is_editing_other() {
+                        let normalized = normalize_single_line_paste(&text);
+                        state.paste_other(&normalized);
+                    }
+                }
                 None
             }
             Event::Paste(_) if self.modal_input_hidden() => None,

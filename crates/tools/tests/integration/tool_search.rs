@@ -676,7 +676,7 @@ async fn resolve_deferred_tool_call_enforces_review_and_fingerprint_currency() {
     let active_err = resolve_deferred_tool_call(
         &bridge.snapshot(),
         bridge.reviewed_declarations(),
-        &json!({"name": "read_file", "arguments": {"target_file": "a"}}),
+        &json!({"name": "read_file", "arguments": {"file_path": "a"}}),
     )
     .err()
     .expect("active tool cannot go through tool_call");

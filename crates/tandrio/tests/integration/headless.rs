@@ -293,7 +293,7 @@ async fn default_cancels_write_and_bash_without_yes() {
                     tool_call(
                         "c1",
                         "write_file",
-                        r#"{"path":"created.txt","content":"secret"}"#,
+                        r#"{"file_path":"created.txt","content":"secret"}"#,
                     ),
                     tool_call("c2", "bash", r#"{"command":"touch created.txt"}"#),
                 ],
@@ -325,7 +325,7 @@ async fn default_allows_readonly_without_yes() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c1", "list_dir", r#"{"target_directory":"."}"#)],
+                vec![tool_call("c1", "list_dir", r#"{"file_path":"."}"#)],
             ),
             completed_text("listed"),
         ],

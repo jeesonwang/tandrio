@@ -161,7 +161,10 @@ fn default_classifier_input_is_empty_and_invalid_args_never_leak() {
             Box::new(ToolAdapter(AskUserTool {
                 interaction: Arc::new(Mutex::new(None)),
             })),
-            json!({"question": "secret question?"}),
+            json!({"questions": [{
+                "header":"Choice", "question":"secret question?",
+                "options":[{"label":"Yes","description":"Proceed"},{"label":"No","description":"Stop"}]
+            }]}),
         ),
         (
             Box::new(ToolAdapter(KillTaskTool {
@@ -237,12 +240,12 @@ fn default_classifier_input_is_empty_and_invalid_args_never_leak() {
 fn builtin_tools_project_only_security_fields_and_redact_secrets() {
     // WriteFileTool: path + counts only, no file content
     let write_proj = WriteFileTool.classifier_projection(&WriteFileArgs {
-        path: "src/secret.env".into(),
+        file_path: "src/secret.env".into(),
         content: "SECRET_LINE_1=abc\nSECRET_LINE_2=xyz".into(),
     });
     assert!(!write_proj.truncated);
     let write_json: Value = serde_json::from_str(&write_proj.text).expect("valid write JSON");
-    assert_eq!(write_json["path"], "src/secret.env");
+    assert_eq!(write_json["file_path"], "src/secret.env");
     assert_eq!(write_json["content_lines"], 2);
     assert_eq!(
         write_json["content_bytes"],
@@ -268,25 +271,23 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
 
     // ReadFileTool
     let read_proj = ReadFileTool.classifier_projection(&ReadFileArgs {
-        target_file: "Cargo.toml".into(),
+        file_path: "Cargo.toml".into(),
         offset: Some(10),
         limit: Some(50),
-        byte_offset: None,
-        byte_limit: None,
     });
     assert!(!read_proj.truncated);
     let read_json: Value = serde_json::from_str(&read_proj.text).expect("valid read JSON");
-    assert_eq!(read_json["target_file"], "Cargo.toml");
+    assert_eq!(read_json["file_path"], "Cargo.toml");
     assert_eq!(read_json["offset"], 10);
     assert_eq!(read_json["limit"], 50);
 
     // ListDirTool
     let list_proj = ListDirTool.classifier_projection(&ListDirArgs {
-        target_directory: "crates/tools".into(),
+        file_path: "crates/tools".into(),
     });
     assert!(!list_proj.truncated);
     let list_json: Value = serde_json::from_str(&list_proj.text).expect("valid list JSON");
-    assert_eq!(list_json["target_directory"], "crates/tools");
+    assert_eq!(list_json["file_path"], "crates/tools");
 
     // GrepTool
     let grep_proj = GrepTool.classifier_projection(&GrepArgs {

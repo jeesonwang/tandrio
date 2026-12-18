@@ -163,12 +163,12 @@ async fn cold_resume_first_batch_keeps_early_read() {
     for persisted in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("session.jsonl");
-        let read = |id, name| call(id, "read_file", serde_json::json!({"target_file":name}));
+        let read = |id, name| call(id, "read_file", serde_json::json!({"file_path":name}));
         let write = |id, path| {
             call(
                 id,
                 "write_file",
-                serde_json::json!({"path":path,"content":"updated"}),
+                serde_json::json!({"file_path":path,"content":"updated"}),
             )
         };
         for name in ["unchanged", "changed", "early", "mentioned"] {
@@ -357,7 +357,7 @@ async fn cold_resume_skips_non_regular_target(
 }
 
 #[tokio::test]
-async fn cold_resume_does_not_revive_full_read_across_truncated_version() {
+async fn cold_resume_keeps_the_version_from_the_latest_truncated_read() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     let target = cwd.join("target");
@@ -376,8 +376,6 @@ async fn cold_resume_does_not_revive_full_read_across_truncated_version() {
             response(vec![]),
             response(vec![read_file("truncated", "target")]),
             response(vec![]),
-            response(vec![read_page("partial", "target", 1, 1)]),
-            response(vec![]),
             response(vec![write_file("live-overwrite", "target", "wrong")]),
             response(vec![]),
         ],
@@ -387,13 +385,12 @@ async fn cold_resume_does_not_revive_full_read_across_truncated_version() {
     std::fs::write(&target, &second_version).unwrap();
     prompt(&first, "v2", "read the second version").await;
     let truncated = assert_tool(&chat, "truncated", Succeeded, "truncated").await;
-    let display = truncated.display.unwrap();
-    assert_eq!(display["file_read_evidence"]["truncated_for_context"], true);
-    assert_eq!(display["data"]["truncated"], false);
+    assert!(truncated.content.starts_with("1|b"));
+    assert_eq!(truncated.display.unwrap()["data"]["truncated"], false);
     std::fs::write(&target, first_version).unwrap();
-    prompt(&first, "v1-again", "read just the first line").await;
     prompt(&first, "live", "attempt to overwrite").await;
-    assert_tool(&chat, "live-overwrite", Failed, "Missing").await;
+    assert_tool(&chat, "live-overwrite", Failed, "changed since").await;
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), first_version);
     first.shutdown().await.unwrap();
     chat.shutdown_history().await.unwrap();
 
@@ -407,7 +404,7 @@ async fn cold_resume_does_not_revive_full_read_across_truncated_version() {
         ],
     );
     prompt(&resumed, "resume", "try overwriting after resuming").await;
-    assert_tool(&chat, "after-resume", Failed, "read_file").await;
+    assert_tool(&chat, "after-resume", Failed, "changed since").await;
     assert_eq!(std::fs::read_to_string(&target).unwrap(), first_version);
 }
 
@@ -427,7 +424,7 @@ async fn resume_does_not_promote_default_page_after_truncate() {
             response(vec![call(
                 "read",
                 "read_file",
-                serde_json::json!({"target_file":"paged"}),
+                serde_json::json!({"file_path":"paged"}),
             )]),
             response(vec![]),
         ],
@@ -470,7 +467,7 @@ async fn resume_does_not_promote_default_page_after_truncate() {
                 response(vec![call(
                     "write",
                     "write_file",
-                    serde_json::json!({"path":"paged","content":"wrong"}),
+                    serde_json::json!({"file_path":"paged","content":"wrong"}),
                 )]),
                 response(vec![]),
             ],
@@ -485,12 +482,12 @@ async fn resume_does_not_promote_default_page_after_truncate() {
 async fn refusal_removes_read_proof_from_both_refusal_forms() {
     for terminal_response in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let read = |name| call(name, "read_file", serde_json::json!({"target_file":name}));
+        let read = |name| call(name, "read_file", serde_json::json!({"file_path":name}));
         let write = |name| {
             call(
                 name,
                 "write_file",
-                serde_json::json!({"path":name,"content":"changed"}),
+                serde_json::json!({"file_path":name,"content":"changed"}),
             )
         };
         for name in ["visible", "refused"] {
@@ -567,7 +564,7 @@ async fn binary_candidate_does_not_block_restoration_of_other_files() {
         std::fs::write(dir.path().join(name), "text").unwrap();
     }
     let reads = ["good", "binary"]
-        .map(|name| call(name, "read_file", serde_json::json!({"target_file":name})));
+        .map(|name| call(name, "read_file", serde_json::json!({"file_path":name})));
     let h = scripted_session(
         dir.path(),
         chat.clone(),
@@ -586,7 +583,7 @@ async fn binary_candidate_does_not_block_restoration_of_other_files() {
             response(vec![call(
                 "write",
                 "write_file",
-                serde_json::json!({"path":"good","content":"changed"}),
+                serde_json::json!({"file_path":"good","content":"changed"}),
             )]),
             response(vec![]),
         ],
@@ -617,7 +614,7 @@ async fn legacy_parent_directory_read_does_not_seed_lexical_sibling() {
             response(vec![call(
                 "read",
                 "read_file",
-                serde_json::json!({"target_file":"link/../f"}),
+                serde_json::json!({"file_path":"link/../f"}),
             )]),
             response(vec![]),
         ],
@@ -635,7 +632,7 @@ async fn legacy_parent_directory_read_does_not_seed_lexical_sibling() {
             response(vec![call(
                 "write",
                 "write_file",
-                serde_json::json!({"path":"f","content":"changed"}),
+                serde_json::json!({"file_path":"f","content":"changed"}),
             )]),
             response(vec![]),
         ],
@@ -654,12 +651,12 @@ async fn refused_terminal_tools_execute_without_publishing_hidden_reads() {
         for name in ["hidden", "later"] {
             std::fs::write(dir.path().join(name), "before").unwrap();
         }
-        let read = |id, name| call(id, "read_file", serde_json::json!({"target_file":name}));
+        let read = |id, name| call(id, "read_file", serde_json::json!({"file_path":name}));
         let write = |id, name, body| {
             call(
                 id,
                 "write_file",
-                serde_json::json!({"path":name,"content":body}),
+                serde_json::json!({"file_path":name,"content":body}),
             )
         };
         let first = read("terminal-read", "hidden");
@@ -745,12 +742,12 @@ async fn native_v4_child_binds_new_observations_and_keeps_the_streamed_call_iden
     ] {
         std::fs::write(cwd.join(name), "old").unwrap();
     }
-    let read = |id, path| call(id, "read_file", serde_json::json!({"target_file":path}));
+    let read = |id, path| call(id, "read_file", serde_json::json!({"file_path":path}));
     let write = |id, path, body| {
         call(
             id,
             "write_file",
-            serde_json::json!({"path":path,"content":body}),
+            serde_json::json!({"file_path":path,"content":body}),
         )
     };
     let parent = ChatStateHandle::spawn(cwd.join("p.jsonl"), "sys".into())
@@ -937,7 +934,7 @@ async fn native_stream_mismatch_cannot_replay_a_metadata_free_legacy_write() {
         call(
             "id",
             "write_file",
-            serde_json::json!({"path":"claimed","content":body}),
+            serde_json::json!({"file_path":"claimed","content":body}),
         )
     };
     let h = scripted_session(
@@ -948,11 +945,7 @@ async fn native_stream_mismatch_cannot_replay_a_metadata_free_legacy_write() {
                 SamplingEvent::ToolCallReady {
                     request_id: String::new(),
                     tool_index: 0,
-                    call: call(
-                        "id",
-                        "read_file",
-                        serde_json::json!({"target_file":"actual"}),
-                    ),
+                    call: call("id", "read_file", serde_json::json!({"file_path":"actual"})),
                 },
                 SamplingEvent::Completed {
                     request_id: String::new(),
@@ -1073,14 +1066,14 @@ async fn permissioned_session(
 }
 
 fn read_file(id: &str, path: &str) -> ToolCall {
-    call(id, "read_file", serde_json::json!({"target_file":path}))
+    call(id, "read_file", serde_json::json!({"file_path":path}))
 }
 
 fn read_page(id: &str, path: &str, offset: usize, limit: usize) -> ToolCall {
     call(
         id,
         "read_file",
-        serde_json::json!({"target_file":path,"offset":offset,"limit":limit}),
+        serde_json::json!({"file_path":path,"offset":offset,"limit":limit}),
     )
 }
 
@@ -1088,7 +1081,7 @@ fn write_file(id: &str, path: &str, content: &str) -> ToolCall {
     call(
         id,
         "write_file",
-        serde_json::json!({"path":path,"content":content}),
+        serde_json::json!({"file_path":path,"content":content}),
     )
 }
 
@@ -1183,7 +1176,7 @@ async fn known_missing_edit_file_fails_before_permission() {
 }
 
 #[tokio::test]
-async fn unread_stale_and_partial_overwrites_fail_before_permission() {
+async fn unread_and_changed_files_including_unread_lines_fail_before_permission() {
     for mode in [DefaultMode, AcceptEdits, Bypass] {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -1215,17 +1208,25 @@ async fn unread_stale_and_partial_overwrites_fail_before_permission() {
         .await;
         prompt(&handle, "read", "read two files").await;
         assert_tool(&chat, "baseline", Succeeded, "before").await;
-        assert_tool(&chat, "page", Succeeded, "1|one").await;
+        let page = assert_tool(&chat, "page", Succeeded, "1|one").await;
+        assert_eq!(page.content, "1|one");
         std::fs::write(cwd.join("stale"), "AFTER!").unwrap();
+        std::fs::write(cwd.join("partial"), "one\nTWO\n").unwrap();
         prompt(&handle, "edit", "try the three overwrites").await;
-        assert_tool(&chat, "write-unread", Failed, "read_file").await;
+        assert_tool(
+            &chat,
+            "write-unread",
+            Failed,
+            "Read \"unread\" with read_file before overwriting it. grep and shell output do not count.",
+        )
+        .await;
         assert_tool(&chat, "write-stale", Failed, "changed since").await;
-        assert_tool(&chat, "write-partial", Failed, "Missing").await;
+        assert_tool(&chat, "write-partial", Failed, "changed since").await;
         assert!(permission.requested_tools().is_empty(), "{mode:?}");
         for (path, text) in [
             ("unread", "unread"),
             ("stale", "AFTER!"),
-            ("partial", "one\ntwo\n"),
+            ("partial", "one\nTWO\n"),
         ] {
             assert_eq!(
                 std::fs::read(cwd.join(path)).unwrap(),
@@ -1471,12 +1472,14 @@ async fn native_create_and_chained_edits_survive_touch_and_recover_after_bash() 
 }
 
 #[tokio::test]
-async fn partial_and_full_mentions_and_page_coverage() {
+async fn range_and_full_attachments_and_a_delivered_default_page_allow_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     let notes = cwd.join("notes");
+    let full = cwd.join("full");
     let paged = cwd.join("paged");
     std::fs::write(&notes, "FIRST_ATTACHMENT_LINE\nLAST_ATTACHMENT_LINE\n").unwrap();
+    std::fs::write(&full, "FULL_ATTACHMENT_LINE\n").unwrap();
     let pages = format!("{}LAST_PAGE\n", "line\n".repeat(1000));
     std::fs::write(&paged, &pages).unwrap();
     let (handle, chat, permission, probe) = permissioned_session(
@@ -1485,95 +1488,88 @@ async fn partial_and_full_mentions_and_page_coverage() {
         &[],
         vec![
             response(vec![
-                write_file("partial-attachment", "notes", "wrong"),
+                write_file("partial-attachment", "notes", "replaced via range"),
                 read_file("default-page", "paged"),
                 write_file("default-overwrite", "paged", "wrong"),
             ]),
             response(vec![]),
             response(vec![
-                write_file("full-attachment", "notes", "replaced attachment"),
-                read_page("last-page", "paged", 1001, 1),
-                write_file("pending-last-page", "paged", "wrong"),
+                write_file("full-attachment", "full", "replaced attachment"),
+                write_file("page-overwrite", "paged", "replaced after one page"),
             ]),
-            response(vec![write_file(
-                "all-pages-overwrite",
-                "paged",
-                "replaced all pages",
-            )]),
             response(vec![]),
         ],
     )
     .await;
     prompt(&handle, "partial", "see @notes:1 and the initial page").await;
-    assert_tool(&chat, "partial-attachment", Failed, "Missing").await;
+    assert_tool(&chat, "partial-attachment", Succeeded, "wrote").await;
     let initial = assert_tool(&chat, "default-page", Succeeded, "1000|line").await;
     assert_eq!(initial.content.lines().count(), 1000);
     assert!(!initial.content.contains("LAST_PAGE"));
     assert_tool(&chat, "default-overwrite", Failed, "pending read_file").await;
-    assert_eq!(
-        std::fs::read(&notes).unwrap(),
-        b"FIRST_ATTACHMENT_LINE\nLAST_ATTACHMENT_LINE\n"
-    );
+    assert_eq!(std::fs::read(&notes).unwrap(), b"replaced via range");
     assert_eq!(std::fs::read(&paged).unwrap(), pages.as_bytes());
-    assert!(permission.requested_tools().is_empty());
+    assert_eq!(permission.requested_tools(), ["write_file"]);
     let requests = probe.captured_requests();
     let partial_request = format!("{:?}", requests[0].items);
     assert!(partial_request.contains("FIRST_ATTACHMENT_LINE"));
     assert!(!partial_request.contains("LAST_ATTACHMENT_LINE"));
 
-    prompt(&handle, "full", "see all of @notes and finish paging").await;
+    prompt(&handle, "full", "see @full and overwrite both files").await;
     assert_tool(&chat, "full-attachment", Succeeded, "wrote").await;
-    assert_tool(&chat, "last-page", Succeeded, "1001|LAST_PAGE").await;
-    assert_tool(&chat, "pending-last-page", Failed, "pending read_file").await;
-    assert_tool(&chat, "all-pages-overwrite", Succeeded, "wrote").await;
+    assert_tool(&chat, "page-overwrite", Succeeded, "wrote").await;
     let requests = probe.captured_requests();
-    assert!(format!("{:?}", requests[2].items).contains("LAST_ATTACHMENT_LINE"));
-    assert_eq!(permission.requested_tools(), ["write_file", "write_file"]);
-    assert_eq!(std::fs::read(&notes).unwrap(), b"replaced attachment");
-    assert_eq!(std::fs::read(&paged).unwrap(), b"replaced all pages");
+    assert!(format!("{:?}", requests[2].items).contains("FULL_ATTACHMENT_LINE"));
+    assert_eq!(
+        permission.requested_tools(),
+        ["write_file", "write_file", "write_file"]
+    );
+    assert_eq!(std::fs::read(&full).unwrap(), b"replaced attachment");
+    assert_eq!(std::fs::read(&paged).unwrap(), b"replaced after one page");
 }
 
 #[tokio::test]
-async fn context_truncated_read_does_not_authorize_overwrite() {
+async fn context_truncated_read_allows_overwrite_when_the_file_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
-    let text = format!(
-        "{}\nHIDDEN_MIDDLE\n{}\n",
-        "a".repeat(tools::MAX_DISPLAY_BYTES),
-        "b".repeat(tools::MAX_DISPLAY_BYTES),
-    );
-    std::fs::write(cwd.join("large"), &text).unwrap();
+    // The numbered page exceeds the context budget even though each line fits.
+    let block = "0123456789abcdef\n".repeat(490);
+    let text = format!("{block}HIDDEN_MIDDLE\n{block}");
+    std::fs::write(cwd.join("large"), text).unwrap();
     let (handle, chat, permission, probe) = permissioned_session(
         cwd,
         DefaultMode,
         &[],
         vec![
             response(vec![read_file("truncated", "large")]),
-            response(vec![write_file("truncated-overwrite", "large", "wrong")]),
+            response(vec![write_file("truncated-overwrite", "large", "updated")]),
             response(vec![]),
         ],
     )
     .await;
     prompt(&handle, "edit", "read then overwrite the large file").await;
     let result = assert_tool(&chat, "truncated", Succeeded, "truncated").await;
+    assert!(result.content.starts_with("1|0123456789abcdef"));
+    assert!(result.content.ends_with("981|0123456789abcdef"));
     assert!(!result.content.contains("HIDDEN_MIDDLE"));
     assert!(probe.captured_requests()[1].items.iter().any(|item| matches!(
         item,
         ConversationItem::ToolResult(model_result)
             if model_result.tool_call_id == "truncated" && model_result.content == result.content
     )));
-    assert_tool(&chat, "truncated-overwrite", Failed, "Missing").await;
-    assert!(permission.requested_tools().is_empty());
-    assert_eq!(std::fs::read(cwd.join("large")).unwrap(), text.as_bytes());
+    assert_tool(&chat, "truncated-overwrite", Succeeded, "wrote").await;
+    assert_eq!(permission.requested_tools(), ["write_file"]);
+    assert_eq!(std::fs::read(cwd.join("large")).unwrap(), b"updated");
 }
 
 #[tokio::test]
 async fn successful_compact_reconciles_file_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
-    for name in ["archived", "retained", "changed"] {
+    for name in ["archived", "changed"] {
         std::fs::write(cwd.join(name), "before").unwrap();
     }
+    std::fs::write(cwd.join("retained"), "before\nunread second line").unwrap();
     let mut scripts = vec![
         response(vec![read_file("old-read", "archived")]),
         response(vec![]),
@@ -1581,7 +1577,7 @@ async fn successful_compact_reconciles_file_evidence() {
     scripts.extend((0..5).map(|_| response(vec![])));
     scripts.extend([
         response(vec![
-            read_file("retain-read", "retained"),
+            read_page("retain-read", "retained", 1, 1),
             read_file("changed-read", "changed"),
         ]),
         response(vec![]),
@@ -1589,7 +1585,7 @@ async fn successful_compact_reconciles_file_evidence() {
             request_id: String::new(),
             response: ConversationResponse::assistant(
                 format!(
-                    "<summary>\nManual read history compact\n{}\n</summary>",
+                    "<summary>\nManual read history compact. Read archived before compaction.\n{}\n</summary>",
                     "x".repeat(500)
                 ),
                 vec![],
@@ -1628,9 +1624,20 @@ async fn successful_compact_reconciles_file_evidence() {
     assert_tool(&chat, "write-archived", Failed, "read_file").await;
     assert_tool(&chat, "write-retained", Succeeded, "wrote").await;
     assert_tool(&chat, "write-external", Failed, "changed since").await;
-    assert!(probe.captured_requests().last().unwrap().items.iter().any(|item| matches!(
+    let requests = probe.captured_requests();
+    let after_compact = &requests.last().unwrap().items;
+    assert!(after_compact.iter().any(|item| matches!(
         item,
-        ConversationItem::SystemReminder(reminder) if reminder.content.contains("Manual read history compact")
+        ConversationItem::SystemReminder(reminder) if reminder.content.contains("Read archived before compaction")
+    )));
+    assert!(after_compact.iter().any(|item| matches!(
+        item,
+        ConversationItem::ToolResult(result)
+            if result.tool_call_id == "retain-read" && result.content == "1|before"
+    )));
+    assert!(!after_compact.iter().any(|item| matches!(
+        item,
+        ConversationItem::ToolResult(result) if result.tool_call_id == "old-read"
     )));
     assert_eq!(permission.requested_tools(), ["write_file"]);
     for (name, text) in [
@@ -1673,7 +1680,7 @@ async fn edit_file_empty_old_string_fails_without_asking_permission() {
 }
 
 #[tokio::test]
-async fn first_edit_records_version_without_coverage() {
+async fn first_edit_records_version_without_authorizing_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note");
     std::fs::write(&path, "old one one").unwrap();
@@ -1745,7 +1752,7 @@ async fn same_batch_read_before_first_edit_never_proves_the_new_text() {
 }
 
 #[tokio::test]
-async fn shell_generation_cat_and_grep_do_not_prove_overwrite_coverage() {
+async fn shell_generation_cat_and_grep_do_not_authorize_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let (h, chat, _, _) = permissioned_session(
         dir.path(),
@@ -1948,70 +1955,77 @@ async fn resume_distinguishes_never_read_and_changed_versions() {
 }
 
 #[tokio::test]
-async fn long_json_can_be_read_before_overwrite() {
+async fn truncated_single_line_suggests_bash_and_allows_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
-    let text = format!("\"{}\"", "x".repeat(49_498));
-    std::fs::write(cwd.join("payload.json"), &text).unwrap();
-    let mut scripts = vec![
-        response(vec![read_page("line", "payload.json", 1, 1)]),
-        response(vec![write_file("incomplete", "payload.json", "bad")]),
-    ];
-    for offset in (0..text.len()).step_by(12_000) {
-        scripts.push(response(vec![call(&format!("page{offset}"),"read_file",serde_json::json!({"target_file":"payload.json","byte_offset":offset,"byte_limit":12000}))]));
-    }
-    scripts.extend([
-        response(vec![write_file("done", "payload.json", "complete")]),
-        response(vec![]),
-    ]);
-    let (h, chat, permission, probe) = permissioned_session(cwd, DefaultMode, &[], scripts).await;
-    prompt(&h, "paged", "read all pages then replace").await;
-    assert_tool(&chat, "incomplete", Failed, "byte_offset").await;
-    let mut observed = String::new();
-    let requests = probe.captured_requests();
-    for (i, offset) in (0..text.len()).step_by(12_000).enumerate() {
-        let id = format!("page{offset}");
-        let page = assert_tool(&chat, &id, Succeeded, "[bytes").await;
-        let (_, body) = page.content.split_once('\n').unwrap();
-        assert!(page.content.len() <= tools::MAX_DISPLAY_BYTES);
-        assert!(requests[i+3].items.iter().any(|item|matches!(item,ConversationItem::ToolResult(t) if t.tool_call_id==id && t.content==page.content)));
-        observed.push_str(body);
-    }
-    assert_eq!(observed.len(), text.len());
-    assert!(observed == text);
-    assert_tool(&chat, "done", Succeeded, "wrote").await;
-    assert_eq!(permission.requested_tools(), ["write_file"]);
-}
-
-#[tokio::test]
-async fn partial_overwrite_reports_first_gap_and_next_read() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("note"), "a\nb\nc\nd\ne").unwrap();
-    let (h, c, perm, _) = permissioned_session(
-        dir.path(),
+    let path = cwd.join("payload.json");
+    let padding = "x".repeat(tools::MAX_DISPLAY_BYTES);
+    std::fs::write(&path, format!("\"{padding}HIDDEN_MIDDLE{padding}\"")).unwrap();
+    let (h, chat, permission, probe) = permissioned_session(
+        cwd,
         DefaultMode,
         &[],
         vec![
-            response(vec![
-                read_page("r1", "note", 1, 1),
-                read_page("r2", "note", 4, 1),
-            ]),
-            response(vec![write_file("wrong", "note", "bad")]),
+            response(vec![read_page("line", "payload.json", 1, 1)]),
+            response(vec![write_file("done", "payload.json", "{}")]),
             response(vec![]),
         ],
     )
     .await;
-    prompt(&h, "p", "read partial file").await;
-    let failure = assert_tool(&c, "wrong", Failed, "lines 2-3, 5-5").await;
-    for arg in [
-        "\"offset\":2",
-        "\"limit\":2",
-        "\"target_file\":\"note\"",
-        "edit_file",
-    ] {
-        assert!(failure.content.contains(arg), "{}", failure.content);
+    prompt(&h, "replace", "read the long line and replace the file").await;
+    let line = assert_tool(&chat, "line", Succeeded, "truncated").await;
+    assert!(line.content.starts_with("1|\"x"));
+    assert!(line.content.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(line.content.contains("bash"));
+    assert!(!line.content.contains("HIDDEN_MIDDLE"));
+    let requests = probe.captured_requests();
+    let spec = requests[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "read_file")
+        .unwrap();
+    let fields = spec.parameters["properties"].as_object().unwrap();
+    assert_eq!(fields.len(), 3);
+    for field in ["file_path", "offset", "limit"] {
+        assert!(fields.contains_key(field), "missing {field}");
     }
-    assert!(perm.requested_tools().is_empty());
+    assert!(requests[1].items.iter().any(|item| matches!(
+        item,
+        ConversationItem::ToolResult(result)
+            if result.tool_call_id == "line" && result.content == line.content
+    )));
+    assert_tool(&chat, "done", Succeeded, "wrote").await;
+    assert_eq!(permission.requested_tools(), ["write_file"]);
+    assert_eq!(std::fs::read(path).unwrap(), b"{}");
+}
+
+#[tokio::test]
+async fn one_visible_line_allows_overwrite_and_confirmed_writes_can_be_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    std::fs::write(&path, "a\nb\nc\nd\ne").unwrap();
+    let (h, chat, permission, _) = permissioned_session(
+        dir.path(),
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![read_page("middle", "note", 3, 1)]),
+            response(vec![write_file("first", "note", "replacement")]),
+            response(vec![]),
+            response(vec![write_file("second", "note", "final")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&h, "p1", "read line three and replace the file").await;
+    let read = assert_tool(&chat, "middle", Succeeded, "3|c").await;
+    assert_eq!(read.content, "3|c");
+    assert_tool(&chat, "first", Succeeded, "wrote").await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    prompt(&h, "p2", "replace the file again").await;
+    assert_tool(&chat, "second", Succeeded, "wrote").await;
+    assert_eq!(permission.requested_tools(), ["write_file", "write_file"]);
+    assert_eq!(std::fs::read(path).unwrap(), b"final");
 }
 
 #[tokio::test]

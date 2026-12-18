@@ -427,7 +427,7 @@ async fn default_mcp_ask_requests_once_and_does_not_execute() {
         empty_policy(),
         registered,
         "remote__read_file",
-        r#"{"target_file":"/etc/passwd"}"#,
+        r#"{"file_path":"/etc/passwd"}"#,
     )
     .await;
     assert_eq!(permission.requests.load(Ordering::SeqCst), 1);

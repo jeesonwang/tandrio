@@ -75,9 +75,9 @@ impl Tool for LoadSkillTool {
     }
 
     fn description(&self) -> &'static str {
-        "Load a skill by exact catalog name and return its body.\n\
-         Use this to read skill instructions into context. Loading does not execute scripts, \
-         change models, or grant extra tool permissions. Follow-up work still uses the normal tools."
+        "Load a requested or clearly applicable skill by exact catalog name.\n\
+         Reuse instructions for the same arguments. \
+         Loading does not execute scripts, change models or grant extra tool permissions."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {

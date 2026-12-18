@@ -3433,7 +3433,8 @@ impl AgentTreeManager {
         let raw_model = model.map(str::trim).filter(|s| !s.is_empty());
 
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
+        let op_key =
+            IdempotencyKey::new(caller_session_id, caller_call_id).with_turn_id(caller_turn_id);
         let op_fp = OpFingerprint::spawn(
             caller_session_id,
             task_name,
@@ -3516,18 +3517,19 @@ impl AgentTreeManager {
                     .clone()
             });
         let role = fork::resolve_role(&role_catalog_snapshot, agent_type)?;
-        let effective_fork_turns = fork_turns.or(role.fork_turns).unwrap_or(ForkTurns::All);
-        let normalized_model = match (effective_fork_turns, raw_model) {
-            (ForkTurns::All, _) if model.is_some() => {
-                return Err(SubagentError::InvalidArguments(
-                    "explicit `model` (including \"inherit\" or empty) is not allowed when `fork_turns` is \"all\""
-                        .into(),
-                ));
-            }
-            (ForkTurns::None, Some(trimmed)) => Some(trimmed),
-            (_, None) => None,
-            (ForkTurns::All, Some(_)) => unreachable!(),
-        };
+        let models = captured_ctx
+            .as_ref()
+            .map(|ctx| Arc::clone(&ctx.spawn_models))
+            .unwrap_or_else(|| {
+                Arc::new(
+                    self.shared
+                        .factory
+                        .spawn_models_for_routes(&fork_snap.child_config.routes),
+                )
+            });
+        let selection = models.select(&role, fork_turns, model)?;
+        let effective_fork_turns = selection.fork_turns;
+        let normalized_model = selection.model;
         if let Some(captured) = captured_ctx.as_ref() {
             fork_snap.child_config.thinking_level = captured.surface.effective_thinking_level;
         }
@@ -4112,7 +4114,8 @@ impl AgentTreeManager {
         }
 
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
+        let op_key =
+            IdempotencyKey::new(caller_session_id, caller_call_id).with_turn_id(caller_turn_id);
         let op_fp = OpFingerprint::send(caller_session_id, target, mode, &message);
         let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
             OpAdmission::Accepted(CachedOpResult::Send(res)) => return Ok(res),
@@ -5744,7 +5747,8 @@ impl AgentTreeManager {
         }
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
 
-        let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
+        let op_key =
+            IdempotencyKey::new(caller_session_id, caller_call_id).with_turn_id(caller_turn_id);
         let op_fp = OpFingerprint::interrupt(caller_session_id, target);
 
         enum InterruptSetup {

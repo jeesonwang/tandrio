@@ -32,7 +32,7 @@ fn sample_req(arguments: &str) -> ConversationRequest {
             description: "Read a file".into(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": { "target_file": { "type": "string" } }
+                "properties": { "file_path": { "type": "string" } }
             }),
         }],
     )
@@ -40,7 +40,7 @@ fn sample_req(arguments: &str) -> ConversationRequest {
 
 #[test]
 fn encode_system_user_assistant_tool_roundtrip() {
-    let got = encode_chat_completions(&sample_req(r#"{"target_file":"a.rs"}"#)).unwrap();
+    let got = encode_chat_completions(&sample_req(r#"{"file_path":"a.rs"}"#)).unwrap();
     let expected: serde_json::Value = serde_json::from_str(include_str!(
         "../fixtures/chat_completions/request_text_and_tools.json"
     ))
@@ -50,7 +50,7 @@ fn encode_system_user_assistant_tool_roundtrip() {
 
 #[test]
 fn raw_newline_inside_arguments_is_escaped_on_the_wire() {
-    let mut arguments = r#"{"target_file":"a"#.to_string();
+    let mut arguments = r#"{"file_path":"a"#.to_string();
     arguments.push('\n');
     arguments.push_str(r#"b.rs"}"#);
     let got = encode_chat_completions(&sample_req(&arguments)).unwrap();
@@ -58,7 +58,7 @@ fn raw_newline_inside_arguments_is_escaped_on_the_wire() {
         .as_str()
         .unwrap();
     let parsed: serde_json::Value = serde_json::from_str(args).unwrap();
-    assert_eq!(parsed["target_file"], "a\nb.rs");
+    assert_eq!(parsed["file_path"], "a\nb.rs");
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn tool_spec() -> ToolSpec {
         description: "Read a file".into(),
         parameters: serde_json::json!({
             "type": "object",
-            "properties": { "target_file": { "type": "string" } }
+            "properties": { "file_path": { "type": "string" } }
         }),
     }
 }
@@ -850,7 +850,7 @@ fn host_security_invariants_keep_chat_system_message_byte_identical_after_tool_i
             vec![ToolCall {
                 id: "call_img".into(),
                 name: "read_file".into(),
-                arguments: r#"{"target_file":"shot.png"}"#.into(),
+                arguments: r#"{"file_path":"shot.png"}"#.into(),
             }],
         ),
         tool_item("call_img", "image loaded", vec![data_png()]),

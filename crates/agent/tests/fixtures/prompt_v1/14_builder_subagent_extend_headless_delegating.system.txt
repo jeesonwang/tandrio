@@ -22,6 +22,7 @@ AGENTS.md files apply to their directory tree. Nested files win on conflict. Dir
 ## Tools
 
 - Explore with `read_file`. Prefer them over `cat` / `head` / `tail` / `ls` / `find` / `grep` in shell commands.
+- If a long line is truncated, use `bash` to inspect a slice only when permitted. Search results and shell output do not count as prior reads.
 - Use `bash` only when a real shell is required (foreground only). Never use shell output (`echo`, `printf`) to talk to the user; reply directly.
 - When a specialized tool exists for an action, use it instead of shell.
 

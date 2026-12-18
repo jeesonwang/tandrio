@@ -35,6 +35,55 @@ pub fn encode_responses(req: &ConversationRequest) -> Result<Value, ProviderStat
     encode_responses_with_options(req, None)
 }
 
+fn schema_is_responses_strict(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    let is_object = obj.get("properties").is_some()
+        || match obj.get("type") {
+            Some(Value::String(kind)) => kind == "object",
+            Some(Value::Array(kinds)) => kinds.iter().any(|k| k.as_str() == Some("object")),
+            _ => false,
+        };
+    if is_object {
+        if obj.get("additionalProperties") != Some(&Value::Bool(false)) {
+            return false;
+        }
+        let Some(props) = obj.get("properties").and_then(Value::as_object) else {
+            return false;
+        };
+        let required = obj.get("required").and_then(Value::as_array);
+        if !props.keys().all(|key| {
+            required.is_some_and(|req| req.iter().any(|r| r.as_str() == Some(key.as_str())))
+        }) {
+            return false;
+        }
+        if !props.values().all(schema_is_responses_strict) {
+            return false;
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        if items.is_object() && !schema_is_responses_strict(items) {
+            return false;
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if let Some(variants) = obj.get(key).and_then(Value::as_array) {
+            if !variants.iter().all(schema_is_responses_strict) {
+                return false;
+            }
+        }
+    }
+    for key in ["$defs", "definitions"] {
+        if let Some(defs) = obj.get(key).and_then(Value::as_object) {
+            if !defs.values().all(schema_is_responses_strict) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn encode_responses_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
@@ -223,12 +272,20 @@ pub fn encode_responses_with_options(
         body["tools"] = json!(req
             .tools
             .iter()
-            .map(|t| json!({
-                "type": "function",
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
-            }))
+            .map(|t| {
+                let mut tool = json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                });
+                // OpenAI Responses defaults omitted strictness to true, which requires
+                // additionalProperties: false and all properties required at every object level.
+                if !schema_is_responses_strict(&t.parameters) {
+                    tool["strict"] = Value::Bool(false);
+                }
+                tool
+            })
             .collect::<Vec<_>>());
         match &req.tool_choice {
             ToolChoice::None => body["tool_choice"] = json!("none"),

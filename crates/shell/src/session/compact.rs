@@ -5268,7 +5268,7 @@ mod tests {
                 vec![protocol::ToolCall {
                     id: "c2".into(),
                     name: "read_file".into(),
-                    arguments: r#"{"target_file":"a.txt"}"#.into(),
+                    arguments: r#"{"file_path":"a.txt"}"#.into(),
                 }],
             ),
             ConversationItem::assistant("final note", vec![]),
@@ -5330,7 +5330,7 @@ mod tests {
                     vec![protocol::ToolCall {
                         id: "c1".into(),
                         name: "read_file".into(),
-                        arguments: r#"{"target_file":"pkg/foo.rs"}"#.into(),
+                        arguments: r#"{"file_path":"pkg/foo.rs"}"#.into(),
                     }],
                 ),
             }]),
@@ -5412,7 +5412,7 @@ mod tests {
                     vec![protocol::ToolCall {
                         id: "c1".into(),
                         name: "read_file".into(),
-                        arguments: r#"{"target_file":"pkg/foo.rs"}"#.into(),
+                        arguments: r#"{"file_path":"pkg/foo.rs"}"#.into(),
                     }],
                 ),
             }]),
@@ -5462,7 +5462,7 @@ mod tests {
                     vec![protocol::ToolCall {
                         id: "c2".into(),
                         name: "read_file".into(),
-                        arguments: r#"{"target_file":"pkg/bar.rs"}"#.into(),
+                        arguments: r#"{"file_path":"pkg/bar.rs"}"#.into(),
                     }],
                 ),
             }]),
@@ -5547,7 +5547,7 @@ mod tests {
                     vec![protocol::ToolCall {
                         id: "c1".into(),
                         name: "read_file".into(),
-                        arguments: r#"{"target_file":"pkg/foo.rs"}"#.into(),
+                        arguments: r#"{"file_path":"pkg/foo.rs"}"#.into(),
                     }],
                 ),
             }]),
@@ -5725,7 +5725,7 @@ mod tests {
                             id: "r1".into(),
                             name: "read_file".into(),
                             arguments: serde_json::json!({
-                                "target_file": discovered_dirs[69].join("code.rs").to_string_lossy()
+                                "file_path": discovered_dirs[69].join("code.rs").to_string_lossy()
                             })
                             .to_string(),
                         }],

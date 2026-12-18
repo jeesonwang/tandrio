@@ -49,6 +49,7 @@ impl TuiView {
         let mut card_selected = None;
         let mut card_is_permission = false;
         let mut rename_cursor_col = None;
+        let mut body_cursor_pos = None;
         let mut search_query = None;
         let mut card_scrollbar = None;
         if let Some(state) = self.permission.as_ref().filter(|_| screen.card.height > 0) {
@@ -80,6 +81,61 @@ impl TuiView {
                 state.body_scroll = state.body_scroll.min(max);
             }
             card_is_permission = true;
+            card_layout = Some(layout);
+        } else if let Some(state) = self.question.as_ref().filter(|_| screen.card.height > 0) {
+            let header_lines = state.header_lines(inner_w);
+            let header_rows = header_lines.len() as u16;
+            let footer_rows = 1u16;
+            let probe = layout_card_with_max_body(
+                screen.card,
+                header_rows,
+                MAX_QUESTION_BODY_ROWS,
+                footer_rows,
+                0,
+                MAX_QUESTION_BODY_ROWS,
+            );
+            let vis_guess = probe.body.height as usize;
+            let (probe_lines, probe_focused, probe_cursor) = state.render_body(self.theme, inner_w);
+            let content_w = inner_w.saturating_sub(usize::from(probe_lines.len() > vis_guess));
+            let (lines, focused_row, other_cursor) = if content_w == inner_w {
+                (probe_lines, probe_focused, probe_cursor)
+            } else {
+                state.render_body(self.theme, content_w)
+            };
+            let n = lines.len();
+            let vis = layout_card_with_max_body(
+                screen.card,
+                header_rows,
+                n,
+                footer_rows,
+                0,
+                MAX_QUESTION_BODY_ROWS,
+            )
+            .body
+            .height as usize;
+            let scroll = if vis > 0 && focused_row >= vis {
+                focused_row.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            let layout = layout_card_with_max_body(
+                screen.card,
+                header_rows,
+                n,
+                footer_rows,
+                scroll,
+                MAX_QUESTION_BODY_ROWS,
+            );
+            card_title = state.title();
+            card_header_lines = header_lines;
+            card_body_lines = lines;
+            card_footer_lines = vec![state.footer_line(self.theme, inner_w)];
+            card_scrollbar = scrollbar_thumb(scroll, n, layout.body.height as usize);
+            if let Some((abs_row, col)) = other_cursor {
+                if layout.visible_body.contains(&abs_row) {
+                    body_cursor_pos = Some(((abs_row - layout.visible_body.start) as u16, col));
+                }
+            }
             card_layout = Some(layout);
         } else if let Some(overlay) = self
             .overlays
@@ -456,6 +512,7 @@ impl TuiView {
             selected: card_selected,
             is_permission: card_is_permission,
             rename_cursor_col,
+            body_cursor_pos,
             search_query,
             scrollbar: card_scrollbar,
         }

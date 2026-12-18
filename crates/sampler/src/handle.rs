@@ -631,6 +631,14 @@ impl SamplerHandle {
         self.access.is_some()
     }
 
+    /// Native sessions use their configured catalog. Guarded sessions must
+    /// explicitly allow an automatic model change before advertising it.
+    pub fn allows_child_model(&self, provider: &str, model: &str) -> bool {
+        self.access
+            .as_ref()
+            .is_none_or(|guard| guard.source.allows_child_model(provider, model))
+    }
+
     /// Native handles have no access. Guarded handles must return a permit.
     /// `Unavailable` is not turned into a Native submit.
     pub fn begin_execution(&self) -> Result<TurnSampling, SamplingAccessError> {

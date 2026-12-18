@@ -156,24 +156,42 @@ fn done(text: &str) -> ScriptedResponse {
     ])
 }
 
-fn form_schema() -> Value {
+fn ask_questions_args() -> Value {
     json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "color": {"type": "string", "enum": ["红", "蓝"]},
-            "tags": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string", "enum": ["x", "y"]}}
-        },
-        "required": ["ok", "color", "tags"]
+        "questions": [
+            {
+                "header": "Color",
+                "question": "Choose a color",
+                "options": [
+                    {"label": "红", "description": "Red color"},
+                    {"label": "蓝", "description": "Blue color"}
+                ],
+                "multiSelect": false
+            },
+            {
+                "header": "Tags",
+                "question": "Choose tags",
+                "options": [
+                    {"label": "x", "description": "Tag X"},
+                    {"label": "y", "description": "Tag Y"}
+                ],
+                "multiSelect": true
+            }
+        ]
     })
 }
 
-fn question(text: &str, schema: Option<Value>) -> Value {
-    let mut body = json!({"question": text});
-    if let Some(schema) = schema {
-        body["schema"] = schema;
-    }
-    body
+fn secret_question_args(text: &str) -> Value {
+    json!({
+        "questions": [{
+            "header": "API key",
+            "question": text,
+            "options": [
+                {"label": "Enter", "description": "Provide credential"},
+                {"label": "Skip", "description": "Cancel"}
+            ]
+        }]
+    })
 }
 
 async fn start(caps: Value, scripts: Scripts) -> (AcpTestRig, PathBuf, Scripts) {
@@ -291,7 +309,7 @@ struct EmptyCaps {
 
 async fn empty_capability_followup() -> EmptyCaps {
     let scripts = Scripts::new(vec![vec![
-        ask_and_bash(question("What should we do next?", Some(form_schema()))),
+        ask_and_bash(ask_questions_args()),
         done("continued"),
     ]]);
     let (mut gateway, _, scripts) = start(json!({"elicitation": {}}), scripts).await;
@@ -333,12 +351,7 @@ async fn secret_form_without_url() -> SecretForm {
         tool(
             "ask-secret",
             "ask_user",
-            question(
-                "Store the key",
-                Some(
-                    json!({"type":"object","properties":{"apiKey":{"type":"string"}},"required":["apiKey"]}),
-                ),
-            ),
+            secret_question_args("Please enter your API key to store it."),
         ),
         done("should-not-run"),
     ]]);
@@ -366,19 +379,11 @@ struct FormCheck {
 async fn form_validation() -> FormCheck {
     let scripts = Scripts::new(vec![
         vec![
-            tool(
-                "ask-valid",
-                "ask_user",
-                question("Choose", Some(form_schema())),
-            ),
+            tool("ask-valid", "ask_user", ask_questions_args()),
             done("form-ok"),
         ],
         vec![
-            tool(
-                "ask-bad",
-                "ask_user",
-                question("Choose", Some(form_schema())),
-            ),
+            tool("ask-bad", "ask_user", ask_questions_args()),
             done("invalid-handled"),
         ],
     ]);
@@ -394,13 +399,13 @@ async fn form_validation() -> FormCheck {
     let asked = wait_elicitation(&mut gateway, 0).await;
     assert_eq!(asked["params"]["mode"], "form");
     assert_eq!(
-        asked["params"]["requestedSchema"]["properties"]["color"]["enum"][0],
+        asked["params"]["requestedSchema"]["properties"]["q1"]["oneOf"][0]["const"],
         "红"
     );
     gateway
         .reply(
             asked["id"].as_str().unwrap(),
-            json!({"action": "accept", "content": {"ok": true, "color": "红", "tags": ["x", "y"]}}),
+            json!({"action": "accept", "content": {"q1": "红", "q2": ["x", "y"]}}),
         )
         .await;
     let valid_done = gateway.wait_id("valid").await;
@@ -420,7 +425,7 @@ async fn form_validation() -> FormCheck {
     gateway
         .reply(
             bad["id"].as_str().unwrap(),
-            json!({"action": "accept", "content": {"ok": "yes", "color": "绿", "tags": []}}),
+            json!({"action": "accept", "content": {"q1": "绿", "q2": []}}),
         )
         .await;
     let invalid_done = gateway.wait_id("invalid").await;
@@ -452,12 +457,7 @@ async fn url_consent_and_foreign_completion() -> UrlCheck {
         tool(
             "ask-url",
             "ask_user",
-            question(
-                "Sign in",
-                Some(
-                    json!({"type":"object","properties":{"apiKey":{"type":"string"}},"required":["apiKey"]}),
-                ),
-            ),
+            secret_question_args("Please enter your API key to sign in."),
         ),
         done("url-consent"),
     ]]);
@@ -525,7 +525,7 @@ async fn late_reply_is_not_an_answer() -> LateReply {
     let scripts = Scripts::new(vec![vec![tool(
         "ask-late",
         "ask_user",
-        question("Still there?", Some(form_schema())),
+        ask_questions_args(),
     )]]);
     let (mut gateway, _, _) = start(json!({"elicitation": {"form": {}}}), scripts).await;
     let session = gateway.open_session().await;
@@ -541,7 +541,7 @@ async fn late_reply_is_not_an_answer() -> LateReply {
         .notify("session/cancel", json!({"sessionId": session}))
         .await;
     let cancelled = gateway.wait_id("late").await;
-    gateway.reply(asked["id"].as_str().unwrap(), json!({"action": "accept", "content": {"ok": true, "color": "红", "tags": ["x"], "note": LATE_SENTINEL}})).await;
+    gateway.reply(asked["id"].as_str().unwrap(), json!({"action": "accept", "content": {"q1": "__other__", "q1_other": LATE_SENTINEL, "q2": ["x"]}})).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     gateway.collect().await;
     LateReply {

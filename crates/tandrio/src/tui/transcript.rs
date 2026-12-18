@@ -4575,7 +4575,7 @@ mod tests {
                 vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "list_dir".into(),
-                    arguments: r#"{"path":"."}"#.into(),
+                    arguments: r#"{"file_path":"."}"#.into(),
                 }],
             ),
             ConversationItem::tool_result("c1", "permission denied: no"),
@@ -5354,7 +5354,7 @@ mod tests {
                 vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "write_file".into(),
-                    arguments: "{\n  \"path\": \".\"\n}".into(),
+                    arguments: "{\n  \"file_path\": \".\"\n}".into(),
                 }],
             ),
             ConversationItem::tool_result("c1", "ok"),
@@ -5704,7 +5704,7 @@ mod tests {
                     vec![protocol::ToolCall {
                         id: "list".into(),
                         name: "list_dir".into(),
-                        arguments: r#"{"target_directory":"."}"#.into(),
+                        arguments: r#"{"file_path":"."}"#.into(),
                     }],
                 ),
                 ConversationItem::tool_result("list", content),
@@ -6283,7 +6283,7 @@ mod tests {
                 vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
-                    arguments: r#"{"target_file":"src/main.rs"}"#.into(),
+                    arguments: r#"{"file_path":"src/main.rs"}"#.into(),
                 }],
             ),
             ConversationItem::tool_result("c1", "1|fn main() {}"),
@@ -6351,7 +6351,7 @@ mod tests {
                 let mut t = TranscriptModel::default();
                 t.replace_items(&[
                     ConversationItem::assistant("", ["c1", "c2"].into_iter().map(|id| protocol::ToolCall {
-                        id: id.into(), name: name.into(), arguments: r#"{"target_file":"first.rs","target_directory":"."}"#.into(),
+                        id: id.into(), name: name.into(), arguments: r#"{"file_path":"first.rs"}"#.into(),
                     }).collect()),
                     ConversationItem::tool_result("c1", "FIRST_BODY"),
                     serde_json::from_value(serde_json::json!({"type":"tool_result", "tool_call_id":"c2", "content":"SECOND_BODY", "display":display})).unwrap(),
@@ -6450,7 +6450,7 @@ mod tests {
                 vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "list_dir".into(),
-                    arguments: r#"{"target_directory":"."}"#.into(),
+                    arguments: r#"{"file_path":"."}"#.into(),
                 }],
             ),
             result,
@@ -6490,7 +6490,7 @@ mod tests {
                 vec![protocol::ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
-                    arguments: r#"{"target_file":"a.rs"}"#.into(),
+                    arguments: r#"{"file_path":"a.rs"}"#.into(),
                 }],
             ),
             result,
@@ -7856,7 +7856,7 @@ mod tests {
                 vec![protocol::ToolCall {
                     id: "c2".into(),
                     name: "read_file".into(),
-                    arguments: r#"{"target_file":"a.rs"}"#.into(),
+                    arguments: r#"{"file_path":"a.rs"}"#.into(),
                 }],
             ),
             ConversationItem::tool_result("c2", "fn main() {}"),

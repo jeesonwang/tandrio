@@ -1543,11 +1543,9 @@ async fn private_script_stays_outside_the_workspace() {
         .run(
             &ctx,
             tools::implementations::read_file::ReadFileArgs {
-                target_file: ".tandrio/terminals".into(),
+                file_path: ".tandrio/terminals".into(),
                 offset: None,
                 limit: None,
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;

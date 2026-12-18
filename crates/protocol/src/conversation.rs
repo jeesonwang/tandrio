@@ -1883,7 +1883,7 @@ mod tests {
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
-                    arguments: r#"{"target_file":"a.rs"}"#.into(),
+                    arguments: r#"{"file_path":"a.rs"}"#.into(),
                 }],
                 created_at: None,
                 display: None,
@@ -1911,7 +1911,7 @@ mod tests {
         let back: ConversationItem = serde_json::from_str(&line).unwrap();
         match back {
             ConversationItem::Assistant(a) => {
-                assert_eq!(a.tool_calls[0].arguments, r#"{"target_file":"a.rs"}"#);
+                assert_eq!(a.tool_calls[0].arguments, r#"{"file_path":"a.rs"}"#);
             }
             other => panic!("{other:?}"),
         }

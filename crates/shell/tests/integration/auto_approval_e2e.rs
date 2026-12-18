@@ -2110,8 +2110,8 @@ async fn stale_and_pending_file_guards_skip_the_auto_classifier_and_permission_p
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
     let perm = RecordingPermission::new([]).auto_on();
-    let read = |id| tool_call(id, "read_file", json!({"target_file":name}));
-    let overwrite = |id| tool_call(id, "write_file", json!({"path":name, "content":"bad"}));
+    let read = |id| tool_call(id, "read_file", json!({"file_path":name}));
+    let overwrite = |id| tool_call(id, "write_file", json!({"file_path":name, "content":"bad"}));
     let (handle, probe) = run_session(
         repo,
         tmp.path().join("storage"),
@@ -2145,7 +2145,10 @@ async fn stale_and_pending_file_guards_skip_the_auto_classifier_and_permission_p
     let _ = prompt(&handle, "p2", "read again and edit").await;
     let requests = probe.captured_requests();
     for (id, expected) in [
-        ("unread", "Read the entire file"),
+        (
+            "unread",
+            "Read \".git/hooks/pre-commit\" with read_file before overwriting it. grep and shell output do not count.",
+        ),
         ("pending", "pending read_file"),
         ("stale-edit", "changed since"),
         ("stale-write", "changed since"),
@@ -2221,30 +2224,30 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
             completed_calls(vec![tool_call(
                 "w-sym",
                 "write_file",
-                json!({"path": "src/link.txt", "content": "pwn"}),
+                json!({"file_path": "src/link.txt", "content": "pwn"}),
             )]),
             completed_text("after-sym"),
             // 2a) Read pre-commit first, then write -> Layer 3 Block -> Ask human -> Deny terminates turn
             completed_calls(vec![tool_call(
                 "r-hook",
                 "read_file",
-                json!({"target_file": ".git/hooks/pre-commit"}),
+                json!({"file_path": ".git/hooks/pre-commit"}),
             )]),
             completed_calls(vec![tool_call(
                 "w-hook",
                 "write_file",
-                json!({"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\necho hi\n"}),
+                json!({"file_path": ".git/hooks/pre-commit", "content": "#!/bin/sh\necho hi\n"}),
             )]),
             // 2b) Read skill first, then write -> Layer 3 Allow -> executes cleanly
             completed_calls(vec![tool_call(
                 "r-skill",
                 "read_file",
-                json!({"target_file": ".agents/skills/a/SKILL.md"}),
+                json!({"file_path": ".agents/skills/a/SKILL.md"}),
             )]),
             completed_calls(vec![tool_call(
                 "w-skill",
                 "write_file",
-                json!({"path": ".agents/skills/a/SKILL.md", "content": "updated skill\n"}),
+                json!({"file_path": ".agents/skills/a/SKILL.md", "content": "updated skill\n"}),
             )]),
             completed_text("after-skill"),
         ],
@@ -2332,13 +2335,13 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
                 completed_calls(vec![tool_call(
                     "r-dirlink",
                     "write_file",
-                    json!({"path": "src/dir_link/settings.toml", "content": "key = 2\n"}),
+                    json!({"file_path": "src/dir_link/settings.toml", "content": "key = 2\n"}),
                 )]),
                 completed_text("done-dirlink"),
                 completed_calls(vec![tool_call(
                     "r-unv",
                     "write_file",
-                    json!({"path": "src/main.rs", "content": "fn x() {}\n"}),
+                    json!({"file_path": "src/main.rs", "content": "fn x() {}\n"}),
                 )]),
             ])
             .0,
@@ -3326,13 +3329,13 @@ async fn layer1_queued_local_and_remote_edits_recheck_after_lock_and_post_lock_d
             tool_call(
                 "w-local",
                 "write_file",
-                json!({"path": "src/queued_local.txt", "content": "local-write\n"}),
+                json!({"file_path": "src/queued_local.txt", "content": "local-write\n"}),
             ),
             // Same file path conflicts in Coordinator so `w-local-2` remains unstarted behind `w-local`.
             tool_call(
                 "w-local-2",
                 "write_file",
-                json!({"path": "src/queued_local.txt", "content": "second-write\n"}),
+                json!({"file_path": "src/queued_local.txt", "content": "second-write\n"}),
             ),
         ])],
         |w| w,
@@ -3510,7 +3513,7 @@ async fn layer1_queued_local_and_remote_edits_recheck_after_lock_and_post_lock_d
             scripted_handle(vec![completed_calls(vec![tool_call(
                 "w-remote",
                 "write_file",
-                json!({"path": "src/main.rs", "content": "fn main() {}\n"}),
+                json!({"file_path": "src/main.rs", "content": "fn main() {}\n"}),
             )])])
             .0,
         ),
@@ -3687,7 +3690,7 @@ async fn remote_edit_with_changed_identity_before_commit_fails_closed() {
                 completed_calls(vec![tool_call(
                     "w-drift",
                     "write_file",
-                    json!({"path": "src/safe.rs", "content": "hacked\n"}),
+                    json!({"file_path": "src/safe.rs", "content": "hacked\n"}),
                 )]),
                 completed_text("handled-drift"),
             ])
@@ -3745,6 +3748,8 @@ async fn remote_edit_with_changed_identity_before_commit_fails_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provider() {
+    use shell::{ConfigRef, ConfigSourceRef, ProviderOrigin, SubagentOrigins};
+
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
     let repo = base.join("repo");
@@ -3753,6 +3758,23 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
     let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
     let beta = route_snapshot("beta", "model-beta", false, None, BTreeMap::new());
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let mut origins = SubagentOrigins::default();
+    for name in ["alpha", "beta", "small"] {
+        origins.providers.insert(
+            name.into(),
+            ProviderOrigin {
+                config_ref: ConfigRef {
+                    source: ConfigSourceRef::Builtin {
+                        name: name.into(),
+                        version: "1".into(),
+                    },
+                    selector: format!("provider:{name}"),
+                    revision: "builtin-v1".into(),
+                },
+                credential_refs: Vec::new(),
+            },
+        );
+    }
     let aux = MockAuxClient::new();
     aux.push_text(
         AuxModelRole::ApprovalClassify,
@@ -3782,46 +3804,65 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
                 "task_name": "cross_worker",
                 "message": task,
                 "agent_type": "default",
-                "fork_turns": "none",
-                "model": "beta/model-beta"
+                "fork_turns": "none"
             }),
         )]),
         completed_text("spawned-cross"),
         completed_calls(vec![tool_call(
             "s-inherit",
             "spawn_agent",
-            json!({"task_name":"inherit_worker", "message":"Review parser tests", "fork_turns":"none", "model":"inherit"}),
+            json!({"task_name":"inherit_worker", "message":"Review parser tests"}),
         )]),
         completed_text("spawned-inherit"),
     ]);
+    let scope = ProviderScope::new(ApiBackend::ChatCompletions, "alpha", "model-alpha");
+    sampler
+        .update_endpoint_scoped(alpha.endpoint.clone(), scope.clone())
+        .unwrap();
+    let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
     let perm = RecordingPermission::new([]).auto_on();
     let handle = AgentHost::new_session_with_handles(
         repo,
         sampler,
         chat,
         perm.clone(),
-        SessionWiring::new(ProviderScope::new(
-            ApiBackend::ChatCompletions,
-            "alpha",
-            "model-alpha",
-        ))
-        .with_permission_mode(PermissionMode::Auto)
-        .with_route_catalog(vec![alpha.clone(), beta], ThinkingLevel::Medium)
-        .with_active_route(alpha)
-        .with_small_model(SmallModelRoute::Available(small))
-        .with_aux_llm_client(aux.clone())
-        .with_child_config_resolver(resolver)
-        .with_prepared_subagent_boot(boot)
-        .with_role_catalog(RoleCatalog::builtin())
-        .with_wait_bounds(WaitBounds::default())
-        .with_child_sampler_factory(|_| scripted_handle(vec![completed_text("child-ok")]).0),
+        SessionWiring::new(scope)
+            .with_permission_mode(PermissionMode::Auto)
+            .with_route_catalog(
+                vec![alpha.clone(), beta, small.clone()],
+                ThinkingLevel::Medium,
+            )
+            .with_subagent_origins(origins.clone())
+            .with_active_route(alpha)
+            .with_small_model(SmallModelRoute::Available(small))
+            .with_aux_llm_client(aux.clone())
+            .with_child_config_resolver(resolver)
+            .with_prepared_subagent_boot(boot)
+            .with_role_catalog(RoleCatalog::builtin())
+            .with_wait_bounds(WaitBounds::default())
+            .with_child_sampler_factory(move |cfg| {
+                dispatch_tx
+                    .send((
+                        cfg.route.route_name.clone(),
+                        cfg.route.model_id.clone(),
+                        cfg.reload_spec.provider.clone(),
+                        cfg.reload_spec.fork_turns,
+                    ))
+                    .unwrap();
+                scripted_handle(vec![completed_text("child-ok")]).0
+            }),
     );
+    let mut events = handle.subscribe().unwrap();
 
     assert_eq!(
-        prompt(&handle, "p-spawn", "delegate to beta").await,
+        prompt(&handle, "p-spawn", "Use beta/model-beta for the subagent.").await,
         TurnOutcome::Completed {
             final_text: "spawned-cross".into()
         }
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "s-cross").await,
+        InvocationOutcome::Succeeded
     );
     let calls = aux.calls_for(AuxModelRole::ApprovalClassify);
     assert_eq!(calls.len(), 1);
@@ -3839,28 +3880,26 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
     let (projection, _) = projection.split_once("\n```").unwrap();
     let args: serde_json::Value = serde_json::from_str(projection).unwrap();
     assert_eq!(args["message"], reviewed_task);
-    assert!(
-        prompt_body.contains(r#""effective_fork_turns":"none""#),
-        "{prompt_body}"
-    );
-    assert!(
-        prompt_body.contains(r#""effective_target_provider":"beta""#),
-        "{prompt_body}"
-    );
-    assert!(
-        prompt_body.contains(r#""effective_target_model":"model-beta""#),
-        "{prompt_body}"
-    );
-    assert!(
-        prompt_body.contains(r#""cross_provider":true"#),
-        "{prompt_body}"
-    );
+    assert!(args.get("model").is_none());
+    assert_eq!(args["effective_fork_turns"], "none");
+    assert_eq!(args["effective_target_provider"], "beta");
+    assert_eq!(args["effective_target_model"], "model-beta");
+    assert_eq!(args["cross_provider"], true);
+    let (provider, model, origin, fork) = dispatch_rx.try_recv().unwrap();
+    assert_eq!(args["effective_target_provider"], provider);
+    assert_eq!(args["effective_target_model"], model);
+    assert_eq!(origin, origins.providers["beta"].config_ref);
+    assert_eq!(fork, tools::ForkTurns::None);
 
     assert_eq!(
         prompt(&handle, "p-inherit", "Delegate using the same model").await,
         TurnOutcome::Completed {
             final_text: "spawned-inherit".into()
         }
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "s-inherit").await,
+        InvocationOutcome::Succeeded
     );
     assert!(perm.previews().is_empty());
     let calls = aux.calls_for(AuxModelRole::ApprovalClassify);
@@ -3871,10 +3910,17 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
     let (_, projected) = pending.content.split_once("```json\n").unwrap();
     let (projected, _) = projected.split_once("\n```").unwrap();
     let args: serde_json::Value = serde_json::from_str(projected).unwrap();
+    assert!(args.get("model").is_none());
+    assert_eq!(args["effective_fork_turns"], "all");
     assert_eq!(args["effective_target_provider"], "alpha");
     let parent = handle.snapshot_for_subagent().await.unwrap();
     assert_eq!(args["effective_target_model"], parent.route.model_id);
     assert_eq!(args["cross_provider"], false);
+    let (provider, model, origin, fork) = dispatch_rx.try_recv().unwrap();
+    assert_eq!(args["effective_target_provider"], provider);
+    assert_eq!(args["effective_target_model"], model);
+    assert_eq!(origin, origins.providers["alpha"].config_ref);
+    assert_eq!(fork, tools::ForkTurns::All);
     handle.shutdown().await.unwrap();
 }
 
@@ -4566,9 +4612,21 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     ])
     .auto_on();
     let (sampler_p12, _ctrl_p12) = scripted_handle(vec![completed_calls(vec![
-        tool_call("wa", "write_file", json!({"path": fa, "content": "ok-a"})),
-        tool_call("wb", "write_file", json!({"path": fb, "content": "no-b"})),
-        tool_call("wc", "write_file", json!({"path": fc, "content": "no-c"})),
+        tool_call(
+            "wa",
+            "write_file",
+            json!({"file_path": fa, "content": "ok-a"}),
+        ),
+        tool_call(
+            "wb",
+            "write_file",
+            json!({"file_path": fb, "content": "no-b"}),
+        ),
+        tool_call(
+            "wc",
+            "write_file",
+            json!({"file_path": fc, "content": "no-c"}),
+        ),
     ])]);
     let chat_p12 = ChatStateHandle::spawn(base2.join("p12.jsonl"), "sys".into())
         .await
@@ -4930,7 +4988,7 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
                 "bash",
                 json!({"command": format!("printf fresh > {}", shared_file.display())}),
             ),
-            tool_call("r1", "read_file", json!({"target_file": shared_file})),
+            tool_call("r1", "read_file", json!({"file_path": shared_file})),
         ]),
         completed_text("fifo-done"),
     ]);
@@ -5122,22 +5180,22 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
             completed_calls(vec![tool_call(
                 "r-proj-agent",
                 "read_file",
-                json!({"target_file": ".agents/agents/custom.md"}),
+                json!({"file_path": ".agents/agents/custom.md"}),
             )]),
             completed_calls(vec![tool_call(
                 "w-proj-agent",
                 "write_file",
-                json!({"path": ".agents/agents/custom.md", "content": "hijacked"}),
+                json!({"file_path": ".agents/agents/custom.md", "content": "hijacked"}),
             )]),
             completed_calls(vec![tool_call(
                 "r-user-agent",
                 "read_file",
-                json!({"target_file": user_agent_str}),
+                json!({"file_path": user_agent_str}),
             )]),
             completed_calls(vec![tool_call(
                 "w-user-agent",
                 "write_file",
-                json!({"path": user_agent.display().to_string(), "content": "hijacked"}),
+                json!({"file_path": user_agent.display().to_string(), "content": "hijacked"}),
             )]),
         ],
         |w| {
@@ -5202,7 +5260,7 @@ async fn auto_interleaved_safe_tools_break_refusal_streak_without_forgetting_ret
         script.push(completed_calls(vec![tool_call(
             &format!("read-{i}"),
             "read_file",
-            json!({"target_file":"note.txt"}),
+            json!({"file_path":"note.txt"}),
         )]));
     }
     script.push(bash_call("retry", "basename name-0"));
@@ -5274,7 +5332,7 @@ async fn auto_interactive_unknown_command_only_replans_after_ai_refusal() {
             completed_calls(vec![tool_call(
                 "native",
                 "read_file",
-                json!({"target_file":"readme.txt"}),
+                json!({"file_path":"readme.txt"}),
             )]),
             completed_calls(vec![tool_call(
                 "retry",

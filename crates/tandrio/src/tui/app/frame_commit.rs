@@ -67,6 +67,9 @@ impl TuiView {
     }
 
     pub(super) fn invalidate_unpainted_frame(&mut self) {
+        if let Some(question) = self.question.as_mut() {
+            question.note_frame(false);
+        }
         self.invalidate_rail_frame();
         self.geometry.queue_selection = None;
         self.note_confirmation_frame(false, false);

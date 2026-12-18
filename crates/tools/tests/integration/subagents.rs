@@ -143,6 +143,31 @@ async fn mvp_bridge_auto_allow_and_child_file_op_lock_share_parent() {
 }
 
 #[test]
+fn delegation_defaults_preserve_user_and_tool_precedence() {
+    let policy = tools::SpawnAgentTool::DELEGATION_POLICY;
+    for rule in [
+        "Never delegate or wait against an explicit prohibition",
+        "honor explicit user requests to delegate or wait",
+        "search locally first",
+        "Skip unavailable tools",
+        "For deferred tools use tool_search then tool_call",
+    ] {
+        assert!(policy.contains(rule), "{rule}");
+    }
+    assert!(policy.starts_with(concat!(
+        "Delegation policy:\n",
+        "- Do the work yourself by default. Spawn a subagent only for a concrete, bounded task that can run in parallel without blocking your immediate next step, or when the user explicitly asks for subagents or parallel agent work.\n",
+        "- Do not spawn a subagent to read a specific file, search for a specific definition or symbol, or inspect a small number of files. Use read_file, list_dir, and grep directly; they are faster.\n",
+        "- Before spawning, decide what you will do locally right now. Never delegate the task your next step depends on and then wait for it.\n",
+        "- Do not duplicate work between yourself and a subagent.\n",
+    )));
+    assert!(policy.contains("Reuse the same agent"));
+    assert!(policy.contains("self-contained task"));
+    assert!(policy.contains("Verify and integrate results"));
+    assert!(tools::SpawnAgentTool::DESCRIPTION.contains(policy));
+}
+
+#[test]
 fn agent_path_resolves_arbitrary_depth_and_rejects_traversal_and_raw_ids() {
     use tools::{AgentPath, PathError};
 
@@ -468,6 +493,25 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
     let defs = bridge.tool_definitions();
     let spawn_spec = defs.iter().find(|s| s.name == "spawn_agent").unwrap();
     assert!(!properties(&spawn_spec.parameters).contains_key("description"));
+    assert!(!properties(&spawn_spec.parameters).contains_key("model"));
+    assert!(spawn_spec.description.contains("no parent history"));
+    let mut graded = spawn_spec.parameters.clone();
+    tools::SpawnAgentTool::set_model_grades(&mut graded, true);
+    let schema = graded.to_string();
+    for name in ["explorer", "reviewer"] {
+        assert!(!spawn_spec.description.contains(name));
+        assert!(!schema.contains(name));
+    }
+    assert!(schema.contains("configured model or grade"));
+    let wait = defs.iter().find(|s| s.name == "wait_agent").unwrap();
+    assert!(wait.description.contains("interrupt /root only"));
+    assert!(wait.description.contains("longer wait over polling"));
+    assert!(wait
+        .description
+        .contains("timeout does not mean the child finished"));
+    assert!(wait
+        .description
+        .contains("does not wait for background Bash"));
     let send_spec = defs
         .iter()
         .find(|s| s.name == "send_agent_message")
@@ -561,8 +605,23 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
     }
     assert_eq!(fake.calls().len(), before);
 
-    // spawn_agent trims optional string fields, forwards omitted fork_turns as None,
-    // and preserves trimmed empty model so downstream role resolution can validate.
+    // Omitting a parameter from the schema must also be enforced at dispatch.
+    for model in ["small", "default", "some-provider/real-model", "  "] {
+        let result = bridge
+            .call(
+                ctx(),
+                "spawn_agent",
+                json!({
+                    "task_name": "build", "message": "test", "fork_turns": "none", "model": model
+                }),
+                "c-no-grades",
+            )
+            .await;
+        assert_eq!(result.summary, "invalid_arguments");
+    }
+    assert_eq!(fake.calls().len(), before);
+
+    // spawn_agent trims optional string fields and forwards omitted fork_turns as None.
     let spawn_res = parse_success(
         &bridge
             .call(
@@ -572,7 +631,6 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
                     "task_name": "build",
                     "message": "run tests",
                     "agent_type": "   ",
-                    "model": "  ",
                     "reasoning_effort": " "
                 }),
                 "c-spawn-1",
@@ -587,7 +645,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             message: "run tests".into(),
             agent_type: None,
             fork_turns: None,
-            model: Some("".into()),
+            model: None,
             reasoning_effort: None,
             caller_turn_id: Some("turn-7".into()),
             caller_call_id: "c-spawn-1".into(),

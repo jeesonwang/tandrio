@@ -759,24 +759,20 @@ pub trait AgentControl: Send + Sync {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnAgentArgs {
-    #[schemars(
-        description = "Lowercase task name under the caller, e.g. reviewer-tests or reviewer_tests. Use [a-z0-9_]+(-[a-z0-9_]+)*. Avoid 'root' and agent IDs."
-    )]
+    #[schemars(description = "Use [a-z0-9_]+(-[a-z0-9_]+)*, excluding 'root' and agent IDs.")]
     pub task_name: String,
-    #[schemars(
-        description = "Initial task text. Must be non-blank and at most 64 KiB of UTF-8 bytes. Spaces and newlines are preserved."
-    )]
+    #[schemars(description = "Non-blank task instructions, at most 64 KiB of UTF-8.")]
     pub message: String,
     #[serde(default)]
-    #[schemars(description = "Optional agent role name from the available role catalog.")]
+    #[schemars(description = "Role from the current catalog.")]
     pub agent_type: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional context fork mode: 'all' (default, inherit parent prefix up to this call) or 'none' (fresh context)."
+        description = "Omit for role defaults. 'none' starts fresh. 'all' shares history and forbids model."
     )]
     pub fork_turns: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional model override token.")]
+    #[schemars(skip)]
     pub model: Option<String>,
     #[serde(default)]
     #[schemars(description = "Optional reasoning effort override.")]
@@ -790,7 +786,7 @@ impl SpawnAgentArgs {
         validate_message(&self.message)?;
         match self.fork_turns.as_deref().map(str::trim) {
             Some("all") if self.model.is_some() => {
-                Err("model cannot be passed when fork_turns is 'all'.".into())
+                Err("model cannot be passed when fork_turns is 'all'. Omit model or use fork_turns='none' for a fresh context.".into())
             }
             Some("all") => Ok(Some(ForkTurns::All)),
             Some("none") => Ok(Some(ForkTurns::None)),
@@ -805,26 +801,17 @@ impl SpawnAgentArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendAgentMessageArgs {
-    #[schemars(
-        description = "Canonical or relative path of the target agent in this tree (for example '/root/build', 'recovery', or '/root')."
-    )]
+    #[schemars(description = "Agent path, e.g. '/root/build' or 'build'.")]
     pub target: String,
-    #[schemars(
-        description = "Message text. Must be non-blank and at most 64 KiB of UTF-8 bytes. Spaces and newlines are preserved."
-    )]
+    #[schemars(description = "Non-blank message, at most 64 KiB of UTF-8.")]
     pub message: String,
-    #[schemars(
-        description = "Delivery mode: 'steer', 'queue', or 'note'. Required with no default."
-    )]
     pub mode: AgentMessageMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptAgentArgs {
-    #[schemars(
-        description = "Canonical or relative path of the non-root, non-self agent in this tree whose active turn should be interrupted."
-    )]
+    #[schemars(description = "Another agent's relative or canonical path, excluding '/root'.")]
     pub target: String,
 }
 
@@ -832,9 +819,7 @@ pub struct InterruptAgentArgs {
 #[serde(deny_unknown_fields)]
 pub struct ListAgentsArgs {
     #[serde(default)]
-    #[schemars(
-        description = "Optional canonical or relative path prefix to filter resident agents (matches target and descendants by full path segment)."
-    )]
+    #[schemars(description = "Relative or canonical agent path, including descendants.")]
     pub path_prefix: Option<String>,
 }
 
@@ -851,6 +836,7 @@ pub struct WaitAgentArgs {
 
 pub struct SpawnAgentTool {
     pub(crate) control: Arc<dyn AgentControl>,
+    pub(crate) model_grades: bool,
 }
 
 pub struct SendAgentMessageTool {
@@ -871,8 +857,42 @@ pub struct WaitAgentTool {
 }
 
 impl SpawnAgentTool {
+    /// Guidance shared by the system prompt and the tool declaration.
+    pub const DELEGATION_POLICY: &str = include_str!("../templates/delegation_policy.md");
+
+    /// Guidance shared by current and inherited declarations.
+    pub const DESCRIPTION: &str = concat!(
+        "Spawn a child and return its path on acceptance.\n\n",
+        include_str!("../templates/delegation_policy.md"),
+        "\nUse the returned path. Active names are reserved and reused names get a suffix. \
+        Omit fork_turns and model to follow the role. 'none' gives no parent history. \
+        'all' inherits the parent model and forbids the model argument. If the user names a model, \
+        set fork_turns='none' and let the host resolve it. Never pass a real model name."
+    );
+
+    /// Apply the current session's model grades even to inherited tool declarations.
+    pub fn set_model_grades(schema: &mut serde_json::Value, enabled: bool) {
+        if let Some(properties) = schema
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if enabled {
+                properties.insert("model".into(), serde_json::json!({
+                    "type": "string",
+                    "enum": ["small", "default"],
+                    "description": "Only valid with fork_turns='none'. Omit for any role with a configured model or grade. For an unbound role, 'small' uses the configured small model and 'default' inherits the parent model."
+                }));
+            } else {
+                properties.remove("model");
+            }
+        }
+    }
+
     pub fn new(control: Arc<dyn AgentControl>) -> Self {
-        Self { control }
+        Self {
+            control,
+            model_grades: false,
+        }
     }
 }
 
@@ -897,13 +917,9 @@ impl ListAgentsTool {
 impl WaitAgentTool {
     /// Guidance shared by current and inherited tool declarations.
     pub const DESCRIPTION: &str =
-        "Wait for incoming agent messages, direct subagent turn completions, or new user input (/root only).\n\n\
-         Usage notes:\n\
-         - Accepts only the optional integer timeout_ms.\n\
-         - As a subagent, return your finished work directly in your final response. Use wait_agent only when expecting an incoming message or the completion of a subagent you spawned.\n\
-         - Non-negative values smaller than the minimum clamp up to the minimum, with the actual wait reported.\n\
-         - For background Bash completions, call get_task_output. Use a shorter timeout_ms if you are also waiting for agent activity.\n\
-         - Returns an activity summary and timed_out boolean without consuming message bodies.";
+        "Wait for a message or direct child completion when asked or blocked. New user input can interrupt /root only.\n\
+         Prefer a longer wait over polling. A timeout does not mean the child finished. Check timed_out and keep waiting if requested. \
+         This does not wait for background Bash. Subagents should return finished work directly.";
 
     pub fn new(control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) -> Self {
         Self {
@@ -943,13 +959,7 @@ impl Tool for SpawnAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Spawn a child agent under the caller and return once its path and initial task are accepted.\n\n\
-         Usage notes:\n\
-         - Active names are reserved. Reusing a finished task_name adds a numeric suffix. Use the returned path for follow-ups. Use lowercase letters, digits, underscores and single internal hyphens. 'root' and agent IDs are reserved.\n\
-         - message must be non-blank and at most 64 KiB of UTF-8 bytes; newlines are preserved.\n\
-         - fork_turns defaults to the role's fork_turns or 'all' (inherit parent prefix up to this call) or can be 'none'.\n\
-         - For a full-history fork, state the task and refer to files or line ranges instead of repeating diffs already in the parent conversation.\n\
-         - model cannot be passed when effective fork_turns is 'all'."
+        Self::DESCRIPTION
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -1040,6 +1050,7 @@ impl Tool for SpawnAgentTool {
             fork_turns.insert("type".to_string(), serde_json::json!("string"));
             fork_turns.insert("enum".to_string(), serde_json::json!(["all", "none"]));
         }
+        Self::set_model_grades(&mut schema, self.model_grades);
         schema
     }
 
@@ -1049,7 +1060,17 @@ impl Tool for SpawnAgentTool {
             Err(reason) => return invalid_arguments(&reason),
         };
         let agent_type = normalize_optional_trimmed(args.agent_type);
-        let model = args.model.as_deref().map(str::trim);
+        let model = args.model.as_deref();
+        if let Some(grade) = model {
+            if !self.model_grades {
+                return invalid_arguments("No model grades configured. Omit model.");
+            }
+            if !matches!(grade, "small" | "default") {
+                return invalid_arguments(
+                    "unknown model grade. Use 'small', 'default', or omit model.",
+                );
+            }
+        }
         let reasoning_effort = normalize_optional_trimmed(args.reasoning_effort);
         let call_id = match require_call_id(ctx) {
             Ok(id) => id,
@@ -1090,11 +1111,9 @@ impl Tool for SendAgentMessageTool {
     }
 
     fn description(&self) -> &'static str {
-        "Send a message to an agent in this tree by canonical or relative path.\n\n\
-         Usage notes:\n\
-         - mode is required with no default: 'steer' (inject into current turn or start one), 'queue' (start after current turn finishes, or immediately if idle), or 'note' (deliver to inbox without waking an idle recipient).\n\
-         - Target '/root' accepts only 'note'. Non-path IDs return not_found.\n\
-         - Returns accepted and message_id without echoing the message body."
+        "Message an agent by path.\n\
+         Use 'queue' for the next task, 'steer' to redirect work or start a turn, \
+         or 'note' to inform without waking. Only 'note' can target '/root'. Returns accepted and message_id."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -1160,10 +1179,7 @@ impl Tool for InterruptAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Interrupt the active turn of another non-root agent in this tree without unloading it.\n\n\
-         Usage notes:\n\
-         - Pass target as a canonical or relative path. Targeting '/root' or self is invalid.\n\
-         - Preserves the target agent's background Bash tasks."
+        "Cancel another agent's current turn. The agent stays loaded and background tasks continue."
     }
 
     fn should_defer(&self) -> bool {
@@ -1205,12 +1221,9 @@ impl Tool for ListAgentsTool {
     }
 
     fn description(&self) -> &'static str {
-        "List resident agents in this tree, optionally filtered by a path_prefix.\n\n\
-         Usage notes:\n\
-         - Only currently resident agents are listed (unloaded or evicted agents are omitted until reloaded).\n\
-         - Prefer passing path_prefix to inspect only the target subtree and keep responses within the 64 KiB cap.\n\
-         - path_prefix matches by full path segment (canonical or relative to caller).\n\
-         - For agents whose latest turn has ended (completed, errored, interrupted, or shutdown), rows include last_turn_id (a logical turn identifier, not a UI display ID) and, when assistant text was produced, last_message (tail-capped at 32 KiB) with truncated."
+        "List resident agents.\n\
+         Avoid polling. Use path_prefix after a truncated notice or to fit the 64 KiB limit. \
+         Finished turns include last_turn_id and, when available, last_message (last 32 KiB) with truncated."
     }
 
     fn should_defer(&self) -> bool {
@@ -1277,10 +1290,8 @@ impl Tool for WaitAgentTool {
             timeout.insert(
                 "description".to_string(),
                 serde_json::Value::String(format!(
-                    "Optional wait timeout in milliseconds. Default {}. Minimum {} (smaller non-negative values clamp to minimum). Maximum {}.",
-                    self.wait_bounds.default_ms,
-                    self.wait_bounds.min_ms,
-                    self.wait_bounds.max_ms
+                    "Milliseconds. Default {}. Minimum {} (smaller non-negative values clamp). Maximum {}.",
+                    self.wait_bounds.default_ms, self.wait_bounds.min_ms, self.wait_bounds.max_ms
                 )),
             );
         }

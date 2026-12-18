@@ -141,7 +141,7 @@ fn read_env() -> ScriptedResponse {
             vec![ToolCall {
                 id: "read-env".into(),
                 name: "read_file".into(),
-                arguments: r#"{"target_file":".env"}"#.into(),
+                arguments: r#"{"file_path":".env"}"#.into(),
             }],
         ),
     }])
@@ -1073,7 +1073,7 @@ async fn permission_contains_edit_preview(version: ProtocolFlavor) {
             vec![ToolCall {
                 id: "read-preview".into(),
                 name: "read_file".into(),
-                arguments: json!({"target_file": "preview.txt"}).to_string(),
+                arguments: json!({"file_path": "preview.txt"}).to_string(),
             }],
         ),
     }]);

@@ -51,6 +51,6 @@ The names and quoted descriptions below are tool metadata supplied by the regist
 - "grep": "Search file contents with regular expressions (ripgrep)."
 - "kill_task": "Terminate a running background task."
 - "list_dir": "Lists files and directories in a given path."
-- "todo_write": "Create and manage a structured task list. The user sees this list live — it is your primary way to show progress."
+- "todo_write": "Track progress on complex, multi-step work or when the user requests a task list."
 - "write_file": "Create or overwrite a file."
 </deferred_tools>

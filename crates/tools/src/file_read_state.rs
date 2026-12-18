@@ -88,52 +88,6 @@ impl FileReadKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LocalFileStat {
-    pub mtime: std::time::SystemTime,
-    pub len: u64,
-    #[cfg(unix)]
-    pub dev: u64,
-    #[cfg(unix)]
-    pub ino: u64,
-    #[cfg(unix)]
-    pub ctime: i64,
-    #[cfg(unix)]
-    pub ctime_nsec: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalReadCache {
-    pub key: FileReadKey,
-    pub digest: [u8; 32],
-    pub local_stat: Option<LocalFileStat>,
-    pub revision: Option<TextRevision>,
-}
-
-pub fn local_stat_if_matching_len(path: &Path, expected_len: u64) -> Option<LocalFileStat> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected_len {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(LocalFileStat {
-            mtime: meta.modified().ok()?,
-            len: meta.len(),
-            dev: meta.dev(),
-            ino: meta.ino(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-        })
-    }
-    #[cfg(not(unix))]
-    Some(LocalFileStat {
-        mtime: meta.modified().ok()?,
-        len: meta.len(),
-    })
-}
-
 fn has_ambiguous_local_parent_traversal(cwd: &Path, path: &Path) -> bool {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -484,6 +438,8 @@ pub enum FileReadEvidence {
         total_lines: usize,
         covered_range: Option<RangeInclusive<usize>>,
         truncated_for_context: bool,
+        // Only older numbered results need the raw snapshot and byte range
+        // to verify their display digest. New reads bind the line selection.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_digest: Option<[u8; 32]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,7 +459,6 @@ pub enum FileReadEvidence {
         before_digest: [u8; 32],
         after_digest: [u8; 32],
         total_lines: usize,
-        retain_partial_ranges: bool,
     },
 }
 
@@ -544,283 +499,50 @@ impl FileReadEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ByteCoverage {
-    digest: [u8; 32],
-    len: usize,
-    ranges: Vec<Range<usize>>,
-    paged: bool,
-    // Shrink clipped line requests before switching a single long line to bytes.
-    line_limit: Option<usize>,
-}
-
-impl ByteCoverage {
-    fn insert(&mut self, mut range: Range<usize>) {
-        let first = self.ranges.partition_point(|r| r.end < range.start);
-        let next = self.ranges.partition_point(|r| r.start <= range.end);
-        if first < next {
-            range.start = range.start.min(self.ranges[first].start);
-            range.end = range.end.max(self.ranges[next - 1].end);
-        }
-        self.ranges.splice(first..next, [range]);
-    }
-
-    fn gaps(&self) -> impl Iterator<Item = Range<usize>> + '_ {
-        let starts = std::iter::once(0).chain(self.ranges.iter().map(|r| r.end));
-        let ends = self
-            .ranges
-            .iter()
-            .map(|r| r.start)
-            .chain(std::iter::once(self.len));
-        starts
-            .zip(ends)
-            .filter_map(|(a, b)| (a < b).then_some(a..b))
-    }
-}
-
-// Both inputs are sorted, disjoint runs. Walk each run once even when a
-// long file was read in many noncontiguous pages.
-fn intersect_ranges(
-    left: impl Iterator<Item = Range<usize>>,
-    right: impl Iterator<Item = Range<usize>>,
-) -> Vec<Range<usize>> {
-    let (mut left, mut right) = (left.peekable(), right.peekable());
-    let mut common = Vec::new();
-    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-        let span = a.start.max(b.start)..a.end.min(b.end);
-        if !span.is_empty() {
-            common.push(span);
-        }
-        if a.end <= b.end {
-            left.next();
-        } else {
-            right.next();
-        }
-    }
-    common
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileReadEntry {
     pub digest: [u8; 32],
     pub total_lines: usize,
-    pub covered_lines: Vec<RangeInclusive<usize>>,
-    bytes: Option<ByteCoverage>,
-    pub full_read: bool,
-    // A confirmed offline mismatch requires another submitted read even if
-    // the old bytes subsequently reappear.
+    /// A submitted read or confirmed write established this version.
+    /// A version learned only from an edit or summary is insufficient.
+    pub has_read: bool,
+    // An offline mismatch requires a new read even if the old bytes reappear.
     stale: bool,
-    pub local_stat: Option<LocalFileStat>,
-    pub revision: Option<TextRevision>,
     lru_stamp: u64,
 }
 
 impl FileReadEntry {
-    fn next_read(&self, path: &str) -> (String, serde_json::Value) {
-        if let Some(gap) = self.missing_bytes() {
-            let mut missing = self.bytes.iter().flat_map(ByteCoverage::gaps);
-            let mut ranges = missing
-                .by_ref()
-                .take(5)
-                .map(|part| format!("{}-{}", part.start, part.end - 1))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if missing.next().is_some() {
-                ranges.push_str(", …");
-            }
-            // The reader budgets the variable-length header and selects a
-            // UTF-8 boundary. Overlap with a later page is safe to merge.
-            return (
-                format!("bytes {ranges}"),
-                serde_json::json!({"target_file":path,"byte_offset":gap.start}),
-            );
-        }
-        let mut gaps = Vec::new();
-        let mut start = 1;
-        for covered in &self.covered_lines {
-            if start < *covered.start() {
-                gaps.push(start..=*covered.start() - 1);
-                if gaps.len() > 5 {
-                    break;
-                }
-            }
-            start = covered.end().saturating_add(1);
-        }
-        if gaps.len() <= 5 && start <= self.total_lines {
-            gaps.push(start..=self.total_lines);
-        }
-        let Some(first) = gaps.first() else {
-            return ("full text".into(), serde_json::json!({"target_file":path}));
-        };
-        let mut ranges = gaps
-            .iter()
-            .take(5)
-            .map(|r| format!("{}-{}", r.start(), r.end()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if gaps.len() > 5 {
-            ranges.push_str(", …");
-        }
-        let limit = self
-            .bytes
-            .as_ref()
-            .and_then(|b| b.line_limit)
-            .unwrap_or(1000);
-        (
-            format!("lines {ranges}"),
-            serde_json::json!({"target_file":path,"offset":first.start(),"limit":(*first.end()-*first.start()+1).min(limit)}),
-        )
-    }
-
     fn new(digest: [u8; 32], total_lines: usize) -> Self {
         Self {
             digest,
             total_lines,
-            covered_lines: Vec::new(),
-            bytes: None,
-            full_read: false,
+            has_read: false,
             stale: false,
-            local_stat: None,
-            revision: None,
             lru_stamp: 0,
         }
     }
 
-    fn full(digest: [u8; 32], total_lines: usize) -> Self {
-        let mut entry = Self::new(digest, total_lines);
-        entry.full_read = true;
-        if total_lines != 0 {
-            entry.covered_lines.push(1..=total_lines);
-        }
-        entry
-    }
-
-    /// First missing raw byte interval when a byte continuation is appropriate.
-    pub fn missing_bytes(&self) -> Option<Range<usize>> {
-        self.bytes
-            .as_ref()
-            .filter(|b| b.paged && !self.full_read)?
-            .gaps()
-            .next()
-    }
-
-    /// Retain the version for stale checks after the visible text is dropped.
-    pub fn clear_coverage(&mut self) {
-        self.full_read = false;
-        self.covered_lines.clear();
-        self.bytes = None;
-    }
-
-    /// Carry a baseline across a visibility boundary without transferring
-    /// model coverage, filesystem metadata, or backend revision tokens.
+    /// Preserve stale checks across a visibility boundary without granting an overwrite.
     pub fn version_only(&self) -> Self {
         Self {
-            stale: self.stale,
-            lru_stamp: self.lru_stamp,
-            ..Self::new(self.digest, self.total_lines)
+            has_read: false,
+            ..*self
         }
     }
 
-    /// A known version differs from the backend on restore.
     pub fn mark_stale(&mut self) {
-        *self = self.version_only();
+        self.has_read = false;
         self.stale = true;
     }
 
-    /// Keep only text both snapshots prove was visible at this version.
-    /// Line indexes are normalized, while byte offsets require the same raw file.
-    pub fn intersect_coverage(&mut self, other: &Self) {
+    /// Compaction and forks can only retain a read of the same version.
+    pub fn intersect_read(&mut self, other: &Self) {
         if self.stale || other.stale {
             self.mark_stale();
-        } else if self.digest != other.digest || self.total_lines != other.total_lines {
-            self.clear_coverage();
-        } else if !other.full_read {
-            if self.full_read {
-                self.full_read = false;
-                self.covered_lines.clone_from(&other.covered_lines);
-                self.bytes.clone_from(&other.bytes);
-                return;
-            }
-            let zero_based = |r: &RangeInclusive<usize>| *r.start() - 1..*r.end();
-            self.covered_lines = intersect_ranges(
-                self.covered_lines.iter().map(zero_based),
-                other.covered_lines.iter().map(zero_based),
-            )
-            .into_iter()
-            .map(|r| r.start + 1..=r.end)
-            .collect();
-            match (&mut self.bytes, &other.bytes) {
-                (Some(a), Some(b)) if a.digest == b.digest && a.len == b.len => {
-                    a.ranges = intersect_ranges(a.ranges.iter().cloned(), b.ranges.iter().cloned());
-                }
-                _ => self.bytes = None,
-            }
-        }
-    }
-
-    fn check_byte_coverage(&mut self) {
-        if self.bytes.as_ref().is_some_and(
-            |b| matches!(b.ranges.as_slice(), [span] if span.start == 0 && span.end == b.len),
-        ) {
-            self.full_read = true;
-            self.covered_lines.clear();
-            if self.total_lines != 0 {
-                self.covered_lines.push(1..=self.total_lines);
-            }
-        }
-    }
-
-    pub fn merge_coverage(&mut self, other: &Self) {
-        if self.digest != other.digest || self.total_lines != other.total_lines {
-            return;
-        }
-        if other.full_read {
-            self.full_read = true;
-            self.covered_lines.clone_from(&other.covered_lines);
         } else {
-            for range in &other.covered_lines {
-                self.cover(range);
-            }
-            if let Some(incoming) = &other.bytes {
-                match &mut self.bytes {
-                    None => self.bytes = Some(incoming.clone()),
-                    Some(bytes) if bytes.digest == incoming.digest && bytes.len == incoming.len => {
-                        bytes.paged |= incoming.paged;
-                        for range in &incoming.ranges {
-                            bytes.insert(range.clone());
-                        }
-                    }
-                    Some(_) => return,
-                }
-                self.check_byte_coverage();
-            }
+            self.has_read &= other.has_read
+                && self.digest == other.digest
+                && self.total_lines == other.total_lines;
         }
-    }
-
-    fn cover(&mut self, range: &RangeInclusive<usize>) {
-        if self.full_read
-            || range.is_empty()
-            || *range.start() == 0
-            || *range.end() > self.total_lines
-        {
-            return;
-        }
-
-        let mut start = *range.start();
-        let mut end = *range.end();
-        let first = self
-            .covered_lines
-            .partition_point(|existing| existing.end().saturating_add(1) < start);
-        let mut next = first;
-        while let Some(existing) = self.covered_lines.get(next) {
-            if *existing.start() > end.saturating_add(1) {
-                break;
-            }
-            start = start.min(*existing.start());
-            end = end.max(*existing.end());
-            next += 1;
-        }
-        self.covered_lines.splice(first..next, [start..=end]);
-        self.full_read = start == 1 && end == self.total_lines;
     }
 }
 
@@ -1142,24 +864,6 @@ impl FileReadState {
         };
     }
 
-    pub fn set_local_cache(
-        &self,
-        key: &FileReadKey,
-        digest: [u8; 32],
-        local_stat: Option<LocalFileStat>,
-        revision: Option<TextRevision>,
-    ) {
-        let mut inner = self.inner.lock().expect("file read state");
-        if let Some(entry) = inner.entries.get_mut(key) {
-            if entry.digest == digest {
-                entry.local_stat = local_stat;
-                if revision.is_some() {
-                    entry.revision = revision;
-                }
-            }
-        }
-    }
-
     pub fn remember_version(&self, key: &FileReadKey, digest: [u8; 32], total_lines: usize) {
         let mut inner = self.inner.lock().expect("file read state");
         if inner
@@ -1178,105 +882,47 @@ impl FileReadState {
         let key = evidence.key();
         inner.pending.remove(key);
         let previous = inner.entries.remove(key);
-        let entry = match evidence {
+        let (digest, total_lines, has_read) = match evidence {
             FileReadEvidence::Read {
                 digest,
                 total_lines,
                 covered_range,
-                truncated_for_context,
-                raw_digest,
-                raw_len,
-                byte_range,
-                display_digest,
                 ..
             } => {
-                let mut entry = previous
-                    .filter(|entry| {
-                        !entry.stale && entry.digest == *digest && entry.total_lines == *total_lines
-                    })
-                    .unwrap_or_else(|| FileReadEntry::new(*digest, *total_lines));
-                let legacy = raw_digest.is_none()
-                    && raw_len.is_none()
-                    && byte_range.is_none()
-                    && display_digest.is_none();
-                if let (Some(raw), Some(len)) = (raw_digest, raw_len) {
-                    // Logical lines survive normalized-equivalent newline/BOM changes.
-                    // Raw positions do not.
-                    if entry
-                        .bytes
-                        .as_ref()
-                        .is_some_and(|b| b.digest != *raw || b.len != *len)
-                    {
-                        entry.bytes = None;
+                // A truncated result still shows file content. An empty selection
+                // in a nonempty file does not establish a read.
+                let visible = match covered_range {
+                    Some(range) => {
+                        !range.is_empty() && *range.start() > 0 && *range.end() <= *total_lines
                     }
-                    let bytes = entry.bytes.get_or_insert_with(|| ByteCoverage {
-                        digest: *raw,
-                        len: *len,
-                        ranges: Vec::new(),
-                        paged: false,
-                        line_limit: None,
-                    });
-                    if *truncated_for_context {
-                        let count = covered_range
-                            .as_ref()
-                            .map_or(0, |r| r.end().saturating_sub(*r.start()) + 1);
-                        if count <= 1 {
-                            bytes.paged = true;
-                        } else {
-                            bytes.line_limit =
-                                Some(bytes.line_limit.unwrap_or(1000).min(count / 2));
-                        }
-                    } else if let Some(range) = byte_range.as_ref().filter(|r| {
-                        display_digest.is_some()
-                            && r.end <= *len
-                            && *total_lines <= *len
-                            && (r.start < r.end && *total_lines != 0
-                                || *len == 0 && r.start == 0 && *digest == file_read_digest(""))
-                    }) {
-                        bytes.paged |= covered_range.is_none();
-                        if let (Some(limit), Some(lines)) = (&mut bytes.line_limit, covered_range) {
-                            *limit = (*limit).min(lines.end().saturating_sub(*lines.start()) + 1);
-                        }
-                        bytes.insert(range.clone());
-                        entry.check_byte_coverage();
-                        if let Some(lines) = covered_range {
-                            entry.cover(lines);
-                        }
-                    }
-                } else if legacy && !truncated_for_context {
-                    if let Some(range) = covered_range {
-                        entry.cover(range);
-                    } else if *total_lines == 0 && *digest == file_read_digest("") {
-                        entry.full_read = true;
+                    None => *total_lines == 0 && *digest == file_read_digest(""),
+                };
+                if !visible {
+                    if let Some(entry) = previous.filter(|e| e.digest == *digest) {
+                        inner.insert(key, entry);
+                        return;
                     }
                 }
-                entry
+                (*digest, *total_lines, visible)
             }
             FileReadEvidence::Write {
                 digest,
                 total_lines,
                 ..
-            } => FileReadEntry::full(*digest, *total_lines),
+            } => (*digest, *total_lines, true),
             FileReadEvidence::Replace {
                 before_digest,
                 after_digest,
                 total_lines,
-                retain_partial_ranges,
                 ..
-            } => match previous.filter(|entry| entry.digest == *before_digest) {
-                Some(entry) if entry.full_read => FileReadEntry::full(*after_digest, *total_lines),
-                Some(mut entry)
-                    if entry.total_lines == *total_lines
-                        && (before_digest == after_digest || *retain_partial_ranges) =>
-                {
-                    if before_digest != after_digest {
-                        entry.bytes = None;
-                    }
-                    entry.digest = *after_digest;
-                    entry
-                }
-                _ => FileReadEntry::new(*after_digest, *total_lines),
-            },
+            } => {
+                let inherited = previous.is_some_and(|e| e.has_read && e.digest == *before_digest);
+                (*after_digest, *total_lines, inherited)
+            }
+        };
+        let entry = FileReadEntry {
+            has_read,
+            ..FileReadEntry::new(digest, total_lines)
         };
         inner.insert(key, entry);
     }
@@ -1294,9 +940,6 @@ pub enum EditPrecondition {
     ConfidentialWrite,
     DeferredReadApproval,
     Missing,
-    VerifiedUnchanged {
-        revision: Option<TextRevision>,
-    },
     Verified {
         text: String,
         revision: TextRevision,
@@ -1305,7 +948,7 @@ pub enum EditPrecondition {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EditGuardError {
-    #[error("read the entire file with read_file before overwriting it")]
+    #[error("read the file with read_file before overwriting it")]
     Unread,
     #[error("the previous version can no longer be verified. Read it again with read_file before retrying")]
     Invalidated,
@@ -1313,8 +956,6 @@ pub enum EditGuardError {
     PendingRead,
     #[error("the file changed since your last read or write. Read it again with read_file before retrying")]
     Stale,
-    #[error("read the entire file with read_file before overwriting it")]
-    IncompleteCoverage,
     #[error("read denied by permission policy")]
     BlockedRead,
     #[error(
@@ -1336,7 +977,7 @@ impl EditGuardError {
         let display = || ctx.format_display_path(path);
         let message = match self {
             Self::Unread => format!(
-                "Read the entire file {:?} with read_file before overwriting it. grep and shell output do not count.",
+                "Read {:?} with read_file before overwriting it. grep and shell output do not count.",
                 display()
             ),
             Self::Invalidated => format!(
@@ -1351,23 +992,6 @@ impl EditGuardError {
                 "Review the pending read_file result for {:?} before retrying the overwrite.",
                 display()
             ),
-            Self::IncompleteCoverage => {
-                if ctx.read_guard.as_ref().is_some_and(|guard| {
-                    guard.blocks_read(&ctx.policy_path(path), &ReadGuardPhase::Preview)
-                }) {
-                    return self.tool_result(summary);
-                }
-                let Some(entry) = ctx.file_read_key(path)
-                    .and_then(|key| ctx.file_reads.as_ref()?.get(&key))
-                else {
-                    return self.tool_result(summary);
-                };
-                let name = display();
-                let (missing, args) = entry.next_read(&name);
-                format!(
-                    "Cannot overwrite {name:?}. Missing {missing}. Call read_file with {args}. For a targeted replacement, use edit_file."
-                )
-            }
             Self::Backend(err) if err.kind() == crate::BackendErrorKind::Unsupported
                 && err.user_message().starts_with("file is not utf-8") =>
             {
@@ -1466,11 +1090,9 @@ pub async fn validate_edit_precondition(
     })?;
     let baseline = reads.get(&key);
     let pending = reads.pending_read(&key);
-    let missing_coverage = |partial: bool| {
+    let unread = || {
         if pending.is_some() {
             EditGuardError::PendingRead
-        } else if partial {
-            EditGuardError::IncompleteCoverage
         } else {
             EditGuardError::Unread
         }
@@ -1495,10 +1117,7 @@ pub async fn validate_edit_precondition(
             EditOpKind::EditFile if matches!(phase, ReadGuardPhase::Preview) => {
                 Ok(EditPrecondition::DeferredReadApproval)
             }
-            EditOpKind::WriteFile if baseline.is_none() => Err(missing_coverage(false)),
-            EditOpKind::WriteFile if baseline.is_some_and(|b| !b.full_read) => {
-                Err(missing_coverage(true))
-            }
+            EditOpKind::WriteFile if baseline.is_none_or(|b| !b.has_read) => Err(unread()),
             EditOpKind::WriteFile => Err(EditGuardError::WriteRequiresReadApproval),
             EditOpKind::EditFile => Err(EditGuardError::BlockedRead),
         };
@@ -1507,23 +1126,6 @@ pub async fn validate_edit_precondition(
     if pending == Some(true) || baseline.as_ref().is_some_and(|entry| entry.stale) {
         return Err(EditGuardError::Stale);
     }
-    if op == EditOpKind::WriteFile && ctx.is_local_native_file_io() {
-        if let Some(ref baseline) = baseline {
-            if let Some(expected_stat) = baseline.local_stat {
-                if local_stat_if_matching_len(&policy_path, expected_stat.len)
-                    == Some(expected_stat)
-                {
-                    if !baseline.full_read {
-                        return Err(missing_coverage(true));
-                    }
-                    return Ok(EditPrecondition::VerifiedUnchanged {
-                        revision: baseline.revision.clone(),
-                    });
-                }
-            }
-        }
-    }
-
     let snapshot = ctx
         .read_text_snapshot(&policy_path)
         .await
@@ -1549,18 +1151,14 @@ pub async fn validate_edit_precondition(
         }
         return match op {
             EditOpKind::EditFile => Ok(EditPrecondition::Verified { text, revision }),
-            EditOpKind::WriteFile => Err(missing_coverage(false)),
+            EditOpKind::WriteFile => Err(unread()),
         };
     };
     if current_digest != baseline.digest {
         return Err(EditGuardError::Stale);
     }
-    if ctx.is_local_native_file_io() {
-        let local_stat = local_stat_if_matching_len(&policy_path, text.len() as u64);
-        reads.set_local_cache(&key, baseline.digest, local_stat, Some(revision.clone()));
-    }
-    if op == EditOpKind::WriteFile && !baseline.full_read {
-        return Err(missing_coverage(true));
+    if op == EditOpKind::WriteFile && !baseline.has_read {
+        return Err(unread());
     }
     Ok(EditPrecondition::Verified { text, revision })
 }
@@ -1726,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn read_state_merges_ranges_only_for_matching_digest() {
+    fn read_state_tracks_visible_reads_and_only_inherits_across_matching_edits() {
         let cwd = Path::new("/workspace");
         let state = FileReadState::default();
         let target = key(cwd, "file.txt");
@@ -1743,52 +1341,35 @@ mod tests {
                 display_digest: None,
             });
         };
-        let replace = |before_digest, after_digest, total_lines, retain_partial_ranges| {
+        let replace = |before_digest, after_digest, total_lines| {
             state.apply(&FileReadEvidence::Replace {
                 key: target.clone(),
                 before_digest,
                 after_digest,
                 total_lines,
-                retain_partial_ranges,
             });
         };
         read([1; 32], 4, Some(1..=2), false);
-        read([1; 32], 4, Some(3..=4), true);
-        let partial = state.get(&target).unwrap();
-        assert_eq!(partial.covered_lines, vec![1..=2]);
-        assert!(!partial.full_read);
+        assert!(state.get(&target).unwrap().has_read);
 
-        read([1; 32], 4, Some(3..=4), false);
-        let full = state.get(&target).unwrap();
-        assert_eq!(full.covered_lines, vec![1..=4]);
-        assert!(full.full_read);
-        replace([1; 32], [2; 32], 3, false);
-        let full = state.get(&target).unwrap();
-        assert_eq!(full.covered_lines, vec![1..=3]);
-        assert!(full.full_read);
-
-        replace([9; 32], [3; 32], 3, true);
+        replace([1; 32], [2; 32], 3);
+        assert!(state.get(&target).unwrap().has_read);
+        replace([9; 32], [3; 32], 3);
         let unchained = state.get(&target).unwrap();
         assert_eq!(unchained.digest, [3; 32]);
-        assert!(unchained.covered_lines.is_empty());
-        assert!(!unchained.full_read);
+        assert!(!unchained.has_read);
 
-        read([3; 32], 3, Some(1..=1), false);
-        replace([3; 32], [3; 32], 3, false);
-        assert_eq!(state.get(&target).unwrap().covered_lines, vec![1..=1]);
-        replace([3; 32], [4; 32], 3, true);
-        assert_eq!(state.get(&target).unwrap().covered_lines, vec![1..=1]);
-        read([5; 32], 3, Some(2..=3), false);
-        assert_eq!(state.get(&target).unwrap().covered_lines, vec![2..=3]);
-        read([6; 32], 3, Some(1..=3), true);
+        read([4; 32], 3, Some(2..=2), true);
         let truncated = state.get(&target).unwrap();
-        assert_eq!(truncated.digest, [6; 32]);
-        assert!(truncated.covered_lines.is_empty());
+        assert_eq!(truncated.digest, [4; 32]);
+        assert!(truncated.has_read);
 
+        read([5; 32], 3, None, false);
+        assert!(!state.get(&target).unwrap().has_read);
+        read([5; 32], 3, Some(4..=4), false);
+        assert!(!state.get(&target).unwrap().has_read);
         read(file_read_digest(""), 0, None, false);
-        let empty = state.get(&target).unwrap();
-        assert_eq!(empty.total_lines, 0);
-        assert!(empty.full_read);
+        assert!(state.get(&target).unwrap().has_read);
     }
 
     #[test]
@@ -1807,8 +1388,7 @@ mod tests {
         }
         let hot = key(cwd, "0.txt");
         let written = state.get(&hot).unwrap();
-        assert!(written.full_read);
-        assert_eq!(written.covered_lines, vec![1..=2]);
+        assert!(written.has_read);
 
         store(4096);
         let snapshot = state.snapshot();
@@ -1865,87 +1445,6 @@ mod tests {
                 .await
                 .is_ok()
         );
-    }
-
-    #[tokio::test]
-    async fn continuation_uses_the_page_budget_and_recovers_line_numbers() {
-        use crate::{
-            implementations::read_file::{ReadFileArgs, ReadFileTool},
-            Tool,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let state = FileReadState::default();
-        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
-            .with_file_reads(FileReadPathMode::Native, state.clone());
-        for (name, body) in [
-            ("multi", "01234567890123456789\n".repeat(1000)),
-            ("long", "a".repeat(49_500)),
-        ] {
-            std::fs::write(dir.path().join(name), body).unwrap();
-            for limit in [None, Some(8)] {
-                let read = ReadFileTool
-                    .run(
-                        &ctx,
-                        ReadFileArgs {
-                            target_file: name.into(),
-                            offset: None,
-                            limit,
-                            byte_offset: None,
-                            byte_limit: None,
-                        },
-                    )
-                    .await;
-                let proof = read.file_read_evidence.unwrap();
-                state.apply(&proof);
-                let entry = state.get(proof.key()).unwrap();
-                let (msg, args) = entry.next_read(name);
-                if name == "long" {
-                    assert_eq!(
-                        args,
-                        serde_json::json!({"target_file":"long","byte_offset":0})
-                    );
-                } else if limit.is_some() {
-                    assert_eq!(msg, "lines 9-1000");
-                    assert_eq!(args["offset"], 9);
-                    assert!(args["limit"].as_u64().unwrap() <= 8);
-                } else {
-                    assert!(args["limit"].as_u64().is_some_and(|n| n < 1000));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn intersect_coverage_preserves_only_same_snapshot_byte_ranges() {
-        let key = key(Path::new("/workspace"), "page");
-        let pages = |raw, spans: &[Range<usize>]| {
-            let state = FileReadState::default();
-            for span in spans {
-                state.apply(&FileReadEvidence::Read {
-                    key: key.clone(),
-                    digest: [1; 32],
-                    total_lines: 3,
-                    covered_range: None,
-                    truncated_for_context: false,
-                    raw_digest: Some([raw; 32]),
-                    raw_len: Some(30),
-                    byte_range: Some(span.clone()),
-                    display_digest: Some([0; 32]),
-                });
-            }
-            state.get(&key).unwrap()
-        };
-        let mut live = pages(2, &[0..12, 15..25]);
-        let replay = pages(2, &[5..10, 11..17, 23..30]);
-        live.intersect_coverage(&replay);
-        assert!(!live.full_read);
-        assert_eq!(
-            live.bytes.as_ref().unwrap().ranges,
-            vec![5..10, 11..12, 15..17, 23..25]
-        );
-        live.intersect_coverage(&pages(3, &[1..7, 8..21]));
-        assert!(live.bytes.is_none());
-        assert!(!live.full_read);
     }
 
     #[test]
@@ -2446,7 +1945,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_ask_write_requires_current_read_proof() {
+    async fn read_ask_write_requires_permission_to_recheck_the_digest() {
         let backend = Arc::new(CountingBackend::default());
         let reads = FileReadState::default();
         let session = session_with_rules(&[(RuleAction::Ask, RuleTool::Read)]);
@@ -2459,11 +1958,6 @@ mod tests {
             Err(EditGuardError::Unread)
         ));
         record_read(&reads, "old\nother\n", 1..=1);
-        assert!(matches!(
-            validate_edit_precondition(&preview, path, EditOpKind::WriteFile).await,
-            Err(EditGuardError::IncompleteCoverage)
-        ));
-        record_read(&reads, "old\nother\n", 2..=2);
         assert!(matches!(
             validate_edit_precondition(&preview, path, EditOpKind::WriteFile).await,
             Err(EditGuardError::WriteRequiresReadApproval)
@@ -2777,56 +2271,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_stat_fast_path_skips_read_for_unchanged_write_and_refreshes_on_touch() {
+    async fn overwrite_checks_content_even_when_size_and_modified_time_match() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = std::fs::canonicalize(dir.path()).unwrap();
         let path = cwd.join("note.txt");
-        let body = "hello fast path\n";
+        let body = "first\nsecond\n";
         std::fs::write(&path, body).unwrap();
 
         let reads = FileReadState::default();
         let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
             .with_file_reads(FileReadPathMode::Native, reads.clone());
         let key = ctx.file_read_key(&path).unwrap();
-        let digest = file_read_digest(body);
-        reads.apply(&FileReadEvidence::Write {
-            key: key.clone(),
-            digest,
-            total_lines: 1,
+        reads.apply(&FileReadEvidence::Read {
+            key,
+            digest: file_read_digest(body),
+            total_lines: 2,
+            covered_range: Some(1..=1),
+            truncated_for_context: false,
+            raw_digest: None,
+            raw_len: None,
+            byte_range: None,
+            display_digest: None,
         });
-        let initial_stat = local_stat_if_matching_len(&path, body.len() as u64).unwrap();
-        reads.set_local_cache(
-            &key,
-            digest,
-            Some(initial_stat),
-            Some(TextRevision {
-                token: "rev-1".into(),
-            }),
-        );
-
-        let checked = validate_edit_precondition(&ctx, &path, EditOpKind::WriteFile)
-            .await
-            .unwrap();
-        assert_eq!(
-            checked,
-            EditPrecondition::VerifiedUnchanged {
-                revision: Some(TextRevision {
-                    token: "rev-1".into()
-                })
-            }
-        );
-
-        // Simulate mtime change with identical bytes (touch): slow path verifies digest
-        // and refreshes cached local_stat + revision.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(&path, body).unwrap();
-        let after_touch = local_stat_if_matching_len(&path, body.len() as u64).unwrap();
-        assert_ne!(after_touch.mtime, initial_stat.mtime);
-
-        let rechecked = validate_edit_precondition(&ctx, &path, EditOpKind::WriteFile)
-            .await
-            .unwrap();
-        assert!(matches!(rechecked, EditPrecondition::Verified { .. }));
-        assert_eq!(reads.get(&key).unwrap().local_stat, Some(after_touch));
+        // A new timestamp alone does not invalidate an unchanged file.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let timestamp =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        file.set_modified(timestamp).unwrap();
+        assert!(matches!(
+            validate_edit_precondition(&ctx, &path, EditOpKind::WriteFile).await,
+            Ok(EditPrecondition::Verified { .. })
+        ));
+        // Change only the unseen line, keeping both size and timestamp identical.
+        std::fs::write(&path, "first\nSECOND\n").unwrap();
+        file.set_modified(timestamp).unwrap();
+        assert!(matches!(
+            validate_edit_precondition(&ctx, &path, EditOpKind::WriteFile).await,
+            Err(EditGuardError::Stale)
+        ));
     }
 }

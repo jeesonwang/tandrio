@@ -284,7 +284,14 @@ async fn catalog_two_turn_discovery_unwraps_mcp_permissions_kill_task_and_ask_us
                 json!({
                     "name": "ask_user",
                     "arguments": {
-                        "question": "Continue deploy?"
+                        "questions": [{
+                            "header": "Deploy",
+                            "question": "Continue deploy?",
+                            "options": [
+                                {"label": "Yes", "description": "Proceed with deploy"},
+                                {"label": "No", "description": "Abort deploy"}
+                            ]
+                        }]
                     }
                 }),
             )],
@@ -695,11 +702,7 @@ async fn eager_deferred_edit_file_allows_first_edit_and_replay() {
             // Prompt 2: read_file, then edit_file via tool_call -> succeeds!
             completed_with_calls(
                 "",
-                vec![call(
-                    "e-read",
-                    "read_file",
-                    json!({"target_file": "foo.txt"}),
-                )],
+                vec![call("e-read", "read_file", json!({"file_path": "foo.txt"}))],
             ),
             completed_with_calls(
                 "",
@@ -940,7 +943,7 @@ async fn v4_session_reused_call_ids_preserve_reviewed_declarations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session() {
+async fn deferred_spawn_keeps_policy_and_exposes_only_configured_grades() {
     struct DummyResolver;
     #[async_trait]
     impl shell::ChildConfigResolver for DummyResolver {
@@ -956,7 +959,17 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
     let cfg = ToolsConfig::default()
         .with_mode(ToolsLoadMode::Auto)
         .with_eager(["read_file"]);
-    let (sampler, probe) = scripted_handle(vec![completed_text("ok")]);
+    let (sampler, probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![call(
+                "search-spawn",
+                "tool_search",
+                json!({"query": "select:spawn_agent"}),
+            )],
+        ),
+        completed_text("ok"),
+    ]);
     let route = shell::RouteSnapshot {
         route_name: "default".into(),
         model_id: "gpt-5".into(),
@@ -1021,6 +1034,7 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
         "test",
         "gpt-5",
     ))
+    .with_small_model(shell::SmallModelRoute::Available(route.clone()))
     .with_active_route(route)
     .with_child_config_resolver(Arc::new(DummyResolver))
     .with_storage(chat::SessionStorageLayout {
@@ -1050,13 +1064,47 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
     assert!(tools.contains("tool_search"));
     assert!(tools.contains("tool_call"));
     assert!(!tools.contains("spawn_agent"));
+    assert!(!tools.contains("list_dir"));
+    assert!(!tools.contains("grep"));
 
     let sys = request_system_content(&reqs[0]);
     assert!(sys.contains("- Available roles:"), "{sys}");
-    assert!(sys.contains("- Available models:"), "{sys}");
-    assert!(sys.contains("# Multi-Agent Coordination"), "{sys}");
-    assert!(sys.contains("gpt-5"), "{sys}");
+    assert!(!sys.contains("- Available models:"), "{sys}");
+    assert!(
+        sys.contains("# Multi-Agent Coordination\n\nDelegation policy:\n"),
+        "{sys}"
+    );
+    assert!(!sys.contains("gpt-5"), "{sys}");
     assert!(sys.contains("- `spawn_agent` (deferred):"), "{sys}");
+    let policy = tools::SpawnAgentTool::DELEGATION_POLICY.trim_end();
+    assert!(sys.contains(policy));
+    let (_, deferred) = sys.split_once("<deferred_tools>\n").unwrap();
+    assert!(deferred.contains("- \"grep\":"));
+    assert!(deferred.contains("- \"list_dir\":"));
+    let result = &tool_result_for(&reqs[1].items, "search-spawn").content;
+    assert!(
+        result.contains("Do the work yourself by default."),
+        "{result}"
+    );
+    assert!(!result.contains("gpt-5"), "{result}");
+    let declaration: Value = serde_json::from_str(
+        result
+            .split_once("<function>")
+            .unwrap()
+            .1
+            .split_once("</function>")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert!(declaration["description"]
+        .as_str()
+        .unwrap()
+        .contains(policy));
+    assert_eq!(
+        declaration["parameters"]["properties"]["model"]["enum"],
+        json!(["small", "default"])
+    );
 
     handle.shutdown().await.unwrap();
 }
@@ -1094,7 +1142,7 @@ async fn explorer_role_uses_bridge_under_eager_and_keeps_read_only_scope() {
                     call(
                         "ex-ls",
                         "tool_call",
-                        json!({"name": "list_dir", "arguments": {"target_directory": "."}}),
+                        json!({"name": "list_dir", "arguments": {"file_path": "."}}),
                     ),
                     call(
                         "ex-bash-denied",
@@ -1249,7 +1297,7 @@ async fn bridged_uppercase_read_file_replays_evidence_on_resume() {
                 vec![call(
                     "u-read",
                     "tool_call",
-                    json!({"name": "READ_FILE", "arguments": {"target_file": "upper.txt"}}),
+                    json!({"name": "READ_FILE", "arguments": {"file_path": "upper.txt"}}),
                 )],
             ),
             completed_text("read upper"),

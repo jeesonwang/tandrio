@@ -802,6 +802,16 @@ fn scope_authorized(
 }
 
 impl SamplingAccess for ConnectionAuth {
+    fn allows_child_model(&self, provider: &str, model: &str) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let snapshot = self.catalog.snapshot();
+        observe_catalog(&mut state, &snapshot);
+        provider_authorized(&state, &snapshot, provider)
+            && override_allows_model(&snapshot, provider, model)
+    }
+
     fn owner(&self) -> SamplingOwner {
         self.authority.owner()
     }

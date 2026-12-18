@@ -303,7 +303,7 @@ async fn cancel_during_permission() {
         vec![tool_call(
             "c1",
             "write_file",
-            r#"{"path":"tmp/x","content":"secret"}"#,
+            r#"{"file_path":"tmp/x","content":"secret"}"#,
         )],
     )]);
     let spawned = spawn_session_with(sampler, perm.clone()).await;
@@ -402,8 +402,8 @@ async fn remaining_calls_get_cancelled_results() {
     let (sampler, _probe) = scripted_handle(vec![completed_with_calls(
         "",
         vec![
-            tool_call("c1", "write_file", r#"{"path":"a.txt","content":"1"}"#),
-            tool_call("c2", "write_file", r#"{"path":"b.txt","content":"2"}"#),
+            tool_call("c1", "write_file", r#"{"file_path":"a.txt","content":"1"}"#),
+            tool_call("c2", "write_file", r#"{"file_path":"b.txt","content":"2"}"#),
         ],
     )]);
     let spawned = spawn_session_with(sampler, perm).await;
@@ -450,7 +450,7 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
         vec![tool_call(
             "c1",
             "write_file",
-            r#"{"path":"tmp/x","content":"secret"}"#,
+            r#"{"file_path":"tmp/x","content":"secret"}"#,
         )],
     )]);
     let cwd = dir.path().to_path_buf();

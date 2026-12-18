@@ -434,8 +434,8 @@ async fn globstar_env_matches_cwd_and_nested() {
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("c1", "read_file", r#"{"target_file":".env"}"#),
-                    tool_call("c2", "read_file", r#"{"target_file":"src/.env"}"#),
+                    tool_call("c1", "read_file", r#"{"file_path":".env"}"#),
+                    tool_call("c2", "read_file", r#"{"file_path":"src/.env"}"#),
                 ],
             ),
             completed_text("denied"),
@@ -501,7 +501,7 @@ async fn grep_does_not_taint_checkpoint() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"note.txt","content":"v1"}"#,
+                r#"{"file_path":"note.txt","content":"v1"}"#,
             )],
         ),
         completed_text("wrote v1"),
@@ -509,7 +509,11 @@ async fn grep_does_not_taint_checkpoint() {
             "",
             vec![
                 tool_call("c2", "grep", r#"{"pattern":"x"}"#),
-                tool_call("c3", "write_file", r#"{"path":"note.txt","content":"v2"}"#),
+                tool_call(
+                    "c3",
+                    "write_file",
+                    r#"{"file_path":"note.txt","content":"v2"}"#,
+                ),
             ],
         ),
         completed_text("grepped"),

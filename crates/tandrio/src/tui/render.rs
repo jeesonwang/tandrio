@@ -6339,12 +6339,12 @@ diff --git a/script.sql b/script.sql
             ),
             (
                 "write_file",
-                serde_json::json!({"path":"a.rs", "content":"proposed content"}),
+                serde_json::json!({"file_path":"a.rs", "content":"proposed content"}),
                 "failed to write a.rs: denied",
             ),
             (
                 "list_dir",
-                serde_json::json!({"target_directory":"missing"}),
+                serde_json::json!({"file_path":"missing"}),
                 "not a directory: missing",
             ),
             (

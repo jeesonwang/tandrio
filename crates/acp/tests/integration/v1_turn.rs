@@ -182,7 +182,7 @@ fn write_file() -> ScriptedResponse {
             vec![ToolCall {
                 id: "write-1".into(),
                 name: "write_file".into(),
-                arguments: r#"{"path":"note.txt","content":"preview"}"#.into(),
+                arguments: r#"{"file_path":"note.txt","content":"preview"}"#.into(),
             }],
         ),
     }])
@@ -1573,9 +1573,16 @@ async fn v1_background_wake_rejects_queued_prompt_when_it_needs_an_answer() {
         vec![ToolCall {
             id: "wake-question".into(),
             name: "ask_user".into(),
-            arguments: json!({"question":"continue?", "schema":{
-                "type":"object", "properties":{"answer":{"type":"string"}}, "required":["answer"]
-            }})
+            arguments: json!({
+                "questions": [{
+                    "header": "Continue",
+                    "question": "continue?",
+                    "options": [
+                        {"label": "Yes", "description": "Continue"},
+                        {"label": "No", "description": "Stop"}
+                    ]
+                }]
+            })
             .to_string(),
         }],
     );

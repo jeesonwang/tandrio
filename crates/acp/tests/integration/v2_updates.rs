@@ -240,7 +240,7 @@ async fn v2_acceptance_and_upserts() {
                 tool(
                     "write-1",
                     "write_file",
-                    r#"{"path":"note.txt","content":"preview"}"#,
+                    r#"{"file_path":"note.txt","content":"preview"}"#,
                 ),
             ],
         ),

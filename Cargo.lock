@@ -3249,6 +3249,7 @@ dependencies = [
  "libc",
  "mcp",
  "protocol",
+ "regex",
  "sampler",
  "schemars 1.2.2",
  "serde",

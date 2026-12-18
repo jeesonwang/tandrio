@@ -619,11 +619,9 @@ async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
                     .run(
                         &context,
                         tools::implementations::read_file::ReadFileArgs {
-                            target_file: path.clone(),
+                            file_path: path.clone(),
                             offset: None,
                             limit: None,
-                            byte_offset: None,
-                            byte_limit: None,
                         },
                     )
                     .await;
@@ -635,7 +633,7 @@ async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
                     .run(
                         &context,
                         tools::implementations::write_file::WriteFileArgs {
-                            path: path.clone(),
+                            file_path: path.clone(),
                             content: "after".into(),
                         },
                     )
@@ -673,7 +671,7 @@ async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
                     .run(
                         &context,
                         tools::implementations::list_dir::ListDirArgs {
-                            target_directory: path.clone(),
+                            file_path: path.clone(),
                         },
                     )
                     .await;
@@ -806,7 +804,7 @@ async fn workspace_list_rpc_error_does_not_claim_not_a_directory() {
         .run(
             &context,
             tools::implementations::list_dir::ListDirArgs {
-                target_directory: "/workspace".into(),
+                file_path: "/workspace".into(),
             },
         )
         .await;
@@ -924,7 +922,7 @@ async fn workspace_malformed_directory_does_not_report_empty_success() {
             .run(
                 &context,
                 tools::implementations::list_dir::ListDirArgs {
-                    target_directory: "/workspace".into(),
+                    file_path: "/workspace".into(),
                 },
             )
             .await;
@@ -967,7 +965,7 @@ async fn workspace_malformed_directory_does_not_report_empty_success() {
         .run(
             &context,
             tools::implementations::list_dir::ListDirArgs {
-                target_directory: "/workspace".into(),
+                file_path: "/workspace".into(),
             },
         )
         .await;
@@ -1090,7 +1088,7 @@ async fn receipt_with_malformed_post_write_proof_keeps_commit_without_edit_evide
             .run(
                 &ctx,
                 WriteFileArgs {
-                    path: "note".into(),
+                    file_path: "note".into(),
                     content: "submitted".into(),
                 },
             )
@@ -1169,7 +1167,7 @@ async fn workspace_relative_directory_entries_obey_absolute_read_deny() {
         .run(
             &context,
             tools::implementations::list_dir::ListDirArgs {
-                target_directory: "/workspace".into(),
+                file_path: "/workspace".into(),
             },
         )
         .await;

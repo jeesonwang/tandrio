@@ -369,10 +369,11 @@ impl PartialOrd for EvictionCandidate {
     }
 }
 
-/// Key for in-process tool-call idempotency.
+/// Providers may reuse tool call IDs in later turns of the same session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct IdempotencyKey {
     pub caller_session_id: String,
+    pub caller_turn_id: Option<String>,
     pub tool_call_id: String,
 }
 
@@ -380,8 +381,17 @@ impl IdempotencyKey {
     pub fn new(caller_session_id: impl Into<String>, tool_call_id: impl Into<String>) -> Self {
         Self {
             caller_session_id: caller_session_id.into(),
+            caller_turn_id: None,
             tool_call_id: tool_call_id.into(),
         }
+    }
+
+    /// Callers without a turn ID retain session-scoped retries in a separate namespace.
+    pub fn with_turn_id(mut self, turn_id: Option<&str>) -> Self {
+        self.caller_turn_id = turn_id
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned);
+        self
     }
 }
 
@@ -2493,12 +2503,23 @@ impl TreeState {
     }
 
     /// Observe an existing attempt without admitting a new one if it already settled.
+    /// A test probe omitting the turn may observe only an unambiguous in-flight call.
     #[cfg(test)]
     pub(super) fn in_flight_op_for_test(&self, key: &IdempotencyKey) -> Option<OpWaiter> {
-        match self.ops_table.get(key)? {
-            OpEntry::InFlight { tx, .. } => Some(OpWaiter { rx: tx.subscribe() }),
-            OpEntry::Accepted { .. } => None,
-        }
+        let mut attempts = self.ops_table.iter().filter_map(|(candidate, entry)| {
+            let OpEntry::InFlight { tx, .. } = entry else {
+                return None;
+            };
+            (candidate.caller_session_id == key.caller_session_id
+                && candidate.tool_call_id == key.tool_call_id
+                && (key.caller_turn_id.is_none() || candidate.caller_turn_id == key.caller_turn_id))
+                .then_some(tx)
+        });
+        let tx = attempts.next()?;
+        attempts
+            .next()
+            .is_none()
+            .then(|| OpWaiter { rx: tx.subscribe() })
     }
 
     #[cfg(test)]
@@ -3218,6 +3239,53 @@ mod tests {
         drop(tok3);
         fence.wait().await;
         drop(third_barrier);
+    }
+
+    #[tokio::test]
+    async fn operation_table_scopes_retries_to_the_caller_turn_and_preserves_turnless_calls() {
+        let tree = TreeState::new_shared("root-1", 4);
+        let key = |turn| IdempotencyKey::new("root-1", "call-1").with_turn_id(turn);
+        let fp = OpFingerprint::spawn("root-1", "review", "review", None, None, None, None);
+        let first = key(Some("turn-1"));
+        let second = key(Some("turn-2"));
+        let owner = match TreeState::begin_op(&tree, first.clone(), fp.clone()).unwrap() {
+            OpAdmission::Owner(owner) => owner,
+            other => panic!("expected first owner, got {other:?}"),
+        };
+        let mut retry = match TreeState::begin_op(&tree, first.clone(), fp.clone()).unwrap() {
+            OpAdmission::Waiter(waiter) => waiter,
+            other => panic!("expected same-turn waiter, got {other:?}"),
+        };
+        let other_owner = match TreeState::begin_op(&tree, second.clone(), fp.clone()).unwrap() {
+            OpAdmission::Owner(owner) => owner,
+            other => panic!("expected independent second owner, got {other:?}"),
+        };
+        let legacy = IdempotencyKey::new("root-1", "call-1");
+        {
+            let state = tree.lock().unwrap();
+            assert!(state.in_flight_op_for_test(&first).is_some());
+            assert!(state.in_flight_op_for_test(&legacy).is_none());
+        }
+        let receipt = CachedOpResult::Spawn(AgentSpawnResult {
+            task_name: "/root/review".into(),
+        });
+        owner.commit(receipt.clone());
+        assert_eq!(retry.wait().await.unwrap(), receipt);
+        assert_eq!(
+            TreeState::check_accepted_op(&tree, &second, &fp).unwrap(),
+            None
+        );
+        drop(other_owner);
+        assert_eq!(
+            TreeState::check_accepted_op(&tree, &first, &fp).unwrap(),
+            Some(receipt)
+        );
+        assert_eq!(key(None), legacy);
+        assert_eq!(key(Some(" ")), legacy);
+        assert!(matches!(
+            TreeState::begin_op(&tree, legacy, fp).unwrap(),
+            OpAdmission::Owner(_)
+        ));
     }
 
     #[tokio::test]

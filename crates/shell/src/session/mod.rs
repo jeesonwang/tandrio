@@ -803,6 +803,7 @@ const MAX_FORK_SURFACE_ENTRIES: usize = 128;
 #[derive(Clone, Debug)]
 pub struct CapturedRequestContext {
     pub(crate) cache_policy: prompt_cache::ForkCachePolicy,
+    pub(crate) spawn_models: Arc<crate::subagents::model::SpawnModels>,
     pub surface: Arc<crate::subagents::ForkRequestSurface>,
     pub role_catalog: Arc<agent::RoleCatalog>,
     pub(crate) parent_history_len: usize,

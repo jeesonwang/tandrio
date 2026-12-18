@@ -3323,7 +3323,7 @@ async fn native_history_replay_unwraps_bridged_write_file_and_keeps_unclassified
                 name: "tool_call".into(),
                 arguments: json!({
                     "name": "write_file",
-                    "arguments": {"path": "foo.txt", "content": "hello\n"}
+                    "arguments": {"file_path": "foo.txt", "content": "hello\n"}
                 })
                 .to_string(),
             }],
@@ -3382,7 +3382,7 @@ async fn native_history_replay_unwraps_bridged_write_file_and_keeps_unclassified
         .expect("replayed pending tool update");
     assert_eq!(tc["name"], "write_file", "{tc}");
     assert_eq!(tc["kind"], "edit", "{tc}");
-    assert_eq!(tc["rawInput"]["path"], "foo.txt", "{tc}");
+    assert_eq!(tc["rawInput"]["file_path"], "foo.txt", "{tc}");
     let upd = updates
         .iter()
         .find(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed")

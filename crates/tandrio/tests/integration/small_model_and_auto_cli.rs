@@ -421,7 +421,7 @@ async fn cli_permission_conflict_rejects_any_two_or_three_flags_with_exit_2_and_
             id: "call_write".into(),
             name: "write_file".into(),
             arguments: json!({
-                "path": safe_path.to_string_lossy(),
+                "file_path": safe_path.to_string_lossy(),
                 "content": "layer1-ok"
             })
             .to_string(),
@@ -753,7 +753,7 @@ async fn headless_bypass_cannot_approve_an_untrusted_workspace() {
             id: "call_write".into(),
             name: "write_file".into(),
             arguments: json!({
-                "path": write_marker.to_string_lossy(),
+                "file_path": write_marker.to_string_lossy(),
                 "content": "untrusted-write",
             })
             .to_string(),
@@ -904,7 +904,7 @@ id = "main-model"
             id: "call_unknown".into(),
             name: "write_file".into(),
             arguments: json!({
-                "path": unknown_marker.to_string_lossy(),
+                "file_path": unknown_marker.to_string_lossy(),
                 "content": "should-not-write",
             })
             .to_string(),

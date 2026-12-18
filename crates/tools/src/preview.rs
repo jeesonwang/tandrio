@@ -249,19 +249,12 @@ pub fn tool_argument_summary_with_home_and_mode(
     args: &Value,
 ) -> Option<String> {
     match name {
-        "read_file" => Some(path_argument_summary(
+        "read_file" | "list_dir" => Some(path_argument_summary(
             cwd,
             session_home,
             allow_canonicalize,
             args,
-            "target_file",
-        )),
-        "list_dir" => Some(path_argument_summary(
-            cwd,
-            session_home,
-            allow_canonicalize,
-            args,
-            "target_directory",
+            "file_path",
         )),
         "grep" => Some(grep_summary(cwd, session_home, allow_canonicalize, args)),
         "load_skill" => Some(
@@ -385,9 +378,7 @@ fn write_file_preview(
     };
     let action = match checked {
         Some(EditPrecondition::Missing) => "Create",
-        Some(EditPrecondition::Verified { .. } | EditPrecondition::VerifiedUnchanged { .. }) => {
-            "Overwrite"
-        }
+        Some(EditPrecondition::Verified { .. }) => "Overwrite",
         _ => "Write",
     };
     let projection = crate::classifier_input::redact_and_bound_multiline(content, 4096);
@@ -410,7 +401,7 @@ fn write_file_summary(
     allow_canonicalize: bool,
     args: &Value,
 ) -> String {
-    let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
+    let raw = args.get("file_path").and_then(Value::as_str).unwrap_or("");
     let path = if raw.is_empty() {
         String::new()
     } else {
@@ -542,23 +533,21 @@ async fn edit_file_edit(
         Some(EditPrecondition::DeferredReadApproval | EditPrecondition::ConfidentialWrite) => {
             return Err(format!("{display_path}: permission denied"))
         }
-        Some(EditPrecondition::Untracked | EditPrecondition::VerifiedUnchanged { .. }) | None => {
-            match ctx.read_text_snapshot(&path).await {
-                Ok(TextSnapshot::Present { text, .. }) => Cow::Owned(text),
-                Ok(TextSnapshot::Missing) => {
-                    return Err(format!("{display_path}: failed to read: not found"))
-                }
-                Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-                    return Err(format!("{display_path}: cancelled"))
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "{display_path}: failed to read: {}",
-                        err.user_message()
-                    ))
-                }
+        Some(EditPrecondition::Untracked) | None => match ctx.read_text_snapshot(&path).await {
+            Ok(TextSnapshot::Present { text, .. }) => Cow::Owned(text),
+            Ok(TextSnapshot::Missing) => {
+                return Err(format!("{display_path}: failed to read: not found"))
             }
-        }
+            Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+                return Err(format!("{display_path}: cancelled"))
+            }
+            Err(err) => {
+                return Err(format!(
+                    "{display_path}: failed to read: {}",
+                    err.user_message()
+                ))
+            }
+        },
     };
     let count = src.matches(&old_string).count();
     if count == 0 {
@@ -636,12 +625,17 @@ mod permission_preview_tests {
     fn write_approval_shows_only_bounded_proposed_content() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
-        let args = serde_json::json!({"path":"config.txt","content":"new text\n".repeat(120)});
+        let args = serde_json::json!({"file_path":"config.txt","content":"new text\n".repeat(120)});
         for (state, expected) in [
             (EditPrecondition::Missing, "Create"),
             (EditPrecondition::ConfidentialWrite, "Write"),
             (
-                EditPrecondition::VerifiedUnchanged { revision: None },
+                EditPrecondition::Verified {
+                    text: "old".into(),
+                    revision: crate::TextRevision {
+                        token: "old".into(),
+                    },
+                },
                 "Overwrite",
             ),
         ] {
@@ -849,7 +843,7 @@ mod permission_preview_tests {
             &remote_ctx,
             "w1",
             "write_file",
-            &serde_json::json!({"path": outside_alias, "content": "hi"}),
+            &serde_json::json!({"file_path": outside_alias, "content": "hi"}),
         )
         .await;
         assert!(

@@ -794,7 +794,7 @@ mod tests {
                 .run(
                     &ctx,
                     WriteFileArgs {
-                        path: "note".into(),
+                        file_path: "note".into(),
                         content: "mine".into(),
                     },
                 )
@@ -874,7 +874,7 @@ mod tests {
                 .run(
                     &ctx,
                     WriteFileArgs {
-                        path: "alias".into(),
+                        file_path: "alias".into(),
                         content: "mine".into(),
                     },
                 )

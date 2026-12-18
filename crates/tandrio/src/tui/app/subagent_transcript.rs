@@ -3959,7 +3959,7 @@ fn tool_lifecycle_disk_overlay_merges_responses_stream_alias() {
         vec![protocol::ToolCall {
             id: "read-id|fc_item".into(),
             name: "read_file".into(),
-            arguments: r#"{"target_file":"fixture.txt"}"#.into(),
+            arguments: r#"{"file_path":"fixture.txt"}"#.into(),
         }],
     );
     let base = vec![ConversationItem::user("Child prompt"), assistant];

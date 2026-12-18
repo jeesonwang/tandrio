@@ -807,7 +807,7 @@ fn replay_read_summary_hides_workspace_prefix() {
                 id: "c1".into(),
                 name: "read_file".into(),
                 arguments: serde_json::json!({
-                    "target_file": "/workspace/tandrio/src/main.rs"
+                    "file_path": "/workspace/tandrio/src/main.rs"
                 })
                 .to_string(),
             }],

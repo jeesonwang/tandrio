@@ -607,7 +607,7 @@ async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
             let (name, args) = if write {
                 (
                     "write_file",
-                    json!({"path":relative,"content":"child-write-content\n"}),
+                    json!({"file_path":relative,"content":"child-write-content\n"}),
                 )
             } else {
                 (
@@ -652,7 +652,7 @@ async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
                     vec![protocol::ToolCall {
                         id: "child-file-read".into(),
                         name: "read_file".into(),
-                        arguments: json!({"target_file":relative}).to_string(),
+                        arguments: json!({"file_path":relative}).to_string(),
                     }],
                 ),
             };

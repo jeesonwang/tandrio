@@ -213,7 +213,7 @@ async fn policy_deny_wins_over_bypass() {
                 vec![tool_call(
                     "c1",
                     "write_file",
-                    r#"{"path":"blocked.rs","content":"nope"}"#,
+                    r#"{"file_path":"blocked.rs","content":"nope"}"#,
                 )],
             ),
             completed_text("denied"),
@@ -241,7 +241,7 @@ async fn policy_deny_wins_over_bypass() {
 async fn write_outside_cwd_denied_even_with_bypass() {
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("escaped.txt");
-    let args = serde_json::json!({"path": target, "content": "nope"}).to_string();
+    let args = serde_json::json!({"file_path": target, "content": "nope"}).to_string();
     let session = SessionPolicy {
         policy: PermissionPolicy::default(),
         writable_roots: vec![],
@@ -330,7 +330,7 @@ async fn ask_plus_bypass_does_not_prompt() {
                 vec![tool_call(
                     "c1",
                     "write_file",
-                    r#"{"path":"ok.rs","content":"fn main() {}"}"#,
+                    r#"{"file_path":"ok.rs","content":"fn main() {}"}"#,
                 )],
             ),
             completed_text("ok"),
@@ -477,7 +477,7 @@ async fn write_file_use_time_guard_catches_symlink_swap() {
             vec![tool_call(
                 "c1",
                 "write_file",
-                r#"{"path":"alias/pwned.txt","content":"escaped"}"#,
+                r#"{"file_path":"alias/pwned.txt","content":"escaped"}"#,
             )],
         ),
         completed_text("done"),
@@ -556,14 +556,14 @@ async fn approved_ask_allows_exact_read_but_not_unapproved_children() {
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("c1", "read_file", r#"{"target_file":"docs/secret.txt"}"#),
-                    tool_call("c2", "read_file", r#"{"target_file":"docs/sibling.txt"}"#),
+                    tool_call("c1", "read_file", r#"{"file_path":"docs/secret.txt"}"#),
+                    tool_call("c2", "read_file", r#"{"file_path":"docs/sibling.txt"}"#),
                     tool_call(
                         "c3",
                         "grep",
                         r#"{"pattern":"alpha-classified|beta-neighbor","path":"docs"}"#,
                     ),
-                    tool_call("c4", "list_dir", r#"{"target_directory":"docs"}"#),
+                    tool_call("c4", "list_dir", r#"{"file_path":"docs"}"#),
                 ],
             ),
             completed_text("done"),
@@ -633,8 +633,8 @@ async fn bypass_approves_ask_for_exact_access_but_never_deny() {
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("c1", "read_file", r#"{"target_file":"docs/secret.txt"}"#),
-                    tool_call("c2", "read_file", r#"{"target_file":"docs/.env"}"#),
+                    tool_call("c1", "read_file", r#"{"file_path":"docs/secret.txt"}"#),
+                    tool_call("c2", "read_file", r#"{"file_path":"docs/.env"}"#),
                     tool_call("c3", "grep", r#"{"pattern":"SECRET","path":"docs"}"#),
                 ],
             ),

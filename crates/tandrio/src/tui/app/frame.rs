@@ -90,6 +90,7 @@ impl TuiView {
         self.height = expected.height;
         self.consume_subagent_open_request();
         let hide_modals = self.permission.is_some()
+            || self.question.is_some()
             || self.overlays.delete.is_some()
             || self.overlays.rewind.is_some();
         // All painters, including history and the footer, read the same palette.
@@ -427,6 +428,12 @@ impl TuiView {
         };
 
         let actions_visible = action_line.is_some();
+        let question_visible = self.permission.is_none()
+            && startup.is_none()
+            && card
+                .layout
+                .as_ref()
+                .is_some_and(|layout| !layout.header.is_empty() && !layout.body.is_empty());
         let overlay: Vec<Line<'static>> = Vec::new();
         let input_focused = self.composer_has_focus() || self.editing_permission_draft();
         let input_highlights = self.input_highlights(&input_layout);
@@ -903,6 +910,21 @@ impl TuiView {
                                 f.set_cursor_position(Position::new(x, layout.body.y));
                             }
                         }
+                        if let Some((row, col)) = card.body_cursor_pos {
+                            if layout.body.height > 0 && layout.body.width > 0 {
+                                let x = layout
+                                    .body
+                                    .x
+                                    .saturating_add(col)
+                                    .min(layout.body.right().saturating_sub(1));
+                                let y = layout
+                                    .body
+                                    .y
+                                    .saturating_add(row)
+                                    .min(layout.body.bottom().saturating_sub(1));
+                                f.set_cursor_position(Position::new(x, y));
+                            }
+                        }
                     }
                 }
                 if let Some((area, highlights)) = permission_selection_highlights.as_ref() {
@@ -1075,6 +1097,9 @@ impl TuiView {
             };
         }
         self.note_confirmation_frame(confirming && card_layout.is_some(), confirmation_visible);
+        if let Some(question) = self.question.as_mut() {
+            question.note_frame(question_visible);
+        }
         if self.permission.is_some() && self.geometry.card_layout != card_layout {
             self.invalidate_permission_review();
         }
@@ -1359,6 +1384,18 @@ impl TuiView {
                     self.activity_counts(),
                 )
             };
+        let (q_header_rows, q_body_rows, q_footer_rows) = if self.permission.is_none() {
+            if let Some(q) = &self.question {
+                let content_w = column_width.saturating_sub(2).max(1);
+                let header_rows = q.header_lines(content_w).len() as u16;
+                let (body_lines, _, _) = q.render_body(self.theme, content_w);
+                (header_rows, body_lines.len().max(1), 1u16)
+            } else {
+                (0, 0, 0)
+            }
+        } else {
+            (0, 0, 0)
+        };
         let request = LayoutRequest {
             width: self.width.max(1),
             height: self.height,
@@ -1369,10 +1406,11 @@ impl TuiView {
                 .permission
                 .as_ref()
                 .is_some_and(|state| state.mcp_display.is_some()),
-            slash_rows: measure.fixed_slash_rows.max(agents_rows),
+            question: self.permission.is_none() && self.question.is_some(),
+            slash_rows: measure.fixed_slash_rows.max(agents_rows).max(q_body_rows),
             completion: self.slash_card_open() || self.mention_card_open(),
-            card_header_rows: measure.card_header_rows,
-            card_footer_rows: measure.card_footer_rows,
+            card_header_rows: measure.card_header_rows.max(q_header_rows),
+            card_footer_rows: measure.card_footer_rows.max(q_footer_rows),
             confirmation: false,
             cue: false,
             toast: self.toast.is_some(),

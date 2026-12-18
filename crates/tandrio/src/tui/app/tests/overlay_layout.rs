@@ -1091,3 +1091,118 @@ fn display_compact_help_modal_keeps_its_notification_inside_the_popup() {
         );
     }
 }
+
+#[test]
+fn question_input_requires_paint_of_this_prompt_and_question() {
+    let mut v = TuiView::headless_for_test(90, 28);
+    let question = |title: &str| tools::interaction::QuestionItem {
+        header: title.into(),
+        question: title.into(),
+        multi_select: false,
+        options: ["Alpha", "Beta"]
+            .map(|label| tools::interaction::QuestionOption {
+                label: label.into(),
+                description: "Description".into(),
+            })
+            .to_vec(),
+    };
+    let before = Instant::now();
+    let mut card = crate::ui::QuestionCardSnapshot {
+        prompt_id: uuid::Uuid::now_v7(),
+        questions: vec![question("First"), question("Second")],
+    };
+    v.set_question_card(Some(&card));
+    let digit = || key_code(KeyCode::Char('1'));
+    v.handle_crossterm(digit());
+    assert_eq!(v.question.as_ref().unwrap().active_question, 0);
+    v.draw().unwrap();
+    v.handle_crossterm_at(key_enter(), before);
+    assert_eq!(v.question.as_ref().unwrap().active_question, 0);
+    let first_painted = Instant::now();
+    assert!(v.handle_crossterm(digit()).is_none());
+    assert_eq!(v.question.as_ref().unwrap().active_question, 1);
+    assert!(v.handle_crossterm(digit()).is_none());
+    v.draw().unwrap();
+    assert!(v.handle_crossterm_at(digit(), first_painted).is_none());
+    let Event::Key(mut held) = digit() else {
+        unreachable!()
+    };
+    held.kind = KeyEventKind::Repeat;
+    assert!(v.handle_crossterm(Event::Key(held)).is_none());
+    assert!(
+        v.handle_crossterm(digit()).is_none(),
+        "legacy held press after paint"
+    );
+    held.kind = KeyEventKind::Release;
+    assert!(v.handle_crossterm(Event::Key(held)).is_none());
+    assert!(matches!(v.handle_crossterm(digit()),
+        Some(InputEvent::QuestionAction { prompt_id, action: crate::ui::QuestionAction::Submit(_) }) if prompt_id == card.prompt_id));
+    let old_prompt = Instant::now();
+    card.prompt_id = uuid::Uuid::now_v7();
+    card.questions.truncate(1);
+    v.set_question_card(Some(&card));
+    v.draw().unwrap();
+    assert!(v.handle_crossterm_at(key_enter(), old_prompt).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::CtrlC { .. })
+    ));
+}
+
+#[test]
+fn question_card_renders_and_handles_selection_and_other_input() {
+    use tools::interaction::{QuestionAnswer, QuestionItem, QuestionOption};
+
+    let mut v = TuiView::headless_for_test(90, 28);
+    let pid = uuid::Uuid::now_v7();
+    v.set_question_card(Some(&crate::ui::QuestionCardSnapshot {
+        prompt_id: pid,
+        questions: vec![QuestionItem {
+            question: "Which storage backend should we target?".into(),
+            header: "Storage".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Postgres".into(),
+                    description: "Managed relational database".into(),
+                },
+                QuestionOption {
+                    label: "SQLite".into(),
+                    description: "Embedded local file store".into(),
+                },
+            ],
+            multi_select: true,
+        }],
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Question"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Storage"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Postgres"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "Managed relational database"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(buffer_has(&v, "Other"), "{}", v.test_backend());
+    assert!(v.modal_overlay_open());
+
+    // Toggle first option via digit, enter Other via digit 3, type text, submit on Enter.
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('1'))).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('3'))).is_none());
+    assert!(v.question.as_ref().unwrap().is_editing_other());
+    // Paste into Other editor while open must stay out of composer.
+    assert!(v.handle_crossterm(Event::Paste("DuckDB".into())).is_none());
+    assert!(v.input_is_empty());
+    let submitted = v.handle_crossterm(key_enter());
+    assert_eq!(
+        submitted,
+        Some(InputEvent::QuestionAction {
+            prompt_id: pid,
+            action: crate::ui::QuestionAction::Submit(vec![QuestionAnswer {
+                selected: vec!["Postgres".into()],
+                other: Some("DuckDB".into()),
+            }]),
+        })
+    );
+    v.set_question_card(None);
+    assert!(!v.modal_overlay_open());
+}

@@ -1,5 +1,7 @@
 # Exact edits, stale versions and full-file overwrites — Implementation Plan
 
+> **Historical plan, superseded on 2026-12-17.** Follow [decision 30 and the current specification](../specs/2026-11-28-read-before-edit-design.md) for implementation and acceptance. An ordinary overwrite now requires a valid model-visible read or confirmed whole-file write and a matching normalized SHA-256 recomputed at every check. The full-coverage requirement, byte pagination, stat shortcut and related tests below describe the previous design.
+
 **Goal**
 
 Allow an exact `edit_file` without a prior read, enforce known versions for both tools, and require complete coverage for ordinary overwrites of existing text.

@@ -564,7 +564,7 @@ async fn reload_agents_md_replaces_startup_seed_when_inlined_file_degrades_to_pa
             vec![tool_call(
                 "r1",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, ws.join("note.txt").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, ws.join("note.txt").display()),
             )],
         ),
         completed_text("done"),
@@ -1051,7 +1051,7 @@ async fn agent_edit_startup_agents_md_refreshes_on_next_turn_boundary() {
             vec![tool_call(
                 "r0",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, agents_path.display()),
+                &format!(r#"{{"file_path":"{}"}}"#, agents_path.display()),
             )],
         ),
         completed_with_calls(
@@ -1060,7 +1060,7 @@ async fn agent_edit_startup_agents_md_refreshes_on_next_turn_boundary() {
                 "w1",
                 "write_file",
                 &format!(
-                    r#"{{"path":"{}","content":"BOUNDARY-AFTER-EDIT\n"}}"#,
+                    r#"{{"file_path":"{}","content":"BOUNDARY-AFTER-EDIT\n"}}"#,
                     agents_path.display()
                 ),
             )],
@@ -1140,7 +1140,7 @@ async fn agent_edit_startup_agents_md_retains_dirty_flag_and_retries_after_parti
             vec![tool_call(
                 "r0",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, ws.join("AGENTS.md").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, ws.join("AGENTS.md").display()),
             )],
         ),
         completed_with_calls(
@@ -1149,7 +1149,7 @@ async fn agent_edit_startup_agents_md_retains_dirty_flag_and_retries_after_parti
                 "w1",
                 "write_file",
                 &format!(
-                    r#"{{"path":"{}","content":"CWD-AGENTS-V2\n"}}"#,
+                    r#"{{"file_path":"{}","content":"CWD-AGENTS-V2\n"}}"#,
                     ws.join("AGENTS.md").display()
                 ),
             )],
@@ -1235,7 +1235,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
                 "w1",
                 "write_file",
                 &format!(
-                    r#"{{"path":"{}","content":"---\nname: fresh-skill\ndescription: fresh skill\n---\nFRESH-BODY-V1\n"}}"#,
+                    r#"{{"file_path":"{}","content":"---\nname: fresh-skill\ndescription: fresh skill\n---\nFRESH-BODY-V1\n"}}"#,
                     skill_path.display()
                 ),
             )],
@@ -1342,7 +1342,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
                 "w2",
                 "write_file",
                 &format!(
-                    r#"{{"path":"{}","content":"---\nname: queued-skill\ndescription: queued\n---\nQUEUED-V2\n"}}"#,
+                    r#"{{"file_path":"{}","content":"---\nname: queued-skill\ndescription: queued\n---\nQUEUED-V2\n"}}"#,
                     q_skill.display()
                 ),
             )],
@@ -1357,7 +1357,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
                     vec![tool_call(
                         "rq",
                         "read_file",
-                        &format!(r#"{{"target_file":"{}"}}"#, q_skill.display()),
+                        &format!(r#"{{"file_path":"{}"}}"#, q_skill.display()),
                     )],
                 ),
             }],
@@ -1368,7 +1368,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
                 "w3",
                 "write_file",
                 &format!(
-                    r#"{{"path":"{}","content":"---\nname: queued-skill\ndescription: queued\n---\nQUEUED-V3\n"}}"#,
+                    r#"{{"file_path":"{}","content":"---\nname: queued-skill\ndescription: queued\n---\nQUEUED-V3\n"}}"#,
                     q_skill.display()
                 ),
             )],
@@ -1480,7 +1480,7 @@ async fn agent_write_skill_md_retains_dirty_flag_and_retries_after_partial_read_
             vec![tool_call(
                 "r0",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, skill_b.display()),
+                &format!(r#"{{"file_path":"{}"}}"#, skill_b.display()),
             )],
         ),
         completed_with_calls(
@@ -1489,7 +1489,7 @@ async fn agent_write_skill_md_retains_dirty_flag_and_retries_after_partial_read_
                 "w1",
                 "write_file",
                 &format!(
-                    r#"{{"path":"{}","content":"---\nname: skill-b\ndescription: beta v2\n---\nBETA-V2\n"}}"#,
+                    r#"{{"file_path":"{}","content":"---\nname: skill-b\ndescription: beta v2\n---\nBETA-V2\n"}}"#,
                     skill_b.display()
                 ),
             )],
@@ -1641,7 +1641,7 @@ async fn rewind_after_agents_or_skill_edit_restores_system_and_skill_catalog() {
             vec![tool_call(
                 "r0",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, agents_path.display()),
+                &format!(r#"{{"file_path":"{}"}}"#, agents_path.display()),
             )],
         ),
         completed_with_calls(
@@ -1651,7 +1651,7 @@ async fn rewind_after_agents_or_skill_edit_restores_system_and_skill_catalog() {
                     "w1",
                     "write_file",
                     &format!(
-                        r#"{{"path":"{}","content":"EDITED-ROOT-AGENTS\n"}}"#,
+                        r#"{{"file_path":"{}","content":"EDITED-ROOT-AGENTS\n"}}"#,
                         agents_path.display()
                     ),
                 ),
@@ -1659,7 +1659,7 @@ async fn rewind_after_agents_or_skill_edit_restores_system_and_skill_catalog() {
                     "w2",
                     "write_file",
                     &format!(
-                        r#"{{"path":"{}","content":"---\nname: added-skill\ndescription: added\n---\nADDED\n"}}"#,
+                        r#"{{"file_path":"{}","content":"---\nname: added-skill\ndescription: added\n---\nADDED\n"}}"#,
                         added_skill.display()
                     ),
                 ),
@@ -1667,14 +1667,14 @@ async fn rewind_after_agents_or_skill_edit_restores_system_and_skill_catalog() {
                     "w3",
                     "write_file",
                     &format!(
-                        r#"{{"path":"{}","content":"---\nname: added_role\ndescription: Added\n---\nAdded\n"}}"#,
+                        r#"{{"file_path":"{}","content":"---\nname: added_role\ndescription: Added\n---\nAdded\n"}}"#,
                         added_role.display()
                     ),
                 ),
                 tool_call(
                     "r1",
                     "read_file",
-                    &format!(r#"{{"target_file":"{}"}}"#, sub_file_path.display()),
+                    &format!(r#"{{"file_path":"{}"}}"#, sub_file_path.display()),
                 ),
             ],
         ),
@@ -1687,7 +1687,7 @@ async fn rewind_after_agents_or_skill_edit_restores_system_and_skill_catalog() {
             vec![tool_call(
                 "r2",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, sub_file_path.display()),
+                &format!(r#"{{"file_path":"{}"}}"#, sub_file_path.display()),
             )],
         ),
         completed_text("post-rewind turn ok"),
@@ -2076,7 +2076,7 @@ async fn reload_commit_updates_system_roles_and_same_bridge_seed_and_failure_pre
             vec![tool_call(
                 "r1",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, parent_file.display()),
+                &format!(r#"{{"file_path":"{}"}}"#, parent_file.display()),
             )],
         ),
         completed_with_calls(
@@ -2084,7 +2084,7 @@ async fn reload_commit_updates_system_roles_and_same_bridge_seed_and_failure_pre
             vec![tool_call(
                 "r2",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, parent_file.display()),
+                &format!(r#"{{"file_path":"{}"}}"#, parent_file.display()),
             )],
         ),
         completed_text("done reading parent"),

@@ -149,21 +149,13 @@ impl Drop for SteerLeaseGuard {
     }
 }
 
-pub(crate) async fn inject_pending_steers(
-    ctx: &TurnCtx,
-    target: &TurnKey,
-    cancel: &CancellationToken,
-    close_if_empty: bool,
-) -> Result<bool, TurnOutcome> {
-    inject_pending_steers_with_empty_pause(ctx, target, cancel, close_if_empty, true).await
-}
-
 pub(crate) async fn inject_pending_steers_with_empty_pause(
     ctx: &TurnCtx,
     target: &TurnKey,
     cancel: &CancellationToken,
     close_if_empty: bool,
     fire_empty_pause: bool,
+    directives: &mut crate::subagents::ModelDirectives,
 ) -> Result<bool, TurnOutcome> {
     if cancel.is_cancelled() {
         return Err(TurnOutcome::Cancelled);
@@ -223,18 +215,22 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
             content.push_str("\n\n");
             content.push_str(&attached.blocks.join("\n\n"));
         }
+        let user = UserItem {
+            client_message: None,
+            content,
+            images: super::commands::image_refs_in_span_order(&item.image_spans),
+            prompt_index: None,
+            skill_invocation,
+            created_at: None,
+            interjection: true,
+            user_authored_text,
+        };
+        if ctx.bridge.agent_control().is_some() {
+            directives.apply_user(&user, &ctx.routes);
+        }
         let batch = vec![
             ConversationItem::system_reminder(steer_reminder(ctx.steer_note)),
-            ConversationItem::User(UserItem {
-                client_message: None,
-                content,
-                images: super::commands::image_refs_in_span_order(&item.image_spans),
-                prompt_index: None,
-                skill_invocation,
-                created_at: None,
-                interjection: true,
-                user_authored_text,
-            }),
+            ConversationItem::User(user),
         ];
         match ctx
             .chat

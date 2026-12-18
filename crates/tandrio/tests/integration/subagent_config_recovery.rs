@@ -1610,6 +1610,12 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
   { id = "a", api = "chat_completions", base_url = "https://inference-a.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }, { id = "a-fast" }] },
   { id = "b", api = "chat_completions", base_url = "https://inference-b.example/v1", auth = "none", model_discovery = false, models = [{ id = "b-model" }] }
 ]
+
+[subagents.roles.cross_provider]
+model = "b/b-model"
+
+[subagents.roles.same_provider]
+default_model = "a-fast"
 "#,
     )
     .unwrap();
@@ -1627,16 +1633,16 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
         .unwrap()
         .unwrap();
 
-    // 1. Cross-provider override "b/b-model"
+    // 1. The role pins a model on provider b.
     let spawned_cross = host_handle
         .agent_control()
         .expect("agent control")
         .spawn_agent(
             "cross_worker",
             "run on b".into(),
-            Some("default"),
+            Some("cross_provider"),
             Some(ForkTurns::None),
-            Some("b/b-model"),
+            None,
             None,
             None,
             "c-cross",
@@ -1645,16 +1651,16 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
         .await
         .expect("cross-provider spawn");
 
-    // 2. Same-provider override "a-fast"
+    // 2. A bare model ID selects a sibling model on provider a.
     let spawned_same = host_handle
         .agent_control()
         .expect("agent control")
         .spawn_agent(
             "same_worker",
             "run on a-fast".into(),
-            Some("default"),
+            Some("same_provider"),
             Some(ForkTurns::None),
-            Some("a-fast"),
+            None,
             None,
             None,
             "c-same",

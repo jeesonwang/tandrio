@@ -497,7 +497,7 @@ class LocalChat:
                                 "function": {
                                     "name": "read_file",
                                     "arguments": json.dumps(
-                                        {"target_file": "note.txt"}
+                                        {"file_path": "note.txt"}
                                     ),
                                 },
                             }

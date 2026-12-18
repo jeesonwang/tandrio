@@ -2333,7 +2333,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await;

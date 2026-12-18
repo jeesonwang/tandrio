@@ -22,11 +22,10 @@ const ROOT_TRUNCATION_NOTICE: &str = "    ...\n\n\
     use grep.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListDirArgs {
-    #[schemars(
-        description = "Path to directory to list contents of, relative to the workspace root or absolute."
-    )]
-    pub target_directory: String,
+    #[schemars(description = "Directory path, relative to the workspace root or absolute.")]
+    pub file_path: String,
 }
 
 pub struct ListDirTool;
@@ -46,12 +45,12 @@ impl Tool for ListDirTool {
 
     fn description(&self) -> &'static str {
         "Lists files and directories in a given path.\n\
-         The 'target_directory' parameter can be relative to the workspace root or absolute.\n\n\
+         The 'file_path' parameter can be relative to the workspace root or absolute.\n\n\
          Other details:\n    \
          - The result does not display dot-files and dot-directories.\n    \
          - Respects .gitignore patterns (files/directories ignored by git are not shown).\n    \
          - Large directories are summarized with file counts and extension breakdowns instead of listing all files.\n    \
-         - On remote workspace backends, lists direct non-hidden entries of target_directory without gitignore filtering or recursive summary."
+         - On remote workspace backends, lists direct non-hidden entries of file_path without gitignore filtering or recursive summary."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -59,21 +58,21 @@ impl Tool for ListDirTool {
     }
 
     fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
-        let target_directory = crate::classifier_input::redact_and_bound(
-            &args.target_directory,
+        let file_path = crate::classifier_input::redact_and_bound(
+            &args.file_path,
             crate::classifier_input::MAX_STRING_CHARS,
         );
         ClassifierProjection {
             text: serde_json::json!({
-                "target_directory": target_directory.text,
+                "file_path": file_path.text,
             })
             .to_string(),
-            truncated: target_directory.truncated,
+            truncated: file_path.truncated,
         }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let root = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.target_directory);
+        let root = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.file_path);
         let summary_path = ctx.format_display_path(&root);
         if ctx
             .read_guard
@@ -205,7 +204,7 @@ impl Tool for ListDirTool {
             }
         };
 
-        let display_path = compute_display_path(ctx, &args.target_directory, &root);
+        let display_path = compute_display_path(ctx, &args.file_path, &root);
         let entry_count = tree.files.len().saturating_add(tree.subdirs.len());
         let (body, rows) = budget_expand(
             &mut tree,
@@ -272,7 +271,7 @@ async fn list_via_backend(
     }
     names.sort();
     let entry_count = names.len();
-    let display_path = compute_display_path(ctx, &args.target_directory, root);
+    let display_path = compute_display_path(ctx, &args.file_path, root);
     let header = format!("- {display_path}/");
     let mut out = header.clone();
     let mut truncated = false;
@@ -744,6 +743,14 @@ mod tests {
     use crate::tool::Tool;
     use tokio_util::sync::CancellationToken;
 
+    #[test]
+    fn list_dir_rejects_legacy_target_directory_alias() {
+        assert!(serde_json::from_value::<ListDirArgs>(serde_json::json!({
+            "target_directory": "."
+        }))
+        .is_err());
+    }
+
     #[tokio::test]
     async fn list_dir_skips_denied_children() {
         let dir = tempfile::tempdir().unwrap();
@@ -804,7 +811,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await;
@@ -877,7 +884,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await;
@@ -911,7 +918,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await;
@@ -939,7 +946,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await;
@@ -964,7 +971,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await;
@@ -995,7 +1002,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await;
@@ -1081,7 +1088,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: outside.path().to_string_lossy().into_owned(),
+                    file_path: outside.path().to_string_lossy().into_owned(),
                 },
             )
             .await;
@@ -1093,7 +1100,7 @@ mod tests {
                 .run(
                     &ctx,
                     ListDirArgs {
-                        target_directory: "link_dir".into(),
+                        file_path: "link_dir".into(),
                     },
                 )
                 .await;
@@ -1103,7 +1110,7 @@ mod tests {
                 .run(
                     &ctx,
                     ListDirArgs {
-                        target_directory: "link_dir/sub".into(),
+                        file_path: "link_dir/sub".into(),
                     },
                 )
                 .await;
@@ -1182,7 +1189,7 @@ mod tests {
             .run(
                 &ctx,
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await;

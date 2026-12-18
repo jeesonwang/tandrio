@@ -507,8 +507,8 @@ async fn slow_a_fast_b_finishes_without_waiting_for_a() {
     .await;
     let cancel = CancellationToken::new();
     let calls = vec![
-        tool_call("a", "read_file", r#"{"target_file":"slow"}"#),
-        tool_call("b", "list_dir", r#"{"target_directory":"."}"#),
+        tool_call("a", "read_file", r#"{"file_path":"slow"}"#),
+        tool_call("b", "list_dir", r#"{"file_path":"."}"#),
     ];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
     let mut events = Vec::new();
@@ -589,7 +589,8 @@ async fn edit_approval_keeps_target_when_root_alias_changes() {
                 ToolBridge::mvp_with(files, Arc::new(tools::NativeCommandBackend::new()), lock);
             let (ctx, chat, _events) =
                 turn_ctx(cwd, permission.clone(), policy, Arc::new(bridge)).await;
-            let args = serde_json::json!({"path": alias.join("note"), "content":"new"}).to_string();
+            let args =
+                serde_json::json!({"file_path": alias.join("note"), "content":"new"}).to_string();
             let job = tokio::spawn(async move {
                 run_tool_calls(
                     vec![tool_call("create", "write_file", &args)],
@@ -642,9 +643,13 @@ async fn fast_b_finishes_while_later_permission_still_pending() {
     .await;
     let cancel = CancellationToken::new();
     let calls = vec![
-        tool_call("a", "read_file", r#"{"target_file":"slow"}"#),
-        tool_call("b", "list_dir", r#"{"target_directory":"listing"}"#),
-        tool_call("c", "write_file", r#"{"path":"out.txt","content":"x"}"#),
+        tool_call("a", "read_file", r#"{"file_path":"slow"}"#),
+        tool_call("b", "list_dir", r#"{"file_path":"listing"}"#),
+        tool_call(
+            "c",
+            "write_file",
+            r#"{"file_path":"out.txt","content":"x"}"#,
+        ),
     ];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
     let mut events = Vec::new();
@@ -722,8 +727,8 @@ async fn cancel_and_natural_finish_do_not_duplicate_events() {
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
     let calls = vec![
-        tool_call("a", "read_file", r#"{"target_file":"fast"}"#),
-        tool_call("b", "list_dir", r#"{"target_directory":"."}"#),
+        tool_call("a", "read_file", r#"{"file_path":"fast"}"#),
+        tool_call("b", "list_dir", r#"{"file_path":"."}"#),
     ];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
     let mut events = Vec::new();
@@ -773,11 +778,7 @@ async fn policy_deny_is_denied_without_executing() {
     )
     .await;
     let batch = run_tool_calls(
-        vec![tool_call(
-            "a",
-            "read_file",
-            r#"{"target_file":"secret.txt"}"#,
-        )],
+        vec![tool_call("a", "read_file", r#"{"file_path":"secret.txt"}"#)],
         &ctx,
         &CancellationToken::new(),
     )
@@ -892,7 +893,7 @@ async fn user_deny_skips_remaining_calls() {
     .await;
     let batch = run_tool_calls(
         vec![
-            tool_call("a", "write_file", r#"{"path":"a.txt","content":"x"}"#),
+            tool_call("a", "write_file", r#"{"file_path":"a.txt","content":"x"}"#),
             tool_call("b", "bash", r#"{"command":"true"}"#),
         ],
         &ctx,
@@ -949,8 +950,12 @@ async fn cancel_while_waiting_for_lock_is_cancelled_without_executing() {
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
     let calls = vec![
-        tool_call("a", "list_dir", r#"{"target_directory":"."}"#),
-        tool_call("b", "write_file", r#"{"path":"out.txt","content":"x"}"#),
+        tool_call("a", "list_dir", r#"{"file_path":"."}"#),
+        tool_call(
+            "b",
+            "write_file",
+            r#"{"file_path":"out.txt","content":"x"}"#,
+        ),
     ];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
     timeout(Duration::from_secs(2), permission_pending)
@@ -1018,7 +1023,7 @@ async fn cancel_in_flight_non_mutating_is_cancelled() {
     .await;
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
-    let calls = vec![tool_call("a", "read_file", r#"{"target_file":"x"}"#)];
+    let calls = vec![tool_call("a", "read_file", r#"{"file_path":"x"}"#)];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
     timeout(Duration::from_secs(2), gated.started.notified())
         .await
@@ -1096,7 +1101,7 @@ async fn task_panic_emits_failed_once() {
     )
     .await;
     let batch = run_tool_calls(
-        vec![tool_call("a", "read_file", r#"{"target_file":"x"}"#)],
+        vec![tool_call("a", "read_file", r#"{"file_path":"x"}"#)],
         &ctx,
         &CancellationToken::new(),
     )
@@ -1130,7 +1135,7 @@ async fn task_panic_finishes_while_sibling_is_still_running() {
     let exec = tokio::spawn(async move {
         run_tool_calls(
             vec![
-                tool_call("a", "read_file", r#"{"target_file":"x"}"#),
+                tool_call("a", "read_file", r#"{"file_path":"x"}"#),
                 tool_call("b", "grep", r#"{}"#),
             ],
             &ctx,
@@ -1261,7 +1266,7 @@ async fn timeout_outcome_does_not_depend_on_error_keywords() {
     )
     .await;
     let _ = run_tool_calls(
-        vec![tool_call("a", "read_file", r#"{"target_file":"x"}"#)],
+        vec![tool_call("a", "read_file", r#"{"file_path":"x"}"#)],
         &ctx,
         &CancellationToken::new(),
     )
@@ -1292,7 +1297,7 @@ async fn cancel_outcome_does_not_depend_on_error_keywords() {
     )
     .await;
     let _ = run_tool_calls(
-        vec![tool_call("a", "read_file", r#"{"target_file":"x"}"#)],
+        vec![tool_call("a", "read_file", r#"{"file_path":"x"}"#)],
         &ctx,
         &CancellationToken::new(),
     )
@@ -1331,7 +1336,11 @@ async fn reject_with_gated_persistence(cancel_during: bool, fail_write: bool) {
     let task = tokio::spawn(async move {
         run_tool_calls(
             vec![
-                tool_call("denied", "write_file", r#"{"path":"a.txt","content":"x"}"#),
+                tool_call(
+                    "denied",
+                    "write_file",
+                    r#"{"file_path":"a.txt","content":"x"}"#,
+                ),
                 tool_call("skipped", "bash", r#"{"command":"true"}"#),
             ],
             &ctx,
@@ -1414,7 +1423,11 @@ async fn kill_task_uses_mutation_lock_key_none_when_file_write_lock_active() {
     .await;
     let cancel = CancellationToken::new();
     let calls = vec![
-        tool_call("a", "write_file", r#"{"path":"out.txt","content":"x"}"#),
+        tool_call(
+            "a",
+            "write_file",
+            r#"{"file_path":"out.txt","content":"x"}"#,
+        ),
         tool_call("b", "kill_task", r#"{"task_id":"b-1"}"#),
     ];
     let holder_started = holder.started.notified();
@@ -2248,7 +2261,8 @@ async fn untrusted_workspaces_ask_again_after_valid_once_approval() {
         vec![tool_call(
             "call-1",
             "write_file",
-            &serde_json::json!({"path": target.to_string_lossy(), "content": "one"}).to_string(),
+            &serde_json::json!({"file_path": target.to_string_lossy(), "content": "one"})
+                .to_string(),
         )],
         &ctx,
         &cancel,
@@ -2261,7 +2275,8 @@ async fn untrusted_workspaces_ask_again_after_valid_once_approval() {
         vec![tool_call(
             "call-2",
             "write_file",
-            &serde_json::json!({"path": target.to_string_lossy(), "content": "two"}).to_string(),
+            &serde_json::json!({"file_path": target.to_string_lossy(), "content": "two"})
+                .to_string(),
         )],
         &ctx,
         &cancel,
@@ -2363,7 +2378,7 @@ async fn untrusted_workspace_blocks_static_allow_remembered_grant_auto_accept_ed
             vec![tool_call(
                 "call-edit",
                 "write_file",
-                &serde_json::json!({"path": target.to_string_lossy(), "content": "nope"})
+                &serde_json::json!({"file_path": target.to_string_lossy(), "content": "nope"})
                     .to_string(),
             )],
             &ctx,
@@ -2422,7 +2437,7 @@ async fn untrusted_workspace_preserves_hard_denies_and_native_readonly_paths() {
         vec![tool_call(
             "deny-read",
             "read_file",
-            &serde_json::json!({"target_file": readme.to_string_lossy()}).to_string(),
+            &serde_json::json!({"file_path": readme.to_string_lossy()}).to_string(),
         )],
         &ctx,
         &cancel,
@@ -2437,7 +2452,7 @@ async fn untrusted_workspace_preserves_hard_denies_and_native_readonly_paths() {
         vec![tool_call(
             "deny-write",
             "write_file",
-            &serde_json::json!({"path": cwd.join("x.txt").to_string_lossy(), "content": "x"})
+            &serde_json::json!({"file_path": cwd.join("x.txt").to_string_lossy(), "content": "x"})
                 .to_string(),
         )],
         &ctx,
@@ -2470,7 +2485,7 @@ async fn untrusted_workspace_preserves_hard_denies_and_native_readonly_paths() {
         vec![tool_call(
             "ok-read",
             "read_file",
-            &serde_json::json!({"target_file": ro_readme.to_string_lossy()}).to_string(),
+            &serde_json::json!({"file_path": ro_readme.to_string_lossy()}).to_string(),
         )],
         &ro_ctx,
         &cancel,
@@ -2533,7 +2548,7 @@ async fn untrusted_workspace_switch_rebinds_trust_without_cross_binding_leak() {
         vec![tool_call(
             "t1",
             "write_file",
-            &serde_json::json!({"path": f1.to_string_lossy(), "content": "ok"}).to_string(),
+            &serde_json::json!({"file_path": f1.to_string_lossy(), "content": "ok"}).to_string(),
         )],
         &ctx,
         &cancel,
@@ -2552,7 +2567,7 @@ async fn untrusted_workspace_switch_rebinds_trust_without_cross_binding_leak() {
         vec![tool_call(
             "t2",
             "write_file",
-            &serde_json::json!({"path": f2.to_string_lossy(), "content": "no"}).to_string(),
+            &serde_json::json!({"file_path": f2.to_string_lossy(), "content": "no"}).to_string(),
         )],
         &ctx,
         &cancel,
@@ -2634,7 +2649,7 @@ async fn trusted_workspace_ask_rule_prompts_once_for_non_bash_and_downgrades_whe
             "ask-edit",
             "write_file",
             &serde_json::json!({
-                "path": edit_path.to_string_lossy(),
+                "file_path": edit_path.to_string_lossy(),
                 "content": "asked-ok",
             })
             .to_string(),
@@ -2683,7 +2698,7 @@ async fn trusted_workspace_ask_rule_prompts_once_for_non_bash_and_downgrades_whe
                 vec![tool_call(
                     "ask-revoked",
                     "write_file",
-                    &serde_json::json!({"path": path, "content": "after-revoke"}).to_string(),
+                    &serde_json::json!({"file_path": path, "content": "after-revoke"}).to_string(),
                 )],
                 &ctx,
                 &cancel,
@@ -2987,7 +3002,7 @@ async fn guidance_preview_and_once_paths_record_first_non_empty_and_validate_own
         vec![tool_call(
             "call-blank",
             "write_file",
-            &serde_json::json!({ "path": target_a, "content": "x" }).to_string(),
+            &serde_json::json!({ "file_path": target_a, "content": "x" }).to_string(),
         )],
         &ctx,
         &cancel,
@@ -3006,12 +3021,12 @@ async fn guidance_preview_and_once_paths_record_first_non_empty_and_validate_own
             tool_call(
                 "call-first",
                 "write_file",
-                &serde_json::json!({ "path": target_a, "content": "x" }).to_string(),
+                &serde_json::json!({ "file_path": target_a, "content": "x" }).to_string(),
             ),
             tool_call(
                 "call-second",
                 "write_file",
-                &serde_json::json!({ "path": target_b, "content": "y" }).to_string(),
+                &serde_json::json!({ "file_path": target_b, "content": "y" }).to_string(),
             ),
         ],
         &ctx,
@@ -3065,7 +3080,7 @@ async fn guidance_preview_and_once_paths_record_first_non_empty_and_validate_own
         vec![tool_call(
             "call-untrusted",
             "write_file",
-            &serde_json::json!({ "path": target_a, "content": "z" }).to_string(),
+            &serde_json::json!({ "file_path": target_a, "content": "z" }).to_string(),
         )],
         &untrusted_ctx,
         &cancel,
@@ -3118,7 +3133,7 @@ async fn guidance_preview_and_once_paths_record_first_non_empty_and_validate_own
         vec![tool_call(
             "call-cancelled",
             "write_file",
-            &serde_json::json!({ "path": target_a, "content": "c" }).to_string(),
+            &serde_json::json!({ "file_path": target_a, "content": "c" }).to_string(),
         )],
         &cancel_ctx,
         &cancelled,
@@ -3260,17 +3275,19 @@ async fn guidance_batch_rejection_harvests_started_keeps_plain_n_empty_and_rejec
         tool_call(
             "call-started",
             "read_file",
-            &serde_json::json!({ "target_file": existing.to_string_lossy() }).to_string(),
+            &serde_json::json!({ "file_path": existing.to_string_lossy() }).to_string(),
         ),
         tool_call(
             "call-c",
             "write_file",
-            &serde_json::json!({ "path": target_a.to_string_lossy(), "content": "a" }).to_string(),
+            &serde_json::json!({ "file_path": target_a.to_string_lossy(), "content": "a" })
+                .to_string(),
         ),
         tool_call(
             "call-unstarted",
             "write_file",
-            &serde_json::json!({ "path": target_b.to_string_lossy(), "content": "b" }).to_string(),
+            &serde_json::json!({ "file_path": target_b.to_string_lossy(), "content": "b" })
+                .to_string(),
         ),
     ];
     let ctx1_run = ctx1.clone();
@@ -3358,7 +3375,8 @@ async fn guidance_batch_rejection_harvests_started_keeps_plain_n_empty_and_rejec
         vec![tool_call(
             "call-plain-n",
             "write_file",
-            &serde_json::json!({ "path": target_a.to_string_lossy(), "content": "n" }).to_string(),
+            &serde_json::json!({ "file_path": target_a.to_string_lossy(), "content": "n" })
+                .to_string(),
         )],
         &ctx2,
         &CancellationToken::new(),
@@ -3402,7 +3420,7 @@ async fn guidance_batch_rejection_harvests_started_keeps_plain_n_empty_and_rejec
             vec![tool_call(
                 "call-stale-a",
                 "write_file",
-                &serde_json::json!({ "path": target_a_move, "content": "a" }).to_string(),
+                &serde_json::json!({ "file_path": target_a_move, "content": "a" }).to_string(),
             )],
             &ctx3_run,
             &cancel3_run,

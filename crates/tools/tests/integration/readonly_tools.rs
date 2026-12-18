@@ -38,7 +38,7 @@ async fn read_preview_hides_workspace_prefix() {
     let summary = preview_summary(
         &ctx_at(&dir),
         "read_file",
-        &serde_json::json!({ "target_file": absolute }),
+        &serde_json::json!({ "file_path": absolute }),
     )
     .await;
 
@@ -70,11 +70,9 @@ async fn read_file_offset_and_limit_use_original_line_numbers() {
         .run(
             &ctx_at(&dir),
             ReadFileArgs {
-                target_file: "notes.txt".into(),
+                file_path: "notes.txt".into(),
                 offset: Some(5),
                 limit: Some(3),
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;
@@ -93,11 +91,9 @@ async fn read_file_result_summary_hides_workspace_prefix() {
         .run(
             &ctx_at(&dir),
             ReadFileArgs {
-                target_file: path.to_string_lossy().into_owned(),
+                file_path: path.to_string_lossy().into_owned(),
                 offset: None,
                 limit: None,
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;
@@ -117,11 +113,9 @@ async fn read_file_negative_offset_counts_from_end() {
         .run(
             &ctx_at(&dir),
             ReadFileArgs {
-                target_file: "tail.txt".into(),
+                file_path: "tail.txt".into(),
                 offset: Some(-2),
                 limit: None,
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;
@@ -133,7 +127,7 @@ async fn read_file_negative_offset_counts_from_end() {
 #[test]
 fn read_file_args_accept_string_offset_and_limit() {
     let args: ReadFileArgs = serde_json::from_value(serde_json::json!({
-        "target_file": "a.rs",
+        "file_path": "a.rs",
         "offset": "5",
         "limit": "3"
     }))
@@ -152,11 +146,9 @@ async fn read_file_defaults_to_1000_lines() {
         .run(
             &ctx_at(&dir),
             ReadFileArgs {
-                target_file: "big.txt".into(),
+                file_path: "big.txt".into(),
                 offset: None,
                 limit: None,
-                byte_offset: None,
-                byte_limit: None,
             },
         )
         .await;
@@ -186,7 +178,7 @@ async fn list_dir_skips_gitignore_and_does_not_expand_git() {
         .run(
             &ctx_at(&dir),
             ListDirArgs {
-                target_directory: ".".into(),
+                file_path: ".".into(),
             },
         )
         .await;
@@ -215,7 +207,7 @@ async fn list_dir_result_summary_hides_workspace_prefix() {
         .run(
             &ctx_at(&dir),
             ListDirArgs {
-                target_directory: src.to_string_lossy().into_owned(),
+                file_path: src.to_string_lossy().into_owned(),
             },
         )
         .await;
@@ -240,7 +232,7 @@ async fn list_dir_truncates_when_output_exceeds_budget() {
         .run(
             &ctx_at(&dir),
             ListDirArgs {
-                target_directory: ".".into(),
+                file_path: ".".into(),
             },
         )
         .await;
@@ -265,7 +257,7 @@ async fn list_dir_does_not_follow_symlink_directories() {
         .run(
             &ctx_at(&dir),
             ListDirArgs {
-                target_directory: ".".into(),
+                file_path: ".".into(),
             },
         )
         .await;
@@ -518,7 +510,7 @@ mod structured_display {
             .run(
                 &ctx_at(&dir),
                 ListDirArgs {
-                    target_directory: ".".into(),
+                    file_path: ".".into(),
                 },
             )
             .await

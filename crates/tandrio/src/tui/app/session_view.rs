@@ -552,6 +552,25 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_question_card(&mut self, card: Option<&crate::ui::QuestionCardSnapshot>) {
+        match card {
+            Some(card) => {
+                self.dismiss_overlays_for_permission();
+                self.question = Some(question_overlay::QuestionCardState::new(
+                    card.prompt_id,
+                    card.questions.clone(),
+                ));
+                self.dirty = true;
+            }
+            None => {
+                if self.question.take().is_some() {
+                    self.restore_queue_if_pending();
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
     fn permission_presented(&self) -> bool {
         self.permission_frame_drawn
     }
@@ -971,6 +990,7 @@ impl SessionView for TuiView {
     }
 
     fn reset_for_session(&mut self) {
+        self.question = None;
         self.geometry.queue_selection = None;
         self.history_notice = None;
         // A fresh result channel isolates late clipboard completions from older sessions.

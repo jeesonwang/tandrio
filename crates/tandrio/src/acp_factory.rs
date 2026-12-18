@@ -1831,13 +1831,9 @@ id = "test-model"
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn factory_max_turns_precedence() {
-        let mock = MockServer::spawn((0..7).map(|i| {
-            tool_call_sse(
-                &format!("list-{i}"),
-                "list_dir",
-                r#"{"target_directory":"."}"#,
-            )
-        }))
+        let mock = MockServer::spawn(
+            (0..7).map(|i| tool_call_sse(&format!("list-{i}"), "list_dir", r#"{"file_path":"."}"#)),
+        )
         .await;
         let workspace = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -2137,6 +2133,15 @@ model = "alt-small"
             ),
             "strict ConnectionAuth must reject unlogged aux scope"
         );
+        assert!(
+            !sampler::SamplingAccess::allows_child_model(auth.as_ref(), "alt", "alt-small"),
+            "an auxiliary grant cannot enable the explorer grade"
+        );
+        assert!(sampler::SamplingAccess::allows_child_model(
+            auth.as_ref(),
+            &startup.route_name,
+            &startup.model_id
+        ));
         let aux_access = auth.aux_sampling_access();
         assert!(
             sampler::SamplingAccess::begin_turn(

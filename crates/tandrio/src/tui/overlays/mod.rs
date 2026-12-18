@@ -10,6 +10,7 @@ pub(crate) mod model;
 pub(crate) mod permission;
 pub(crate) mod permissions;
 pub(crate) mod prompt_history;
+pub(crate) mod question;
 pub(crate) mod queue;
 pub(crate) mod rename;
 pub(crate) mod resume;

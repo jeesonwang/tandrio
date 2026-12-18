@@ -359,6 +359,65 @@ impl ChildSessionFactory {
         self
     }
 
+    fn is_provider_disabled(&self, provider: &str) -> bool {
+        let Some(reader) = &self.disabled_providers else {
+            return false;
+        };
+        let mut disabled = false;
+        reader(&mut |set| {
+            disabled = set.contains(provider);
+        });
+        disabled
+    }
+
+    fn effective_small_model(
+        &self,
+        routes: &[crate::session::RouteSnapshot],
+    ) -> crate::aux_model::SmallModelRoute {
+        let crate::aux_model::SmallModelRoute::Available(route) = &self.small_model else {
+            return self.small_model.clone();
+        };
+        if self.is_provider_disabled(&route.route_name) {
+            return crate::aux_model::SmallModelRoute::UnavailableInConnection {
+                provider: route.route_name.clone(),
+                model: route.model_id.clone(),
+            };
+        }
+        if !routes.is_empty() {
+            if let Some(updated) = routes
+                .iter()
+                .find(|r| r.route_name == route.route_name && r.model_id == route.model_id)
+            {
+                return crate::aux_model::SmallModelRoute::Available(updated.clone());
+            }
+            return crate::aux_model::SmallModelRoute::UnavailableInConnection {
+                provider: route.route_name.clone(),
+                model: route.model_id.clone(),
+            };
+        }
+        crate::aux_model::SmallModelRoute::Available(route.clone())
+    }
+
+    pub(super) fn allows_subagent_grade_for(
+        &self,
+        routes: &[crate::session::RouteSnapshot],
+    ) -> bool {
+        self.effective_small_model(routes)
+            .allows_subagent_grade(self.sampling_access.as_deref())
+    }
+
+    pub(super) fn spawn_models_for_routes(
+        &self,
+        routes: &[crate::session::RouteSnapshot],
+    ) -> super::model::SpawnModels {
+        let effective = self.effective_small_model(routes);
+        if effective.allows_subagent_grade(self.sampling_access.as_deref()) {
+            super::model::SpawnModels::configured(&effective)
+        } else {
+            Default::default()
+        }
+    }
+
     pub fn with_aux_llm_client(mut self, client: Arc<dyn crate::aux_model::AuxLlmClient>) -> Self {
         self.aux_llm_client = Some(client);
         self
@@ -384,6 +443,13 @@ impl ChildSessionFactory {
             .reload_spec
             .definition
             .sync_from_prompt_profile(&config.prompt_profile);
+        config.can_background_bash &=
+            super::fork::supports_background_bash(&config.effective_tool_scope);
+        config.reload_spec.can_background_bash = config.can_background_bash;
+        config.effective_tool_scope = super::fork::tighten_scope_for_background_bash(
+            config.effective_tool_scope.clone(),
+            config.can_background_bash,
+        );
         config.reload_spec.effective_tool_scope = config.effective_tool_scope.clone();
     }
 
@@ -623,6 +689,7 @@ impl ChildSessionFactory {
                             &req.agent_path,
                             &req.role_catalog,
                             req.child_control_slot.clone(),
+                            self.allows_subagent_grade_for(&config.routes),
                             overrides.clone(),
                         )
                         .1
@@ -638,6 +705,7 @@ impl ChildSessionFactory {
                     &req.agent_path,
                     &req.role_catalog,
                     req.child_control_slot.clone(),
+                    self.allows_subagent_grade_for(&config.routes),
                     overrides.clone(),
                 );
                 if req.fork_turns == ForkTurns::All {
@@ -1135,6 +1203,7 @@ impl ChildSessionFactory {
             role_catalog,
             child_control_slot,
             self.inherited.clone(),
+            self.allows_subagent_grade_for(&config.routes),
             precomputed_overrides,
             fork_identities,
         )
@@ -2265,12 +2334,12 @@ mod tests {
             arguments: args.to_string(),
         };
         let read =
-            |id: &str, path: &str| call(id, "read_file", serde_json::json!({"target_file":path}));
+            |id: &str, path: &str| call(id, "read_file", serde_json::json!({"file_path":path}));
         let write = |id: &str, path: &str| {
             call(
                 id,
                 "write_file",
-                serde_json::json!({"path":path,"content":"child"}),
+                serde_json::json!({"file_path":path,"content":"child"}),
             )
         };
         let replace = |id: &str, path: &str, old: &str, new: &str| {

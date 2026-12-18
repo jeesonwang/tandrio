@@ -1034,12 +1034,50 @@ impl ToolBridge {
     }
 
     pub fn register_agents(&mut self, control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) {
+        self.register_agents_with_grades(control, wait_bounds, false);
+    }
+
+    /// Expose model grades only when this session has a configured small model.
+    pub fn register_agents_with_grades(
+        &mut self,
+        control: Arc<dyn AgentControl>,
+        wait_bounds: WaitBounds,
+        model_grades: bool,
+    ) {
         self.agents = Some(Arc::clone(&control));
-        self.register(SpawnAgentTool::new(Arc::clone(&control)));
+        self.register(SpawnAgentTool {
+            control: Arc::clone(&control),
+            model_grades,
+        });
         self.register(SendAgentMessageTool::new(Arc::clone(&control)));
         self.register(InterruptAgentTool::new(Arc::clone(&control)));
         self.register(ListAgentsTool::new(Arc::clone(&control)));
         self.register(WaitAgentTool::new(control, wait_bounds));
+    }
+
+    /// Refresh both direct and deferred schemas together. In-flight snapshots
+    /// retain the previous declaration and its matching argument validation.
+    pub fn refresh_spawn_grades(&self, enabled: bool) {
+        let Some(control) = &self.agents else { return };
+        let mut registry = self.registry.write().expect("tool registry");
+        let Some(mut spawn) = registry.get("spawn_agent") else {
+            return;
+        };
+        if spawn.origin != ToolOrigin::Builtin
+            || spawn.tool.definition().parameters["properties"]
+                .get("model")
+                .is_some()
+                == enabled
+        {
+            return;
+        }
+        spawn.tool = Arc::new(ToolAdapter(SpawnAgentTool {
+            control: control.clone(),
+            model_grades: enabled,
+        }));
+        *registry = registry
+            .replace_host(spawn)
+            .expect("replace registered spawn_agent");
     }
 
     pub fn agent_control(&self) -> Option<Arc<dyn AgentControl>> {

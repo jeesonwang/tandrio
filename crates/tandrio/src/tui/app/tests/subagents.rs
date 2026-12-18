@@ -3514,7 +3514,7 @@ async fn subagent_transcript_replays_file() {
         vec![protocol::ToolCall {
             id: "call-read".into(),
             name: "read_file".into(),
-            arguments: "{\"target_file\":\"src/auth.rs\"}".into(),
+            arguments: "{\"file_path\":\"src/auth.rs\"}".into(),
         }],
     );
     let body = format!(

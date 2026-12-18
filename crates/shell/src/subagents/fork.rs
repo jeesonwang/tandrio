@@ -2,9 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agent::{
-    AgentCapabilities, AgentRole, ModelOptionInfo, PromptBundle, PromptProfile, RoleCatalog,
-};
+use agent::{AgentCapabilities, AgentRole, PromptBundle, PromptProfile, RoleCatalog};
 use protocol::{
     AgentMessageItem, AgentMessageKind, ApiBackend, ConversationItem, ConversationRequest,
     ImageRef, ReasoningRequest, ThinkingLevel, ToolSpec, TurnAbortedItem,
@@ -48,12 +46,21 @@ pub fn resolve_child_tool_scope(parent_scope: &ToolScope, role: &AgentRole) -> T
     parent_scope.intersect(&role.tool_scope())
 }
 
+/// A background process needs a way to collect its output and to stop it.
+pub(crate) fn supports_background_bash(scope: &ToolScope) -> bool {
+    ["bash", "get_task_output", "kill_task"]
+        .iter()
+        .all(|name| scope.allows(name))
+}
+
 pub fn resolve_can_background_bash(
     parent_can_background_bash: bool,
     role: &AgentRole,
     effective_scope: &ToolScope,
 ) -> bool {
-    parent_can_background_bash && role.can_background_bash && effective_scope.allows("bash")
+    parent_can_background_bash
+        && role.can_background_bash
+        && supports_background_bash(effective_scope)
 }
 
 pub fn tighten_scope_for_background_bash(scope: ToolScope, can_background_bash: bool) -> ToolScope {
@@ -154,36 +161,21 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
                 .into(),
         ));
     }
-    let normalized_explicit_model = explicit_model
-        .map(str::trim)
-        .filter(|token| !token.is_empty());
-    let explicit_is_inherit =
-        normalized_explicit_model.is_some_and(|token| token.eq_ignore_ascii_case("inherit"));
-    let effective_explicit_model = if explicit_is_inherit {
-        None
-    } else {
-        normalized_explicit_model
+    // At this boundary the host has resolved the requested grade or user directive.
+    let selected_model = match fork_turns {
+        ForkTurns::All => None,
+        ForkTurns::None => super::model::fixed_role_model(role).or_else(|| {
+            explicit_model
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("inherit"))
+        }),
     };
-    let effective_role_model = agent::normalize_role_model(role.default_model.as_deref());
-    let (selected_route, from_catalog) = if explicit_is_inherit {
-        (parent_route.clone(), false)
-    } else {
-        match effective_explicit_model {
-            Some(token) => (
-                find_route_by_token(routes, parent_route, token)?,
-                !routes.is_empty(),
-            ),
-            None => match fork_turns {
-                ForkTurns::All => (parent_route.clone(), false),
-                ForkTurns::None => match effective_role_model.as_deref() {
-                    Some(role_model) => (
-                        find_route_by_token(routes, parent_route, role_model)?,
-                        !routes.is_empty(),
-                    ),
-                    None => (parent_route.clone(), false),
-                },
-            },
-        }
+    let (selected_route, from_catalog) = match selected_model {
+        Some(token) => (
+            find_route_by_token(routes, parent_route, token)?,
+            !routes.is_empty(),
+        ),
+        None => (parent_route.clone(), false),
     };
 
     if let Some(raw_effort) = explicit_reasoning_effort {
@@ -216,42 +208,18 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
         .copied()
         .filter(|level| selected_route.thinking_map.contains_key(level))
         .collect();
-    let switched_route = selected_route.route_name != parent_route.route_name
-        || selected_route.model_id != parent_route.model_id;
-
     let preferred = match fork_turns {
-        ForkTurns::All => {
-            if switched_route {
-                selected_route
-                    .startup_thinking
-                    .or(parent_thinking)
-                    .unwrap_or(default_thinking_level)
-            } else {
-                parent_thinking
-                    .or(selected_route.startup_thinking)
-                    .unwrap_or(default_thinking_level)
-            }
-        }
-        ForkTurns::None => {
-            if effective_explicit_model.is_some() {
-                selected_route
-                    .startup_thinking
-                    .or(role.default_reasoning_effort)
-                    .or(parent_thinking)
-                    .unwrap_or(default_thinking_level)
-            } else if !explicit_is_inherit && effective_role_model.is_some() {
-                role.default_reasoning_effort
-                    .or(selected_route.startup_thinking)
-                    .or(parent_thinking)
-                    .unwrap_or(default_thinking_level)
-            } else {
-                role.default_reasoning_effort
-                    .or(parent_thinking)
-                    .or(selected_route.startup_thinking)
-                    .unwrap_or(default_thinking_level)
-            }
-        }
-    };
+        ForkTurns::All => parent_thinking.or(selected_route.startup_thinking),
+        ForkTurns::None if selected_model.is_some() => role
+            .default_reasoning_effort
+            .or(selected_route.startup_thinking)
+            .or(parent_thinking),
+        ForkTurns::None => role
+            .default_reasoning_effort
+            .or(parent_thinking)
+            .or(selected_route.startup_thinking),
+    }
+    .unwrap_or(default_thinking_level);
 
     let resolved = protocol::clamp_thinking_level(preferred, &available);
     Ok((selected_route, resolved, from_catalog))
@@ -269,82 +237,29 @@ fn find_route_by_token(
         ));
     }
 
-    let fallback = [parent_route.clone()];
-    let candidates: &[RouteSnapshot] = if routes.is_empty() { &fallback } else { routes };
-
-    if let Some(route) = candidates
-        .iter()
-        .find(|r| !r.route_name.is_empty() && format!("{}/{}", r.route_name, r.model_id) == token)
-    {
-        return Ok(route.clone());
-    }
-
-    let by_model: Vec<&RouteSnapshot> = candidates.iter().filter(|r| r.model_id == token).collect();
-    if by_model.len() == 1 {
-        return Ok(by_model[0].clone());
-    }
-    if by_model.len() > 1 {
-        if let Some(same_provider) = by_model
-            .iter()
-            .find(|r| r.route_name == parent_route.route_name)
-        {
-            return Ok((*same_provider).clone());
-        }
-        return Err(SubagentError::InvalidArguments(format!(
-            "ambiguous model '{token}'; specify provider/model"
-        )));
-    }
-
-    let by_route_name: Vec<&RouteSnapshot> = candidates
-        .iter()
-        .filter(|r| !r.route_name.is_empty() && r.route_name == token)
-        .collect();
-    if by_route_name.len() == 1 {
-        return Ok(by_route_name[0].clone());
-    }
-
-    Err(SubagentError::InvalidArguments(format!(
-        "unknown model '{token}'"
-    )))
-}
-
-pub fn available_model_options(
-    routes: &[RouteSnapshot],
-    fallback_route: &RouteSnapshot,
-) -> Vec<ModelOptionInfo> {
-    let fallback = [fallback_route.clone()];
-    let source: &[RouteSnapshot] = if routes.is_empty() { &fallback } else { routes };
-    let mut model_counts: HashMap<&str, usize> = HashMap::with_capacity(source.len());
-    for route in source {
-        *model_counts.entry(route.model_id.as_str()).or_insert(0) += 1;
-    }
-    source
-        .iter()
-        .map(|route| {
-            let count = model_counts
-                .get(route.model_id.as_str())
-                .copied()
-                .unwrap_or(0);
-            let token = if count > 1 && !route.route_name.is_empty() {
-                format!("{}/{}", route.route_name, route.model_id)
-            } else {
-                route.model_id.clone()
-            };
-            let reasoning_efforts = if route.reasoning {
-                ThinkingLevel::ORDER
-                    .iter()
-                    .copied()
-                    .filter(|level| route.thinking_map.contains_key(level))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            ModelOptionInfo {
-                token,
-                reasoning_efforts,
+    let candidates = if routes.is_empty() {
+        std::slice::from_ref(parent_route)
+    } else {
+        routes
+    };
+    match super::model::resolve_route(candidates, token) {
+        Ok(route) => Ok(route.clone()),
+        Err(protocol::ModelTokenError::Ambiguous { .. }) => Err(SubagentError::InvalidArguments(
+            format!("ambiguous model '{token}'; specify provider/model"),
+        )),
+        Err(protocol::ModelTokenError::Unknown { .. }) => {
+            // Preserve the legacy single-model provider alias for role files only.
+            if !token.contains('/') {
+                let mut matching = candidates.iter().filter(|r| r.route_name == token);
+                if let (Some(route), None) = (matching.next(), matching.next()) {
+                    return Ok(route.clone());
+                }
             }
-        })
-        .collect()
+            Err(SubagentError::InvalidArguments(format!(
+                "unknown model '{token}'"
+            )))
+        }
+    }
 }
 
 pub fn build_child_capabilities(
@@ -365,11 +280,6 @@ pub fn build_child_capabilities(
     } else {
         Vec::new()
     };
-    let available_models = if can_spawn {
-        available_model_options(&config.routes, &config.route)
-    } else {
-        Vec::new()
-    };
     AgentCapabilities {
         self_path: agent_path.to_string(),
         role_name: config.role.name.clone(),
@@ -380,7 +290,7 @@ pub fn build_child_capabilities(
         max_resident_subagents,
         wait_bounds: config.reload_spec.wait_bounds,
         available_roles,
-        available_models,
+        available_models: Vec::new(),
         role_output: config.role.output.clone(),
     }
 }
@@ -558,6 +468,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt(
         agent_path,
         role_catalog,
         child_control_slot,
+        false,
         None,
     )
 }
@@ -568,9 +479,11 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
     agent_path: &str,
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
+    model_grades: bool,
     overrides: Option<ChildBridgeOverrides>,
 ) -> (PromptBundle, Arc<ToolBridge>) {
-    let effective_can_bg = config.can_background_bash && config.effective_tool_scope.allows("bash");
+    let effective_can_bg =
+        config.can_background_bash && supports_background_bash(&config.effective_tool_scope);
     let effective_scope = tighten_scope_for_max_resident(
         tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
         config.reload_spec.max_resident_subagents,
@@ -620,7 +533,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
         .any(|name| effective_scope.allows(name));
     if coord_allowed {
         if let Some(slot) = child_control_slot {
-            bridge.register_agents(slot, config.reload_spec.wait_bounds);
+            bridge.register_agents_with_grades(slot, config.reload_spec.wait_bounds, model_grades);
         }
     }
     let bridge = Arc::new(bridge);
@@ -666,6 +579,7 @@ pub(crate) fn preview_child_agent_surface_with(
     agent_path: &str,
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
+    model_grades: bool,
     overrides: Option<ChildBridgeOverrides>,
 ) -> (String, String, Vec<ToolSpec>) {
     let (bundle, bridge) = build_child_tool_bridge_and_prompt_with(
@@ -674,6 +588,7 @@ pub(crate) fn preview_child_agent_surface_with(
         agent_path,
         role_catalog,
         child_control_slot,
+        model_grades,
         overrides,
     );
     let tool_defs = bridge.tool_definitions();
@@ -689,7 +604,14 @@ pub(crate) fn preview_child_agent_surface(
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
 ) -> (String, String, Vec<ToolSpec>) {
-    preview_child_agent_surface_with(config, agent_path, role_catalog, child_control_slot, None)
+    preview_child_agent_surface_with(
+        config,
+        agent_path,
+        role_catalog,
+        child_control_slot,
+        false,
+        None,
+    )
 }
 
 /// Builds the child's immutable execution restrictions & output schema summary for `<fork_context>`.
@@ -1776,7 +1698,7 @@ mod tests {
             );
         }
 
-        // ForkTurns::None uses explicit > role.default > parent.
+        // A fresh context honors the configured role model.
         let (r_none, e_none) = resolve_child_route_and_effort(
             &parent_route,
             Some(ThinkingLevel::High),
@@ -1791,8 +1713,8 @@ mod tests {
         assert_eq!(r_none.model_id, "mini-reason");
         assert_eq!(e_none, Some(ThinkingLevel::Low));
 
-        // Overriding model under ForkTurns::None to a non-reasoning route while omitting reasoning_effort resolves to None.
-        let (r_non_reason, e_non_reason) = resolve_child_route_and_effort(
+        // A resolved grade never overrides a pinned role.
+        let (r_pinned, e_pinned) = resolve_child_route_and_effort(
             &parent_route,
             Some(ThinkingLevel::High),
             &routes,
@@ -1803,8 +1725,8 @@ mod tests {
             ThinkingLevel::Medium,
         )
         .unwrap();
-        assert_eq!(r_non_reason.model_id, "fast-plain");
-        assert_eq!(e_non_reason, None);
+        assert_eq!(r_pinned.model_id, "mini-reason");
+        assert_eq!(e_pinned, Some(ThinkingLevel::Low));
 
         // Overriding model under ForkTurns::None to a different-effort route while omitting reasoning_effort resolves cleanly via target default / clamp.
         let (r_diff, e_diff) = resolve_child_route_and_effort(
@@ -1854,7 +1776,7 @@ mod tests {
             SubagentError::InvalidArguments(_)
         ));
 
-        // `model = "inherit"` (either explicit or on role.default_model) resolves to parent_route.
+        // Legacy inherit selects the parent only when the role has no fixed model.
         let mut inherit_role = role_with_defaults.clone();
         inherit_role.default_model = Some("INHERIT".to_string());
         let (r_role_inherit, _) = resolve_child_route_and_effort(
@@ -1881,7 +1803,7 @@ mod tests {
             ThinkingLevel::Medium,
         )
         .unwrap();
-        assert_eq!(r_explicit_inherit.model_id, "gpt-5");
+        assert_eq!(r_explicit_inherit.model_id, "mini-reason");
 
         // tighten_session_policy verification.
         let tmp = tempfile::tempdir().unwrap();

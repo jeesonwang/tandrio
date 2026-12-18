@@ -91,6 +91,7 @@ impl TuiView {
         captured_at: Instant,
     ) -> Option<InputEvent> {
         if self.permission.is_some()
+            || self.question.is_some()
             || self.overlays.delete.is_some()
             || self.overlays.rewind.is_some()
         {
@@ -98,6 +99,30 @@ impl TuiView {
             self.cancel_esc_arm();
             if self.permission.is_some() {
                 return permission_overlay::handle_key(self, key, captured_at);
+            }
+            if let Some(state) = self.question.as_mut() {
+                // A held answer key can outlive a frame or even a queued card.
+                // On legacy terminals only a different key or an idle gap
+                // distinguishes a new press from autorepeat.
+                if let Some((code, last)) = self.last_question_shortcut.take() {
+                    if code == key.code
+                        && captured_at.saturating_duration_since(last)
+                            < crate::ui::LEGACY_KEY_IDLE_UNLOCK
+                    {
+                        self.last_question_shortcut = Some((code, captured_at));
+                        return None;
+                    }
+                }
+                let previous = state.active_question;
+                let ev = state.handle_key(key);
+                if ev.is_some()
+                    || (state.active_question != previous
+                        && matches!(key.code, KeyCode::Enter | KeyCode::Char('1'..='5')))
+                {
+                    self.last_question_shortcut = Some((key.code, captured_at));
+                }
+                self.dirty = true;
+                return ev;
             }
             let page_step = self.overlay_page_step();
             let ctx = OverlayCtx {

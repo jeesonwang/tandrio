@@ -158,7 +158,7 @@ fn is_edit_tool_write_and_replace_only() {
 fn grant_for_write_path_is_stable_after_create() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
-    let args = serde_json::json!({"path": "nested/new.txt"});
+    let args = serde_json::json!({"file_path": "nested/new.txt"});
     let before = grant_for(cwd, "write_file", &args).unwrap();
     std::fs::create_dir_all(cwd.join("nested")).unwrap();
     std::fs::write(cwd.join("nested/new.txt"), "x").unwrap();

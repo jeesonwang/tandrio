@@ -297,7 +297,7 @@ async fn first_access_outside_cwd_chain_reminds_agents_md_path_only() {
                 vec![tool_call(
                     "c1",
                     "read_file",
-                    r#"{"target_file":"pkg/foo.rs"}"#,
+                    r#"{"file_path":"pkg/foo.rs"}"#,
                 )],
             ),
             completed_text("done"),
@@ -335,7 +335,7 @@ async fn no_git_does_not_discover_runtime_agents_md() {
                 vec![tool_call(
                     "c1",
                     "read_file",
-                    r#"{"target_file":"pkg/foo.rs"}"#,
+                    r#"{"file_path":"pkg/foo.rs"}"#,
                 )],
             ),
             completed_text("done"),
@@ -368,7 +368,7 @@ async fn gitignored_agents_md_is_not_reminded() {
                 vec![tool_call(
                     "c1",
                     "read_file",
-                    r#"{"target_file":"build/out.rs"}"#,
+                    r#"{"file_path":"build/out.rs"}"#,
                 )],
             ),
             completed_text("done"),
@@ -399,8 +399,8 @@ async fn repeat_access_does_not_re_remind() {
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("c1", "read_file", r#"{"target_file":"pkg/foo.rs"}"#),
-                    tool_call("c2", "read_file", r#"{"target_file":"pkg/bar.rs"}"#),
+                    tool_call("c1", "read_file", r#"{"file_path":"pkg/foo.rs"}"#),
+                    tool_call("c2", "read_file", r#"{"file_path":"pkg/bar.rs"}"#),
                 ],
             ),
             completed_text("done"),
@@ -429,8 +429,8 @@ async fn multi_tool_batch_keeps_tool_results_contiguous_before_agents_md_reminde
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("c1", "read_file", r#"{"target_file":"pkg/foo.rs"}"#),
-                    tool_call("c2", "read_file", r#"{"target_file":"pkg/bar.rs"}"#),
+                    tool_call("c1", "read_file", r#"{"file_path":"pkg/foo.rs"}"#),
+                    tool_call("c2", "read_file", r#"{"file_path":"pkg/bar.rs"}"#),
                 ],
             ),
             completed_text("done"),
@@ -522,11 +522,11 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
         vec![completed_with_calls(
             "",
             vec![
-                tool_call("c1", "read_file", r#"{"target_file":"pkg/foo.rs"}"#),
+                tool_call("c1", "read_file", r#"{"file_path":"pkg/foo.rs"}"#),
                 tool_call(
                     "c2",
                     "write_file",
-                    r#"{"path":"pkg/out.rs","content":"nope"}"#,
+                    r#"{"file_path":"pkg/out.rs","content":"nope"}"#,
                 ),
             ],
         )],
@@ -624,7 +624,7 @@ async fn disabled_agents_md_omits_section_skips_seeding_and_suppresses_runtime_r
             vec![tool_call(
                 "c1",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, ws.join("pkg/foo.rs").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, ws.join("pkg/foo.rs").display()),
             )],
         ),
         completed_with_calls(
@@ -632,7 +632,7 @@ async fn disabled_agents_md_omits_section_skips_seeding_and_suppresses_runtime_r
             vec![tool_call(
                 "c2",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, ws.join("pkg/foo.rs").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, ws.join("pkg/foo.rs").display()),
             )],
         ),
         completed_text("done"),
@@ -706,7 +706,7 @@ async fn overflow_startup_agents_md_paths_are_seeded_and_never_re_reminded() {
             vec![tool_call(
                 "c1",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, sub.join("file.rs").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, sub.join("file.rs").display()),
             )],
         ),
         completed_with_calls(
@@ -714,7 +714,7 @@ async fn overflow_startup_agents_md_paths_are_seeded_and_never_re_reminded() {
             vec![tool_call(
                 "c2",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, deep.join("leaf.rs").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, deep.join("leaf.rs").display()),
             )],
         ),
         completed_with_calls(
@@ -722,7 +722,7 @@ async fn overflow_startup_agents_md_paths_are_seeded_and_never_re_reminded() {
             vec![tool_call(
                 "c3",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, deep.join("leaf.rs").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, deep.join("leaf.rs").display()),
             )],
         ),
         completed_text("done"),
@@ -807,7 +807,7 @@ async fn empty_local_scan_seeds_empty_startup_set_and_discovers_nested_once() {
             vec![tool_call(
                 "c1",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, ws.join("pkg/foo.rs").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, ws.join("pkg/foo.rs").display()),
             )],
         ),
         completed_with_calls(
@@ -815,7 +815,7 @@ async fn empty_local_scan_seeds_empty_startup_set_and_discovers_nested_once() {
             vec![tool_call(
                 "c2",
                 "read_file",
-                &format!(r#"{{"target_file":"{}"}}"#, ws.join("pkg/foo.rs").display()),
+                &format!(r#"{{"file_path":"{}"}}"#, ws.join("pkg/foo.rs").display()),
             )],
         ),
         completed_text("done"),

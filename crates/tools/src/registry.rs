@@ -283,6 +283,33 @@ impl ToolSnapshot {
         self.plan_surface().active_specs.clone()
     }
 
+    /// Upgrade obsolete built-in declarations in an in-memory full-history fork.
+    /// Keep the inherited set and order, including declarations restricted in the
+    /// child. Execution still goes through resolve_allowed and the child's scope.
+    pub fn migrate_inherited_declarations(&self, specs: &mut [ToolSpec]) {
+        for spec in specs {
+            let props = &spec.parameters["properties"];
+            let legacy = match spec.name.as_str() {
+                "read_file" => ["target_file", "byte_offset", "byte_limit"]
+                    .iter()
+                    .any(|key| props.get(*key).is_some()),
+                "list_dir" => props.get("target_directory").is_some(),
+                "write_file" => props.get("path").is_some(),
+                "ask_user" => props.get("question").is_some() || props.get("schema").is_some(),
+                _ => false,
+            };
+            if legacy {
+                if let Some(entry) = self
+                    .tools
+                    .get(&spec.name)
+                    .filter(|entry| entry.origin == ToolOrigin::Builtin)
+                {
+                    *spec = entry.tool.definition();
+                }
+            }
+        }
+    }
+
     pub fn hidden_deferred_names(&self) -> BTreeSet<String> {
         if let Some(declared) = &self.inherited_declared_names {
             return self

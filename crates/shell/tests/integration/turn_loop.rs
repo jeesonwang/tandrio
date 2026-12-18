@@ -590,7 +590,7 @@ async fn one_tool_then_final_text() {
     let (h, _, _) = spawn_session(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+            vec![tool_call("c1", "read_file", r#"{"file_path":"README"}"#)],
         ),
         completed_text("done"),
     ])
@@ -649,7 +649,7 @@ async fn user_deny_ends_turn_without_second_sample() {
                 vec![tool_call(
                     "c1",
                     "write_file",
-                    r#"{"path":"tmp/x","content":"secret"}"#,
+                    r#"{"file_path":"tmp/x","content":"secret"}"#,
                 )],
             ),
             completed_text("should-not-run"),
@@ -681,7 +681,7 @@ async fn permission_cancelled_ends_turn_not_deny() {
                 vec![tool_call(
                     "c1",
                     "write_file",
-                    r#"{"path":"tmp/x","content":"secret"}"#,
+                    r#"{"file_path":"tmp/x","content":"secret"}"#,
                 )],
             ),
             completed_text("should-not-run"),
@@ -703,9 +703,9 @@ async fn readonly_tools_skip_request() {
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("c1", "list_dir", r#"{"target_directory":"."}"#),
+                    tool_call("c1", "list_dir", r#"{"file_path":"."}"#),
                     tool_call("c2", "grep", r#"{"pattern":"readme"}"#),
-                    tool_call("c3", "read_file", r#"{"target_file":"README"}"#),
+                    tool_call("c3", "read_file", r#"{"file_path":"README"}"#),
                 ],
             ),
             completed_text("readonly-ok"),
@@ -727,7 +727,7 @@ async fn readonly_tools_skip_request() {
 fn identical_read(id: &str) -> ScriptedResponse {
     completed_with_calls(
         "",
-        vec![tool_call(id, "read_file", r#"{"target_file":"README"}"#)],
+        vec![tool_call(id, "read_file", r#"{"file_path":"README"}"#)],
     )
 }
 
@@ -885,7 +885,11 @@ async fn accept_edits_skips_write_but_asks_bash() {
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("c1", "write_file", r#"{"path":"tmp/x","content":"ok"}"#),
+                    tool_call(
+                        "c1",
+                        "write_file",
+                        r#"{"file_path":"tmp/x","content":"ok"}"#,
+                    ),
                     tool_call("c2", "bash", r#"{"command":"true"}"#),
                 ],
             ),
@@ -914,14 +918,22 @@ async fn granted_path_is_not_asked_again() {
                 vec![tool_call(
                     "read-seed",
                     "read_file",
-                    r#"{"target_file":"out.txt"}"#,
+                    r#"{"file_path":"out.txt"}"#,
                 )],
             ),
             completed_with_calls(
                 "",
                 vec![
-                    tool_call("c1", "write_file", r#"{"path":"out.txt","content":"one"}"#),
-                    tool_call("c2", "write_file", r#"{"path":"out.txt","content":"two"}"#),
+                    tool_call(
+                        "c1",
+                        "write_file",
+                        r#"{"file_path":"out.txt","content":"one"}"#,
+                    ),
+                    tool_call(
+                        "c2",
+                        "write_file",
+                        r#"{"file_path":"out.txt","content":"two"}"#,
+                    ),
                 ],
             ),
             completed_text("wrote"),
@@ -1114,7 +1126,7 @@ async fn auto_then_tool_overflow_compacts_second_time() {
             completed_compact_summary("auto"),
             completed_with_calls(
                 "",
-                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+                vec![tool_call("c1", "read_file", r#"{"file_path":"README"}"#)],
             ),
             completed_compact_summary("hard"),
             completed_text("after two compacts"),
@@ -1155,7 +1167,7 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
             completed_compact_summary("auto"),
             completed_with_calls(
                 "",
-                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+                vec![tool_call("c1", "read_file", r#"{"file_path":"README"}"#)],
             ),
             completed_compact_summary("refill-auto"),
             completed_text("after refill auto"),
@@ -1587,7 +1599,7 @@ async fn truncated_tool_batch_does_not_execute_valid_calls() {
         completed_with_stop_usage(
             "",
             vec![
-                tool_call("c1", "read_file", r#"{"target_file":"README"}"#),
+                tool_call("c1", "read_file", r#"{"file_path":"README"}"#),
                 tool_call("c2", "read_file", r#"{"target"#),
             ],
             Some(StopReason::MaxTokens),
@@ -1712,7 +1724,7 @@ async fn length_zero_output_at_ninety_nine_percent_compacts_before_tools() {
         vec![
             completed_with_stop_usage(
                 "",
-                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+                vec![tool_call("c1", "read_file", r#"{"file_path":"README"}"#)],
                 Some(StopReason::MaxTokens),
                 Some(boundary),
                 Some(0),
@@ -1756,7 +1768,7 @@ async fn length_zero_output_below_ninety_nine_percent_keeps_cache_out() {
         vec![
             completed_with_stop_usage(
                 "",
-                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+                vec![tool_call("c1", "read_file", r#"{"file_path":"README"}"#)],
                 Some(StopReason::MaxTokens),
                 Some(input),
                 Some(0),
@@ -6541,7 +6553,7 @@ async fn terminal_error_tool_stop_preserves_targeted_steer_as_waiting() {
             request_id: String::new(),
             response: ConversationResponse::assistant(
                 "",
-                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+                vec![tool_call("c1", "read_file", r#"{"file_path":"README"}"#)],
             ),
         }],
     }])
@@ -8696,7 +8708,7 @@ async fn spawn_session_with_sampler_perm(
 async fn stream_time_read_only_tool_runs_before_response_completed() {
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let c1 = tool_call("c1", "read_file", r#"{"file_path":"README"}"#);
     let (sampler, probe) = scripted_handle(vec![
         ScriptedResponse::PrefixGated {
             prefix: vec![
@@ -8825,7 +8837,7 @@ async fn stream_time_mutating_tool_is_held_until_stream_completes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_time_tool_call_aborts_cleanly_on_max_tokens_truncation() {
-    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let c1 = tool_call("c1", "read_file", r#"{"file_path":"README"}"#);
     let c2 = tool_call("c2", "read_file", r#"{"target"#);
     let mut response = ConversationResponse::assistant("", vec![c1.clone(), c2.clone()]);
     response.stop_reason = Some(StopReason::MaxTokens);
@@ -8876,7 +8888,7 @@ async fn stream_time_tool_call_aborts_cleanly_on_max_tokens_truncation() {
 async fn stream_time_cancel_after_tool_call_ready_persists_no_orphan_result() {
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let c1 = tool_call("c1", "read_file", r#"{"file_path":"README"}"#);
     let (h, _probe, chat) = spawn_session_with_chat(vec![ScriptedResponse::PrefixGated {
         prefix: vec![
             SamplingEvent::StreamStarted {
@@ -8926,8 +8938,8 @@ async fn stream_time_cancel_after_tool_call_ready_persists_no_orphan_result() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_time_reconcile_by_id_does_not_double_execute() {
-    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
-    let c2 = tool_call("c2", "read_file", r#"{"target_file":"README"}"#);
+    let c1 = tool_call("c1", "read_file", r#"{"file_path":"README"}"#);
+    let c2 = tool_call("c2", "read_file", r#"{"file_path":"README"}"#);
     let (h, _probe, chat) = spawn_session_with_chat(vec![
         ScriptedResponse::Events(vec![
             SamplingEvent::StreamStarted {
@@ -9764,7 +9776,7 @@ async fn pause_turn_counter_resets_when_intervening_tool_call_runs() {
     let mut scripts: Vec<_> = (0..5).map(|_| paused_text("phase1", None)).collect();
     scripts.push(completed_with_calls(
         "",
-        vec![tool_call("c1", "list_dir", r#"{"target_directory":"."}"#)],
+        vec![tool_call("c1", "list_dir", r#"{"file_path":"."}"#)],
     ));
     scripts.extend((0..8).map(|_| paused_text("phase2", None)));
     scripts.push(completed_with_stop_and_phase(
@@ -10032,11 +10044,7 @@ async fn pause_turn_truncated_or_failed_tool_does_not_reset_consecutive_cap() {
     let mut scripts_a: Vec<_> = (0..5).map(|_| paused_text("phase1", None)).collect();
     let mut truncated_resp = ConversationResponse::with_items(vec![ConversationItem::assistant(
         "",
-        vec![tool_call(
-            "c-trunc",
-            "list_dir",
-            r#"{"target_directory":"."#,
-        )],
+        vec![tool_call("c-trunc", "list_dir", r#"{"file_path":"."#)],
     )]);
     truncated_resp.stop_reason = Some(StopReason::MaxTokens);
     scripts_a.push(ScriptedResponse::Events(vec![SamplingEvent::Completed {
@@ -10093,7 +10101,7 @@ async fn pause_turn_total_cap_stops_alternating_pause_and_tool_loop() {
             vec![tool_call(
                 &format!("c-{round}"),
                 "list_dir",
-                r#"{"target_directory":"."}"#,
+                r#"{"file_path":"."}"#,
             )],
         ));
     }

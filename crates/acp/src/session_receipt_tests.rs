@@ -5715,9 +5715,10 @@ async fn accepted_waiting_rewrite_failure_reports_idle_at_full_content_budget() 
     let question = protocol::ToolCall {
         id: "pending-call".into(),
         name: "ask_user".into(),
-        arguments: serde_json::json!({"question":"continue?","schema":{
-            "type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]
-        }})
+        arguments: serde_json::json!({"questions":[{
+            "header":"Continue","question":"continue?",
+            "options":[{"label":"Yes","description":"Proceed"},{"label":"No","description":"Stop"}]
+        }]})
         .to_string(),
     };
     let (sampler, probe) = sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![

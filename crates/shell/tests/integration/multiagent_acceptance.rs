@@ -1903,7 +1903,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
             description: "Minimal tool scope for window budget testing.".into(),
             instructions: "Minimal role.".into(),
             allowed_tools: Some(vec!["read_file".into()]),
-            default_model: None,
+            default_model: Some("tiny-window-model".into()),
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: false,
@@ -1930,7 +1930,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                 tool_call(
                     "p-write-1",
                     "write_file",
-                    json!({"path": "parent-seeded.txt", "content": "seed-from-parent\n"}),
+                    json!({"file_path": "parent-seeded.txt", "content": "seed-from-parent\n"}),
                 ),
                 tool_call(
                     "p-bg-1",
@@ -1948,7 +1948,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                 tool_call(
                     "p-parallel-write",
                     "write_file",
-                    json!({"path": "midturn.txt", "content": "during-fork"}),
+                    json!({"file_path": "midturn.txt", "content": "during-fork"}),
                 ),
                 tool_call(
                     "p-spawn-all",
@@ -1971,7 +1971,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                         tool_call(
                             "ca-write",
                             "write_file",
-                            json!({"path": "parent-seeded.txt", "content": "child-all-edit\n"}),
+                            json!({"file_path": "parent-seeded.txt", "content": "child-all-edit\n"}),
                         ),
                         tool_call(
                             "ca-bg",
@@ -1991,13 +1991,13 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                         vec![tool_call(
                             "cn-read",
                             "read_file",
-                            json!({"target_file": "parent-seeded.txt"}),
+                            json!({"file_path": "parent-seeded.txt"}),
                         )],
                     ),
                     calls_response(vec![tool_call(
                         "cn-write",
                         "write_file",
-                        json!({"path": "parent-seeded.txt", "content": "child-none-edit\n"}),
+                        json!({"file_path": "parent-seeded.txt", "content": "child-none-edit\n"}),
                     )]),
                     completed("child-none-done"),
                 ]],
@@ -2220,7 +2220,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
             "reject me".into(),
             Some("tiny_role"),
             Some(ForkTurns::None),
-            Some("tiny-window-model"),
+            None,
             None,
             None,
             "p-spawn-too-small",
@@ -2301,7 +2301,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     let mut catalog = RoleCatalog::builtin();
-    // Role with default_model + default_reasoning_effort to test override precedence: explicit > role > parent.
+    // Role with default_model + default_reasoning_effort to test that a role pins its model even with an explicit grade.
     catalog
         .register(AgentRole {
             name: "roled_model".into(),
@@ -2377,16 +2377,16 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             // Turn 1 (on switched-model, High):
             // - inherit_parent (no override -> switched-model + High)
             // - roled_default (roled_model -> role-model + Low)
-            // - explicit_over (roled_model + explicit-model + Medium)
+            // - explicit_over (pinned role-model despite small grade + Medium)
             // - bad_role, bad_model, bad_effort (all rejected pre-spawn!)
             calls_response(vec![
                 tool_call("s-inh", "spawn_agent", json!({"task_name": "inherit_parent", "message": "go", "fork_turns": "none"})),
                 tool_call("s-role", "spawn_agent", json!({"task_name": "roled_default", "message": "go", "agent_type": "roled_model", "fork_turns": "none"})),
-                tool_call("s-exp", "spawn_agent", json!({"task_name": "explicit_over", "message": "go", "agent_type": "roled_model", "fork_turns": "none", "model": "explicit-model", "reasoning_effort": "medium"})),
+                tool_call("s-exp", "spawn_agent", json!({"task_name": "explicit_over", "message": "go", "agent_type": "roled_model", "fork_turns": "none", "model": "small", "reasoning_effort": "medium"})),
                 tool_call("s-bad-role", "spawn_agent", json!({"task_name": "bad1", "message": "go", "agent_type": "no_such_role"})),
                 // A full fork rejects any model override before route and effort validation.
                 tool_call("s-bad-model", "spawn_agent", json!({"task_name": "bad2", "message": "go", "fork_turns": "none", "model": "unknown-model"})),
-                tool_call("s-bad-eff", "spawn_agent", json!({"task_name": "bad3", "message": "go", "fork_turns": "none", "model": "noreason-model", "reasoning_effort": "high"})),
+                tool_call("s-bad-eff", "spawn_agent", json!({"task_name": "bad3", "message": "go", "fork_turns": "none", "model": "small", "reasoning_effort": "high"})),
             ]),
             completed("turn1-done"),
             // Turn 2 (after root switches to explicit-model): spawns after_switch -> inherits explicit-model.
@@ -2472,13 +2472,13 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
                     ],
                     // 3: sib_a (2 writes to shared.txt -> AllowSession caches locally)
                     vec![
-                        calls_response(vec![tool_call("sa-w1", "write_file", json!({"path": "shared.txt", "content": "from-a-1"}))]),
-                        calls_response(vec![tool_call("sa-w2", "write_file", json!({"path": "shared.txt", "content": "from-a-2"}))]),
+                        calls_response(vec![tool_call("sa-w1", "write_file", json!({"file_path": "shared.txt", "content": "from-a-1"}))]),
+                        calls_response(vec![tool_call("sa-w2", "write_file", json!({"file_path": "shared.txt", "content": "from-a-2"}))]),
                         completed("sib-a-done"),
                     ],
                     // 4: sib_b (must NOT inherit sib_a's AllowSession)
                     vec![
-                        calls_response(vec![tool_call("sb-w1", "write_file", json!({"path": "shared.txt", "content": "from-b-1"}))]),
+                        calls_response(vec![tool_call("sb-w1", "write_file", json!({"file_path": "shared.txt", "content": "from-b-1"}))]),
                         completed("sib-b-done"),
                     ],
                     // 5..=7: evict_1, evict_2, evict_3 to ensure /root/fg_worker/gc is evicted under cap=4
@@ -2495,8 +2495,8 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
                         completed("gc-done-after-reload"),
                     ],
                     // 9: cancel_a (interrupted mid-permission) & 10: stay_b (sibling permission stays alive!)
-                    vec![calls_response(vec![tool_call("ca-w", "write_file", json!({"path": "iso.txt", "content": "a"}))]), completed("ca-after")],
-                    vec![calls_response(vec![tool_call("sb2-w", "write_file", json!({"path": "iso.txt", "content": "b"}))]), completed("sb2-done")],
+                    vec![calls_response(vec![tool_call("ca-w", "write_file", json!({"file_path": "iso.txt", "content": "a"}))]), completed("ca-after")],
+                    vec![calls_response(vec![tool_call("sb2-w", "write_file", json!({"file_path": "iso.txt", "content": "b"}))]), completed("sb2-done")],
                 ],
             ),
         ],
@@ -2509,7 +2509,8 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
                 "---\nname: secret_skill\ndescription: hidden\n---\nSECRET_SKILL_PAYLOAD\n",
             )
             .unwrap();
-            w.with_route_catalog(
+            w.with_small_model(shell::SmallModelRoute::Available(route_noreason.clone()))
+            .with_route_catalog(
                 vec![
                     route_startup,
                     route_switched,
@@ -2586,10 +2587,11 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     };
     let inh_cfg = cfg_for("default", "switched-model").expect("inherit_parent");
     assert_eq!(inh_cfg.thinking_level, Some(ThinkingLevel::High));
-    let role_cfg = cfg_for("roled_model", "role-model").expect("roled_default");
-    assert_eq!(role_cfg.thinking_level, Some(ThinkingLevel::Low));
-    let exp_cfg = cfg_for("roled_model", "explicit-model").expect("explicit_over");
-    assert_eq!(exp_cfg.thinking_level, Some(ThinkingLevel::Medium));
+    for effort in [ThinkingLevel::Low, ThinkingLevel::Medium] {
+        assert!(cfgs.iter().any(|c| c.role.name == "roled_model"
+            && c.route.model_id == "role-model"
+            && c.thinking_level == Some(effort)));
+    }
     assert!(
         cfg_for("default", "explicit-model").is_some(),
         "after_switch inherits new parent model"
@@ -3049,11 +3051,15 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
         Arc::clone(&t1_step1_started),
         Arc::clone(&t1_step1_release),
         vec![
-            tool_call("w-par-read", "read_file", json!({"path": "missing.txt"})),
+            tool_call(
+                "w-par-read",
+                "read_file",
+                json!({"file_path": "missing.txt"}),
+            ),
             tool_call(
                 "w-par-write",
                 "write_file",
-                json!({"path": "par.txt", "content": "ok"}),
+                json!({"file_path": "par.txt", "content": "ok"}),
             ),
         ],
     ));
@@ -3068,7 +3074,7 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
         request_id: String::new(),
         response: ConversationResponse::assistant(
             "",
-            vec![tool_call("w-step-2", "list_dir", json!({"path": "."}))],
+            vec![tool_call("w-step-2", "list_dir", json!({"file_path": "."}))],
         ),
     });
     worker_scripts.push(ScriptedResponse::Events(spam_events));
@@ -3076,7 +3082,7 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
         worker_scripts.push(calls_response(vec![tool_call(
             &format!("w-step-{idx}"),
             "read_file",
-            json!({"path": format!("missing-t1-{idx}.txt")}),
+            json!({"file_path": format!("missing-t1-{idx}.txt")}),
         )]));
     }
     // Turn 2 (queued T2, fresh 100-loop budget): runs 60 tool calls + completes!
@@ -4768,7 +4774,7 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
                 calls_response(vec![tool_call(
                     "pw-w",
                     "write_file",
-                    json!({"path": "pw.txt", "content": "pw"}),
+                    json!({"file_path": "pw.txt", "content": "pw"}),
                 )]),
                 completed("pw-done"),
             ],
@@ -6390,7 +6396,7 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
             )]),
             completed_with_usage("p2-done", 4_444),
             // Prompt 3 (after /root/a & /root/a/leaf are idle completed): edits foo.rs without touching subagents -> NO taint!
-            calls_response(vec![tool_call("c-write-foo", "write_file", json!({"path": "foo.rs", "content": "pub fn ok() {}\n"}))]),
+            calls_response(vec![tool_call("c-write-foo", "write_file", json!({"file_path": "foo.rs", "content": "pub fn ok() {}\n"}))]),
             completed("p3-done"),
             // Compaction on /root
             compact_summary("ROOT_COMPACT_SUMMARY"),
@@ -7100,14 +7106,14 @@ async fn sibling_write_invalidates_another_childs_shared_file_baseline() {
         calls_response(vec![tool_call(
             id,
             "read_file",
-            json!({"target_file":"shared.txt"}),
+            json!({"file_path":"shared.txt"}),
         )])
     };
     let overwrite_shared = |id, text| {
         tool_call(
             id,
             "write_file",
-            json!({"path":"shared.txt","content":text}),
+            json!({"file_path":"shared.txt","content":text}),
         )
     };
     let reader_write = calls_response(vec![overwrite_shared("stale-writer", "wrong")]);
@@ -7421,6 +7427,23 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
 
     // Simulate a snapshot saved with the former mailbox option.
     let mut legacy_surface = store.read_fork_surface(&child_snap.session_id).unwrap();
+    for (name, old_field) in [
+        ("read_file", "target_file"),
+        ("list_dir", "target_directory"),
+        ("write_file", "path"),
+        ("ask_user", "question"),
+    ] {
+        let spec = legacy_surface
+            .tool_specs
+            .iter_mut()
+            .find(|s| s.name == name)
+            .unwrap();
+        spec.description = format!("Legacy {name}");
+        spec.parameters = json!({"type":"object","properties":{(old_field):{"type":"string"}},"required":[old_field]});
+        if name == "read_file" {
+            spec.parameters["properties"]["byte_offset"] = json!({"type":"integer"});
+        }
+    }
     let legacy_wait = legacy_surface
         .tool_specs
         .iter_mut()
@@ -7853,6 +7876,150 @@ async fn structured_result_preserves_json_within_the_agent_message_limit() {
     fixture.root_handle.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reused_spawn_call_id_uses_each_turns_requested_model() {
+    // Only the user's model directive changes. The provider repeats the exact tool call.
+    let spawn = || {
+        calls_response(vec![tool_call(
+            "review-call",
+            "spawn_agent",
+            json!({"task_name": "review", "agent_type": "reviewer", "message": "review"}),
+        )])
+    };
+    let f = HostFixture::new(
+        vec![spawn(), completed("first"), spawn(), completed("second")],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| {
+            w.with_route_catalog(
+                vec![
+                    plain_route("startup", "startup-model", 64_000, true),
+                    plain_route("a", "fast", 64_000, true),
+                    plain_route("b", "slow", 64_000, true),
+                ],
+                ThinkingLevel::Medium,
+            )
+            .with_subagent_origins(builtin_origins(&["startup", "a", "b"]))
+        },
+    )
+    .await;
+    let control = f.control();
+    for (turn, prompt, path) in [
+        (
+            "review-1",
+            "请让 reviewer 使用 a/fast 做独立审查。",
+            "/root/review",
+        ),
+        (
+            "review-2",
+            "请让 reviewer 使用 b/slow 再审查一次。",
+            "/root/review-2",
+        ),
+    ] {
+        let outcome = prompt_outcome(&f.root_handle, turn, prompt).await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        let requests = f.root_probe.captured_requests();
+        let receipt = requests
+            .last()
+            .unwrap()
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(r) if r.tool_call_id == "review-call" => Some(r),
+                _ => None,
+            })
+            .expect("spawn receipt");
+        assert_eq!(receipt.ok, Some(true), "{}", receipt.content);
+        let spawned: tools::AgentSpawnResult = serde_json::from_str(&receipt.content).unwrap();
+        assert_eq!(spawned.task_name, path);
+        // A completed task name can be reused with a numeric suffix.
+        wait_for_status(control.as_ref(), path, AgentStatus::Completed).await;
+    }
+    {
+        let configs = f.child_configs.lock().unwrap();
+        assert_eq!(configs.len(), 2);
+        for (cfg, (provider, model)) in configs.iter().zip([("a", "fast"), ("b", "slow")]) {
+            assert_eq!(cfg.role.name, "reviewer");
+            assert_eq!(cfg.route.route_name, provider);
+            assert_eq!(cfg.route.model_id, model);
+        }
+    }
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spawn_model_grades_route_by_role_and_reject_raw_model_names() {
+    let small = plain_route("fast", "shared-id", 64_000, true);
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![
+                tool_call("auto-small", "spawn_agent", json!({"task_name":"first","agent_type":"explorer","message":"trace"})),
+                tool_call("auto-main", "spawn_agent", json!({"task_name":"second","agent_type":"reviewer","message":"review"})),
+                tool_call("small", "spawn_agent", json!({"task_name":"third","fork_turns":"none","model":"small","message":"test"})),
+                tool_call("main", "spawn_agent", json!({"task_name":"fourth","agent_type":"explorer","model":"default","message":"inspect"})),
+                tool_call("raw", "spawn_agent", json!({"task_name":"bad","fork_turns":"none","model":"fast/shared-id","message":"Use fast/shared-id for the subagent"})),
+                tool_call("full", "spawn_agent", json!({"task_name":"full","fork_turns":"all","model":"small","message":"test"})),
+            ]),
+            completed("done"),
+        ],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w.with_small_model(shell::SmallModelRoute::Available(small.clone()))
+            .with_route_catalog(vec![
+                plain_route("startup", "startup-model", 64_000, true),
+                plain_route("other", "shared-id", 64_000, true),
+                small,
+            ], ThinkingLevel::Medium)
+            .with_subagent_origins(builtin_origins(&["startup","fast","other"])),
+    ).await;
+    let outcome = prompt_outcome(&f.root_handle, "grades", "Run independent investigations.").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let requests = f.root_probe.captured_requests();
+    let spec = requests[0]
+        .tools
+        .iter()
+        .find(|s| s.name == "spawn_agent")
+        .unwrap();
+    assert_eq!(
+        spec.parameters["properties"]["model"]["enum"],
+        json!(["small", "default"])
+    );
+    assert!(!spec.parameters.to_string().contains("shared-id"));
+    for id in ["raw", "full"] {
+        assert!(requests[1].items.iter().any(|item| matches!(item, ConversationItem::ToolResult(result) if result.tool_call_id==id && result.ok==Some(false))));
+    }
+    let configs = f.child_configs.lock().unwrap().clone();
+    assert_eq!(configs.len(), 4);
+    for (role, provider, level) in [
+        ("explorer", "fast", ThinkingLevel::Low),
+        ("reviewer", "startup", ThinkingLevel::High),
+        ("default", "fast", ThinkingLevel::Medium),
+    ] {
+        assert!(
+            configs.iter().any(|c| c.role.name == role
+                && c.route.route_name == provider
+                && c.thinking_level == Some(level)),
+            "{role} {provider}"
+        );
+    }
+    // Both the omitted grade and an unsolicited 'default' must use explorer's configured grade.
+    assert_eq!(
+        configs
+            .iter()
+            .filter(|c| c.role.name == "explorer" && c.route.route_name == "fast")
+            .count(),
+        2
+    );
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
     let custom_model = plain_route("custom", "custom-model", 64_000, true);
@@ -7862,15 +8029,14 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
     let roles = role_catalog_with_structured_checker();
     let f = HostFixture::new(
         vec![
-            // The reviewer's clean-fork default allows an explicit model and returns free text.
+            // The host binds the model named by the user without a model argument.
             calls_response(vec![tool_call(
                 "sp-rev-ok",
                 "spawn_agent",
                 json!({
                     "task_name": "rev_ok",
                     "message": "review ok",
-                    "agent_type": "reviewer",
-                    "model": "custom/custom-model"
+                    "agent_type": "reviewer"
                 }),
             )]),
             calls_response(vec![tool_call(
@@ -7984,7 +8150,20 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
     )
     .await;
 
-    let out = prompt_outcome(&f.root_handle, "p-check", "run precedence and output tests").await;
+    let out = prompt_outcome(
+        &f.root_handle,
+        "p-check",
+        "请让 reviewer 使用 custom/custom-model 执行代码审查。",
+    )
+    .await;
+    assert!(f
+        .child_configs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|cfg| cfg.role.name == "reviewer"
+            && cfg.route.route_name == "custom"
+            && cfg.route.model_id == "custom-model"));
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
 
     let ctrl = f.control();
@@ -9371,12 +9550,12 @@ async fn subagent_guidance_handoff_continues_in_child_without_early_parent_failu
                     calls_response(vec![tool_call(
                         "gw-1",
                         "write_file",
-                        json!({"path": "guided_a.txt", "content": "v1"}),
+                        json!({"file_path": "guided_a.txt", "content": "v1"}),
                     )]),
                     calls_response(vec![tool_call(
                         "gw-2",
                         "write_file",
-                        json!({"path": "guided_b.txt", "content": "v2"}),
+                        json!({"file_path": "guided_b.txt", "content": "v2"}),
                     )]),
                     completed("CHILD_GUIDANCE_COMPLETED"),
                     completed("CHILD_FOLLOWUP_AFTER_GUIDANCE"),
@@ -9386,12 +9565,12 @@ async fn subagent_guidance_handoff_continues_in_child_without_early_parent_failu
                     calls_response(vec![tool_call(
                         "ia-1",
                         "write_file",
-                        json!({"path": "iso.txt", "content": "from-a-1"}),
+                        json!({"file_path": "iso.txt", "content": "from-a-1"}),
                     )]),
                     calls_response(vec![tool_call(
                         "ia-2",
                         "write_file",
-                        json!({"path": "iso.txt", "content": "from-a-2"}),
+                        json!({"file_path": "iso.txt", "content": "from-a-2"}),
                     )]),
                     completed("ISO_A_DONE"),
                 ],
@@ -9400,7 +9579,7 @@ async fn subagent_guidance_handoff_continues_in_child_without_early_parent_failu
                     calls_response(vec![tool_call(
                         "ib-1",
                         "write_file",
-                        json!({"path": "iso.txt", "content": "from-b-1"}),
+                        json!({"file_path": "iso.txt", "content": "from-b-1"}),
                     )]),
                     completed("ISO_B_DONE"),
                 ],
@@ -9409,12 +9588,12 @@ async fn subagent_guidance_handoff_continues_in_child_without_early_parent_failu
                     calls_response(vec![tool_call(
                         "sa-1",
                         "write_file",
-                        json!({"path": "stale.txt", "content": "stale"}),
+                        json!({"file_path": "stale.txt", "content": "stale"}),
                     )]),
                     calls_response(vec![tool_call(
                         "sa-2",
                         "write_file",
-                        json!({"path": "stale.txt", "content": "re-asked"}),
+                        json!({"file_path": "stale.txt", "content": "re-asked"}),
                     )]),
                     completed("STALE_A_REASKED_DONE"),
                 ],
@@ -9772,7 +9951,7 @@ async fn subagent_guidance_handoff_continues_in_child_without_early_parent_failu
                 calls_response(vec![tool_call(
                     "unpub-w",
                     "write_file",
-                    json!({"path": "unpub.txt", "content": "u"}),
+                    json!({"file_path": "unpub.txt", "content": "u"}),
                 )]),
                 completed("unpub-done"),
             ],
@@ -9917,7 +10096,7 @@ async fn subagent_guidance_handoff_survives_turn_ended_race_with_reliable_comple
             calls_response(vec![tool_call(
                 &format!("rw-{idx}"),
                 "write_file",
-                json!({"path": format!("race_{idx}.txt"), "content": "nope"}),
+                json!({"file_path": format!("race_{idx}.txt"), "content": "nope"}),
             )]),
             completed(&format!("RACE_GUIDANCE_DONE_{idx}")),
         ]);
@@ -10112,7 +10291,7 @@ async fn reliable_completion_child_cancel_during_holding_release_settles_without
             calls_response(vec![tool_call(
                 "rc-w1",
                 "write_file",
-                json!({"path": "cancel_held.txt", "content": "nope"}),
+                json!({"file_path": "cancel_held.txt", "content": "nope"}),
             )]),
             // Would run if the cancelled guidance turn were ever started after ReleaseTurn!
             completed("SHOULD_NOT_RUN_CANCELLED_GUIDANCE"),
@@ -10362,4 +10541,299 @@ async fn root_refresh_effective_permission_mode_also_refreshes_live_child_sessio
 
     let _ = f.root_handle.shutdown_subagents().await;
     let _ = f.root_handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_grades_track_removal_and_return_in_direct_and_deferred_schemas() {
+    for deferred in [false, true] {
+        let main = plain_route("startup", "startup-model", 64000, true);
+        let small = plain_route("other", "fast", 64000, true);
+        let mut scripts = vec![];
+        for name in ["before", "absent", "restored"] {
+            if deferred {
+                scripts.push(calls_response(vec![tool_call(
+                    &format!("search-{name}"),
+                    "tool_search",
+                    json!({"query":"select:spawn_agent"}),
+                )]));
+            }
+            let args =
+                json!({"task_name":name,"message":"inspect","fork_turns":"none","model":"small"});
+            let call = if deferred {
+                tool_call(
+                    name,
+                    "tool_call",
+                    json!({"name":"spawn_agent","arguments":args}),
+                )
+            } else {
+                tool_call(name, "spawn_agent", args)
+            };
+            scripts.extend([calls_response(vec![call]), completed("done")]);
+        }
+        let f = HostFixture::new(
+            scripts,
+            vec![],
+            Arc::new(AtomicPermission::allow_all()),
+            |w, _| {
+                let w = if deferred {
+                    w.with_tools_config(tools::ToolsConfig::default().with_eager(["read_file"]))
+                } else {
+                    w
+                };
+                w.with_small_model(shell::SmallModelRoute::Available(small.clone()))
+                    .with_route_catalog(vec![main.clone(), small.clone()], ThinkingLevel::Medium)
+                    .with_subagent_origins(builtin_origins(&["startup", "other"]))
+            },
+        )
+        .await;
+        for (id, available) in [("before", true), ("absent", false), ("restored", true)] {
+            let mut routes = vec![main.clone()];
+            if available {
+                routes.push(small.clone());
+            }
+            f.root_handle
+                .replace_routes(routes, ThinkingLevel::Medium)
+                .await
+                .unwrap();
+            let n = f.root_probe.captured_requests().len();
+            let outcome = prompt_outcome(&f.root_handle, id, "Investigate").await;
+            assert!(
+                matches!(outcome, TurnOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
+            let reqs = f.root_probe.captured_requests();
+            let result = |call_id: &str| {
+                reqs.last()
+                    .unwrap()
+                    .items
+                    .iter()
+                    .find_map(|i| match i {
+                        ConversationItem::ToolResult(t) if t.tool_call_id == call_id => Some(t),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let params = if deferred {
+                let content = &result(&format!("search-{id}")).content;
+                let json = content
+                    .split_once("<function>")
+                    .unwrap()
+                    .1
+                    .split_once("</function>")
+                    .unwrap()
+                    .0;
+                serde_json::from_str::<Value>(json).unwrap()["parameters"].clone()
+            } else {
+                reqs[n]
+                    .tools
+                    .iter()
+                    .find(|t| t.name == "spawn_agent")
+                    .unwrap()
+                    .parameters
+                    .clone()
+            };
+            assert_eq!(
+                params["properties"].get("model").is_some(),
+                available,
+                "{id} deferred={deferred}"
+            );
+            assert_eq!(
+                result(id).ok,
+                Some(available),
+                "{id} {}",
+                result(id).content
+            );
+        }
+        assert_eq!(f.child_configs.lock().unwrap().len(), 2);
+        f.root_handle.shutdown_tree_with_report().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_models_bind_repeated_and_custom_roles_in_request_order() {
+    let mut roles = RoleCatalog::builtin();
+    roles
+        .register(AgentRole {
+            name: "auditor".into(),
+            description: "audit".into(),
+            fork_turns: Some(ForkTurns::None),
+            ..Default::default()
+        })
+        .unwrap();
+    let calls = [
+        ("first", "reviewer"),
+        ("middle", "auditor"),
+        ("last", "reviewer"),
+    ]
+    .map(|(name, role)| {
+        tool_call(
+            name,
+            "spawn_agent",
+            json!({"task_name":name,"agent_type":role,"message":"review"}),
+        )
+    });
+    let f = HostFixture::new(
+        vec![calls_response(calls.into()), completed("done")],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| {
+            w.with_role_catalog(roles)
+                .with_route_catalog(
+                    vec![
+                        plain_route("startup", "startup-model", 64000, true),
+                        plain_route("local", "org/fast", 64000, true),
+                        plain_route("org", "fast", 64000, true),
+                        plain_route("org", "slow", 64000, true),
+                    ],
+                    ThinkingLevel::Medium,
+                )
+                .with_subagent_origins(builtin_origins(&["startup", "local", "org"]))
+        },
+    )
+    .await;
+    let outcome=prompt_outcome(&f.root_handle,"order","派两个 reviewer 并行。第一个问题审 API，reviewer 用 org/fast。第二个问题审 UI，reviewer 用 org/slow。auditor 用 local/org/fast。").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    for (name, model) in [("first", "fast"), ("middle", "org/fast"), ("last", "slow")] {
+        let child = snap_by_path(f.control().as_ref(), &format!("/root/{name}")).await;
+        assert_eq!(
+            f.store()
+                .read_record(&child.session_id)
+                .unwrap()
+                .creation_config
+                .route
+                .model_id,
+            model
+        );
+    }
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bash_only_role_cannot_start_unobservable_background_tasks() {
+    let mut roles = RoleCatalog::builtin();
+    roles
+        .register(AgentRole {
+            name: "foreground".into(),
+            description: "bash only".into(),
+            can_background_bash: true,
+            allowed_tools: Some(vec!["bash".into()]),
+            fork_turns: Some(ForkTurns::None),
+            ..Default::default()
+        })
+        .unwrap();
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call(
+                "fg",
+                "spawn_agent",
+                json!({"task_name":"fg","agent_type":"foreground","message":"check"}),
+            )]),
+            completed("done"),
+        ],
+        vec![(
+            "foreground",
+            vec![vec![
+                calls_response(vec![tool_call(
+                    "attempt",
+                    "bash",
+                    json!({"command":"true","block_until_ms":0}),
+                )]),
+                completed("finished"),
+            ]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w.with_role_catalog(roles),
+    )
+    .await;
+    let _ = prompt_outcome(&f.root_handle, "fg", "check").await;
+    let child = wait_for_status(f.control().as_ref(), "/root/fg", AgentStatus::Completed).await;
+    assert!(!child.can_background_bash);
+    let reqs = f.child_probes.lock().unwrap()["foreground"][0].captured_requests();
+    let spec = reqs[0].tools.iter().find(|t| t.name == "bash").unwrap();
+    assert!(!spec.description.contains("get_task_output"));
+    assert!(spec.parameters["properties"]
+        .get("block_until_ms")
+        .is_none());
+    assert!(reqs[1].items.iter().any(|i|matches!(i,ConversationItem::ToolResult(t) if t.tool_call_id=="attempt" && t.ok==Some(false))));
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_spawn_models_survive_failed_validation_and_apply_to_retries() {
+    let f = HostFixture::new(
+        vec![
+            // First attempt fails validation (fork_turns='all' with model is forbidden, or invalid task_name).
+            calls_response(vec![tool_call(
+                "bad",
+                "spawn_agent",
+                json!({
+                    "task_name": "Invalid Name!",
+                    "agent_type": "reviewer",
+                    "message": "review API"
+                }),
+            )]),
+            // Model retries first reviewer, then spawns second reviewer.
+            calls_response(vec![
+                tool_call(
+                    "first",
+                    "spawn_agent",
+                    json!({
+                        "task_name": "first",
+                        "agent_type": "reviewer",
+                        "message": "review API"
+                    }),
+                ),
+                tool_call(
+                    "second",
+                    "spawn_agent",
+                    json!({
+                        "task_name": "second",
+                        "agent_type": "reviewer",
+                        "message": "review UI"
+                    }),
+                ),
+            ]),
+            completed("done"),
+        ],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| {
+            w.with_route_catalog(
+                vec![
+                    plain_route("startup", "startup-model", 64000, true),
+                    plain_route("org", "fast", 64000, true),
+                    plain_route("org", "slow", 64000, true),
+                ],
+                ThinkingLevel::Medium,
+            )
+            .with_subagent_origins(builtin_origins(&["startup", "org"]))
+        },
+    )
+    .await;
+    let outcome = prompt_outcome(
+        &f.root_handle,
+        "retry-order",
+        "派两个 reviewer。第一个审 API，reviewer 用 org/fast。第二个审 UI，reviewer 用 org/slow。",
+    )
+    .await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    for (name, model) in [("first", "fast"), ("second", "slow")] {
+        let child = snap_by_path(f.control().as_ref(), &format!("/root/{name}")).await;
+        assert_eq!(
+            f.store()
+                .read_record(&child.session_id)
+                .unwrap()
+                .creation_config
+                .route
+                .model_id,
+            model
+        );
+    }
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
 }

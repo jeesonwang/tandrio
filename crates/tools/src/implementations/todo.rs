@@ -333,7 +333,8 @@ impl Tool for TodoWriteTool {
     }
 
     fn description(&self) -> &'static str {
-        "Create and manage a structured task list. The user sees this list live — it is your primary way to show progress.\n\nUse for any task with 3+ steps. Skip for trivial single-step work."
+        "Track progress on complex, multi-step work or when the user requests a task list.\n\n\
+         Skip for simple questions and routine lookups. Verify before marking complete."
     }
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
@@ -659,10 +660,9 @@ mod tests {
 
         let defs = bridge.tool_definitions();
         let spec = defs.iter().find(|spec| spec.name == "todo_write").unwrap();
-        assert_eq!(
-            spec.description,
-            "Create and manage a structured task list. The user sees this list live — it is your primary way to show progress.\n\nUse for any task with 3+ steps. Skip for trivial single-step work."
-        );
+        assert!(spec.description.contains("complex, multi-step work"));
+        assert!(spec.description.contains("Skip for simple questions"));
+        assert!(!spec.description.contains("3+ steps"));
         let parameters = spec.parameters.to_string();
         assert!(parameters.contains("in_progress"));
         assert!(parameters.contains("cancelled"));
