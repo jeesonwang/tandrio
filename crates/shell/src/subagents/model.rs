@@ -45,6 +45,33 @@ pub(super) fn resolve_route<'a>(
     )
 }
 
+pub(super) fn resolve_route_preferring_provider<'a>(
+    routes: &'a [RouteSnapshot],
+    parent_provider: Option<&str>,
+    token: &str,
+) -> Result<&'a RouteSnapshot, protocol::ModelTokenError> {
+    match resolve_route(routes, token) {
+        Err(protocol::ModelTokenError::Ambiguous {
+            token: tok,
+            choices,
+        }) => {
+            if let Some(provider) = parent_provider.map(str::trim).filter(|p| !p.is_empty()) {
+                let mut matching = routes
+                    .iter()
+                    .filter(|r| r.model_id == tok && r.route_name == provider);
+                if let (Some(route), None) = (matching.next(), matching.next()) {
+                    return Ok(route);
+                }
+            }
+            Err(protocol::ModelTokenError::Ambiguous {
+                token: tok,
+                choices,
+            })
+        }
+        other => other,
+    }
+}
+
 impl SpawnModels {
     pub(crate) fn configured(small: &SmallModelRoute) -> Self {
         Self {
@@ -100,7 +127,7 @@ impl SpawnModels {
                 .map(|choice| {
                     choice
                         .as_deref()
-                        .map_err(|reason| SubagentError::InvalidArguments((*reason).into()))
+                        .map_err(|reason| SubagentError::InvalidArguments(reason.to_owned()))
                 })
                 .transpose()?
         };

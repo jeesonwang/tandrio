@@ -2406,43 +2406,21 @@ impl TranscriptModel {
             } else if let Some(ToolDisplayData::Skill(skill)) = stored_display {
                 *summary = skill_header_summary(&skill.name, skill_status_label(outcome));
             } else if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
-                if succeeded || summary.is_empty() {
+                if succeeded || summary.is_empty() || looks_like_path_failure_summary(final_summary)
+                {
                     *summary = final_summary.to_string();
-                } else {
-                    let is_generic_failure = matches!(
-                        final_summary,
-                        "read_file failed"
-                            | "list_dir failed"
-                            | "permission denied"
-                            | "cancelled"
-                            | "skipped"
-                    ) || (matches!(
-                        outcome,
-                        InvocationOutcome::Denied
-                            | InvocationOutcome::Cancelled
-                            | InvocationOutcome::Skipped
-                    ) && !final_summary.contains(summary.as_str()))
-                        || final_summary.starts_with("Tool call ");
-                    if is_generic_failure {
-                        let detail = match outcome {
-                            InvocationOutcome::Denied => "permission denied".to_string(),
-                            InvocationOutcome::Cancelled => "cancelled".to_string(),
-                            InvocationOutcome::Skipped => "skipped".to_string(),
-                            _ if matches!(
-                                final_summary,
-                                "read_file failed" | "list_dir failed"
-                            ) =>
-                            {
-                                path_tool_failure_summary(name, summary, preview)
-                                    .unwrap_or_default()
-                            }
-                            _ => tools::compact_failure_reason(final_summary),
-                        };
-                        if !detail.is_empty() {
-                            append_summary_detail(summary, &detail);
+                } else if final_summary != summary.as_str() {
+                    let detail = match outcome {
+                        InvocationOutcome::Denied => "permission denied".to_string(),
+                        InvocationOutcome::Cancelled => "cancelled".to_string(),
+                        InvocationOutcome::Skipped => "skipped".to_string(),
+                        _ if matches!(final_summary, "read_file failed" | "list_dir failed") => {
+                            path_tool_failure_summary(name, summary, preview).unwrap_or_default()
                         }
-                    } else {
-                        *summary = final_summary.to_string();
+                        _ => tools::compact_failure_reason(final_summary),
+                    };
+                    if !detail.is_empty() {
+                        append_summary_detail(summary, &detail);
                     }
                 }
             } else if matches!(name, "grep" | "tool_search") && !final_summary.is_empty() {
@@ -2880,6 +2858,104 @@ fn subagent_failure_label(owner: &tools::AgentPath, target: &str) -> Option<Stri
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+fn subagent_error_category_label(code: &str) -> Option<&'static str> {
+    match code {
+        "not_resumable" => Some("not resumable"),
+        "not_found" => Some("agent not found"),
+        "persistence" => Some("subagent state could not be saved"),
+        "capacity_exceeded" => Some("subagent limit reached"),
+        "invalid_arguments" => Some("invalid arguments"),
+        "cancelled" => Some("cancelled"),
+        "shutting_down" => Some("subagents are shutting down"),
+        "runtime" => Some("subagent runtime failed"),
+        "result_too_large" => Some("result too large"),
+        _ => None,
+    }
+}
+
+fn normalize_subagent_shell_failure(name: &str, text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.starts_with("Tool call ") && trimmed.contains("output token limit") {
+        return Some((
+            "arguments truncated".to_string(),
+            "Arguments were truncated because the response hit the output token limit.".to_string(),
+        ));
+    }
+    if trimmed.starts_with("Tool call ") {
+        if let Some((_, rest)) = trimmed.split_once("was not executed:") {
+            let reason = rest.trim();
+            if !reason.is_empty() {
+                let first = first_task_line(reason);
+                return Some((first, reason.to_string()));
+            }
+        }
+    }
+    if trimmed.starts_with("[direct deferred tool call refused]") {
+        return Some((
+            "not loaded".to_string(),
+            "Agent coordination is not loaded in this turn.".to_string(),
+        ));
+    }
+    if trimmed.starts_with("tool '") && trimmed.contains("is not allowed in this agent session") {
+        return Some((
+            "not allowed".to_string(),
+            "Not allowed in this agent session.".to_string(),
+        ));
+    }
+    if trimmed.starts_with("tool '") && trimmed.contains("is currently unavailable in this session")
+    {
+        return Some((
+            "unavailable".to_string(),
+            "Unavailable in this session.".to_string(),
+        ));
+    }
+    if trimmed.starts_with("unknown tool:") {
+        return Some((
+            "unavailable".to_string(),
+            "Unavailable in this session.".to_string(),
+        ));
+    }
+    if trimmed.starts_with("Deferred tool \"") {
+        if let Some((_, after)) = trimmed.split_once("rejected the arguments:") {
+            let core = after
+                .split(". Pass arguments matching the schema")
+                .next()
+                .unwrap_or(after)
+                .trim();
+            if !core.is_empty() {
+                return Some((first_task_line(core), core.to_string()));
+            }
+        }
+    }
+    if let Some(needle) = trimmed.strip_prefix("invalid arguments for ") {
+        if let Some(after) = needle
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix(':'))
+        {
+            let core = after.trim();
+            if !core.is_empty() {
+                return Some((first_task_line(core), core.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_path_failure_summary(summary: &str) -> bool {
+    !matches!(
+        summary,
+        "read_file failed" | "list_dir failed" | "permission denied" | "cancelled" | "skipped"
+    ) && !summary.contains('\n')
+        && summary.ends_with(')')
+        && summary.contains(" (")
+        && !summary.starts_with("Tool call ")
+        && !summary.starts_with("invalid ")
+        && !summary.starts_with("unsupported ")
+        && !summary.starts_with("tool '")
+        && !summary.starts_with("unknown tool:")
+        && !summary.starts_with("[direct deferred")
+}
+
 fn subagent_failure_reason_and_detail(
     name: &str,
     preview: &str,
@@ -2913,6 +2989,9 @@ fn subagent_failure_reason_and_detail(
             _ if name == "spawn_agent" && raw_message.starts_with("invalid agent path:") => {
                 "task name rejected"
             }
+            Some(code) if raw_message.is_empty() => {
+                subagent_error_category_label(code).unwrap_or(code)
+            }
             _ => raw_message,
         };
         return (
@@ -2927,25 +3006,20 @@ fn subagent_failure_reason_and_detail(
 
     let trimmed_preview = preview.trim();
     if !trimmed_preview.is_empty() && trimmed_preview != name {
+        if let Some((reason, detail)) = normalize_subagent_shell_failure(name, trimmed_preview) {
+            return (clean_reason(&reason), clean_detail(&detail));
+        }
         return (clean_reason(trimmed_preview), clean_detail(trimmed_preview));
     }
 
     let trimmed_summary = fallback_summary.trim();
-    if let Some(mapped) = match trimmed_summary {
-        "not_resumable" => Some("not resumable"),
-        "not_found" => Some("agent not found"),
-        "persistence" => Some("subagent state could not be saved"),
-        "capacity_exceeded" => Some("subagent limit reached"),
-        "invalid_arguments" => Some("invalid arguments"),
-        "cancelled" => Some("cancelled"),
-        "shutting_down" => Some("subagents are shutting down"),
-        "runtime" => Some("subagent runtime failed"),
-        "result_too_large" => Some("result too large"),
-        _ => None,
-    } {
+    if let Some(mapped) = subagent_error_category_label(trimmed_summary) {
         return (mapped.to_string(), mapped.to_string());
     }
     if !trimmed_summary.is_empty() && trimmed_summary != name && !trimmed_summary.starts_with('{') {
+        if let Some((reason, detail)) = normalize_subagent_shell_failure(name, trimmed_summary) {
+            return (clean_reason(&reason), clean_detail(&detail));
+        }
         return (clean_reason(trimmed_summary), clean_detail(trimmed_summary));
     }
 
@@ -8355,7 +8429,7 @@ mod tests {
                         name: "tool_call".into(),
                         arguments: serde_json::json!({
                             "name": "todo_write",
-                            "arguments": {"merge": false, "todos": [{"id": "1", "content": "a", "status": "pending"}]}
+                            "arguments": {"todos": [{"id": "1", "content": "a", "status": "pending"}]}
                         })
                         .to_string(),
                     },
@@ -8460,7 +8534,7 @@ mod tests {
                     name: "tool_call".into(),
                     arguments: serde_json::json!({
                         "name": "todo_write",
-                        "arguments": {"merge": false, "todos": []}
+                        "arguments": {"todos": []}
                     })
                     .to_string(),
                 }],
@@ -8943,6 +9017,122 @@ mod tests {
             TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
                 if summary == r#""foo" in src (path not found)"#
                     && output == "path not found: src"
+        ));
+    }
+
+    #[test]
+    fn subagent_shell_failures_redact_raw_tool_names_and_read_list_keep_paths() {
+        let t0 = Instant::now();
+
+        let mut live = TranscriptModel::default();
+        for (id, outcome, text) in [
+            (
+                "s-tok",
+                InvocationOutcome::Failed,
+                "Tool call \"spawn_agent\" was not executed: the response hit the output token limit, so its arguments may be truncated.",
+            ),
+            (
+                "s-scope",
+                InvocationOutcome::Denied,
+                "tool 'spawn_agent' is not allowed in this agent session",
+            ),
+            (
+                "s-def",
+                InvocationOutcome::Denied,
+                "[direct deferred tool call refused] Tool \"spawn_agent\" is deferred and hidden.",
+            ),
+        ] {
+            live.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: id.into(),
+                    name: "spawn_agent".into(),
+                    summary: "spawn_agent".into(),
+                    display: None,
+                },
+                now(),
+                t0,
+            );
+            live.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: id.into(),
+                    name: "spawn_agent".into(),
+                    ok: false,
+                    outcome,
+                    summary: text.into(),
+                    preview: text.into(),
+                    preview_truncated: false,
+                    display: None,
+                },
+                now(),
+                t0,
+            );
+        }
+
+        for (idx, expected_reason) in [
+            (0, "arguments truncated"),
+            (1, "not allowed"),
+            (2, "not loaded"),
+        ] {
+            match &live.entries()[idx] {
+                TranscriptEntry::SubagentFailure { reason, detail, .. } => {
+                    assert_eq!(reason, expected_reason);
+                    assert!(!reason.contains("spawn_agent"), "{reason}");
+                    assert!(!detail.contains("spawn_agent"), "{detail}");
+                }
+                other => panic!("expected SubagentFailure at {idx}, got {other:?}"),
+            }
+        }
+
+        // read_file and list_dir keep path on shell-level Failed terminal results in live mode.
+        let mut path_live = TranscriptModel::default();
+        for (id, name, started, msg) in [
+            (
+                "r-bad",
+                "read_file",
+                "src/lib.rs",
+                "invalid tool arguments: unknown field",
+            ),
+            (
+                "l-unavail",
+                "list_dir",
+                "src/dir",
+                "tool 'list_dir' is currently unavailable in this session",
+            ),
+        ] {
+            path_live.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: id.into(),
+                    name: name.into(),
+                    summary: started.into(),
+                    display: None,
+                },
+                now(),
+                t0,
+            );
+            path_live.apply_event(
+                &SessionEvent::ToolFinished {
+                    call_id: id.into(),
+                    name: name.into(),
+                    ok: false,
+                    outcome: InvocationOutcome::Failed,
+                    summary: msg.into(),
+                    preview: msg.into(),
+                    preview_truncated: false,
+                    display: None,
+                },
+                now(),
+                t0,
+            );
+        }
+        assert!(matches!(
+            &path_live.entries()[0],
+            TranscriptEntry::Tool { summary, status: ToolStatus::Failed, .. }
+                if summary == "src/lib.rs (invalid tool arguments: unknown field)"
+        ));
+        assert!(matches!(
+            &path_live.entries()[1],
+            TranscriptEntry::Tool { summary, status: ToolStatus::Failed, .. }
+                if summary == "src/dir (tool 'list_dir' is currently unavailable in this session)"
         ));
     }
 }

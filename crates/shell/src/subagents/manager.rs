@@ -771,6 +771,7 @@ struct AcceptedSpawnContext {
     caller_session_id: String,
     waiting_counter: Arc<AtomicUsize>,
     canonical_path: String,
+    role_model_fallback: Option<fork::RoleModelFallback>,
 }
 
 /// RAII guard for uncommitted child spawns; dropping without `disarm()` either finishes
@@ -3528,13 +3529,13 @@ impl AgentTreeManager {
                 )
             });
         let selection = models.select(&role, fork_turns, model)?;
-        let effective_fork_turns = selection.fork_turns;
+        let mut effective_fork_turns = selection.fork_turns;
         let normalized_model = selection.model;
         if let Some(captured) = captured_ctx.as_ref() {
             fork_snap.child_config.thinking_level = captured.surface.effective_thinking_level;
         }
 
-        fork::resolve_child_route_and_effort(
+        let resolved = fork::resolve_child_route_detailed(
             &fork_snap.child_config.route,
             fork_snap.child_config.thinking_level,
             &fork_snap.child_config.routes,
@@ -3544,6 +3545,13 @@ impl AgentTreeManager {
             reasoning_effort,
             self.shared.default_thinking_level,
         )?;
+        if resolved.role_model_fallback.is_some()
+            && fork_turns.is_none()
+            && role.fork_turns.is_none()
+        {
+            effective_fork_turns = ForkTurns::All;
+        }
+        let role_model_fallback = resolved.role_model_fallback;
 
         let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
             OpAdmission::Accepted(CachedOpResult::Spawn(res)) => return Ok(res),
@@ -3978,6 +3986,7 @@ impl AgentTreeManager {
             caller_session_id: caller_session_id.to_string(),
             waiting_counter,
             canonical_path,
+            role_model_fallback,
         };
         pending.set_accept_pending(accept_rx, ctx.clone());
 
@@ -9594,6 +9603,21 @@ async fn commit_accepted_spawn_parts(
         let _ = shared.store.write_record(&rec);
     }
     emit_subagent_updated(&shared, &ctx.child_session_id);
+    if let Some(fb) = &ctx.role_model_fallback {
+        let notice = format!(
+            "Role '{}' model '{}' not found; fell back to parent model '{}'.",
+            fb.role_name, fb.requested_model, fb.fallback_model
+        );
+        tracing::warn!(
+            role = %fb.role_name,
+            requested_model = %fb.requested_model,
+            fallback_model = %fb.fallback_model,
+            "{notice}"
+        );
+        if let Some(events) = shared.root_ref.event_sender() {
+            let _ = events.send(SessionEvent::Notice { text: notice });
+        }
+    }
     if let Some((outcome, stopping_or_closed)) = early_terminal_dispatch {
         shared.turn_settled.notify_waiters();
         let shared_term = Arc::clone(&shared);

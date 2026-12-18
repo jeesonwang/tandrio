@@ -14120,7 +14120,7 @@ fn spawn_model_bindings_only_use_directives_from_this_user_turn() {
         let ConversationItem::User(user) = ConversationItem::indexed_user(text, 2) else {
             unreachable!()
         };
-        directives.apply_user(&user, &routes);
+        directives.apply_user(&user, &routes, None);
         SpawnModels::configured(small).with_request(directives.take_for_role(role))
     };
     let select = |text: &str| bind(text, "reviewer", &SmallModelRoute::Unconfigured);
@@ -14183,7 +14183,7 @@ fn spawn_model_bindings_only_use_directives_from_this_user_turn() {
             "{text}"
         );
     }
-    assert!(select("Use model-20 for the subagent")
+    assert!(select("Use model model-20 for the subagent")
         .select(reviewer, None, None)
         .is_err());
     let named = select("子代理用 other/v1 运行");
@@ -14227,13 +14227,17 @@ fn spawn_model_bindings_only_use_directives_from_this_user_turn() {
         Some("test/model-2")
     );
 
-    // Non-model instructions must never poison spawn_agent.
+    // Non-model instructions and bare versioned tools/encodings must never poison spawn_agent.
     for text in [
         "请让子代理用 grep 检查。",
         "Have the explorer use grep.",
         "让 reviewer 用 git 检查。",
         "让 explorer 用 read_file 分析。",
         "Set default to use utf8.",
+        "让 reviewer 用 eslint-9 检查。",
+        "Have the reviewer use clang-17.",
+        "Have the reviewer use node-18.",
+        "让子代理用 utf-8 分析。",
         "请让子代理用 src/footer.rs 检查。",
         "Use small for default.",
         "让子代理使用 small。",
@@ -14261,9 +14265,10 @@ fn spawn_model_bindings_only_use_directives_from_this_user_turn() {
         );
     }
 
-    // Genuine missing models (explicit keyword or model-like token) still fail loudly.
+    // Genuine missing models (explicit keyword or known provider prefix) still fail loudly.
     for text in [
-        "Use model-20 for the subagent",
+        "Use model model-20 for the subagent",
+        "Use test/model-20 for the subagent",
         "请让 reviewer 使用 test/nonexistent 执行审查。",
         "请让 reviewer 使用 ollama/qwen3:8b",
         "Use model nonexistent for the reviewer.",
@@ -14303,7 +14308,7 @@ fn model_cancellation_only_removes_the_named_role_and_route_across_steers() {
         let ConversationItem::User(user) = ConversationItem::indexed_user(text, 2) else {
             unreachable!()
         };
-        d.apply_user(&user, &routes);
+        d.apply_user(&user, &routes, None);
     };
     apply(
         &mut directives,
@@ -19344,6 +19349,125 @@ async fn human_steer_on_agent_wake_binds_only_the_new_human_directive() {
         let rec = h.manager.shared.store.read_record(&id).unwrap();
         assert_eq!(rec.creation_config.route.model_id, expected);
     }
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_fixed_role_model_falls_back_to_parent_emits_notice_and_inherits_history() {
+    let mut custom_omitted_fork = agent::AgentRole {
+        name: "legacy_specialist".to_string(),
+        description: "Legacy role with missing model".to_string(),
+        default_model: Some("missing-legacy-model".to_string()),
+        ..Default::default()
+    };
+    custom_omitted_fork.can_delegate = true;
+    let mut custom_fresh = custom_omitted_fork.clone();
+    custom_fresh.name = "fresh_specialist".to_string();
+    custom_fresh.fork_turns = Some(ForkTurns::None);
+
+    let h = TreeHarness::with_routes(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![
+            (
+                "legacy_specialist",
+                vec![vec![completed_text_response("ok-all")]],
+            ),
+            (
+                "fresh_specialist",
+                vec![vec![completed_text_response("ok-none")]],
+            ),
+        ],
+        vec![test_route("main")],
+        None,
+        false,
+    )
+    .await;
+    {
+        let mut catalog = h.manager.shared.role_catalog.write().unwrap();
+        catalog.register(custom_omitted_fork).unwrap();
+        catalog.register(custom_fresh).unwrap();
+    }
+    let mut root_events = h.root_handle.subscribe().unwrap();
+    h.begin_root_checkpoint(1);
+    let ctl = crate::subagents::root_control(&h.manager);
+
+    let res_all = ctl
+        .spawn_agent(
+            "legacy_worker",
+            "check with omitted fork_turns".into(),
+            Some("legacy_specialist"),
+            None,
+            None,
+            None,
+            Some("u1"),
+            "c-fb-all",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_all.task_name, "/root/legacy_worker");
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/legacy_worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    let sid_all = h
+        .manager
+        .resolve_target(&h.root_id, "/root/legacy_worker")
+        .unwrap();
+    let rec_all = h.manager.shared.store.read_record(&sid_all).unwrap();
+    assert_eq!(rec_all.fork_turns, ForkTurns::All);
+    assert_eq!(rec_all.creation_config.route.model_id, "scripted");
+
+    let mut saw_notice = false;
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(Duration::from_millis(200), root_events.recv()).await
+    {
+        if let crate::SessionEvent::Notice { text } = ev {
+            if text.contains("legacy_specialist")
+                && text.contains("missing-legacy-model")
+                && text.contains("scripted")
+            {
+                saw_notice = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_notice, "expected visible fallback Notice event");
+
+    ctl.spawn_agent(
+        "fresh_worker",
+        "check explicit fork_turns none".into(),
+        Some("fresh_specialist"),
+        None,
+        None,
+        None,
+        Some("u1"),
+        "c-fb-none",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/fresh_worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    let sid_none = h
+        .manager
+        .resolve_target(&h.root_id, "/root/fresh_worker")
+        .unwrap();
+    let rec_none = h.manager.shared.store.read_record(&sid_none).unwrap();
+    assert_eq!(rec_none.fork_turns, ForkTurns::None);
+    assert_eq!(rec_none.creation_config.route.model_id, "scripted");
+
     h.manager.on_host_shutdown_flush().await.unwrap();
     h.root_handle.shutdown().await.unwrap();
 }

@@ -954,12 +954,14 @@ impl TurnExecution {
             return self.tools.definitions();
         };
         let mut specs = surface.tool_specs.clone();
-        if let Some(spawn) = specs.iter_mut().find(|spec| spec.name == "spawn_agent") {
-            tools::SpawnAgentTool::set_model_grades(
-                &mut spawn.parameters,
-                self.spawn_models.has_grades(),
-            );
-            spawn.description = tools::SpawnAgentTool::DESCRIPTION.to_string();
+        if ctx.bridge.agent_control().is_some() && self.tools.contains("spawn_agent") {
+            if let Some(spawn) = specs.iter_mut().find(|spec| spec.name == "spawn_agent") {
+                tools::SpawnAgentTool::set_model_grades(
+                    &mut spawn.parameters,
+                    self.spawn_models.has_grades(),
+                );
+                spawn.description = tools::SpawnAgentTool::DESCRIPTION.to_string();
+            }
         }
         // Refresh the inherited wait declaration while preserving its timeout bounds and tool order.
         if let Some(wait) = specs.iter_mut().find(|spec| spec.name == "wait_agent") {
@@ -1360,54 +1362,59 @@ async fn process_conversation_turn_inner(
     // inherited history or treat parent-agent messages as human instructions.
     let mut directives = ModelDirectives::default();
     ctx.compact.begin_prompt();
-    let attached =
-        if !input.is_background_wake {
-            let attached = match &input.mention_input {
-                Some(mentions) => attach_for_turn(&ctx, &cancel, mentions).await,
-                None => AttachResult::default(),
-            };
-            if input.persisted_prompt_index.is_none() {
-                let user = UserItem {
-                    client_message: None,
-                    content: input.content,
-                    images: input.images,
-                    prompt_index,
-                    skill_invocation: input.skill_invocation,
-                    created_at: None,
-                    interjection: false,
-                    user_authored_text: input.user_authored_text,
-                };
-                if exec.tools.contains("spawn_agent") {
-                    directives.apply_user(&user, &ctx.routes);
-                }
-                if let Err(error) = ctx.chat.push_item(ConversationItem::User(user)).await {
-                    ctx.rewind
-                        .mark_taint(CheckpointTaint::IncompleteCheckpoint {
-                            reason: "indexed user persistence failed".into(),
-                        });
-                    if let Err(rewind_error) = ctx.rewind.finalize().await {
-                        return TurnOutcome::Error {
-                            message: rewind_error.to_string(),
-                        };
-                    }
-                    return persistence_outcome(&ctx.events, error);
-                }
-            } else if exec.tools.contains("spawn_agent") {
-                let items = match ctx.chat.items().await {
-                    Ok(items) => items,
-                    Err(error) => return persistence_outcome(&ctx.events, error),
-                };
-                if let Some(ConversationItem::User(user)) = items.iter().rev().find(
-                    |i| matches!(i, ConversationItem::User(u) if u.prompt_index == prompt_index),
-                ) {
-                    directives.apply_user(user, &ctx.routes);
-                }
-            }
-            emit_attach_skip_notices(&ctx.events, &attached.skips);
-            attached
-        } else {
-            AttachResult::default()
+    let attached = if !input.is_background_wake {
+        let attached = match &input.mention_input {
+            Some(mentions) => attach_for_turn(&ctx, &cancel, mentions).await,
+            None => AttachResult::default(),
         };
+        if input.persisted_prompt_index.is_none() {
+            let user = UserItem {
+                client_message: None,
+                content: input.content,
+                images: input.images,
+                prompt_index,
+                skill_invocation: input.skill_invocation,
+                created_at: None,
+                interjection: false,
+                user_authored_text: input.user_authored_text,
+            };
+            if exec.tools.contains("spawn_agent") {
+                directives.apply_user(&user, &ctx.routes, Some(ctx.route_name.as_str()));
+            }
+            if let Err(error) = ctx.chat.push_item(ConversationItem::User(user)).await {
+                ctx.rewind
+                    .mark_taint(CheckpointTaint::IncompleteCheckpoint {
+                        reason: "indexed user persistence failed".into(),
+                    });
+                if let Err(rewind_error) = ctx.rewind.finalize().await {
+                    return TurnOutcome::Error {
+                        message: rewind_error.to_string(),
+                    };
+                }
+                return persistence_outcome(&ctx.events, error);
+            }
+        } else if exec.tools.contains("spawn_agent") {
+            let items = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+                res = ctx.chat.items() => res.ok(),
+            };
+            if cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
+            }
+            if let Some(ConversationItem::User(user)) = items.as_deref().and_then(|snap| {
+                snap.iter().rev().find(
+                    |i| matches!(i, ConversationItem::User(u) if u.prompt_index == prompt_index),
+                )
+            }) {
+                directives.apply_user(user, &ctx.routes, Some(ctx.route_name.as_str()));
+            }
+        }
+        emit_attach_skip_notices(&ctx.events, &attached.skips);
+        attached
+    } else {
+        AttachResult::default()
+    };
 
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut loop_turn_count = 1u32;
@@ -6293,5 +6300,123 @@ mod tests {
             item,
             ConversationItem::AgentMessage(msg) if msg.message_id == "note-3"
         )));
+    }
+
+    #[tokio::test]
+    async fn leaf_forked_subagent_preserves_inherited_spawn_agent_spec() {
+        use std::sync::Mutex;
+        use tools::ErasedTool as _;
+
+        let mut spawn_spec = tools::ToolAdapter(tools::SpawnAgentTool::new(
+            crate::subagents::AgentControlSlot::new(),
+        ))
+        .definition();
+        tools::SpawnAgentTool::set_model_grades(&mut spawn_spec.parameters, true);
+        assert!(
+            spawn_spec.parameters["properties"].get("model").is_some(),
+            "parent spec must advertise model grades"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("leaf.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _probe) = scripted_handle_with_limits(vec![], 100_000, 100);
+        let (events, _rx) = crate::session::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::new());
+        let rewind = Arc::new(crate::session::RewindState::new(jsonl));
+        let current_turn_id = Arc::new(Mutex::new(None));
+        let change_turn = crate::session::TurnCtx::idle_change_turn();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge,
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::Responses, "test", "gpt-5"),
+            policy: tools::SessionPolicy::default(),
+            events,
+            max_turns: Some(100),
+            rewind,
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx,
+            test_hooks: crate::session::TurnTestHooks::default(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "sess-leaf".into(),
+            change_turn,
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id,
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: Some(Arc::new(crate::subagents::ForkRequestSurface {
+                effective_system_prompt: String::new(),
+                tool_specs: vec![spawn_spec.clone()],
+                inherited_environment_context: None,
+                effective_route: crate::subagents::PersistedRouteSettings {
+                    provider_id: "test".into(),
+                    model_id: "gpt-5".into(),
+                    api_backend: ApiBackend::Responses,
+                    auth_scheme: protocol::AuthScheme::None,
+                    base_url: "https://example.invalid".into(),
+                    context_window: 100_000,
+                    max_completion_tokens: 4096,
+                    context_window_overridden: false,
+                    max_completion_tokens_overridden: false,
+                    parallel_tool_calls: None,
+                    accepts_images: true,
+                    reasoning: false,
+                    thinking_level: None,
+                    thinking_map: std::collections::BTreeMap::new(),
+                    model_discovery: false,
+                    prompt_cache_overrides: None,
+                    include_stream_options: false,
+                },
+                effective_thinking_level: None,
+            })),
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+        };
+        let exec = super::TurnExecution {
+            spawn_models: Default::default(),
+            tools: tools::ToolSnapshot::default(),
+            extension_context: String::new(),
+        };
+        let tools_out = exec.request_tools(&ctx);
+        assert_eq!(tools_out, vec![spawn_spec]);
     }
 }

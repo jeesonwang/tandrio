@@ -880,14 +880,16 @@ fn truncate_tool_output_with_hint(
     }
     let hint = if matches!(origin, ToolOrigin::SkillLoader) && name == "load_skill" {
         "Read remaining sections of <base_directory>/SKILL.md in chunks with read_file(offset, limit)"
-    } else if name == "get_task_output"
-        || (name == "bash"
-            && (args.get("block_until_ms").is_some_and(|v| !v.is_null())
-                || text.contains("task_id: ")))
+    } else if name == "get_task_output" {
+        "Use read_file(offset, limit) on the reported output_file if available (check log_availability)"
+    } else if name == "bash"
+        && (args.get("block_until_ms").is_some_and(|v| !v.is_null()) || text.contains("task_id: "))
     {
-        "Paginate full disk log with get_task_output(task_id=..., offset=..., length=...)"
-    } else if matches!(name, "bash" | "grep") {
-        "Re-run with a narrower path, glob, or pipeline filter"
+        "Inspect status and output_file with get_task_output, then use read_file(offset, limit) on output_file"
+    } else if name == "bash" {
+        "Read the reported Full output log file with read_file(offset, limit), or re-run with a narrower command or pipeline filter"
+    } else if name == "grep" {
+        "Re-run with a narrower path, glob, or pattern"
     } else {
         return truncate_head_tail(text, max);
     };
@@ -3827,7 +3829,7 @@ fn resolve_spawn_approval_target(
         .lock()
         .ok()
         .and_then(|guard| guard.get(active_turn_id.as_deref(), call_id));
-    use crate::subagents::fork::{resolve_child_route_and_effort, resolve_role};
+    use crate::subagents::fork::{resolve_child_route_detailed, resolve_role};
     let role = match captured.as_ref() {
         Some(context) => resolve_role(&context.role_catalog, agent_type),
         None => resolve_role(
@@ -3851,14 +3853,9 @@ fn resolve_spawn_approval_target(
         .map(|role| models.select(role, explicit_fork, grade))
         .transpose()?;
     let explicit_model = selection.as_ref().and_then(|selected| selected.model);
-    let fork_turns = selection
+    let mut fork_turns = selection
         .map(|selected| selected.fork_turns)
         .or(explicit_fork);
-    let effective_fork_turns = match fork_turns {
-        Some(tools::ForkTurns::All) => "all",
-        Some(tools::ForkTurns::None) => "none",
-        None => raw_fork.unwrap_or_default(),
-    };
     let parent = super::route_bind::current_route_snapshot(ctx);
     let parent_provider = if !parent.route_name.is_empty() {
         parent.route_name.as_str()
@@ -3870,12 +3867,12 @@ fn resolve_spawn_approval_target(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let selected = role
+    let resolved = role
         .as_ref()
         .ok()
         .zip(fork_turns)
         .and_then(|(role, turns)| {
-            resolve_child_route_and_effort(
+            resolve_child_route_detailed(
                 &parent,
                 captured
                     .as_ref()
@@ -3890,8 +3887,21 @@ fn resolve_spawn_approval_target(
                 ctx.default_thinking_level,
             )
             .ok()
-            .map(|(route, _)| route)
         });
+    if resolved
+        .as_ref()
+        .is_some_and(|r| r.role_model_fallback.is_some())
+        && explicit_fork.is_none()
+        && role.as_ref().is_ok_and(|r| r.fork_turns.is_none())
+    {
+        fork_turns = Some(tools::ForkTurns::All);
+    }
+    let effective_fork_turns = match fork_turns {
+        Some(tools::ForkTurns::All) => "all",
+        Some(tools::ForkTurns::None) => "none",
+        None => raw_fork.unwrap_or_default(),
+    };
+    let selected = resolved.map(|r| r.route);
     let (target_provider, target_model, cross_provider) = match selected.as_ref() {
         Some(route) => {
             let provider = if route.route_name.is_empty() {
@@ -14336,13 +14346,54 @@ pub(super) mod tests {
         let bash_over = "c".repeat(30_000);
         let exec_bash = super::ExecutedCall::from_result(
             "bash",
-            ToolRunResult::new(true, bash_over, "bash"),
+            ToolRunResult::new(true, bash_over.clone(), "bash"),
             &ToolOrigin::Builtin,
             &serde_json::json!({"command": "cat big"}),
         );
         assert!(exec_bash.content_truncated);
         assert!(exec_bash.content.len() <= super::MAX_DISPLAY_BYTES);
-        assert!(exec_bash.content.contains("narrower path"));
+        assert!(exec_bash.content.contains("Full output"));
+        assert!(exec_bash.content.contains("read_file(offset, limit)"));
+        assert!(!exec_bash.content.contains("narrower path"));
+        assert!(!exec_bash.content.contains("glob"));
+
+        let exec_bash_bg = super::ExecutedCall::from_result(
+            "bash",
+            ToolRunResult::new(true, format!("{bash_over}\ntask_id: b-1\n"), "bash"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({"command": "cat big", "block_until_ms": 0}),
+        );
+        assert!(exec_bash_bg.content_truncated);
+        assert!(exec_bash_bg.content.contains("get_task_output"));
+        assert!(exec_bash_bg.content.contains("output_file"));
+        assert!(exec_bash_bg.content.contains("read_file(offset, limit)"));
+        assert!(!exec_bash_bg.content.contains("offset=..., length=..."));
+
+        let exec_task_output = super::ExecutedCall::from_result(
+            "get_task_output",
+            ToolRunResult::new(true, bash_over, "get_task_output"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({"task_ids": ["b-1"]}),
+        );
+        assert!(exec_task_output.content_truncated);
+        assert!(exec_task_output.content.contains("output_file"));
+        assert!(exec_task_output
+            .content
+            .contains("read_file(offset, limit)"));
+        assert!(!exec_task_output.content.contains("offset=..., length=..."));
+
+        let grep_over = "g".repeat(30_000);
+        let exec_grep = super::ExecutedCall::from_result(
+            "grep",
+            ToolRunResult::new(true, grep_over, "grep"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({"pattern": "foo"}),
+        );
+        assert!(exec_grep.content_truncated);
+        assert!(exec_grep
+            .content
+            .contains("narrower path, glob, or pattern"));
+        assert!(!exec_grep.content.contains("pipeline filter"));
     }
 
     #[tokio::test]

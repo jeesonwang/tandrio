@@ -18,7 +18,7 @@ use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const LIST_AGENTS_MAX_MESSAGE_BYTES: usize = 32 * 1024;
 pub const LIST_AGENTS_MAX_RESPONSE_BYTES: usize = 64 * 1024;
-pub const LIST_AGENTS_TRUNCATION_PREFIX: &str = "[已截断，仅保留最后 32 KiB]";
+pub const LIST_AGENTS_TRUNCATION_PREFIX: &str = "[truncated, keeping last 32 KiB]";
 
 /// Bounds a single ended turn's last assistant message for `list_agents` to at most
 /// `LIST_AGENTS_MAX_MESSAGE_BYTES` (32 KiB) of UTF-8 bytes, keeping the trailing portion
@@ -793,7 +793,9 @@ pub struct SpawnAgentArgs {
     #[schemars(skip)]
     pub model: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional reasoning effort override.")]
+    #[schemars(
+        description = "Optional reasoning effort override; omit to use role or parent default. Must be supported by the target model."
+    )]
     pub reasoning_effort: Option<String>,
 }
 
@@ -1067,6 +1069,18 @@ impl Tool for SpawnAgentTool {
         {
             fork_turns.insert("type".to_string(), serde_json::json!("string"));
             fork_turns.insert("enum".to_string(), serde_json::json!(["all", "none"]));
+        }
+        if let Some(effort) = schema
+            .get_mut("properties")
+            .and_then(|p| p.get_mut("reasoning_effort"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let levels: Vec<&str> = protocol::ThinkingLevel::ORDER
+                .iter()
+                .map(|level| level.as_str())
+                .collect();
+            effort.insert("type".to_string(), serde_json::json!("string"));
+            effort.insert("enum".to_string(), serde_json::json!(levels));
         }
         Self::set_model_grades(&mut schema, self.model_grades);
         schema
@@ -1487,7 +1501,7 @@ mod tests {
         assert!(truncated);
         assert!(msg.len() <= 32_768);
         assert_eq!(msg.len(), 32_768);
-        assert!(msg.starts_with("[已截断，仅保留最后 32 KiB]"));
+        assert!(msg.starts_with("[truncated, keeping last 32 KiB]"));
         assert!(msg.ends_with("_TAIL"));
         assert!(!msg.contains("HEAD_"));
 
@@ -1502,7 +1516,7 @@ mod tests {
             assert!(truncated);
             assert!(msg.len() <= 32_768, "pad={pad} len={}", msg.len());
             let tail = msg
-                .strip_prefix("[已截断，仅保留最后 32 KiB]")
+                .strip_prefix("[truncated, keeping last 32 KiB]")
                 .expect("truncation prefix");
             assert!(text.ends_with(tail), "tail mismatch for pad={pad}");
             assert!(msg.ends_with("_TAIL_结尾🦀"));
@@ -1837,6 +1851,16 @@ mod tests {
             recorded.iter().any(|entry| entry.contains("[REDACTED]")
                 && entry.contains("/tmp/demo/subagents/a.meta.json")),
             "expected redacted reason with local path in tracing log: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_agent_schema_exposes_reasoning_effort_enum() {
+        let tool = SpawnAgentTool::new(Arc::new(MockPersistenceFailControl(String::new())));
+        let schema = tool.parameters_schema();
+        assert_eq!(
+            schema["properties"]["reasoning_effort"]["enum"],
+            serde_json::json!(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
         );
     }
 }

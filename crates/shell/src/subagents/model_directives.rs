@@ -5,10 +5,10 @@ use std::sync::LazyLock;
 use protocol::{ModelTokenError, UserItem};
 use regex::Regex;
 
-use super::model::{resolve_route, route_token};
+use super::model::{resolve_route_preferring_provider, route_token};
 use crate::RouteSnapshot;
 
-pub(super) type Choice = Result<String, &'static str>;
+pub(super) type Choice = Result<String, String>;
 
 /// The empty key addresses generic subagents. A single choice applies to the
 /// role throughout the turn. Multiple choices are consumed in tool-call order.
@@ -84,9 +84,14 @@ impl ModelDirectives {
         }
     }
 
-    pub(crate) fn apply_user(&mut self, user: &UserItem, routes: &[RouteSnapshot]) {
+    pub(crate) fn apply_user(
+        &mut self,
+        user: &UserItem,
+        routes: &[RouteSnapshot],
+        parent_provider: Option<&str>,
+    ) {
         if let Some(text) = crate::aux_model::extract_user_text_source_with_store(user, None) {
-            self.apply_text(&text, routes);
+            self.apply_text(&text, routes, parent_provider);
         }
     }
 
@@ -103,7 +108,7 @@ impl ModelDirectives {
         }
     }
 
-    fn apply_text(&mut self, text: &str, routes: &[RouteSnapshot]) {
+    fn apply_text(&mut self, text: &str, routes: &[RouteSnapshot], parent_provider: Option<&str>) {
         // The first choice for each role replaces a previous message's choices.
         let mut assigned = BTreeSet::new();
         let mut fence = None;
@@ -163,12 +168,18 @@ impl ModelDirectives {
                         continue;
                     }
                     if negative.is_some() {
-                        if let Ok(route) = resolve_route(routes, token) {
+                        if let Ok(route) =
+                            resolve_route_preferring_provider(routes, parent_provider, token)
+                        {
                             self.revoke(target, &route_token(route));
                         }
                         continue;
                     }
-                    let choice = match resolve_route(routes, token) {
+                    let choice = match resolve_route_preferring_provider(
+                        routes,
+                        parent_provider,
+                        token,
+                    ) {
                         Ok(route) => Ok(route_token(route)),
                         Err(ModelTokenError::Unknown { .. }) => {
                             if is_grade_keyword(token)
@@ -176,10 +187,13 @@ impl ModelDirectives {
                             {
                                 continue;
                             }
-                            Err("The user-requested subagent model is unavailable. Check the model name.")
+                            Err("The user-requested subagent model is unavailable. Check the model name.".to_owned())
                         }
-                        Err(ModelTokenError::Ambiguous { .. }) => {
-                            Err("The requested model is ambiguous. Specify provider/model in the user instruction.")
+                        Err(ModelTokenError::Ambiguous { token: tok, choices }) => {
+                            Err(format!(
+                                "The requested model '{tok}' is ambiguous. Specify provider/model (candidates: {}).",
+                                choices.join(", ")
+                            ))
                         }
                     };
                     if assigned.insert(target.clone()) {
@@ -287,11 +301,12 @@ fn looks_like_model_token(token: &str, routes: &[RouteSnapshot]) -> bool {
     if is_grade_or_tool_word(token) {
         return false;
     }
-    if let Some((prefix, _)) = token.split_once('/') {
-        return (!prefix.is_empty() && routes.iter().any(|r| r.route_name == prefix))
-            || token.contains(':');
+    if let Some((prefix, rest)) = token.split_once('/') {
+        return !prefix.is_empty()
+            && !rest.is_empty()
+            && (routes.iter().any(|r| r.route_name == prefix) || rest.contains(':'));
     }
-    token.contains(':') || (token.contains('-') && token.bytes().any(|b| b.is_ascii_digit()))
+    false
 }
 
 fn directive(clause: &str) -> Option<(String, &str, bool)> {

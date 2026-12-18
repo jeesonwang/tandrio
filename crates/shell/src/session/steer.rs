@@ -226,7 +226,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
             user_authored_text,
         };
         if ctx.bridge.agent_control().is_some() {
-            directives.apply_user(&user, &ctx.routes);
+            directives.apply_user(&user, &ctx.routes, Some(ctx.route_name.as_str()));
         }
         let batch = vec![
             ConversationItem::system_reminder(steer_reminder(ctx.steer_note)),
