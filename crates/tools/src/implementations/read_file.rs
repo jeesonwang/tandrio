@@ -41,6 +41,8 @@ pub struct ReadFileArgs {
     pub limit: Option<usize>,
 }
 
+pub const DEFAULT_READ_LINE_LIMIT: usize = 1000;
+
 impl ReadFileArgs {
     /// The zero-based half-open line selection, also used to validate replay.
     pub fn line_range(&self, total: usize) -> std::ops::Range<usize> {
@@ -49,7 +51,10 @@ impl ReadFileArgs {
             n => (n as usize).saturating_sub(1),
         }
         .min(total);
-        start..start.saturating_add(self.limit.unwrap_or(1000)).min(total)
+        start
+            ..start
+                .saturating_add(self.limit.unwrap_or(DEFAULT_READ_LINE_LIMIT))
+                .min(total)
     }
 }
 
@@ -69,9 +74,8 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Read text as LINE_NUMBER|LINE_CONTENT or view a PNG, JPEG, GIF or WebP.\n\
-         Normally send only file_path. Use offset and limit for line ranges (default first 1000 lines). \
-         For a truncated long line, use bash to inspect a slice only when permitted."
+        "Read a UTF-8 text file (as LINE|CONTENT) or view a PNG, JPEG, GIF, or WebP image. \
+         Output is truncated to 1000 lines or 16KB (16384 bytes) by default; use offset and limit to read further."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -185,12 +189,23 @@ fn text_read_result(
     text: &str,
 ) -> ToolRunResult {
     let display_path = ctx.format_display_path(path);
+    let command_path = if ctx.is_local_native_file_io() {
+        crate::paths::format_session_display_path(&ctx.cwd, None, path)
+    } else {
+        crate::paths::format_session_display_path_lexical(&ctx.cwd, None, path)
+    };
     let lines: Vec<_> = text.lines().collect();
     let total = lines.len();
     let std::ops::Range { start, end } = args.line_range(total);
-    let (prompt_text, content, truncated) = render_lines(&lines[start..end], start + 1);
-    let range = if start < end {
-        format!("{}-{end}", start + 1)
+    let (prompt_text, content, last_shown, truncated) = render_lines(
+        &lines[start..end],
+        start + 1,
+        total,
+        args.limit.is_some(),
+        &command_path,
+    );
+    let range = if start < end && last_shown > start {
+        format!("{}-{last_shown}", start + 1)
     } else {
         "0".to_string()
     };
@@ -216,52 +231,193 @@ fn text_read_result(
     )
 }
 
-// A line that cannot fit even by itself needs a hint that survives the shell's
-// output limit. Ordinary multi-line overflow still uses the shell's head/tail view.
-fn render_lines(lines: &[&str], first: usize) -> (String, String, bool) {
-    let long_line = (first..).zip(lines).find_map(|(number, line)| {
-        let prefix_len = number.ilog10() as usize + 2; // digits and '|'
-        (prefix_len + line.len() > MAX_DISPLAY_BYTES).then_some(number)
-    });
-    let hint = long_line.map(|number| {
+/// Format the continuation footer for `read_file` and replay verification.
+pub fn continuation_notice(first: usize, last: usize, total: usize, user_limited: bool) -> String {
+    if user_limited && last < total {
+        let remaining = total - last;
+        let noun = if remaining == 1 { "line" } else { "lines" };
         format!(
-            "\n[Output truncated. Line {number} is too long. If permitted, use bash to inspect \
-             a slice. Use offset and limit for other lines.]"
+            "[{remaining} more {noun} in file. Use offset={} to continue.]",
+            last + 1
         )
-    });
-    let budget = hint
-        .as_ref()
-        .map_or(usize::MAX, |s| MAX_DISPLAY_BYTES - s.len());
+    } else {
+        format!(
+            "[Showing lines {first}-{last} of {total}. Use offset={} to continue.]",
+            last + 1
+        )
+    }
+}
+
+fn format_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 && bytes.is_multiple_of(1024) {
+        format!("{}KB", bytes / 1024)
+    } else if bytes >= 1024 {
+        format!("{:.1}KB ({bytes} bytes)", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+fn shell_quote_path(path: &str) -> String {
+    if path.is_empty() || path.len() > 512 || path.contains(['\n', '\r']) {
+        return "<file>".to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+fn single_line_notice(
+    line_no: usize,
+    line_bytes: usize,
+    total: usize,
+    command_path: &str,
+) -> String {
+    let size = format_byte_size(line_bytes);
+    let limit_kb = format_byte_size(MAX_DISPLAY_BYTES);
+    let quoted = shell_quote_path(command_path);
+    let more = if line_no < total {
+        format!(" Use offset={} for remaining lines.", line_no + 1)
+    } else {
+        String::new()
+    };
+    format!(
+        "\n[Line {line_no} is {size}, exceeds {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit. \
+         Use bash: sed -n '{line_no}p' {quoted} | head -c {MAX_DISPLAY_BYTES} \
+         (if bash is unavailable, the rest of this line cannot be read; note this truncation in your response).{more}]"
+    )
+}
+
+fn render_single_line_truncated(
+    numbered: &mut String,
+    raw: &mut String,
+    idx: usize,
+    number: usize,
+    line: &str,
+    notice: &str,
+) {
+    let content_budget = MAX_DISPLAY_BYTES.saturating_sub(notice.len());
+    if idx != 0 {
+        numbered.push('\n');
+    }
+    numbered.push_str(&format!("{number}|"));
+    let slice_budget = content_budget.saturating_sub(numbered.len());
+    let end = crate::paths::floor_char_boundary(line, slice_budget);
+    numbered.push_str(&line[..end]);
+    if raw.len() <= MAX_DISPLAY_BYTES {
+        if idx != 0 {
+            raw.push('\n');
+        }
+        raw.push_str(&line[..end]);
+    }
+    numbered.push_str(notice);
+    let raw_end = crate::paths::floor_char_boundary(raw, MAX_DISPLAY_BYTES);
+    raw.truncate(raw_end);
+}
+
+fn render_lines(
+    lines: &[&str],
+    first: usize,
+    total: usize,
+    user_limited: bool,
+    command_path: &str,
+) -> (String, String, usize, bool) {
+    if lines.is_empty() {
+        return (String::new(), String::new(), 0, false);
+    }
+
     let mut numbered = String::new();
     let mut raw = String::new();
-    for (number, line) in (first..).zip(lines) {
+    let mut numbered_ends = Vec::with_capacity(lines.len());
+    let mut raw_ends = Vec::with_capacity(lines.len());
+
+    for (idx, line) in lines.iter().enumerate() {
+        let number = first + idx;
         let prefix = format!("{number}|");
-        let separator = usize::from(number != first);
-        if numbered.len() + separator + prefix.len() > budget {
+        let sep = usize::from(idx != 0);
+        if prefix.len() + line.len() > MAX_DISPLAY_BYTES {
+            let notice = single_line_notice(number, line.len(), total, command_path);
+            let content_budget = MAX_DISPLAY_BYTES.saturating_sub(notice.len());
+            if idx == 0 || content_budget.saturating_sub(numbered.len() + sep + prefix.len()) >= 64
+            {
+                render_single_line_truncated(&mut numbered, &mut raw, idx, number, line, &notice);
+                return (numbered, raw, number, true);
+            }
             break;
         }
-        if number != first {
+        if numbered.len() + sep + prefix.len() + line.len() > MAX_DISPLAY_BYTES {
+            break;
+        }
+        if idx != 0 {
             numbered.push('\n');
         }
         numbered.push_str(&prefix);
-        let end = crate::paths::floor_char_boundary(line, budget - numbered.len());
-        numbered.push_str(&line[..end]);
+        numbered.push_str(line);
+        numbered_ends.push(numbered.len());
         if raw.len() <= MAX_DISPLAY_BYTES {
-            if number != first {
+            if idx != 0 {
                 raw.push('\n');
             }
-            raw.push_str(&line[..end]);
+            raw.push_str(line);
         }
-        if end < line.len() {
-            break;
+        raw_ends.push(raw.len());
+    }
+
+    let mut shown_count = numbered_ends.len();
+    let selected_end = first + lines.len() - 1;
+    if shown_count == lines.len() {
+        if selected_end >= total {
+            let raw_end = crate::paths::floor_char_boundary(&raw, MAX_DISPLAY_BYTES);
+            raw.truncate(raw_end);
+            return (numbered, raw, selected_end, false);
+        }
+        let footer = continuation_notice(first, selected_end, total, user_limited);
+        if numbered.len() + 1 + footer.len() <= MAX_DISPLAY_BYTES {
+            numbered.push('\n');
+            numbered.push_str(&footer);
+            let raw_end = crate::paths::floor_char_boundary(&raw, MAX_DISPLAY_BYTES);
+            raw.truncate(raw_end);
+            return (numbered, raw, selected_end, false);
         }
     }
-    let truncated = hint.is_some() || raw.len() > MAX_DISPLAY_BYTES;
-    if let Some(hint) = hint {
-        numbered.push_str(&hint);
+
+    while shown_count > 0 {
+        let last = first + shown_count - 1;
+        let footer = continuation_notice(first, last, total, false);
+        if numbered_ends[shown_count - 1] + 1 + footer.len() <= MAX_DISPLAY_BYTES {
+            numbered.truncate(numbered_ends[shown_count - 1]);
+            numbered.push('\n');
+            numbered.push_str(&footer);
+            let raw_cap = raw_ends[shown_count - 1].min(MAX_DISPLAY_BYTES);
+            let raw_end = crate::paths::floor_char_boundary(&raw, raw_cap);
+            raw.truncate(raw_end);
+            return (numbered, raw, last, true);
+        }
+        shown_count -= 1;
     }
-    raw.truncate(crate::paths::floor_char_boundary(&raw, MAX_DISPLAY_BYTES));
-    (numbered, raw, truncated)
+
+    // Even line `first` alone plus a continuation notice could not fit.
+    numbered.clear();
+    raw.clear();
+    let limit_kb = format_byte_size(MAX_DISPLAY_BYTES);
+    let notice = if lines[0].len() > MAX_DISPLAY_BYTES {
+        single_line_notice(first, lines[0].len(), total, command_path)
+    } else if first < total {
+        format!(
+            "\n[Line {first} is {}, truncated to leave room for notice within {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit. \
+             Use bash: sed -n '{first}p' {} | head -c {MAX_DISPLAY_BYTES} \
+             (if bash is unavailable, the rest of this line cannot be read; note this truncation in your response). \
+             Use offset={} for remaining lines.]",
+            format_byte_size(lines[0].len()),
+            shell_quote_path(command_path),
+            first + 1
+        )
+    } else {
+        format!(
+            "\n[Line {first} is {} and with prefix reaches {limit_kb} ({MAX_DISPLAY_BYTES} bytes) limit.]",
+            format_byte_size(lines[0].len()),
+        )
+    };
+    render_single_line_truncated(&mut numbered, &mut raw, 0, first, lines[0], &notice);
+    (numbered, raw, first, true)
 }
 
 fn with_read_proof(
@@ -507,8 +663,12 @@ mod tests {
         assert!(out.ok);
         assert!(out.prompt_text.starts_with("2|界🙂"));
         assert!(out.prompt_text.len() <= MAX_DISPLAY_BYTES);
-        assert!(out.prompt_text.contains("truncated"));
-        assert!(out.prompt_text.contains("bash"));
+        assert!(out.prompt_text.contains("exceeds 16KB (16384 bytes) limit"));
+        assert!(out
+            .prompt_text
+            .contains("Use bash: sed -n '2p' 'input' | head -c 16384"));
+        assert!(out.prompt_text.contains("if bash is unavailable"));
+        assert!(out.prompt_text.contains("Use offset=3 for remaining lines"));
         let Some(ToolDisplayData::Read(display)) = out.display else {
             panic!("expected read display");
         };
@@ -559,8 +719,14 @@ mod tests {
         let out = read_text(&text, Some(9), None).await;
         assert!(out.prompt_text.starts_with("9|short\n10|x"));
         assert!(out.prompt_text.len() <= MAX_DISPLAY_BYTES);
-        assert!(out.prompt_text.contains("truncated"));
-        assert!(out.prompt_text.contains("bash"));
+        assert!(out.prompt_text.contains("exceeds 16KB (16384 bytes) limit"));
+        assert!(out
+            .prompt_text
+            .contains("Use bash: sed -n '10p' 'input' | head -c 16384"));
+        assert!(out
+            .prompt_text
+            .contains("Use offset=11 for remaining lines"));
+        assert_eq!(out.summary, "input (9-10 of 11)");
         let proof = out.file_read_evidence.unwrap();
         assert!(proof.matches_read_content(&out.prompt_text));
         assert!(matches!(
@@ -574,16 +740,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multiline_read_digest_matches_shell_head_tail_truncation() {
+    async fn earlier_normal_lines_do_not_trigger_misleading_later_long_line_hint() {
+        let mut text = String::new();
+        for _ in 0..300 {
+            text.push_str(&"n".repeat(78));
+            text.push('\n');
+        }
+        text.push_str(&"z".repeat(MAX_DISPLAY_BYTES + 2_000));
+
+        // Reading from line 1 exhausts MAX_DISPLAY_BYTES before line 301, so the byte-truncation
+        // footer points to continuation offset without claiming line 301 is rendered/clipped.
+        let full = read_text(&text, None, None).await;
+        assert!(full.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(!full.prompt_text.contains("Line 301 is "));
+        assert!(full.prompt_text.contains("[Showing lines 1-"));
+        assert!(full.prompt_text.contains("to continue.]"));
+
+        // Reading line 301 directly hits that line inside budget and emits the accurate bash hint.
+        let targeted = read_text(&text, Some(301), Some(1)).await;
+        assert!(targeted.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(targeted
+            .prompt_text
+            .contains("exceeds 16KB (16384 bytes) limit"));
+        assert!(targeted
+            .prompt_text
+            .contains("Use bash: sed -n '301p' 'input' | head -c 16384"));
+    }
+
+    #[tokio::test]
+    async fn multiline_read_digest_and_continuation_footer_fit_within_display_budget() {
         let text = "abcdefghijklmno\n".repeat(1_000);
         let out = read_text(&text, None, None).await;
-        assert!(out.prompt_text.len() > MAX_DISPLAY_BYTES);
-        assert!(out.prompt_text.ends_with("1000|abcdefghijklmno"));
-        let delivered = crate::truncate_head_tail(&out.prompt_text, MAX_DISPLAY_BYTES);
+        assert!(out.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(out.prompt_text.contains("[Showing lines 1-"));
+        assert!(out.prompt_text.contains("of 1000. Use offset="));
         let proof = out.file_read_evidence.unwrap();
-        assert!(proof.matches_read_content(&delivered));
-        assert!(!proof.matches_read_content(&out.prompt_text));
-        assert!(!proof.matches_read_content(&delivered[..MAX_DISPLAY_BYTES]));
+        assert!(proof.matches_read_content(&out.prompt_text));
+        assert!(!proof.matches_read_content("1|abcdefghijklmno"));
         assert!(matches!(
             proof,
             crate::FileReadEvidence::Read {
@@ -596,12 +789,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_file_description_and_truncation_notices_stay_consistent() {
+        let desc = ReadFileTool.description();
+        assert!(
+            desc.contains(&format!("{DEFAULT_READ_LINE_LIMIT} lines")),
+            "{desc}"
+        );
+        assert!(
+            desc.contains(&format_byte_size(MAX_DISPLAY_BYTES)),
+            "{desc}"
+        );
+        assert!(
+            desc.contains(&format!("{MAX_DISPLAY_BYTES} bytes")),
+            "{desc}"
+        );
+        assert!(desc.contains("offset") && desc.contains("limit"), "{desc}");
+        assert!(!desc.contains("bash"), "{desc}");
+
+        // 1. User limit stops early (plural and singular), without byte truncation.
+        let five_lines = "a\nb\nc\nd\ne\n";
+        let plural = read_text(five_lines, Some(1), Some(2)).await;
+        assert_eq!(
+            plural.prompt_text,
+            "1|a\n2|b\n[3 more lines in file. Use offset=3 to continue.]"
+        );
+        let singular = read_text(five_lines, Some(1), Some(4)).await;
+        assert_eq!(
+            singular.prompt_text,
+            "1|a\n2|b\n3|c\n4|d\n[1 more line in file. Use offset=5 to continue.]"
+        );
+        let eof = read_text(five_lines, Some(4), Some(10)).await;
+        assert_eq!(eof.prompt_text, "4|d\n5|e");
+
+        // 2. Single long line on final line with space in path quotes properly and omits extra offset.
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("my file.txt");
+        let single_long = format!("head-{}", "x".repeat(MAX_DISPLAY_BYTES + 100));
+        std::fs::write(&spaced, &single_long).unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let long_out = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    file_path: "my file.txt".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(long_out.prompt_text.starts_with("1|head-"));
+        assert!(long_out.prompt_text.len() <= MAX_DISPLAY_BYTES);
+        assert!(long_out
+            .prompt_text
+            .contains("Use bash: sed -n '1p' 'my file.txt' | head -c 16384"));
+        assert!(long_out.prompt_text.contains("if bash is unavailable"));
+        assert!(!long_out.prompt_text.contains("Use offset="));
+    }
+
+    #[tokio::test]
+    async fn outside_workspace_home_file_uses_expanded_single_quoted_path_in_sed_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("workspace");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(home.join(".agents")).unwrap();
+        std::fs::create_dir_all(home.join("my docs")).unwrap();
+
+        let big = home.join(".agents").join("big.json");
+        let big_line = format!("BIG-PREFIX-{}", "a".repeat(MAX_DISPLAY_BYTES + 200));
+        std::fs::write(&big, &big_line).unwrap();
+
+        let spaced = home.join("my docs").join("it's big.json");
+        let spaced_line = format!("SPACED-PREFIX-{}", "b".repeat(MAX_DISPLAY_BYTES + 200));
+        std::fs::write(&spaced, &spaced_line).unwrap();
+
+        let near = home.join(".agents").join("near.json");
+        let near_line = format!("NEAR-PREFIX-{}", "c".repeat(MAX_DISPLAY_BYTES - 24));
+        std::fs::write(&near, format!("{near_line}\nsecond-line\n")).unwrap();
+
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_home_dir(Some(home.clone()));
+
+        for (raw_arg, abs_file, expected_prefix) in [
+            ("$HOME/.agents/big.json", &big, "1|BIG-PREFIX-"),
+            ("~/my docs/it's big.json", &spaced, "1|SPACED-PREFIX-"),
+            ("$HOME/.agents/near.json", &near, "1|NEAR-PREFIX-"),
+        ] {
+            let out = ReadFileTool
+                .run(
+                    &ctx,
+                    ReadFileArgs {
+                        file_path: raw_arg.into(),
+                        offset: None,
+                        limit: None,
+                    },
+                )
+                .await;
+            assert!(out.ok, "{raw_arg}: {}", out.prompt_text);
+            assert!(
+                out.prompt_text.starts_with(expected_prefix),
+                "{}",
+                out.prompt_text
+            );
+            assert!(out.summary.starts_with("$HOME/"), "{}", out.summary);
+            let Some(ToolDisplayData::Read(display)) = &out.display else {
+                panic!("expected read display");
+            };
+            assert!(display.path.starts_with("$HOME/"), "{}", display.path);
+            assert!(!out.prompt_text.contains("'$HOME/"), "{}", out.prompt_text);
+            assert!(!out.prompt_text.contains("'~/"), "{}", out.prompt_text);
+
+            let resolved_abs = crate::paths::format_session_display_path(&cwd, None, abs_file);
+            assert!(
+                std::path::Path::new(&resolved_abs).is_absolute(),
+                "expected expanded absolute path: {resolved_abs}"
+            );
+            let expected_quoted = shell_quote_path(&resolved_abs);
+            let expected_cmd =
+                format!("sed -n '1p' {expected_quoted} | head -c {MAX_DISPLAY_BYTES}");
+            assert!(
+                out.prompt_text
+                    .contains(&format!("Use bash: {expected_cmd}")),
+                "raw={raw_arg}\nexpected={expected_cmd}\nactual={}",
+                out.prompt_text
+            );
+
+            #[cfg(unix)]
+            {
+                let cmd_out = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&expected_cmd)
+                    .current_dir(&cwd)
+                    .output()
+                    .unwrap();
+                assert!(
+                    cmd_out.status.success(),
+                    "{expected_cmd}: {}",
+                    String::from_utf8_lossy(&cmd_out.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&cmd_out.stdout);
+                let raw_prefix = expected_prefix.strip_prefix("1|").unwrap();
+                assert!(stdout.starts_with(raw_prefix), "{stdout}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn numbered_read_evidence_requires_a_selection_or_an_empty_file() {
         let text = "\u{feff}a\r\n\r\nb";
         let out = read_text(text, Some(2), Some(1)).await;
-        assert_eq!(out.prompt_text, "2|");
+        let expected = "2|\n[1 more line in file. Use offset=3 to continue.]";
+        assert_eq!(out.prompt_text, expected);
         let mut proof = out.file_read_evidence.unwrap();
-        assert!(proof.matches_read_content("2|"));
+        assert!(proof.matches_read_content(expected));
+        assert!(!proof.matches_read_content("2|"));
         assert!(!proof.matches_read_content(""));
         assert!(!proof.matches_read_content("2|other"));
         let crate::FileReadEvidence::Read {
@@ -615,7 +956,7 @@ mod tests {
         assert_eq!(*digest, crate::file_read_digest("a\n\nb"));
         assert_eq!(*covered_range, Some(2..=2));
         *covered_range = Some(1..=2);
-        assert!(!proof.matches_read_content("2|"));
+        assert!(!proof.matches_read_content(expected));
 
         let empty = read_text("", None, None).await;
         let proof = empty.file_read_evidence.unwrap();

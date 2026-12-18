@@ -1170,7 +1170,7 @@ impl FileBackend for LocalToolFiles {
                 TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}
                 TextSnapshot::Present { .. } | TextSnapshot::Missing => {
                     return Err(BackendError::conflict(
-                        "revision changed; preview and authorize again before writing",
+                        "revision changed on disk; re-read with read_file and revise the change before retrying",
                     ));
                 }
             }
@@ -1342,6 +1342,10 @@ pub trait Tool: Send + Sync + 'static {
     }
     fn parameters_schema(&self) -> serde_json::Value {
         crate::schema::generate_schema::<Self::Args>()
+    }
+    /// Format argument deserialization errors shown back to the model.
+    fn format_args_error(&self, _raw_args: &serde_json::Value, err: &serde_json::Error) -> String {
+        err.to_string()
     }
     /// Return a safety-only projection string for the approval classifier;
     /// defaults to empty so un-overridden tools never leak raw arguments.

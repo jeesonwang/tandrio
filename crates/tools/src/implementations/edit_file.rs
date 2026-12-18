@@ -31,6 +31,39 @@ pub struct EditFileArgs {
     pub replace_all: bool,
 }
 
+pub(crate) fn format_zero_match_error(src: &str, old_string: &str, display_path: &str) -> String {
+    let hint = nearest_match_hint(src, old_string);
+    format!(
+        "old_string not found in {display_path}. Check exact whitespace and indentation (omit LINE_NUMBER| prefixes), or re-read {display_path} with read_file to verify current contents.{hint}"
+    )
+}
+
+fn nearest_match_hint(src: &str, old_string: &str) -> String {
+    let keyword = old_string
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|word| word.len() >= 3)
+        .max_by_key(|word| word.len())
+        .unwrap_or("");
+    if keyword.is_empty() {
+        return String::new();
+    }
+    src.lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(keyword))
+        .map(|(idx, line)| {
+            let full = format!("\nNearest match (line {}): {}", idx + 1, line.trim_end());
+            if full.len() > 200 {
+                format!("{}...", clamp_display_text(&full, 197))
+            } else {
+                full
+            }
+        })
+        .unwrap_or_default()
+}
+
 impl EditFileArgs {
     /// Apply the builtin's exact, unique-or-replace-all matching contract.
     pub fn apply_exact(&self, src: &str) -> Result<String, String> {
@@ -49,7 +82,7 @@ impl EditFileArgs {
         }
         let count = src.matches(&self.old_string).count();
         if count == 0 {
-            return Err(format!("old_string not found in {display_path}"));
+            return Err(format_zero_match_error(src, &self.old_string, display_path));
         }
         if !self.replace_all && count > 1 {
             return Err(format!("old_string matched {count} times; pass replace_all=true or provide a larger unique string"));
@@ -597,6 +630,28 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&sentinel).unwrap(),
             "TOCTOU-SENTINEL"
+        );
+    }
+
+    #[test]
+    fn zero_match_error_includes_guidance_and_nearest_match_hint() {
+        let src = "fn alpha() {\n    let timeout_ms = 500;\n}\n";
+        let args = EditFileArgs {
+            file_path: "src/lib.rs".into(),
+            old_string: "    let timeout_ms = 999;".into(),
+            new_string: "    let timeout_ms = 1000;".into(),
+            replace_all: false,
+        };
+        let err = args.apply_exact(src).unwrap_err();
+        assert!(
+            err.starts_with("old_string not found in src/lib.rs."),
+            "{err}"
+        );
+        assert!(err.contains("whitespace and indentation"), "{err}");
+        assert!(err.contains("read_file"), "{err}");
+        assert!(
+            err.contains("Nearest match (line 2):     let timeout_ms = 500;"),
+            "{err}"
         );
     }
 }

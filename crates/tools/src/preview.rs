@@ -593,7 +593,12 @@ async fn edit_file_edit(
     let count = src.matches(&old_string).count();
     if count == 0 {
         return Err(format!(
-            "{display_path}: old_string not found in {display_path}"
+            "{display_path}: {}",
+            crate::implementations::edit_file::format_zero_match_error(
+                &src,
+                &old_string,
+                &display_path
+            )
         ));
     }
     if !replace_all && count > 1 {

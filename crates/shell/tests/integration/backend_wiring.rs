@@ -439,7 +439,7 @@ impl FileBackend for MemFile {
         if let WritePrecondition::CheckRevision(expected) = &precondition {
             if expected.token != self.token(&path.logical_path) {
                 return Err(BackendError::conflict(
-                    "revision changed; preview and authorize again before writing",
+                    "revision changed on disk; re-read with read_file and revise the change before retrying",
                 ));
             }
         }

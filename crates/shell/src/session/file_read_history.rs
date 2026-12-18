@@ -533,7 +533,26 @@ fn read_display(
             return None;
         }
     }
-    (lines.next().is_none() && raw.next().is_none()).then_some((display, range))
+    if raw.next().is_some() {
+        return None;
+    }
+    match lines.next() {
+        None => Some((display, range)),
+        Some(footer)
+            if end < total
+                && lines.next().is_none()
+                && footer
+                    == tools::implementations::read_file::continuation_notice(
+                        start + 1,
+                        end,
+                        total,
+                        args.limit.is_some(),
+                    ) =>
+        {
+            Some((display, range))
+        }
+        _ => None,
+    }
 }
 
 fn builtin_args<T: serde::de::DeserializeOwned>(call: &ToolCall) -> Result<T, serde_json::Error> {

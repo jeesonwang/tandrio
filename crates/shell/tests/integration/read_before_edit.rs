@@ -386,7 +386,7 @@ async fn cold_resume_keeps_the_version_from_the_latest_truncated_read() {
     prompt(&first, "v2", "read the second version").await;
     let truncated = assert_tool(&chat, "truncated", Succeeded, "truncated").await;
     assert!(truncated.content.starts_with("1|b"));
-    assert_eq!(truncated.display.unwrap()["data"]["truncated"], false);
+    assert_eq!(truncated.display.unwrap()["data"]["truncated"], true);
     std::fs::write(&target, first_version).unwrap();
     prompt(&first, "live", "attempt to overwrite").await;
     assert_tool(&chat, "live-overwrite", Failed, "changed since").await;
@@ -441,7 +441,10 @@ async fn resume_does_not_promote_default_page_after_truncate() {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(result.content.lines().count(), 1000);
+        assert_eq!(result.content.lines().count(), 1001);
+        assert!(result
+            .content
+            .ends_with("[Showing lines 1-1000 of 1001. Use offset=1001 to continue.]"));
         assert_eq!(
             result.display.as_ref().unwrap()["data"]["total_lines"],
             1001
@@ -1209,7 +1212,10 @@ async fn unread_and_changed_files_including_unread_lines_fail_before_permission(
         prompt(&handle, "read", "read two files").await;
         assert_tool(&chat, "baseline", Succeeded, "before").await;
         let page = assert_tool(&chat, "page", Succeeded, "1|one").await;
-        assert_eq!(page.content, "1|one");
+        assert_eq!(
+            page.content,
+            "1|one\n[1 more line in file. Use offset=2 to continue.]"
+        );
         std::fs::write(cwd.join("stale"), "AFTER!").unwrap();
         std::fs::write(cwd.join("partial"), "one\nTWO\n").unwrap();
         prompt(&handle, "edit", "try the three overwrites").await;
@@ -1504,7 +1510,9 @@ async fn range_and_full_attachments_and_a_delivered_default_page_allow_overwrite
     prompt(&handle, "partial", "see @notes:1 and the initial page").await;
     assert_tool(&chat, "partial-attachment", Succeeded, "wrote").await;
     let initial = assert_tool(&chat, "default-page", Succeeded, "1000|line").await;
-    assert_eq!(initial.content.lines().count(), 1000);
+    assert_eq!(initial.content.lines().count(), 1001);
+    assert!(initial.content.contains("[Showing lines 1-1000 of "));
+    assert!(initial.content.ends_with("Use offset=1001 to continue.]"));
     assert!(!initial.content.contains("LAST_PAGE"));
     assert_tool(&chat, "default-overwrite", Failed, "pending read_file").await;
     assert_eq!(std::fs::read(&notes).unwrap(), b"replaced via range");
@@ -1548,10 +1556,11 @@ async fn context_truncated_read_allows_overwrite_when_the_file_is_unchanged() {
     )
     .await;
     prompt(&handle, "edit", "read then overwrite the large file").await;
-    let result = assert_tool(&chat, "truncated", Succeeded, "truncated").await;
+    let result = assert_tool(&chat, "truncated", Succeeded, "[Showing lines 1-").await;
     assert!(result.content.starts_with("1|0123456789abcdef"));
-    assert!(result.content.ends_with("981|0123456789abcdef"));
-    assert!(!result.content.contains("HIDDEN_MIDDLE"));
+    assert!(result.content.len() <= tools::MAX_DISPLAY_BYTES);
+    assert!(result.content.contains("of 981. Use offset="));
+    assert!(!result.content.contains("981|0123456789abcdef"));
     assert!(probe.captured_requests()[1].items.iter().any(|item| matches!(
         item,
         ConversationItem::ToolResult(model_result)
@@ -1633,7 +1642,9 @@ async fn successful_compact_reconciles_file_evidence() {
     assert!(after_compact.iter().any(|item| matches!(
         item,
         ConversationItem::ToolResult(result)
-            if result.tool_call_id == "retain-read" && result.content == "1|before"
+            if result.tool_call_id == "retain-read"
+                && result.content
+                    == "1|before\n[1 more line in file. Use offset=2 to continue.]"
     )));
     assert!(!after_compact.iter().any(|item| matches!(
         item,
@@ -1973,10 +1984,13 @@ async fn truncated_single_line_suggests_bash_and_allows_overwrite() {
     )
     .await;
     prompt(&h, "replace", "read the long line and replace the file").await;
-    let line = assert_tool(&chat, "line", Succeeded, "truncated").await;
+    let line = assert_tool(&chat, "line", Succeeded, "exceeds 16KB (16384 bytes) limit").await;
     assert!(line.content.starts_with("1|\"x"));
     assert!(line.content.len() <= tools::MAX_DISPLAY_BYTES);
-    assert!(line.content.contains("bash"));
+    assert!(line
+        .content
+        .contains("Use bash: sed -n '1p' 'payload.json' | head -c 16384"));
+    assert!(line.content.contains("if bash is unavailable"));
     assert!(!line.content.contains("HIDDEN_MIDDLE"));
     let requests = probe.captured_requests();
     let spec = requests[0]
@@ -2019,7 +2033,10 @@ async fn one_visible_line_allows_overwrite_and_confirmed_writes_can_be_overwritt
     .await;
     prompt(&h, "p1", "read line three and replace the file").await;
     let read = assert_tool(&chat, "middle", Succeeded, "3|c").await;
-    assert_eq!(read.content, "3|c");
+    assert_eq!(
+        read.content,
+        "3|c\n[2 more lines in file. Use offset=4 to continue.]"
+    );
     assert_tool(&chat, "first", Succeeded, "wrote").await;
     assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
     prompt(&h, "p2", "replace the file again").await;

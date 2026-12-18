@@ -1057,7 +1057,10 @@ async fn partial_read_checks_the_normalized_hash_of_the_entire_file() {
         let ctx = tracked(ctx_at(&dir));
         let read = read_note(&ctx, Some(2), Some(1)).await;
         assert!(read.ok, "{read:?}");
-        assert_eq!(read.prompt_text, "2|visible");
+        assert_eq!(
+            read.prompt_text,
+            "2|visible\n[1 more line in file. Use offset=3 to continue.]"
+        );
         fs::write(&path, current).unwrap();
         let result = overwrite(&ctx, "note", "replacement").await;
         assert_eq!(result.ok, unchanged, "{current:?}: {result:?}");
@@ -1079,7 +1082,10 @@ async fn truncated_line_still_checks_changes_in_the_hidden_text() {
     fs::write(&path, format!("{padding}before{padding}")).unwrap();
     let read = read_note(&ctx, Some(1), Some(1)).await;
     assert!(read.ok && read.prompt_text.starts_with("1|x"));
-    assert!(read.prompt_text.contains("truncated"));
+    assert!(read
+        .prompt_text
+        .contains("exceeds 16KB (16384 bytes) limit"));
+    assert!(read.prompt_text.contains("truncation"));
     assert!(read.prompt_text.contains("bash"));
     assert!(!read.prompt_text.contains("before"));
 

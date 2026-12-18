@@ -39,9 +39,8 @@ impl Tool for WriteFileTool {
     fn description(&self) -> &'static str {
         "Create or overwrite a file.\n\
          Parent directories are created as needed. \
-         Overwrite requires a visible read_file result, file attachment or confirmed write_file and a matching normalized file hash. \
-         One selected line counts, even if truncated. Reading an empty file counts. \
-         Empty selections, grep, shell output and first edits do not qualify. Re-read after changes. Check what to preserve before replacing a file. Prefer edit_file for targeted changes."
+         Before overwriting an existing file, read it first with read_file in this conversation (even a partial read, empty-file read, or file attachment counts; grep, bash output, and prior blind edit_file calls do not), and re-read if the file changed since your last read or write. \
+         Check what to preserve before replacing a file. Prefer edit_file for targeted changes."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -165,6 +164,7 @@ impl Tool for WriteFileTool {
                 if kind == Some(EditKind::Update)
                     && err.kind() == BackendErrorKind::Conflict
                     && message.starts_with("revision changed")
+                    && !message.contains("read_file")
                 {
                     message.push_str(
                         ". Read it again with read_file and revise the change before retrying.",

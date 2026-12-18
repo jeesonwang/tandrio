@@ -398,7 +398,7 @@ impl FileBackend for McpWorkspaceBackend {
                     })?;
                 if token != expected.token {
                     return Err(BackendError::conflict(
-                        "revision changed; preview and authorize again before writing",
+                        "revision changed on disk; re-read with read_file and revise the change before retrying",
                     ));
                 }
             }

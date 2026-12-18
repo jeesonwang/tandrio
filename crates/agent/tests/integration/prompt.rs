@@ -93,11 +93,13 @@ fn overwrite_guidance_matches_line_based_read_file_schema() {
         assert!(properties.contains_key(name), "{properties:?}");
     }
     let write = specs.iter().find(|spec| spec.name == "write_file").unwrap();
-    assert!(write.description.contains("One selected line counts"));
-    assert!(write.description.contains("even if truncated"));
-    assert!(write.description.contains("normalized file hash"));
-    assert!(write.description.contains("confirmed write_file"));
-    assert!(write.description.contains("Reading an empty file counts"));
+    assert!(write
+        .description
+        .contains("Before overwriting an existing file"));
+    assert!(write.description.contains("partial read"));
+    assert!(write.description.contains("empty-file read"));
+    assert!(write.description.contains("Prefer edit_file"));
+    assert!(!write.description.contains("normalized file hash"));
     let prompt = render_system_prompt(&PromptProfile::default(), false, "");
     assert!(prompt.contains("valid file attachment or confirmed `write_file`"));
     assert!(prompt.contains("A partial read counts"));
