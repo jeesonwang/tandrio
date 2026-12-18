@@ -3821,6 +3821,7 @@ dependencies = [
  "sha2",
  "similar",
  "skills",
+ "strsim",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",

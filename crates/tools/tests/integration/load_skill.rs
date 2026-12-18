@@ -409,6 +409,158 @@ async fn unknown_or_disabled_prepare_does_not_read_file() {
     assert!(matches!(ineligible, PrepareError::Skill(_)));
     assert!(!ineligible.to_string().contains("USER-SECRET"));
     chmod_file(&path, 0o644);
+
+    // Enabling a model-invocable skill never leaks disabled/user-only skills and ranks by similarity.
+    write_skill(tmp.path(), "lint", "LINT-BODY");
+    let mixed = Arc::new(catalog_at(
+        tmp.path(),
+        SkillsConfig {
+            disabled: vec!["review".into()],
+            ..SkillsConfig::default()
+        },
+    ));
+    let mut mixed_bridge = ToolBridge::new();
+    mixed_bridge.register_skill_loader(Arc::clone(&mixed));
+    let registered_mixed = mixed_bridge.snapshot().get("load_skill").unwrap();
+
+    for (query, expected) in [
+        (
+            "missing",
+            "Skill \"missing\" not found. (1 skill available; check <skill_catalog> for exact names.)",
+        ),
+        (
+            "lnit",
+            "Skill \"lnit\" not found. Closest matches: lint. (1 skill available)",
+        ),
+        (
+            "reivew",
+            "Skill \"reivew\" not found. (1 skill available; check <skill_catalog> for exact names.)",
+        ),
+        (
+            "user-onli",
+            "Skill \"user-onli\" not found. (1 skill available; check <skill_catalog> for exact names.)",
+        ),
+    ] {
+        let prep_err = registered_mixed
+            .prepare_access(tmp.path(), serde_json::json!({"name": query}))
+            .unwrap_err();
+        assert!(matches!(prep_err, PrepareError::Skill(_)));
+        let prep_msg = prep_err.to_string();
+        assert_eq!(prep_msg, expected, "prepare query={query}");
+        assert!(!prep_msg.contains("review"), "{prep_msg}");
+        assert!(!prep_msg.contains("user-only"), "{prep_msg}");
+
+        let direct_err = mixed_bridge
+            .call(
+                test_ctx(tmp.path()),
+                "load_skill",
+                serde_json::json!({"name": query}),
+                &format!("c-{query}"),
+            )
+            .await;
+        assert!(!direct_err.ok);
+        assert_eq!(direct_err.prompt_text, expected, "direct query={query}");
+        assert!(!direct_err.prompt_text.contains("review"));
+        assert!(!direct_err.prompt_text.contains("user-only"));
+    }
+}
+
+#[tokio::test]
+async fn case_and_underscore_exact_resolves_while_typo_suggests_normalized() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_skill(tmp.path(), "rust-dev", "RUST-DEV-BODY");
+    let catalog = Arc::new(catalog_at(tmp.path(), SkillsConfig::default()));
+    let mut bridge = ToolBridge::new();
+    bridge.register_skill_loader(catalog);
+    let registered = bridge.snapshot().get("load_skill").unwrap();
+
+    assert!(registered
+        .prepare_access(tmp.path(), serde_json::json!({"name": "Rust_Dev"}))
+        .is_ok());
+    let ok_out = bridge
+        .call(
+            test_ctx(tmp.path()),
+            "load_skill",
+            serde_json::json!({"name": "Rust_Dev"}),
+            "c-exact",
+        )
+        .await;
+    assert!(ok_out.ok, "{}", ok_out.prompt_text);
+    assert!(ok_out.prompt_text.contains("RUST-DEV-BODY"));
+
+    let expected = "Skill \"Rust_Devs\" not found. Closest matches: rust-dev. (1 skill available)";
+    let prep_err = registered
+        .prepare_access(tmp.path(), serde_json::json!({"name": "Rust_Devs"}))
+        .unwrap_err();
+    assert!(matches!(prep_err, PrepareError::Skill(_)));
+    assert_eq!(prep_err.to_string(), expected);
+
+    let direct_err = bridge
+        .call(
+            test_ctx(tmp.path()),
+            "load_skill",
+            serde_json::json!({"name": "Rust_Devs"}),
+            "c-typo",
+        )
+        .await;
+    assert!(!direct_err.ok);
+    assert_eq!(direct_err.prompt_text, expected);
+}
+
+#[tokio::test]
+async fn load_skill_rejects_unknown_fields_and_accepts_null_args() {
+    let (tmp, bridge, _path) = loader_bridge();
+    let registered = bridge.snapshot().get("load_skill").unwrap();
+
+    let prep_unknown = registered
+        .prepare_access(
+            tmp.path(),
+            serde_json::json!({"name": "review", "skill": "review"}),
+        )
+        .unwrap_err();
+    match &prep_unknown {
+        PrepareError::InvalidArguments { message } => {
+            assert!(message.contains("unknown field"), "{message}");
+        }
+        other => panic!("expected InvalidArguments, got {other:?}"),
+    }
+
+    let direct_unknown = bridge
+        .call(
+            test_ctx(tmp.path()),
+            "load_skill",
+            serde_json::json!({"name": "review", "extra": 1}),
+            "c-extra",
+        )
+        .await;
+    assert!(!direct_unknown.ok);
+    assert!(
+        direct_unknown.prompt_text.contains("invalid arguments"),
+        "{}",
+        direct_unknown.prompt_text
+    );
+    assert!(
+        direct_unknown.prompt_text.contains("unknown field"),
+        "{}",
+        direct_unknown.prompt_text
+    );
+
+    assert!(registered
+        .prepare_access(
+            tmp.path(),
+            serde_json::json!({"name": "review", "args": null})
+        )
+        .is_ok());
+    let ok_null = bridge
+        .call(
+            test_ctx(tmp.path()),
+            "load_skill",
+            serde_json::json!({"name": "review", "args": null}),
+            "c-null-args",
+        )
+        .await;
+    assert!(ok_null.ok, "{}", ok_null.prompt_text);
+    assert!(ok_null.prompt_text.contains("Review the diff."));
 }
 
 #[tokio::test]
