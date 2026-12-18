@@ -9194,3 +9194,73 @@ fn nested_subagent_relative_target_shows_action_in_all_three_views() {
         assert!(!line.contains('{') && !line.contains("PRIVATE"), "{line}");
     }
 }
+
+#[tokio::test]
+async fn spawn_tool_started_with_permission_preview_summary_keeps_task_name() {
+    let args = serde_json::json!({"task_name": "reviewer-tests", "message": "PRIVATE"});
+    let ctx = tools::ToolContext::new(
+        PathBuf::from("."),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let preview = tools::permission_preview(&ctx, "c-preview", "spawn_agent", &args).await;
+    assert_eq!(preview.summary, "reviewer-tests");
+
+    let mut v = TuiView::headless_for_test(110, 24);
+    v.begin_turn();
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c-preview".into(),
+        name: "spawn_agent".into(),
+        summary: preview.summary,
+        display: preview.display,
+    });
+    v.draw().unwrap();
+    let (_, line) = row_above_input(&v);
+    assert!(
+        line.contains(r#"Starting agent "reviewer-tests"…"#),
+        "expected task name in executing footer, got: {line}"
+    );
+}
+
+#[test]
+fn subagent_view_ctrl_c_with_open_question_cancels_question_not_root_turn() {
+    use tools::interaction::{QuestionItem, QuestionOption};
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    let mut snap = snapshot("/root/worker", AgentStatus::Running);
+    snap.session_id = "sid-worker".into();
+    v.set_subagents(&[snap]);
+    v.open_live_subagent("/root/worker".into());
+
+    let pid = uuid::Uuid::now_v7();
+    v.set_question_card(Some(&crate::ui::QuestionCardSnapshot {
+        prompt_id: pid,
+        questions: vec![QuestionItem {
+            question: "Pick mode?".into(),
+            header: "Mode".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Fast".into(),
+                    description: "Quick".into(),
+                },
+                QuestionOption {
+                    label: "Deep".into(),
+                    description: "Thorough".into(),
+                },
+            ],
+            multi_select: false,
+        }],
+    }));
+    v.draw().unwrap();
+
+    let ev = v.handle_crossterm(crate::tui::test_support::key_mod(
+        KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert_eq!(
+        ev,
+        Some(InputEvent::QuestionAction {
+            prompt_id: pid,
+            action: crate::ui::QuestionAction::Cancel,
+        })
+    );
+}

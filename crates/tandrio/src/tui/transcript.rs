@@ -2719,6 +2719,13 @@ pub(super) fn subagent_action_for(
             } else {
                 base.resolve(raw).ok()
             }
+        })
+        .or_else(|| {
+            if kind == SubagentToolKind::Spawn && summary != name && !summary.starts_with('{') {
+                base.child(summary).ok()
+            } else {
+                None
+            }
         });
     // Redact before adding presentation quotes. Diagnostic sanitization
     // treats all quoted literals as potential configuration values.

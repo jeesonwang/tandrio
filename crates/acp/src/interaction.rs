@@ -398,34 +398,64 @@ impl AcpInteraction {
         if !self.form_capable() {
             return Ok(UserAnswer::NeedsFollowUp { message: fallback });
         }
-        let projected = project_questions_to_form(questions)?;
-        match self
-            .ask_form(&projected.message, &projected.schema, cancel)
-            .await?
-        {
-            UserAnswer::Decline => Ok(UserAnswer::Decline),
-            UserAnswer::Cancel => Ok(UserAnswer::Cancel),
-            UserAnswer::NeedsFollowUp { .. } => Ok(UserAnswer::NeedsFollowUp { message: fallback }),
-            UserAnswer::Accept(content) => {
-                match decode_projected_answers(questions, &projected.sentinels, &content)? {
-                    DecodedProjection::Incomplete => {
-                        Ok(UserAnswer::NeedsFollowUp { message: fallback })
-                    }
-                    DecodedProjection::Complete(answers) => {
-                        let reply = UserAnswer::Questions(answers);
-                        UserQuestion::Questions {
-                            questions: questions.to_vec(),
-                            sensitivity: Sensitivity::Ordinary,
+        let mut collected: Vec<Option<QuestionAnswer>> = vec![None; questions.len()];
+        let mut pending: Vec<usize> = (0..questions.len()).collect();
+        for attempt in 0..2 {
+            let pending_items: Vec<QuestionItem> =
+                pending.iter().map(|&idx| questions[idx].clone()).collect();
+            let mut projected = project_questions_to_form(&pending_items)?;
+            if attempt > 0 {
+                projected.message = format!(
+                    "Please complete the remaining question(s):\n\n{}",
+                    projected.message
+                );
+            }
+            match self
+                .ask_form(&projected.message, &projected.schema, cancel.clone())
+                .await?
+            {
+                UserAnswer::Decline => return Ok(UserAnswer::Decline),
+                UserAnswer::Cancel => return Ok(UserAnswer::Cancel),
+                UserAnswer::NeedsFollowUp { .. } => {
+                    return Ok(UserAnswer::NeedsFollowUp { message: fallback })
+                }
+                UserAnswer::Accept(content) => {
+                    match decode_projected_answers(&pending_items, &projected.sentinels, &content)?
+                    {
+                        DecodedProjection::Complete(answers) => {
+                            for (local_idx, answer) in answers.into_iter().enumerate() {
+                                collected[pending[local_idx]] = Some(answer);
+                            }
+                            let final_answers: Vec<QuestionAnswer> = collected
+                                .into_iter()
+                                .map(|ans| ans.ok_or(InteractionError::InvalidAnswer))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let reply = UserAnswer::Questions(final_answers);
+                            UserQuestion::Questions {
+                                questions: questions.to_vec(),
+                                sensitivity: Sensitivity::Ordinary,
+                            }
+                            .validate_answer(&reply)?;
+                            return Ok(reply);
                         }
-                        .validate_answer(&reply)?;
-                        Ok(reply)
+                        DecodedProjection::Incomplete { answered, missing } => {
+                            for (local_idx, answer) in answered {
+                                collected[pending[local_idx]] = Some(answer);
+                            }
+                            if attempt == 0 && !missing.is_empty() {
+                                pending = missing.into_iter().map(|i| pending[i]).collect();
+                                continue;
+                            }
+                            return Err(InteractionError::InvalidAnswer);
+                        }
                     }
                 }
-            }
-            UserAnswer::Questions(_) | UserAnswer::UrlAccepted { .. } => {
-                Err(InteractionError::InvalidAnswer)
+                UserAnswer::Questions(_) | UserAnswer::UrlAccepted { .. } => {
+                    return Err(InteractionError::InvalidAnswer);
+                }
             }
         }
+        Err(InteractionError::InvalidAnswer)
     }
 
     pub(crate) fn clear_urls(&self) {
@@ -664,7 +694,10 @@ fn project_questions_to_form(
 #[derive(Debug, PartialEq, Eq)]
 enum DecodedProjection {
     Complete(Vec<QuestionAnswer>),
-    Incomplete,
+    Incomplete {
+        answered: Vec<(usize, QuestionAnswer)>,
+        missing: Vec<usize>,
+    },
 }
 
 fn decode_projected_answers(
@@ -673,8 +706,8 @@ fn decode_projected_answers(
     content: &Value,
 ) -> Result<DecodedProjection, InteractionError> {
     let object = content.as_object().ok_or(InteractionError::InvalidAnswer)?;
-    let mut answers = Vec::with_capacity(questions.len());
-    let mut incomplete = false;
+    let mut answered = Vec::with_capacity(questions.len());
+    let mut missing = Vec::new();
     for (i, sentinel) in sentinels.iter().enumerate() {
         let key = format!("q{}", i + 1);
         let other_key = format!("q{}_other", i + 1);
@@ -692,18 +725,24 @@ fn decode_projected_answers(
                 .ok_or(InteractionError::InvalidAnswer)?;
             if choice == sentinel {
                 let Some(text) = raw_other else {
-                    incomplete = true;
+                    missing.push(i);
                     continue;
                 };
-                answers.push(QuestionAnswer {
-                    selected: Vec::new(),
-                    other: Some(text),
-                });
+                answered.push((
+                    i,
+                    QuestionAnswer {
+                        selected: Vec::new(),
+                        other: Some(text),
+                    },
+                ));
             } else {
-                answers.push(QuestionAnswer {
-                    selected: vec![choice.to_string()],
-                    other: raw_other,
-                });
+                answered.push((
+                    i,
+                    QuestionAnswer {
+                        selected: vec![choice.to_string()],
+                        other: raw_other,
+                    },
+                ));
             }
         } else {
             let selected = match object.get(&key) {
@@ -716,19 +755,24 @@ fn decode_projected_answers(
                 Some(_) => return Err(InteractionError::InvalidAnswer),
             };
             if selected.is_empty() && raw_other.is_none() {
-                incomplete = true;
+                missing.push(i);
                 continue;
             }
-            answers.push(QuestionAnswer {
-                selected,
-                other: raw_other,
-            });
+            answered.push((
+                i,
+                QuestionAnswer {
+                    selected,
+                    other: raw_other,
+                },
+            ));
         }
     }
-    if incomplete {
-        Ok(DecodedProjection::Incomplete)
+    if missing.is_empty() {
+        Ok(DecodedProjection::Complete(
+            answered.into_iter().map(|(_, a)| a).collect(),
+        ))
     } else {
-        Ok(DecodedProjection::Complete(answers))
+        Ok(DecodedProjection::Incomplete { answered, missing })
     }
 }
 
@@ -1106,11 +1150,29 @@ fn optional_other_accepts_blank_fields_only_with_an_answer() {
     );
     assert_eq!(
         decode(json!({"q1":"__other__","q1_other":" ","q2":["B"]})).unwrap(),
-        DecodedProjection::Incomplete
+        DecodedProjection::Incomplete {
+            answered: vec![(
+                1,
+                QuestionAnswer {
+                    selected: vec!["B".into()],
+                    other: None,
+                },
+            )],
+            missing: vec![0],
+        }
     );
     assert_eq!(
         decode(json!({"q1":"A","q2":[],"q2_other":""})).unwrap(),
-        DecodedProjection::Incomplete
+        DecodedProjection::Incomplete {
+            answered: vec![(
+                0,
+                QuestionAnswer {
+                    selected: vec!["A".into()],
+                    other: None,
+                },
+            )],
+            missing: vec![1],
+        }
     );
 }
 

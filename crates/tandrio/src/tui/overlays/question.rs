@@ -87,6 +87,7 @@ pub(crate) struct QuestionCardState {
     pub(crate) active_question: usize,
     // One state per prompt. Changing questions invalidates the previous paint.
     presented_at: Option<Instant>,
+    unrenderable_since: Option<Instant>,
     drafts: Vec<QuestionDraft>,
     pub(crate) validation_hint: Option<&'static str>,
 }
@@ -99,21 +100,34 @@ impl QuestionCardState {
             questions,
             active_question: 0,
             presented_at: None,
+            unrenderable_since: None,
             drafts,
             validation_hint: None,
         }
     }
 
+    pub(crate) fn invalidate_presentation(&mut self) {
+        self.presented_at = None;
+        self.unrenderable_since = None;
+    }
+
     pub(crate) fn note_frame(&mut self, visible: bool) {
         if visible {
             self.presented_at.get_or_insert_with(Instant::now);
+            self.unrenderable_since = None;
         } else {
             self.presented_at = None;
+            self.unrenderable_since.get_or_insert_with(Instant::now);
         }
     }
 
     pub(crate) fn accepts_input(&self, captured_at: Instant) -> bool {
         self.presented_at.is_some_and(|at| captured_at >= at)
+    }
+
+    pub(crate) fn accepts_cancel(&self, captured_at: Instant) -> bool {
+        self.accepts_input(captured_at)
+            || self.unrenderable_since.is_some_and(|at| captured_at >= at)
     }
 
     pub(crate) fn is_editing_other(&self) -> bool {
@@ -149,7 +163,7 @@ impl QuestionCardState {
         }
         let len = self.questions.len() as i32;
         self.active_question = (self.active_question as i32 + delta).rem_euclid(len) as usize;
-        self.presented_at = None;
+        self.invalidate_presentation();
         self.validation_hint = None;
     }
 
@@ -171,7 +185,7 @@ impl QuestionCardState {
             let idx = (self.active_question + offset) % n;
             if !self.drafts[idx].is_answered(&self.questions[idx]) {
                 self.active_question = idx;
-                self.presented_at = None;
+                self.invalidate_presentation();
                 self.validation_hint = None;
                 return None;
             }
@@ -198,7 +212,7 @@ impl QuestionCardState {
             {
                 if index != self.active_question {
                     self.active_question = index;
-                    self.presented_at = None;
+                    self.invalidate_presentation();
                 }
                 self.drafts[index].cursor = self.questions[index].options.len();
                 self.drafts[index].editing_other = true;

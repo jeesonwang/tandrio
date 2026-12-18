@@ -218,10 +218,14 @@ impl TuiView {
         }
         if let Some(question) = self.question.as_mut().filter(|_| self.permission.is_none()) {
             match &event {
-                Event::Resize(..) => question.note_frame(false),
-                Event::Key(key)
-                    if ctrl_char(key, 'c')
-                        || (key.code == KeyCode::Esc && key.kind != KeyEventKind::Repeat) => {}
+                Event::Resize(..) => question.invalidate_presentation(),
+                Event::Key(key) if ctrl_char(key, 'c') => {}
+                Event::Key(key) if key.code == KeyCode::Esc && key.kind != KeyEventKind::Repeat => {
+                    if !question.accepts_cancel(captured_at) {
+                        self.dirty = true;
+                        return None;
+                    }
+                }
                 Event::Key(key)
                     if key.kind == KeyEventKind::Repeat && !question.is_editing_other() =>
                 {
@@ -357,9 +361,15 @@ impl TuiView {
                     self.sync_queue_card_slot();
                     return None;
                 }
-                if !self.subagent_view_stack.is_empty() && self.question.is_none() {
+                if !self.subagent_view_stack.is_empty() {
                     self.cancel_esc_arm();
                     if self.permission.is_none() {
+                        if let Some(question) = self.question.as_ref() {
+                            return Some(InputEvent::QuestionAction {
+                                prompt_id: question.prompt_id,
+                                action: crate::ui::QuestionAction::Cancel,
+                            });
+                        }
                         if self.overlays.delete.is_some() {
                             self.overlays.close(OverlayKind::Delete);
                             return Some(InputEvent::DeleteCancel);

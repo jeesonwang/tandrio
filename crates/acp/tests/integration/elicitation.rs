@@ -552,3 +552,63 @@ async fn late_reply_is_not_an_answer() -> LateReply {
         trace: serde_json::to_string(&gateway.trace().frames).unwrap_or_default(),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incomplete_form_re_elicits_only_missing_questions_and_preserves_partial_answers() {
+    let scripts = Scripts::new(vec![vec![
+        tool("ask-partial", "ask_user", ask_questions_args()),
+        done("partial-merged-ok"),
+    ]]);
+    let (mut gateway, _, _) = start(json!({"elicitation": {"form": {}}}), scripts).await;
+    let session = gateway.open_session().await;
+    gateway
+        .begin_call_id(
+            "partial",
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "partial"}]}),
+        )
+        .await;
+    let first = wait_elicitation(&mut gateway, 0).await;
+    assert_eq!(
+        first["params"]["requestedSchema"]["properties"]["q1"]["title"],
+        "Color"
+    );
+    assert_eq!(
+        first["params"]["requestedSchema"]["properties"]["q2"]["title"],
+        "Tags"
+    );
+    // Answer Q1 completely, leave Q2 multiSelect empty.
+    gateway
+        .reply(
+            first["id"].as_str().unwrap(),
+            json!({"action": "accept", "content": {"q1": "红", "q2": []}}),
+        )
+        .await;
+
+    // Second elicitation asks ONLY for the missing question (Tags).
+    let second = wait_elicitation(&mut gateway, 1).await;
+    assert_eq!(
+        second["params"]["requestedSchema"]["properties"]["q1"]["title"],
+        "Tags"
+    );
+    assert!(
+        second["params"]["requestedSchema"]["properties"]
+            .get("q2")
+            .is_none(),
+        "already answered question must not be asked again: {second}"
+    );
+    gateway
+        .reply(
+            second["id"].as_str().unwrap(),
+            json!({"action": "accept", "content": {"q1": ["x"]}}),
+        )
+        .await;
+
+    let done_resp = gateway.wait_id("partial").await;
+    gateway.collect().await;
+    assert_eq!(done_resp["result"]["stopReason"], "end_turn");
+    assert!(agent_text(&gateway).contains("partial-merged-ok"));
+    let trace = serde_json::to_string(&gateway.trace().frames).unwrap_or_default();
+    assert!(trace.contains("红"), "{trace}");
+    assert!(trace.contains('x'), "{trace}");
+}

@@ -1247,7 +1247,26 @@ fn long_question_in_short_terminal_keeps_options_visible_and_esc_unblocked_when_
         })
     );
 
-    // Tiny terminal where the card cannot render must still let Esc cancel immediately.
+    // Esc before the card is painted (or from before it was presented) must not cancel an unseen card.
+    let mut unseen = TuiView::headless_for_test(60, 20);
+    let captured_before_draw = Instant::now();
+    unseen.set_question_card(Some(&snapshot));
+    assert!(unseen
+        .handle_crossterm_at(key_code(KeyCode::Esc), captured_before_draw)
+        .is_none());
+    unseen.draw().unwrap();
+    assert!(unseen
+        .handle_crossterm_at(key_code(KeyCode::Esc), captured_before_draw)
+        .is_none());
+    assert_eq!(
+        unseen.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::QuestionAction {
+            prompt_id: pid,
+            action: crate::ui::QuestionAction::Cancel,
+        })
+    );
+
+    // Tiny terminal where the card cannot render must still let Esc cancel after draw().
     let mut tiny = TuiView::headless_for_test(18, 5);
     tiny.set_question_card(Some(&snapshot));
     tiny.draw().unwrap();
