@@ -125,6 +125,29 @@ pub(crate) struct RoleModelFallback {
     pub role_name: String,
     pub requested_model: String,
     pub fallback_model: String,
+    pub fell_back_to_parent: bool,
+    pub inherited_parent_history: bool,
+}
+
+impl RoleModelFallback {
+    pub(crate) fn format_notice(&self) -> String {
+        if self.inherited_parent_history {
+            format!(
+                "Role '{}' model '{}' not found; fell back to parent model '{}' (fork_turns='all', inheriting full parent history).",
+                self.role_name, self.requested_model, self.fallback_model
+            )
+        } else if self.fell_back_to_parent {
+            format!(
+                "Role '{}' model '{}' not found; fell back to parent model '{}'.",
+                self.role_name, self.requested_model, self.fallback_model
+            )
+        } else {
+            format!(
+                "Role '{}' model '{}' not found; fell back to model '{}'.",
+                self.role_name, self.requested_model, self.fallback_model
+            )
+        }
+    }
 }
 
 pub(crate) struct ResolvedChildRoute {
@@ -203,6 +226,31 @@ pub(crate) fn resolve_child_route_detailed(
     explicit_reasoning_effort: Option<&str>,
     default_thinking_level: ThinkingLevel,
 ) -> Result<ResolvedChildRoute, SubagentError> {
+    resolve_child_route_with_fallback(
+        parent_route,
+        parent_thinking,
+        routes,
+        role,
+        fork_turns,
+        explicit_model,
+        None,
+        explicit_reasoning_effort,
+        default_thinking_level,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_child_route_with_fallback(
+    parent_route: &RouteSnapshot,
+    parent_thinking: Option<ThinkingLevel>,
+    routes: &[RouteSnapshot],
+    role: &AgentRole,
+    fork_turns: ForkTurns,
+    explicit_model: Option<&str>,
+    caller_fallback_model: Option<&str>,
+    explicit_reasoning_effort: Option<&str>,
+    default_thinking_level: ThinkingLevel,
+) -> Result<ResolvedChildRoute, SubagentError> {
     if fork_turns == ForkTurns::All && explicit_model.is_some() {
         return Err(SubagentError::InvalidArguments(
             "explicit `model` (including \"inherit\" or empty) is not allowed when `fork_turns` is \"all\""
@@ -216,16 +264,47 @@ pub(crate) fn resolve_child_route_detailed(
             if let Some(role_token) = super::model::fixed_role_model(role) {
                 match lookup_route_by_token(routes, parent_route, role_token) {
                     Ok(route) => (route, !routes.is_empty(), None, true),
-                    Err(RouteLookupError::Unknown(missing)) => (
-                        parent_route.clone(),
-                        false,
-                        Some(RoleModelFallback {
-                            role_name: role.name.clone(),
-                            requested_model: missing,
-                            fallback_model: super::model::route_token(parent_route),
-                        }),
-                        false,
-                    ),
+                    Err(RouteLookupError::Unknown(missing)) => {
+                        if let Some(token) = caller_fallback_model.map(str::trim).filter(|name| {
+                            !name.is_empty() && !name.eq_ignore_ascii_case("inherit")
+                        }) {
+                            let route = lookup_route_by_token(routes, parent_route, token)
+                                .map_err(|err| match err {
+                                    RouteLookupError::Invalid(e) => e,
+                                    RouteLookupError::Unknown(t) => {
+                                        SubagentError::InvalidArguments(format!(
+                                            "unknown model '{t}'"
+                                        ))
+                                    }
+                                })?;
+                            let fallback_model = super::model::route_token(&route);
+                            (
+                                route,
+                                !routes.is_empty(),
+                                Some(RoleModelFallback {
+                                    role_name: role.name.clone(),
+                                    requested_model: missing,
+                                    fallback_model,
+                                    fell_back_to_parent: false,
+                                    inherited_parent_history: false,
+                                }),
+                                true,
+                            )
+                        } else {
+                            (
+                                parent_route.clone(),
+                                false,
+                                Some(RoleModelFallback {
+                                    role_name: role.name.clone(),
+                                    requested_model: missing,
+                                    fallback_model: super::model::route_token(parent_route),
+                                    fell_back_to_parent: true,
+                                    inherited_parent_history: false,
+                                }),
+                                false,
+                            )
+                        }
+                    }
                     Err(RouteLookupError::Invalid(err)) => return Err(err),
                 }
             } else if let Some(token) = explicit_model
@@ -1947,6 +2026,32 @@ mod tests {
                 role_name: "missing_model_role".to_string(),
                 requested_model: "nonexistent-model".to_string(),
                 fallback_model: crate::subagents::model::route_token(&parent_route),
+                fell_back_to_parent: true,
+                inherited_parent_history: false,
+            })
+        );
+        let fallback_grade_fb = resolve_child_route_with_fallback(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            &missing_role,
+            ForkTurns::None,
+            None,
+            Some("mini-reason"),
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(fallback_grade_fb.route.model_id, "mini-reason");
+        assert!(fallback_grade_fb.from_catalog);
+        assert_eq!(
+            fallback_grade_fb.role_model_fallback,
+            Some(RoleModelFallback {
+                role_name: "missing_model_role".to_string(),
+                requested_model: "nonexistent-model".to_string(),
+                fallback_model: "mini/mini-reason".to_string(),
+                fell_back_to_parent: false,
+                inherited_parent_history: false,
             })
         );
         let explicit_missing = resolve_child_route_detailed(

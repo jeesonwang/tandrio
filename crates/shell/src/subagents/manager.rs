@@ -3535,21 +3535,26 @@ impl AgentTreeManager {
             fork_snap.child_config.thinking_level = captured.surface.effective_thinking_level;
         }
 
-        let resolved = fork::resolve_child_route_detailed(
+        let mut resolved = fork::resolve_child_route_with_fallback(
             &fork_snap.child_config.route,
             fork_snap.child_config.thinking_level,
             &fork_snap.child_config.routes,
             &role,
             effective_fork_turns,
             normalized_model,
+            selection.fallback_model,
             reasoning_effort,
             self.shared.default_thinking_level,
         )?;
-        if resolved.role_model_fallback.is_some()
-            && fork_turns.is_none()
-            && role.fork_turns.is_none()
-        {
-            effective_fork_turns = ForkTurns::All;
+        if let Some(fb) = resolved.role_model_fallback.as_mut() {
+            if fb.fell_back_to_parent
+                && !selection.caller_model_requested
+                && fork_turns.is_none()
+                && role.fork_turns.is_none()
+            {
+                effective_fork_turns = ForkTurns::All;
+                fb.inherited_parent_history = true;
+            }
         }
         let role_model_fallback = resolved.role_model_fallback;
 
@@ -9588,6 +9593,20 @@ async fn commit_accepted_spawn_parts(
         }
     };
 
+    if let Some(fb) = &ctx.role_model_fallback {
+        let notice = fb.format_notice();
+        tracing::warn!(
+            role = %fb.role_name,
+            requested_model = %fb.requested_model,
+            fallback_model = %fb.fallback_model,
+            inherited_parent_history = fb.inherited_parent_history,
+            "{notice}"
+        );
+        if let Some(events) = shared.root_ref.event_sender() {
+            let _ = events.send(SessionEvent::Notice { text: notice });
+        }
+    }
+
     let child_permission = shared
         .live_handles
         .lock()
@@ -9603,21 +9622,6 @@ async fn commit_accepted_spawn_parts(
         let _ = shared.store.write_record(&rec);
     }
     emit_subagent_updated(&shared, &ctx.child_session_id);
-    if let Some(fb) = &ctx.role_model_fallback {
-        let notice = format!(
-            "Role '{}' model '{}' not found; fell back to parent model '{}'.",
-            fb.role_name, fb.requested_model, fb.fallback_model
-        );
-        tracing::warn!(
-            role = %fb.role_name,
-            requested_model = %fb.requested_model,
-            fallback_model = %fb.fallback_model,
-            "{notice}"
-        );
-        if let Some(events) = shared.root_ref.event_sender() {
-            let _ = events.send(SessionEvent::Notice { text: notice });
-        }
-    }
     if let Some((outcome, stopping_or_closed)) = early_terminal_dispatch {
         shared.turn_settled.notify_waiters();
         let shared_term = Arc::clone(&shared);

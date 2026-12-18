@@ -19432,6 +19432,8 @@ async fn unknown_fixed_role_model_falls_back_to_parent_emits_notice_and_inherits
             if text.contains("legacy_specialist")
                 && text.contains("missing-legacy-model")
                 && text.contains("scripted")
+                && text.contains("fork_turns='all'")
+                && text.contains("inheriting full parent history")
             {
                 saw_notice = true;
                 break;
@@ -19470,4 +19472,73 @@ async fn unknown_fixed_role_model_falls_back_to_parent_emits_notice_and_inherits
 
     h.manager.on_host_shutdown_flush().await.unwrap();
     h.root_handle.shutdown().await.unwrap();
+}
+
+#[test]
+fn fixed_role_missing_model_honors_explicit_caller_grade_and_keeps_fork_none() {
+    use crate::subagents::fork::resolve_child_route_with_fallback;
+    use crate::subagents::model::SpawnModels;
+    use crate::SmallModelRoute;
+
+    let small_route = test_route("small-model");
+    let parent_route = test_route("parent-model");
+    let routes = [parent_route.clone(), small_route.clone()];
+    let models = SpawnModels::configured(&SmallModelRoute::Available(small_route));
+
+    let fixed_missing = agent::AgentRole {
+        name: "missing_fixed".to_string(),
+        description: "Fixed missing model".to_string(),
+        default_model: Some("nonexistent-fixed".to_string()),
+        ..Default::default()
+    };
+
+    // 1. Explicit model="small" on fixed missing role selects the small route and keeps fork_turns=None.
+    let sel_small = models.select(&fixed_missing, None, Some("small")).unwrap();
+    assert!(sel_small.caller_model_requested);
+    assert_eq!(sel_small.fork_turns, ForkTurns::None);
+    assert_eq!(sel_small.fallback_model, Some("test/small-model"));
+    let resolved_small = resolve_child_route_with_fallback(
+        &parent_route,
+        None,
+        &routes,
+        &fixed_missing,
+        sel_small.fork_turns,
+        sel_small.model,
+        sel_small.fallback_model,
+        None,
+        ThinkingLevel::Medium,
+    )
+    .unwrap();
+    assert_eq!(resolved_small.route.model_id, "small-model");
+    let fb_small = resolved_small.role_model_fallback.unwrap();
+    assert!(!fb_small.fell_back_to_parent);
+    assert!(fb_small.format_notice().contains("test/small-model"));
+
+    // 2. Explicit model="default" falls back to parent model and keeps fork_turns=None (never flips to All).
+    let sel_default = models
+        .select(&fixed_missing, None, Some("default"))
+        .unwrap();
+    assert!(sel_default.caller_model_requested);
+    assert_eq!(sel_default.fork_turns, ForkTurns::None);
+    assert_eq!(sel_default.fallback_model, None);
+    let resolved_default = resolve_child_route_with_fallback(
+        &parent_route,
+        None,
+        &routes,
+        &fixed_missing,
+        sel_default.fork_turns,
+        sel_default.model,
+        sel_default.fallback_model,
+        None,
+        ThinkingLevel::Medium,
+    )
+    .unwrap();
+    assert_eq!(resolved_default.route.model_id, "parent-model");
+    assert!(resolved_default
+        .role_model_fallback
+        .as_ref()
+        .is_some_and(|fb| fb.fell_back_to_parent));
+    assert!(models
+        .select(&fixed_missing, Some(ForkTurns::All), Some("small"))
+        .is_err());
 }

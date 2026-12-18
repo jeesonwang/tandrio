@@ -3806,6 +3806,7 @@ struct SpawnApprovalTarget {
     provider: String,
     model: String,
     cross_provider: bool,
+    fallback_notice: Option<String>,
 }
 
 fn resolve_spawn_approval_target(
@@ -3829,7 +3830,7 @@ fn resolve_spawn_approval_target(
         .lock()
         .ok()
         .and_then(|guard| guard.get(active_turn_id.as_deref(), call_id));
-    use crate::subagents::fork::{resolve_child_route_detailed, resolve_role};
+    use crate::subagents::fork::{resolve_child_route_with_fallback, resolve_role};
     let role = match captured.as_ref() {
         Some(context) => resolve_role(&context.role_catalog, agent_type),
         None => resolve_role(
@@ -3853,6 +3854,12 @@ fn resolve_spawn_approval_target(
         .map(|role| models.select(role, explicit_fork, grade))
         .transpose()?;
     let explicit_model = selection.as_ref().and_then(|selected| selected.model);
+    let fallback_model = selection
+        .as_ref()
+        .and_then(|selected| selected.fallback_model);
+    let caller_model_requested = selection
+        .as_ref()
+        .is_some_and(|selected| selected.caller_model_requested);
     let mut fork_turns = selection
         .map(|selected| selected.fork_turns)
         .or(explicit_fork);
@@ -3867,12 +3874,12 @@ fn resolve_spawn_approval_target(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let resolved = role
+    let mut resolved = role
         .as_ref()
         .ok()
         .zip(fork_turns)
         .and_then(|(role, turns)| {
-            resolve_child_route_detailed(
+            resolve_child_route_with_fallback(
                 &parent,
                 captured
                     .as_ref()
@@ -3883,19 +3890,29 @@ fn resolve_spawn_approval_target(
                 role,
                 turns,
                 explicit_model,
+                fallback_model,
                 reasoning,
                 ctx.default_thinking_level,
             )
             .ok()
         });
-    if resolved
-        .as_ref()
-        .is_some_and(|r| r.role_model_fallback.is_some())
-        && explicit_fork.is_none()
-        && role.as_ref().is_ok_and(|r| r.fork_turns.is_none())
+    if let Some(fb) = resolved
+        .as_mut()
+        .and_then(|r| r.role_model_fallback.as_mut())
     {
-        fork_turns = Some(tools::ForkTurns::All);
+        if fb.fell_back_to_parent
+            && !caller_model_requested
+            && explicit_fork.is_none()
+            && role.as_ref().is_ok_and(|r| r.fork_turns.is_none())
+        {
+            fork_turns = Some(tools::ForkTurns::All);
+            fb.inherited_parent_history = true;
+        }
     }
+    let fallback_notice = resolved
+        .as_ref()
+        .and_then(|r| r.role_model_fallback.as_ref())
+        .map(crate::subagents::fork::RoleModelFallback::format_notice);
     let effective_fork_turns = match fork_turns {
         Some(tools::ForkTurns::All) => "all",
         Some(tools::ForkTurns::None) => "none",
@@ -3939,6 +3956,7 @@ fn resolve_spawn_approval_target(
         provider: target_provider.into(),
         model: target_model.into(),
         cross_provider,
+        fallback_notice,
     })
 }
 
@@ -4970,13 +4988,19 @@ async fn preflight_one_with_trust(
     if let (Some(target), Some(ToolDisplayData::PermissionDetails(details))) =
         (&spawn_target, &mut preview.display)
     {
+        let note_line = target
+            .fallback_notice
+            .as_deref()
+            .map(|notice| format!("Note: {}\n", tools::redact_sensitive_text(notice)))
+            .unwrap_or_default();
         details.insert_str(
             0,
             &format!(
-                "Fork history: {}\nProvider: {}\nModel: {}\n",
+                "Fork history: {}\nProvider: {}\nModel: {}\n{}",
                 tools::redact_sensitive_text(&target.fork_turns),
                 tools::redact_sensitive_text(&target.provider),
                 tools::redact_sensitive_text(&target.model),
+                note_line,
             ),
         );
     }
@@ -14862,7 +14886,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn enrich_spawn_agent_projection_preserves_unresolved_role_default_model() {
         let tmp = tempfile::tempdir().unwrap();
-        let (ctx, _, _) = turn_ctx_with_backends(
+        let (mut ctx, _, _) = turn_ctx_with_backends(
             tmp.path().to_path_buf(),
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -14871,6 +14895,15 @@ pub(super) mod tests {
             false,
         )
         .await;
+        let parent = crate::session::route_bind::current_route_snapshot(&ctx);
+        let mut openai_shared = parent.clone();
+        openai_shared.route_name = "openai".into();
+        openai_shared.model_id = "shared-model".into();
+        let mut azure_shared = parent.clone();
+        azure_shared.route_name = "azure".into();
+        azure_shared.model_id = "shared-model".into();
+        ctx.routes = vec![openai_shared, azure_shared];
+
         let mut catalog = agent::RoleCatalog::builtin();
         catalog
             .register(agent::AgentRole {
@@ -14881,8 +14914,18 @@ pub(super) mod tests {
                 ..Default::default()
             })
             .unwrap();
+        catalog
+            .register(agent::AgentRole {
+                name: "custom_ambiguous".into(),
+                description: "Role with ambiguous bare route model".into(),
+                fork_turns: Some(tools::ForkTurns::None),
+                default_model: Some("shared-model".into()),
+                ..Default::default()
+            })
+            .unwrap();
         *ctx.role_catalog.write().unwrap() = catalog;
 
+        // Missing fixed role model falls back to the parent route with an explicit fallback notice.
         let args = serde_json::json!({
             "task_name": "worker",
             "agent_type": "custom_unresolved",
@@ -14897,17 +14940,44 @@ pub(super) mod tests {
             .to_string(),
             truncated: false,
         };
-        let enriched = super::resolve_spawn_approval_target(&ctx, "call-1", &args)
-            .unwrap()
-            .enrich_projection(base);
+        let target = super::resolve_spawn_approval_target(&ctx, "call-1", &args).unwrap();
+        let notice = target.fallback_notice.as_deref().unwrap();
+        assert!(notice.contains("custom_unresolved"), "{notice}");
+        assert!(
+            notice.contains("missing-provider/missing-model"),
+            "{notice}"
+        );
+        assert!(notice.contains(&parent.model_id), "{notice}");
+        let enriched = target.enrich_projection(base);
         let parsed: serde_json::Value = serde_json::from_str(&enriched.text).unwrap();
         assert_eq!(parsed["effective_fork_turns"], "none");
-        assert_eq!(parsed["effective_target_provider"], "unresolved");
-        assert_eq!(
-            parsed["effective_target_model"],
-            "missing-provider/missing-model"
-        );
-        assert_eq!(parsed["cross_provider"], true);
+        assert_eq!(parsed["effective_target_provider"], "test");
+        assert_eq!(parsed["effective_target_model"], parent.model_id);
+        assert_eq!(parsed["cross_provider"], false);
+
+        // Ambiguous bare role model without parent-provider match still surfaces as unresolved.
+        let amb_args = serde_json::json!({
+            "task_name": "worker-amb",
+            "agent_type": "custom_ambiguous",
+            "message": "Inspect parser",
+        });
+        let amb_base = tools::ClassifierProjection {
+            text: serde_json::json!({
+                "task_name": "worker-amb",
+                "agent_type": "custom_ambiguous",
+                "message": "Inspect parser",
+            })
+            .to_string(),
+            truncated: false,
+        };
+        let amb_enriched = super::resolve_spawn_approval_target(&ctx, "call-2", &amb_args)
+            .unwrap()
+            .enrich_projection(amb_base);
+        let amb_parsed: serde_json::Value = serde_json::from_str(&amb_enriched.text).unwrap();
+        assert_eq!(amb_parsed["effective_fork_turns"], "none");
+        assert_eq!(amb_parsed["effective_target_provider"], "unresolved");
+        assert_eq!(amb_parsed["effective_target_model"], "shared-model");
+        assert_eq!(amb_parsed["cross_provider"], true);
     }
 
     struct CountingTrustSource {

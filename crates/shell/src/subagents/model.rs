@@ -16,6 +16,8 @@ pub(crate) struct SpawnModels {
 pub(crate) struct SpawnSelection<'a> {
     pub fork_turns: ForkTurns,
     pub model: Option<&'a str>,
+    pub fallback_model: Option<&'a str>,
+    pub caller_model_requested: bool,
 }
 
 pub(super) fn fixed_role_model(role: &AgentRole) -> Option<&str> {
@@ -119,6 +121,7 @@ impl SpawnModels {
     ) -> Result<SpawnSelection<'a>, SubagentError> {
         let role_model = role.default_model.as_deref().map(str::trim);
         let fixed = fixed_role_model(role).is_some();
+        let fallback_requested = self.requested.as_ref().and_then(|c| c.as_deref().ok());
         let requested = if fixed {
             None
         } else {
@@ -148,6 +151,8 @@ impl SpawnModels {
             return Ok(SpawnSelection {
                 fork_turns,
                 model: None,
+                fallback_model: None,
+                caller_model_requested: false,
             });
         }
         let caller_choice = match grade {
@@ -165,7 +170,7 @@ impl SpawnModels {
             }
         };
         // A pinned role is resolved by the route resolver. A caller-supplied grade
-        // only applies to roles without their own binding.
+        // applies to unpinned roles directly, and acts as fallback if a fixed role model is missing.
         let model = match role_model {
             _ if fixed => None,
             _ if requested.is_some() => requested,
@@ -173,6 +178,18 @@ impl SpawnModels {
             Some("@default") => None,
             _ => caller_choice,
         };
-        Ok(SpawnSelection { fork_turns, model })
+        let caller_model_requested =
+            grade.is_some() || requested.is_some() || (fixed && fallback_requested.is_some());
+        let fallback_model = if fixed {
+            fallback_requested.or(caller_choice)
+        } else {
+            None
+        };
+        Ok(SpawnSelection {
+            fork_turns,
+            model,
+            fallback_model,
+            caller_model_requested,
+        })
     }
 }
