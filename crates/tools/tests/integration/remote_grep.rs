@@ -198,8 +198,8 @@ async fn remote_content_search_matches_native_context_and_multiline() {
     write(root.path(), "ctx.rs", "aaa\nneedle\nbbb\nfoo\nbar\n");
     let (native, remote, _) = contexts(root.path());
     for input in [
-        serde_json::json!({"pattern":"needle", "path":"ctx.rs", "-C":1}),
-        serde_json::json!({"pattern":"needle", "path":"ctx.rs", "-B":1, "-A":2}),
+        serde_json::json!({"pattern":"needle", "path":"ctx.rs", "context":1}),
+        serde_json::json!({"pattern":"needle", "path":"ctx.rs", "context":2}),
         serde_json::json!({"pattern":"foo.bar", "path":"ctx.rs", "multiline":true}),
     ] {
         let expected = GrepTool.run(&native, args(input.clone())).await;
@@ -758,15 +758,55 @@ async fn remote_glob_whitelist_takes_precedence_over_type() {
 async fn head_limit_one_keeps_the_first_matching_line() {
     let root = tempfile::tempdir().unwrap();
     write(root.path(), "note.txt", "before\nneedle\nafter\n");
+    write(
+        root.path(),
+        "two.txt",
+        "b1\nneedle-one\na1\nmid\nb2\nneedle-two\na2\n",
+    );
     let (native, remote, _) = contexts(root.path());
     for input in [
         serde_json::json!({"pattern":"needle", "path":"note.txt", "head_limit":1}),
-        serde_json::json!({"pattern":"needle", "path":"note.txt", "head_limit":1, "-B":1}),
+        serde_json::json!({"pattern":"needle", "path":"note.txt", "head_limit":1, "context":1}),
     ] {
         let local = GrepTool.run(&native, args(input.clone())).await;
         let remote = GrepTool.run(&remote, args(input.clone())).await;
-        assert!(local.ok && remote.ok && local.prompt_text.contains("needle") && remote.prompt_text.contains("needle"),
-            "head_limit=1 must retain a matching line: input={input}, native={local:?}, remote={remote:?}");
+        assert!(
+            local.ok
+                && remote.ok
+                && local.prompt_text.contains("2:needle")
+                && remote.prompt_text.contains("2:needle"),
+            "head_limit=1 must retain a matching line: input={input}, native={local:?}, remote={remote:?}"
+        );
+        assert!(
+            !local.prompt_text.contains("Output capped")
+                && !remote.prompt_text.contains("Output capped"),
+            "single-match file must not falsely report capped: input={input}, native={local:?}, remote={remote:?}"
+        );
+        if input.get("context").is_some() {
+            for side in [&local, &remote] {
+                assert!(
+                    side.prompt_text.contains("1-before") && side.prompt_text.contains("3-after"),
+                    "head_limit=1 with context=1 must keep before and after context: {side:?}"
+                );
+            }
+        }
+    }
+
+    let two_input =
+        serde_json::json!({"pattern":"needle-", "path":"two.txt", "head_limit":1, "context":1});
+    let local_two = GrepTool.run(&native, args(two_input.clone())).await;
+    let remote_two = GrepTool.run(&remote, args(two_input)).await;
+    for side in [&local_two, &remote_two] {
+        assert!(side.ok, "{side:?}");
+        assert!(side.prompt_text.contains("1-b1"), "{side:?}");
+        assert!(side.prompt_text.contains("2:needle-one"), "{side:?}");
+        assert!(side.prompt_text.contains("3-a1"), "{side:?}");
+        assert!(!side.prompt_text.contains("needle-two"), "{side:?}");
+        assert!(
+            side.prompt_text
+                .contains("[Output capped at 1 match. Use head_limit=2"),
+            "{side:?}"
+        );
     }
 }
 

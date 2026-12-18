@@ -55,6 +55,7 @@ pub(crate) fn rg_available() -> bool {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GrepArgs {
     #[schemars(
         description = "The regular expression pattern to search for in file contents (rg --regexp)"
@@ -69,36 +70,12 @@ pub struct GrepArgs {
     )]
     pub glob: Option<String>,
     #[serde(
-        rename = "-B",
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
     )]
     #[schemars(
-        rename = "-B",
         with = "IntegerSchema",
-        description = "Number of lines to show before each match (rg -B)."
-    )]
-    pub before_context: Option<usize>,
-    #[serde(
-        rename = "-A",
-        default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
-    )]
-    #[schemars(
-        rename = "-A",
-        with = "IntegerSchema",
-        description = "Number of lines to show after each match (rg -A)."
-    )]
-    pub after_context: Option<usize>,
-    #[serde(
-        rename = "-C",
-        default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
-    )]
-    #[schemars(
-        rename = "-C",
-        with = "IntegerSchema",
-        description = "Number of lines to show before and after each match (rg -C)."
+        description = "Number of context lines to show before and after each match (rg -C). Defaults to 0."
     )]
     pub context: Option<usize>,
     #[serde(
@@ -118,7 +95,7 @@ pub struct GrepArgs {
     )]
     #[schemars(
         with = "IntegerSchema",
-        description = "Limit output to first N lines, equivalent to \"| head -N\". Defaults to 200 lines, max 2000."
+        description = "Limit output to first N matching lines (context lines do not count toward head_limit). Defaults to 200 matches, max 2000."
     )]
     pub head_limit: Option<usize>,
     #[serde(
@@ -139,13 +116,20 @@ fn effective_head_limit(args: &GrepArgs) -> usize {
         .min(CONTENT_LINE_LIMIT)
 }
 
-/// With one requested result, reserve a separate line for its filename.
-fn output_line_limit(head_limit: usize) -> usize {
-    if head_limit == 1 {
-        2
+fn rg_max_count_arg(max_matches: usize) -> usize {
+    if max_matches == 0 {
+        0
     } else {
-        head_limit
+        max_matches.saturating_add(1)
     }
+}
+
+fn max_grep_stdout_bytes(match_limit: usize, context: usize) -> usize {
+    let lines_per_match = context.saturating_mul(2).saturating_add(1).min(64);
+    match_limit
+        .saturating_mul(lines_per_match)
+        .saturating_mul(2048)
+        .clamp(16 * 1024, 4 * 1024 * 1024)
 }
 
 fn stop_for_capped_output(
@@ -354,7 +338,7 @@ enum LocalGrepStopKind {
 async fn stop_local_grep_and_readers(
     kind: LocalGrepStopKind,
     child_guard: &mut LocalGrepChildGuard<'_>,
-    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool, bool)>,
     stderr_task: tokio::task::JoinHandle<Vec<u8>>,
     reap_timeout: Duration,
     reaper: &BoundedGrepReaper<tokio::process::Child>,
@@ -401,13 +385,30 @@ impl Tool for GrepTool {
         "search grep ripgrep regex pattern text"
     }
 
+    fn format_args_error(&self, raw_args: &serde_json::Value, err: &serde_json::Error) -> String {
+        let msg = err.to_string();
+        if let Some(obj) = raw_args.as_object() {
+            let legacy: Vec<&str> = ["-B", "-A", "-C"]
+                .into_iter()
+                .filter(|key| obj.contains_key(*key))
+                .collect();
+            if !legacy.is_empty() {
+                let joined = legacy.join(", ");
+                return format!(
+                    "{msg}; legacy context option(s) {joined} were removed — use `context` instead"
+                );
+            }
+        }
+        msg
+    }
+
     fn description(&self) -> &'static str {
         "Search file contents with regular expressions (ripgrep).\n\n\
          - Full regex syntax, so escape literal special characters: `functionCall\\(`, or `interface\\{\\}` to find interface{} in Go.\n\
          - Pass pattern as a raw regex string — no surrounding quotes.\n\
          - Respects .gitignore unless you pass a broad glob parameter such as glob: \"*\".\n\
          - Only filter by 'type' or 'glob' when you are sure of the file type; import paths may not match source file types (.js vs .ts).\n\
-         - Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report \"at least\" counts."
+         - Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Output is capped at head_limit matching lines (default 200, max 2000; context lines are preserved); lines over 1000 characters are truncated."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -540,6 +541,7 @@ async fn run_local_grep_with_program(
     }
 
     let head_limit = effective_head_limit(args);
+    let context = args.context.unwrap_or(0);
     if meta.is_dir() {
         let anchor = ctx.anchored_open_root(root).or_else(|| {
             ctx.workspace.as_ref().and_then(|ws| {
@@ -610,7 +612,7 @@ async fn run_local_grep_with_program(
         .arg("--max-filesize")
         .arg("5M")
         .arg("-m")
-        .arg(head_limit.to_string());
+        .arg(rg_max_count_arg(head_limit).to_string());
     if args.case_insensitive {
         cmd.arg("--ignore-case");
     }
@@ -630,16 +632,8 @@ async fn run_local_grep_with_program(
     if args.multiline {
         cmd.arg("-U").arg("--multiline-dotall");
     }
-    if head_limit != 1 {
-        if let Some(c) = args.context.filter(|c| *c > 0) {
-            cmd.arg("-C").arg(c.to_string());
-        }
-        if let Some(b) = args.before_context.filter(|b| *b > 0) {
-            cmd.arg("-B").arg(b.to_string());
-        }
-        if let Some(a) = args.after_context.filter(|a| *a > 0) {
-            cmd.arg("-A").arg(a.to_string());
-        }
+    if context > 0 {
+        cmd.arg("-C").arg(context.to_string());
     }
     cmd.arg("-e").arg(&args.pattern);
     cmd.arg("--");
@@ -671,18 +665,18 @@ async fn run_local_grep_with_program(
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let mut child_guard = LocalGrepChildGuard::new(child, reaper);
-    let max_stdout_bytes = head_limit.saturating_mul(2048).max(4096);
+    let max_stdout_bytes = max_grep_stdout_bytes(head_limit, context);
     let (capped_tx, mut capped_rx) = tokio::sync::oneshot::channel::<()>();
     let stdout_task = tokio::spawn(async move {
-        let (buf, capped) = if let Some(mut pipe) = stdout_pipe.take() {
-            read_capped(&mut pipe, max_stdout_bytes, output_line_limit(head_limit)).await
+        let (buf, match_capped, byte_capped) = if let Some(mut pipe) = stdout_pipe.take() {
+            read_capped_matches(&mut pipe, max_stdout_bytes, head_limit, context).await
         } else {
-            (Vec::new(), false)
+            (Vec::new(), false, false)
         };
-        if capped {
+        if match_capped || byte_capped {
             let _ = capped_tx.send(());
         }
-        (buf, capped)
+        (buf, match_capped, byte_capped)
     });
     let stderr_task = tokio::spawn(async move {
         if let Some(mut pipe) = stderr_pipe.take() {
@@ -752,7 +746,7 @@ async fn run_local_grep_with_program(
             );
         }
     };
-    let ((stdout, read_capped), stderr) =
+    let ((stdout, match_capped, byte_capped), stderr) =
         match finish_grep_readers(stdout_task, stderr_task, &ctx.cancel, deadline.as_mut()).await {
             Ok(output) => output,
             Err(GrepReaderStop::Cancelled) => {
@@ -760,6 +754,7 @@ async fn run_local_grep_with_program(
             }
             Err(GrepReaderStop::TimedOut) => return grep_timeout_result(),
         };
+    let read_capped = match_capped || byte_capped;
     let mut stdout = String::from_utf8_lossy(&stdout).into_owned();
     if let Some(label) = stdin_label.as_deref() {
         stdout = relabel_stdin(&stdout, label);
@@ -801,11 +796,8 @@ async fn run_local_grep_with_program(
         );
     }
 
-    let (prompt_text, match_count, truncated) = format_content_output(
-        &stdout,
-        output_line_limit(head_limit),
-        read_capped || head_limit == 1,
-    );
+    let (prompt_text, match_count, truncated) =
+        format_content_output(&stdout, head_limit, context, match_capped, byte_capped);
     let summary = if truncated {
         format!("{match_count} matches (truncated)")
     } else {
@@ -822,7 +814,8 @@ async fn run_local_grep_with_program(
             scope: clamp_display_text(scope, MAX_DISPLAY_BYTES),
             groups: parse_search_groups(
                 &stdout,
-                output_line_limit(head_limit),
+                head_limit,
+                context,
                 &args.pattern,
                 args.case_insensitive,
                 args.multiline,
@@ -914,8 +907,9 @@ async fn remote_rg_file(
     ctx: &ToolContext,
     args: &GrepArgs,
     contents: &str,
+    max_matches: usize,
     deadline: tokio::time::Instant,
-) -> Result<Option<(String, bool)>, RemoteGrepError> {
+) -> Result<Option<(String, bool, bool)>, RemoteGrepError> {
     use tokio::io::AsyncWriteExt;
 
     if ctx.cancel.is_cancelled() {
@@ -924,7 +918,7 @@ async fn remote_rg_file(
     if tokio::time::Instant::now() >= deadline {
         return Err(RemoteGrepError::Timeout);
     }
-    let head_limit = effective_head_limit(args);
+    let context = args.context.unwrap_or(0);
     let mut cmd = Command::new(rg_path());
     cmd.arg("--heading")
         .arg("--with-filename")
@@ -936,7 +930,7 @@ async fn remote_rg_file(
         .arg("--max-filesize")
         .arg("5M")
         .arg("-m")
-        .arg(head_limit.to_string());
+        .arg(rg_max_count_arg(max_matches).to_string());
     if args.case_insensitive {
         cmd.arg("--ignore-case");
     }
@@ -949,16 +943,8 @@ async fn remote_rg_file(
     if args.multiline {
         cmd.arg("-U").arg("--multiline-dotall");
     }
-    if head_limit != 1 {
-        if let Some(context) = args.context.filter(|context| *context > 0) {
-            cmd.arg("-C").arg(context.to_string());
-        }
-        if let Some(before) = args.before_context.filter(|before| *before > 0) {
-            cmd.arg("-B").arg(before.to_string());
-        }
-        if let Some(after) = args.after_context.filter(|after| *after > 0) {
-            cmd.arg("-A").arg(after.to_string());
-        }
+    if context > 0 {
+        cmd.arg("-C").arg(context.to_string());
     }
     cmd.arg("-e")
         .arg(&args.pattern)
@@ -978,7 +964,7 @@ async fn remote_rg_file(
     let mut stdin = child.stdin.take().expect("piped rg stdin");
     let mut stdout = child.stdout.take().expect("piped rg stdout");
     let mut stderr = child.stderr.take().expect("piped rg stderr");
-    let max_stdout_bytes = head_limit.saturating_mul(2048).max(4096);
+    let max_stdout_bytes = max_grep_stdout_bytes(max_matches, context);
     let mut io = Box::pin(async move {
         let write = async {
             let result = stdin.write_all(contents.as_bytes()).await;
@@ -987,7 +973,7 @@ async fn remote_rg_file(
         };
         let output = async {
             let result =
-                read_capped(&mut stdout, max_stdout_bytes, output_line_limit(head_limit)).await;
+                read_capped_matches(&mut stdout, max_stdout_bytes, max_matches, context).await;
             drop(stdout);
             result
         };
@@ -998,7 +984,7 @@ async fn remote_rg_file(
         };
         tokio::join!(write, output, errors)
     });
-    let (written, (output, capped), (errors, _)) = tokio::select! {
+    let (written, (output, match_capped, byte_capped), (errors, _)) = tokio::select! {
         biased;
         _ = ctx.cancel.cancelled() => {
             drop(io);
@@ -1033,6 +1019,7 @@ async fn remote_rg_file(
         }
         result = child.wait() => result.map_err(|error| RemoteGrepError::failure(error.to_string()))?,
     };
+    let capped = match_capped || byte_capped;
     let code = status.code().unwrap_or(-1);
     if let Err(error) = written {
         // rg may stop reading stdin after reaching -m or when it detects binary data.
@@ -1055,7 +1042,8 @@ async fn remote_rg_file(
     }
     Ok(Some((
         String::from_utf8_lossy(&output).into_owned(),
-        capped,
+        match_capped,
+        byte_capped,
     )))
 }
 
@@ -1286,6 +1274,7 @@ async fn remote_grep(
         None
     };
     let head_limit = effective_head_limit(args);
+    let context = args.context.unwrap_or(0);
     let mut overrides = OverrideBuilder::new(&ctx.cwd);
     if let Some(glob) = args.glob.as_deref().filter(|glob| !glob.is_empty()) {
         overrides
@@ -1305,7 +1294,7 @@ async fn remote_grep(
         .map_err(|error| RemoteGrepError::failure(error.to_string()))?;
     // The real rg validates regex syntax even when the remote directory is empty.
     // With -m 0, rg deliberately does not compile the pattern.
-    let _ = remote_rg_file(ctx, args, "", deadline).await?;
+    let _ = remote_rg_file(ctx, args, "", head_limit, deadline).await?;
     if head_limit == 0 {
         match remote_read(ctx, &root, deadline).await {
             Ok(TextSnapshot::Present { .. }) => {}
@@ -1400,8 +1389,10 @@ async fn remote_grep(
     }
     let mut seen = HashSet::from([root.clone()]);
     let mut output = String::new();
-    let mut truncated = false;
-    let max_output_bytes = head_limit.saturating_mul(2048).max(4096);
+    let mut total_matches = 0usize;
+    let mut match_truncated = false;
+    let mut byte_truncated = false;
+    let max_output_bytes = max_grep_stdout_bytes(head_limit, context);
 
     while let Some(work) = pending.pop() {
         match work {
@@ -1522,10 +1513,25 @@ async fn remote_grep(
                 {
                     continue;
                 }
-                let Some((found, capped)) = remote_rg_file(ctx, args, &text, deadline).await?
+                if total_matches >= head_limit {
+                    let Some((found, file_match_capped, file_byte_capped)) =
+                        remote_rg_file(ctx, args, &text, 1, deadline).await?
+                    else {
+                        continue;
+                    };
+                    if file_match_capped || file_byte_capped || found.lines().any(is_match_line) {
+                        match_truncated = true;
+                        break;
+                    }
+                    continue;
+                }
+                let remaining_matches = head_limit - total_matches;
+                let Some((found, file_match_capped, file_byte_capped)) =
+                    remote_rg_file(ctx, args, &text, remaining_matches, deadline).await?
                 else {
                     continue;
                 };
+                let file_matches = found.lines().filter(|line| is_match_line(line)).count();
                 let label = if explicit_root {
                     crate::paths::format_session_display_path_lexical(
                         &ctx.cwd,
@@ -1551,18 +1557,17 @@ async fn remote_grep(
                     output.push_str("\n\n");
                 }
                 output.push_str(&found);
-                if capped
-                    || output.lines().count() > output_line_limit(head_limit)
-                    || output.len() > max_output_bytes
-                {
+                total_matches = total_matches.saturating_add(file_matches);
+                if file_match_capped || total_matches > head_limit {
+                    match_truncated = true;
+                    break;
+                }
+                if file_byte_capped || output.len() > max_output_bytes {
                     if output.len() > max_output_bytes {
-                        let mut end = max_output_bytes;
-                        while !output.is_char_boundary(end) {
-                            end -= 1;
-                        }
+                        let end = crate::paths::floor_char_boundary(&output, max_output_bytes);
                         output.truncate(end);
                     }
-                    truncated = true;
+                    byte_truncated = true;
                     break;
                 }
             }
@@ -1573,8 +1578,10 @@ async fn remote_grep(
     }
     let (prompt_text, match_count, truncated) = format_content_output(
         &output,
-        output_line_limit(head_limit),
-        truncated || head_limit == 1,
+        head_limit,
+        context,
+        match_truncated,
+        byte_truncated,
     );
     let summary = if truncated {
         format!("{match_count} matches (truncated)")
@@ -1595,7 +1602,8 @@ async fn remote_grep(
                 scope: clamp_display_text(scope, MAX_DISPLAY_BYTES),
                 groups: parse_search_groups(
                     &output,
-                    output_line_limit(head_limit),
+                    head_limit,
+                    context,
                     &args.pattern,
                     args.case_insensitive,
                     args.multiline,
@@ -1617,6 +1625,97 @@ fn open_search_file(ctx: &ToolContext, path: &Path) -> std::io::Result<std::fs::
     match crate::anchored::open_leaf_nofollow(path) {
         Err(err) if err.kind() == ErrorKind::Unsupported => std::fs::File::open(path),
         other => other,
+    }
+}
+
+async fn read_capped_matches<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    match_limit: usize,
+    context: usize,
+) -> (Vec<u8>, bool, bool) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut scan_pos = 0usize;
+    let mut kept_end_pos = 0usize;
+    let mut matches_seen = 0usize;
+    let mut trailing_end_line: Option<usize> = None;
+    let mut trailing_closed = false;
+    let mut saw_extra_match = false;
+    loop {
+        let n = match reader.read(&mut tmp).await {
+            Ok(0) | Err(_) => {
+                if trailing_closed {
+                    buf.truncate(kept_end_pos);
+                }
+                return (buf, saw_extra_match, false);
+            }
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        while let Some(rel_nl) = buf[scan_pos..].iter().position(|&b| b == b'\n') {
+            let line_end = scan_pos + rel_nl;
+            let raw_line = String::from_utf8_lossy(&buf[scan_pos..line_end]);
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line.as_ref());
+            if matches_seen < match_limit {
+                kept_end_pos = line_end + 1;
+                if let Some((line_no, ':', _)) = numbered_line_info(line) {
+                    matches_seen += 1;
+                    if matches_seen == match_limit {
+                        trailing_end_line = Some(line_no.saturating_add(context));
+                    }
+                }
+            } else if trailing_closed {
+                if let Some((_, ':', _)) = numbered_line_info(line) {
+                    buf.truncate(kept_end_pos);
+                    return (buf, true, false);
+                }
+            } else if line.is_empty() || line == "--" {
+                trailing_end_line = None;
+                trailing_closed = true;
+            } else if let Some((line_no, sep, _)) = numbered_line_info(line) {
+                if sep == ':' {
+                    if let Some(end) = trailing_end_line {
+                        if line_no < end {
+                            saw_extra_match = true;
+                            kept_end_pos = line_end + 1;
+                        } else {
+                            if line_no == end {
+                                kept_end_pos = line_end + 1;
+                            }
+                            buf.truncate(kept_end_pos);
+                            return (buf, true, false);
+                        }
+                    } else {
+                        buf.truncate(kept_end_pos);
+                        return (buf, true, false);
+                    }
+                } else if trailing_end_line.is_some_and(|end| line_no <= end) {
+                    kept_end_pos = line_end + 1;
+                } else {
+                    trailing_end_line = None;
+                    trailing_closed = true;
+                }
+            } else {
+                trailing_end_line = None;
+                trailing_closed = true;
+            }
+            scan_pos = line_end + 1;
+        }
+        if buf.len() >= max_bytes {
+            if trailing_closed {
+                buf.truncate(kept_end_pos);
+                return (buf, saw_extra_match, false);
+            }
+            let mut end = max_bytes.min(buf.len());
+            if end < buf.len() {
+                while end > 0 && (buf[end] & 0b1100_0000) == 0b1000_0000 {
+                    end -= 1;
+                }
+            }
+            buf.truncate(end);
+            return (buf, saw_extra_match, true);
+        }
     }
 }
 
@@ -1737,67 +1836,170 @@ fn push_unique(globs: &mut Vec<String>, glob: String) {
     }
 }
 
+fn numbered_line_info(line: &str) -> Option<(usize, char, usize)> {
+    let bytes = line.as_bytes();
+    let leading_ws = bytes.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let digits_end = leading_ws
+        + bytes[leading_ws..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+    if digits_end == leading_ws {
+        return None;
+    }
+    let sep = match bytes.get(digits_end).copied() {
+        Some(b':') => ':',
+        Some(b'-') => '-',
+        _ => return None,
+    };
+    let line_no = line[leading_ws..digits_end].parse::<usize>().ok()?;
+    Some((line_no, sep, digits_end))
+}
+
 fn is_match_line(line: &str) -> bool {
     numbered_separator(line) == Some(':')
 }
 
 fn numbered_separator(line: &str) -> Option<char> {
-    let trimmed = line.trim_start();
-    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 {
-        return None;
-    }
-    match trimmed.as_bytes().get(digits).copied() {
-        Some(b':') => Some(':'),
-        Some(b'-') => Some('-'),
-        _ => None,
-    }
+    numbered_line_info(line).map(|(_, sep, _)| sep)
 }
 
-fn trim_line(line: &str) -> String {
+fn trim_line(line: &str) -> (String, bool) {
     if line.chars().count() > MAX_CHARS_PER_LINE {
         let mut trimmed: String = line.chars().take(MAX_CHARS_PER_LINE).collect();
         trimmed.push('…');
-        trimmed
+        (trimmed, true)
     } else {
-        line.to_string()
+        let rg_omitted = line.ends_with(" omitted end of long line]")
+            || (line.contains(" [... ") && line.ends_with(" more matches]"))
+            || line.starts_with("[Omitted long ");
+        (line.to_string(), rg_omitted)
     }
 }
 
 fn format_content_output(
     stdout: &str,
-    head_limit: usize,
-    force_truncated: bool,
+    effective_head_limit: usize,
+    context: usize,
+    force_match_truncated: bool,
+    byte_capped: bool,
 ) -> (String, usize, bool) {
-    let (lines, truncated) = content_lines(stdout, head_limit, force_truncated);
+    let (lines, content_match_truncated, lines_truncated) =
+        content_lines(stdout, effective_head_limit, context);
     if lines.iter().all(|line| line.is_empty()) {
         return ("No matches found".into(), 0, false);
     }
     let match_count = lines.iter().filter(|line| is_match_line(line)).count();
+    let match_truncated = content_match_truncated || force_match_truncated;
+    let truncated = match_truncated || byte_capped;
     let at_least = if truncated { "at least " } else { "" };
     let mut out = vec![format!("Found {at_least}{match_count} matching lines")];
     out.extend(lines);
+    let mut notices = Vec::new();
+    if match_truncated {
+        let unit = if effective_head_limit == 1 {
+            "match"
+        } else {
+            "matches"
+        };
+        if effective_head_limit < CONTENT_LINE_LIMIT {
+            let next = if effective_head_limit == 0 {
+                CONTENT_LINE_DEFAULT
+            } else {
+                effective_head_limit
+                    .saturating_mul(2)
+                    .min(CONTENT_LINE_LIMIT)
+            };
+            notices.push(format!(
+                "Output capped at {effective_head_limit} {unit}. Use head_limit={next} (max {CONTENT_LINE_LIMIT}) for more, or narrow pattern, path, or glob"
+            ));
+        } else {
+            notices.push(format!(
+                "Output capped at {CONTENT_LINE_LIMIT} matches. Narrow pattern, path, or glob"
+            ));
+        }
+    } else if byte_capped {
+        notices.push(
+            "Output truncated at byte limit; reduce context or narrow pattern, path, or glob"
+                .to_string(),
+        );
+    }
+    if lines_truncated {
+        notices.push(format!(
+            "Some lines exceeded {MAX_CHARS_PER_LINE} chars and were truncated; use read_file to inspect full lines"
+        ));
+    }
+    if !notices.is_empty() {
+        out.push(String::new());
+        out.push(format!("[{}.]", notices.join(". ")));
+    }
     (out.join("\n"), match_count, truncated)
 }
 
-fn content_lines(stdout: &str, head_limit: usize, force_truncated: bool) -> (Vec<String>, bool) {
-    let mut lines: Vec<String> = stdout.lines().map(trim_line).collect();
-    let mut truncated = force_truncated;
-    if lines.len() > head_limit {
-        truncated = true;
-        lines.truncate(head_limit);
+fn content_lines(stdout: &str, match_limit: usize, context: usize) -> (Vec<String>, bool, bool) {
+    if match_limit == 0 {
+        return (Vec::new(), false, false);
     }
-    (lines, truncated)
+    let mut kept: Vec<(String, bool)> = Vec::new();
+    let mut matches_seen = 0usize;
+    let mut trailing_end_line: Option<usize> = None;
+    let mut match_limit_hit = false;
+
+    for raw_line in stdout.lines() {
+        if matches_seen < match_limit {
+            kept.push(trim_line(raw_line));
+            if let Some((line_no, ':', _)) = numbered_line_info(raw_line) {
+                matches_seen += 1;
+                if matches_seen == match_limit {
+                    trailing_end_line = Some(line_no.saturating_add(context));
+                }
+            }
+            continue;
+        }
+        if raw_line.is_empty() || raw_line == "--" {
+            trailing_end_line = None;
+            continue;
+        }
+        match numbered_line_info(raw_line) {
+            Some((line_no, ':', sep_idx)) => {
+                match_limit_hit = true;
+                if trailing_end_line.is_some_and(|end| line_no <= end) {
+                    let mut converted = String::with_capacity(raw_line.len());
+                    converted.push_str(&raw_line[..sep_idx]);
+                    converted.push('-');
+                    converted.push_str(&raw_line[sep_idx + 1..]);
+                    kept.push(trim_line(&converted));
+                } else {
+                    break;
+                }
+            }
+            Some((line_no, '-', _)) => {
+                if trailing_end_line.is_some_and(|end| line_no <= end) {
+                    kept.push(trim_line(raw_line));
+                } else {
+                    trailing_end_line = None;
+                }
+            }
+            _ => {
+                trailing_end_line = None;
+            }
+        }
+    }
+
+    let lines_truncated = kept.iter().any(|(_, was_truncated)| *was_truncated);
+    let lines = kept.into_iter().map(|(line, _)| line).collect();
+    (lines, match_limit_hit, lines_truncated)
 }
 
 fn parse_search_groups(
     stdout: &str,
     head_limit: usize,
+    context: usize,
     pattern: &str,
     case_insensitive: bool,
     multiline: bool,
 ) -> Vec<SearchGroup> {
-    let (lines, _) = content_lines(stdout, head_limit, false);
+    let (lines, _, _) = content_lines(stdout, head_limit, context);
     let mut groups = Vec::new();
     let mut current: Option<SearchGroup> = None;
     let mut expect_heading = true;
@@ -1928,11 +2130,11 @@ fn grep_timeout_result() -> ToolRunResult {
 }
 
 async fn finish_grep_readers<D: std::future::Future<Output = ()> + Send>(
-    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool, bool)>,
     stderr_task: tokio::task::JoinHandle<Vec<u8>>,
     cancel: &tokio_util::sync::CancellationToken,
     mut deadline: std::pin::Pin<&mut D>,
-) -> Result<((Vec<u8>, bool), Vec<u8>), GrepReaderStop> {
+) -> Result<((Vec<u8>, bool, bool), Vec<u8>), GrepReaderStop> {
     let stdout_abort = stdout_task.abort_handle();
     let stderr_abort = stderr_task.abort_handle();
     let readers = async {
@@ -2090,7 +2292,7 @@ mod tests {
             let (out_done, out_observed) = tokio::sync::oneshot::channel();
             let (err_done, err_observed) = tokio::sync::oneshot::channel();
             let out = tokio::spawn(async move {
-                let result = read_capped(&mut out_reader, 16, usize::MAX).await;
+                let result = read_capped_matches(&mut out_reader, 16, usize::MAX, 0).await;
                 let _ = out_done.send(());
                 result
             });
@@ -2119,7 +2321,7 @@ mod tests {
             }
             assert_eq!(
                 result.await.unwrap(),
-                ((b"out".to_vec(), false), b"err".to_vec())
+                ((b"out".to_vec(), false, false), b"err".to_vec())
             );
         }
     }
@@ -2204,6 +2406,7 @@ mod tests {
         let groups = parse_search_groups(
             "2026-09-03-note.md\n2-before\n3:needle\nplain.rs\n1:needle\n",
             200,
+            0,
             "needle",
             false,
             false,
@@ -2229,7 +2432,7 @@ mod tests {
 
     #[test]
     fn parse_search_groups_keeps_extensionless_digit_prefixed_heading_as_path() {
-        let groups = parse_search_groups("123-README\n1:needle\n", 200, "needle", false, false);
+        let groups = parse_search_groups("123-README\n1:needle\n", 200, 0, "needle", false, false);
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].path, "123-README");
@@ -2242,14 +2445,13 @@ mod tests {
     fn grep_schema_includes_ripgrep_flags() {
         let schema = crate::generate_schema::<GrepArgs>();
         assert!(schema.get("$schema").is_some(), "{schema}");
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
         let props = schema["properties"].as_object().expect("properties");
         for key in [
             "pattern",
             "path",
             "glob",
-            "-B",
-            "-A",
-            "-C",
+            "context",
             "-i",
             "type",
             "head_limit",
@@ -2257,8 +2459,13 @@ mod tests {
         ] {
             assert!(props.contains_key(key), "missing {key} in {schema}");
         }
-        assert!(!props.contains_key("output_mode"));
-        for key in ["-B", "-A", "-C", "head_limit"] {
+        for removed in ["output_mode", "-B", "-A", "-C"] {
+            assert!(
+                !props.contains_key(removed),
+                "unexpected {removed} in {schema}"
+            );
+        }
+        for key in ["context", "head_limit"] {
             let field = &props[key];
             assert_eq!(field["type"], "integer", "{key}: {schema}");
             assert!(field.get("format").is_none(), "{key} format: {schema}");
@@ -2279,19 +2486,276 @@ mod tests {
     }
 
     #[test]
-    fn grep_args_accept_string_integers() {
+    fn grep_args_accept_string_integers_and_reject_removed_or_unknown_fields() {
         let args: GrepArgs = serde_json::from_value(serde_json::json!({
             "pattern": "x",
-            "-B": "3",
-            "-A": "2",
-            "-C": "1",
+            "context": "2",
             "head_limit": "10"
         }))
         .unwrap();
-        assert_eq!(args.before_context, Some(3));
-        assert_eq!(args.after_context, Some(2));
-        assert_eq!(args.context, Some(1));
+        assert_eq!(args.context, Some(2));
         assert_eq!(args.head_limit, Some(10));
+
+        for legacy in ["-B", "-A", "-C", "extra"] {
+            assert!(
+                serde_json::from_value::<GrepArgs>(serde_json::json!({
+                    "pattern": "x",
+                    legacy: 1
+                }))
+                .is_err(),
+                "{legacy} must be rejected by deny_unknown_fields"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_dispatch_error_explains_removed_context_options() {
+        use crate::dispatch::{ErasedTool, ToolAdapter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let adapter = ToolAdapter(GrepTool);
+
+        for legacy in ["-B", "-A", "-C"] {
+            let res = adapter
+                .call(
+                    ctx.clone(),
+                    serde_json::json!({
+                        "pattern": "x",
+                        legacy: 2
+                    }),
+                )
+                .await;
+            assert!(!res.ok);
+            assert_eq!(res.summary, "invalid arguments");
+            assert!(
+                res.prompt_text.contains("unknown field"),
+                "{legacy}: {}",
+                res.prompt_text
+            );
+            assert!(
+                res.prompt_text.contains(legacy),
+                "{legacy}: {}",
+                res.prompt_text
+            );
+            assert!(
+                res.prompt_text.contains("use `context` instead"),
+                "{legacy}: {}",
+                res.prompt_text
+            );
+        }
+
+        let combined = adapter
+            .call(
+                ctx.clone(),
+                serde_json::json!({
+                    "pattern": "x",
+                    "-B": 1,
+                    "-A": 2
+                }),
+            )
+            .await;
+        assert!(!combined.ok);
+        assert!(combined.prompt_text.contains("use `context` instead"));
+
+        let extra = adapter
+            .call(
+                ctx,
+                serde_json::json!({
+                    "pattern": "x",
+                    "extra": 1
+                }),
+            )
+            .await;
+        assert!(!extra.ok);
+        assert!(
+            extra.prompt_text.contains("unknown field"),
+            "{}",
+            extra.prompt_text
+        );
+        assert!(
+            !extra.prompt_text.contains("legacy context option"),
+            "{}",
+            extra.prompt_text
+        );
+    }
+
+    #[test]
+    fn grep_description_and_truncation_notices_stay_consistent() {
+        let desc = GrepTool.description();
+        assert!(desc.contains("default 200, max 2000"), "{desc}");
+        assert!(desc.contains("matching lines"), "{desc}");
+        assert!(desc.contains("1000 characters"), "{desc}");
+
+        let (capped_one, count_one, trunc_one) =
+            format_content_output("a.rs\n1-ctx\n2:one\n3-ctx\n", 1, 1, true, false);
+        assert!(trunc_one);
+        assert_eq!(count_one, 1);
+        assert!(capped_one.contains("1-ctx") && capped_one.contains("3-ctx"));
+        assert!(
+            capped_one.contains(
+                "[Output capped at 1 match. Use head_limit=2 (max 2000) for more, or narrow pattern, path, or glob.]"
+            ),
+            "{capped_one}"
+        );
+
+        let (capped_low, count_low, trunc_low) =
+            format_content_output("a.rs\n1:one\n2:two\n", 200, 0, true, false);
+        assert!(trunc_low);
+        assert_eq!(count_low, 2);
+        assert!(
+            capped_low.contains(
+                "[Output capped at 200 matches. Use head_limit=400 (max 2000) for more, or narrow pattern, path, or glob.]"
+            ),
+            "{capped_low}"
+        );
+
+        let (capped_max, _, trunc_max) =
+            format_content_output("a.rs\n1:one\n", CONTENT_LINE_LIMIT, 0, true, false);
+        assert!(trunc_max);
+        assert!(
+            capped_max.contains("[Output capped at 2000 matches. Narrow pattern, path, or glob.]"),
+            "{capped_max}"
+        );
+
+        let long_line = format!("a.rs\n1:{}\n", "x".repeat(MAX_CHARS_PER_LINE + 50));
+        let (long_out, _, long_cap_trunc) = format_content_output(&long_line, 200, 0, false, false);
+        assert!(!long_cap_trunc);
+        assert!(
+            long_out.contains(
+                "[Some lines exceeded 1000 chars and were truncated; use read_file to inspect full lines.]"
+            ),
+            "{long_out}"
+        );
+    }
+
+    #[test]
+    fn head_limit_counts_matches_and_preserves_context() {
+        let single_match = "a.rs\n8-b2\n9-b1\n10:hit1\n11-a1\n12-a2\n";
+        let (out_single, count_single, trunc_single) =
+            format_content_output(single_match, 1, 2, false, false);
+        assert!(!trunc_single, "{out_single}");
+        assert_eq!(count_single, 1);
+        assert!(
+            out_single.contains("8-b2")
+                && out_single.contains("9-b1")
+                && out_single.contains("10:hit1")
+                && out_single.contains("11-a1")
+                && out_single.contains("12-a2"),
+            "{out_single}"
+        );
+
+        let separated_two =
+            "a.rs\n8-b2\n9-b1\n10:hit1\n11-a1\n12-a2\n--\n20-b2\n21-b1\n22:hit2\n23-a1\n";
+        let (out_sep, count_sep, trunc_sep) =
+            format_content_output(separated_two, 1, 2, false, false);
+        assert!(trunc_sep, "{out_sep}");
+        assert_eq!(count_sep, 1);
+        assert!(
+            out_sep.contains("10:hit1")
+                && out_sep.contains("11-a1")
+                && out_sep.contains("12-a2")
+                && !out_sep.contains("20-b2")
+                && !out_sep.contains("22:hit2"),
+            "{out_sep}"
+        );
+
+        let adjacent_two = "a.rs\n8-b2\n9-b1\n10:hit1\n11:hit2\n12-a2\n13-a3\n";
+        let (out_adj, count_adj, trunc_adj) =
+            format_content_output(adjacent_two, 1, 2, false, false);
+        assert!(trunc_adj, "{out_adj}");
+        assert_eq!(count_adj, 1);
+        assert!(
+            out_adj.contains("10:hit1")
+                && out_adj.contains("11-hit2")
+                && out_adj.contains("12-a2")
+                && !out_adj.contains("13-a3"),
+            "{out_adj}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_grep_head_limit_with_context_preserves_matches_and_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = (1..=30)
+            .map(|i| {
+                if i == 8 || i == 22 {
+                    format!("needle-{i}")
+                } else {
+                    format!("ctx-{i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("sample.txt"), content).unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+
+        let one = GrepTool
+            .run(
+                &ctx,
+                GrepArgs {
+                    pattern: "needle-".into(),
+                    path: Some("sample.txt".into()),
+                    head_limit: Some(1),
+                    context: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if !one.ok && one.prompt_text.contains("rg not found") {
+            return;
+        }
+        assert!(one.ok, "{}", one.prompt_text);
+        assert!(one.prompt_text.contains("6-ctx-6"), "{}", one.prompt_text);
+        assert!(one.prompt_text.contains("7-ctx-7"), "{}", one.prompt_text);
+        assert!(
+            one.prompt_text.contains("8:needle-8"),
+            "{}",
+            one.prompt_text
+        );
+        assert!(one.prompt_text.contains("9-ctx-9"), "{}", one.prompt_text);
+        assert!(one.prompt_text.contains("10-ctx-10"), "{}", one.prompt_text);
+        assert!(
+            !one.prompt_text.contains("22:needle-22"),
+            "{}",
+            one.prompt_text
+        );
+        assert!(
+            one.prompt_text
+                .contains("[Output capped at 1 match. Use head_limit=2"),
+            "{}",
+            one.prompt_text
+        );
+
+        let two = GrepTool
+            .run(
+                &ctx,
+                GrepArgs {
+                    pattern: "needle-".into(),
+                    path: Some("sample.txt".into()),
+                    head_limit: Some(2),
+                    context: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(two.ok, "{}", two.prompt_text);
+        assert!(
+            two.prompt_text.contains("Found 2 matching lines"),
+            "{}",
+            two.prompt_text
+        );
+        assert!(
+            two.prompt_text.contains("8:needle-8"),
+            "{}",
+            two.prompt_text
+        );
+        assert!(
+            two.prompt_text.contains("22:needle-22"),
+            "{}",
+            two.prompt_text
+        );
+        assert!(two.prompt_text.contains("27-ctx-27"), "{}", two.prompt_text);
     }
 
     #[tokio::test]
@@ -2356,6 +2820,7 @@ mod tests {
                 &ctx,
                 ListDirArgs {
                     file_path: ".".into(),
+                    limit: None,
                 },
             )
             .await;

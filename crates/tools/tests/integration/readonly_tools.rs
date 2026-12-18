@@ -78,7 +78,15 @@ async fn read_file_offset_and_limit_use_original_line_numbers() {
         .await;
     assert!(out.ok);
     let lines: Vec<&str> = out.prompt_text.lines().collect();
-    assert_eq!(lines, ["5|line-5", "6|line-6", "7|line-7"]);
+    assert_eq!(
+        lines,
+        [
+            "5|line-5",
+            "6|line-6",
+            "7|line-7",
+            "[13 more lines in file. Use offset=8 to continue.]"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -154,9 +162,13 @@ async fn read_file_defaults_to_1000_lines() {
         .await;
     assert!(out.ok);
     let lines: Vec<&str> = out.prompt_text.lines().collect();
-    assert_eq!(lines.len(), 1000);
+    assert_eq!(lines.len(), 1001);
     assert_eq!(lines[0], "1|line-1");
     assert_eq!(lines[999], "1000|line-1000");
+    assert_eq!(
+        lines[1000],
+        "[Showing lines 1-1000 of 1200. Use offset=1001 to continue.]"
+    );
 }
 
 #[tokio::test]
@@ -179,6 +191,7 @@ async fn list_dir_skips_gitignore_and_does_not_expand_git() {
             &ctx_at(&dir),
             ListDirArgs {
                 file_path: ".".into(),
+                limit: None,
             },
         )
         .await;
@@ -208,6 +221,7 @@ async fn list_dir_result_summary_hides_workspace_prefix() {
             &ctx_at(&dir),
             ListDirArgs {
                 file_path: src.to_string_lossy().into_owned(),
+                limit: None,
             },
         )
         .await;
@@ -233,6 +247,7 @@ async fn list_dir_truncates_when_output_exceeds_budget() {
             &ctx_at(&dir),
             ListDirArgs {
                 file_path: ".".into(),
+                limit: None,
             },
         )
         .await;
@@ -258,6 +273,7 @@ async fn list_dir_does_not_follow_symlink_directories() {
             &ctx_at(&dir),
             ListDirArgs {
                 file_path: ".".into(),
+                limit: None,
             },
         )
         .await;
@@ -373,22 +389,6 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
         ctx_out.prompt_text
     );
 
-    let before = GrepTool
-        .run(
-            &ctx_at(&dir),
-            GrepArgs {
-                pattern: "needle".into(),
-                path: Some("ctx.rs".into()),
-                before_context: Some(1),
-                after_context: Some(1),
-                ..Default::default()
-            },
-        )
-        .await;
-    require_rg(&before);
-    assert!(before.prompt_text.contains("aaa"), "{}", before.prompt_text);
-    assert!(before.prompt_text.contains("bbb"), "{}", before.prompt_text);
-
     let typed = GrepTool
         .run(
             &ctx_at(&dir),
@@ -454,16 +454,52 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
         "{}",
         capped.prompt_text
     );
-    let content_lines = capped
+    assert!(
+        capped
+            .prompt_text
+            .contains("[Output capped at 2000 matches. Narrow pattern, path, or glob.]"),
+        "{}",
+        capped.prompt_text
+    );
+    let match_lines = capped
         .prompt_text
         .lines()
         .skip(1)
-        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && trimmed.as_bytes().get(digits) == Some(&b':')
+        })
         .count();
     assert!(
-        content_lines <= 2000,
-        "head_limit cap 2000, got {content_lines}: {}",
+        match_lines <= 2000,
+        "head_limit cap 2000 matches, got {match_lines}: {}",
         capped.prompt_text.lines().count()
+    );
+
+    fs::write(
+        dir.path().join("long.rs"),
+        format!("needle {}\n", "x".repeat(1200)),
+    )
+    .unwrap();
+    let long_out = GrepTool
+        .run(
+            &ctx_at(&dir),
+            GrepArgs {
+                pattern: "needle".into(),
+                path: Some("long.rs".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    require_rg(&long_out);
+    assert!(long_out.ok, "{}", long_out.prompt_text);
+    assert!(
+        long_out.prompt_text.contains(
+            "[Some lines exceeded 1000 chars and were truncated; use read_file to inspect full lines.]"
+        ),
+        "{}",
+        long_out.prompt_text
     );
 }
 
@@ -511,6 +547,7 @@ mod structured_display {
                 &ctx_at(&dir),
                 ListDirArgs {
                     file_path: ".".into(),
+                    limit: None,
                 },
             )
             .await

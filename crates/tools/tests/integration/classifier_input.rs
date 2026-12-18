@@ -284,6 +284,7 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
     // ListDirTool
     let list_proj = ListDirTool.classifier_projection(&ListDirArgs {
         file_path: "crates/tools".into(),
+        limit: None,
     });
     assert!(!list_proj.truncated);
     let list_json: Value = serde_json::from_str(&list_proj.text).expect("valid list JSON");

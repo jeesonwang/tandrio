@@ -672,6 +672,7 @@ async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
                         &context,
                         tools::implementations::list_dir::ListDirArgs {
                             file_path: path.clone(),
+                            limit: None,
                         },
                     )
                     .await;
@@ -805,6 +806,7 @@ async fn workspace_list_rpc_error_does_not_claim_not_a_directory() {
             &context,
             tools::implementations::list_dir::ListDirArgs {
                 file_path: "/workspace".into(),
+                limit: None,
             },
         )
         .await;
@@ -923,6 +925,7 @@ async fn workspace_malformed_directory_does_not_report_empty_success() {
                 &context,
                 tools::implementations::list_dir::ListDirArgs {
                     file_path: "/workspace".into(),
+                    limit: None,
                 },
             )
             .await;
@@ -966,6 +969,7 @@ async fn workspace_malformed_directory_does_not_report_empty_success() {
             &context,
             tools::implementations::list_dir::ListDirArgs {
                 file_path: "/workspace".into(),
+                limit: None,
             },
         )
         .await;
@@ -1168,6 +1172,7 @@ async fn workspace_relative_directory_entries_obey_absolute_read_deny() {
             &context,
             tools::implementations::list_dir::ListDirArgs {
                 file_path: "/workspace".into(),
+                limit: None,
             },
         )
         .await;
