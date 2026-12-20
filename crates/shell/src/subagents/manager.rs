@@ -772,6 +772,7 @@ struct AcceptedSpawnContext {
     waiting_counter: Arc<AtomicUsize>,
     canonical_path: String,
     role_model_fallback: Option<fork::RoleModelFallback>,
+    small_grade_fallback_role: Option<String>,
 }
 
 /// RAII guard for uncommitted child spawns; dropping without `disarm()` either finishes
@@ -3531,6 +3532,9 @@ impl AgentTreeManager {
         let selection = models.select(&role, fork_turns, model)?;
         let mut effective_fork_turns = selection.fork_turns;
         let normalized_model = selection.model;
+        let small_grade_fallback_role = selection
+            .small_grade_unconfigured
+            .then(|| role.name.clone());
         if let Some(captured) = captured_ctx.as_ref() {
             fork_snap.child_config.thinking_level = captured.surface.effective_thinking_level;
         }
@@ -3992,6 +3996,7 @@ impl AgentTreeManager {
             waiting_counter,
             canonical_path,
             role_model_fallback,
+            small_grade_fallback_role,
         };
         pending.set_accept_pending(accept_rx, ctx.clone());
 
@@ -9601,6 +9606,14 @@ async fn commit_accepted_spawn_parts(
             fallback_model = %fb.fallback_model,
             inherited_parent_history = fb.inherited_parent_history,
             "{notice}"
+        );
+        if let Some(events) = shared.root_ref.event_sender() {
+            let _ = events.send(SessionEvent::Notice { text: notice });
+        }
+    }
+    if let Some(role_name) = &ctx.small_grade_fallback_role {
+        let notice = format!(
+            "Role '{role_name}' uses @small, which requires a small model. Using parent model; configure one with /model --small <model>."
         );
         if let Some(events) = shared.root_ref.event_sender() {
             let _ = events.send(SessionEvent::Notice { text: notice });

@@ -42,6 +42,9 @@ pub enum SlashCommand {
     Model {
         id: Option<String>,
     },
+    SmallModel {
+        id: Option<String>,
+    },
     Effort {
         level: Option<String>,
     },
@@ -140,16 +143,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/status",
                 usage: "/status",
             },
-            "/model" => match (parts.next(), parts.next()) {
-                (None, _) => SlashCommand::Model { id: None },
-                (Some(id), None) => SlashCommand::Model {
-                    id: Some(id.to_string()),
-                },
-                _ => SlashCommand::InvalidUsage {
-                    command: "/model",
-                    usage: MODEL_USAGE,
-                },
-            },
+            "/model" => parse_model_command(parts),
             "/effort" => match (parts.next(), parts.next()) {
                 (None, _) => SlashCommand::Effort { level: None },
                 (Some(level), None) => SlashCommand::Effort {
@@ -205,7 +199,7 @@ pub const FORK_USAGE: &str = "/fork [--worktree | --no-worktree] [title]";
 pub const WORKTREE_USAGE: &str = "/worktree [list | prune [--dry-run]]";
 pub const RENAME_USAGE: &str = "/rename [title | --reset]";
 pub const PERMISSIONS_USAGE: &str = "/permissions [default|accept-edits|auto|always-approve]";
-const MODEL_USAGE: &str = "/model [provider/id]";
+pub const MODEL_USAGE: &str = "/model [provider/id | --small <model|none>]";
 const EFFORT_USAGE: &str = "/effort [level]";
 pub const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args] or /<name>";
 
@@ -252,6 +246,28 @@ fn parse_new_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashComma
         _ => SlashCommand::InvalidUsage {
             command: "/new",
             usage: NEW_USAGE,
+        },
+    }
+}
+
+fn parse_model_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
+    match (parts.next(), parts.next()) {
+        (None, _) => SlashCommand::Model { id: None },
+        (Some("--small"), Some(arg)) if parts.next().is_none() => {
+            if arg.eq_ignore_ascii_case("none") {
+                SlashCommand::SmallModel { id: None }
+            } else {
+                SlashCommand::SmallModel {
+                    id: Some(arg.to_string()),
+                }
+            }
+        }
+        (Some(id), None) if !id.starts_with("--") => SlashCommand::Model {
+            id: Some(id.to_string()),
+        },
+        _ => SlashCommand::InvalidUsage {
+            command: "/model",
+            usage: MODEL_USAGE,
         },
     }
 }
@@ -825,9 +841,48 @@ mod tests {
             parse_input("/model gpt-5-mini extra"),
             ParsedInput::Slash(SlashCommand::InvalidUsage {
                 command: "/model",
-                usage: "/model [provider/id]"
+                usage: "/model [provider/id | --small <model|none>]"
             })
         ));
+        assert!(matches!(
+            parse_input("/model --small"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/model",
+                usage: "/model [provider/id | --small <model|none>]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/model --small qwen3:8b extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/model",
+                usage: "/model [provider/id | --small <model|none>]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/model --unknown foo"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/model",
+                usage: "/model [provider/id | --small <model|none>]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/model --small qwen3:8b"),
+            ParsedInput::Slash(SlashCommand::SmallModel { id: Some(ref s) }) if s == "qwen3:8b"
+        ));
+        assert!(matches!(
+            parse_input("/model --small none"),
+            ParsedInput::Slash(SlashCommand::SmallModel { id: None })
+        ));
+        assert!(matches!(
+            parse_input("/model --small NONE"),
+            ParsedInput::Slash(SlashCommand::SmallModel { id: None })
+        ));
+        assert!(!is_subagent_allowed_command(&SlashCommand::SmallModel {
+            id: Some("qwen3:8b".into())
+        }));
+        assert!(!is_subagent_allowed_command(&SlashCommand::SmallModel {
+            id: None
+        }));
     }
 
     #[test]

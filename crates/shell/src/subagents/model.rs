@@ -18,6 +18,7 @@ pub(crate) struct SpawnSelection<'a> {
     pub model: Option<&'a str>,
     pub fallback_model: Option<&'a str>,
     pub caller_model_requested: bool,
+    pub small_grade_unconfigured: bool,
 }
 
 pub(super) fn fixed_role_model(role: &AgentRole) -> Option<&str> {
@@ -153,12 +154,13 @@ impl SpawnModels {
                 model: None,
                 fallback_model: None,
                 caller_model_requested: false,
+                small_grade_unconfigured: false,
             });
         }
         let caller_choice = match grade {
             Some(_) if self.small.is_none() => {
                 return Err(SubagentError::InvalidArguments(
-                    "No model grades configured. Omit model.".into(),
+                    "No small model configured (model grades unavailable). Omit model, or configure one with /model --small <model>.".into(),
                 ))
             }
             Some("small") => self.small.as_deref(),
@@ -185,11 +187,14 @@ impl SpawnModels {
         } else {
             None
         };
+        let small_grade_unconfigured =
+            !fixed && requested.is_none() && role_model == Some("@small") && self.small.is_none();
         Ok(SpawnSelection {
             fork_turns,
             model,
             fallback_model,
             caller_model_requested,
+            small_grade_unconfigured,
         })
     }
 }

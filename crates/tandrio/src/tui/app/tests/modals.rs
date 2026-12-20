@@ -946,6 +946,7 @@ fn single_model_shows_provider_and_context_without_repeated_name() {
     entry.provider = "local".into();
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: "alpha".into(),
+        small: None,
         entries: vec![entry],
     }));
     v.draw().unwrap();
@@ -1877,6 +1878,7 @@ fn model_overlay_current_row_prefix() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: overlay.current,
+        small: None,
         entries: overlay.entries,
     }));
     let _ = v.draw();
@@ -1897,6 +1899,7 @@ fn model_overlay_paints_id_provider_bracket_and_model_name() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: "other/instruct_model".into(),
+        small: None,
         entries: vec![
             crate::ui::ModelPickerEntry {
                 context_window: None,
@@ -2036,6 +2039,7 @@ fn model_overlay_enter_on_current_closes() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     assert!(v.handle_crossterm(key_enter()).is_none());
@@ -2050,6 +2054,7 @@ fn model_overlay_enter_on_other_emits_model_id() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
@@ -2073,6 +2078,7 @@ fn model_overlay_is_modal() {
     seed_clickable_bash(&mut v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     assert!(v
@@ -2305,6 +2311,7 @@ fn open_rename_closes_copy_status_model() {
     }));
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     assert!(
@@ -2335,6 +2342,7 @@ fn model_picker_search_filters_without_changing_submission_identity() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: "model-0".into(),
+        small: None,
         entries,
     }));
     v.draw().unwrap();
@@ -2344,7 +2352,7 @@ fn model_picker_search_filters_without_changing_submission_identity() {
     assert!(v.handle_crossterm(key_enter()).is_none());
     v.draw().unwrap();
     assert!(buffer_has(&v, "No matching models"));
-    assert!(!buffer_has(&v, "Enter choose"));
+    assert!(!buffer_has(&v, "Enter main"));
     v.handle_crossterm(key_code(KeyCode::Esc));
     v.handle_crossterm(Event::Paste("/edge".into()));
     v.draw().unwrap();
@@ -2358,6 +2366,73 @@ fn model_picker_search_filters_without_changing_submission_identity() {
         v.handle_crossterm(key_enter()),
         Some(InputEvent::Line("/model edge/model-17".into()))
     );
+}
+
+#[test]
+fn model_overlay_small_model_badge_toggle_clear_and_refresh() {
+    let ctrl_x = || key_mod(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: "gpt-5".into(),
+        small: Some("gpt-5-mini".into()),
+        entries: sample_model_overlay().entries,
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "[small]"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "Space set small") && buffer_has(&v, "Ctrl+X clear small"),
+        "{}",
+        v.test_backend()
+    );
+
+    assert_eq!(
+        v.handle_crossterm(key(' ')),
+        Some(InputEvent::Line("/model --small gpt-5".into()))
+    );
+    assert!(
+        v.overlays.model.is_some(),
+        "toggling small model must keep /model open"
+    );
+
+    assert_eq!(
+        v.handle_crossterm(ctrl_x()),
+        Some(InputEvent::Line("/model --small none".into()))
+    );
+    assert!(v.overlays.model.is_some());
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Space clear small"), "{}", v.test_backend());
+    assert!(
+        !buffer_has(&v, "Ctrl+X clear small"),
+        "{}",
+        v.test_backend()
+    );
+    assert_eq!(
+        v.handle_crossterm(key(' ')),
+        Some(InputEvent::Line("/model --small none".into()))
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Small model  yes"), "{}", v.test_backend());
+    v.handle_crossterm(key_code(KeyCode::Left));
+
+    v.handle_crossterm(key('g'));
+    v.handle_crossterm(key('p'));
+    v.handle_crossterm(key('t'));
+    v.handle_crossterm(key(' '));
+    assert_eq!(v.overlays.modal_list.query, "gpt ");
+
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Model {
+        current: "gpt-5".into(),
+        small: Some("gpt-5".into()),
+        entries: sample_model_overlay().entries,
+    }));
+    let state = v.overlays.model.as_ref().unwrap();
+    assert_eq!(state.small.as_deref(), Some("gpt-5"));
+    assert_eq!(state.entries[state.selected].token, "gpt-5");
+    assert_eq!(v.overlays.modal_list.query, "gpt ");
 }
 
 #[test]

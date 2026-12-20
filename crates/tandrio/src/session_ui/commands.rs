@@ -26,12 +26,13 @@ use tools::PermissionDecision;
 
 use super::overlay_build::{
     cached_skill, ephemeral_info, handle_copy_command, handle_effort_command, handle_queue_command,
-    handle_rename_command, handle_status_command_with_flags, is_removed_skill_slash, mcp_tools_map,
-    model_notice, open_agents_overlay_or_text, open_changes_overlay_or_text, open_mcps_overlay,
-    open_session_picker, open_skills_overlay, open_subagents_overlay_or_text, open_tasks_overlay,
-    rewind_picks_from_items, session_operation_error, show_help, start_mcp_reconnect,
-    start_model_switch, start_resources_reload, start_skills_reload, sync_skills_cache_and_view,
-    try_invoke_skill, unknown_skill_parts,
+    handle_rename_command, handle_small_model_command, handle_status_command_with_flags,
+    is_removed_skill_slash, mcp_tools_map, model_notice, open_agents_overlay_or_text,
+    open_changes_overlay_or_text, open_mcps_overlay, open_session_picker, open_skills_overlay,
+    open_subagents_overlay_or_text, open_tasks_overlay, rewind_picks_from_items,
+    session_operation_error, show_help, start_mcp_reconnect, start_model_switch,
+    start_resources_reload, start_skills_reload, sync_skills_cache_and_view, try_invoke_skill,
+    unknown_skill_parts,
 };
 use super::runtime::{publish_model_footer, SessionRuntime, WorktreeOutput};
 use super::session_ops::{
@@ -503,6 +504,18 @@ impl SessionRuntime {
                 view,
                 &format!("{mode} selected · {active} active ({reason})"),
                 ToastKind::Permission,
+            );
+        } else if requested == effective
+            && effective == (false, false, true)
+            && matches!(
+                self.status.small_model,
+                shell::SmallModelRoute::Unconfigured
+            )
+        {
+            ephemeral_info(
+                view,
+                "Permission: auto · using main model (/model --small <model>)",
+                permission_cycle_kind(effective.0, effective.1, effective.2),
             );
         } else {
             ephemeral_info(
@@ -1503,6 +1516,25 @@ impl SessionRuntime {
                     self.pending_model_switch = Some(pending);
                 }
             }
+            ParsedInput::Slash(SlashCommand::SmallModel { id }) => {
+                handle_small_model_command(
+                    &self.handle,
+                    id,
+                    &self.pending_model_switch,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &self.skills_rx,
+                    &self.reload_rx,
+                    self.config_path.as_deref(),
+                    &mut self.catalog,
+                    &mut self.shown_config_warnings,
+                    &mut self.route_memory,
+                    &mut self.status,
+                    view,
+                )
+                .await;
+            }
             ParsedInput::Slash(SlashCommand::Effort { level }) => {
                 if self.pending_model_switch.is_some() {
                     model_notice(view, "Model switch already in progress");
@@ -1525,7 +1557,8 @@ impl SessionRuntime {
                 }
             }
             ParsedInput::Slash(SlashCommand::Rename { title, reset }) => {
-                handle_rename_command(&self.handle, title, reset, view).await;
+                handle_rename_command(&self.handle, title, reset, &self.status.small_model, view)
+                    .await;
             }
             ParsedInput::Slash(SlashCommand::Queue) => {
                 handle_queue_command(&self.queue, view);

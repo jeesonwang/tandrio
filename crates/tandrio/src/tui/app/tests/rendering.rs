@@ -519,6 +519,7 @@ fn open_model_closes_copy_and_status() {
     }));
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     assert!(v.overlays.model.is_some());
@@ -536,6 +537,7 @@ fn open_model_closes_copy_and_status() {
     );
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
@@ -1377,6 +1379,7 @@ fn short_model_modal_pages_and_thumb_use_visible_height() {
     let mut v = TuiView::headless_for_test(40, 10);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: overlay.current,
+        small: None,
         entries: overlay.entries,
     }));
     v.draw().unwrap();

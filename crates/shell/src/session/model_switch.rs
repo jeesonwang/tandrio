@@ -499,7 +499,8 @@ impl super::actor::SessionActor {
             | super::SessionCommand::SetRoute { respond_to, .. }
             | super::SessionCommand::SetEffort { respond_to, .. }
             | super::SessionCommand::SetEffortAuto { respond_to, .. }
-            | super::SessionCommand::ReplaceRoutes { respond_to, .. } => {
+            | super::SessionCommand::ReplaceRoutes { respond_to, .. }
+            | super::SessionCommand::SetSmallModel { respond_to, .. } => {
                 let _ = respond_to.send(Err(super::actor::EXTENSION_BUSY.into()));
             }
             super::SessionCommand::ReloadResources { respond_to, .. } => {

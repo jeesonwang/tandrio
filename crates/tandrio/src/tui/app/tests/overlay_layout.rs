@@ -61,6 +61,7 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
             OverlayKind::Model,
             OverlayOpen::Model {
                 current: model.current,
+                small: None,
                 entries: model.entries,
             },
         ),
@@ -585,6 +586,7 @@ fn model_and_effort_cards_keep_visible_selection_and_mouse_hits_after_resize() {
             OverlayKind::Model,
             OverlayOpen::Model {
                 current: "model-0".into(),
+                small: None,
                 entries: (0..16)
                     .map(|i| model_picker_entry(&format!("model-{i}"), "Test model"))
                     .collect(),

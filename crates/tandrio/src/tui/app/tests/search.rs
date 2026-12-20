@@ -390,6 +390,7 @@ fn all_searchable_overlays_activate_search_on_direct_typing_and_optional_slash()
             OverlayKind::Model,
             OverlayOpen::Model {
                 current: "gpt-5".into(),
+                small: None,
                 entries: small_models,
             },
             "clau",
@@ -488,6 +489,7 @@ fn freed_single_letter_shortcuts_type_search_while_arrows_keep_navigating() {
     let mut model = TuiView::headless_for_test(100, 32);
     model.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: "gpt-5".into(),
+        small: None,
         entries: vec![
             model_picker_entry("gpt-5", "GPT-5"),
             model_picker_entry("gpt-5-mini", "GPT-5 Mini"),
@@ -606,7 +608,22 @@ fn space_rules_match_toggleable_and_read_only_searchable_overlays() {
     settings.handle_crossterm(key(' '));
     assert_eq!(settings.overlays.modal_list.query, "t ");
 
-    // Non-toggleable overlays (/help, /mcps, /resume, /model): Space on empty query is ignored, Space after typing appends.
+    let mut model = TuiView::headless_for_test(100, 24);
+    model.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: "gpt-5".into(),
+        small: None,
+        entries: vec![model_picker_entry("gpt-5", "GPT-5")],
+    }));
+    model.draw().unwrap();
+    assert!(matches!(
+        model.handle_crossterm(key(' ')),
+        Some(InputEvent::Line(ref line)) if line == "/model --small gpt-5"
+    ));
+    model.handle_crossterm(key('g'));
+    model.handle_crossterm(key(' '));
+    assert_eq!(model.overlays.modal_list.query, "g ");
+
+    // Non-toggleable overlays (/help, /mcps, /resume): Space on empty query is ignored, Space after typing appends.
     for open in [
         OverlayOpen::Help {
             session_id: "s".into(),
@@ -624,10 +641,6 @@ fn space_rules_match_toggleable_and_read_only_searchable_overlays() {
             generation: 1,
             scanning: false,
             entries: vec![picker_entry("/tmp/code.jsonl", "Code review", "1h ago")],
-        },
-        OverlayOpen::Model {
-            current: "gpt-5".into(),
-            entries: vec![model_picker_entry("gpt-5", "GPT-5")],
         },
     ] {
         let mut v = TuiView::headless_for_test(100, 24);

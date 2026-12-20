@@ -19542,3 +19542,53 @@ fn fixed_role_missing_model_honors_explicit_caller_grade_and_keeps_fork_none() {
         .select(&fixed_missing, Some(ForkTurns::All), Some("small"))
         .is_err());
 }
+
+#[test]
+fn small_model_slot_live_update_updates_child_factory_and_unconfigured_hint() {
+    use crate::aux_model::{SmallModelRoute, SmallModelSlot};
+    use crate::subagents::factory::ChildSessionFactory;
+
+    let slot = SmallModelSlot::new(SmallModelRoute::Unconfigured);
+    let factory = ChildSessionFactory::new(
+        Arc::new(tools::AtomicPermission::deny_by_default()),
+        std::env::temp_dir(),
+    )
+    .with_small_model_slot(slot.clone());
+
+    let small_route = test_route("small-model");
+    let parent_route = test_route("parent-model");
+    let routes = [parent_route, small_route.clone()];
+
+    assert!(!factory.allows_subagent_grade_for(&routes));
+    let unconfigured = factory.spawn_models_for_routes(&routes);
+    assert!(!unconfigured.has_grades());
+    let explorer = agent::AgentRole {
+        name: "explorer".to_string(),
+        description: "Explore".to_string(),
+        default_model: Some("@small".to_string()),
+        fork_turns: Some(ForkTurns::None),
+        ..Default::default()
+    };
+    let err = match unconfigured.select(&explorer, None, Some("small")) {
+        Ok(_) => panic!("expected small grade error when unconfigured"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("/model --small <model>"),
+        "unexpected error: {err}"
+    );
+    let fallback_sel = unconfigured.select(&explorer, None, None).unwrap();
+    assert_eq!(fallback_sel.model, None);
+    assert!(fallback_sel.small_grade_unconfigured);
+
+    slot.set(SmallModelRoute::Available(small_route));
+    assert!(factory.allows_subagent_grade_for(&routes));
+    let configured = factory.spawn_models_for_routes(&routes);
+    assert!(configured.has_grades());
+    let small_sel = configured.select(&explorer, None, Some("small")).unwrap();
+    assert_eq!(small_sel.model, Some("test/small-model"));
+    assert!(!small_sel.small_grade_unconfigured);
+
+    slot.set(SmallModelRoute::Unconfigured);
+    assert!(!factory.allows_subagent_grade_for(&routes));
+}

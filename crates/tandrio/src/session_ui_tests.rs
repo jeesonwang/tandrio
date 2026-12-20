@@ -1211,7 +1211,8 @@ fn spawn_idle_handle_with_command_results(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -1417,7 +1418,8 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -1684,8 +1686,16 @@ fn parse_slash_commands() {
         parse_input("/model gpt-5-mini extra"),
         ParsedInput::Slash(SlashCommand::InvalidUsage {
             command: "/model",
-            usage: "/model [provider/id]"
+            usage: "/model [provider/id | --small <model|none>]"
         })
+    ));
+    assert!(matches!(
+        parse_input("/model --small qwen3:8b"),
+        ParsedInput::Slash(SlashCommand::SmallModel { id: Some(ref s) }) if s == "qwen3:8b"
+    ));
+    assert!(matches!(
+        parse_input("/model --small none"),
+        ParsedInput::Slash(SlashCommand::SmallModel { id: None })
     ));
     assert!(matches!(
         parse_input("/skill"),
@@ -5950,7 +5960,8 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -6346,7 +6357,8 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -7224,7 +7236,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -7410,7 +7423,8 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -7593,7 +7607,8 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -7764,7 +7779,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -7940,7 +7956,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -8426,7 +8443,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -8694,7 +8712,8 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -9167,7 +9186,8 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
-                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                SessionCommand::ReplaceRoutes { respond_to, .. }
+                | SessionCommand::SetSmallModel { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
@@ -23681,7 +23701,8 @@ model_discovery = false
                         let _ = respond_to.send(restored);
                         actor_cancel_notify.notify_one();
                     }
-                    SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    SessionCommand::ReplaceRoutes { respond_to, .. }
+                    | SessionCommand::SetSmallModel { respond_to, .. } => {
                         let _ = respond_to.send(Ok(()));
                     }
                     SessionCommand::ConfirmShutdown { respond_to } => {
@@ -24180,6 +24201,14 @@ fn subagent_view_still_rejects_slash_model_command() {
         &SlashCommand::Model {
             id: Some("small-model".into())
         }
+    ));
+    assert!(!crate::input::is_subagent_allowed_command(
+        &SlashCommand::SmallModel {
+            id: Some("small-model".into())
+        }
+    ));
+    assert!(!crate::input::is_subagent_allowed_command(
+        &SlashCommand::SmallModel { id: None }
     ));
 
     let mut v = TuiView::headless_for_test(100, 24);

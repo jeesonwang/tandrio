@@ -4830,6 +4830,12 @@ impl SessionActor {
                             .await,
                     );
                 }
+                SessionCommand::SetSmallModel {
+                    small_model,
+                    respond_to,
+                } => {
+                    let _ = respond_to.send(self.apply_set_small_model(small_model));
+                }
                 other => self.deferred.push_back(other),
             }
         }
@@ -6166,6 +6172,37 @@ impl SessionActor {
         Ok(())
     }
 
+    fn apply_set_small_model(
+        &mut self,
+        small_model: crate::aux_model::SmallModelRoute,
+    ) -> Result<(), String> {
+        let next = match small_model {
+            crate::aux_model::SmallModelRoute::Available(mut route) => {
+                route
+                    .endpoint
+                    .command_cwd
+                    .get_or_insert_with(|| self.turn_ctx.cwd.clone());
+                let resolved = self
+                    .turn_ctx
+                    .routes
+                    .iter()
+                    .find(|existing| {
+                        existing.route_name == route.route_name
+                            && existing.model_id == route.model_id
+                    })
+                    .cloned()
+                    .unwrap_or(route);
+                crate::aux_model::SmallModelRoute::Available(resolved)
+            }
+            other => other,
+        };
+        self.turn_ctx.aux_model.set_small_model(next);
+        let has_grades =
+            crate::subagents::model::SpawnModels::for_session(&self.turn_ctx).has_grades();
+        self.turn_ctx.bridge.refresh_spawn_grades(has_grades);
+        Ok(())
+    }
+
     fn discard_unprocessed(&mut self) {
         while let Some(pending) = self.config_queue.pop_front() {
             let _ = pending.reply.send(Err("session shut down".into()));
@@ -6265,7 +6302,8 @@ impl SessionActor {
             }
             SessionCommand::ReloadResourcesCompleted { .. }
             | SessionCommand::SkillsDirtyRefreshCompleted { .. } => {}
-            SessionCommand::ReplaceRoutes { respond_to, .. } => {
+            SessionCommand::ReplaceRoutes { respond_to, .. }
+            | SessionCommand::SetSmallModel { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::ReadAutoCompactThreshold { respond_to } => {
@@ -6936,6 +6974,12 @@ impl SessionActor {
                         self.replace_route_catalog(routes, default_thinking_level, origins)
                             .await,
                     );
+                }
+                SessionCommand::SetSmallModel {
+                    small_model,
+                    respond_to,
+                } => {
+                    let _ = respond_to.send(self.apply_set_small_model(small_model));
                 }
                 other => self.deferred.push_back(other),
             }
@@ -9260,6 +9304,12 @@ impl SessionActor {
                     }) => {
                         let _ = respond_to.send(self.replace_route_catalog(routes, default_thinking_level, origins).await);
                     }
+                    Some(SessionCommand::SetSmallModel {
+                        small_model,
+                        respond_to,
+                    }) => {
+                        let _ = respond_to.send(self.apply_set_small_model(small_model));
+                    }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                         self.turn_ctx
                             .sampler
@@ -9517,6 +9567,12 @@ impl SessionActor {
                                     )
                                     .await,
                                 );
+                            }
+                            SessionCommand::SetSmallModel {
+                                small_model,
+                                respond_to,
+                            } => {
+                                let _ = respond_to.send(self.apply_set_small_model(small_model));
                             }
                             _ => unreachable!("handled by handle_nested_common_command"),
                         }
@@ -10119,6 +10175,12 @@ impl SessionActor {
                         self.replace_route_catalog(routes, default_thinking_level, origins)
                             .await,
                     );
+                }
+                Some(SessionCommand::SetSmallModel {
+                    small_model,
+                    respond_to,
+                }) => {
+                    let _ = respond_to.send(self.apply_set_small_model(small_model));
                 }
                 Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                     self.turn_ctx

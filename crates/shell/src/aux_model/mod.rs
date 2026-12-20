@@ -47,6 +47,69 @@ pub enum SmallModelRoute {
     UnavailableInConnection { provider: String, model: String },
 }
 
+#[derive(Debug, Clone)]
+struct SmallModelSlotState {
+    route: SmallModelRoute,
+    // Only a route present when configured may recover after a catalog refresh.
+    // A connection-level denial must remain unavailable.
+    from_catalog: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SmallModelSlot(Arc<std::sync::RwLock<SmallModelSlotState>>);
+
+impl SmallModelSlot {
+    pub(crate) fn new(route: SmallModelRoute) -> Self {
+        let from_catalog = matches!(route, SmallModelRoute::Available(_));
+        Self(Arc::new(std::sync::RwLock::new(SmallModelSlotState {
+            route,
+            from_catalog,
+        })))
+    }
+
+    pub(crate) fn get(&self) -> SmallModelRoute {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .route
+            .clone()
+    }
+
+    pub(crate) fn set(&self, route: SmallModelRoute) {
+        let from_catalog = matches!(route, SmallModelRoute::Available(_));
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.route = route;
+        guard.from_catalog = from_catalog;
+    }
+
+    pub(crate) fn sync_catalog_routes(&self, routes: &[RouteSnapshot]) {
+        let mut guard = self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (provider, model) = match &guard.route {
+            SmallModelRoute::UnavailableInConnection { provider, model } if guard.from_catalog => {
+                (provider.clone(), model.clone())
+            }
+            SmallModelRoute::Unconfigured | SmallModelRoute::UnavailableInConnection { .. } => {
+                return
+            }
+            SmallModelRoute::Available(route) => (route.route_name.clone(), route.model_id.clone()),
+        };
+        if let Some(updated) = routes
+            .iter()
+            .find(|route| route.route_name == provider && route.model_id == model)
+        {
+            guard.route = SmallModelRoute::Available(updated.clone());
+        } else {
+            guard.route = SmallModelRoute::UnavailableInConnection { provider, model };
+        }
+    }
+}
+
 impl SmallModelRoute {
     pub(crate) fn allows_subagent_grade(&self, access: Option<&dyn SamplingAccess>) -> bool {
         matches!(self, Self::Available(r) if access.is_none_or(|a| a.allows_child_model(&r.route_name,&r.model_id)))
@@ -401,10 +464,8 @@ impl RootPromptCacheSwitch {
 #[derive(Clone)]
 pub struct AuxModelRouter {
     pub(crate) root_cache_switch: RootPromptCacheSwitch,
-    small_model: Arc<std::sync::RwLock<SmallModelRoute>>,
-    // Only a route present at startup may recover after a catalog refresh.
-    // A connection-level denial must remain unavailable.
-    small_from_catalog: bool,
+    small_model: SmallModelSlot,
+    auto_title_unconfigured_noted: Arc<std::sync::atomic::AtomicBool>,
     main_route: MainRouteReader,
     live_slot: Option<Arc<std::sync::Mutex<RouteSnapshot>>>,
     sampling_access: Option<Arc<dyn SamplingAccess>>,
@@ -425,8 +486,8 @@ impl AuxModelRouter {
     ) -> Self {
         Self {
             root_cache_switch: RootPromptCacheSwitch::default(),
-            small_from_catalog: matches!(small_model, SmallModelRoute::Available(_)),
-            small_model: Arc::new(std::sync::RwLock::new(small_model)),
+            small_model: SmallModelSlot::new(small_model),
+            auto_title_unconfigured_noted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             main_route,
             live_slot: None,
             sampling_access,
@@ -534,36 +595,29 @@ impl AuxModelRouter {
     }
 
     pub fn sync_catalog_routes(&self, routes: &[RouteSnapshot]) {
-        let mut guard = self
-            .small_model
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (provider, model) = match &*guard {
-            SmallModelRoute::UnavailableInConnection { provider, model }
-                if self.small_from_catalog =>
-            {
-                (provider.clone(), model.clone())
-            }
-            SmallModelRoute::Unconfigured | SmallModelRoute::UnavailableInConnection { .. } => {
-                return
-            }
-            SmallModelRoute::Available(route) => (route.route_name.clone(), route.model_id.clone()),
-        };
-        if let Some(updated) = routes
-            .iter()
-            .find(|route| route.route_name == provider && route.model_id == model)
-        {
-            *guard = SmallModelRoute::Available(updated.clone());
-        } else {
-            *guard = SmallModelRoute::UnavailableInConnection { provider, model };
+        self.small_model.sync_catalog_routes(routes);
+    }
+
+    pub fn set_small_model(&self, small_model: SmallModelRoute) {
+        if matches!(small_model, SmallModelRoute::Available(_)) {
+            self.auto_title_unconfigured_noted
+                .store(false, std::sync::atomic::Ordering::Release);
         }
+        self.small_model.set(small_model);
+    }
+
+    pub(crate) fn try_claim_auto_title_unconfigured_notice(&self) -> bool {
+        !self
+            .auto_title_unconfigured_noted
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub(crate) fn small_model_slot(&self) -> SmallModelSlot {
+        self.small_model.clone()
     }
 
     pub fn small_model(&self) -> SmallModelRoute {
-        self.small_model
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.small_model.get()
     }
 
     pub fn main_route(&self) -> RouteSnapshot {

@@ -9,19 +9,25 @@ use crate::tui::modal_list::{
 use crate::tui::modal_window::{
     modal_search_stack, paint_counted_search, paint_details, paint_picker_rows,
     paint_search_divider, render_centered_status, render_empty_modal, render_modal_window,
-    ModalSizing, ModalWindowConfig, ModalWindowState,
+    ModalListBadge, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::ui::{InputEvent, ModelPickerEntry};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelState {
     pub current: String,
+    pub small: Option<String>,
     pub entries: Vec<ModelPickerEntry>,
     pub selected: usize,
     pub detail_scroll: Option<usize>,
 }
 
 impl ModelState {
+    pub(crate) fn is_small_selected(&self) -> bool {
+        self.entries
+            .get(self.selected)
+            .is_some_and(|entry| self.small.as_deref() == Some(entry.token.as_str()))
+    }
     fn matches(&self, query: &str) -> Vec<usize> {
         let query = query.to_lowercase();
         self.entries
@@ -85,6 +91,14 @@ pub(crate) fn handle_key(
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
 ) -> (Option<InputEvent>, bool) {
+    if super::is_ctrl_x(&key)
+        && state.detail_scroll.is_none()
+        && !list.search_active
+        && state.small.is_some()
+        && !state.entries.is_empty()
+    {
+        return (Some(InputEvent::Line("/model --small none".into())), false);
+    }
     if overlay_blocks_modified_char(&key) {
         return (None, false);
     }
@@ -121,9 +135,11 @@ pub(crate) fn handle_key(
             return (submit(state), is_current(state));
         }
         KeyCode::Char(' ') if state.detail_scroll.is_none() => {
-            if list.search_active || !list.query.is_empty() {
+            if list.search_active {
                 push_query_char(list, ' ');
                 state.select_match(list);
+            } else if state.matches(&list.query).contains(&state.selected) {
+                return (submit_small(state), false);
             }
         }
         KeyCode::Char(ch) if state.detail_scroll.is_none() => {
@@ -160,9 +176,43 @@ pub(crate) fn draw(
         &["↑/↓ scroll", "←/Esc back"]
     } else if list.search_active || indices.is_empty() {
         super::search_shortcuts(!indices.is_empty())
+    } else if state.is_small_selected() {
+        &[
+            "↑/↓ select",
+            "Enter main",
+            "Space clear small",
+            "→ details",
+            "Esc close",
+        ]
+    } else if state.small.is_some() {
+        &[
+            "↑/↓ select",
+            "Enter main",
+            "Space set small",
+            "Ctrl+X clear small",
+            "→ details",
+            "Esc close",
+        ]
     } else {
-        &["↑/↓ select", "→ details", "Enter choose", "Esc close"]
+        &[
+            "↑/↓ select",
+            "Enter main",
+            "Space set small",
+            "→ details",
+            "Esc close",
+        ]
     };
+    let sizing = ModalSizing::large().reserve_shortcuts(
+        area,
+        &[
+            "↑/↓ select",
+            "Enter main",
+            "Space set small",
+            "Ctrl+X clear small",
+            "→ details",
+            "Esc close",
+        ],
+    );
     let cfg = ModalWindowConfig {
         title: if state.detail_scroll.is_some() {
             "Model details"
@@ -170,7 +220,7 @@ pub(crate) fn draw(
             "Model"
         },
         shortcuts: &super::list_shortcuts(list, shortcuts, true),
-        sizing: ModalSizing::large(),
+        sizing,
     };
     let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
@@ -182,6 +232,7 @@ pub(crate) fn draw(
                 .context_window
                 .map(crate::tui::fmt_tokens)
                 .unwrap_or_default();
+            let is_small = state.small.as_deref() == Some(entry.token.as_str());
             let lines = [
                 ("Model", entry.model_id.as_str()),
                 ("Name", entry.name.as_str()),
@@ -195,6 +246,7 @@ pub(crate) fn draw(
                 ),
                 ("Context", context.as_str()),
                 ("Selection", entry.token.as_str()),
+                ("Small model", if is_small { "yes" } else { "" }),
             ]
             .into_iter()
             .filter(|(key, value)| {
@@ -256,13 +308,21 @@ pub(crate) fn draw(
                 (true, false) => entry.name.clone(),
                 (false, false) => format!("[{}] {}", entry.provider, entry.name),
             };
+            let is_small = state.small.as_deref() == Some(entry.token.as_str());
+            let style = ModalListRowStyle {
+                badge: is_small.then(|| ModalListBadge {
+                    text: "[small]",
+                    fg: theme.colors().accent_primary,
+                }),
+                ..Default::default()
+            };
             super::paint_modal_leaf(
                 theme,
                 (&label, &right),
                 selected,
                 width,
                 None,
-                Default::default(),
+                style,
                 &list.query,
             )
         },
@@ -275,6 +335,15 @@ pub(crate) fn submit(state: &ModelState) -> Option<InputEvent> {
         None
     } else {
         Some(InputEvent::Line(format!("/model {token}")))
+    }
+}
+
+pub(crate) fn submit_small(state: &ModelState) -> Option<InputEvent> {
+    let token = state.entries.get(state.selected)?.token.as_str();
+    if state.small.as_deref() == Some(token) {
+        Some(InputEvent::Line("/model --small none".into()))
+    } else {
+        Some(InputEvent::Line(format!("/model --small {token}")))
     }
 }
 

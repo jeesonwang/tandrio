@@ -428,6 +428,71 @@ pub fn write_worktree_clone_deps(path: &Path, enabled: bool) -> Result<(), Confi
     write_table_item(path, "worktree", "clone_deps", toml_edit::value(enabled))
 }
 
+/// Persist or clear `[small_model]` (`provider` and `model`) in `config.toml`.
+pub fn write_small_model(
+    path: &Path,
+    selection: Option<(&str, &str)>,
+) -> Result<(), ConfigWriteError> {
+    let normalized = match selection {
+        None => None,
+        Some((provider, model)) => {
+            let model = model.trim();
+            if model.is_empty() {
+                return Err(ConfigWriteError::ModelNotInConfig);
+            }
+            let provider = provider.trim();
+            let provider = if provider.is_empty() {
+                "default"
+            } else {
+                provider
+            };
+            Some((provider.to_string(), model.to_string()))
+        }
+    };
+    with_config_lock(path, |path| {
+        let Some((provider, model)) = normalized else {
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+            };
+            let mut doc = text
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| ConfigWriteError::InvalidToml)?;
+            if doc.remove("small_model").is_some() {
+                let has_key = document_has_api_key(&doc);
+                write_config_atomic_unlocked(path, &doc.to_string(), has_key)
+                    .map_err(|err| ConfigWriteError::Io(err.to_string()))?;
+            }
+            return Ok(());
+        };
+        let mut doc = read_document(path)?;
+        if let Some(table) = doc
+            .get_mut("small_model")
+            .and_then(toml_edit::Item::as_table_mut)
+        {
+            let stale: Vec<String> = table
+                .iter()
+                .map(|(key, _)| key.to_string())
+                .filter(|key| key != "provider" && key != "model")
+                .collect();
+            for key in stale {
+                table.remove(&key);
+            }
+            table["provider"] = toml_edit::value(provider);
+            table["model"] = toml_edit::value(model);
+        } else {
+            let mut table = toml_edit::Table::new();
+            table["provider"] = toml_edit::value(provider);
+            table["model"] = toml_edit::value(model);
+            doc["small_model"] = toml_edit::Item::Table(table);
+        }
+        let has_key = document_has_api_key(&doc);
+        write_config_atomic_unlocked(path, &doc.to_string(), has_key)
+            .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    })
+}
+
 /// Validate the preview with the same transport rules used when loading the file.
 pub(crate) fn new_mcp_http_entry(name: &str, url: &str) -> Result<toml_edit::Item, &'static str> {
     if url.contains(['?', '#']) || url.chars().any(char::is_whitespace) {
@@ -650,9 +715,9 @@ mod tests {
     use super::super::load_provider_catalog;
     use super::{
         add_mcp_server, read_startup_model, write_config_atomic, write_follow_up_behavior,
-        write_model_thinking_level, write_skills_disabled, write_top_level_string,
-        write_top_level_u8, write_worktree_clone_deps, write_worktree_mode, ConfigWriteError,
-        FollowUpBehavior, WorktreePreference,
+        write_model_thinking_level, write_skills_disabled, write_small_model,
+        write_top_level_string, write_top_level_u8, write_worktree_clone_deps, write_worktree_mode,
+        ConfigWriteError, FollowUpBehavior, WorktreePreference,
     };
     use protocol::ThinkingLevel;
 
@@ -1144,5 +1209,78 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("mode = \"ask\""), "{text}");
         assert!(text.contains("clone_deps = true"), "{text}");
+    }
+
+    #[test]
+    fn write_small_model_sets_updates_clears_and_preserves_config() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        write_small_model(&missing, None).unwrap();
+        assert!(
+            !missing.exists(),
+            "clearing missing config must not create a file"
+        );
+
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# keep comment\nprovider = \"main\"\nmodel = \"main-model\"\n\n[[providers]]\nid = \"main\"\napi = \"chat_completions\"\nbase_url = \"https://example.com/v1\"\napi_key = \"secret\"\nmodels = [{ id = \"main-model\" }]\n\n[[providers]]\nid = \"ollama\"\napi = \"chat_completions\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nauth = \"none\"\nmodels = [{ id = \"qwen3:8b\" }]\n\n[small_model]\nprovider = \"old\"\nmodel = \"old-model\"\nextra_bad = true\n",
+        )
+        .unwrap();
+
+        write_small_model(&path, Some(("ollama", "qwen3:8b"))).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep comment"), "{text}");
+        assert!(text.contains("model = \"main-model\""), "{text}");
+        assert!(!text.contains("extra_bad"), "{text}");
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let loaded = super::super::load_config_from_path(
+            &super::super::test_support::settings_cli(),
+            &super::super::EnvSnapshot::default(),
+            &path,
+        )
+        .unwrap();
+        assert!(
+            loaded.catalog.warnings.is_empty(),
+            "{:?}",
+            loaded.catalog.warnings
+        );
+        assert!(matches!(
+            loaded.small_model,
+            Some(ref route) if route.route_name == "ollama" && route.model_id == "qwen3:8b"
+        ));
+
+        write_small_model(&path, None).unwrap();
+        let cleared_text = std::fs::read_to_string(&path).unwrap();
+        assert!(!cleared_text.contains("[small_model]"), "{cleared_text}");
+        assert!(
+            cleared_text.contains("model = \"main-model\""),
+            "{cleared_text}"
+        );
+        let cleared = super::super::load_config_from_path(
+            &super::super::test_support::settings_cli(),
+            &super::super::EnvSnapshot::default(),
+            &path,
+        )
+        .unwrap();
+        assert!(cleared.small_model.is_none());
+
+        write_small_model(&path, Some(("", "qwen3:8b"))).unwrap();
+        let default_text = std::fs::read_to_string(&path).unwrap();
+        let doc: toml_edit::DocumentMut = default_text.parse().unwrap();
+        assert_eq!(doc["small_model"]["provider"].as_str(), Some("default"));
+        assert_eq!(doc["small_model"]["model"].as_str(), Some("qwen3:8b"));
+        assert_eq!(
+            write_small_model(&path, Some(("ollama", "  "))),
+            Err(ConfigWriteError::ModelNotInConfig)
+        );
     }
 }

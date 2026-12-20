@@ -582,6 +582,7 @@ pub(crate) fn host_session_factory(
             }
             wiring = wiring
                 .with_subagent_origins(config.origins)
+                .with_small_model(memory.small_model())
                 .with_permission_mode(shell::PermissionMode::Default);
             let handle = AgentHost::new_session_with_max_turns(
                 target_cwd,

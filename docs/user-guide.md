@@ -224,11 +224,14 @@ Most list overlays show their own footer. The common pattern uses `↑` and `↓
 for selection, `PageUp` and `PageDown` for paging, `←` and `→` for collapsing or
 expanding details, `Enter` to choose, and `Esc` to close. Searchable overlays
 activate search as soon as you type (`/` also focuses the search bar as an
-optional prefix). On toggleable lists (`/skills` and `/settings`), `Space`
+optional prefix). On toggleable lists (`/skills`, `/settings`, and `/model`), `Space`
 toggles or opens the selected row when the list is focused and inserts a space
 while typing in search; other searchable overlays ignore `Space` on an empty
 query and append it once a search is active. Reload/reconnect actions in
-`/skills` and `/mcps` use `Ctrl+R`. `Esc` clears the query before it closes the
+`/skills` and `/mcps` use `Ctrl+R`. In `/model`, `Space` sets or clears the
+`[small]` small-model role without changing the main model, and `Ctrl+X` clears
+it directly (also available via `/model --small <model>` and
+`/model --small none`). `Esc` clears the query before it closes the
 overlay. While a search is active, `Enter` moves the selection instead of
 choosing (except in `/settings`), and `Esc` steps back one layer at a time:
 out of a value picker, detail view, or pending delete confirmation before
@@ -239,7 +242,7 @@ list.
 | --- | --- |
 | `/resume` | `↑/↓` select, `←/→` or `Tab` switch page, `PageUp/PageDown` inspect details, `Enter` resume, `Delete` then `y` delete (only while search is inactive) |
 | `/settings` | `↑/↓` select, `←/→` show details, `Enter` or `Space` open the value picker or choose a value, `Esc` leave the picker, then close |
-| `/model` | `↑/↓` select, type or `/` to search, `→` show details, `←` or `Esc` leave details, `Enter` choose outside the detail view, `Esc` close |
+| `/model` | `↑/↓` select, type or `/` to search, `→` show details, `←` or `Esc` leave details, `Enter` choose main model outside the detail view, `Space` set or clear `[small]` model, `Ctrl+X` clear `[small]` model, `Esc` close (or `/model --small <model\|none>`) |
 | `/effort` | `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` choose, `Esc` close |
 | `/permissions` | `↑/↓` or `j/k` select, `Enter` choose a mode, `Shift+Tab` cycle modes, `Esc` close |
 | `/skills` | `↑/↓` select, `Space` toggle, `Enter` fold or unfold a group, `Ctrl+R` reload, `←/→` expand, `Esc` close |

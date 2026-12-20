@@ -215,6 +215,7 @@ pub enum OverlayOpen {
     },
     Model {
         current: String,
+        small: Option<String>,
         entries: Vec<ModelPickerEntry>,
     },
     Effort {
@@ -262,6 +263,11 @@ pub enum OverlayRefresh {
         items: Vec<SkillsOverlayItem>,
     },
     Resume(ResumeOverlayUpdate),
+    Model {
+        current: String,
+        small: Option<String>,
+        entries: Vec<ModelPickerEntry>,
+    },
     Settings {
         snapshot: SettingsSnapshot,
     },

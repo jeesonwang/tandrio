@@ -234,6 +234,10 @@ impl CommandExecutor {
             SlashCommand::Copy => Ok(done(copy_text(cell).await?)),
             SlashCommand::Status => Ok(done(status_text(cell).await?)),
             SlashCommand::Model { id } => self.model(cell, id).await,
+            SlashCommand::SmallModel { .. } => Ok(done(
+                "configure [small_model] in config.toml or from the TUI via /model --small <model>"
+                    .into(),
+            )),
             SlashCommand::Effort { level } => self.effort(cell, level).await,
             SlashCommand::Rename { title, reset } => self.rename(cell, title, reset).await,
             SlashCommand::Queue => Ok(done(queue_text(cell))),

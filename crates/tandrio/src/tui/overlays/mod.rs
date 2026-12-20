@@ -299,7 +299,11 @@ impl OverlayHost {
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
-            OverlayOpen::Model { current, entries } => {
+            OverlayOpen::Model {
+                current,
+                small,
+                entries,
+            } => {
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 let selected = entries
@@ -309,6 +313,7 @@ impl OverlayHost {
                 self.model = Some(ModelState {
                     detail_scroll: None,
                     current,
+                    small,
                     entries,
                     selected,
                 });
@@ -432,6 +437,30 @@ impl OverlayHost {
                         ctx.width,
                         ctx.height,
                     );
+                }
+                OverlayAck::Hosted
+            }
+            OverlayRefresh::Model {
+                current,
+                small,
+                entries,
+            } => {
+                if let Some(state) = self.model.as_mut() {
+                    let prev_token = state
+                        .entries
+                        .get(state.selected)
+                        .map(|entry| entry.token.clone());
+                    state.current = current;
+                    state.small = small;
+                    state.entries = entries;
+                    if state.entries.is_empty() {
+                        state.selected = 0;
+                        state.detail_scroll = None;
+                    } else {
+                        state.selected = prev_token
+                            .and_then(|tok| state.entries.iter().position(|e| e.token == tok))
+                            .unwrap_or_else(|| state.selected.min(state.entries.len() - 1));
+                    }
                 }
                 OverlayAck::Hosted
             }
@@ -1144,6 +1173,14 @@ pub(crate) fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
 
 pub(super) fn is_ctrl_r(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('r' | 'R'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META)
+}
+
+pub(super) fn is_ctrl_x(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('x' | 'X'))
         && key.modifiers.contains(KeyModifiers::CONTROL)
         && !key
             .modifiers

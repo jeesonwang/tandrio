@@ -25,7 +25,7 @@ use mcp::{McpServerInfo, McpServerStatus};
 #[cfg(test)]
 use protocol::ConversationItem;
 #[cfg(test)]
-use shell::{RewindReport, SessionCommand, SessionEvent, SessionHandle};
+use shell::{RewindReport, SessionCommand, SessionEvent, SessionHandle, SmallModelRoute};
 #[cfg(test)]
 use skills::SkillInfo;
 #[cfg(test)]
@@ -72,12 +72,13 @@ use overlay_build::reload_model_catalog_with_origins;
 #[cfg(test)]
 pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, entry_from_scan_meta, finish_skills_reload,
-    handle_model_command, model_overlay_from, open_mcps_overlay, open_session_picker,
-    open_skills_overlay, preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay,
-    reload_model_catalog, rename_overlay_from, resolve_parent_session_name, resume_picker_entries,
+    handle_effort_command, handle_model_command, handle_rename_command, handle_small_model_command,
+    model_overlay_from, open_mcps_overlay, open_session_picker, open_skills_overlay,
+    preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, reload_model_catalog,
+    rename_overlay_from, resolve_parent_session_name, resume_picker_entries,
     rewind_picks_from_items, rewind_preview, show_rewind_report, skills_overlay_items,
-    status_overlay_from, toggle_skill_enabled, try_invoke_skill, SkillReloadContext,
-    SkillToggleContext,
+    small_model_status_label, status_overlay_from, toggle_skill_enabled, try_invoke_skill,
+    SkillReloadContext, SkillToggleContext,
 };
 pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;
@@ -1131,7 +1132,7 @@ mod tests {
         inner: NullView,
         toasts: Vec<String>,
         systems: Vec<String>,
-        overlay: Option<(String, Vec<crate::ui::ModelPickerEntry>)>,
+        overlay: Option<(String, Option<String>, Vec<crate::ui::ModelPickerEntry>)>,
         model: Option<String>,
         footer: Option<(String, String, usize, Option<String>)>,
         context_window: Option<u64>,
@@ -1272,9 +1273,15 @@ mod tests {
             match cmd {
                 crate::ui::OverlayCommand::Open(crate::ui::OverlayOpen::Model {
                     current,
+                    small,
+                    entries,
+                })
+                | crate::ui::OverlayCommand::Refresh(crate::ui::OverlayRefresh::Model {
+                    current,
+                    small,
                     entries,
                 }) => {
-                    self.overlay = Some((current, entries));
+                    self.overlay = Some((current, small, entries));
                 }
                 crate::ui::OverlayCommand::Close(crate::ui::OverlayKind::Model)
                 | crate::ui::OverlayCommand::CloseAll => {
@@ -1462,7 +1469,7 @@ name = "GPT-5 Mini"
         let mut status = sample_status("not-listed");
         let mut memory = bare_route_memory();
         let mut view = ModelProbe::hosted();
-        view.overlay = Some(("listed".into(), Vec::new()));
+        view.overlay = Some(("listed".into(), None, Vec::new()));
         let queue = PromptQueueView::default();
         handle_model_command(
             &handle,
@@ -1488,7 +1495,7 @@ name = "GPT-5 Mini"
         assert_eq!(status.model_id, "not-listed");
         assert!(cmd_rx.try_recv().is_err(), "reselect must not switch");
 
-        view.overlay = Some(("listed".into(), Vec::new()));
+        view.overlay = Some(("listed".into(), None, Vec::new()));
         handle_model_command(
             &handle,
             Some("default/not-listed".into()),
@@ -1742,8 +1749,14 @@ id = "gpt-5"
             None,
         )]);
         catalog.providers[0].route_name = "xisoft".into();
-        let (current, entries) = model_overlay_from(&catalog, "xisoft", "instruct_model");
+        let (current, small, entries) = model_overlay_from(
+            &catalog,
+            "xisoft",
+            "instruct_model",
+            &SmallModelRoute::Unconfigured,
+        );
         assert_eq!(current, "xisoft/instruct_model");
+        assert_eq!(small, None);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].token, "xisoft/instruct_model");
         assert_eq!(entries[0].model_id, "instruct_model");
@@ -1751,8 +1764,14 @@ id = "gpt-5"
         assert_eq!(entries[0].name, "Qwen3.6 35B A3B");
 
         let implicit = provider_catalog(vec![bare_model("gpt-5", "GPT-5", None, None)]);
-        let (current, entries) = model_overlay_from(&implicit, "default", "gpt-5");
+        let (current, small, entries) = model_overlay_from(
+            &implicit,
+            "default",
+            "gpt-5",
+            &SmallModelRoute::Unconfigured,
+        );
         assert_eq!(current, "gpt-5");
+        assert_eq!(small, None);
         assert_eq!(entries[0].model_id, "gpt-5");
         assert!(entries[0].provider.is_empty());
         assert_eq!(entries[0].name, "GPT-5");
@@ -1913,7 +1932,12 @@ id = "gpt-5"
         let mut status = sample_status("gpt-5");
         let mut memory = bare_route_memory();
         let mut view = ModelProbe::hosted();
-        view.overlay = Some(model_overlay_from(&catalog, "default", "gpt-5"));
+        view.overlay = Some(model_overlay_from(
+            &catalog,
+            "default",
+            "gpt-5",
+            &SmallModelRoute::Unconfigured,
+        ));
         let queue = PromptQueueView::default();
         handle_model_command(
             &handle,
@@ -3961,6 +3985,275 @@ id = "gpt-5-mini"
             .await
             .expect("existing worktree should be removed");
         assert!(!wt.root.exists());
+    }
+
+    #[tokio::test]
+    async fn slash_model_small_persists_updates_runtime_and_refreshes_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            dir.path(),
+            r#"
+provider = "b"
+model = "main-model"
+
+[[providers]]
+id = "a"
+api = "chat_completions"
+base_url = "https://a.example/v1"
+auth = "none"
+models = [{ id = "shared" }, { id = "only-a" }]
+
+[[providers]]
+id = "b"
+api = "chat_completions"
+base_url = "https://b.example/v1"
+auth = "none"
+models = [{ id = "main-model" }, { id = "shared" }]
+"#,
+        );
+        let (handle, mut cmd_rx) = dummy_session_handle();
+        let applied = Arc::new(std::sync::Mutex::new(Vec::<SmallModelRoute>::new()));
+        let applied_log = Arc::clone(&applied);
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    SessionCommand::SetSmallModel {
+                        small_model,
+                        respond_to,
+                    } => {
+                        applied_log.lock().expect("applied_log").push(small_model);
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut catalog = crate::config::load_config_from_path(
+            &<crate::cli::Cli as clap::Parser>::parse_from(["tandrio"]),
+            &crate::config::EnvSnapshot::default(),
+            &path,
+        )
+        .unwrap()
+        .catalog;
+        let mut status = sample_status("main-model");
+        status.route_name = "b".into();
+        status.model = "(b) main-model".into();
+        let mut memory = bare_route_memory();
+        let mut shown_warnings = HashSet::new();
+        let queue = PromptQueueView::default();
+        let mut view = ModelProbe::hosted();
+        let (current, small, entries) = model_overlay_from(
+            &catalog,
+            &status.route_name,
+            &status.model_id,
+            &status.small_model,
+        );
+        view.overlay = Some((current, small, entries));
+
+        // 1. Ambiguous bare token prefers parent provider `b`.
+        handle_small_model_command(
+            &handle,
+            Some("shared".into()),
+            &None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            &None,
+            Some(path.as_path()),
+            &mut catalog,
+            &mut shown_warnings,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+
+        assert_eq!(status.route_name, "b");
+        assert_eq!(status.model_id, "main-model");
+        assert!(matches!(
+            status.small_model,
+            SmallModelRoute::Available(ref route)
+                if route.route_name == "b" && route.model_id == "shared"
+        ));
+        assert!(matches!(
+            memory.small_model(),
+            SmallModelRoute::Available(ref route)
+                if route.route_name == "b" && route.model_id == "shared"
+        ));
+        assert_eq!(
+            view.overlay
+                .as_ref()
+                .and_then(|(_, small, _)| small.as_deref()),
+            Some("b/shared")
+        );
+        assert_eq!(
+            view.toasts.last().map(String::as_str),
+            Some("small model: b/shared")
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("[small_model]"), "{saved}");
+        assert!(saved.contains("provider = \"b\""), "{saved}");
+        assert!(saved.contains("model = \"shared\""), "{saved}");
+
+        // 2. Ambiguous bare token without parent match reports candidates without mutating state.
+        status.route_name = "other".into();
+        handle_small_model_command(
+            &handle,
+            Some("shared".into()),
+            &None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            &None,
+            Some(path.as_path()),
+            &mut catalog,
+            &mut shown_warnings,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert!(
+            view.toasts
+                .last()
+                .is_some_and(|t| t.contains("ambiguous model: shared (a/shared, b/shared)")),
+            "{:?}",
+            view.toasts
+        );
+        assert!(matches!(
+            status.small_model,
+            SmallModelRoute::Available(ref route)
+                if route.route_name == "b" && route.model_id == "shared"
+        ));
+
+        // 3. Clearing via `none` removes [small_model] and updates runtime + overlay.
+        handle_small_model_command(
+            &handle,
+            None,
+            &None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            &None,
+            Some(path.as_path()),
+            &mut catalog,
+            &mut shown_warnings,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert!(matches!(status.small_model, SmallModelRoute::Unconfigured));
+        assert!(matches!(
+            memory.small_model(),
+            SmallModelRoute::Unconfigured
+        ));
+        assert_eq!(
+            view.overlay
+                .as_ref()
+                .and_then(|(_, small, _)| small.as_deref()),
+            None
+        );
+        assert_eq!(
+            view.toasts.last().map(String::as_str),
+            Some("small model cleared")
+        );
+        let cleared = std::fs::read_to_string(&path).unwrap();
+        assert!(!cleared.contains("[small_model]"), "{cleared}");
+        assert_eq!(applied.lock().expect("applied").len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unconfigured_small_model_hints_point_to_slash_model_small() {
+        assert_eq!(
+            small_model_status_label(&SmallModelRoute::Unconfigured),
+            "main (fallback) · /model --small <model>"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut catalog = provider_catalog(vec![bare_model("gpt-5", "GPT-5", None, None)]);
+        catalog.providers[0].models[0].reasoning = true;
+        catalog.providers[0].models[0]
+            .thinking_map
+            .insert(protocol::ThinkingLevel::Medium, "medium".into());
+        let route = crate::route_snapshot_for_model(
+            &catalog,
+            &catalog.providers[0],
+            &catalog.providers[0].models[0],
+        );
+        let sampler = shell::sampler_config_from_route(&route, 85).unwrap();
+        let mut wiring = SessionWiring::new(protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "default",
+            "gpt-5",
+        ))
+        .with_storage(chat::SessionStorageLayout {
+            root: dir.path().join("storage"),
+        })
+        .with_sampler_override(sampler::scripted_handle(vec![]).0);
+        {
+            let routing = wiring.routing_mut();
+            routing.routes = vec![route.clone()];
+            routing.active_route = Some(route.clone());
+            routing.startup_route = Some(route);
+        }
+        let mut memory = RouteMemory::from_wiring(&wiring, &sampler);
+        let handle = AgentHost::new_session(
+            ws,
+            sampler,
+            Arc::new(AtomicPermission::deny_by_default()),
+            None,
+            wiring,
+        )
+        .await
+        .unwrap();
+
+        let mut status = sample_status("gpt-5");
+        status.reasoning = true;
+        status
+            .thinking_map
+            .insert(protocol::ThinkingLevel::Medium, "medium".into());
+        let mut view = ModelProbe::hosted();
+
+        assert!(
+            handle_effort_command(
+                &handle,
+                Some("auto".into()),
+                &mut status,
+                &mut catalog,
+                &mut memory,
+                None,
+                &mut view,
+            )
+            .await
+        );
+        assert!(
+            view.toasts
+                .iter()
+                .any(|t| t.contains("/model --small <model>")),
+            "{:?}",
+            view.toasts
+        );
+
+        view.toasts.clear();
+        handle_rename_command(&handle, None, true, &status.small_model, &mut view).await;
+        assert!(
+            view.toasts
+                .iter()
+                .any(|t| t.contains("/model --small <model>")),
+            "{:?}",
+            view.toasts
+        );
+        let _ = handle.shutdown().await;
     }
 }
 

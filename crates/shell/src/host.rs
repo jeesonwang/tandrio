@@ -2932,6 +2932,7 @@ fn bind_agent_tree_manager(
     let handle = &prepared.handle;
     let mut factory = build_child_factory_from_wiring(handle, wiring, sessions_dir);
     factory.root_cache_switch = prepared.root_cache_switch();
+    factory = factory.with_small_model_slot(prepared.small_model_slot());
     let manager = AgentTreeManager::new(
         handle,
         factory,

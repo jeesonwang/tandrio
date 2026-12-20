@@ -123,6 +123,7 @@ impl TuiView {
                 }
                 OverlayOpen::Model {
                     current,
+                    small,
                     mut entries,
                 } => {
                     let single = entries.len() == 1;
@@ -136,7 +137,11 @@ impl TuiView {
                     }
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Model);
-                    let ack = self.overlays.open(OverlayOpen::Model { current, entries });
+                    let ack = self.overlays.open(OverlayOpen::Model {
+                        current,
+                        small,
+                        entries,
+                    });
                     self.focus = Focus::Input;
                     self.dirty = true;
                     ack
@@ -253,11 +258,25 @@ impl TuiView {
                     ack
                 }
             },
-            OverlayCommand::Refresh(refresh) => {
-                let hosted = match &refresh {
+            OverlayCommand::Refresh(mut refresh) => {
+                let hosted = match &mut refresh {
                     OverlayRefresh::Mcps { .. } => self.overlays.mcps.is_some(),
                     OverlayRefresh::Skills { .. } => self.overlays.skills.is_some(),
                     OverlayRefresh::Resume(_) => self.overlays.resume.is_some(),
+                    OverlayRefresh::Model {
+                        current, entries, ..
+                    } => {
+                        let single = entries.len() == 1;
+                        if let Some(active) = entries.iter_mut().find(|e| e.token == *current) {
+                            if self.context_window > 0 {
+                                active.context_window = Some(self.context_window);
+                            }
+                            if active.provider.is_empty() && single {
+                                active.provider.clone_from(&self.model_provider);
+                            }
+                        }
+                        self.overlays.model.is_some()
+                    }
                     OverlayRefresh::Settings { .. } => self.overlays.settings.is_some(),
                     OverlayRefresh::Tasks { .. }
                     | OverlayRefresh::TaskLogPage { .. }

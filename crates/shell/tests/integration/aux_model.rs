@@ -5821,3 +5821,91 @@ async fn session_title_requires_small_model_while_other_aux_roles_fallback_to_ma
 
     assert_eq!(main_server.received_requests().await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn aux_router_set_small_model_takes_effect_immediately_and_clears() {
+    use shell::aux_model::AuxModelRole;
+
+    let main_server = MockServer::start().await;
+    let small_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(body_string_contains("Generate a concise title"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(chat_sse(r#"{"title":"Live small model title"}"#)),
+        )
+        .expect(1)
+        .mount(&small_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("Classify the reasoning difficulty"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("complex")))
+        .expect(1)
+        .mount(&small_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("Classify the reasoning difficulty"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("simple")))
+        .expect(1)
+        .mount(&main_server)
+        .await;
+
+    let main = route_for_server(
+        &main_server,
+        "openai",
+        "gpt-5-main",
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+        false,
+    );
+    let small = route_for_server(
+        &small_server,
+        "ollama",
+        "qwen3:8b",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    let main_clone = main.clone();
+    let router = AuxModelRouter::new(
+        SmallModelRoute::Unconfigured,
+        Arc::new(move || main_clone.clone()),
+        None,
+        None,
+        Arc::new(SamplerAuxClient::native()),
+    );
+
+    let cancel = CancellationToken::new();
+    let items = vec![
+        ConversationItem::user("add live small model config"),
+        ConversationItem::assistant("Done.", vec![]),
+    ];
+    assert_eq!(generate_session_title(&router, &items, &cancel).await, None);
+
+    router.set_small_model(SmallModelRoute::Available(small.clone()));
+    let (route, distinct) = router.resolve_route(AuxModelRole::SessionTitle).unwrap();
+    assert!(distinct);
+    assert_eq!(route.model_id, "qwen3:8b");
+    assert_eq!(
+        generate_session_title(&router, &items, &cancel).await,
+        Some("Live small model title".to_string())
+    );
+    assert_eq!(
+        classify_difficulty(&router, "refactor runtime router", &cancel).await,
+        Some(DifficultyLevel::Complex)
+    );
+
+    router.set_small_model(SmallModelRoute::Unconfigured);
+    assert!(router.resolve_route(AuxModelRole::SessionTitle).is_err());
+    assert_eq!(generate_session_title(&router, &items, &cancel).await, None);
+    let (diff_route, diff_distinct) = router
+        .resolve_route(AuxModelRole::DifficultyClassify)
+        .unwrap();
+    assert!(!diff_distinct);
+    assert_eq!(diff_route.model_id, main.model_id);
+    assert_eq!(
+        classify_difficulty(&router, "format a readme", &cancel).await,
+        Some(DifficultyLevel::Simple)
+    );
+}

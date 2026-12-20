@@ -256,6 +256,7 @@ fn size_model_keeps_an_option_when_card_has_three_rows() {
         let model = sample_model_overlay();
         v.overlay(OverlayCommand::Open(OverlayOpen::Model {
             current: model.current,
+            small: None,
             entries: model.entries,
         }));
         v.draw().unwrap();

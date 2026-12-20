@@ -1095,7 +1095,9 @@ impl Tool for SpawnAgentTool {
         let model = args.model.as_deref();
         if let Some(grade) = model {
             if !self.model_grades {
-                return invalid_arguments("No model grades configured. Omit model.");
+                return invalid_arguments(
+                    "No small model configured (model grades unavailable). Omit model, or configure one with /model --small <model>.",
+                );
             }
             if !matches!(grade, "small" | "default") {
                 return invalid_arguments(

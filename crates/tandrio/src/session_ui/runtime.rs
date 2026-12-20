@@ -486,6 +486,7 @@ struct SharedRouteCatalogInner {
     default_thinking_level: ThinkingLevel,
     origins: SubagentOrigins,
     child_resolver: Option<Arc<dyn shell::ChildConfigResolver>>,
+    small_model: SmallModelRoute,
 }
 
 pub(crate) struct RootSessionConfig {
@@ -508,7 +509,6 @@ pub(crate) struct RouteMemory {
     pub startup_origin: Option<ProviderOrigin>,
     /// Startup `--api` / `--base-url` / env overrides reapplied by `/model` and `/reload`.
     pub endpoint_inputs: ProcessEndpointInputs,
-    pub small_model: SmallModelRoute,
 }
 
 impl RouteMemory {
@@ -537,6 +537,7 @@ impl RouteMemory {
                 default_thinking_level: routing.default_thinking_level,
                 origins: wiring.subagent_origins().clone(),
                 child_resolver,
+                small_model,
             })),
         };
         if let Some(startup) = routing.startup_route.clone() {
@@ -548,7 +549,6 @@ impl RouteMemory {
                     live_config: Arc::new(Mutex::new(None)),
                     startup_origin,
                     endpoint_inputs: ProcessEndpointInputs::default(),
-                    small_model,
                 };
             }
         }
@@ -567,7 +567,6 @@ impl RouteMemory {
             live_config: Arc::new(Mutex::new(None)),
             startup_origin,
             endpoint_inputs: ProcessEndpointInputs::default(),
-            small_model,
         }
     }
 
@@ -586,6 +585,23 @@ impl RouteMemory {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .default_thinking_level
+    }
+
+    pub(crate) fn small_model(&self) -> SmallModelRoute {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .small_model
+            .clone()
+    }
+
+    pub(crate) fn set_small_model(&self, route: SmallModelRoute) {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .small_model = route;
     }
 
     pub(crate) fn set_routes(

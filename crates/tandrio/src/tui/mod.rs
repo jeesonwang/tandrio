@@ -207,6 +207,7 @@ mod tests {
         assert_eq!(
             v.overlay(OverlayCommand::Open(OverlayOpen::Model {
                 current: "gpt-5".into(),
+                small: None,
                 entries: vec![crate::ui::ModelPickerEntry {
                     context_window: None,
                     token: "gpt-5".into(),

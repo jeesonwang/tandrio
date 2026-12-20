@@ -22,8 +22,8 @@ mod write;
 pub use acp::{load_acp_config, AcpConfig, HelperBinding, WorkspaceProfileConfig};
 pub use env::{EnvSnapshot, ProcessEndpointInputs};
 pub use models::{
-    load_model_catalog, resolve_model_token, ModelCapabilities, ModelCatalogEntry,
-    ModelCatalogLoad, ModelTokenError, ResolvedModel,
+    load_model_catalog, resolve_model_token, resolve_model_token_preferring_provider,
+    ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad, ModelTokenError, ResolvedModel,
 };
 pub use policy::session_policy_from_app_config;
 pub use providers::{
@@ -42,8 +42,8 @@ pub(crate) use write::{
 };
 pub use write::{
     read_startup_model, write_config_atomic, write_follow_up_behavior, write_model_thinking_level,
-    write_skills_disabled, write_top_level_string, write_top_level_u8, write_worktree_clone_deps,
-    write_worktree_mode, ConfigWriteError, SkillsDisabledError,
+    write_skills_disabled, write_small_model, write_top_level_string, write_top_level_u8,
+    write_worktree_clone_deps, write_worktree_mode, ConfigWriteError, SkillsDisabledError,
 };
 
 use acp::load_acp_document;

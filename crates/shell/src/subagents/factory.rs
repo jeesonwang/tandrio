@@ -310,7 +310,7 @@ pub struct ChildSessionFactory {
     session_log_limit_bytes: Option<u64>,
     tandrio_home: Option<PathBuf>,
     protected_skill_roots: Vec<PathBuf>,
-    small_model: crate::aux_model::SmallModelRoute,
+    small_model: crate::aux_model::SmallModelSlot,
     aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
     host_interaction_mode: agent::InteractionMode,
     host_tool_scope: tools::ToolScope,
@@ -336,7 +336,9 @@ impl ChildSessionFactory {
             session_log_limit_bytes: None,
             tandrio_home: None,
             protected_skill_roots: Vec::new(),
-            small_model: crate::aux_model::SmallModelRoute::Unconfigured,
+            small_model: crate::aux_model::SmallModelSlot::new(
+                crate::aux_model::SmallModelRoute::Unconfigured,
+            ),
             aux_llm_client: None,
             host_interaction_mode: agent::InteractionMode::Interactive,
             host_tool_scope: tools::ToolScope::All,
@@ -355,7 +357,12 @@ impl ChildSessionFactory {
     }
 
     pub fn with_small_model(mut self, small_model: crate::aux_model::SmallModelRoute) -> Self {
-        self.small_model = small_model;
+        self.small_model = crate::aux_model::SmallModelSlot::new(small_model);
+        self
+    }
+
+    pub(crate) fn with_small_model_slot(mut self, slot: crate::aux_model::SmallModelSlot) -> Self {
+        self.small_model = slot;
         self
     }
 
@@ -374,8 +381,9 @@ impl ChildSessionFactory {
         &self,
         routes: &[crate::session::RouteSnapshot],
     ) -> crate::aux_model::SmallModelRoute {
-        let crate::aux_model::SmallModelRoute::Available(route) = &self.small_model else {
-            return self.small_model.clone();
+        let small_model = self.small_model.get();
+        let crate::aux_model::SmallModelRoute::Available(route) = &small_model else {
+            return small_model;
         };
         if self.is_provider_disabled(&route.route_name) {
             return crate::aux_model::SmallModelRoute::UnavailableInConnection {
@@ -1268,7 +1276,7 @@ impl ChildSessionFactory {
                 sampling_access: self.sampling_access.clone(),
                 aux_sampling_access: self.aux_sampling_access.clone(),
                 disabled_providers: self.disabled_providers.clone(),
-                small_model: self.small_model.clone(),
+                small_model: self.small_model.get(),
                 aux_llm_client: self.aux_llm_client.clone(),
                 role_catalog: shared_role_catalog
                     .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(role_catalog.clone()))),

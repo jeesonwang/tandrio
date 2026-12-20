@@ -847,11 +847,19 @@ async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
     if !ctx.auto_title_enabled {
         return;
     }
-    if !matches!(
-        ctx.aux_model.small_model(),
-        crate::aux_model::SmallModelRoute::Available(_)
-    ) {
-        return;
+    match ctx.aux_model.small_model() {
+        crate::aux_model::SmallModelRoute::Available(_) => {}
+        crate::aux_model::SmallModelRoute::Unconfigured => {
+            if matches!(ctx.chat.auto_title_context(40).await, Ok(Some(_)))
+                && ctx.aux_model.try_claim_auto_title_unconfigured_notice()
+            {
+                let _ = ctx.events.send(SessionEvent::Notice {
+                    text: "Auto-generating a title requires a small model. Configure one with /model --small <model>, or pass a name with /rename <name>.".to_string(),
+                });
+            }
+            return;
+        }
+        crate::aux_model::SmallModelRoute::UnavailableInConnection { .. } => return,
     }
     let Ok(Some(title_ctx)) = ctx.chat.auto_title_context(40).await else {
         return;

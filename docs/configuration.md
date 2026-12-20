@@ -197,7 +197,7 @@ Headless `-p` runs use the same trust settings without showing the card. A permi
 
 ## Subagent model selection
 
-The `small` grade uses the provider and model in `[small_model]`. The `default` grade inherits the parent's current model. When `[small_model]` is absent or unavailable, the tool omits the `model` parameter and roles using `@small` inherit the parent model.
+The `small` grade uses the provider and model in `[small_model]`. The `default` grade inherits the parent's current model. When `[small_model]` is absent or unavailable, the tool omits the `model` parameter and roles using `@small` inherit the parent model (with a visible notice pointing to `/model --small <model>`).
 
 | Built-in role | Role file setting | Default history |
 | --- | --- | --- |
@@ -221,7 +221,16 @@ Run `python3 scripts/verify_delegation_live.py --route local/main --small local/
 
 ## Auxiliary `[small_model]`, `--auto` / `/permissions auto`, and `/effort auto`
 
-`[small_model]` points auxiliary tasks (session auto-title generation, `/effort auto` prompt difficulty estimation, and Stage 1 of `--auto` / `/permissions auto` approval classification) at a configured provider/model pair:
+`[small_model]` points auxiliary tasks (session auto-title generation, `/effort auto` prompt difficulty estimation, and Stage 1 of `--auto` / `/permissions auto` approval classification) and the subagent `small` grade at a configured provider/model pair.
+
+You can configure `[small_model]` interactively without editing `config.toml` by hand:
+
+- **Slash command:** `/model --small <model>` sets `[small_model]` (bare model IDs prefer the current session's provider when ambiguous and list candidates otherwise), and `/model --small none` clears it.
+- **Model picker:** Inside `/model`, press `Space` on a focused row to set or clear `[small_model]` (marked with `[small]`), or `Ctrl+X` to clear it, without changing the current main model.
+
+Both entry points update `[small_model]` in `config.toml` while preserving all other settings, and take effect immediately for subsequent auto-titles, `small` subagent spawns, `--auto` / `/permissions auto` classifications, and `/effort auto` calls without restarting or running `/reload`.
+
+You can also configure `[small_model]` directly in `config.toml`:
 
 ```toml
 [[providers]]

@@ -199,9 +199,9 @@ const COMMANDS: &[SlashEntry] = &[
     },
     SlashEntry {
         command: "/model",
-        help: "Switch model for this session",
+        help: "Switch model or small model for this session",
         tab: "/model ",
-        ghost: " [provider/id]",
+        ghost: " [provider/id | --small <model|none>]",
     },
     SlashEntry {
         command: "/effort",
@@ -852,9 +852,9 @@ mod tests {
                 ),
                 (
                     "/model",
-                    "Switch model for this session",
+                    "Switch model or small model for this session",
                     "/model ",
-                    " [provider/id]"
+                    " [provider/id | --small <model|none>]"
                 ),
                 (
                     "/effort",

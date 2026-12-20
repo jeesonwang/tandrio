@@ -36,6 +36,10 @@ impl PreparedSession {
         self.turn_ctx.aux_model.root_cache_switch.clone()
     }
 
+    pub(crate) fn small_model_slot(&self) -> crate::aux_model::SmallModelSlot {
+        self.turn_ctx.aux_model.small_model_slot()
+    }
+
     pub(crate) fn set_subagent_tree_config(
         &mut self,
         wait_bounds: tools::WaitBounds,

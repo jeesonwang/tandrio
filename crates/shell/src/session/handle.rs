@@ -2776,6 +2776,18 @@ impl SessionHandle {
             .await?
     }
 
+    pub async fn set_small_model(
+        &self,
+        small_model: crate::aux_model::SmallModelRoute,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::SetSmallModel {
+            small_model,
+            respond_to: tx,
+        });
+        self.receipt(rx, "set_small_model", false).await?
+    }
+
     pub async fn set_route(&self, route_name: String, model_id: String) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::SetRoute {

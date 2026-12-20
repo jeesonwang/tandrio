@@ -436,6 +436,39 @@ pub fn resolve_model_token(
     })
 }
 
+/// Resolve `token` against `catalog`, breaking bare-ID ambiguity in favor of `parent_provider`.
+pub fn resolve_model_token_preferring_provider(
+    catalog: &ProviderCatalog,
+    parent_provider: Option<&str>,
+    token: &str,
+) -> Result<ResolvedModel, ModelTokenError> {
+    match resolve_model_token(catalog, token) {
+        Err(ModelTokenError::Ambiguous {
+            token: tok,
+            choices,
+        }) => {
+            if let Some(provider_id) = parent_provider.map(str::trim).filter(|p| !p.is_empty()) {
+                let mut matching = catalog
+                    .providers
+                    .iter()
+                    .filter(|p| p.route_name == provider_id)
+                    .flat_map(|p| p.models.iter().filter(|m| m.id == tok).map(move |m| (p, m)));
+                if let (Some((provider, model)), None) = (matching.next(), matching.next()) {
+                    return Ok(ResolvedModel {
+                        route_name: provider.route_name.clone(),
+                        model: model.clone(),
+                    });
+                }
+            }
+            Err(ModelTokenError::Ambiguous {
+                token: tok,
+                choices,
+            })
+        }
+        other => other,
+    }
+}
+
 pub(super) struct StartupWindows {
     pub(super) context_window: u64,
     pub(super) context_window_overridden: bool,
@@ -747,8 +780,8 @@ mod tests {
         ProviderDefinition,
     };
     use super::{
-        model_catalog_from_file, model_from_entry, resolve_model_token, synthetic_model,
-        ModelTokenError,
+        model_catalog_from_file, model_from_entry, resolve_model_token,
+        resolve_model_token_preferring_provider, synthetic_model, ModelTokenError,
     };
     use protocol::{ApiBackend, AuthScheme, ThinkingLevel};
     use sampler::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS};
@@ -1790,5 +1823,36 @@ id = "gpt-5"
             .warnings
             .iter()
             .any(|warning| warning.contains("unknown api: nope")));
+    }
+
+    #[test]
+    fn resolve_model_token_preferring_provider_prefers_parent_and_lists_candidates() {
+        let catalog = token_catalog(vec![
+            token_provider("a", &["shared", "only-a"]),
+            token_provider("b", &["shared", "only-b"]),
+        ]);
+        let preferred =
+            resolve_model_token_preferring_provider(&catalog, Some("b"), "shared").unwrap();
+        assert_eq!(preferred.route_name, "b");
+        assert_eq!(preferred.model.id, "shared");
+
+        let explicit =
+            resolve_model_token_preferring_provider(&catalog, Some("b"), "a/shared").unwrap();
+        assert_eq!(explicit.route_name, "a");
+        assert_eq!(explicit.model.id, "shared");
+
+        let ambiguous =
+            resolve_model_token_preferring_provider(&catalog, Some("c"), "shared").unwrap_err();
+        assert_eq!(
+            ambiguous,
+            ModelTokenError::Ambiguous {
+                token: "shared".to_string(),
+                choices: vec!["a/shared".to_string(), "b/shared".to_string()],
+            }
+        );
+
+        let no_parent =
+            resolve_model_token_preferring_provider(&catalog, None, "shared").unwrap_err();
+        assert!(matches!(no_parent, ModelTokenError::Ambiguous { .. }));
     }
 }

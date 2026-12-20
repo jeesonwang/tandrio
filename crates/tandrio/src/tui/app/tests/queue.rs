@@ -1589,6 +1589,7 @@ fn open_queue_closes_copy_status_model_rename() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     assert!(v.overlays.queue.is_some());

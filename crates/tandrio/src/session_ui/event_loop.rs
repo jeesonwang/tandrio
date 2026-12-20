@@ -749,7 +749,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             context_window: sampler.context_window,
             auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
             base_url: sampler.base_url.clone(),
-            small_model: route_memory.small_model.clone(),
+            small_model: route_memory.small_model(),
         },
         catalog,
         follow_up,
@@ -1519,6 +1519,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                         rt.status.used_tokens = None;
                         rt.status.cache_usage = Default::default();
                         rt.status.effort_auto = rt.handle.effort_auto();
+                        rt.status.small_model = rt.route_memory.small_model();
                         rt.bind_and_sync_effective_permission(view).await;
                         refresh_route_chrome(&mut rt, view);
                         view.bind_subagent_reader(rt.handle.agent_control());

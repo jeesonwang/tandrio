@@ -1911,6 +1911,7 @@ fn set_permission_preview_closes_model_overlay() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     assert!(v.overlays.model.is_some());
@@ -1926,6 +1927,7 @@ fn set_permission_ask_closes_model_overlay() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: sample_model_overlay().current,
+        small: None,
         entries: sample_model_overlay().entries,
     }));
     assert!(v.overlays.model.is_some());

@@ -15,10 +15,11 @@ use tokio::sync::oneshot;
 
 use crate::config::{
     available_provider_count, catalog_is_implicit_only, load_process_catalog,
-    load_process_catalog_document, resolve_model_token, write_model_thinking_level,
-    write_skills_disabled, ConfigDocument, ConfigSources, ConfigWriteError, CredentialPolicy,
-    FollowUpBehavior, ModelCapabilities, ModelTokenError, ProcessEndpointInputs, ProviderCatalog,
-    ProviderDefinition, ResolvedModel, DEFAULT_BASE_URL,
+    load_process_catalog_document, resolve_model_token, resolve_model_token_preferring_provider,
+    write_model_thinking_level, write_skills_disabled, write_small_model, ConfigDocument,
+    ConfigSources, ConfigWriteError, CredentialPolicy, FollowUpBehavior, ModelCapabilities,
+    ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel,
+    DEFAULT_BASE_URL,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
@@ -139,13 +140,41 @@ pub(crate) async fn sync_changes_parent_name_for_prompt_started(
     view.set_changes_parent_name(resolved.as_deref());
 }
 
+pub(crate) fn small_model_picker_token(
+    catalog: &ProviderCatalog,
+    route: &SmallModelRoute,
+) -> Option<String> {
+    let implicit = catalog_is_implicit_only(catalog);
+    match route {
+        SmallModelRoute::Available(snap) => {
+            let provider = if snap.route_name.is_empty() {
+                "default"
+            } else {
+                snap.route_name.as_str()
+            };
+            Some(model_footer_label(provider, &snap.model_id, implicit))
+        }
+        SmallModelRoute::UnavailableInConnection { provider, model } => {
+            let provider = if provider.is_empty() {
+                "default"
+            } else {
+                provider.as_str()
+            };
+            Some(model_footer_label(provider, model, implicit))
+        }
+        SmallModelRoute::Unconfigured => None,
+    }
+}
+
 pub(crate) fn model_overlay_from(
     catalog: &ProviderCatalog,
     route_name: &str,
     model_id: &str,
-) -> (String, Vec<ModelPickerEntry>) {
+    small_model: &SmallModelRoute,
+) -> (String, Option<String>, Vec<ModelPickerEntry>) {
     let implicit = catalog_is_implicit_only(catalog);
     let current = model_footer_label(route_name, model_id, implicit);
+    let small = small_model_picker_token(catalog, small_model);
     let mut entries = Vec::new();
     for provider in &catalog.providers {
         for model in &provider.models {
@@ -162,7 +191,7 @@ pub(crate) fn model_overlay_from(
             });
         }
     }
-    (current, entries)
+    (current, small, entries)
 }
 
 fn picker_name(model: &ModelCapabilities) -> String {
@@ -266,7 +295,7 @@ pub(crate) fn small_model_status_label(route: &SmallModelRoute) -> String {
         SmallModelRoute::UnavailableInConnection { provider, model } => {
             format!("{provider}/{model} (unavailable)")
         }
-        SmallModelRoute::Unconfigured => "main (fallback)".to_string(),
+        SmallModelRoute::Unconfigured => "main (fallback) · /model --small <model>".to_string(),
     }
 }
 
@@ -863,6 +892,7 @@ pub(super) fn reload_model_catalog_with_origins(
 pub(crate) fn dump_model_catalog(
     view: &mut dyn SessionView,
     current: &str,
+    small: Option<&str>,
     entries: &[ModelPickerEntry],
 ) {
     let mut current_name = None;
@@ -872,6 +902,9 @@ pub(crate) fn dump_model_catalog(
         if !entry.provider.is_empty() {
             line.push_str(&format!(" [{}]", entry.provider));
         }
+        if small == Some(entry.token.as_str()) {
+            line.push_str(" [small]");
+        }
         view.system(&line, SystemKind::Info);
         if entry.token == current {
             current_name = Some(entry.name.clone());
@@ -880,6 +913,9 @@ pub(crate) fn dump_model_catalog(
     if let Some(name) = current_name {
         view.system("", SystemKind::Info);
         view.system(&format!("  Model Name: {name}"), SystemKind::Info);
+    }
+    if let Some(small_token) = small {
+        view.system(&format!("  Small Model: {small_token}"), SystemKind::Info);
     }
 }
 
@@ -1114,13 +1150,19 @@ pub(crate) async fn start_model_switch(
             view,
         )
         .await;
-        let (current, entries) = model_overlay_from(catalog, &status.route_name, &status.model_id);
+        let (current, small, entries) = model_overlay_from(
+            catalog,
+            &status.route_name,
+            &status.model_id,
+            &status.small_model,
+        );
         if view.overlay(OverlayCommand::Open(OverlayOpen::Model {
             current: current.clone(),
+            small: small.clone(),
             entries: entries.clone(),
         })) == OverlayAck::Unhosted
         {
-            dump_model_catalog(view, &current, &entries);
+            dump_model_catalog(view, &current, small.as_deref(), &entries);
         }
         return None;
     };
@@ -1154,6 +1196,144 @@ pub(crate) async fn start_model_switch(
         return None;
     }
     submit_model_switch(handle, resolved, catalog, memory, status, None, view)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_small_model_command(
+    handle: &SessionHandle,
+    target: Option<String>,
+    pending_model_switch: &Option<PendingModelSwitch>,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
+    skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
+    config_path: Option<&Path>,
+    catalog: &mut ProviderCatalog,
+    shown_warnings: &mut HashSet<String>,
+    memory: &mut RouteMemory,
+    status: &mut StatusSnapshot,
+    view: &mut dyn SessionView,
+) {
+    if pending_model_switch.is_some() {
+        model_notice(view, "Model switch already in progress");
+        return;
+    }
+    let Some(token) = target else {
+        if let Some(path) = config_path {
+            if let Err(err) = write_small_model(path, None) {
+                model_notice(view, &format!("failed to clear small model: {err}"));
+                return;
+            }
+        }
+        if let Err(err) = handle.set_small_model(SmallModelRoute::Unconfigured).await {
+            model_notice(view, &format!("failed to clear small model: {err}"));
+            return;
+        }
+        memory.set_small_model(SmallModelRoute::Unconfigured);
+        status.small_model = SmallModelRoute::Unconfigured;
+        let (current, small, entries) = model_overlay_from(
+            catalog,
+            &status.route_name,
+            &status.model_id,
+            &status.small_model,
+        );
+        let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Model {
+            current,
+            small,
+            entries,
+        }));
+        ephemeral_info(view, "small model cleared", ToastKind::Info);
+        return;
+    };
+    let busy = session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
+        || skills_rx.is_some()
+        || reload_rx.is_some();
+    if !busy && config_path.is_some_and(Path::exists) {
+        let _ = refresh_model_routes(
+            handle,
+            config_path,
+            catalog,
+            shown_warnings,
+            memory,
+            status,
+            view,
+        )
+        .await;
+    }
+    let parent_provider = if status.route_name.is_empty() {
+        "default"
+    } else {
+        status.route_name.as_str()
+    };
+    let resolved =
+        match resolve_model_token_preferring_provider(catalog, Some(parent_provider), &token) {
+            Ok(resolved) => resolved,
+            Err(ModelTokenError::Unknown { token }) => {
+                model_notice(view, &format!("unknown model: {token}"));
+                return;
+            }
+            Err(ModelTokenError::Ambiguous { token, choices }) => {
+                model_notice(
+                    view,
+                    &format!("ambiguous model: {token} ({})", choices.join(", ")),
+                );
+                return;
+            }
+        };
+    let snapshot = memory
+        .routes()
+        .into_iter()
+        .find(|route| {
+            let route_name = if route.route_name.is_empty() {
+                "default"
+            } else {
+                route.route_name.as_str()
+            };
+            route_name == resolved.route_name && route.model_id == resolved.model.id
+        })
+        .or_else(|| {
+            catalog
+                .providers
+                .iter()
+                .find(|provider| provider.route_name == resolved.route_name)
+                .map(|provider| crate::route_snapshot_for_model(catalog, provider, &resolved.model))
+        });
+    let Some(snapshot) = snapshot else {
+        model_notice(view, "unknown model");
+        return;
+    };
+    if let Some(path) = config_path {
+        if let Err(err) = write_small_model(path, Some((&resolved.route_name, &resolved.model.id)))
+        {
+            model_notice(view, &format!("failed to save small model: {err}"));
+            return;
+        }
+    }
+    let next_route = SmallModelRoute::Available(snapshot);
+    if let Err(err) = handle.set_small_model(next_route.clone()).await {
+        model_notice(view, &format!("failed to update small model: {err}"));
+        return;
+    }
+    memory.set_small_model(next_route.clone());
+    status.small_model = next_route;
+    let (current, small, entries) = model_overlay_from(
+        catalog,
+        &status.route_name,
+        &status.model_id,
+        &status.small_model,
+    );
+    let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Model {
+        current,
+        small,
+        entries,
+    }));
+    let label = model_footer_label(
+        &resolved.route_name,
+        &resolved.model.id,
+        catalog_is_implicit_only(catalog),
+    );
+    ephemeral_info(view, &format!("small model: {label}"), ToastKind::Info);
 }
 
 fn submit_model_switch(
@@ -1508,7 +1688,13 @@ pub(crate) async fn handle_effort_command(
             Ok(()) => {
                 status.effort_auto = true;
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Effort));
-                if !view.hosts_overlays() {
+                if matches!(status.small_model, SmallModelRoute::Unconfigured) {
+                    ephemeral_info(
+                        view,
+                        "thinking auto · using main model (/model --small <model>)",
+                        ToastKind::Info,
+                    );
+                } else if !view.hosts_overlays() {
                     view.system("thinking auto", SystemKind::Info);
                 }
                 return true;
@@ -1625,9 +1811,15 @@ pub(crate) async fn handle_rename_command(
     handle: &SessionHandle,
     title: Option<String>,
     reset: bool,
+    small_model: &SmallModelRoute,
     view: &mut dyn SessionView,
 ) {
     if reset {
+        let message = if matches!(small_model, SmallModelRoute::Unconfigured) {
+            "title reset; auto-generating a title requires a small model (/model --small <model>)"
+        } else {
+            "title reset"
+        };
         persist_session_meta(
             handle,
             SessionMetaItem {
@@ -1635,7 +1827,7 @@ pub(crate) async fn handle_rename_command(
                 manual: false,
                 creation_source: None,
             },
-            "title reset",
+            message,
             view,
         )
         .await;

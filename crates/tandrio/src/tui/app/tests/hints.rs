@@ -309,6 +309,7 @@ fn empty_picker_and_copy_lists_do_not_advertise_actions() {
                 v.overlays.model = Some(ModelState {
                     detail_scroll: None,
                     current: "m".into(),
+                    small: None,
                     entries: Vec::new(),
                     selected: 0,
                 })
@@ -366,12 +367,16 @@ fn mode_pickers_advertise_navigation_select_and_close() {
     v.overlays.model = Some(ModelState {
         detail_scroll: None,
         current: sample.current,
+        small: None,
         entries: sample.entries,
         selected: 0,
     });
     v.draw().unwrap();
     assert!(
-        buffer_has(&v, "↑/↓ select · → details · Enter choose · Esc close"),
+        buffer_has(
+            &v,
+            "↑/↓ select · Enter main · Space set small · → details · Esc close"
+        ),
         "{}",
         v.test_backend()
     );

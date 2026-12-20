@@ -585,6 +585,10 @@ pub enum SessionCommand {
         origins: Option<RouteCatalogOrigins>,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    SetSmallModel {
+        small_model: crate::aux_model::SmallModelRoute,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     SetAutoCompactThreshold {
         percent: u8,
     },
