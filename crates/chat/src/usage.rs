@@ -202,14 +202,24 @@ pub fn estimate_items_tokens_with_extension_context(
     items: &[ConversationItem],
     extension_context: &str,
 ) -> u64 {
-    let mut bytes = estimate_items_bytes(items);
+    estimate_visible_tokens(items.iter(), extension_context, 0)
+}
+
+pub(crate) fn estimate_visible_tokens<'a>(
+    items: impl Iterator<Item = &'a ConversationItem>,
+    extension_context: &str,
+    saved_bytes: usize,
+) -> u64 {
+    let mut items = items.peekable();
+    let mut bytes = 0;
     if !extension_context.is_empty() {
-        if matches!(items.first(), Some(ConversationItem::System(system)) if !system.content.is_empty())
+        if matches!(items.peek(), Some(ConversationItem::System(system)) if !system.content.is_empty())
         {
             bytes += 2;
         }
         bytes += extension_context.len();
     }
+    bytes += estimate_items_bytes(items).saturating_sub(saved_bytes);
     bytes.div_ceil(4) as u64
 }
 
@@ -304,7 +314,7 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
     estimate_items_bytes(items).div_ceil(4) as u64
 }
 
-fn estimate_items_bytes(items: &[ConversationItem]) -> usize {
+fn estimate_items_bytes<'a>(items: impl IntoIterator<Item = &'a ConversationItem>) -> usize {
     let mut bytes = 0usize;
     for item in items {
         match item {

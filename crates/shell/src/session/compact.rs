@@ -594,43 +594,17 @@ async fn estimated_context_tokens(
 }
 
 fn estimate_candidate_request_tokens(
-    items: &[ConversationItem],
+    mut items: Vec<ConversationItem>,
     tool_defs: &[protocol::ToolSpec],
     extension_context: &str,
     provider_scope: &ProviderScope,
     accepts_images: bool,
 ) -> u64 {
-    let mut items = items.to_vec();
     chat::attach_extension_context(&mut items, extension_context);
     let filtered = protocol::filter_images_for_model(&items, accepts_images);
     let request =
         ConversationRequest::new(provider_scope.clone(), filtered.items, tool_defs.to_vec());
     estimate_request_token_budget(&request).input_tokens()
-}
-
-fn estimate_candidate_request_tokens_excluding(
-    items: &[ConversationItem],
-    excluded: Option<&BTreeSet<u64>>,
-    tool_defs: &[protocol::ToolSpec],
-    extension_context: &str,
-    provider_scope: &ProviderScope,
-    accepts_images: bool,
-) -> u64 {
-    let visible;
-    let items = match excluded {
-        Some(excluded) if !excluded.is_empty() => {
-            visible = chat::omit_excluded_turns(items, excluded);
-            &visible
-        }
-        _ => items,
-    };
-    estimate_candidate_request_tokens(
-        items,
-        tool_defs,
-        extension_context,
-        provider_scope,
-        accepts_images,
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -1141,6 +1115,7 @@ struct CompactionParams<'a> {
 
 #[derive(Clone, Copy)]
 struct TargetEvalContext<'a> {
+    snapshot: &'a CompactSnapshot,
     budget: u64,
     tool_defs: &'a [protocol::ToolSpec],
     extension_context: &'a str,
@@ -1151,9 +1126,9 @@ struct TargetEvalContext<'a> {
 
 impl TargetEvalContext<'_> {
     fn estimate_tokens(&self, items: &[ConversationItem]) -> u64 {
-        estimate_candidate_request_tokens_excluding(
-            items,
-            self.excluded,
+        estimate_candidate_request_tokens(
+            self.snapshot
+                .candidate_model_context(items, self.excluded.unwrap_or(&BTreeSet::new())),
             self.tool_defs,
             self.extension_context,
             self.scope,
@@ -1353,6 +1328,7 @@ async fn compact_full_replace(
         target_spec.map_or(ctx.accepts_images, |spec| spec.target_accepts_images);
     let target_excluded = target_spec.map(|_| &excluded);
     let eval_ctx = TargetEvalContext {
+        snapshot: &snapshot,
         budget: fit_budget,
         tool_defs: &tool_defs,
         extension_context,
@@ -1795,7 +1771,8 @@ async fn compact_full_replace(
     let tools_for_budget = tool_defs.clone();
     let extension_for_budget = extension_context.to_string();
     let scope = fit_scope.clone();
-    let excluded_for_budget = target_excluded.cloned();
+    let excluded_for_budget = target_excluded.cloned().unwrap_or_default();
+    let budget_snapshot = snapshot.clone();
     // An irreducible skeleton may still exceed the window for standard compaction.
     // Target-constrained compaction rejects overflow above and enforces strict target budget B.
     let budget = CompactCommitBudget {
@@ -1804,9 +1781,8 @@ async fn compact_full_replace(
             |spec| spec.target_budget_tokens,
         ),
         estimate: Arc::new(move |merged| {
-            estimate_candidate_request_tokens_excluding(
-                merged,
-                excluded_for_budget.as_ref(),
+            estimate_candidate_request_tokens(
+                budget_snapshot.candidate_model_context(merged, &excluded_for_budget),
                 &tools_for_budget,
                 &extension_for_budget,
                 &scope,
@@ -1822,7 +1798,10 @@ async fn compact_full_replace(
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
-    let committed = ctx.chat.commit_compact(snapshot, fitted, budget).await?;
+    let committed = ctx
+        .chat
+        .commit_compact(snapshot.clone(), fitted, budget)
+        .await?;
     if !committed.applied {
         return Ok(CompactOutcome::Failed {
             message: "compaction persistence failed before commit".into(),
@@ -6339,7 +6318,7 @@ mod tests {
             }),
         ];
         let skeleton_plus_summary =
-            estimate_candidate_request_tokens(&bare_skeleton, &tool_defs, "", &target_scope, false);
+            estimate_candidate_request_tokens(bare_skeleton, &tool_defs, "", &target_scope, false);
         // Budget accommodates compacted skeleton + summary, but NOT the 4000-byte notice.
         let fold_out = compact_chat_for_target(
             &ctx_fold,
@@ -6489,7 +6468,7 @@ mod tests {
             }),
         ];
         let seed_with_notice_tokens = estimate_candidate_request_tokens(
-            &seed_skeleton_with_notice,
+            seed_skeleton_with_notice,
             &tool_defs,
             "",
             &target_scope,
@@ -6596,7 +6575,7 @@ mod tests {
         let tool_defs = tools_snap.definitions();
         let live_env = resolve_live_environment(&ctx_a);
         let visible_base_tokens = estimate_candidate_request_tokens(
-            &[
+            vec![
                 ConversationItem::system("sys"),
                 ConversationItem::user(live_env.clone()),
             ],
@@ -6728,7 +6707,7 @@ mod tests {
             }),
         ];
         let budget_b = estimate_candidate_request_tokens(
-            &visible_skeleton_b,
+            visible_skeleton_b,
             &tool_defs,
             "",
             &target_scope,

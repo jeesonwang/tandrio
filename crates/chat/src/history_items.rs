@@ -1,6 +1,7 @@
 //! Actual in-process history allocations. Claims follow positions and moves,
 //! never payload equality. Public readers retain these actual allocations.
 use crate::native_append::{NativeHistoryOwner, NativeOccurrenceProof};
+use crate::readonly_results::RequestProjection;
 use crate::{ChatError, ChatResult};
 use protocol::{ContentBudget, ContentReservation, ConversationItem};
 use std::{mem::size_of, ops::Deref, sync::Arc};
@@ -56,6 +57,12 @@ pub enum LiveRequestRow {
     /// Shared by clones of this exact persisted row. Admission occurs once,
     /// when the row first reaches a successfully submitted model request.
     ObservedTool(Arc<std::sync::atomic::AtomicBool>),
+    /// Request-only projection of an observed read. The earlier row contains
+    /// its verified text. The persisted slot always stays an ObservedTool.
+    RepeatedRead {
+        submitted: Arc<std::sync::atomic::AtomicBool>,
+        source_row: usize,
+    },
     Steer(Arc<SteerReads>),
 }
 
@@ -856,14 +863,48 @@ impl HistoryItems {
         }
         self.trim_growth();
     }
+    /// Budget and route checks consume the same visible content as sampling.
+    /// Only this prepaid copy is shortened. Replay snapshots retain full rows.
+    pub(crate) fn projected_usage_snapshot(
+        &self,
+        is_v4: bool,
+        excluded: &std::collections::BTreeSet<u64>,
+        ledger: &crate::TokenLedger,
+    ) -> ChatResult<(HistorySnapshot, crate::TokenLedger)> {
+        let projection =
+            RequestProjection::new(self, is_v4, excluded, ledger.usage_anchor_item_count);
+        let visible =
+            self.projected_prepaid(excluded, self.prepare_readonly_clone()?, &projection)?;
+        Ok((visible.into_snapshot()?, projection.ledger(ledger)))
+    }
+
+    pub(crate) fn projected_prepaid(
+        &self,
+        excluded: &std::collections::BTreeSet<u64>,
+        permit: ClonePermit,
+        projection: &RequestProjection,
+    ) -> ChatResult<Self> {
+        let mut visible = self.filtered_prepaid(excluded, permit)?;
+        projection.apply(&mut visible.items);
+        Ok(visible)
+    }
+
     pub(crate) fn filtered_prepaid(
         &self,
         excluded: &std::collections::BTreeSet<u64>,
         permit: ClonePermit,
     ) -> ChatResult<Self> {
         let mut out = self.clone_prepaid(permit)?;
+        out.retain_visible(excluded);
+        Ok(out)
+    }
+
+    fn retain_visible(&mut self, excluded: &std::collections::BTreeSet<u64>) {
+        if excluded.is_empty() {
+            return;
+        }
         let mut skipping = false;
-        out.retain(|item| {
+        self.retain(|item| {
             if let ConversationItem::User(user) = item {
                 skipping = user.prompt_index.is_some_and(|i| excluded.contains(&i));
                 return !skipping;
@@ -875,7 +916,6 @@ impl HistoryItems {
                     | ConversationItem::Route(_)
             ) || !skipping
         });
-        Ok(out)
     }
     pub(crate) fn proves(&self, epoch: u64, index: usize, item: &ConversationItem) -> bool {
         self.owners
@@ -1313,6 +1353,35 @@ fn missing_tool_repairs(
         index = scan;
     }
     repairs
+}
+
+impl crate::CompactSnapshot {
+    /// Model-facing copy for a candidate budget check. Rebind surviving V4
+    /// calls as at commit, then recompute references from the retained rows.
+    pub fn candidate_model_context(
+        &self,
+        candidate: &[ConversationItem],
+        excluded: &std::collections::BTreeSet<u64>,
+    ) -> Vec<ConversationItem> {
+        if !candidate
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_)))
+        {
+            return crate::omit_excluded_turns(candidate, excluded);
+        }
+        let mut next = HistoryItems::unbudgeted(candidate.to_vec());
+        // If identity restoration fails, keep every result at full length.
+        let projection = if self.is_v4
+            && crate::actor::attach_compact_identities(&self.items.0.items, &mut next).is_err()
+        {
+            RequestProjection::default()
+        } else {
+            RequestProjection::new(&next, self.is_v4, excluded, u64::MAX)
+        };
+        next.retain_visible(excluded);
+        projection.apply(&mut next.items);
+        next.items
+    }
 }
 
 struct SnapshotAllocation {

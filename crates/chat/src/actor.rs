@@ -15,10 +15,10 @@ use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::history_items::HistoryItems;
 use crate::lease::SessionWriteLease;
 use crate::persist;
+use crate::readonly_results::RequestProjection;
 use crate::usage::{
-    agent_message_dedup_key, bg_task_notice_key, estimate_items_tokens,
-    estimate_items_tokens_with_extension_context, is_provider_output_item, meta_path_for,
-    read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
+    agent_message_dedup_key, bg_task_notice_key, estimate_items_tokens, is_provider_output_item,
+    meta_path_for, read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
 };
 use crate::{
     retained_compaction_summary, CacheLineage, ChatError, ChatResult, CommittedCompaction,
@@ -1094,10 +1094,7 @@ pub(crate) async fn run(
                 let result = snapshot(&failed, || ()).and_then(|()| {
                     let indexes = boundary.applicable_indexes(&items, history_epoch);
                     rewind_blocked(&rewind_pause)?;
-                    let context = items
-                        .filtered_prepaid(&indexes, items.prepare_readonly_clone()?)?
-                        .into_snapshot()?;
-                    Ok((context, ledger.clone()))
+                    items.projected_usage_snapshot(persistence.is_v4(), &indexes, &ledger)
                 });
                 let prepared = result.is_ok();
                 if values.send(result).is_err() || !prepared {
@@ -1238,10 +1235,13 @@ pub(crate) async fn run(
             ChatCommand::ExcludeTurn { prompt_id, reply } => {
                 boundary.exclude(&prompt_id, &items, history_epoch);
                 let indexes = boundary.applicable_indexes(&items, history_epoch);
-                let filtered = crate::model_context::omit_excluded_turns(&items, &indexes);
-                // Anchor is the full on-disk history. The estimate is the filtered
-                // context, so a reload does not put the refused user text back.
-                ledger.note_exclusion(&items, &indexes, estimate_items_tokens(&filtered));
+                let estimate = RequestProjection::estimate(
+                    &items,
+                    persistence.is_v4(),
+                    &indexes,
+                    &extension_context,
+                );
+                ledger.note_exclusion(&items, &indexes, estimate);
                 let result = (|| -> ChatResult<()> {
                     if let Some(path) = persistence.session_path() {
                         boundary.store(path)?;
@@ -1274,10 +1274,7 @@ pub(crate) async fn run(
             ChatCommand::ModelContextAndUsage { reply } => {
                 let indexes = boundary.applicable_indexes(&items, history_epoch);
                 let result = snapshot(&failed, || ()).and_then(|()| {
-                    let context = items
-                        .filtered_prepaid(&indexes, items.prepare_readonly_clone()?)?
-                        .into_snapshot()?;
-                    Ok((context, ledger.clone()))
+                    items.projected_usage_snapshot(persistence.is_v4(), &indexes, &ledger)
                 });
                 let _ = reply.send(result);
             }
@@ -1645,7 +1642,9 @@ pub(crate) async fn run(
             ChatCommand::ReseedAfterCompaction { items: next, reply } => {
                 let _ = reply.send(reseed_after_compaction(
                     &persistence,
-                    &next,
+                    &items,
+                    next,
+                    &boundary,
                     &mut ledger,
                     next_prompt_index,
                     &mut failed,
@@ -2923,53 +2922,7 @@ async fn repair_and_build(
             .clone()
             .next()
             .is_some_and(|index| matches!(items[index], ConversationItem::System(_)));
-    let live_rows = crate::commands::LiveRequestRows::collect(
-        selected
-            .clone()
-            .enumerate()
-            .filter_map(|(row, index)| Some((row + usize::from(insert), items.live_row(index)?))),
-        items.budget(),
-    )?;
-    let has_tool_search = selected.clone().any(|index| {
-        matches!(
-            &items[index],
-            ConversationItem::Assistant(a)
-                if a.tool_calls.iter().any(|call| call.name == "tool_search")
-        )
-    });
-    let observed_tool_search_rows = if has_tool_search {
-        let mut src_to_req = vec![None; items.len()];
-        for (row, index) in selected.enumerate() {
-            src_to_req[index] = Some(row + usize::from(insert));
-        }
-        let is_v4 = persistence.is_v4() || items.has_v4_metadata();
-        let rows: Vec<usize> = crate::identity_batch::observed_call_triples(
-            items,
-            is_v4,
-            |i| items.tool_batch(i),
-            |i| items.tool_result_binding(i),
-        )
-        .into_iter()
-        .filter_map(|(asst_src, slot, res_src)| {
-            let req_row = src_to_req[res_src]?;
-            src_to_req[asst_src]?;
-            match &items[asst_src] {
-                ConversationItem::Assistant(a)
-                    if a.tool_calls
-                        .get(slot)
-                        .is_some_and(|c| c.name == "tool_search") =>
-                {
-                    Some(req_row)
-                }
-                _ => None,
-            }
-        })
-        .collect();
-        crate::commands::ObservedResultRows::collect(rows, items.budget())?
-    } else {
-        crate::commands::ObservedResultRows::default()
-    };
-    let request = protocol::RequestBuilder::copy_model_context(
+    let mut request = protocol::RequestBuilder::copy_model_context(
         items,
         &excluded,
         provider_scope,
@@ -2978,14 +2931,39 @@ async fn repair_and_build(
         persistence.session_path(),
         items.budget(),
     )
-    .map_err(|_| ChatError::ContentBudgetExceeded)?
-    .freeze();
+    .map_err(|_| ChatError::ContentBudgetExceeded)?;
+    let insert = usize::from(insert);
+    let mut projection = RequestProjection::new(
+        items,
+        persistence.is_v4(),
+        &excluded,
+        ledger.usage_anchor_item_count,
+    );
+    for &(row, notice) in &projection.shortened {
+        request.shorten_tool_result(row + insert, notice);
+    }
+    for row in &mut projection.search_rows {
+        *row += insert;
+    }
+    let observed_tool_search_rows = crate::commands::ObservedResultRows::collect(
+        std::mem::take(&mut projection.search_rows),
+        items.budget(),
+    )?;
+    let live_rows = crate::commands::LiveRequestRows::collect(
+        selected.enumerate().filter_map(|(row, index)| {
+            Some((
+                row + insert,
+                projection.live_row(row, insert, items.live_row(index)?),
+            ))
+        }),
+        items.budget(),
+    )?;
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     Ok(ChatRequest {
         live_rows,
         observed_tool_search_rows,
-        request,
-        ledger: ledger.clone(),
+        request: request.freeze(),
+        ledger: projection.ledger(ledger),
         anchor: RequestAnchor {
             history_epoch,
             item_count: items.len() as u64,
@@ -3005,7 +2983,7 @@ fn extension_generation(context: &str) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn update_usage_baseline(
     persistence: &ChatPersistence,
-    items: &[ConversationItem],
+    items: &HistoryItems,
     ledger: &mut TokenLedger,
     next_prompt_index: u64,
     failed: &mut Option<String>,
@@ -3020,10 +2998,9 @@ fn update_usage_baseline(
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let indexes = boundary.applicable_indexes(items, history_epoch);
-    let filtered = crate::model_context::omit_excluded_turns(items, &indexes);
     ledger.update_context_baseline(
         &usage,
-        estimate_items_tokens_with_extension_context(&filtered, extension_context),
+        RequestProjection::estimate(items, persistence.is_v4(), &indexes, extension_context),
         items.len() as u64,
     );
     let _ = persist_meta(
@@ -3041,7 +3018,9 @@ fn update_usage_baseline(
 #[allow(clippy::too_many_arguments)]
 fn reseed_after_compaction(
     persistence: &ChatPersistence,
-    items: &[ConversationItem],
+    current: &HistoryItems,
+    candidate: Vec<ConversationItem>,
+    boundary: &crate::model_context::ModelContextBoundary,
     ledger: &mut TokenLedger,
     next_prompt_index: u64,
     failed: &mut Option<String>,
@@ -3053,8 +3032,17 @@ fn reseed_after_compaction(
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    let mut next;
+    let items = if current[..] == candidate {
+        current
+    } else {
+        next = HistoryItems::unbudgeted(candidate);
+        attach_compact_identities(current, &mut next)?;
+        &next
+    };
+    let indexes = boundary.applicable_indexes(items, history_epoch);
     ledger.reseed_after_compaction(
-        estimate_items_tokens_with_extension_context(items, extension_context),
+        RequestProjection::estimate(items, persistence.is_v4(), &indexes, extension_context),
         items.len() as u64,
     );
     ledger.authoritative_notice_seq = max_notice_seq(items);
@@ -3916,6 +3904,7 @@ async fn snapshot_for_compact(
         revision: *compact_revision,
         history_epoch,
         items: snapshot_items,
+        is_v4: persistence.is_v4() || items.has_v4_metadata(),
         notice_seq,
     })
 }
@@ -4183,8 +4172,10 @@ async fn commit_sample(
             Some(permit) => permit,
             None => items.prepare_readonly_clone()?,
         };
-        let filtered = items.filtered_prepaid(&indexes, permit)?;
-        let estimate = estimate_items_tokens_with_extension_context(&filtered, extension_context);
+        let projection = RequestProjection::new(items, persistence.is_v4(), &indexes, u64::MAX);
+        let filtered = items.projected_prepaid(&indexes, permit, &projection)?;
+        let estimate =
+            crate::estimate_items_tokens_with_extension_context(&filtered, extension_context);
         let item_count = items.len() as u64;
         if has_response_items {
             ledger.record_usage(&usage, estimate, item_count);
@@ -4234,7 +4225,7 @@ async fn commit_sample(
     })
 }
 
-fn attach_compact_identities(
+pub(crate) fn attach_compact_identities(
     snapshot_items: &HistoryItems,
     next: &mut HistoryItems,
 ) -> ChatResult<()> {
@@ -4385,7 +4376,12 @@ async fn commit_compact(
             *history_epoch = next_epoch;
             persistence.sync_watermark_epoch(next_epoch);
             ledger.reseed_after_compaction(
-                estimate_items_tokens_with_extension_context(&merged, extension_context),
+                RequestProjection::estimate(
+                    items,
+                    persistence.is_v4(),
+                    excluded_indexes,
+                    extension_context,
+                ),
                 merged.len() as u64,
             );
             ledger.authoritative_notice_seq = max_notice_seq(&merged);

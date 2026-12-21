@@ -1159,7 +1159,8 @@ impl ChatStateHandle {
         })
     }
 
-    /// Read model context and its usage ledger in the same actor turn.
+    /// Read the projected request rows and matching usage ledger in one actor turn.
+    /// Use `model_context_items` for unshortened visible history.
     pub async fn model_context_usage_snapshot(
         &self,
     ) -> ChatResult<(crate::HistorySnapshot, TokenLedger)> {

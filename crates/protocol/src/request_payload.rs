@@ -190,6 +190,20 @@ impl RequestBuilder {
     pub fn freeze(self) -> RequestPayload {
         RequestPayload(Arc::new(self.allocation))
     }
+    /// Shorten a text result on this request only. Reuse the admitted allocation
+    /// so the original capacity stays covered by the request's reservation.
+    pub fn shorten_tool_result(&mut self, row: usize, replacement: &str) -> bool {
+        let Some(ConversationItem::ToolResult(result)) = self.allocation.request.items.get_mut(row)
+        else {
+            return false;
+        };
+        if !result.images.is_empty() || replacement.len() >= result.content.len() {
+            return false;
+        }
+        result.content.clear();
+        result.content.push_str(replacement);
+        true
+    }
     fn admit(&mut self, items: usize, bytes: usize) -> Result<(), BudgetExceeded> {
         if let Some(claim) = &mut self.allocation.claim {
             let mut extra = claim.budget().try_reserve(items, bytes)?;
