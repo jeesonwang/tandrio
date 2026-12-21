@@ -6316,6 +6316,7 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
 ) {
     let root_turn_started = Arc::new(Notify::new());
     let root_turn_release = Arc::new(Notify::new());
+    let cancel_sample_started = Arc::new(Notify::new());
     let peer_running_started = Arc::new(Notify::new());
     let peer_running_release = Arc::new(Notify::new());
 
@@ -6338,7 +6339,11 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
                     message: "boom".into(),
                 },
             }]),
-            ScriptedResponse::HangUntilCancel,
+            ScriptedResponse::Gated {
+                started: Arc::clone(&cancel_sample_started),
+                release: Arc::new(Notify::new()),
+                events: vec![],
+            },
         ],
         vec![
             (
@@ -6469,6 +6474,11 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
         AgentStatus::Running,
     )
     .await;
+    // Running is published before the worker persists the user prompt.
+    // Cancel during sampling so all three explicit prompts are in history.
+    tokio::time::timeout(Duration::from_secs(5), cancel_sample_started.notified())
+        .await
+        .expect("third root prompt did not reach the sampler");
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     f.root_handle.send(SessionCommand::Cancel {
         drop_queue: true,
