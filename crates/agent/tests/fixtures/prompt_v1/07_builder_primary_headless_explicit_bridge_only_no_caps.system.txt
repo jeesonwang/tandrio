@@ -31,6 +31,3 @@ AGENTS.md files apply to their directory tree. Nested files win on conflict. Dir
 - Non-interactive headless run: no user reply can follow this turn. Never ask questions or wait for user confirmation; make safe assumptions or report exact blockers in your final response.
 - Explore with `read_file`. Prefer them over `cat` / `head` / `tail` / `ls` / `find` / `grep` in shell commands.
 - Tools listed in `<deferred_tools>` are omitted from active tool declarations: inspect schemas first with `tool_search` (`select:<name>` or keywords), then invoke via `tool_call`. Never call a hidden deferred tool directly.
-
-# AGENTS.md
-When working in subdirectories not listed above, check for additional AGENTS.md files.

@@ -9,8 +9,8 @@ pub use crate::config::DEFAULT_MVP_PROMPT_TOOLS;
 use crate::config::{InteractionMode, PromptAudience, PromptProfile, SystemPromptBase};
 use crate::roles::AgentCapabilities;
 
-const ADDITIONAL_AGENTS_HINT: &str =
-    "When working in subdirectories not listed above, check for additional AGENTS.md files.";
+const INSTRUCTION_FILES_HINT: &str =
+    "Do not search for instruction files or re-read those inlined above.";
 
 /// Built-in system prompt body (`templates/prompt.md`).
 pub const BUILTIN_SYSTEM_PROMPT: &str = include_str!("../templates/prompt.md");
@@ -272,11 +272,7 @@ fn render_builtin_prompt(
 }
 
 fn render_agents_md_section(agents: &str) -> String {
-    if agents.is_empty() {
-        format!("# AGENTS.md\n{ADDITIONAL_AGENTS_HINT}")
-    } else {
-        format!("# AGENTS.md\n{agents}\n\n{ADDITIONAL_AGENTS_HINT}")
-    }
+    format!("# Instruction files\n\n{agents}\n\n{INSTRUCTION_FILES_HINT}")
 }
 
 /// Render the system prompt with the default prompt tool surface and explicit instructions.
@@ -322,7 +318,7 @@ fn render_base_and_agents_parts(
             parts.push(render_host_security_invariants_section());
         }
     }
-    if profile.include_agents_md {
+    if profile.include_agents_md && !agents.is_empty() {
         parts.push(render_agents_md_section(agents));
     }
     parts

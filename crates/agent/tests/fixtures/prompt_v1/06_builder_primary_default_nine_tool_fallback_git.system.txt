@@ -45,6 +45,3 @@ When working in a git repository (which may have uncommitted changes):
 - Long jobs: use `block_until_ms` on `bash` to start in background, `get_task_output` to inspect output, and `kill_task` to stop.
 - File tools run immediately without waiting for background jobs; check completion before reading files a background job is still writing.
 - When a specialized tool exists for an action, use it instead of shell.
-
-# AGENTS.md
-When working in subdirectories not listed above, check for additional AGENTS.md files.

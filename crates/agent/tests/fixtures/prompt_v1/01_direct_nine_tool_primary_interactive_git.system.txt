@@ -46,9 +46,10 @@ When working in a git repository (which may have uncommitted changes):
 - File tools run immediately without waiting for background jobs; check completion before reading files a background job is still writing.
 - When a specialized tool exists for an action, use it instead of shell.
 
-# AGENTS.md
+# Instruction files
+
 <project_instructions path="AGENTS.md">
 Pkg direct rule.
 </project_instructions>
 
-When working in subdirectories not listed above, check for additional AGENTS.md files.
+Do not search for instruction files or re-read those inlined above.

@@ -40,9 +40,6 @@ When working in a git repository (which may have uncommitted changes):
 - Explore with `read_file`. Prefer them over `cat` / `head` / `tail` / `ls` / `find` / `grep` in shell commands.
 - Tools listed in `<deferred_tools>` are omitted from active tool declarations: inspect schemas first with `tool_search` (`select:<name>` or keywords), then invoke via `tool_call`. Never call a hidden deferred tool directly.
 
-# AGENTS.md
-When working in subdirectories not listed above, check for additional AGENTS.md files.
-
 # Agent Capabilities
 
 - Agent path: `/root`

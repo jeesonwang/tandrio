@@ -47,12 +47,13 @@ When working in a git repository (which may have uncommitted changes):
 - When a specialized tool exists for an action, use it instead of shell.
 - Tools listed in `<deferred_tools>` are omitted from active tool declarations: inspect schemas first with `tool_search` (`select:<name>` or keywords), then invoke via `tool_call`. Never call a hidden deferred tool directly.
 
-# AGENTS.md
+# Instruction files
+
 <project_instructions path="AGENTS.md">
 Root acceptance rule.
 </project_instructions>
 
-When working in subdirectories not listed above, check for additional AGENTS.md files.
+Do not search for instruction files or re-read those inlined above.
 
 # Agent Capabilities
 

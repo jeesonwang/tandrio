@@ -4443,7 +4443,7 @@ async fn remote_agents_md_empty_disabled_overflow_and_shell_capability_across_ro
             Some(protocol::ConversationItem::System(s)) => s.content.as_str(),
             other => panic!("missing root system: {other:?}"),
         };
-        assert!(root_sys.contains("# AGENTS.md"), "{root_sys}");
+        assert!(!root_sys.contains("# Instruction files"), "{root_sys}");
         assert!(!root_sys.contains("HOST-EMPTY-DECOY"), "{root_sys}");
         let root_env = root_reqs[0]
             .items
@@ -4658,7 +4658,7 @@ async fn remote_agents_md_empty_disabled_overflow_and_shell_capability_across_ro
                 Some(protocol::ConversationItem::System(s)) => s.content.as_str(),
                 other => panic!("{label} missing system: {other:?}"),
             };
-            assert!(!sys.contains("# AGENTS.md"), "{label}: {sys}");
+            assert!(!sys.contains("# Instruction files"), "{label}: {sys}");
             assert!(!sys.contains("REMOTE-DISABLED-STARTUP"), "{label}: {sys}");
             let env = reqs[0]
                 .items

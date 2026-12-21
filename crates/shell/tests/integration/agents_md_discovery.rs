@@ -668,7 +668,7 @@ async fn disabled_agents_md_omits_section_skips_seeding_and_suppresses_runtime_r
         Some(ConversationItem::System(s)) => s.content.as_str(),
         other => panic!("expected system item, got {other:?}"),
     };
-    assert!(!sys.contains("# AGENTS.md"), "{sys}");
+    assert!(!sys.contains("# Instruction files"), "{sys}");
     assert!(!sys.contains("STARTUP-DISABLED-SECRET"), "{sys}");
 
     let reminders = reminder_texts(&handle.items().await.unwrap());

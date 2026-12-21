@@ -167,6 +167,9 @@ fn compiler_puts_environment_context_in_bundle_not_system() {
 
 #[test]
 fn compiler_only_uses_explicit_environment_and_instructions() {
+    const INSTRUCTION_HINT: &str =
+        "Do not search for instruction files or re-read those inlined above.";
+
     let tmp = tempdir().unwrap();
     let cwd = tmp.path();
     let head = cwd.join(".git/HEAD");
@@ -188,7 +191,9 @@ fn compiler_only_uses_explicit_environment_and_instructions() {
 
     write(&head, "ref: refs/heads/initial-disk-branch\n");
     let before = compile();
-    assert!(before.system_prompt.contains("PROVIDED_RULE"));
+    assert!(before.system_prompt.ends_with(&format!(
+        "# Instruction files\n\nPROVIDED_RULE\n\n{INSTRUCTION_HINT}"
+    )));
     assert!(before
         .environment_context
         .contains("<git_branch>provided-branch</git_branch>"));
@@ -205,9 +210,12 @@ fn compiler_only_uses_explicit_environment_and_instructions() {
 
     let without_agents = PromptCompiler::new(&profile, environment()).compile();
     assert_eq!(without_agents.initial_agents_text.as_deref(), Some(""));
-    assert!(without_agents.system_prompt.contains(
-        "When working in subdirectories not listed above, check for additional AGENTS.md files."
-    ));
+    assert!(!without_agents.system_prompt.contains("# Instruction files"));
+    assert!(!without_agents.system_prompt.contains("# AGENTS.md"));
+    assert!(!without_agents.system_prompt.contains(INSTRUCTION_HINT));
+    assert!(!without_agents
+        .system_prompt
+        .contains("check for additional AGENTS.md files"));
     assert!(!without_agents.system_prompt.contains("ON_DISK_RULE"));
     assert!(!without_agents.system_prompt.contains("PROVIDED_RULE"));
 }
@@ -318,7 +326,7 @@ fn render_extend_includes_builtin_blurb_full_skips_it() {
     let full_prompt = render_system_prompt(&full, false, "");
     assert!(!full_prompt.contains(blurb));
     assert!(full_prompt.contains(protocol::HOST_SECURITY_INVARIANTS));
-    assert!(full_prompt.contains("# AGENTS.md"));
+    assert!(!full_prompt.contains("# Instruction files"));
     assert!(!full_prompt.contains(ENVIRONMENT_CONTEXT_OPEN_TAG));
 }
 
@@ -1304,7 +1312,7 @@ fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
     )
     .with_tool_surface(prompt_tool_surface(&bridge))
     .with_capabilities(caps)
-    .with_agents_text(String::new())
+    .with_agents_text("PROJECT_RULE".to_owned())
     .compile();
     // Active read_file appears, deferred bash / get_task_output / edit_file / write_file do not.
     assert!(built.system_prompt.contains("Explore with `read_file`"));
@@ -1313,9 +1321,9 @@ fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
     assert!(!built.system_prompt.contains("`edit_file`"));
     assert!(!built.system_prompt.contains("`write_file`"));
     assert!(!built.system_prompt.contains("- Registered tools:"));
-    // Section order preserves KV-cache prefix: base -> # AGENTS.md -> # Agent Capabilities -> # Multi-Agent Coordination
+    // Section order preserves KV-cache prefix: base -> # Instruction files -> # Agent Capabilities -> # Multi-Agent Coordination
     let pos_base = built.system_prompt.find("You are Tandrio").unwrap();
-    let pos_agents = built.system_prompt.find("# AGENTS.md").unwrap();
+    let pos_agents = built.system_prompt.find("# Instruction files").unwrap();
     let pos_caps = built.system_prompt.find("# Agent Capabilities").unwrap();
     assert!(pos_base < pos_agents && pos_agents < pos_caps);
 }
@@ -2057,6 +2065,10 @@ fn prompt_v1_render_matrix() {
         .with_tool_surface(prompt_tool_surface(&subagent_bridge))
         .with_capabilities(base_subagent_caps.clone())
         .compile();
+        assert!(
+            !bundle.system_prompt.contains("# Instruction files"),
+            "{name}"
+        );
         custom_variant_outputs.insert(name, bundle.system_prompt.clone());
         cases.push(MatrixCase {
             name,
@@ -2078,11 +2090,9 @@ fn prompt_v1_render_matrix() {
         "Custom(\"\") must start directly with Host Security Invariants:\n{empty_custom}"
     );
     let pos_sec_empty = empty_custom.find("## Host Security Invariants").unwrap();
-    let pos_agents_empty = empty_custom.find("# AGENTS.md").unwrap();
     let pos_caps_empty = empty_custom.find("# Agent Capabilities").unwrap();
     let pos_role_empty = empty_custom.find("## Role Instructions").unwrap();
-    assert!(pos_sec_empty < pos_agents_empty);
-    assert!(pos_agents_empty < pos_caps_empty);
+    assert!(pos_sec_empty < pos_caps_empty);
     assert!(pos_caps_empty < pos_role_empty);
 
     let matching_custom =
@@ -2097,9 +2107,8 @@ fn prompt_v1_render_matrix() {
         "matching custom body must omit duplicate Role Instructions:\n{matching_custom}"
     );
     let pos_sec_match = matching_custom.find("## Host Security Invariants").unwrap();
-    let pos_agents_match = matching_custom.find("# AGENTS.md").unwrap();
     let pos_caps_match = matching_custom.find("# Agent Capabilities").unwrap();
-    assert!(pos_sec_match < pos_agents_match && pos_agents_match < pos_caps_match);
+    assert!(pos_sec_match < pos_caps_match);
 
     let diff_custom =
         &custom_variant_outputs["19_builder_subagent_full_different_role_instructions"];
@@ -2108,11 +2117,9 @@ fn prompt_v1_render_matrix() {
         "non-matching custom body must precede Host Security Invariants:\n{diff_custom}"
     );
     let pos_sec_diff = diff_custom.find("## Host Security Invariants").unwrap();
-    let pos_agents_diff = diff_custom.find("# AGENTS.md").unwrap();
     let pos_caps_diff = diff_custom.find("# Agent Capabilities").unwrap();
     let pos_role_diff = diff_custom.find("## Role Instructions").unwrap();
-    assert!(pos_sec_diff < pos_agents_diff);
-    assert!(pos_agents_diff < pos_caps_diff);
+    assert!(pos_sec_diff < pos_caps_diff);
     assert!(pos_caps_diff < pos_role_diff);
 
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))

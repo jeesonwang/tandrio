@@ -32,12 +32,13 @@ When working in a git repository (which may have uncommitted changes):
 
 - Explore with `read_file` and `grep`. Prefer them over `cat` / `head` / `tail` / `ls` / `find` / `grep` in shell commands.
 
-# AGENTS.md
+# Instruction files
+
 <project_instructions path="AGENTS.md">
 Probe workspace rule.
 </project_instructions>
 
-When working in subdirectories not listed above, check for additional AGENTS.md files.
+Do not search for instruction files or re-read those inlined above.
 
 # Agent Capabilities
 

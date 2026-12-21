@@ -26,9 +26,6 @@ AGENTS.md files apply to their directory tree. Nested files win on conflict. Dir
 - Use `bash` only when a real shell is required (foreground only). Never use shell output (`echo`, `printf`) to talk to the user; reply directly.
 - When a specialized tool exists for an action, use it instead of shell.
 
-# AGENTS.md
-When working in subdirectories not listed above, check for additional AGENTS.md files.
-
 # Agent Capabilities
 
 - Agent path: `/root/worker`
