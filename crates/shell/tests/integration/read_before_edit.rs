@@ -2143,3 +2143,147 @@ async fn attachment_version_outlives_its_overwrite_permission() {
     assert!(perm.requested_tools().is_empty());
     assert_eq!(std::fs::read(path).unwrap(), b"old plus external");
 }
+
+fn model_output<'a>(items: &'a [ConversationItem], id: &str) -> &'a str {
+    items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(result) if result.tool_call_id == id => {
+                Some(result.content.as_str())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing model result {id}"))
+}
+
+#[tokio::test]
+async fn repeated_read_keeps_the_source_and_allows_a_following_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    std::fs::write(cwd.join("doc"), "preamble\nbody\n".repeat(100)).unwrap();
+    let (handle, chat, _, probe) = permissioned_session(
+        cwd,
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![read_file("first", "doc")]),
+            response(vec![read_file("repeat", "doc")]),
+            response(vec![write_file("overwrite", "doc", "updated")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&handle, "read", "inspect twice and overwrite").await;
+    let requests = probe.captured_requests();
+    let sent = &requests[2].items;
+    let full = assert_tool(&chat, "repeat", Succeeded, "200|body").await;
+    assert_eq!(model_output(sent, "first"), full.content);
+    assert!(model_output(sent, "repeat").contains("unchanged"));
+    assert_eq!(
+        model_output(&requests[3].items, "repeat"),
+        model_output(sent, "repeat")
+    );
+    assert_tool(&chat, "overwrite", Succeeded, "wrote").await;
+    assert_eq!(std::fs::read(cwd.join("doc")).unwrap(), b"updated");
+}
+
+#[tokio::test]
+async fn repeated_read_requires_exact_page_and_unchanged_whole_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let path = cwd.join("doc");
+    let page = "the same visible text ".repeat(40);
+    std::fs::write(&path, format!("{page}\noriginal\n")).unwrap();
+    let (handle, chat, _, probe) = permissioned_session(
+        cwd,
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![read_page("first", "doc", 1, 1)]),
+            response(vec![read_page("repeat", "doc", 1, 1)]),
+            response(vec![read_file("full", "doc")]),
+            response(vec![]),
+            response(vec![read_page("updated", "doc", 1, 1)]),
+            response(vec![write_file("overwrite", "doc", "edited")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&handle, "read", "inspect a page twice then the whole file").await;
+    std::fs::write(&path, format!("{page}\nmodified\n")).unwrap();
+    prompt(&handle, "refresh", "read a page then overwrite").await;
+    let requests = probe.captured_requests();
+    let sent = &requests.last().unwrap().items;
+    assert!(model_output(sent, "repeat").contains("unchanged"));
+    assert!(model_output(sent, "full").contains("2|original"));
+    assert!(model_output(sent, "updated").contains(&page));
+    assert_tool(&chat, "overwrite", Succeeded, "wrote").await;
+}
+
+#[tokio::test]
+async fn repeated_read_never_elides_clipped_text_or_an_implicit_partial_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    std::fs::write(cwd.join("long"), "x".repeat(20_000)).unwrap();
+    std::fs::write(cwd.join("paged"), "a\n".repeat(1001)).unwrap();
+    let (handle, _, _, probe) = permissioned_session(
+        cwd,
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![
+                read_file("long1", "long"),
+                read_file("paged1", "paged"),
+            ]),
+            response(vec![
+                read_file("long2", "long"),
+                read_file("paged2", "paged"),
+            ]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&handle, "inspect", "read both twice").await;
+    let requests = probe.captured_requests();
+    let sent = &requests.last().unwrap().items;
+    for (first, second) in [("long1", "long2"), ("paged1", "paged2")] {
+        assert!(model_output(sent, first).len() > 1000);
+        assert_eq!(model_output(sent, first), model_output(sent, second));
+    }
+}
+
+#[tokio::test]
+async fn repeated_read_restored_bytes_after_edits_need_a_fresh_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let content = "a long line ".repeat(60);
+    std::fs::write(cwd.join("doc"), &content).unwrap();
+    let (handle, chat, _, probe) = permissioned_session(
+        cwd,
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![read_file("initial", "doc")]),
+            response(vec![write_file("change", "doc", "temp")]),
+            response(vec![write_file("restore", "doc", &content)]),
+            response(vec![read_file("fresh", "doc")]),
+            response(vec![read_page("range", "doc", 1, 1)]),
+            response(vec![read_page("different-limit", "doc", 1, 2)]),
+            response(vec![read_file("again", "doc")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&handle, "inspect", "read and restore").await;
+    assert_tool(&chat, "change", Succeeded, "wrote").await;
+    assert_tool(&chat, "restore", Succeeded, "wrote").await;
+    let requests = probe.captured_requests();
+    let sent = &requests.last().unwrap().items;
+    for id in ["initial", "fresh", "range", "different-limit"] {
+        assert!(
+            model_output(sent, id).contains(&content),
+            "{id} was incorrectly shortened"
+        );
+    }
+    assert!(model_output(sent, "again").contains("unchanged"));
+}

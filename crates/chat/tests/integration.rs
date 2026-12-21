@@ -27,6 +27,8 @@ mod native_request_storage;
 mod native_sample_turn_identity;
 #[path = "integration/persist.rs"]
 mod persist;
+#[path = "integration/readonly_results.rs"]
+mod readonly_results;
 #[path = "integration/refusal_usage.rs"]
 mod refusal_usage;
 #[path = "integration/session_catalog.rs"]

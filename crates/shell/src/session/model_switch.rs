@@ -1223,6 +1223,86 @@ mod tests {
         ProviderRawItem::new(json.to_owned()).expect("valid json")
     }
 
+    #[tokio::test]
+    async fn repeated_listings_fit_both_switch_checks_without_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("chat.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let listing = "dir_path/longname\n".repeat(500);
+        for index in 1..=4 {
+            chat.push_indexed_user_message("list".into(), index)
+                .await
+                .unwrap();
+            let call = protocol::ToolCall {
+                id: index.to_string(),
+                name: "list_dir".into(),
+                arguments: r#"{"file_path":"."}"#.into(),
+            };
+            let result = protocol::ToolResultItem {
+                tool_call_id: call.id.clone(),
+                content: listing.clone(),
+                images: vec![],
+                ok: Some(true),
+                display: Some(serde_json::json!({
+                    "type":"list", "data":{"truncated":false},
+                    "executed_tool":{"version":1,"origin":"builtin","name":"list_dir","bridged":false}
+                })),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                control: None,
+            };
+            chat.push_items_batch(vec![
+                ConversationItem::assistant("", vec![call]),
+                ConversationItem::ToolResult(result),
+            ])
+            .await
+            .unwrap();
+        }
+        let current = scope(ApiBackend::Responses, "test", "old");
+        let target = scope(ApiBackend::Responses, "test", "new");
+        let endpoint = test_endpoint(ApiBackend::Responses, "new", 8192, true, 1024, true, false);
+        let request = chat.build_request(vec![], target.clone()).await.unwrap();
+        let input_tokens = sampler::estimate_request_token_budget(&request.request).input_tokens();
+        let budget = 7168;
+        assert!(input_tokens < budget);
+        assert!(chat::estimate_items_tokens(&chat.items().await.unwrap()) > budget);
+        let (context, _) = chat.model_context_usage_snapshot().await.unwrap();
+        let excluded = BTreeSet::new();
+        assert_eq!(
+            preflight_target_switch(
+                &context,
+                &excluded,
+                "",
+                "",
+                &[],
+                &current,
+                &target,
+                &endpoint,
+                (None, None)
+            ),
+            TargetPreflightDecision::DirectFit {
+                input_tokens,
+                budget
+            }
+        );
+        let staged = chat.prepare_route_usage(None).await.unwrap();
+        assert_eq!(
+            verify_final_target_fit(
+                &staged.context,
+                &excluded,
+                "",
+                "",
+                &[],
+                &target,
+                false,
+                &current,
+                budget
+            ),
+            Ok(false)
+        );
+        assert_eq!(&staged.context[..], &request.request.items[..]);
+    }
+
     fn env_tag(cwd: &str) -> String {
         format!(
             "{}\n<cwd>{cwd}</cwd>\n{}",

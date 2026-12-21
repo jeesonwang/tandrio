@@ -704,6 +704,36 @@ fn submitted_evidence(item: &protocol::ConversationItem) -> Option<FileReadEvide
     proof.fits_display_metadata().then_some(proof)
 }
 
+/// Only an earlier full result in this submission can supply a repeated read.
+/// A placeholder's text or persisted metadata alone never establishes a read.
+fn request_evidence(
+    items: &[protocol::ConversationItem],
+    row: usize,
+    marker: &chat::LiveRequestRow,
+) -> Option<FileReadEvidence> {
+    let item = items.get(row)?;
+    let chat::LiveRequestRow::RepeatedRead { source_row, .. } = marker else {
+        return submitted_evidence(item);
+    };
+    let protocol::ConversationItem::ToolResult(repeated) = item else {
+        return None;
+    };
+    let source = items.get(..row)?.get(*source_row)?;
+    let proof = submitted_evidence(source)?;
+    if !matches!(
+        proof,
+        FileReadEvidence::Read {
+            display_digest: Some(_),
+            ..
+        }
+    ) {
+        return None;
+    }
+    let metadata = repeated.display.as_ref()?.get("file_read_evidence")?;
+    (metadata["version"] == 1 && FileReadEvidence::deserialize(metadata).ok()? == proof)
+        .then_some(proof)
+}
+
 /// Publish each observed read once. A later committed mutation in the same
 /// response supersedes earlier reads before the model can see them.
 fn admit_submitted_reads(
@@ -714,16 +744,15 @@ fn admit_submitted_reads(
     let mut mutated = std::collections::HashSet::new();
     let mut new_reads = Vec::new();
     for (row, marker) in live_rows.iter().rev() {
-        let chat::LiveRequestRow::ObservedTool(submitted) = marker else {
-            continue;
-        };
-        let Some(item) = items.get(*row) else {
-            continue;
+        let submitted = match marker {
+            chat::LiveRequestRow::ObservedTool(submitted)
+            | chat::LiveRequestRow::RepeatedRead { submitted, .. } => submitted,
+            chat::LiveRequestRow::Steer(_) => continue,
         };
         if submitted.swap(true, std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
-        let Some(proof) = submitted_evidence(item) else {
+        let Some(proof) = request_evidence(items, *row, marker) else {
             continue;
         };
         if matches!(proof, FileReadEvidence::Read { .. }) {
@@ -759,7 +788,7 @@ pub(crate) fn request_reads(
     }
     let mut original = std::collections::HashMap::<FileReadKey, Option<[u8; 32]>>::new();
     let mut live = live_rows.iter().peekable();
-    for (index, item) in items.iter().enumerate() {
+    for index in 0..items.len() {
         let marker = live.next_if(|(row, _)| *row == index).map(|(_, mark)| mark);
         let attachments = ordinary
             .filter(|(row, _)| *row == index)
@@ -776,10 +805,8 @@ pub(crate) fn request_reads(
                 );
                 reads.apply(&attachment.evidence);
             }
-        } else if matches!(marker, Some(chat::LiveRequestRow::ObservedTool(_)))
-            && !original.is_empty()
-        {
-            if let Some(proof) = submitted_evidence(item) {
+        } else if let Some(marker) = marker.filter(|_| !original.is_empty()) {
+            if let Some(proof) = request_evidence(items, index, marker) {
                 if original.contains_key(proof.key()) {
                     if let FileReadEvidence::Replace {
                         key, before_digest, ..
@@ -850,6 +877,72 @@ mod tests {
 
     fn allow_policy() -> SessionPolicy {
         SessionPolicy::default()
+    }
+
+    #[tokio::test]
+    async fn repeated_read_requires_the_verified_source_in_this_request() {
+        use protocol::{ConversationItem, ToolCall};
+        use tools::implementations::read_file::{ReadFileArgs, ReadFileTool};
+        use tools::Tool;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("data"), "sample\n".repeat(80)).unwrap();
+        let ctx = tools::ToolContext::new(dir.path().into(), CancellationToken::new())
+            .with_file_reads(Default::default(), Default::default());
+        let args = serde_json::json!({"file_path":"data"});
+        let output = ReadFileTool
+            .run(&ctx, ReadFileArgs::deserialize(&args).unwrap())
+            .await;
+        let proof = output.file_read_evidence.unwrap();
+        let mut display = serde_json::to_value(output.display.unwrap()).unwrap();
+        display["file_read_evidence"] = serde_json::to_value(&proof).unwrap();
+        display["file_read_evidence"]["version"] = 1.into();
+        display["executed_tool"] =
+            serde_json::json!({"version":1,"origin":"builtin","name":"read_file"});
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("chat.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        for id in ["a", "b", "c"] {
+            let call = ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: args.to_string(),
+            };
+            chat.push_item(ConversationItem::assistant("", vec![call]))
+                .await
+                .unwrap();
+            chat.push_tool_result_with_visibility(
+                protocol::ToolResultItem {
+                    tool_call_id: id.into(),
+                    content: output.prompt_text.clone(),
+                    images: vec![],
+                    display: Some(display.clone()),
+                    control: None,
+                    ok: Some(true),
+                    outcome: Some(protocol::InvocationOutcome::Succeeded),
+                },
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        let scope = protocol::ProviderScope::new(protocol::ApiBackend::Responses, "test", "model");
+        let req = chat.build_request(vec![], scope).await.unwrap();
+        let mut items = req.request.items.clone();
+        let rows = req.live_rows.as_slice();
+        let (row, marker) = &rows[2];
+        assert!(matches!(
+            marker,
+            chat::LiveRequestRow::RepeatedRead { source_row: 2, .. }
+        ));
+        assert_eq!(request_evidence(&items, *row, marker), Some(proof));
+        assert!(submitted_evidence(&items[*row]).is_none());
+        let ConversationItem::ToolResult(original) = &mut items[2] else {
+            unreachable!()
+        };
+        original.content.clear();
+        assert!(request_evidence(&items, *row, marker).is_none());
     }
 
     fn deny_env_policy() -> SessionPolicy {

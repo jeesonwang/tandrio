@@ -23,6 +23,7 @@ mod model_context;
 mod native_append;
 mod persist;
 mod projection;
+mod readonly_results;
 pub mod rewind;
 mod rewind_txn;
 mod session_id;
@@ -132,6 +133,7 @@ impl std::fmt::Debug for AutoTitleContext {
 
 #[derive(Debug, Clone)]
 pub struct CompactSnapshot {
+    pub is_v4: bool,
     pub revision: u64,
     pub history_epoch: u64,
     pub items: HistorySnapshot,
