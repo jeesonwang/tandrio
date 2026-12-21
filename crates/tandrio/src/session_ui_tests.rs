@@ -1800,7 +1800,11 @@ async fn rename_reset_appends_null_title() {
     input_tx
         .send(InputEvent::Line("/rename --reset".into()))
         .unwrap();
-    wait_for_recorded(&systems, "title reset").await;
+    wait_for_recorded(
+        &systems,
+        "title reset; auto-generating a title requires a small model (/model --small <model>)",
+    )
+    .await;
     assert_eq!(
         last_session_meta(&path),
         Some(SessionMetaItem {
@@ -4636,7 +4640,7 @@ async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands(
         .unwrap();
     wait_for_recorded(
         &systems,
-        "\u{26A0} Auto ON: safe actions run, others may need review",
+        "Permission: auto · using main model (/model --small <model>)",
     )
     .await;
     assert!(!permission.bypass() && !permission.accept_edits() && permission.auto_approve());
@@ -4651,7 +4655,7 @@ async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands(
                 .expect("systems")
                 .iter()
                 .filter(|s| {
-                    s.as_str() == "\u{26A0} Auto ON: safe actions run, others may need review"
+                    s.as_str() == "Permission: auto · using main model (/model --small <model>)"
                 })
                 .count();
             if count >= 2 {
@@ -4950,7 +4954,7 @@ async fn shift_tab_cycle_notices_land_on_each_mode() {
     input_tx.send(InputEvent::CyclePermission).unwrap();
     wait_for_recorded(
         &systems,
-        "\u{26A0} Auto ON: safe actions run, others may need review",
+        "Permission: auto · using main model (/model --small <model>)",
     )
     .await;
     input_tx.send(InputEvent::CyclePermission).unwrap();
@@ -23077,7 +23081,11 @@ mod resume_live_source_tests {
         input_tx
             .send(InputEvent::Line("/rename --reset".into()))
             .unwrap();
-        wait_for_recorded(&systems, "title reset").await;
+        wait_for_recorded(
+            &systems,
+            "title reset; auto-generating a title requires a small model (/model --small <model>)",
+        )
+        .await;
         assert_eq!(
             shared_tui
                 .lock()

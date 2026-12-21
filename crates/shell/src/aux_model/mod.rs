@@ -465,7 +465,6 @@ impl RootPromptCacheSwitch {
 pub struct AuxModelRouter {
     pub(crate) root_cache_switch: RootPromptCacheSwitch,
     small_model: SmallModelSlot,
-    auto_title_unconfigured_noted: Arc<std::sync::atomic::AtomicBool>,
     main_route: MainRouteReader,
     live_slot: Option<Arc<std::sync::Mutex<RouteSnapshot>>>,
     sampling_access: Option<Arc<dyn SamplingAccess>>,
@@ -487,7 +486,6 @@ impl AuxModelRouter {
         Self {
             root_cache_switch: RootPromptCacheSwitch::default(),
             small_model: SmallModelSlot::new(small_model),
-            auto_title_unconfigured_noted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             main_route,
             live_slot: None,
             sampling_access,
@@ -599,17 +597,7 @@ impl AuxModelRouter {
     }
 
     pub fn set_small_model(&self, small_model: SmallModelRoute) {
-        if matches!(small_model, SmallModelRoute::Available(_)) {
-            self.auto_title_unconfigured_noted
-                .store(false, std::sync::atomic::Ordering::Release);
-        }
         self.small_model.set(small_model);
-    }
-
-    pub(crate) fn try_claim_auto_title_unconfigured_notice(&self) -> bool {
-        !self
-            .auto_title_unconfigured_noted
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
     }
 
     pub(crate) fn small_model_slot(&self) -> SmallModelSlot {
