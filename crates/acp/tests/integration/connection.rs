@@ -119,6 +119,8 @@ async fn assert_secret_headers_and_separate_budgets() {
                 overrides,
                 disabled,
                 models: BTreeMap::new(),
+                windows: BTreeMap::new(),
+                observed: BTreeMap::new(),
             },
             auth_generation: 7,
         })

@@ -52,6 +52,7 @@ fn snapshot() -> CommittedConfig {
         effort_auto: false,
         mode: PermissionMode::Default,
         context_window: 32000,
+        context_window_known: true,
         max_output: 4000,
         compact_threshold: 85,
         unavailable_providers: std::collections::BTreeSet::new(),
@@ -930,15 +931,61 @@ fn route_usage_updates(frames: &[Value], session: &str) -> Vec<(u64, u64)> {
         .collect()
 }
 
+// This root session has no provider baseline or excluded prompts. Estimate the
+// candidate request from its inputs before the switch, independently of ACP.
+async fn expected_route_usage(handle: &shell::SessionHandle, route: &RouteSnapshot) -> u64 {
+    let items = handle.items().await.expect("session history");
+    let bridge = handle.tool_bridge().expect("session tool bridge");
+    let surface = handle.extensions().turn_snapshot(&bridge);
+    let scope = sampler::derive_provider_scope(
+        route.endpoint.api_backend,
+        None,
+        &route.model_id,
+        &route.endpoint.base_url,
+    )
+    .expect("fixture provider scope");
+    let mut request = protocol::RequestBuilder::copy_model_context(
+        &items,
+        &Default::default(),
+        scope,
+        surface.tools.definitions(),
+        &surface.extension_context,
+        None,
+        None,
+    )
+    .expect("fixture request");
+    request
+        .filter_images(route.endpoint.accepts_images)
+        .expect("fixture image projection");
+    sampler::estimate_request_token_budget(&request).input_tokens()
+}
+
 async fn same_window_model_switch_usage_case(version: ProtocolFlavor) {
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
         const TARGET: &str = r#"["provider/a","usage-target"]"#;
         let startup = snapshot().route;
         let window = startup.endpoint.context_window;
         let mut target = startup.clone();
         target.model_id = "usage-target".into();
         target.endpoint.model = target.model_id.clone();
-        let mut rig = AcpTestRig::start_with_routes(version, startup, vec![target]).await;
+        let make_compat = |model_id: &str, known: bool| {
+            let mut route = startup.clone();
+            route.model_id = model_id.into();
+            route.endpoint.model = model_id.into();
+            route.endpoint.context_window = 256_000;
+            route.endpoint.context_window_overridden = known;
+            route.endpoint.max_completion_tokens = 4_096;
+            route.endpoint.max_completion_tokens_overridden = known;
+            (route, known)
+        };
+        let compat_steps = [
+            make_compat("compat-unknown-a", false),
+            make_compat("compat-known", true),
+            make_compat("compat-unknown-b", false),
+        ];
+        let mut routes = vec![target.clone()];
+        routes.extend(compat_steps.iter().map(|(route, _)| route.clone()));
+        let mut rig = AcpTestRig::start_with_routes(version, startup.clone(), routes).await;
         let initialized = rig.initialize().await;
         assert_eq!(
             initialized["result"]["protocolVersion"].as_u64(),
@@ -951,10 +998,7 @@ async fn same_window_model_switch_usage_case(version: ProtocolFlavor) {
         let cell = rig.gateway().lifecycle().session(session).expect("session");
         let handle = cell.handle();
 
-        // A fresh session has no provider usage baseline or excluded prompts.
-        let context = shell::skill_extension_context(&handle.extensions().skills());
-        let items = handle.items().await.expect("startup history");
-        let old_used = chat::estimate_items_tokens_with_extension_context(&items, &context);
+        let old_used = expected_route_usage(handle, &startup).await;
         let initial = route_usage_checkpoint(&mut rig, handle, session, "usage-test-startup").await;
         let initial_usage = route_usage_updates(&rig.trace().frames[..initial], session);
         assert_eq!(initial_usage.last(), Some(&(old_used, window)));
@@ -964,8 +1008,7 @@ async fn same_window_model_switch_usage_case(version: ProtocolFlavor) {
             .push_item(protocol::ConversationItem::user("x".repeat(256)))
             .await
             .expect("append existing context");
-        let items = handle.items().await.expect("updated history");
-        let new_used = chat::estimate_items_tokens_with_extension_context(&items, &context);
+        let new_used = expected_route_usage(handle, &target).await;
         assert_eq!(new_used, old_used + 64);
         let before =
             route_usage_checkpoint(&mut rig, handle, session, "usage-test-after-append").await;
@@ -1004,9 +1047,76 @@ async fn same_window_model_switch_usage_case(version: ProtocolFlavor) {
             "same-window model switch replayed old usage: {usage:?}"
         );
         assert!(usage.iter().all(|pair| *pair == (new_used, window)));
+
+        let mut prev_pair = (new_used, window);
+        let mut prev_after = after;
+        for (idx, (route, expected_known)) in compat_steps.into_iter().enumerate() {
+            let model_id = &route.model_id;
+            handle
+                .push_item(protocol::ConversationItem::user("y".repeat(128)))
+                .await
+                .expect("append compat step context");
+            let step_used = expected_route_usage(handle, &route).await;
+            assert_eq!(step_used, prev_pair.0 + 32);
+            let step_before = route_usage_checkpoint(
+                &mut rig,
+                handle,
+                session,
+                &format!("usage-test-compat-before-{idx}"),
+            )
+            .await;
+            assert!(
+                route_usage_updates(&rig.trace().frames[prev_after + 1..step_before], session)
+                    .is_empty(),
+                "unexpected usage before switching to {model_id}"
+            );
+            let value = format!(r#"["provider/a","{model_id}"]"#);
+            let response = rig
+                .call(
+                    "session/set_config_option",
+                    json!({"sessionId":session,"configId":"model","type":"id","value":value}),
+                )
+                .await;
+            let model = response["result"]["configOptions"]
+                .as_array()
+                .expect("compat model switch must succeed")
+                .iter()
+                .find(|option| option[id_key] == "model")
+                .expect("model config option");
+            assert_eq!(model["currentValue"].as_str(), Some(value.as_str()));
+
+            let step_after = route_usage_checkpoint(
+                &mut rig,
+                handle,
+                session,
+                &format!("usage-test-compat-after-{idx}"),
+            )
+            .await;
+            let step_usage =
+                route_usage_updates(&rig.trace().frames[step_before + 1..step_after], session);
+            assert!(
+                step_usage.contains(&(step_used, 256_000)),
+                "compat switch {model_id} missing fresh usage: {step_usage:?}"
+            );
+            assert!(
+                !step_usage.contains(&prev_pair),
+                "compat switch {model_id} replayed previous route pair {prev_pair:?}: {step_usage:?}"
+            );
+            assert!(step_usage.iter().all(|pair| *pair == (step_used, 256_000)));
+
+            let snap = handle.config_snapshot().await.expect("config snapshot");
+            assert_eq!(snap.context_window, 256_000);
+            assert_eq!(snap.context_window_known, expected_known);
+            assert_eq!(
+                snap.known_context_window(),
+                expected_known.then_some(256_000)
+            );
+            prev_pair = (step_used, 256_000);
+            prev_after = step_after;
+        }
     })
     .await
-    .expect("same-window usage fixture must complete within two seconds");
+    .expect("same-window usage fixture must complete within four seconds");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

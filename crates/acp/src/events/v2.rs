@@ -104,14 +104,19 @@ impl V2ForegroundState {
         }
     }
 
+    fn start_phase(&self) -> Phase {
+        if self.elicitations.is_empty() {
+            Phase::Running
+        } else {
+            Phase::RequiresAction
+        }
+    }
+
     fn begin_turn(&mut self) -> Option<v2::SessionUpdate> {
         self.pending.clear();
         self.idle_sent = false;
         self.turn_open = true;
-        if !self.elicitations.is_empty() {
-            return self.set(Phase::RequiresAction);
-        }
-        self.set(Phase::Running)
+        self.set(self.start_phase())
     }
 
     fn end_turn(&mut self, reason: v2::StopReason) -> Option<v2::SessionUpdate> {
@@ -190,7 +195,7 @@ fn state_update(phase: Phase) -> v2::SessionUpdate {
     v2::SessionUpdate::StateUpdate(state)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct OpenText {
     id: String,
     fresh: bool,
@@ -715,6 +720,26 @@ impl V2Events {
             | SessionEvent::EffectivePermissionModeChanged { .. } => {}
         }
         Ok(updates)
+    }
+
+    /// Preview the echo and phase change without opening a foreground turn.
+    pub(crate) fn preview_prompt_start(&self, id: &str, text: &str) -> Vec<v2::SessionUpdate> {
+        let phase = self.foreground.start_phase();
+        let mut updates = vec![user_message(id, text)];
+        if self.foreground.phase != phase {
+            updates.push(state_update(phase));
+        }
+        updates
+    }
+
+    /// Size the next text update without advancing the actual stream or id counter.
+    pub(crate) fn preview_assistant_text(&self, text: &str) -> v2::SessionUpdate {
+        let mut preview = Self {
+            assistant: self.assistant.clone(),
+            local_ids: self.local_ids,
+            ..Self::default()
+        };
+        preview.message_update(false, text)
     }
 
     fn message_update(&mut self, thought: bool, text: &str) -> v2::SessionUpdate {
@@ -1685,6 +1710,7 @@ fn pc_observe_acp() {
         last_cached_input_tokens: Some(25),
         total_input_tokens: 100,
         total_cached_input_tokens: 25,
+        ..Default::default()
     };
     let next = CacheUsageSnapshot {
         total_input_tokens: 400,
@@ -1693,6 +1719,7 @@ fn pc_observe_acp() {
     };
     let window = SessionEvent::ModelWindows {
         context_window: 128000,
+        context_window_known: true,
         max_completion_tokens: 128,
     };
     let translate =

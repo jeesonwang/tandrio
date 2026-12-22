@@ -104,6 +104,14 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
+                OverlayOpen::Context { report } => {
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Context);
+                    let ack = self.overlays.open(OverlayOpen::Context { report });
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
                 OverlayOpen::Subagents => {
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Subagents);
@@ -128,8 +136,8 @@ impl TuiView {
                 } => {
                     let single = entries.len() == 1;
                     if let Some(active) = entries.iter_mut().find(|e| e.token == current) {
-                        if self.context_window > 0 {
-                            active.context_window = Some(self.context_window);
+                        if let Some(window) = self.context_window {
+                            active.context_window = Some(window);
                         }
                         if active.provider.is_empty() && single {
                             active.provider.clone_from(&self.model_provider);
@@ -268,8 +276,8 @@ impl TuiView {
                     } => {
                         let single = entries.len() == 1;
                         if let Some(active) = entries.iter_mut().find(|e| e.token == *current) {
-                            if self.context_window > 0 {
-                                active.context_window = Some(self.context_window);
+                            if let Some(window) = self.context_window {
+                                active.context_window = Some(window);
                             }
                             if active.provider.is_empty() && single {
                                 active.provider.clone_from(&self.model_provider);
@@ -332,7 +340,7 @@ impl TuiView {
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }
-                    OverlayKind::Status | OverlayKind::Worktrees => {
+                    OverlayKind::Status | OverlayKind::Worktrees | OverlayKind::Context => {
                         self.cancel_esc_arm();
                         self.overlays.close(kind);
                         self.focus = Focus::Input;

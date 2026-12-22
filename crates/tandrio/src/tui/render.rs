@@ -301,10 +301,18 @@ pub(crate) struct StatusLineInput<'a> {
     pub provider_count: usize,
     pub effort: Option<&'a str>,
     pub used: Option<u64>,
-    pub window: u64,
+    pub window: Option<u64>,
     pub threshold: u8,
     pub cwd: &'a str,
     pub branch: Option<&'a BranchSegment>,
+}
+
+pub(crate) fn footer_tokens(used: Option<u64>, window: Option<u64>) -> String {
+    match (used, window) {
+        (Some(n), Some(w)) => format!("{} / {}", fmt_tokens(n), fmt_tokens(w)),
+        (Some(n), None) => fmt_tokens(n),
+        (None, _) => String::new(),
+    }
 }
 
 struct StatusPiece {
@@ -327,12 +335,12 @@ pub(crate) fn compose_status_line(
         .filter(|effort| !effort.is_empty())
         .unwrap_or("")
         .to_string();
-    let (tokens, token_color) = match input.used {
-        Some(used) => (
-            format!("{} / {}", fmt_tokens(used), fmt_tokens(input.window)),
-            token_usage_style(theme, used, input.window, input.threshold).unwrap_or(colors.dim),
-        ),
-        None => (String::new(), colors.dim),
+    let tokens = footer_tokens(input.used, input.window);
+    let token_color = match (input.used, input.window) {
+        (Some(used), Some(window)) => {
+            token_usage_style(theme, used, window, input.threshold).unwrap_or(colors.dim)
+        }
+        _ => colors.dim,
     };
     let branch = match input.branch {
         Some(segment) => segment.text(),
@@ -3532,7 +3540,7 @@ mod tests {
                 provider_count: 0,
                 effort: None,
                 used: None,
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work/ossp/tandrio",
                 branch: Some(&branch),
@@ -3550,7 +3558,7 @@ mod tests {
                 provider_count: 0,
                 effort: None,
                 used: Some(12_000),
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/x",
                 branch: None,
@@ -3571,7 +3579,7 @@ mod tests {
                 provider_count: 0,
                 effort: None,
                 used: Some(12_000),
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd,
                 branch: None,
@@ -3666,7 +3674,7 @@ mod tests {
                 provider_count: 2,
                 effort: Some("high"),
                 used: Some(12_000),
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work/ossp/tandrio",
                 branch: Some(&branch),
@@ -3704,7 +3712,7 @@ mod tests {
                 provider_count: 2,
                 effort: Some("high"),
                 used: Some(12_000),
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work/ossp/tandrio",
                 branch: Some(&branch),
@@ -3742,7 +3750,7 @@ mod tests {
                 provider_count: 1,
                 effort: None,
                 used: None,
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work",
                 branch: Some(&branch),
@@ -3770,7 +3778,7 @@ mod tests {
                 provider_count: 1,
                 effort: Some("high"),
                 used: Some(12),
-                window: 100,
+                window: Some(100),
                 threshold: 85,
                 cwd: "~/x",
                 branch: Some(&branch),
@@ -3830,7 +3838,7 @@ mod tests {
                 provider_count: 2,
                 effort: Some("high"),
                 used: Some(12_000),
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work/ossp/tandrio",
                 branch: Some(&branch),
@@ -3862,7 +3870,7 @@ mod tests {
                 provider_count: 2,
                 effort: Some("high"),
                 used: Some(12_000),
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work/ossp/tandrio",
                 branch: Some(&branch),
@@ -3893,7 +3901,7 @@ mod tests {
                 provider_count: 2,
                 effort: Some("high"),
                 used: Some(12_000),
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work/ossp/tandrio",
                 branch: Some(&branch),
@@ -3922,7 +3930,7 @@ mod tests {
                 provider_count: 2,
                 effort: Some("high"),
                 used: Some(12_000),
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work/ossp/tandrio",
                 branch: Some(&branch),
@@ -3953,7 +3961,7 @@ mod tests {
                 provider_count: 2,
                 effort: Some("high"),
                 used: None,
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "~/work/ossp/tandrio",
                 branch: Some(&branch),
@@ -3975,7 +3983,7 @@ mod tests {
                 provider_count: 1,
                 effort: None,
                 used: Some(12),
-                window: 0,
+                window: Some(0),
                 threshold: 85,
                 cwd: "",
                 branch: None,
@@ -3986,6 +3994,26 @@ mod tests {
         assert_eq!(span_fg(&zero_window, "12 / 0"), rgb(DIM));
         assert!(zero_window.width() <= 40);
 
+        let unknown_window = compose_status_line(
+            ThemePreference::Oscura,
+            &StatusLineInput {
+                model_id: "m",
+                provider: "",
+                provider_count: 1,
+                effort: None,
+                used: Some(12),
+                window: None,
+                threshold: 85,
+                cwd: "",
+                branch: None,
+            },
+            40,
+        );
+        assert!(status_text(&unknown_window).contains("12"));
+        assert!(!status_text(&unknown_window).contains('/'));
+        assert_eq!(span_fg(&unknown_window, "12"), rgb(DIM));
+        assert!(unknown_window.width() <= 40);
+
         // 95% exactly, and the window stays under the summary reserve.
         let hot = compose_status_line(
             ThemePreference::Oscura,
@@ -3995,7 +4023,7 @@ mod tests {
                 provider_count: 1,
                 effort: None,
                 used: Some(95),
-                window: 100,
+                window: Some(100),
                 threshold: 85,
                 cwd: "",
                 branch: None,
@@ -4014,7 +4042,7 @@ mod tests {
                 provider_count: 1,
                 effort: None,
                 used: Some(85),
-                window: 100,
+                window: Some(100),
                 threshold: 85,
                 cwd: "",
                 branch: None,
@@ -4032,7 +4060,7 @@ mod tests {
                 provider_count: 2,
                 effort: None,
                 used: None,
-                window: 256_000,
+                window: Some(256_000),
                 threshold: 85,
                 cwd: "",
                 branch: None,

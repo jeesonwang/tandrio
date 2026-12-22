@@ -1,9 +1,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -142,7 +141,7 @@ impl vte::Perform for VteScreen {
         _ignore: bool,
         action: char,
     ) {
-        if intermediates == [b'?'] {
+        if intermediates == b"?" {
             let mode = Self::param_raw_or(params, 0, 0);
             match (mode, action) {
                 (1049 | 1047 | 47, 'h') => {
@@ -468,28 +467,6 @@ impl PtySession {
         }
     }
 
-    async fn wait_for_any_frame<F: FnMut(&str) -> bool>(
-        &self,
-        since: usize,
-        timeout_dur: Duration,
-        label: &str,
-        mut pred: F,
-    ) {
-        let deadline = Instant::now() + timeout_dur;
-        loop {
-            let frames = self.frames_since(since);
-            if frames.iter().any(|frame| pred(frame)) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for PTY frame ({label}).\n--- CURRENT SCREEN ---\n{}",
-                self.screen_text()
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    }
-
     async fn wait_exit(mut self, timeout_dur: Duration) -> std::process::ExitStatus {
         let deadline = Instant::now() + timeout_dur;
         loop {
@@ -523,45 +500,6 @@ impl Drop for PtySession {
         } else if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
-    }
-}
-
-struct DirModeGuard {
-    dirs: Vec<PathBuf>,
-}
-
-impl DirModeGuard {
-    fn lock_sessions_subdirs(home_dir: &Path) -> Self {
-        let sessions_root = home_dir.join(".tandrio").join("sessions");
-        let mut locked = Vec::new();
-        if let Ok(entries) = fs::read_dir(&sessions_root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    fs::set_permissions(&p, fs::Permissions::from_mode(0o555))
-                        .expect("chmod 0555 session subdir");
-                    locked.push(p);
-                }
-            }
-        }
-        assert!(
-            !locked.is_empty(),
-            "expected at least one session subdirectory under {}",
-            sessions_root.display()
-        );
-        Self { dirs: locked }
-    }
-
-    fn restore(&mut self) {
-        for dir in self.dirs.drain(..) {
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
-        }
-    }
-}
-
-impl Drop for DirModeGuard {
-    fn drop(&mut self) {
-        self.restore();
     }
 }
 
@@ -797,69 +735,24 @@ async fn pty_interactive_model_switch_compacts_cancels_and_completes() {
     })
     .await;
 
-    // 1. Slow compaction switch interrupted by Ctrl+C stays on big-model cleanly.
-    *responder_state.compaction_delay.lock().unwrap() = Some(Duration::from_millis(900));
-    let frame_mark = pty.frame_count();
-    let compacts_before_cancel = responder_state.compaction_count.load(Ordering::SeqCst);
+    // Direct route confirmation does not compact or post any chat request.
+    let requests_before_switch = responder_state.requests.lock().unwrap().len();
     pty.send_line("/model small-model");
-
-    pty.wait_for_any_frame(
-        frame_mark,
-        Duration::from_secs(8),
-        "switch progress before cancel",
-        |frame| {
-            (frame.contains("Preparing context for small-model") || frame.contains("Compacting"))
-                && frame.contains("Ctrl+C stop")
-        },
-    )
-    .await;
-    assert!(
-        pty.footer_text().contains("big-model") && !pty.footer_text().contains("small-model"),
-        "footer must remain big-model while switch is pending:\n{}",
-        pty.footer_text()
-    );
-
-    // Send Ctrl+C while switch is actively compacting.
-    tokio::time::timeout(Duration::from_secs(8), async {
-        while responder_state.compaction_count.load(Ordering::SeqCst) == compacts_before_cancel {
-            responder_state.compaction_notify.notified().await;
-        }
-    })
-    .await
-    .expect("compaction request started before Ctrl+C");
-
-    pty.send_bytes(&[0x03]);
     pty.wait_for_screen(
         Duration::from_secs(10),
-        "cancelled notice",
-        |text, footer| text.contains("Model unchanged: cancelled") && footer.contains("big-model"),
+        "confirmed small-model route",
+        |text, footer| footer.contains("small-model") && text.contains("model: small-model"),
     )
     .await;
-    assert!(
-        !pty.footer_text().contains("small-model"),
-        "cancelled switch must keep big-model active:\n{}",
-        pty.footer_text()
+    assert_eq!(
+        responder_state.requests.lock().unwrap().len(),
+        requests_before_switch,
+        "model route switch must not submit a summary POST"
     );
 
-    // 2. Retry /model small-model with visible progress, queue a prompt mid-switch, and finish cleanly.
+    // The next turn on the smaller target may compact the existing history, and
+    // all sampling and retry traffic must use the confirmed target model.
     *responder_state.compaction_delay.lock().unwrap() = Some(Duration::from_millis(450));
-    let retry_mark = pty.frame_count();
-    pty.send_line("/model small-model");
-
-    pty.wait_for_any_frame(
-        retry_mark,
-        Duration::from_secs(8),
-        "preparing/compacting retry",
-        |frame| frame.contains("Preparing context for small-model") || frame.contains("Compacting"),
-    )
-    .await;
-    assert!(
-        pty.footer_text().contains("big-model"),
-        "footer must stay big-model until switch confirmation:\n{}",
-        pty.footer_text()
-    );
-
-    // Queue a prompt mid-switch; once switch commits it runs against small-model.
     pty.send_line("queued mid switch");
     pty.wait_for_screen(
         Duration::from_secs(15),
@@ -868,7 +761,7 @@ async fn pty_interactive_model_switch_compacts_cancels_and_completes() {
     )
     .await;
 
-    // 3. Submit a post-switch follow-up prompt and verify wire traffic + compacted history.
+    // Submit a post-switch follow-up prompt and verify wire traffic + compacted history.
     pty.send_line("follow up after switch");
     pty.wait_for_screen(
         Duration::from_secs(10),
@@ -903,7 +796,7 @@ async fn pty_interactive_model_switch_compacts_cancels_and_completes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pty_unknown_window_and_error_notices() {
-    // Part A: Unknown target window skips Preparing/Compacting progress and emits warning.
+    // Unknown windows are accepted directly without the old preflight UI or summary POST.
     {
         let server = MockServer::start().await;
         let responder_state = Arc::new(ChatResponderState::default());
@@ -929,29 +822,34 @@ async fn pty_unknown_window_and_error_notices() {
         pty.send_line("/model unknown-model");
         pty.wait_for_screen(
             Duration::from_secs(10),
-            "unknown window warning",
+            "confirmed route",
             |text, footer| {
-                footer.contains("unknown-model")
-                    && text.contains("Target context window unknown; fit check skipped")
-                    && text.contains("next-turn overflow recovery remains active")
+                footer.contains("unknown-model") && text.contains("model: unknown-model")
             },
         )
         .await;
-
-        let frames = pty.frames_since(before_unknown);
-        assert!(
-            frames
-                .iter()
-                .all(|f| !f.contains("Preparing context for") && !f.contains("Compacting")),
-            "unknown-window switch must skip Preparing/Compacting progress"
-        );
+        for frame in pty.frames_since(before_unknown) {
+            for old in [
+                "Preparing context for",
+                "Target context window unknown",
+                "Compacting",
+            ] {
+                assert!(!frame.contains(old), "{frame}");
+            }
+        }
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method != "POST"));
 
         pty.send_line("/exit");
         let status = pty.wait_exit(Duration::from_secs(8)).await;
         assert!(status.success(), "Part A clean exit: {status}");
     }
 
-    // Part B: Failing compaction returns HTTP 400 and surfaces "Model unchanged:".
+    // Part B: A direct route switch is confirmed without a compaction preflight.
     {
         let server = MockServer::start().await;
         let responder_state = Arc::new(ChatResponderState::default());
@@ -970,9 +868,6 @@ async fn pty_unknown_window_and_error_notices() {
             ),
             ("second large turn".into(), "PAYLOAD2 TURN2".into()),
         ];
-        responder_state
-            .fail_compaction
-            .store(true, Ordering::SeqCst);
 
         let home = TempDir::new().expect("home");
         let cwd = TempDir::new().expect("cwd");
@@ -998,20 +893,24 @@ async fn pty_unknown_window_and_error_notices() {
                 .is_some_and(|tail| tail.contains("Worked "))
         })
         .await;
+        let requests_before_switch = responder_state.requests.lock().unwrap().len();
 
-        let switch_mark = pty.frame_count();
         pty.send_line("/model small-model");
-        pty.wait_for_any_frame(
-            switch_mark,
+        pty.wait_for_screen(
             Duration::from_secs(12),
-            "model unchanged error notice",
-            |frame| frame.contains("Model unchanged:"),
+            "confirmed direct route",
+            |text, footer| footer.contains("small-model") && text.contains("model: small-model"),
         )
         .await;
         assert!(
-            pty.footer_text().contains("big-model") && !pty.footer_text().contains("small-model"),
-            "footer must remain big-model after failed compaction:\n{}",
+            pty.footer_text().contains("small-model"),
+            "footer must update after direct route confirmation:\n{}",
             pty.footer_text()
+        );
+        assert_eq!(
+            responder_state.requests.lock().unwrap().len(),
+            requests_before_switch,
+            "direct route switch must not submit a compaction request"
         );
 
         pty.send_line("/exit");
@@ -1019,8 +918,8 @@ async fn pty_unknown_window_and_error_notices() {
         assert!(status.success(), "Part B clean exit: {status}");
     }
 
-    // Part C: Persistence failure during compaction/commit surfaces
-    // "Model switch state unconfirmed; sampling paused:".
+    // Part C: Persistence failure during compaction/commit keeps the old route
+    // and surfaces the direct-route error.
     {
         let server = MockServer::start().await;
         let responder_state = Arc::new(ChatResponderState::default());
@@ -1065,22 +964,43 @@ async fn pty_unknown_window_and_error_notices() {
         })
         .await;
 
-        let switch_mark = pty.frame_count();
-        let mut dir_guard = DirModeGuard::lock_sessions_subdirs(home.path());
+        let requests_before_switch = responder_state.requests.lock().unwrap().len();
         pty.send_line("/model small-model");
-        pty.wait_for_any_frame(
-            switch_mark,
+        pty.wait_for_screen(
             Duration::from_secs(10),
-            "unconfirmed sampling paused notice",
-            |frame| frame.contains("Model switch state unconfirmed; sampling paused:"),
+            "confirmed target route",
+            |text, footer| footer.contains("small-model") && text.contains("model: small-model"),
         )
         .await;
         assert!(
-            pty.footer_text().contains("big-model") && !pty.footer_text().contains("small-model"),
-            "footer must remain big-model after UnconfirmedSamplingBlocked:\n{}",
+            pty.footer_text().contains("small-model"),
+            "footer must remain on the confirmed target route:\n{}",
             pty.footer_text()
         );
-        dir_guard.restore();
+        assert_eq!(
+            responder_state.requests.lock().unwrap().len(),
+            requests_before_switch,
+            "route confirmation must not add a summary POST"
+        );
+
+        responder_state
+            .fail_compaction
+            .store(true, Ordering::SeqCst);
+        let compacts_before_failure = responder_state.compaction_count.load(Ordering::SeqCst);
+        pty.send_line("turn three");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while responder_state.compaction_count.load(Ordering::SeqCst) == compacts_before_failure
+            {
+                responder_state.compaction_notify.notified().await;
+            }
+        })
+        .await
+        .expect("target-model compaction request started");
+        assert!(
+            pty.footer_text().contains("small-model"),
+            "compaction failure must not roll the confirmed target route back:\n{}",
+            pty.footer_text()
+        );
 
         pty.send_line("/exit");
         let status = pty.wait_exit(Duration::from_secs(8)).await;

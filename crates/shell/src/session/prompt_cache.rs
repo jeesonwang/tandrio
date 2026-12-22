@@ -11,7 +11,7 @@ use super::TurnCtx;
 
 pub(super) enum SampleBinding<'a> {
     Native(NativeTurnBinding),
-    Guarded(&'a SamplingPermit),
+    Guarded(&'a SamplingPermit, sampler::AttemptWindow),
 }
 
 impl<'a> SampleBinding<'a> {
@@ -20,7 +20,10 @@ impl<'a> SampleBinding<'a> {
         permit: Option<&'a SamplingPermit>,
     ) -> Result<Self, SamplingAccessError> {
         match permit {
-            Some(permit) => Ok(Self::Guarded(permit)),
+            Some(permit) => {
+                let attempt = ctx.sampler.bind_guarded_attempt(permit).await?;
+                Ok(Self::Guarded(permit, attempt))
+            }
             None => {
                 let mut binding = ctx
                     .sampler
@@ -35,16 +38,27 @@ impl<'a> SampleBinding<'a> {
         }
     }
 
+    pub(super) fn attempt(&self) -> &sampler::AttemptWindow {
+        match self {
+            Self::Native(b) => b.attempt(),
+            Self::Guarded(_, a) => a,
+        }
+    }
+
+    pub(super) fn window(&self) -> Option<u64> {
+        self.attempt().known()
+    }
+
     pub(super) fn scope(&self) -> &ProviderScope {
         match self {
             Self::Native(b) => b.replay_scope(),
-            Self::Guarded(p) => p.replay_scope(),
+            Self::Guarded(p, _) => p.replay_scope(),
         }
     }
     pub(super) fn policy(&self) -> &PromptCachePolicy {
         match self {
             Self::Native(b) => b.prompt_cache_policy(),
-            Self::Guarded(p) => p.prompt_cache_policy(),
+            Self::Guarded(p, _) => p.prompt_cache_policy(),
         }
     }
     pub(super) fn can_persist_cache_overrides(
@@ -53,13 +67,13 @@ impl<'a> SampleBinding<'a> {
     ) -> bool {
         match self {
             Self::Native(b) => b.can_persist_cache_overrides(local),
-            Self::Guarded(p) => p.can_persist_cache_overrides(local),
+            Self::Guarded(p, _) => p.can_persist_cache_overrides(local),
         }
     }
     pub(super) fn fork_policy(&self) -> ForkCachePolicy {
         let pinned = match self {
             Self::Native(b) => b.child_cache_pinned_seed(),
-            Self::Guarded(p) => p.child_cache_pinned_seed(),
+            Self::Guarded(p, _) => p.child_cache_pinned_seed(),
         };
         ForkCachePolicy {
             pinned,
@@ -78,7 +92,9 @@ impl<'a> SampleBinding<'a> {
             Self::Native(binding) => {
                 sampler.submit_bound_turn(binding.clone(), id, request, estimate)
             }
-            Self::Guarded(permit) => sampler.submit_for_turn(id, request, estimate, Some(permit)),
+            Self::Guarded(permit, attempt) => {
+                sampler.submit_guarded_attempt(permit, attempt, id, request, estimate)
+            }
         }
     }
 }
@@ -175,7 +191,7 @@ pub(super) async fn stamp_prompt_cache(
         SampleBinding::Native(b) => {
             b.cache_trace_fields(&ctx.executor_session_id, raw.as_deref(), wire)
         }
-        SampleBinding::Guarded(p) => {
+        SampleBinding::Guarded(p, _) => {
             p.cache_trace_fields(&ctx.executor_session_id, raw.as_deref(), wire)
         }
     })

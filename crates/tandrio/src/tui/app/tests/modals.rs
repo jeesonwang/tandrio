@@ -22,6 +22,54 @@ fn tui_view_hosts_help_overlay_command() {
 }
 
 #[test]
+fn context_overlay_opens_from_one_snapshot_without_requery() {
+    let report = Arc::new(shell::ContextReport {
+        model: "context-test".into(),
+        window: Some(64_000),
+        used: Some(16_000),
+        estimate: Some(16_000),
+        space: Some(shell::Space {
+            remaining: 48_000,
+            free: 38_400,
+            buffer: 9_600,
+            at: 51_200,
+            until: 35_200,
+        }),
+        breakdown: shell::Breakdown {
+            sources: vec![shell::SourceRow {
+                name: "Messages".into(),
+                tokens: 16_000,
+                items: vec![],
+            }],
+            prompts: vec![shell::PromptRow {
+                index: Some(18),
+                ordinal: 0,
+                input: 6_500,
+                reply: 1_500,
+                tools: 8_000,
+                items: vec![("Image ×1".into(), 6_000)],
+            }],
+        },
+        ..Default::default()
+    });
+    let mut v = TuiView::headless_for_test(120, 40);
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Context {
+            report: report.clone(),
+        })),
+        OverlayAck::Hosted
+    );
+    v.draw().unwrap();
+    let state = v.overlays.detail_list.as_ref().expect("context overlay");
+    let crate::tui::overlays::DetailListKind::Context(panel) = &state.kind else {
+        panic!("expected context panel")
+    };
+    assert!(Arc::ptr_eq(&report, &panel.report));
+    assert!(buffer_has(&v, "Context Details"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Messages"), "{}", v.test_backend());
+}
+
+#[test]
 fn rewind_confirm_accepts_only_yes_or_no() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {

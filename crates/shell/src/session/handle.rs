@@ -19,15 +19,15 @@ use tools::{
 use protocol::ThinkingLevel;
 
 use super::client_prompt::ClientSubmission;
+#[cfg(any(test, feature = "test-support"))]
+use super::{
+    ContextSnapshotReadHold, InjectTestPause, RewindRecheckHold, RewindTestHold, ShutdownTestHold,
+    SubagentAcceptSendHold, SubagentTaintTestHold,
+};
 use super::{
     ExtensionOps, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, ParentInputWatch, RewindState,
     RouteCatalogOrigins, RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender,
     SessionHub, SubscribeError, TurnOutcome,
-};
-#[cfg(any(test, feature = "test-support"))]
-use super::{
-    InjectTestPause, RewindRecheckHold, RewindTestHold, ShutdownTestHold, SubagentAcceptSendHold,
-    SubagentTaintTestHold,
 };
 use crate::subagents::{AgentTreeManager, ChildSessionConfig};
 
@@ -1504,6 +1504,15 @@ impl SessionHandle {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_context_snapshot_read_hold(&self, hold: Option<ContextSnapshotReadHold>) {
+        *self
+            .turn_hooks
+            .context_snapshot_read_hold
+            .lock()
+            .expect("context snapshot read hold") = hold;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_rewind_test_hold(&self, hold: Option<RewindTestHold>) {
         *self
             .turn_hooks
@@ -1607,15 +1616,6 @@ impl SessionHandle {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_model_switch_test_pause(&self, pause: Option<super::ModelSwitchTestPause>) {
-        *self
-            .actor_hooks
-            .model_switch_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pause;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
     pub fn set_next_route_endpoint_unconfirmed_for_test(&self) {
         self.actor_hooks
             .fail_next_route_endpoint_unconfirmed
@@ -1623,25 +1623,10 @@ impl SessionHandle {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_discovered_route_window_for_test(
-        &self,
-        route_name: impl Into<String>,
-        model_id: impl Into<String>,
-        window: Option<u64>,
-        max_output: Option<u32>,
-    ) {
+    pub fn set_next_route_preview_stale_for_test(&self) {
         self.actor_hooks
-            .test_discovered_window_overrides
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert((route_name.into(), model_id.into()), (window, max_output));
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn bump_config_revision_for_test(&self) {
-        self.actor_hooks
-            .test_config_revision_bump
-            .fetch_add(1, Ordering::SeqCst);
+            .fail_next_route_preview_stale
+            .store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn with_hub(mut self, hub: SessionHub) -> Self {
@@ -2004,6 +1989,26 @@ impl SessionHandle {
             return Err("session actor closed".to_string());
         }
         Ok((accepted, completion))
+    }
+
+    /// Start a read-only query. After acceptance the caller must finish and
+    /// release it through the same write barriers as a persisted local command.
+    pub fn start_local_query(
+        &self,
+        prompt_id: String,
+        text: String,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+        let (respond_to, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::StartLocalQuery {
+                prompt_id,
+                text,
+                cancel,
+                respond_to,
+            })
+            .map_err(|_| "session actor closed".to_string())?;
+        Ok(rx)
     }
 
     /// Insert a client user without starting the sampler. The receipt is the real sidecar id.
@@ -2728,6 +2733,20 @@ impl SessionHandle {
         rx.await.map_err(|_| "session actor closed".to_string())
     }
 
+    /// Whether the actor still requires a confirmed route before accepting sampling.
+    /// The caller can service input and cancellation while waiting for the reply.
+    pub fn sampling_blocked(&self) -> oneshot::Receiver<bool> {
+        let (respond_to, rx) = oneshot::channel();
+        self.send(SessionCommand::SamplingBlocked { respond_to });
+        rx
+    }
+
+    pub async fn context_snapshot(&self) -> Result<super::ContextReport, String> {
+        let (respond_to, rx) = oneshot::channel();
+        self.send(SessionCommand::ContextSnapshot { respond_to });
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
     pub async fn set_model(
         &self,
         model: String,
@@ -2789,46 +2808,25 @@ impl SessionHandle {
     }
 
     pub async fn set_route(&self, route_name: String, model_id: String) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        self.send(SessionCommand::SetRoute {
-            route_name,
-            model_id,
-            respond_to: tx,
-        });
-        self.receipt(rx, "set_route", false).await?
+        let rx = self.start_set_route(route_name, model_id)?;
+        self.receipt(rx, "set_route", false).await??;
+        Ok(())
     }
 
-    pub fn start_switch_model_with_recovery(
+    pub fn start_set_route(
         &self,
-        route_name: impl Into<String>,
-        model_id: impl Into<String>,
-    ) -> Result<
-        oneshot::Receiver<Result<super::ModelSwitchSuccess, super::ModelSwitchError>>,
-        super::ModelSwitchError,
-    > {
-        let (tx, rx) = oneshot::channel();
+        route_name: String,
+        model_id: String,
+    ) -> Result<oneshot::Receiver<Result<super::RouteChange, String>>, String> {
+        let (respond_to, rx) = oneshot::channel();
         self.cmd_tx
-            .send(SessionCommand::SwitchModelWithRecovery {
-                route_name: route_name.into(),
-                model_id: model_id.into(),
-                respond_to: tx,
+            .send(SessionCommand::SetRoute {
+                route_name,
+                model_id,
+                respond_to,
             })
-            .map_err(|_| super::ModelSwitchError::ModelUnchanged {
-                reason: "session actor closed".into(),
-            })?;
+            .map_err(|_| "session actor closed".to_owned())?;
         Ok(rx)
-    }
-
-    pub async fn switch_model_with_recovery(
-        &self,
-        route_name: impl Into<String>,
-        model_id: impl Into<String>,
-    ) -> Result<super::ModelSwitchSuccess, super::ModelSwitchError> {
-        let rx = self.start_switch_model_with_recovery(route_name, model_id)?;
-        rx.await
-            .map_err(|_| super::ModelSwitchError::ModelUnchanged {
-                reason: "session actor closed".into(),
-            })?
     }
 
     pub async fn set_effort(&self, level: ThinkingLevel) -> Result<(), String> {

@@ -11,7 +11,7 @@ use protocol::{
 use sampler::{
     scripted_handle, EndpointUpdate, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse,
 };
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tools::AtomicPermission;
@@ -151,6 +151,25 @@ async fn route_rows(handle: &SessionHandle) -> Vec<RouteItem> {
             _ => None,
         })
         .collect()
+}
+
+fn assert_committed_window(event: &crate::SessionEvent, cfg: &crate::session::CommittedConfig) {
+    let crate::SessionEvent::ModelWindows {
+        context_window,
+        context_window_known,
+        max_completion_tokens,
+    } = event
+    else {
+        panic!("expected committed window");
+    };
+    assert_eq!(
+        (
+            *context_window,
+            *context_window_known,
+            *max_completion_tokens
+        ),
+        (cfg.context_window, cfg.context_window_known, cfg.max_output)
+    );
 }
 
 struct FailCompensatingWriter {
@@ -430,6 +449,7 @@ async fn session_route_sampler_closed_writes_compensating_route() {
     assert_eq!(err, Err("model switch failed".into()));
     assert_eq!(kit.sampler.model(), "alpha-model");
     assert_eq!(kit.sampler.context_window(), 111_000);
+    assert!(!kit.handle.sampling_blocked().await.unwrap());
     let routes = route_rows(&kit.handle).await;
     assert_eq!(routes.len(), 3);
     assert_eq!(routes[1].provider, "beta");
@@ -513,6 +533,7 @@ async fn session_route_compensating_append_failure_skips_submit() {
     assert_eq!(routes.len(), 2);
     assert_eq!(routes[1].provider, "beta");
     assert_eq!(routes[1].model, "beta-model");
+    assert!(handle.sampling_blocked().await.unwrap());
     let outcome = prompt(&handle, "blocked", "do-not-sample").await;
     assert_eq!(
         outcome,
@@ -1977,13 +1998,13 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
         .set_route("alpha".into(), "alpha-model".into())
         .await
         .unwrap();
-    assert_eq!(slot_startup_thinking(&live), Some(ThinkingLevel::Low));
+    assert_eq!(slot_startup_thinking(&live), Some(ThinkingLevel::High));
     assert_eq!(
         slot_snapshot(&live)
             .thinking_map
-            .get(&ThinkingLevel::Low)
+            .get(&ThinkingLevel::High)
             .map(String::as_str),
-        Some("low-wire")
+        Some("high-wire")
     );
     let outcome = prompt(&handle, "still-low", "hi").await;
     assert_eq!(
@@ -1994,7 +2015,7 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
     );
     assert_eq!(
         probe.captured_requests().last().unwrap().reasoning,
-        ReasoningRequest::Effort("low-wire".into())
+        ReasoningRequest::Effort("high-wire".into())
     );
 
     let mut off = startup.clone();
@@ -2173,7 +2194,7 @@ async fn route_reconciliation_preserves_window_when_chat_snapshot_is_rejected() 
         Ok(Err(_)) => panic!("route snapshot failure task ended unexpectedly"),
         Err(_) => panic!("route snapshot failure deadline exceeded"),
     };
-    assert!(exited && abort_joined && rejected && route_ok && drained && live_window == 200_000,
+    assert!(exited && abort_joined && rejected && !route_ok && drained && live_window == 200_000,
         "route snapshot failure fixture inconclusive: exited={exited} abort_joined={abort_joined} rejected={rejected} route_ok={route_ok} drained={drained} live_aligned={}", live_window == 200_000);
     assert!(
         windows == 1 && usages == 0,
@@ -2910,7 +2931,7 @@ async fn assert_route_switch_emits_current_usage(target_window: u64, with_live_s
     while events.try_recv().is_ok() {}
 
     let prior_context = ConversationItem::user("existing user message");
-    let expected_used =
+    let legacy_item_estimate =
         chat::estimate_items_tokens(&[ConversationItem::system(SYSTEM), prior_context.clone()]);
     chat.push_item(prior_context).await.unwrap();
     assert!(chat
@@ -2936,13 +2957,19 @@ async fn assert_route_switch_emits_current_usage(target_window: u64, with_live_s
             match events.recv().await {
                 Some(SessionEvent::ModelWindows {
                     context_window,
+                    context_window_known,
                     max_completion_tokens,
+                    ..
                 }) => {
                     assert_eq!(
                         events.last_usage_origin(),
                         Some(super::RouteUsageOrigin::Window)
                     );
-                    windows = Some((context_window, max_completion_tokens));
+                    windows = Some(SessionEvent::ModelWindows {
+                        context_window,
+                        context_window_known,
+                        max_completion_tokens,
+                    });
                 }
                 Some(SessionEvent::Usage { used_tokens, .. }) => {
                     assert_eq!(
@@ -2960,9 +2987,24 @@ async fn assert_route_switch_emits_current_usage(target_window: u64, with_live_s
     })
     .await
     .expect("missing current usage after committed route switch");
+    // Prompt templates and tool descriptions can change independently of
+    // route events. Compare against a fresh projection of the committed route.
+    let report = handle.context_snapshot().await.unwrap();
+    assert_eq!(report.estimate, Some(actual.1));
+    assert!(!report.provider);
+    assert!(actual.1 > legacy_item_estimate);
+    let committed = handle.config_snapshot().await.expect("committed config");
+    assert_committed_window(actual.0.as_ref().expect("committed window"), &committed);
     assert_eq!(
-        actual,
-        (Some((target_window, COMPLETION_WINDOW)), expected_used)
+        actual.0.as_ref().map(|event| match event {
+            SessionEvent::ModelWindows {
+                context_window,
+                max_completion_tokens,
+                ..
+            } => (*context_window, *max_completion_tokens),
+            _ => unreachable!(),
+        }),
+        Some((target_window, COMPLETION_WINDOW))
     );
     handle.send(SessionCommand::Shutdown);
 }
@@ -3023,6 +3065,7 @@ async fn discovered_windows_patch_live_slot_without_resetting_on_reselect() {
                 Some(SessionEvent::ModelWindows {
                     context_window,
                     max_completion_tokens,
+                    ..
                 }) => return (context_window, max_completion_tokens),
                 Some(_) => {}
                 None => panic!("session events closed"),
@@ -3049,4 +3092,618 @@ async fn discovered_windows_patch_live_slot_without_resetting_on_reselect() {
     assert_eq!(kept.endpoint.context_window, 12_345);
     assert_eq!(kept.endpoint.max_completion_tokens, 67);
     handle.send(SessionCommand::Shutdown);
+}
+
+#[test]
+fn route_endpoint_aligned_checks_header_values_and_models_inherit() {
+    let ep = endpoint(
+        ApiBackend::ChatCompletions,
+        "shared-model",
+        "https://provider.example/v1",
+        64_000,
+        true,
+    );
+    let live = route_snapshot("alpha", ep.clone(), false, None, BTreeMap::new());
+    assert!(super::route_endpoint_aligned(
+        "alpha",
+        "shared-model",
+        &live,
+        &ep
+    ));
+
+    let mut diff_header_values = ep.clone();
+    diff_header_values.header_values = sampler::HeaderValues::Config;
+    assert_ne!(
+        diff_header_values.header_values,
+        live.endpoint.header_values
+    );
+    assert!(!super::route_endpoint_aligned(
+        "alpha",
+        "shared-model",
+        &live,
+        &diff_header_values
+    ));
+
+    let mut diff_inherit = ep;
+    diff_inherit.models_inherit_request_config = !diff_inherit.models_inherit_request_config;
+    assert!(!super::route_endpoint_aligned(
+        "alpha",
+        "shared-model",
+        &live,
+        &diff_inherit
+    ));
+}
+
+fn cached_route_config() -> sampler::SamplerConfig {
+    sampler::SamplerConfig {
+        base_url: "https://cached.example/v1".into(),
+        api_key: None,
+        model: "alpha-model".into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::None,
+        headers: Vec::new(),
+        header_values: Default::default(),
+        command_cwd: None,
+        query_params: Vec::new(),
+        context_window: sampler::DEFAULT_CONTEXT_WINDOW,
+        context_window_overridden: false,
+        max_completion_tokens: 1024,
+        max_completion_tokens_overridden: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
+        include_stream_options: true,
+        accepts_images: true,
+        provider_scope: sampler::derive_provider_scope(
+            ApiBackend::ChatCompletions,
+            Some("alpha"),
+            "alpha-model",
+            "https://cached.example/v1",
+        )
+        .unwrap(),
+        generation: 0,
+    }
+}
+
+#[tokio::test]
+async fn config_notification_reads_auth_outside_catalog_callback() {
+    use std::sync::atomic::AtomicBool;
+    struct Access {
+        authority: sampler::SamplingAuthority,
+        reading_catalog: AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+    impl sampler::SamplingAccess for Access {
+        fn owner(&self) -> sampler::SamplingOwner {
+            self.authority.owner()
+        }
+        fn begin_turn(
+            &self,
+            _: &ProviderScope,
+        ) -> Result<sampler::SamplingPermit, sampler::SamplingAccessError> {
+            Err(sampler::SamplingAccessError::AuthRequired)
+        }
+        fn is_current(&self, _: &sampler::SamplingPermit) -> bool {
+            false
+        }
+        fn directory_seed(&self, _: &ProviderScope) -> Option<sampler::DirectorySeed> {
+            assert!(
+                !self.reading_catalog.load(Ordering::SeqCst),
+                "auth lock under catalog read lock"
+            );
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+    let access = Arc::new(Access {
+        authority: sampler::SamplingAuthority::new(),
+        reading_catalog: AtomicBool::new(false),
+        reads: Default::default(),
+    });
+    let cfg = cached_route_config();
+    let scope = cfg.provider_scope.clone();
+    let sampler = SamplerHandle::spawn_with_access(cfg, access.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("config.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let entered = Arc::new(AtomicBool::new(false));
+    let wiring = SessionWiring::new(scope).with_disabled_providers({
+        let entered = entered.clone();
+        let access = access.clone();
+        move |visit| {
+            entered.store(true, Ordering::SeqCst);
+            access.reading_catalog.store(true, Ordering::SeqCst);
+            visit(&Default::default());
+            access.reading_catalog.store(false, Ordering::SeqCst);
+        }
+    });
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let _events = handle.subscribe().unwrap();
+    let before = access.reads.load(Ordering::SeqCst);
+    let config = timeout(
+        Duration::from_secs(3),
+        handle.submit_config(
+            super::SessionConfigChange::AutoCompactThreshold(80),
+            tokio_util::sync::CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(config.compact_threshold, 80);
+    assert!(entered.load(Ordering::SeqCst));
+    assert!(access.reads.load(Ordering::SeqCst) > before);
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reported_zero_does_not_follow_model_switch() {
+    let mut response = ConversationResponse::assistant("done", vec![]);
+    response.usage = Some(protocol::TokenUsage {
+        total_tokens: Some(0),
+        completeness: protocol::UsageCompleteness::Complete,
+        ..Default::default()
+    });
+    let kit = spawn_kit(vec![ScriptedResponse::Events(vec![
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        },
+    ])])
+    .await;
+    let mut events = kit.handle.subscribe().unwrap();
+    let target = route_snapshot(
+        "target",
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "other",
+            "https://target.example/v1",
+            32000,
+            true,
+        ),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    kit.handle
+        .replace_routes(vec![target], ThinkingLevel::Medium)
+        .await
+        .unwrap();
+    assert!(matches!(
+        prompt(&kit.handle, "a", "hello").await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(
+        kit.handle
+            .context_snapshot()
+            .await
+            .unwrap()
+            .cache
+            .reported_zero
+    );
+    while events.try_recv().is_ok() {
+        events.finish_write();
+    }
+    kit.handle
+        .set_route("target".into(), "other".into())
+        .await
+        .unwrap();
+    let report = kit.handle.context_snapshot().await.unwrap();
+    assert!(!report.cache.reported_zero);
+    let mut received_usage = false;
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::Usage { reported_zero, .. } = event {
+            assert!(!reported_zero);
+            received_usage = true;
+        }
+        events.finish_write();
+    }
+    assert!(received_usage);
+    kit.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_refresh_uses_cached_sampler_window_for_unoverridden_target() {
+    let cfg = cached_route_config();
+    let sampler = sampler::SamplerHandle::spawn_named(cfg.clone(), "alpha".into());
+    sampler.test_set_runtime_windows(256_000, 512);
+    let mut startup_ep = sampler.current_endpoint();
+    startup_ep.context_window = sampler::DEFAULT_CONTEXT_WINDOW;
+    startup_ep.context_window_overridden = false;
+    startup_ep.max_completion_tokens = 1024;
+    startup_ep.max_completion_tokens_overridden = false;
+    let startup = route_snapshot("alpha", startup_ep, false, None, BTreeMap::new());
+    let mut target = startup.clone();
+    // Flip accepts_images so apply_set_route commits through prepare_route_refresh
+    // while keeping the exact same unoverridden SourceId and model.
+    target.endpoint.accepts_images = !startup.endpoint.accepts_images;
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let budget = protocol::ContentBudget::new(256, 8 * 1024 * 1024);
+    let admission = super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        super::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 64,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let policy = super::EventDeliveryPolicy::ReliablePrepared(budget, admission);
+    let wiring = SessionWiring::new(cfg.provider_scope)
+        .with_route_catalog(vec![target], ThinkingLevel::Medium)
+        .with_route_slots(startup.clone(), live)
+        .with_active_route(startup)
+        .with_delivery_policy(policy)
+        .with_skills(skills::SkillsConfig {
+            enabled: false,
+            ..Default::default()
+        });
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring.with_agents_md(false),
+    );
+    let mut events = handle.subscribe().unwrap();
+    handle.config_snapshot().await.unwrap();
+    while events.try_recv().is_ok() {
+        events.finish_write();
+    }
+
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .expect("route refresh with cached window");
+
+    let (win_event, usage_origin) = timeout(Duration::from_secs(2), async {
+        let mut saw_window = None;
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::ModelWindows {
+                    context_window,
+                    context_window_known,
+                    max_completion_tokens,
+                }) => {
+                    let origin = events.last_usage_origin();
+                    events.finish_write();
+                    if origin == Some(super::RouteUsageOrigin::Window) {
+                        saw_window =
+                            Some((context_window, context_window_known, max_completion_tokens));
+                    }
+                }
+                Some(SessionEvent::Usage { .. }) => {
+                    let origin = events.last_usage_origin();
+                    events.finish_write();
+                    if let Some(window) = saw_window {
+                        return (window, origin);
+                    }
+                }
+                Some(_) => events.finish_write(),
+                None => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("route refresh pair");
+
+    assert_eq!(win_event, (256_000, true, 1024));
+    assert_eq!(
+        usage_origin,
+        Some(super::RouteUsageOrigin::Usage {
+            context_window: 256_000
+        })
+    );
+    let snap = handle.config_snapshot().await.unwrap();
+    assert_eq!(snap.known_context_window(), Some(256_000));
+    assert_eq!(snap.context_window, 256_000);
+    assert!(snap.context_window_known);
+    assert_committed_window(
+        &SessionEvent::ModelWindows {
+            context_window: win_event.0,
+            context_window_known: win_event.1,
+            max_completion_tokens: win_event.2,
+        },
+        &snap,
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_discovery_between_reservation_and_confirmation_commits_known_window() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let models_url = format!("http://{}/v1/models", listener.local_addr().unwrap());
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (response_tx, response_rx) = oneshot::channel();
+    let discovery_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("discovery connection");
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let count = stream.read(&mut chunk).await.expect("discovery request");
+            assert!(count > 0, "discovery request ended before headers");
+            request.extend_from_slice(&chunk[..count]);
+        }
+        started_tx.send(()).expect("discovery start receiver");
+        release_rx.await.expect("discovery release");
+        let body = r#"{"data":[{"id":"target-model","context_window":256000}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("discovery response");
+        response_tx.send(()).expect("discovery response receiver");
+    });
+
+    let startup_endpoint = endpoint(
+        ApiBackend::ChatCompletions,
+        "startup-model",
+        "https://startup.example/v1",
+        100_000,
+        true,
+    );
+    let startup = route_snapshot(
+        "alpha",
+        startup_endpoint.clone(),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let mut target_endpoint = endpoint(
+        ApiBackend::ChatCompletions,
+        "target-model",
+        "https://target.example/v1",
+        256_000,
+        true,
+    );
+    target_endpoint.context_window_overridden = false;
+    target_endpoint.model_discovery = true;
+    target_endpoint.models_url = Some(models_url);
+    let target = route_snapshot(
+        "alpha",
+        target_endpoint.clone(),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+
+    let sampler_config = sampler::SamplerConfig {
+        base_url: startup_endpoint.base_url.clone(),
+        api_key: None,
+        model: startup_endpoint.model.clone(),
+        api_backend: startup_endpoint.api_backend,
+        auth_scheme: startup_endpoint.auth_scheme,
+        headers: Vec::new(),
+        header_values: Default::default(),
+        command_cwd: None,
+        query_params: Vec::new(),
+        context_window: startup_endpoint.context_window,
+        context_window_overridden: startup_endpoint.context_window_overridden,
+        max_completion_tokens: startup_endpoint.max_completion_tokens,
+        max_completion_tokens_overridden: startup_endpoint.max_completion_tokens_overridden,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
+        include_stream_options: true,
+        accepts_images: true,
+        provider_scope: sampler::derive_provider_scope(
+            startup_endpoint.api_backend,
+            Some("alpha"),
+            startup_endpoint.model.clone(),
+            &startup_endpoint.base_url,
+        )
+        .unwrap(),
+        generation: 0,
+    };
+    let sampler = SamplerHandle::spawn_named(sampler_config.clone(), "alpha".into());
+    let initial_preview = sampler.preview_windows("alpha", &target_endpoint);
+    assert_eq!(initial_preview.windows.context_window, 256_000);
+    assert!(!initial_preview.windows.context_window_known);
+
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let budget = protocol::ContentBudget::new(256, 8 * 1024 * 1024);
+    let admission = super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        super::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 64,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let policy = super::EventDeliveryPolicy::ReliablePrepared(budget, admission);
+    let wiring = SessionWiring::new(sampler_config.provider_scope.clone())
+        .with_route_catalog(vec![startup.clone(), target.clone()], ThinkingLevel::Medium)
+        .with_route_slots(startup.clone(), live)
+        .with_active_route(startup)
+        .with_delivery_policy(policy)
+        .with_skills(skills::SkillsConfig {
+            enabled: false,
+            ..Default::default()
+        });
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring.with_agents_md(false),
+    );
+    let mut events = handle.subscribe().unwrap();
+    handle.config_snapshot().await.unwrap();
+    while events.try_recv().is_ok() {
+        events.finish_write();
+    }
+
+    let route_rx = handle
+        .start_set_route("alpha".into(), "target-model".into())
+        .unwrap();
+    timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("discovery did not start between reservation and confirmation")
+        .expect("discovery start channel");
+    release_tx.send(()).expect("discovery release sender");
+    timeout(Duration::from_secs(2), response_rx)
+        .await
+        .expect("discovery response timed out")
+        .expect("discovery response channel");
+    assert_eq!(
+        timeout(Duration::from_secs(3), route_rx)
+            .await
+            .expect("route confirmation timed out")
+            .expect("route confirmation channel"),
+        Ok(super::RouteChange::Changed)
+    );
+
+    let committed_event = timeout(Duration::from_secs(3), async {
+        loop {
+            match events.recv().await {
+                Some(
+                    event @ SessionEvent::ModelWindows {
+                        context_window: 256_000,
+                        context_window_known: true,
+                        max_completion_tokens: 1024,
+                    },
+                ) => {
+                    events.finish_write();
+                    return event;
+                }
+                Some(_) => events.finish_write(),
+                None => panic!("session events closed"),
+            }
+        }
+    })
+    .await
+    .expect("known committed window event timed out");
+    let committed = handle.config_snapshot().await.unwrap();
+    assert_committed_window(&committed_event, &committed);
+    assert_eq!(committed.context_window, 256_000);
+    assert!(committed.context_window_known);
+    assert_eq!(committed.max_output, 1024);
+    handle.send(SessionCommand::Shutdown);
+    discovery_task.await.expect("discovery task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_stale_preview_is_reprepared_once_before_confirmation() {
+    let kit = spawn_kit(vec![]).await;
+    let target = route_snapshot(
+        "target",
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "target-model",
+            "https://target.example/v1",
+            222_000,
+            true,
+        ),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    kit.handle
+        .replace_routes(vec![target], ThinkingLevel::Medium)
+        .await
+        .unwrap();
+    kit.handle.set_next_route_preview_stale_for_test();
+
+    assert_eq!(
+        timeout(
+            Duration::from_secs(2),
+            kit.handle.set_route("target".into(), "target-model".into())
+        )
+        .await
+        .expect("stale preview retry timed out"),
+        Ok(())
+    );
+    assert_eq!(kit.sampler.model(), "target-model");
+    assert_eq!(route_rows(&kit.handle).await.len(), 1);
+    kit.handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn local_query_holds_actor_until_release_without_writing_or_overlapping_turns() {
+    let kit = spawn_kit(vec![]).await;
+    let mut events = kit.handle.subscribe().unwrap();
+    let before = kit.chat.items().await.unwrap();
+    let start = |id: &str| {
+        kit.handle
+            .start_local_query(
+                id.into(),
+                "/context".into(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .unwrap()
+    };
+    start("query").await.unwrap().unwrap();
+    assert_eq!(
+        start("overlap").await.unwrap().unwrap_err(),
+        "session operation in progress"
+    );
+    kit.handle
+        .finish_local("query".into(), "Context Details".into())
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start("before-release").await.unwrap().is_err());
+    kit.handle.release_local("query".into(), true);
+    start("next").await.unwrap().unwrap();
+    kit.handle
+        .finish_local("next".into(), "Context Details".into())
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    kit.handle.release_local("next".into(), true);
+    kit.handle.config_snapshot().await.unwrap();
+    assert_eq!(before, kit.chat.items().await.unwrap());
+    assert_eq!(kit.probe.submits.load(Ordering::SeqCst), 0);
+    let mut turns = vec![];
+    while let Ok(event) = events.try_recv() {
+        match event {
+            SessionEvent::PromptStarted { prompt_id, .. } => turns.push((prompt_id, true)),
+            SessionEvent::TurnEnded { prompt_id, .. } => turns.push((prompt_id, false)),
+            _ => {}
+        }
+        events.finish_write();
+    }
+    assert_eq!(
+        turns,
+        vec![
+            ("query".to_string(), true),
+            ("query".to_string(), false),
+            ("next".to_string(), true),
+            ("next".to_string(), false)
+        ]
+    );
+    kit.handle.send(SessionCommand::Shutdown);
 }

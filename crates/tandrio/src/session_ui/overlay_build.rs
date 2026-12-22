@@ -27,11 +27,10 @@ use crate::extensions_ui::{
 #[cfg(test)]
 use crate::permission_ui::InteractivePermission;
 use crate::route_snapshots_from_catalog;
-use crate::tui::{
-    fmt_tokens, permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind,
-    ToastKind,
-};
 use crate::tui::{model_footer_label, model_status_label};
+use crate::tui::{
+    permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind, ToastKind,
+};
 use crate::ui::{
     McpsOverlayRow, McpsServerSnapshot, ModelPickerEntry, OverlayAck, OverlayCommand, OverlayKind,
     OverlayOpen, OverlayRefresh, PromptQueueView, RewindPick, RoleCatalogItem, SessionPickerEntry,
@@ -39,7 +38,7 @@ use crate::ui::{
 };
 
 use super::runtime::{
-    publish_model_footer, PendingModelSwitch, ResumeScanWorkerEvent, RouteMemory, SessionRuntime,
+    publish_model_footer, ResumeScanWorkerEvent, RouteMemory, RouteReceipt, SessionRuntime,
     StatusSnapshot,
 };
 use super::session_ops::{reject_rewind_message, session_busy};
@@ -101,10 +100,10 @@ pub(crate) fn resolve_parent_session_name(items: &[ConversationItem]) -> Option<
                     explicit_title = None;
                 }
             }
-            ConversationItem::User(user) if !item.is_environment_context() => {
-                if first_user_summary.is_none() {
-                    first_user_summary = normalize_user_title(&user.content);
-                }
+            ConversationItem::User(user)
+                if !item.is_environment_context() && first_user_summary.is_none() =>
+            {
+                first_user_summary = normalize_user_title(&user.content);
             }
             _ => {}
         }
@@ -211,9 +210,6 @@ pub(crate) fn status_overlay_from(
     bypass: bool,
     accept_edits: bool,
     auto_approve: bool,
-    used_tokens: Option<u64>,
-    context_window: u64,
-    auto_compact_threshold_percent: u8,
     session_id: &str,
     cwd: &Path,
     home: Option<&Path>,
@@ -221,11 +217,7 @@ pub(crate) fn status_overlay_from(
     follow_up: FollowUpBehavior,
     small_model: &str,
     cache_enabled: bool,
-    cache_usage: shell::CacheUsageSnapshot,
 ) -> Vec<crate::ui::StatusLine> {
-    let used = used_tokens
-        .map(fmt_tokens)
-        .unwrap_or_else(|| "—".to_string());
     vec![
         (crate::ui::StatusKey::Model, model.to_string()),
         (crate::ui::StatusKey::Thinking, thinking.to_string()),
@@ -239,48 +231,15 @@ pub(crate) fn status_overlay_from(
             crate::ui::StatusKey::FollowUp,
             follow_up.as_str().to_string(),
         ),
-        (
-            crate::ui::StatusKey::Tokens,
-            format!(
-                "{used} / {} (compact {auto_compact_threshold_percent}%)",
-                fmt_tokens(context_window)
-            ),
-        ),
         (crate::ui::StatusKey::Session, session_id.to_string()),
         (crate::ui::StatusKey::Cwd, shorten_cwd(cwd, home)),
         (crate::ui::StatusKey::Endpoint, status_endpoint(base_url)),
         (crate::ui::StatusKey::SmallModel, small_model.to_string()),
         (
-            crate::ui::StatusKey::Cache,
-            format_cache_usage(cache_enabled, cache_usage),
+            crate::ui::StatusKey::PromptCache,
+            if cache_enabled { "on" } else { "off" }.to_owned(),
         ),
     ]
-}
-
-pub(crate) fn format_cache_usage(enabled: bool, usage: shell::CacheUsageSnapshot) -> String {
-    if !enabled {
-        return "off".into();
-    }
-    if usage == shell::CacheUsageSnapshot::default() {
-        return "—".into();
-    }
-    fn ratio(cached: Option<u64>, input: u64) -> String {
-        let count = cached.map(fmt_tokens).unwrap_or_else(|| "—".into());
-        let percent = cached
-            .filter(|_| input > 0)
-            .map(|n| format!("{:.0}%", n as f64 * 100.0 / input as f64))
-            .unwrap_or_else(|| "—".into());
-        format!("{count}/{} ({percent})", fmt_tokens(input))
-    }
-    let last = usage
-        .last_input_tokens
-        .map(|input| ratio(usage.last_cached_input_tokens, input))
-        .unwrap_or_else(|| "—".into());
-    let total = ratio(
-        Some(usage.total_cached_input_tokens),
-        usage.total_input_tokens,
-    );
-    format!("last {last} · total {total}")
 }
 
 pub(crate) fn small_model_status_label(route: &SmallModelRoute) -> String {
@@ -537,9 +496,6 @@ pub(crate) fn handle_status_command_with_flags(
         permission_flags.0,
         permission_flags.1,
         permission_flags.2,
-        snapshot.used_tokens,
-        snapshot.context_window,
-        snapshot.auto_compact_threshold_percent,
         &handle.session_id(),
         &handle.cwd(),
         dirs::home_dir().as_deref(),
@@ -547,7 +503,6 @@ pub(crate) fn handle_status_command_with_flags(
         follow_up,
         &small_model,
         snapshot.prompt_cache_enabled,
-        snapshot.cache_usage,
     );
     if let Some(index) = lines
         .iter()
@@ -575,6 +530,40 @@ pub(crate) fn handle_status_command_with_flags(
     {
         for (label, value) in &lines {
             view.system(&format!("{}  {value}", label.as_str()), SystemKind::Info);
+        }
+    }
+}
+
+pub(crate) fn show_context_report(
+    result: Result<shell::ContextReport, String>,
+    view: &mut dyn SessionView,
+) {
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            session_operation_error(view, &format!("context usage query failed: {error}"));
+            return;
+        }
+    };
+    if !report.available() {
+        let message = shell::CONTEXT_UNAVAILABLE;
+        if view.hosts_overlays() {
+            view.toast(message, Duration::from_secs(4), ToastKind::Danger);
+        } else {
+            view.system(message, SystemKind::Error);
+        }
+        return;
+    }
+    let report = std::sync::Arc::new(report);
+    let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Context {
+        report: report.clone(),
+    }));
+    if ack == OverlayAck::Unhosted {
+        match report.plain_text(None) {
+            Ok(text) => view.system(&text, SystemKind::Info),
+            Err(error) => {
+                session_operation_error(view, &format!("context usage unavailable: {error}"))
+            }
         }
     }
 }
@@ -728,7 +717,11 @@ fn refresh_status_windows(
     else {
         return;
     };
-    status.context_window = route.endpoint.context_window;
+    status.context_window = route
+        .endpoint
+        .context_window_overridden
+        .then_some(route.endpoint.context_window)
+        .filter(|&value| value > 0);
     status.max_completion_tokens = route.endpoint.max_completion_tokens;
     status.base_url = route.endpoint.base_url.clone();
     status.prompt_cache_enabled = route.endpoint.prompt_cache.enabled;
@@ -923,21 +916,6 @@ fn display_model_label(catalog: &ProviderCatalog, route_name: &str, model_id: &s
     model_status_label(model_id, route_name, available_provider_count(catalog))
 }
 
-fn emit_model_switch_error(view: &mut dyn SessionView, err: &shell::ModelSwitchError) {
-    let notice = match err {
-        shell::ModelSwitchError::ModelUnchanged { reason } => {
-            format!("Model unchanged: {reason}")
-        }
-        shell::ModelSwitchError::CompactedModelUnchanged { reason } => {
-            format!("Context compacted; model unchanged: {reason}")
-        }
-        shell::ModelSwitchError::UnconfirmedSamplingBlocked { reason } => {
-            format!("Model switch state unconfirmed; sampling paused: {reason}")
-        }
-    };
-    model_notice(view, &notice);
-}
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_model_command(
@@ -955,6 +933,7 @@ pub(crate) async fn handle_model_command(
     view: &mut dyn SessionView,
 ) {
     let mut shown_warnings = HashSet::new();
+    let mut request_sequence = 0;
     if let Some(mut pending) = start_model_switch(
         handle,
         id,
@@ -969,14 +948,19 @@ pub(crate) async fn handle_model_command(
         &mut shown_warnings,
         memory,
         status,
+        &mut request_sequence,
         view,
     )
     .await
     {
         let res = (&mut pending.rx).await;
-        view.set_ui_operation(None);
+        let committed = if matches!(res, Ok(Ok(_))) {
+            handle.config_snapshot().await.ok()
+        } else {
+            None
+        };
         let mut images_omitted_noted = false;
-        finish_model_switch(
+        finish_route_receipt(
             pending,
             res,
             catalog,
@@ -984,6 +968,8 @@ pub(crate) async fn handle_model_command(
             status,
             &mut images_omitted_noted,
             view,
+            committed.as_ref(),
+            None,
         );
     }
 }
@@ -1079,7 +1065,7 @@ impl SessionRuntime {
             &self.queue,
             &self.compact_rx,
             &self.rewind_rx,
-            &self.pending_model_switch,
+            &self.route_receipt,
         ) {
             session_operation_error(
                 view,
@@ -1106,15 +1092,17 @@ impl SessionRuntime {
             route_name: self.status.route_name.clone(),
             model: model.clone(),
         };
-        self.pending_model_switch = submit_model_switch(
+        self.route_request_sequence += 1;
+        self.route_receipt = submit_model_switch(
             &self.handle,
             resolved,
-            &self.catalog,
             &self.route_memory,
             &self.status,
             Some(summary),
+            self.route_request_sequence,
             view,
         );
+        self.route_input_replay_cancelled = false;
     }
 }
 
@@ -1122,7 +1110,7 @@ impl SessionRuntime {
 pub(crate) async fn start_model_switch(
     handle: &SessionHandle,
     id: Option<String>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
@@ -1133,9 +1121,10 @@ pub(crate) async fn start_model_switch(
     shown_warnings: &mut HashSet<String>,
     memory: &mut RouteMemory,
     status: &mut StatusSnapshot,
+    request_sequence: &mut u64,
     view: &mut dyn SessionView,
-) -> Option<PendingModelSwitch> {
-    if pending_model_switch.is_some() {
+) -> Option<RouteReceipt> {
+    if route_receipt.is_some() {
         model_notice(view, "Model switch already in progress");
         return None;
     }
@@ -1184,7 +1173,7 @@ pub(crate) async fn start_model_switch(
             return None;
         }
     };
-    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
+    if session_busy(queue, compact_rx, rewind_rx, route_receipt)
         || skills_rx.is_some()
         || reload_rx.is_some()
     {
@@ -1195,14 +1184,23 @@ pub(crate) async fn start_model_switch(
         }
         return None;
     }
-    submit_model_switch(handle, resolved, catalog, memory, status, None, view)
+    *request_sequence += 1;
+    submit_model_switch(
+        handle,
+        resolved,
+        memory,
+        status,
+        None,
+        *request_sequence,
+        view,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_small_model_command(
     handle: &SessionHandle,
     target: Option<String>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
@@ -1215,7 +1213,7 @@ pub(crate) async fn handle_small_model_command(
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
-    if pending_model_switch.is_some() {
+    if route_receipt.is_some() {
         model_notice(view, "Model switch already in progress");
         return;
     }
@@ -1246,7 +1244,7 @@ pub(crate) async fn handle_small_model_command(
         ephemeral_info(view, "small model cleared", ToastKind::Info);
         return;
     };
-    let busy = session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
+    let busy = session_busy(queue, compact_rx, rewind_rx, route_receipt)
         || skills_rx.is_some()
         || reload_rx.is_some();
     if !busy && config_path.is_some_and(Path::exists) {
@@ -1339,12 +1337,12 @@ pub(crate) async fn handle_small_model_command(
 fn submit_model_switch(
     handle: &SessionHandle,
     resolved: ResolvedModel,
-    catalog: &ProviderCatalog,
     memory: &RouteMemory,
     status: &StatusSnapshot,
     reload_summary: Option<String>,
+    request_sequence: u64,
     view: &mut dyn SessionView,
-) -> Option<PendingModelSwitch> {
+) -> Option<RouteReceipt> {
     let same = status.route_name == resolved.route_name && status.model_id == resolved.model.id;
     let routes = memory.routes();
     let current_endpoint = memory
@@ -1358,45 +1356,40 @@ fn submit_model_switch(
     });
     let endpoint_changed =
         matched.is_some_and(|route| session_endpoint_changed(&current_endpoint, &route.endpoint));
-    let rx = match handle
-        .start_switch_model_with_recovery(resolved.route_name.clone(), resolved.model.id.clone())
-    {
+    let rx = match handle.start_set_route(resolved.route_name.clone(), resolved.model.id.clone()) {
         Ok(rx) => rx,
         Err(err) => {
-            emit_model_switch_error(view, &err);
+            session_operation_error(view, &err);
             return None;
         }
     };
-    if matched.is_some_and(|route| {
-        route.endpoint.context_window_overridden && route.endpoint.context_window > 0
-    }) {
-        let target = display_model_label(catalog, &resolved.route_name, &resolved.model.id);
-        view.set_ui_operation(Some(crate::ui::UiOperation::SwitchingModel { target }));
-    }
-    Some(PendingModelSwitch {
+    Some(RouteReceipt {
         resolved,
         same,
         endpoint_changed,
         matched_route: matched.cloned(),
         reload_summary,
         rx,
+        health: None,
+        session_id: handle.session_id(),
+        request_sequence,
     })
 }
 
-pub(crate) fn finish_model_switch(
-    pending: PendingModelSwitch,
-    res: Result<
-        Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>,
-        oneshot::error::RecvError,
-    >,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_route_receipt(
+    pending: RouteReceipt,
+    res: Result<Result<shell::RouteChange, String>, oneshot::error::RecvError>,
     catalog: &ProviderCatalog,
     memory: &RouteMemory,
     status: &mut StatusSnapshot,
     images_omitted_noted: &mut bool,
     view: &mut dyn SessionView,
+    committed: Option<&shell::CommittedConfig>,
+    config_error: Option<&str>,
 ) {
     let routes = memory.routes();
-    finish_model_switch_with_routes(
+    finish_route_receipt_with_routes(
         pending,
         res,
         catalog,
@@ -1405,36 +1398,41 @@ pub(crate) fn finish_model_switch(
         status,
         images_omitted_noted,
         view,
+        committed,
+        config_error,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_model_switch_with_routes(
-    pending: PendingModelSwitch,
-    res: Result<
-        Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>,
-        oneshot::error::RecvError,
-    >,
+fn finish_route_receipt_with_routes(
+    pending: RouteReceipt,
+    res: Result<Result<shell::RouteChange, String>, oneshot::error::RecvError>,
     catalog: &ProviderCatalog,
     routes: &[shell::RouteSnapshot],
     memory: &RouteMemory,
     status: &mut StatusSnapshot,
     images_omitted_noted: &mut bool,
     view: &mut dyn SessionView,
+    committed: Option<&shell::CommittedConfig>,
+    config_error: Option<&str>,
 ) {
-    let success = match res {
-        Ok(Ok(success)) => success,
+    let changed = match res {
+        Ok(Ok(shell::RouteChange::Changed)) => true,
+        Ok(Ok(shell::RouteChange::Unchanged)) => false,
         Ok(Err(err)) => {
-            emit_model_switch_error(view, &err);
+            session_operation_error(view, &format!("model route change failed: {err}"));
             return;
         }
         Err(_) => {
-            model_notice(view, "Model unchanged: session closed");
+            session_operation_error(view, "model route change was not confirmed: session closed");
             return;
         }
     };
-    *images_omitted_noted = false;
-    let PendingModelSwitch {
+    if let Some(err) = config_error {
+        session_operation_error(view, &format!("cannot read confirmed model route: {err}"));
+        return;
+    }
+    let RouteReceipt {
         resolved,
         same,
         endpoint_changed,
@@ -1442,6 +1440,24 @@ fn finish_model_switch_with_routes(
         reload_summary,
         ..
     } = pending;
+    if !changed {
+        if let Some(summary) = reload_summary {
+            let message = if summary == "Nothing changed" {
+                "Reloaded providers and models".to_string()
+            } else {
+                format!("{summary}, providers and models")
+            };
+            ephemeral_info(
+                view,
+                &format!("{message}. Restart for startup-only settings."),
+                ToastKind::Info,
+            );
+        } else {
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
+        }
+        return;
+    }
+    *images_omitted_noted = false;
     let matched = matched_route.as_ref();
     let label = display_model_label(catalog, &resolved.route_name, &resolved.model.id);
     let label_changed = status.model != label;
@@ -1466,9 +1482,9 @@ fn finish_model_switch_with_routes(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let live_matches_success = (live.route_name == success.route_name
-        || (live.route_name.is_empty() && success.route_name == "default"))
-        && live.model_id == success.model_id
+    let live_matches_success = (live.route_name == resolved.route_name
+        || (live.route_name.is_empty() && resolved.route_name == "default"))
+        && live.model_id == resolved.model.id
         && matched.is_none_or(|m| {
             m.reasoning == live.reasoning
                 && m.endpoint.base_url == live.endpoint.base_url
@@ -1482,15 +1498,16 @@ fn finish_model_switch_with_routes(
         status.accepts_images = live.endpoint.accepts_images;
         status.prompt_cache_enabled = live.endpoint.prompt_cache.enabled;
         status.max_completion_tokens = live.endpoint.max_completion_tokens;
-        if live.endpoint.context_window > 0 {
-            status.context_window = live.endpoint.context_window;
-        }
         if !live.endpoint.base_url.is_empty() {
             status.base_url = live.endpoint.base_url;
         }
         if !status.reasoning {
             status.effort_auto = false;
         }
+    }
+    if let Some(snapshot) = committed {
+        status.context_window = snapshot.known_context_window();
+        status.max_completion_tokens = snapshot.max_output;
     }
     if !same
         || label_changed
@@ -1501,7 +1518,7 @@ fn finish_model_switch_with_routes(
         publish_model_footer(view, status, catalog);
     }
     view.set_context_window(status.context_window);
-    if let Some(summary) = reload_summary {
+    if let Some(ref summary) = reload_summary {
         let message = if summary == "Nothing changed" {
             "Reloaded providers and models".to_string()
         } else {
@@ -1515,18 +1532,13 @@ fn finish_model_switch_with_routes(
     } else {
         let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
     }
-    if (!same || label_changed) && !view.hosts_overlays() {
-        view.system(&format!("model {}", status.model), SystemKind::Info);
-    }
-    if matches!(
-        success.fit_status,
-        shell::ModelSwitchFitStatus::SkippedUnknownWindow
-    ) {
-        ephemeral_info(
-            view,
-            "Target context window unknown; fit check skipped (next-turn overflow recovery remains active)",
-            ToastKind::Info,
-        );
+    if reload_summary.is_none() && changed && (!same || label_changed) {
+        let line = format!("model: {label}");
+        if view.hosts_overlays() {
+            ephemeral_info(view, &line, ToastKind::Info);
+        } else {
+            view.system(&line, SystemKind::Info);
+        }
     }
 }
 
@@ -1618,11 +1630,7 @@ fn remember_resolved_model(
     if !status.reasoning {
         status.effort_auto = false;
     }
-    let context = resolved
-        .model
-        .context_window
-        .filter(|value| *value > 0)
-        .unwrap_or(sampler::DEFAULT_CONTEXT_WINDOW);
+    let context = resolved.model.context_window.filter(|value| *value > 0);
     let max_tokens = resolved
         .model
         .max_completion_tokens
@@ -2425,14 +2433,14 @@ pub(crate) fn start_mcp_reconnect(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     view: &mut dyn SessionView,
     server: String,
 ) {
     let overlay_open = view.overlay_open(OverlayKind::Mcps);
-    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
+    if session_busy(queue, compact_rx, rewind_rx, route_receipt)
         || handle.extension_snapshot().in_flight.is_some()
         || mcp_rx.is_some()
         || reload_rx.is_some()
@@ -2497,14 +2505,14 @@ pub(crate) fn start_resources_reload(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
     mcp_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     skill_toggle_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     reload_rx: &mut Option<oneshot::Receiver<Result<String, String>>>,
     view: &mut dyn SessionView,
 ) {
-    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
+    if session_busy(queue, compact_rx, rewind_rx, route_receipt)
         || handle.extension_snapshot().in_flight.is_some()
         || mcp_rx.is_some()
         || skills_rx.is_some()
@@ -2525,13 +2533,13 @@ pub(crate) fn start_skills_reload(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     view: &mut dyn SessionView,
 ) {
     let overlay_open = view.overlay_open(OverlayKind::Skills);
-    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
+    if session_busy(queue, compact_rx, rewind_rx, route_receipt)
         || handle.extension_snapshot().in_flight.is_some()
         || skills_rx.is_some()
         || reload_rx.is_some()
@@ -2551,7 +2559,7 @@ pub(crate) fn try_invoke_skill(
     echoed: &mut HashSet<String>,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
     skills_cache: &[SkillInfo],
     view: &mut dyn SessionView,
     name: String,
@@ -2577,7 +2585,7 @@ pub(crate) fn try_invoke_skill(
                 handle,
                 queue,
                 echoed,
-                compact_rx.is_some() || pending_model_switch.is_some(),
+                compact_rx.is_some() || route_receipt.is_some(),
                 view,
                 invoke_name,
                 args,
@@ -2597,7 +2605,7 @@ pub(crate) struct SkillToggleContext<'a> {
     pub queue: &'a PromptQueueView,
     pub compact_rx: &'a Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: &'a Option<crate::session_ui::runtime::RewindOperation>,
-    pub pending_model_switch: &'a Option<PendingModelSwitch>,
+    pub route_receipt: &'a Option<RouteReceipt>,
     pub skills_rx: &'a Option<oneshot::Receiver<Result<(), String>>>,
     pub reload_rx: &'a Option<oneshot::Receiver<Result<String, String>>>,
     pub skill_toggle_rx: &'a mut Option<oneshot::Receiver<Result<(), String>>>,
@@ -2617,7 +2625,7 @@ pub(crate) fn toggle_skill_enabled(
         queue,
         compact_rx,
         rewind_rx,
-        pending_model_switch,
+        route_receipt,
         skills_rx,
         reload_rx,
         skill_toggle_rx,
@@ -2627,7 +2635,7 @@ pub(crate) fn toggle_skill_enabled(
         skill_home,
     } = context;
     let overlay_open = view.overlay_open(OverlayKind::Skills);
-    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
+    if session_busy(queue, compact_rx, rewind_rx, route_receipt)
         || skills_rx.is_some()
         || reload_rx.is_some()
         || skill_toggle_rx.is_some()

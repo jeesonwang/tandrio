@@ -12,12 +12,11 @@ use shell::{
     TurnOutcome,
 };
 use tandrio::{
-    handle_clear, load_config, load_config_with_dir, run_session_ui_with_input_options,
-    session_wiring_from_app_config, write_config_atomic, ApiBackend, AuthScheme, Cli, EnvSnapshot,
-    FollowUpBehavior, HeadlessPermission, InputEvent, InteractivePermission, RunEditCards,
-    SessionUiOptions, ShowTimestamps, ThemePreference,
+    handle_clear, input_event_channel, load_config, load_config_with_dir,
+    run_session_ui_with_input_options, session_wiring_from_app_config, write_config_atomic,
+    ApiBackend, AuthScheme, Cli, EnvSnapshot, FollowUpBehavior, HeadlessPermission, InputEvent,
+    InteractivePermission, RunEditCards, SessionUiOptions, ShowTimestamps, ThemePreference,
 };
-use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 const SPEC_TOML: &str = r#"
@@ -394,7 +393,7 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
     write_resume_jsonl(&resume);
     let wiring = wiring_from_toml(&fixture_toml(&log, None), &cwd);
     let (permission, asks) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let ui = tokio::spawn(run_session_ui_with_input_options(
         cwd,
         unused_sampler_config(),

@@ -20,7 +20,8 @@ const POLL: Duration = Duration::from_millis(50);
 const CLEANUP: Duration = Duration::from_secs(30);
 const LIVE_LIMIT: usize = 32 * 1024;
 
-type Signal<T> = watch::Sender<Option<BackendResult<T>>>;
+type BoxedBackendResult<T> = Result<T, Box<BackendError>>;
+type Signal<T> = watch::Sender<Option<BoxedBackendResult<T>>>;
 
 struct Shared {
     helper: Arc<dyn TerminalHelper>,
@@ -138,14 +139,16 @@ impl CommandBackend for RemoteHelperBackend {
         let mut started = shared.started.subscribe();
         let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(BackendError::cancelled()),
+            _ = cancel.cancelled() => Err(Box::new(BackendError::cancelled())),
             result = tokio::time::timeout(self.start_timeout, wait_signal(&mut started)) => {
-                result.unwrap_or_else(|_| Err(BackendError::io("remote command start timed out")))
+                result.unwrap_or_else(|_| {
+                    Err(Box::new(BackendError::io("remote command start timed out")))
+                })
             }
         };
         if let Err(err) = result {
             shared.stop.cancel();
-            return Err(err);
+            return Err(err.into());
         }
         Ok(Arc::new(RemoteHandle {
             shared,
@@ -173,7 +176,9 @@ impl CommandHandle for RemoteHandle {
     }
 
     async fn wait(&self) -> BackendResult<CommandExit> {
-        wait_signal(&mut self.shared.exit.subscribe()).await
+        wait_signal(&mut self.shared.exit.subscribe())
+            .await
+            .map_err(BackendError::from)
     }
 
     fn request_kill(&self) {
@@ -193,20 +198,22 @@ impl CommandHandle for RemoteHandle {
 }
 
 async fn wait_signal<T: Clone>(
-    rx: &mut watch::Receiver<Option<BackendResult<T>>>,
-) -> BackendResult<T> {
+    rx: &mut watch::Receiver<Option<BoxedBackendResult<T>>>,
+) -> BoxedBackendResult<T> {
     loop {
         if let Some(result) = rx.borrow_and_update().clone() {
             return result;
         }
         if rx.changed().await.is_err() {
-            return Err(BackendError::io("remote command supervisor stopped"));
+            return Err(Box::new(BackendError::io(
+                "remote command supervisor stopped",
+            )));
         }
     }
 }
 
 impl Shared {
-    async fn cleanup(&self) -> BackendResult<()> {
+    async fn cleanup(&self) -> BoxedBackendResult<()> {
         use std::sync::atomic::Ordering;
         let _guard = self.cleanup_lock.lock().await;
         if self.cleaned.load(Ordering::Acquire) {
@@ -226,7 +233,9 @@ impl Shared {
                     {
                         Ok(())
                     }
-                    _ => Err(BackendError::io("remote helper preparation is unconfirmed")),
+                    _ => Err(Box::new(BackendError::io(
+                        "remote helper preparation is unconfirmed",
+                    ))),
                 };
             };
             if !matches!(&*self.exit.borrow(), Some(Ok(_))) {
@@ -244,7 +253,7 @@ impl Shared {
         };
         let result = tokio::time::timeout(CLEANUP, work)
             .await
-            .unwrap_or_else(|_| Err(BackendError::io("remote helper cleanup timed out")));
+            .map_err(|_| BackendError::io("remote helper cleanup timed out"))?;
         if result.is_ok() {
             self.cleaned.store(true, Ordering::Release);
         }
@@ -263,6 +272,7 @@ async fn supervise(
     let prepared = match shared.helper.prepare(helper_spec).await {
         Ok(prepared) => prepared,
         Err(error) => {
+            let error = Box::new(error);
             shared.started.send_replace(Some(Err(error.clone())));
             shared.exit.send_replace(Some(Err(error)));
             return;
@@ -291,6 +301,7 @@ async fn supervise(
         .start(&job, shared.stop.clone(), &mut admit)
         .await
     {
+        let error = Box::new(error);
         shared.started.send_replace(Some(Err(error.clone())));
         shared.exit.send_replace(Some(Err(error)));
         return;
@@ -305,7 +316,7 @@ async fn monitor(
     spec: &CommandSpec,
     job: &HelperJobId,
     cancel: &CancellationToken,
-) -> BackendResult<CommandExit> {
+) -> BoxedBackendResult<CommandExit> {
     let mut cursor = OutputCursor {
         stdout: 0,
         stderr: 0,
@@ -351,11 +362,12 @@ async fn monitor(
                         if !killed {
                             shared.helper.kill(job).await?;
                         }
-                        return Err(if cancel.is_cancelled() || shared.stop.is_cancelled() {
+                        let error = if cancel.is_cancelled() || shared.stop.is_cancelled() {
                             BackendError::cancelled()
                         } else {
                             BackendError::io("remote command output could not be delivered")
-                        });
+                        };
+                        return Err(Box::new(error));
                     }
                 } else if let Some(stream) = &spec.byte_stream {
                     stream(bytes.clone(), text.clone());

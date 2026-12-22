@@ -225,12 +225,13 @@ impl tools::ToolOutputObserver for ReliableToolOutput {
         Self: 'async_trait,
     {
         use std::sync::atomic::Ordering;
-        let admission = self.events.processing_admission();
+        let Some(admission) = self.events.processing_admission() else {
+            return Box::pin(self.send_timer(delta));
+        };
         if self
             ._hold
             .as_ref()
             .is_some_and(|hold| hold.bytes() >= Self::reservation_bytes(&self.call_id, &self.name))
-            && admission.is_some()
             && self
                 .wake_slots
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -239,7 +240,6 @@ impl tools::ToolOutputObserver for ReliableToolOutput {
                 .is_ok()
         {
             let slot = WakeFutureSlot(&self.wake_slots);
-            let admission = admission.expect("checked above");
             // Future layout is fixed by its concrete async fn type. Measure
             // it before allocating to stay inside each existing prepaid 4KiB
             // future slot, including the Box allocator bookkeeping allowance.
@@ -3657,7 +3657,7 @@ async fn request_non_bash_once_confirmation(
         OnceApprovalBinding,
         crate::host::WorkspaceTrust,
     ),
-    Preflight,
+    Box<Preflight>,
 > {
     let fingerprint = non_bash_execution_fingerprint(
         &owner,
@@ -3681,15 +3681,15 @@ async fn request_non_bash_once_confirmation(
     };
     match await_once_permission(ctx, cancel, display_id, &request).await {
         OnceApprovalReply::Confirmed(receipt) => Ok((receipt, binding, trust)),
-        OnceApprovalReply::Cancelled => Err(Preflight::Cancelled),
-        OnceApprovalReply::Denied => Err(Preflight::Rejected {
+        OnceApprovalReply::Cancelled => Err(Box::new(Preflight::Cancelled)),
+        OnceApprovalReply::Denied => Err(Box::new(Preflight::Rejected {
             tool_name: effective_name.to_owned(),
             reason: None,
-        }),
-        OnceApprovalReply::Unavailable => Err(Preflight::Rejected {
+        })),
+        OnceApprovalReply::Unavailable => Err(Box::new(Preflight::Rejected {
             tool_name: effective_name.to_owned(),
             reason: Some("permission denied: one-time workspace confirmation is unavailable"),
-        }),
+        })),
     }
 }
 
@@ -4356,7 +4356,7 @@ async fn preflight_shell_approval(
     batch_pause: Option<(&BatchRejection, usize)>,
     cancel: &CancellationToken,
     mut trust: crate::host::WorkspaceTrust,
-) -> Result<PreparedShellApproval, Preflight> {
+) -> Result<PreparedShellApproval, Box<Preflight>> {
     let mut evidence = prepare_current_shell_approval(ctx, tool_ctx, args, read_only, cancel)
         .await
         .map_err(|failure| shell_failure_preflight("bash", failure))?;
@@ -4373,13 +4373,13 @@ async fn preflight_shell_approval(
         };
 
         let was_paused = match wait_before_human_prompt(batch_pause, cancel).await {
-            PromptGate::Cancelled => return Err(Preflight::Cancelled),
+            PromptGate::Cancelled => return Err(Box::new(Preflight::Cancelled)),
             PromptGate::Rejected => {
-                return Err(Preflight::Ready(skipped_execution(
+                return Err(Box::new(Preflight::Ready(skipped_execution(
                     "bash",
                     &ToolOrigin::Builtin,
                     args,
-                )));
+                ))));
             }
             PromptGate::Proceed { waited } => waited,
         };
@@ -4433,15 +4433,15 @@ async fn preflight_shell_approval(
             .await?;
             match reply {
                 OnceApprovalReply::Confirmed(receipt) => Some((receipt, request.binding)),
-                OnceApprovalReply::Cancelled => return Err(Preflight::Cancelled),
+                OnceApprovalReply::Cancelled => return Err(Box::new(Preflight::Cancelled)),
                 OnceApprovalReply::Denied => {
-                    return Err(Preflight::Rejected {
+                    return Err(Box::new(Preflight::Rejected {
                         tool_name: "bash".into(),
                         reason: None,
-                    })
+                    }))
                 }
                 OnceApprovalReply::Unavailable => {
-                    return Err(Preflight::Rejected {
+                    return Err(Box::new(Preflight::Rejected {
                         tool_name: "bash".into(),
                         reason: Some(
                             if matches!(reason, tools::OnceApprovalReason::UntrustedWorkspace) {
@@ -4450,7 +4450,7 @@ async fn preflight_shell_approval(
                                 "permission denied: one-time shell confirmation is unavailable"
                             },
                         ),
-                    })
+                    }))
                 }
             }
         };
@@ -4505,12 +4505,12 @@ async fn preflight_shell_approval(
         )
         .await?
         {
-            PermissionDecision::Cancelled => return Err(Preflight::Cancelled),
+            PermissionDecision::Cancelled => return Err(Box::new(Preflight::Cancelled)),
             PermissionDecision::Deny => {
-                return Err(Preflight::Rejected {
+                return Err(Box::new(Preflight::Rejected {
                     tool_name: "bash".into(),
                     reason: None,
-                })
+                }))
             }
             PermissionDecision::Allow | PermissionDecision::AllowSession => {}
         }
@@ -4539,19 +4539,19 @@ async fn run_prompt_in_batch<T, Fut>(
     origin: &ToolOrigin,
     args: &serde_json::Value,
     make_prompt: impl FnOnce(CancellationToken) -> Fut,
-) -> Result<T, Preflight>
+) -> Result<T, Box<Preflight>>
 where
     Fut: std::future::Future<Output = T>,
 {
     if cancel.is_cancelled() {
-        return Err(Preflight::Cancelled);
+        return Err(Box::new(Preflight::Cancelled));
     }
     if batch_pause.is_some_and(|(batch, seq)| batch.is_rejected_for(seq)) {
-        return Err(Preflight::Ready(skipped_execution(
+        return Err(Box::new(Preflight::Ready(skipped_execution(
             effective_name,
             origin,
             args,
-        )));
+        ))));
     }
     let Some((batch, seq)) = batch_pause else {
         return Ok(make_prompt(cancel.clone()).await);
@@ -4565,29 +4565,29 @@ where
             _ = cancel.cancelled() => {
                 prompt_cancel.cancel();
                 let _ = prompt.await;
-                return Err(Preflight::Cancelled);
+                return Err(Box::new(Preflight::Cancelled));
             }
             _ = batch.wait_rejected_for(seq) => {
                 prompt_cancel.cancel();
                 let _ = prompt.await;
-                return Err(Preflight::Ready(skipped_execution(
+                return Err(Box::new(Preflight::Ready(skipped_execution(
                     effective_name,
                     origin,
                     args,
-                )));
+                ))));
             }
             result = &mut prompt => result,
         }
     };
     if cancel.is_cancelled() {
-        return Err(Preflight::Cancelled);
+        return Err(Box::new(Preflight::Cancelled));
     }
     if batch.is_rejected_for(seq) {
-        return Err(Preflight::Ready(skipped_execution(
+        return Err(Box::new(Preflight::Ready(skipped_execution(
             effective_name,
             origin,
             args,
-        )));
+        ))));
     }
     Ok(result)
 }
@@ -4630,9 +4630,7 @@ async fn prompt_preview_or_once_in_batch(
                 .await
             },
         )
-        .await
-        .map_err(Box::new)?
-        .map_err(Box::new)?;
+        .await??;
         Ok((
             PermissionDecision::Allow,
             ApprovalOrigin::TrustedOnce,
@@ -4657,8 +4655,7 @@ async fn prompt_preview_or_once_in_batch(
                 .await
             },
         )
-        .await
-        .map_err(Box::new)?;
+        .await?;
         Ok((decision, ApprovalOrigin::ExplicitPrompt, None))
     }
 }
@@ -5038,7 +5035,7 @@ async fn preflight_one_with_trust(
         };
         let mut outcome = approve(trust).await;
         if ahead_mutation != AheadMutation::None
-            && matches!(&outcome, Err(Preflight::Ready(result)) if result.outcome == InvocationOutcome::Denied)
+            && matches!(outcome.as_ref().map_err(Box::as_ref), Err(Preflight::Ready(result)) if result.outcome == InvocationOutcome::Denied)
         {
             // A queued writer can change a relative path or its identity. Confirm
             // a terminal path denial once it has finished, without holding a lock
@@ -5054,7 +5051,7 @@ async fn preflight_one_with_trust(
         }
         let approval = match outcome {
             Ok(approval) => approval,
-            Err(outcome) => return outcome,
+            Err(outcome) => return *outcome,
         };
         trust = approval.trust;
         admission.evaluated = approval.evidence.evaluation.clone();
@@ -9508,6 +9505,7 @@ pub(super) mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         (ctx, chat, rx)
     }
@@ -11991,12 +11989,12 @@ pub(super) mod tests {
         async fn wait_read_gate(
             &self,
             op: &tools::BackendOperationContext,
-        ) -> tools::BackendResult<()> {
+        ) -> Result<(), Box<tools::BackendError>> {
             match &self.read_mode {
                 Some(ReadGateMode::Delay(delay)) => {
                     tokio::select! {
                         _ = tokio::time::sleep(*delay) => {}
-                        _ = op.cancel.cancelled() => return Err(tools::BackendError::cancelled()),
+                        _ = op.cancel.cancelled() => return Err(Box::new(tools::BackendError::cancelled())),
                     }
                 }
                 Some(ReadGateMode::Barrier {
@@ -12007,7 +12005,7 @@ pub(super) mod tests {
                     if *honor_cancel {
                         tokio::select! {
                             biased;
-                            _ = op.cancel.cancelled() => return Err(tools::BackendError::cancelled()),
+                            _ = op.cancel.cancelled() => return Err(Box::new(tools::BackendError::cancelled())),
                             _ = rx.wait_for(|v| *v) => {}
                         }
                     } else {

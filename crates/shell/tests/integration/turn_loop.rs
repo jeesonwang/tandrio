@@ -19,10 +19,10 @@ use sampler::{
     ScriptedProbe, ScriptedResponse,
 };
 use shell::{
-    merge_pending_transition, AgentHost, FollowUpRoute, InjectTestPause, PendingTurnTransition,
-    QueuedKind, QueuedPromptView, RestoredQueueItem, RewindReport, RouteSnapshot, SessionCommand,
-    SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring, SteerResolveReason, TurnKey,
-    TurnOutcome, TurnPreparation, INTERJECTION_NOTE,
+    merge_pending_transition, AgentHost, ContextSnapshotReadHold, FollowUpRoute, InjectTestPause,
+    PendingTurnTransition, QueuedKind, QueuedPromptView, RestoredQueueItem, RewindReport,
+    RouteSnapshot, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle,
+    SessionWiring, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, INTERJECTION_NOTE,
 };
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -998,9 +998,72 @@ async fn seed_user_turns(chat: &ChatStateHandle, n: usize) {
     }
 }
 
+#[tokio::test]
+async fn context_snapshot_is_local() {
+    let (handle, probe, chat) = spawn_session_with_chat(vec![]).await;
+    seed_user_turns(&chat, 2).await;
+    let before = chat.model_context_usage_snapshot().await.unwrap();
+    let items_before = chat.items().await.unwrap();
+
+    let report = handle.context_snapshot().await.unwrap();
+    assert!(report.available());
+    let sources: u64 = report
+        .breakdown
+        .sources
+        .iter()
+        .map(|source| source.tokens)
+        .sum();
+    assert_eq!(Some(sources), report.estimate);
+    assert_eq!(chat.model_context_usage_snapshot().await.unwrap(), before);
+    assert_eq!(chat.items().await.unwrap(), items_before);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn context_snapshot_rejects_window_change_during_async_read() {
+    let (handle, _probe, chat, sampler) = spawn_session_with_chat_and_sampler(vec![]).await;
+    seed_user_turns(&chat, 2).await;
+    sampler.test_set_runtime_windows(64_000, 8);
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    handle.set_context_snapshot_read_hold(Some(ContextSnapshotReadHold {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    }));
+    let snapshot = handle.context_snapshot();
+    tokio::pin!(snapshot);
+    let result = timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            _ = started.notified() => {
+                sampler.test_set_runtime_windows(128_000, 8);
+                release.notify_one();
+                snapshot.await
+            }
+            result = &mut snapshot => panic!("context snapshot finished before the read barrier: {result:?}"),
+        }
+    })
+    .await
+    .expect("context snapshot did not finish");
+    assert_eq!(result, Err("context changed while reading snapshot".into()));
+    handle.set_context_snapshot_read_hold(None);
+}
+
 async fn spawn_session_with_chat(
     scripts: Vec<ScriptedResponse>,
 ) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
+    let (handle, probe, chat, _sampler) = spawn_session_with_chat_and_sampler(scripts).await;
+    (handle, probe, chat)
+}
+
+async fn spawn_session_with_chat_and_sampler(
+    scripts: Vec<ScriptedResponse>,
+) -> (
+    SessionHandle,
+    ScriptedProbe,
+    ChatStateHandle,
+    sampler::SamplerHandle,
+) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
@@ -1008,6 +1071,7 @@ async fn spawn_session_with_chat(
         .await
         .unwrap();
     let (sampler, probe) = scripted_handle(scripts);
+    let sampler_for_test = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
         cwd,
         sampler,
@@ -1016,7 +1080,7 @@ async fn spawn_session_with_chat(
         test_wiring(),
     );
     std::mem::forget(dir);
-    (handle, probe, chat)
+    (handle, probe, chat, sampler_for_test)
 }
 
 async fn spawn_session_with_chat_context(
@@ -11226,5 +11290,419 @@ async fn rewind_repeated_quiet_drop_cancel_preserves_first_batch() {
     assert_eq!(batch2.len(), 1, "second cancel ack lost batch: {batch2:?}");
     assert_eq!(batch2[0].text, "restored-draft");
     assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn unknown_window_large_input_and_high_usage_send_once_without_compacting() {
+    let scripts = vec![completed_with_stop_usage(
+        "ok",
+        vec![],
+        Some(StopReason::Stop),
+        Some(300_000),
+        Some(1),
+        None,
+        Some(300_001),
+    )];
+    let (h, probe, _) = spawn_session_with_chat_context(scripts, 0).await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "unknown-large", &"x".repeat(1_040_000)).await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "ok".into(),
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    while let Ok(event) = ev.try_recv() {
+        assert!(
+            !matches!(event, SessionEvent::CompactionStarted { .. }),
+            "unknown window must not compact: {event:?}"
+        );
+    }
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn unknown_overflow_recovers_once() {
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: SamplingError::ContextWindowExceeded,
+            }]),
+            completed_compact_summary("bounded"),
+            completed_text("ok"),
+        ],
+        0,
+    )
+    .await;
+    seed_user_turns(&chat, 5).await;
+    assert!(h
+        .config_snapshot()
+        .await
+        .unwrap()
+        .known_context_window()
+        .is_none());
+    assert_eq!(
+        prompt_and_wait(&h, "x", "go").await,
+        TurnOutcome::Completed {
+            final_text: "ok".into(),
+        }
+    );
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+    h.send(SessionCommand::Shutdown);
+}
+
+fn unoverridden_256k_config(base_url: String) -> sampler::SamplerConfig {
+    let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5");
+    sampler::SamplerConfig {
+        base_url,
+        api_key: None,
+        model: "gpt-5".into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::None,
+        headers: Vec::new(),
+        header_values: Default::default(),
+        command_cwd: None,
+        query_params: Vec::new(),
+        context_window: 256_000,
+        context_window_overridden: false,
+        max_completion_tokens: 4_096,
+        max_completion_tokens_overridden: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
+        include_stream_options: false,
+        accepts_images: true,
+        generation: 0,
+        provider_scope: scope,
+    }
+}
+
+struct UnknownWindowGuardedAccess {
+    authority: sampler::SamplingAuthority,
+    config: sampler::SamplerConfig,
+}
+
+impl sampler::SamplingAccess for UnknownWindowGuardedAccess {
+    fn owner(&self) -> sampler::SamplingOwner {
+        self.authority.owner()
+    }
+
+    fn begin_turn(
+        &self,
+        _scope: &ProviderScope,
+    ) -> Result<sampler::SamplingPermit, sampler::SamplingAccessError> {
+        self.authority.issue_for_endpoint(1, self.config.clone())
+    }
+
+    fn is_current(&self, _permit: &sampler::SamplingPermit) -> bool {
+        true
+    }
+}
+
+fn sse_chat_completion(text: &str) -> String {
+    let chunk = serde_json::json!({
+        "id": "chatcmpl-1",
+        "choices": [{
+            "index": 0,
+            "delta": { "content": text },
+            "finish_reason": serde_json::Value::Null,
+        }]
+    });
+    let done = serde_json::json!({
+        "id": "chatcmpl-1",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop",
+        }]
+    });
+    format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+}
+
+async fn run_unknown_256k_overflow_case(guarded: bool) {
+    use std::sync::atomic::AtomicUsize;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let server = MockServer::builder().start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            move |_req: &Request| match calls_ref.fetch_add(1, Ordering::SeqCst) {
+                0 => ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": {
+                        "message": "prompt is too long for this model",
+                        "code": "context_length_exceeded"
+                    }
+                })),
+                1 => ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_chat_completion(&compacted_summary("bounded"))),
+                _ => ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_chat_completion("ok")),
+            },
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let config = unoverridden_256k_config(format!("{}/v1", server.uri()));
+    let sampler = if guarded {
+        let access = Arc::new(UnknownWindowGuardedAccess {
+            authority: sampler::SamplingAuthority::new(),
+            config: config.clone(),
+        });
+        sampler::SamplerHandle::spawn_with_access(config, access)
+    } else {
+        sampler::SamplerHandle::spawn(config)
+    };
+    let h = AgentHost::new_session_with_handles(
+        cwd,
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    );
+    seed_user_turns(&chat, 5).await;
+    let snap = h.config_snapshot().await.unwrap();
+    assert_eq!(snap.context_window, 256_000);
+    assert!(snap.known_context_window().is_none());
+
+    assert_eq!(
+        prompt_and_wait(&h, "x", "go").await,
+        TurnOutcome::Completed {
+            final_text: "ok".into(),
+        }
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let summary_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(summary_body["tool_choice"], "none");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_unoverridden_256k_native_and_guarded_recover_once() {
+    run_unknown_256k_overflow_case(false).await;
+    run_unknown_256k_overflow_case(true).await;
+}
+
+#[tokio::test]
+async fn unknown_manual_compact_cancel_keeps_history_unchanged() {
+    let started = Arc::new(Notify::new());
+    let (h, probe, chat) =
+        spawn_session_with_chat_context(vec![gated_until_cancel(started.clone())], 0).await;
+    seed_user_turns(&chat, 5).await;
+    assert!(h
+        .config_snapshot()
+        .await
+        .unwrap()
+        .known_context_window()
+        .is_none());
+    let before = chat.items().await.unwrap();
+
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("manual compact should start sampling");
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(5), cancel_rx)
+        .await
+        .expect("cancel ack")
+        .unwrap();
+    let result = timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact result")
+        .unwrap();
+    assert_eq!(result, Err("compact cancelled".into()));
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(chat.items().await.unwrap(), before);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn unknown_overflow_ladder_caps_at_three_shrinking_inputs_and_next_prompt_recovers() {
+    let mut scripts = vec![overflow_response()];
+    scripts.extend(overflow_ladder());
+    scripts.push(overflow_response());
+    scripts.extend([
+        overflow_response(),
+        completed_compact_summary("recovered"),
+        completed_text("ok p2"),
+    ]);
+    let (h, probe, chat) = spawn_session_with_chat_context(scripts, 0).await;
+    chat.push_user_message("first".into()).await.unwrap();
+    chat.push_assistant(AssistantItem {
+        content: String::new(),
+        tool_calls: vec![tool_call("c-old", "bash", "{}")],
+        created_at: None,
+        display: None,
+        phase: None,
+        responses_tool_ids_paired: None,
+    })
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("c-old", "OLD".repeat(10_000)))
+        .await
+        .unwrap();
+    seed_user_turns(&chat, 2).await;
+    assert!(h
+        .config_snapshot()
+        .await
+        .unwrap()
+        .known_context_window()
+        .is_none());
+
+    let p1 = prompt_and_wait(&h, "p1", "go").await;
+    assert!(
+        matches!(p1, TurnOutcome::Error { .. }),
+        "exhausted overflow ladder must return error, got {p1:?}"
+    );
+    let p1_compacts = compact_requests(&probe);
+    assert_eq!(
+        p1_compacts.len(),
+        3,
+        "expected Verbatim, Fitted, and Lossy submits on unknown overflow ladder"
+    );
+    let sizes: Vec<u64> = p1_compacts
+        .iter()
+        .map(|req| sampler::estimate_request_token_budget(req).input_tokens())
+        .collect();
+    assert!(
+        sizes[0] > sizes[1] && sizes[1] > sizes[2],
+        "consecutive unknown compact submits must strictly shrink: {sizes:?}"
+    );
+    assert_ne!(p1_compacts[0].items, p1_compacts[1].items);
+    assert_ne!(p1_compacts[1].items, p1_compacts[2].items);
+
+    let p2 = prompt_and_wait(&h, "p2", "again").await;
+    assert_eq!(
+        p2,
+        TurnOutcome::Completed {
+            final_text: "ok p2".into(),
+        }
+    );
+    assert_eq!(summarizer_submit_count(&probe), 4);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn unknown_overflow_stops_when_next_stage_cannot_shrink_and_next_prompt_recovers() {
+    let mut scripts = vec![overflow_response()];
+    scripts.extend(overflow_ladder());
+    scripts.extend([
+        overflow_response(),
+        completed_compact_summary("recovered"),
+        completed_text("ok p2"),
+    ]);
+    let (h, probe, chat) = spawn_session_with_chat_context(scripts, 0).await;
+    seed_user_turns(&chat, 5).await;
+    assert!(h
+        .config_snapshot()
+        .await
+        .unwrap()
+        .known_context_window()
+        .is_none());
+
+    let p1 = prompt_and_wait(&h, "p1", "go").await;
+    assert!(
+        matches!(p1, TurnOutcome::Error { .. }),
+        "non-shrinking unknown overflow must return visible error, got {p1:?}"
+    );
+    let p1_compacts = compact_requests(&probe);
+    assert_eq!(
+        p1_compacts.len(),
+        2,
+        "Lossy with the same token count as Fitted must not be sent"
+    );
+    let s0 = sampler::estimate_request_token_budget(&p1_compacts[0]).input_tokens();
+    let s1 = sampler::estimate_request_token_budget(&p1_compacts[1]).input_tokens();
+    assert!(
+        s0 > s1,
+        "sent unknown compact inputs must strictly shrink: [{s0}, {s1}]"
+    );
+
+    let p2 = prompt_and_wait(&h, "p2", "again").await;
+    assert_eq!(
+        p2,
+        TurnOutcome::Completed {
+            final_text: "ok p2".into(),
+        }
+    );
+    assert_eq!(summarizer_submit_count(&probe), 3);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_bare_http_413_posts_once() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(413).set_body_string("payload too large"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let sampler =
+        sampler::SamplerHandle::spawn(unoverridden_256k_config(format!("{}/v1", server.uri())));
+    let h = AgentHost::new_session_with_handles(
+        cwd,
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    );
+    seed_user_turns(&chat, 5).await;
+    assert!(h
+        .config_snapshot()
+        .await
+        .unwrap()
+        .known_context_window()
+        .is_none());
+
+    let outcome = prompt_and_wait(&h, "bare-413", "go").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Error { .. }),
+        "bare HTTP 413 must return error directly, got {outcome:?}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
     h.send(SessionCommand::Shutdown);
 }

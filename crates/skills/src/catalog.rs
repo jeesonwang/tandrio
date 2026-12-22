@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use crate::parse::normalize_skill_name;
 use crate::types::{
     SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_MODEL_LISTING_BYTES,
 };
+
+/// A model-visible skill listing together with the source ranges of its entries.
+pub type ModelListingWithRanges = (String, Vec<(String, Range<usize>)>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillCatalog {
@@ -107,7 +111,12 @@ impl SkillCatalog {
     }
 
     pub fn model_listing(&self) -> Result<String, SkillError> {
+        self.model_listing_with_ranges().map(|(listing, _)| listing)
+    }
+
+    pub fn model_listing_with_ranges(&self) -> Result<ModelListingWithRanges, SkillError> {
         let mut out = String::new();
+        let mut ranges = Vec::new();
         for skill in self.skills.values() {
             if !skill.enabled || skill.disable_model_invocation {
                 continue;
@@ -123,9 +132,11 @@ impl SkillCatalog {
                     "model skill listing exceeds {MAX_MODEL_LISTING_BYTES} bytes"
                 )));
             }
+            let start = out.len();
             out.push_str(&entry);
+            ranges.push((skill.name.clone(), start..out.len()));
         }
-        Ok(out)
+        Ok((out, ranges))
     }
 }
 
@@ -197,6 +208,28 @@ mod tests {
         assert!(catalog.user_invocable("review").is_some());
         assert!(catalog.user_invocable("silent").is_some());
         assert!(catalog.user_invocable("off").is_none());
+    }
+
+    #[test]
+    fn model_listing_ranges_follow_only_enabled_model_entries() {
+        let mut catalog = SkillCatalog::default();
+        catalog
+            .skills
+            .insert("on".into(), info("on", "enabled", true, false));
+        catalog
+            .skills
+            .insert("off".into(), info("off", "disabled", false, false));
+        catalog
+            .skills
+            .insert("silent".into(), info("silent", "user only", true, true));
+
+        let (listing, ranges) = catalog.model_listing_with_ranges().unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].0, "on");
+        assert_eq!(
+            &listing[ranges[0].1.clone()],
+            "<skill>\n<name>on</name>\n<description>enabled</description>\n<source>project</source>\n</skill>\n"
+        );
     }
 
     #[test]

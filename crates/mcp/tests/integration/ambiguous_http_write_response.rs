@@ -9,8 +9,8 @@ use mcp::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    workspace_mutations, BackendErrorKind, BackendOperationContext, ExecutionOwner, FileBackend,
-    FileIntent, ReadGuardPhase, WritePrecondition,
+    workspace_mutations, BackendError, BackendErrorKind, BackendOperationContext, ExecutionOwner,
+    FileBackend, FileIntent, ReadGuardPhase, WritePrecondition,
 };
 
 const HTTP_PEER: &str = include_str!("../ambiguous_http_support/server.py");
@@ -457,17 +457,18 @@ fn begin_write(
     path: tools::PathIdentity,
     text: &'static str,
     op: BackendOperationContext,
-) -> tokio::task::JoinHandle<tools::BackendResult<tools::WriteReceipt>> {
+) -> tokio::task::JoinHandle<Result<tools::WriteReceipt, Box<BackendError>>> {
     tokio::spawn(async move {
         backend
             .write_text(&path, text, WritePrecondition::None, &op)
             .await
+            .map_err(Box::new)
     })
 }
 
 async fn next_result(
-    task: &mut tokio::task::JoinHandle<tools::BackendResult<tools::WriteReceipt>>,
-) -> Option<tools::BackendResult<tools::WriteReceipt>> {
+    task: &mut tokio::task::JoinHandle<Result<tools::WriteReceipt, Box<BackendError>>>,
+) -> Option<Result<tools::WriteReceipt, Box<BackendError>>> {
     tokio::select! {
         result = task => Some(result.expect("write task joined")),
         _ = tokio::time::sleep(Duration::from_millis(180)) => None,
@@ -475,8 +476,8 @@ async fn next_result(
 }
 
 async fn finish_write(
-    task: tokio::task::JoinHandle<tools::BackendResult<tools::WriteReceipt>>,
-) -> tools::BackendResult<tools::WriteReceipt> {
+    task: tokio::task::JoinHandle<Result<tools::WriteReceipt, Box<BackendError>>>,
+) -> Result<tools::WriteReceipt, Box<BackendError>> {
     tokio::time::timeout(Duration::from_secs(8), task)
         .await
         .expect("write task deadline")

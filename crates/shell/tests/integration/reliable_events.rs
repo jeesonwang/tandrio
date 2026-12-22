@@ -523,10 +523,10 @@ async fn reliable_events_preserve_identity_and_stop() {
     for event in &seen {
         match event {
             SessionEvent::ToolCallPrepared { call_id, .. }
-            | SessionEvent::ToolStarted { call_id, .. } => {
-                if !tool_ids.contains(call_id) {
-                    tool_ids.push(call_id.clone());
-                }
+            | SessionEvent::ToolStarted { call_id, .. }
+                if !tool_ids.contains(call_id) =>
+            {
+                tool_ids.push(call_id.clone());
             }
             _ => {}
         }
@@ -2150,6 +2150,8 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
     let refused = "r".repeat(400);
     let mut first = ConversationResponse::assistant("ok", vec![]);
     first.usage = Some(TokenUsage {
+        input_tokens: Some(32),
+        cached_input_tokens: Some(8),
         total_tokens: Some(40),
         completeness: UsageCompleteness::Complete,
         ..TokenUsage::default()
@@ -2173,7 +2175,7 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
         gated.push(script);
         gates.push((started, release));
     }
-    let (handle, _, _) = spawn_reliable(budget.clone(), gated).await;
+    let (handle, _, cwd) = spawn_reliable(budget.clone(), gated).await;
     let mut events = handle.subscribe().unwrap();
     let kept = send_prompt(&handle, "p-kept", "kept");
     timeout(Duration::from_secs(2), gates[0].0.notified())
@@ -2187,6 +2189,14 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
         .unwrap();
     drop(first_pressure);
     release_turn(&handle, "p-kept");
+    let before = handle.context_snapshot().await.unwrap();
+    assert!(before.provider);
+    assert_eq!(before.used, Some(40));
+    assert_eq!(before.cache.total_input_tokens, 32);
+    assert_eq!(before.cache.total_cached_input_tokens, 8);
+    assert_eq!(before.breakdown.prompts.len(), 1);
+    let kept_estimate = before.estimate.expect("visible kept turn");
+
     let refused_turn = send_prompt(&handle, "p-refused", &refused);
     timeout(Duration::from_secs(2), gates[1].0.notified())
         .await
@@ -2197,13 +2207,31 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
         .await
         .expect("refused turn")
         .unwrap();
-    let mut used = None;
+    assert_eq!(
+        handle.context_snapshot().await.unwrap_err(),
+        chat::ChatError::ContentBudgetExceeded.to_string()
+    );
+    let mut refused_started = false;
+    let mut saw_usage = false;
     let mut cause = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(100), events.recv()).await {
             Ok(Some(event)) => match event {
-                SessionEvent::Usage { used_tokens, .. } => used = Some(used_tokens),
+                SessionEvent::PromptStarted { prompt_id, .. } if prompt_id == "p-refused" => {
+                    refused_started = true;
+                }
+                SessionEvent::Usage {
+                    used_tokens,
+                    used_known,
+                    ..
+                } if refused_started => {
+                    // The full request projection cannot fit in the event allowance.
+                    assert_eq!((used_known, used_tokens), (false, 0));
+                    assert_eq!(event.usage(), None);
+                    assert_eq!(event.cache_usage(), Some(before.cache));
+                    saw_usage = true;
+                }
                 SessionEvent::Stopped {
                     prompt_id,
                     cause: stop,
@@ -2218,18 +2246,26 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
     }
     drop(refused_pressure);
     release_turn(&handle, "p-refused");
+    let after = handle.context_snapshot().await.unwrap();
     handle.send(SessionCommand::Shutdown);
     assert_eq!(cause, Some(StopCause::ProviderRefusal));
-    let refused_tokens = (refused.len() as u64).div_ceil(4);
-    let used = used.expect("usage after the refused turn");
-    assert!(
-        used < refused_tokens,
-        "SessionEvent::Usage added the refused user text back: {used} (refused tokens {refused_tokens})"
-    );
+    assert!(saw_usage, "expected usage during the refused turn");
+    // Check the filtered request independently of the unknown display value.
+    // The last complete provider response predates the excluded prompt.
+    assert!(after.provider);
+    assert_eq!(after.used, Some(40));
+    assert_eq!(after.breakdown.prompts, before.breakdown.prompts);
     assert_eq!(
-        used, 40,
-        "the pre-exclusion authoritative total must stay in SessionEvent::Usage"
+        after.estimate,
+        Some(kept_estimate),
+        "the refused text must not contribute to the projected request"
     );
+    let ledger = chat::usage::read_meta(&chat::usage::meta_path_for(&cwd.join("session.jsonl")))
+        .unwrap()
+        .expect("persisted usage after exclusion")
+        .usage;
+    assert_eq!(ledger.authoritative_total, Some(40));
+    assert_eq!(ledger.estimated_since_model, 0);
 }
 
 fn write_held_skill(cwd: &std::path::Path) {

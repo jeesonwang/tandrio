@@ -741,6 +741,7 @@ struct SessionHandles {
 
 struct AgentBuildExtras {
     agents_text: Option<String>,
+    agents_ranges: Option<Vec<(String, std::ops::Range<usize>)>>,
     agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
     remote_workspace: bool,
 }
@@ -758,6 +759,7 @@ pub(crate) struct StartupAgentsInit<'a> {
 
 pub(crate) struct PreparedStartupAgents {
     pub effective_agents_text: Option<String>,
+    pub agents_ranges: Vec<(String, std::ops::Range<usize>)>,
     pub git_root: Option<PathBuf>,
     pub is_git_repo: bool,
 }
@@ -779,39 +781,50 @@ pub(crate) fn prepare_startup_agents_on_bridge(
             },
         };
 
-    let (effective_agents_text, resolved_git_root) = if !init.profile.include_agents_md {
-        let git_root = resolve_non_scan_git_root(init.agent_paths.map(|(_, root, _)| root));
-        (None, git_root)
-    } else if let Some((paths, git_root, chain)) = init.agent_paths {
-        let seed_git_root = resolve_non_scan_git_root(Some(git_root));
-        bridge.seed_agents_md(paths, seed_git_root.clone(), chain, None);
-        (Some(init.agents_text.unwrap_or_default()), seed_git_root)
-    } else if let Some(text) = init.agents_text {
-        (Some(text), resolve_non_scan_git_root(None))
-    } else if init.remote_workspace {
-        (Some(String::new()), resolve_non_scan_git_root(None))
-    } else {
-        let git_root = explicit_git_root.unwrap_or_else(|| tools::git_root(init.cwd));
-        let StartupAgentsSnapshot {
-            formatted,
-            git_root,
-            dirs,
-        } = scan_local_startup(
-            init.cwd,
-            init.user_dir,
-            init.session_home,
-            git_root,
-            ScanMode::BestEffort,
-        )
-        .expect("best-effort AGENTS.md scan skips per-file read errors");
-        let gitignore = git_root.as_deref().and_then(tools::build_gitignore);
-        bridge.seed_agents_md(formatted.initial_paths(), git_root.clone(), dirs, gitignore);
-        (Some(formatted.rendered), git_root)
-    };
+    let (effective_agents_text, agents_ranges, resolved_git_root) =
+        if !init.profile.include_agents_md {
+            let git_root = resolve_non_scan_git_root(init.agent_paths.map(|(_, root, _)| root));
+            (None, Vec::new(), git_root)
+        } else if let Some((paths, git_root, chain)) = init.agent_paths {
+            let seed_git_root = resolve_non_scan_git_root(Some(git_root));
+            bridge.seed_agents_md(paths, seed_git_root.clone(), chain, None);
+            (
+                Some(init.agents_text.unwrap_or_default()),
+                Vec::new(),
+                seed_git_root,
+            )
+        } else if let Some(text) = init.agents_text {
+            (Some(text), Vec::new(), resolve_non_scan_git_root(None))
+        } else if init.remote_workspace {
+            (
+                Some(String::new()),
+                Vec::new(),
+                resolve_non_scan_git_root(None),
+            )
+        } else {
+            let git_root = explicit_git_root.unwrap_or_else(|| tools::git_root(init.cwd));
+            let StartupAgentsSnapshot {
+                formatted,
+                git_root,
+                dirs,
+            } = scan_local_startup(
+                init.cwd,
+                init.user_dir,
+                init.session_home,
+                git_root,
+                ScanMode::BestEffort,
+            )
+            .expect("best-effort AGENTS.md scan skips per-file read errors");
+            let gitignore = git_root.as_deref().and_then(tools::build_gitignore);
+            bridge.seed_agents_md(formatted.initial_paths(), git_root.clone(), dirs, gitignore);
+            let agents_ranges = formatted.provenance_ranges;
+            (Some(formatted.rendered), agents_ranges, git_root)
+        };
 
     let is_git_repo = resolved_git_root.is_some();
     PreparedStartupAgents {
         effective_agents_text,
+        agents_ranges,
         git_root: resolved_git_root,
         is_git_repo,
     }
@@ -844,10 +857,15 @@ pub(crate) fn compile_prompt_with_prepared_bridge(
     profile: &PromptProfile,
     bridge: &ToolBridge,
     caps: AgentCapabilities,
-    effective_agents_text: Option<String>,
-    is_git_repo: bool,
+    prepared: PreparedStartupAgents,
     remote_workspace: bool,
 ) -> PromptBundle {
+    let PreparedStartupAgents {
+        effective_agents_text,
+        agents_ranges,
+        is_git_repo,
+        ..
+    } = prepared;
     let env_shell = environment_shell_for_bridge(bridge, remote_workspace);
     let now = chrono::Local::now().date_naive();
     let environment = ResolvedPromptEnvironment::collect(cwd, remote_workspace);
@@ -858,6 +876,7 @@ pub(crate) fn compile_prompt_with_prepared_bridge(
     if let Some(text) = effective_agents_text {
         compiler = compiler.with_agents_text(text);
     }
+    compiler = compiler.with_agents_ranges(agents_ranges);
     compiler.compile()
 }
 
@@ -942,11 +961,16 @@ fn build_prompt_and_bridge(
         }
     }
     let bridge = Arc::new(bridge);
-    let (remote_workspace, agents_text, agent_paths) = match extras {
-        Some(extra) => (extra.remote_workspace, extra.agents_text, extra.agent_paths),
-        None => (false, None, None),
+    let (remote_workspace, agents_text, agents_ranges, agent_paths) = match extras {
+        Some(extra) => (
+            extra.remote_workspace,
+            extra.agents_text,
+            extra.agents_ranges,
+            extra.agent_paths,
+        ),
+        None => (false, None, None, None),
     };
-    let prepared_agents = prepare_startup_agents_on_bridge(
+    let mut prepared_agents = prepare_startup_agents_on_bridge(
         bridge.as_ref(),
         StartupAgentsInit {
             cwd: &cwd,
@@ -959,6 +983,9 @@ fn build_prompt_and_bridge(
             remote_workspace,
         },
     );
+    if let Some(ranges) = agents_ranges {
+        prepared_agents.agents_ranges = ranges;
+    }
     let dropped_without_bridge = bridge.dropped_without_bridge();
     if !dropped_without_bridge.is_empty() {
         tracing::warn!(
@@ -994,13 +1021,13 @@ fn build_prompt_and_bridge(
         ..Default::default()
     };
     let base_capabilities = caps.clone();
+    let workspace_git_root = prepared_agents.git_root.take();
     let bundle = compile_prompt_with_prepared_bridge(
         &cwd,
         &profile,
         bridge.as_ref(),
         caps,
-        prepared_agents.effective_agents_text,
-        prepared_agents.is_git_repo,
+        prepared_agents,
         remote_workspace,
     );
     BuiltTools {
@@ -1008,7 +1035,7 @@ fn build_prompt_and_bridge(
         bundle,
         bridge,
         base_capabilities,
-        workspace_git_root: prepared_agents.git_root,
+        workspace_git_root,
     }
 }
 
@@ -1212,6 +1239,7 @@ struct RuntimeAssemblySpec {
     auto_title_enabled: bool,
     role_catalog: Arc<std::sync::RwLock<RoleCatalog>>,
     system_prompt_spec: Option<Arc<crate::session::SystemPromptRebuildSpec>>,
+    system_parts: Option<(String, Vec<agent::PromptSpan>)>,
     inherited_fork_surface: Option<Arc<crate::subagents::ForkRequestSurface>>,
     changes: Option<Arc<crate::ChangesLedger>>,
     inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
@@ -1312,7 +1340,22 @@ impl SessionRuntimeAssembler {
             &pipeline.executor_session_id,
             &spec.policy,
         );
+        if correlation
+            .caller_taint
+            .as_ref()
+            .is_some_and(|taint| taint.is_root())
+            && correlation
+                .event_correlation
+                .as_ref()
+                .is_some_and(|corr| corr.parent_session_id.is_none())
+        {
+            spec.handles.sampler.enable_primary_recheck();
+        }
         let agents_md_enabled = spec.profile.include_agents_md;
+        let context_state = Arc::new(crate::session::ContextState::default());
+        if let Some((text, spans)) = &spec.system_parts {
+            context_state.set_system(text, spans.clone());
+        }
         let turn_ctx = TurnCtx {
             sampler: spec.handles.sampler,
             sampler_events: pipeline.sampler_events,
@@ -1370,6 +1413,7 @@ impl SessionRuntimeAssembler {
             inherited_fork_surface: spec.inherited_fork_surface,
             workspace_trust_source: spec.workspace_trust_source,
             pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+            context_state,
         };
         let prepared = session::prepare_session(
             spec.profile,
@@ -1761,6 +1805,10 @@ fn finish_session(
         auto_title_enabled: true,
         role_catalog: Arc::new(std::sync::RwLock::new(wiring.subagents.role_catalog)),
         system_prompt_spec,
+        system_parts: Some((
+            built.bundle.system_prompt.clone(),
+            built.bundle.spans.clone(),
+        )),
         inherited_fork_surface: None,
         changes,
         inbox_drainer: wiring.subagents.inbox_drainer,
@@ -1827,37 +1875,38 @@ pub(crate) async fn build_child_bridge_overrides(
         return Ok(None);
     };
     let remote_workspace = !matches!(inherited.workspace.namespace(), "native" | "local");
-    let (agents_text, agent_paths) = if crate::discovery_backend::uses_explicit_discovery(
-        inherited.backends.discovery_files.as_ref(),
-    ) {
-        let workspace = inherited.authorized_workspace.as_ref().ok_or_else(|| {
-            HostError::Resume("remote discovery requires an authorized workspace".into())
-        })?;
-        if !config.cwd.is_absolute()
-            || !workspace
-                .roots()
-                .iter()
-                .any(|root| protocol::workspace::normalize_lexically(&config.cwd).starts_with(root))
-        {
-            return Err(HostError::Resume(
-                "child cwd is outside authorized workspace".into(),
-            ));
-        }
-        let remote = crate::discovery_backend::read_agents_markdown(
-            Arc::clone(&inherited.backends.discovery_files),
-            workspace,
-            &config.discovery_roots,
-            CancellationToken::new(),
-        )
-        .await;
-        let initial_paths = remote.formatted.initial_paths();
-        (
-            Some(remote.formatted.rendered),
-            Some((initial_paths, remote.git_root, remote.dirs)),
-        )
-    } else {
-        (None, None)
-    };
+    let (agents_text, agent_ranges, agent_paths) =
+        if crate::discovery_backend::uses_explicit_discovery(
+            inherited.backends.discovery_files.as_ref(),
+        ) {
+            let workspace = inherited.authorized_workspace.as_ref().ok_or_else(|| {
+                HostError::Resume("remote discovery requires an authorized workspace".into())
+            })?;
+            if !config.cwd.is_absolute()
+                || !workspace.roots().iter().any(|root| {
+                    protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
+                })
+            {
+                return Err(HostError::Resume(
+                    "child cwd is outside authorized workspace".into(),
+                ));
+            }
+            let remote = crate::discovery_backend::read_agents_markdown(
+                Arc::clone(&inherited.backends.discovery_files),
+                workspace,
+                &config.discovery_roots,
+                CancellationToken::new(),
+            )
+            .await;
+            let initial_paths = remote.formatted.initial_paths();
+            (
+                Some(remote.formatted.rendered),
+                Some(remote.formatted.provenance_ranges),
+                Some((initial_paths, remote.git_root, remote.dirs)),
+            )
+        } else {
+            (None, None, None)
+        };
     Ok(Some(subagent_fork::ChildBridgeOverrides {
         files: Some(Arc::clone(&inherited.backends.files)),
         native_shell_files: if remote_workspace {
@@ -1868,6 +1917,7 @@ pub(crate) async fn build_child_bridge_overrides(
         commands: Some(Arc::clone(&inherited.backends.commands)),
         remote_workspace,
         agents_text,
+        agents_ranges: agent_ranges,
         agent_paths,
         interaction: inherited.interaction.clone(),
     }))
@@ -2089,6 +2139,12 @@ fn finish_child_session_inner(
         auto_title_enabled: false,
         role_catalog: child_wiring.role_catalog,
         system_prompt_spec: None,
+        system_parts: config.fork_surface.as_ref().map(|surface| {
+            (
+                surface.effective_system_prompt.clone(),
+                surface.system_spans.clone(),
+            )
+        }),
         inherited_fork_surface: config.fork_surface.map(Arc::new),
         changes: child_wiring.changes,
         inbox_drainer: child_wiring.inbox_drainer,
@@ -2309,6 +2365,15 @@ impl AgentHost {
                 .command_cwd
                 .get_or_insert_with(|| cwd.clone());
         }
+        if let Some(live) = &wiring.routing.live_route {
+            // Window updates compare the live endpoint with the sampler, including
+            // the working directory used to resolve command-backed settings.
+            live.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .endpoint
+                .command_cwd
+                .get_or_insert_with(|| cwd.clone());
+        }
         wiring.routing.provider_scope = sampler_config.provider_scope.clone();
         let assemble =
             wiring.subagents.subagents_enabled && wiring.subagents.child_config_resolver.is_some();
@@ -2326,15 +2391,19 @@ impl AgentHost {
             .as_ref()
             .and_then(|snapshot| snapshot.git_root.clone());
         let role_notices = prepare_roles(&mut wiring, &workspace, agents_git_root.as_deref()).await;
-        let (agents_text, agent_paths) = agents
-            .map(|snapshot| {
+        let (agents_text, agent_paths, agents_ranges) = match agents {
+            Some(snapshot) => {
                 let paths = snapshot.formatted.initial_paths();
+                let ranges = snapshot.formatted.provenance_ranges.clone();
+                let rendered = snapshot.formatted.rendered;
                 (
-                    snapshot.formatted.rendered,
-                    (paths, snapshot.git_root, snapshot.dirs),
+                    Some(rendered),
+                    Some((paths, snapshot.git_root, snapshot.dirs)),
+                    Some(ranges),
                 )
-            })
-            .unzip();
+            }
+            None => (None, None, None),
+        };
         let built = build_prompt_and_bridge(
             cwd.clone(),
             wiring.prompt_profile(),
@@ -2342,6 +2411,7 @@ impl AgentHost {
             slot.clone(),
             Some(AgentBuildExtras {
                 agents_text,
+                agents_ranges,
                 agent_paths,
                 remote_workspace,
             }),
@@ -2399,7 +2469,16 @@ impl AgentHost {
                 }
                 handle
             }
-            None => SamplerHandle::spawn(sampler_config),
+            None => match wiring
+                .routing
+                .active_route
+                .as_ref()
+                .map(|route| route.route_name.as_str())
+                .filter(|name| !name.is_empty())
+            {
+                Some(route) => SamplerHandle::spawn_named(sampler_config, route.to_owned()),
+                None => SamplerHandle::spawn(sampler_config),
+            },
         };
         let mut boot = session_boot(&sampler, &wiring, max_turns);
         if resuming {
@@ -2599,6 +2678,7 @@ impl AgentHost {
                 Some(Arc::clone(&slot)),
                 Some(AgentBuildExtras {
                     agents_text: None,
+                    agents_ranges: None,
                     agent_paths: None,
                     remote_workspace,
                 }),
@@ -2612,6 +2692,7 @@ impl AgentHost {
                 None,
                 Some(AgentBuildExtras {
                     agents_text: None,
+                    agents_ranges: None,
                     agent_paths: None,
                     remote_workspace,
                 }),
@@ -3498,6 +3579,57 @@ mod tests {
                 .can_background_bash
         );
         handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn built_bundle_spans_cover_actual_assembled_prompt_with_utf8_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = vec![
+            (dir.path().join("AGENTS.md"), "第一条".to_string()),
+            (dir.path().join("nested/AGENTS.md"), "第二条".to_string()),
+        ];
+        let formatted = tools::format_startup_agents_md(
+            dir.path(),
+            None,
+            &entries,
+            tools::DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
+        );
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "gpt-5",
+        ))
+        .with_subagents(false);
+        let built = build_prompt_and_bridge(
+            dir.path().to_path_buf(),
+            PromptProfile::default(),
+            &wiring,
+            None,
+            Some(AgentBuildExtras {
+                agents_text: Some(formatted.rendered.clone()),
+                agents_ranges: Some(formatted.provenance_ranges.clone()),
+                agent_paths: Some((
+                    formatted.initial_paths(),
+                    None,
+                    vec![dir.path().to_path_buf()],
+                )),
+                remote_workspace: false,
+            }),
+        );
+        let mut cursor = 0;
+        for span in &built.bundle.spans {
+            assert_eq!(span.bytes.start, cursor, "gap before {}", span.label);
+            assert!(built.bundle.system_prompt.get(span.bytes.clone()).is_some());
+            cursor = span.bytes.end;
+        }
+        assert_eq!(cursor, built.bundle.system_prompt.len());
+        assert!(built
+            .bundle
+            .spans
+            .iter()
+            .any(|span| span.label == "AGENTS.md"));
+        assert!(built.bundle.system_prompt.contains("第一条"));
+        assert!(built.bundle.system_prompt.contains("第二条"));
     }
 
     #[test]

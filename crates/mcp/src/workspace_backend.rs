@@ -167,12 +167,12 @@ impl McpWorkspaceBackend {
         method: &str,
         params: Value,
         op: &BackendOperationContext,
-    ) -> BackendResult<Value> {
+    ) -> Result<Value, Box<BackendError>> {
         if method.is_empty() {
-            return Err(BackendError::unsupported("workspace method is omitted"));
+            return Err(BackendError::unsupported("workspace method is omitted").into());
         }
         if op.cancel.is_cancelled() {
-            return Err(BackendError::cancelled_before_start());
+            return Err(BackendError::cancelled_before_start().into());
         }
         let session_id = self.session_id()?;
         let value = self
@@ -183,11 +183,9 @@ impl McpWorkspaceBackend {
                 op.cancel.clone(),
             )
             .await
-            .map_err(backend_rpc)?;
+            .map_err(|err| Box::new(backend_rpc(err)))?;
         if has_failure_indicator(&value) {
-            return Err(BackendError::io(
-                "workspace response contains a failure indicator",
-            ));
+            return Err(BackendError::io("workspace response contains a failure indicator").into());
         }
         Ok(value)
     }
@@ -322,7 +320,7 @@ impl FileBackend for McpWorkspaceBackend {
                             if error.kind() == tools::BackendErrorKind::Cancelled {
                                 BackendError::cancelled_before_start()
                             } else {
-                                error
+                                *error
                             }
                         })?;
                     match current.get("missing") {
@@ -374,7 +372,7 @@ impl FileBackend for McpWorkspaceBackend {
                         if error.kind() == tools::BackendErrorKind::Cancelled {
                             BackendError::cancelled_before_start()
                         } else {
-                            error
+                            *error
                         }
                     })?;
                 match current.get("missing") {

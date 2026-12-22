@@ -993,6 +993,7 @@ async fn v1_returned_head_and_unread_prefix_precede_selected_packet_and_tail() {
     assert!(sender
         .send(SessionEvent::ModelWindows {
             context_window: 100,
+            context_window_known: true,
             max_completion_tokens: 32,
         })
         .is_ok());
@@ -1107,6 +1108,7 @@ async fn v1_returned_window_precedes_later_idle_usage() {
         .expect("handoff shell producer");
     let window = |context_window| SessionEvent::ModelWindows {
         context_window,
+        context_window_known: true,
         max_completion_tokens: 32,
     };
     assert!(
@@ -1220,6 +1222,7 @@ async fn v1_returned_route_window_keeps_origin_across_new_holder() {
             let sender = cell.handle().frozen_event_sender_for_test().unwrap();
             let window = || SessionEvent::ModelWindows {
                 context_window: 100,
+                context_window_known: true,
                 max_completion_tokens: 32,
             };
             sender.send(window()).unwrap();
@@ -1301,6 +1304,7 @@ async fn v1_rejected_route_usage_returns_before_later_ordinary_usage() {
             sender
                 .send(SessionEvent::ModelWindows {
                     context_window: 100,
+                    context_window_known: true,
                     max_completion_tokens: 32,
                 })
                 .unwrap();
@@ -4087,6 +4091,7 @@ async fn check_root_usage_outbound_rejection(routed: bool) {
         }
         let window = || SessionEvent::ModelWindows {
             context_window: 100,
+            context_window_known: true,
             max_completion_tokens: 32,
         };
         sender.send(window()).unwrap();
@@ -4096,6 +4101,7 @@ async fn check_root_usage_outbound_rejection(routed: bool) {
         let old_cache = shell::CacheUsageSnapshot {
             last_input_tokens: Some(40), last_cached_input_tokens: Some(10),
             total_input_tokens: 40, total_cached_input_tokens: 10,
+            ..Default::default()
         };
         sender.send(old_cache.event(40)).unwrap();
         let mut old = actual_root_packet(&mut receiver).await;
@@ -4114,6 +4120,7 @@ async fn check_root_usage_outbound_rejection(routed: bool) {
         let next_cache = shell::CacheUsageSnapshot {
             last_input_tokens: Some(51), last_cached_input_tokens: Some(7),
             total_input_tokens: 91, total_cached_input_tokens: 17,
+            ..Default::default()
         };
         sender.send(next_cache.event(51)).unwrap();
         let mut route_usage = actual_root_packet(&mut receiver).await;
@@ -4179,7 +4186,11 @@ async fn route_window_journal_failure_preserves_state_until_retry() {
                 .expect("fixture deadline");
         let outcome = tokio::time::timeout(Duration::from_secs(20), std::panic::AssertUnwindSafe(async {
             let (sender, mut receiver) = actual_root_channel(&cell, 0);
-            let window = || SessionEvent::ModelWindows { context_window: 100, max_completion_tokens: 32 };
+            let window = || SessionEvent::ModelWindows {
+                context_window: 100,
+                context_window_known: true,
+                max_completion_tokens: 32,
+            };
             sender.send(window()).unwrap();
             let mut first = actual_root_packet(&mut receiver).await;
             admit_actual_root(&cell, &mut first).await.unwrap();
@@ -6371,6 +6382,7 @@ async fn v1_sender_race(order: V1SenderOrder) -> (Vec<(u64, u64)>, (bool, bool))
         sender
             .send(SessionEvent::ModelWindows {
                 context_window: 100,
+                context_window_known: true,
                 max_completion_tokens: 32
             })
             .is_ok(),
@@ -6650,6 +6662,7 @@ async fn v1_stop_rechecks_registration_after_idle_snapshot() {
     assert!(sender
         .send(SessionEvent::ModelWindows {
             context_window: 100,
+            context_window_known: true,
             max_completion_tokens: 32,
         })
         .is_ok());
@@ -6770,6 +6783,7 @@ async fn v1_finished_keeps_priority_when_tokio_budget_is_exhausted() {
     assert!(sender
         .send(SessionEvent::ModelWindows {
             context_window: 100,
+            context_window_known: true,
             max_completion_tokens: 32,
         })
         .is_ok());
@@ -6864,6 +6878,7 @@ async fn v1_shell_eof_seals_registration_and_replays_original_hold() {
     assert!(sender
         .send(SessionEvent::ModelWindows {
             context_window: 100,
+            context_window_known: true,
             max_completion_tokens: 32,
         })
         .is_ok());

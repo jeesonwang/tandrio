@@ -4262,6 +4262,7 @@ mod tests {
             shell::CacheUsageSnapshot::default().event(u64::MAX),
             SessionEvent::ModelWindows {
                 context_window: u64::MAX,
+                context_window_known: true,
                 max_completion_tokens: u32::MAX,
             },
             SessionEvent::TextDelta {

@@ -53,7 +53,10 @@ pub(crate) use rail_tasks::{RailTaskReceipt, RailTaskRefresh};
 pub(crate) use restore::RestoreCapture;
 
 pub(crate) use crate::ui::UiOperation;
-pub use crate::ui::{ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission};
+pub use crate::ui::{
+    input_event_channel, ComposerDraft, InputEvent, InputEventReceiver, InputEventSender,
+    PromptQueueView, SessionPickerEntry, Submission,
+};
 #[cfg(test)]
 pub(crate) use crate::ui::{RewindPick, SkillsOverlayItem};
 pub use shell::{QueuedKind, QueuedPromptView};
@@ -66,7 +69,10 @@ pub(crate) use event_loop::run_session_loop_with_factory;
 use event_loop::spawn_crossterm_events;
 pub(crate) use event_loop::{run_session_loop_with_max_turns, run_session_loop_with_question_rx};
 #[cfg(test)]
-pub(crate) use event_loop::{CapturedTerminalEvent, TerminalEventCapture};
+pub(crate) use event_loop::{
+    terminal_event_channel, CapturedTerminalEvent, TerminalEventCapture, TerminalEventReceiver,
+    TerminalEventSender,
+};
 #[cfg(test)]
 use overlay_build::reload_model_catalog_with_origins;
 #[cfg(test)]
@@ -82,6 +88,8 @@ pub(crate) use overlay_build::{
 };
 pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;
+#[cfg(test)]
+pub(crate) use runtime::ROUTE_INPUT_QUEUE_CAPACITY;
 #[cfg(test)]
 pub(crate) use runtime::{
     AfterCancel, CancelWait, ResumeScanTestHooks, ResumeScanWorker, RewindOperation,
@@ -193,7 +201,7 @@ pub async fn run_session_ui_with_input(
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     resume_path: Option<PathBuf>,
     first_prompt: Option<String>,
-    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+    input_rx: Option<InputEventReceiver>,
     wiring: SessionWiring,
 ) -> i32 {
     run_session_ui_with_input_options(
@@ -257,7 +265,7 @@ pub async fn run_session_ui_with_input_options(
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     options: SessionUiOptions,
-    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
+    input_rx: Option<InputEventReceiver>,
 ) -> i32 {
     let SessionUiOptions {
         resume_path,
@@ -465,6 +473,18 @@ mod tests {
         )
     }
 
+    fn session_accepting_route_changes() -> SessionHandle {
+        let (handle, mut cmd_rx) = dummy_session_handle();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::SetRoute { respond_to, .. } = cmd {
+                    let _ = respond_to.send(Ok(shell::RouteChange::Changed));
+                }
+            }
+        });
+        handle
+    }
+
     fn counting_hanging_factory(calls: Arc<AtomicUsize>) -> SessionFactory {
         Arc::new(move |_| {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -474,7 +494,7 @@ mod tests {
 
     /// `/exit` during SessionReplacePhase is toasted and ignored; retry until idle.
     async fn exit_ui_after_session_replace(
-        input_tx: mpsc::UnboundedSender<InputEvent>,
+        input_tx: InputEventSender,
         ui: tokio::task::JoinHandle<i32>,
     ) -> i32 {
         timeout(Duration::from_secs(15), async move {
@@ -1027,7 +1047,7 @@ mod tests {
                 queue: &queue,
                 compact_rx: &compact_rx,
                 rewind_rx: &rewind_rx,
-                pending_model_switch: &None,
+                route_receipt: &None,
                 skills_rx: &skills_rx,
                 reload_rx: &None,
                 skill_toggle_rx: &mut skill_toggle_rx,
@@ -1101,7 +1121,7 @@ mod tests {
                 queue: &queue,
                 compact_rx: &compact_rx,
                 rewind_rx: &rewind_rx,
-                pending_model_switch: &None,
+                route_receipt: &None,
                 skills_rx: &skills_rx,
                 reload_rx: &None,
                 skill_toggle_rx: &mut skill_toggle_rx,
@@ -1237,8 +1257,8 @@ mod tests {
         fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
             self.inner.set_header(branch, cwd);
         }
-        fn set_context_window(&mut self, window: u64) {
-            self.context_window = Some(window);
+        fn set_context_window(&mut self, window: Option<u64>) {
+            self.context_window = window;
             self.inner.set_context_window(window);
         }
         fn replace_items(&mut self, items: &[ConversationItem]) {
@@ -1404,7 +1424,7 @@ mod tests {
             used_tokens: None,
             cache_usage: Default::default(),
             prompt_cache_enabled: true,
-            context_window: 256_000,
+            context_window: Some(256_000),
             auto_compact_threshold_percent: 85,
             base_url: "https://api.example.com/v1".into(),
             small_model: shell::SmallModelRoute::Unconfigured,
@@ -1779,28 +1799,7 @@ id = "gpt-5"
 
     #[tokio::test]
     async fn model_footer_publishes_bare_id_and_provider_count() {
-        let (handle, mut cmd_rx) = dummy_session_handle();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    SessionCommand::SetRoute { respond_to, .. } => {
-                        let _ = respond_to.send(Ok(()));
-                    }
-                    SessionCommand::SwitchModelWithRecovery {
-                        route_name,
-                        model_id,
-                        respond_to,
-                    } => {
-                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
-                            route_name,
-                            model_id,
-                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
-                        }));
-                    }
-                    _ => {}
-                }
-            }
-        });
+        let handle = session_accepting_route_changes();
         let mut catalog = provider_catalog(vec![bare_model(
             "instruct_model",
             "Qwen3.6 35B A3B",
@@ -1831,7 +1830,7 @@ id = "gpt-5"
         assert!(
             view.systems
                 .iter()
-                .any(|line| line == "model instruct_model"),
+                .any(|line| line == "model: instruct_model"),
             "{:?}",
             view.systems
         );
@@ -1878,7 +1877,7 @@ id = "gpt-5"
         assert!(
             view.systems
                 .iter()
-                .any(|line| line == "model (other) other-model"),
+                .any(|line| line == "model: (other) other-model"),
             "{:?}",
             view.systems
         );
@@ -1898,30 +1897,15 @@ id = "gpt-5"
         let (handle, mut cmd_rx) = dummy_session_handle();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    SessionCommand::SetRoute {
-                        route_name,
-                        model_id,
-                        respond_to,
-                    } => {
-                        assert_eq!(route_name, "default");
-                        assert_eq!(model_id, "gpt-5-mini");
-                        let _ = respond_to.send(Ok(()));
-                    }
-                    SessionCommand::SwitchModelWithRecovery {
-                        route_name,
-                        model_id,
-                        respond_to,
-                    } => {
-                        assert_eq!(route_name, "default");
-                        assert_eq!(model_id, "gpt-5-mini");
-                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
-                            route_name,
-                            model_id,
-                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
-                        }));
-                    }
-                    _ => {}
+                if let SessionCommand::SetRoute {
+                    route_name,
+                    model_id,
+                    respond_to,
+                } = cmd
+                {
+                    assert_eq!(route_name, "default");
+                    assert_eq!(model_id, "gpt-5-mini");
+                    let _ = respond_to.send(Ok(shell::RouteChange::Changed));
                 }
             }
         });
@@ -1955,37 +1939,16 @@ id = "gpt-5"
         )
         .await;
         assert_eq!(status.model, "gpt-5-mini");
-        assert_eq!(status.context_window, 128_000);
+        assert_eq!(status.context_window, Some(128_000));
         assert_eq!(view.model.as_deref(), Some("gpt-5-mini"));
         assert_eq!(view.context_window, Some(128_000));
         assert!(view.overlay.is_none(), "successful switch closes the card");
-        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+        assert_eq!(view.toasts, ["model: gpt-5-mini"]);
     }
 
     #[tokio::test]
     async fn status_overlay_windows_follow_applied_route_snapshot() {
-        let (handle, mut cmd_rx) = dummy_session_handle();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    SessionCommand::SetRoute { respond_to, .. } => {
-                        let _ = respond_to.send(Ok(()));
-                    }
-                    SessionCommand::SwitchModelWithRecovery {
-                        route_name,
-                        model_id,
-                        respond_to,
-                    } => {
-                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
-                            route_name,
-                            model_id,
-                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
-                        }));
-                    }
-                    _ => {}
-                }
-            }
-        });
+        let handle = session_accepting_route_changes();
         let mut catalog = provider_catalog(vec![
             bare_model("gpt-5", "gpt-5", Some(50_000), Some(1000)),
             bare_model("gpt-5-mini", "gpt-5-mini", Some(40_000), Some(900)),
@@ -1995,7 +1958,7 @@ id = "gpt-5"
         let mut memory = bare_route_memory();
         memory.set_routes(vec![current, other], protocol::ThinkingLevel::Medium);
         let mut status = sample_status("gpt-5");
-        status.context_window = 1;
+        status.context_window = Some(1);
         status.max_completion_tokens = 1;
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView::default();
@@ -2014,7 +1977,7 @@ id = "gpt-5"
             &mut view,
         )
         .await;
-        assert_eq!(status.context_window, 111_000);
+        assert_eq!(status.context_window, Some(111_000));
         assert_eq!(status.max_completion_tokens, 2222);
         assert_eq!(view.context_window, Some(111_000));
         assert_eq!(status.model, "gpt-5");
@@ -2034,36 +1997,15 @@ id = "gpt-5"
             &mut view,
         )
         .await;
-        assert_eq!(status.context_window, 77_000);
+        assert_eq!(status.context_window, Some(77_000));
         assert_eq!(status.max_completion_tokens, 3333);
         assert_eq!(view.context_window, Some(77_000));
-        assert_ne!(status.context_window, 40_000);
+        assert_ne!(status.context_window, Some(40_000));
     }
 
     #[tokio::test]
     async fn status_overlay_same_model_endpoint_change_clamps_thinking() {
-        let (handle, mut cmd_rx) = dummy_session_handle();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    SessionCommand::SetRoute { respond_to, .. } => {
-                        let _ = respond_to.send(Ok(()));
-                    }
-                    SessionCommand::SwitchModelWithRecovery {
-                        route_name,
-                        model_id,
-                        respond_to,
-                    } => {
-                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
-                            route_name,
-                            model_id,
-                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
-                        }));
-                    }
-                    _ => {}
-                }
-            }
-        });
+        let handle = session_accepting_route_changes();
         let mut current = windowed_route("gpt-5", 111_000, 2222);
         current.reasoning = true;
         current
@@ -2428,7 +2370,11 @@ id = "gpt-5"
                     FollowUpBehavior::Queue,
                     &mut output,
                 );
-                let line = if expected { "cache  —" } else { "cache  off" };
+                let line = if expected {
+                    "prompt cache  on"
+                } else {
+                    "prompt cache  off"
+                };
                 assert!(
                     output.systems.iter().any(|value| value == line),
                     "{:?}",
@@ -2982,17 +2928,16 @@ id = "gpt-5-mini"
 
     #[tokio::test]
     async fn status_overlay_cold_resume_header_uses_live_context_window() {
-        let (handle, _cmd_rx) = dummy_session_handle();
-        drop(_cmd_rx);
+        let (handle, mut cmd_rx) = dummy_session_handle();
         let (event_tx, events) = session_event_channel();
         drop(event_tx);
         let (permission, asks_rx) = InteractivePermission::pair();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_event_channel();
         drop(input_tx);
         let mut sampler = unused_sampler_config();
         sampler.context_window = 11_000;
         let memory = bare_route_memory();
-        {
+        let resumed_route = {
             let mut live = memory
                 .live
                 .lock()
@@ -3000,7 +2945,29 @@ id = "gpt-5-mini"
             live.model_id = "resumed-model".into();
             live.route_name = "remote".into();
             live.endpoint.context_window = 77_000;
-        }
+            live.endpoint.context_window_overridden = true;
+            live.clone()
+        };
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::ReadConfig { respond_to } = cmd {
+                    let _ = respond_to.send(shell::CommittedConfig {
+                        revision: 0,
+                        active_turn: None,
+                        route: resumed_route.clone(),
+                        routes: vec![resumed_route.clone()],
+                        effort: None,
+                        effort_auto: false,
+                        mode: shell::PermissionMode::Default,
+                        context_window: 77_000,
+                        context_window_known: true,
+                        max_output: resumed_route.endpoint.max_completion_tokens,
+                        compact_threshold: 85,
+                        unavailable_providers: Default::default(),
+                    });
+                }
+            }
+        });
         let mut view = ModelProbe::hosted();
         let code = run_session_loop_with_max_turns(
             handle,
@@ -3038,7 +3005,7 @@ id = "gpt-5-mini"
     }
 
     #[test]
-    fn pc_observe_overlay_formats_used_tokens_and_always_approve() {
+    fn pc_observe_overlay_formats_configuration_and_always_approve() {
         let overlay = status_overlay_from(
             "gpt-5",
             "high",
@@ -3047,9 +3014,6 @@ id = "gpt-5-mini"
             true,
             false,
             false,
-            Some(12_000),
-            256_000,
-            85,
             "sess-uuid",
             Path::new("/tmp/work"),
             None,
@@ -3057,26 +3021,18 @@ id = "gpt-5-mini"
             FollowUpBehavior::Queue,
             "main (fallback)",
             true,
-            shell::CacheUsageSnapshot {
-                last_input_tokens: Some(100),
-                last_cached_input_tokens: Some(25),
-                total_input_tokens: 400,
-                total_cached_input_tokens: 100,
-            },
         );
         assert_eq!(
             overlay.last().unwrap(),
-            &(
-                crate::ui::StatusKey::Cache,
-                "last 25/100 (25%) · total 100/400 (25%)".into()
-            )
+            &(crate::ui::StatusKey::PromptCache, "on".into())
         );
         assert_eq!(overlay[4].1, "always-approve");
         assert_eq!(overlay[5], (crate::ui::StatusKey::FollowUp, "queue".into()));
-        assert_eq!(overlay[6].1, "12K / 256K (compact 85%)");
-        assert_eq!(overlay[9].1, "not a url https://api.example.com/v1");
+        assert_eq!(overlay[6].1, "sess-uuid");
+        assert_eq!(overlay[7].1, "/tmp/work");
+        assert_eq!(overlay[8].1, "not a url https://api.example.com/v1");
         assert_eq!(
-            overlay[10],
+            overlay[9],
             (crate::ui::StatusKey::SmallModel, "main (fallback)".into())
         );
         let blob = overlay
@@ -3093,17 +3049,13 @@ id = "gpt-5-mini"
             false,
             false,
             false,
-            None,
-            256_000,
-            85,
             "sess-uuid",
             Path::new("/Users/me/work"),
             Some(Path::new("/Users/me")),
             "https://user:secret@api.example.com/v1",
             FollowUpBehavior::Steer,
             "ollama/qwen3:8b",
-            true,
-            Default::default(),
+            false,
         );
         assert_eq!(
             defaulted
@@ -3117,22 +3069,42 @@ id = "gpt-5-mini"
                 "max output",
                 "permission",
                 "follow-up",
-                "tokens",
                 "session",
                 "cwd",
                 "endpoint",
                 "small model",
-                "cache",
+                "prompt cache",
             ]
         );
         assert_eq!(defaulted[4].1, "default");
         assert_eq!(defaulted[5].1, "steer");
-        assert!(defaulted[6].1.contains('—'), "{}", defaulted[6].1);
-        assert_eq!(defaulted[8].1, "~/work");
-        assert_eq!(defaulted[9].1, "api.example.com");
         assert_eq!(
-            defaulted[10],
-            (crate::ui::StatusKey::SmallModel, "ollama/qwen3:8b".into())
+            defaulted
+                .iter()
+                .find(|(key, _)| *key == crate::ui::StatusKey::PromptCache)
+                .map(|(_, value)| value.as_str()),
+            Some("off")
+        );
+        assert_eq!(
+            defaulted
+                .iter()
+                .find(|(key, _)| *key == crate::ui::StatusKey::Cwd)
+                .map(|(_, value)| value.as_str()),
+            Some("~/work")
+        );
+        assert_eq!(
+            defaulted
+                .iter()
+                .find(|(key, _)| *key == crate::ui::StatusKey::Endpoint)
+                .map(|(_, value)| value.as_str()),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            defaulted
+                .iter()
+                .find(|(key, _)| *key == crate::ui::StatusKey::SmallModel)
+                .map(|(_, value)| value.as_str()),
+            Some("ollama/qwen3:8b")
         );
         let blob: String = defaulted
             .iter()
@@ -3144,57 +3116,46 @@ id = "gpt-5-mini"
 
     #[test]
     fn status_overlay_includes_thinking_input_and_max_output() {
-        let rows = status_overlay_from(
-            "openai/gpt-5.1",
-            "high",
-            "text, image",
-            8192,
-            false,
-            true,
-            false,
-            Some(12_000),
-            256_000,
-            85,
-            "sess",
-            Path::new("/tmp/work"),
-            None,
-            "https://user:secret@api.example.com/v1",
-            FollowUpBehavior::Queue,
-            "main (fallback)",
-            true,
-            Default::default(),
-        );
-        assert_eq!(
-            rows.iter()
-                .map(|(label, _)| label.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "model",
-                "thinking",
-                "input",
-                "max output",
-                "permission",
-                "follow-up",
-                "tokens",
-                "session",
-                "cwd",
-                "endpoint",
-                "small model",
-                "cache",
-            ]
-        );
-        assert_eq!(rows[0].1, "openai/gpt-5.1");
-        assert_eq!(rows[1].1, "high");
-        assert_eq!(rows[2].1, "text, image");
-        assert_eq!(rows[3].1, "8192");
-        assert_eq!(rows[4].1, "accept-edits");
-        assert_eq!(rows[9].1, "api.example.com");
-        assert_eq!(rows[10].1, "main (fallback)");
-        let blob: String = rows
-            .iter()
-            .flat_map(|(label, value)| [label.as_str(), value.as_str()])
-            .collect();
-        assert!(!blob.contains("secret"), "{blob}");
+        for cache_enabled in [true, false] {
+            let rows = status_overlay_from(
+                "openai/gpt-5.1",
+                "high",
+                "text, image",
+                8192,
+                false,
+                true,
+                false,
+                "sess",
+                Path::new("/tmp/work"),
+                None,
+                "https://user:secret@api.example.com/v1",
+                FollowUpBehavior::Queue,
+                "main (fallback)",
+                cache_enabled,
+            );
+            let lines = &rows;
+            let names: Vec<_> = lines.iter().map(|(key, _)| key.as_str()).collect();
+            assert!(!names.contains(&"tokens"));
+            assert!(names.contains(&"prompt cache"));
+            assert!(lines
+                .iter()
+                .all(|(_, value)| !value.contains("compact ") && !value.contains("Cache last")));
+            assert!(lines.iter().any(|(key, value)| {
+                key.as_str() == "prompt cache" && value == if cache_enabled { "on" } else { "off" }
+            }));
+            assert_eq!(rows[0].1, "openai/gpt-5.1");
+            assert_eq!(rows[1].1, "high");
+            assert_eq!(rows[2].1, "text, image");
+            assert_eq!(rows[3].1, "8192");
+            assert_eq!(rows[4].1, "accept-edits");
+            assert_eq!(rows[8].1, "api.example.com");
+            assert_eq!(rows[9].1, "main (fallback)");
+            let blob: String = rows
+                .iter()
+                .flat_map(|(label, value)| [label.as_str(), value.as_str()])
+                .collect();
+            assert!(!blob.contains("secret"), "{blob}");
+        }
 
         let text_only = status_overlay_from(
             "gpt-5",
@@ -3204,9 +3165,6 @@ id = "gpt-5-mini"
             false,
             false,
             true,
-            None,
-            256_000,
-            85,
             "sess",
             Path::new("/tmp"),
             None,
@@ -3214,14 +3172,13 @@ id = "gpt-5-mini"
             FollowUpBehavior::Steer,
             "ollama/qwen3:8b (unavailable)",
             true,
-            Default::default(),
         );
         assert_eq!(text_only[1].1, "auto (base: high)");
         assert_eq!(text_only[2].1, "text");
         assert_eq!(text_only[3].1, "4096");
         assert_eq!(text_only[4].1, "auto");
         assert_eq!(text_only[5].1, "steer");
-        assert_eq!(text_only[10].1, "ollama/qwen3:8b (unavailable)");
+        assert_eq!(text_only[9].1, "ollama/qwen3:8b (unavailable)");
     }
 
     #[test]
@@ -3468,7 +3425,10 @@ id = "gpt-5-mini"
         let mut skills_cache = handle.skills_status();
         let mut reload_rx = None;
         let mut delete_rx = None;
-        let mut pending_model_switch = None;
+        let mut route_receipt = None;
+        let mut route_input_queue = std::collections::VecDeque::new();
+        let mut replaying_route_inputs = false;
+        let mut route_input_replay_cancelled = false;
         let mut pending_line = None;
         let mut pending_rewind = None;
         let mut after_cancel = AfterCancel::None;
@@ -3489,7 +3449,10 @@ id = "gpt-5-mini"
             &mut skills_cache,
             &mut reload_rx,
             &mut delete_rx,
-            &mut pending_model_switch,
+            &mut route_receipt,
+            &mut route_input_queue,
+            &mut replaying_route_inputs,
+            &mut route_input_replay_cancelled,
             &mut pending_line,
             &mut pending_rewind,
             &mut after_cancel,
@@ -3553,7 +3516,10 @@ id = "gpt-5-mini"
         let mut skills_cache = Vec::new();
         let mut reload_rx = None;
         let mut delete_rx = None;
-        let mut pending_model_switch = None;
+        let mut route_receipt = None;
+        let mut route_input_queue = std::collections::VecDeque::new();
+        let mut replaying_route_inputs = false;
+        let mut route_input_replay_cancelled = false;
         let mut pending_line = None;
         let mut pending_rewind = None;
         let mut after_cancel = AfterCancel::None;
@@ -3574,7 +3540,10 @@ id = "gpt-5-mini"
             &mut skills_cache,
             &mut reload_rx,
             &mut delete_rx,
-            &mut pending_model_switch,
+            &mut route_receipt,
+            &mut route_input_queue,
+            &mut replaying_route_inputs,
+            &mut route_input_replay_cancelled,
             &mut pending_line,
             &mut pending_rewind,
             &mut after_cancel,
@@ -3595,7 +3564,7 @@ id = "gpt-5-mini"
         write_resume_jsonl(&resume);
         let wiring = empty_config_wiring(dir.path());
         let (permission, asks_rx) = InteractivePermission::pair();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_event_channel();
         input_tx.send(InputEvent::Line("/clear".into())).unwrap();
         let ui = tokio::spawn(run_session_ui_with_input(
             dir.path().to_path_buf(),
@@ -3692,7 +3661,7 @@ id = "gpt-5-mini"
             fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
                 self.inner.set_header(branch, cwd);
             }
-            fn set_context_window(&mut self, window: u64) {
+            fn set_context_window(&mut self, window: Option<u64>) {
                 self.inner.set_context_window(window);
             }
             fn replace_items(&mut self, items: &[ConversationItem]) {
@@ -3838,7 +3807,7 @@ id = "gpt-5-mini"
             let replaces = Arc::new(AtomicUsize::new(0));
             let replaced = Arc::new(Notify::new());
             let view_modes = Arc::new(Mutex::new(Vec::new()));
-            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            let (input_tx, input_rx) = input_event_channel();
             let mut view = ReplaceTrackView {
                 inner: NullView::default(),
                 replace_pending: false,
@@ -4257,34 +4226,6 @@ models = [{ id = "main-model" }, { id = "shared" }]
     }
 }
 
-#[cfg(test)]
-#[test]
-fn pc_observe_overlay() {
-    use overlay_build::format_cache_usage;
-    use shell::CacheUsageSnapshot;
-    let mut stats = CacheUsageSnapshot::default();
-    assert_eq!(format_cache_usage(false, stats), "off");
-    assert_eq!(format_cache_usage(true, stats), "—");
-    stats.total_input_tokens = 400;
-    stats.total_cached_input_tokens = 100;
-    assert_eq!(
-        format_cache_usage(true, stats),
-        "last — · total 100/400 (25%)"
-    );
-    stats.last_input_tokens = Some(100);
-    stats.last_cached_input_tokens = Some(25);
-    assert_eq!(
-        format_cache_usage(true, stats),
-        "last 25/100 (25%) · total 100/400 (25%)"
-    );
-    stats.last_cached_input_tokens = None;
-    assert!(format_cache_usage(true, stats).starts_with("last —/100 (—)"));
-    stats.last_cached_input_tokens = Some(0);
-    assert!(format_cache_usage(true, stats).starts_with("last 0/100 (0%)"));
-    stats.last_input_tokens = Some(0);
-    assert!(format_cache_usage(true, stats).starts_with("last 0/0 (—)"));
-}
-
 #[cfg(all(test, unix))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "mutates process-wide header command cache; run in dedicated process"]
@@ -4421,7 +4362,11 @@ models = [{ id = "a-model" }]
         deferred_worktrees: None,
         worktree_rx: None,
         delete_rx: None,
-        pending_model_switch: None,
+        route_receipt: None,
+        route_input_queue: std::collections::VecDeque::new(),
+        route_request_sequence: 0,
+        replaying_route_inputs: false,
+        route_input_replay_cancelled: false,
         pending_delete: false,
         pending_rewind: None,
         after_cancel: runtime::AfterCancel::None,
@@ -4440,7 +4385,10 @@ models = [{ id = "a-model" }]
             used_tokens: None,
             cache_usage: Default::default(),
             prompt_cache_enabled: true,
-            context_window: sampler.context_window,
+            context_window: sampler
+                .context_window_overridden
+                .then_some(sampler.context_window)
+                .filter(|&w| w > 0),
             auto_compact_threshold_percent: 85,
             base_url: sampler.base_url.clone(),
             small_model: shell::SmallModelRoute::Unconfigured,

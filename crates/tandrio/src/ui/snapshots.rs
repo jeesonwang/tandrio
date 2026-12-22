@@ -194,7 +194,6 @@ pub(crate) enum UiOperation {
     Loading,
     Clearing,
     Forking,
-    SwitchingModel { target: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

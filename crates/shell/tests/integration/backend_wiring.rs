@@ -3019,7 +3019,7 @@ async fn workspace_scope_native_legacy_writable_roots_are_not_read_roots() {
     );
     assert_eq!(
         inherited.authorized_workspace.as_ref().unwrap().roots(),
-        &[cwd.clone()],
+        std::slice::from_ref(&cwd),
         "write permission alone must not prove an additional declared read root"
     );
     let bridge = handle.tool_bridge().unwrap();

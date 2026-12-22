@@ -24,6 +24,7 @@ async fn mailbox_barrier(tx: &mpsc::UnboundedSender<SamplerCommand>) {
     tx.send(SamplerCommand::UpdateEndpoint {
         update,
         scope: None,
+        route_name: None,
         endpoint: Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(
             &configuration(),
         )))),
@@ -38,16 +39,20 @@ async fn early_cache_switch_preserves_named_startup_discovery() {
     config.model_discovery = false;
     config.provider_scope.provider_id = "named".into();
     let endpoint = Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&config))));
+    let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
     let (tx, rx) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(8);
-    let (windows, published) = watch::channel((0, 0));
+    let (windows, published) =
+        watch::channel(ModelWindows::new(None, config.max_completion_tokens));
     let actor = tokio::spawn(run(
         rx,
         tx.clone(),
         crate::delivery::SamplingSink::new(events),
-        Arc::new(Mutex::new(SamplerRuntimeConfig::default())),
+        runtime.clone(),
         windows,
         crate::client::sampling_client(),
+        config.clone(),
+        Some("named".into()),
         None,
     ));
     let (ack, received) = oneshot::channel();
@@ -59,21 +64,65 @@ async fn early_cache_switch_preserves_named_startup_discovery() {
     .unwrap_or_else(|_| panic!("actor open"));
     received.await.unwrap().unwrap();
     assert!(!lock_endpoint(&endpoint).prompt_cache.enabled);
-    for window in [50_000, 60_000] {
-        config.context_window = window;
-        tx.send(SamplerCommand::DiscoveryFinished {
-            generation: config.generation,
-            backend: config.api_backend,
-            provider_id: config.provider_scope.provider_id.clone(),
-            model: config.model.clone(),
-            discovered: config.clone(),
-            discovered_windows: (None, None),
-            permit: None,
+    let source = lock_runtime(&runtime)
+        .active_source
+        .expect("active source initialized");
+    let make_batch = |window| {
+        let mut cards = std::collections::BTreeMap::new();
+        cards.insert(
+            config.model.clone(),
+            crate::WindowCard {
+                catalog: Some(window),
+                ..Default::default()
+            },
+        );
+        Arc::new(crate::models::DiscoveryBatch {
+            cards,
+            active: crate::models::ModelCapabilities {
+                context_window: Some(window),
+                ..Default::default()
+            },
         })
-        .unwrap_or_else(|_| panic!("actor open"));
-    }
+    };
+    // Stale generation-0 discovery must be dropped after PromptCacheSwitch bumped generation to 1.
+    tx.send(SamplerCommand::DiscoveryFinished {
+        key: ProbeKey {
+            source,
+            generation: 0,
+            model: config.model.clone(),
+            auth: None,
+        },
+        backend: config.api_backend,
+        provider_id: config.provider_scope.provider_id.clone(),
+        discovered: config.clone(),
+        batch: Some((make_batch(50_000), tokio::time::Instant::now())),
+        discovered_windows: (Some(50_000), None),
+        permit: None,
+    })
+    .unwrap_or_else(|_| panic!("actor open"));
     mailbox_barrier(&tx).await;
-    assert_eq!(published.borrow().0, 60_000);
+    assert_eq!(published.borrow().known(), None);
+    // Current generation-1 discovery applies while prompt_cache remains disabled.
+    let mut current_cfg = config.clone();
+    current_cfg.generation = 1;
+    tx.send(SamplerCommand::DiscoveryFinished {
+        key: ProbeKey {
+            source,
+            generation: 1,
+            model: config.model.clone(),
+            auth: None,
+        },
+        backend: current_cfg.api_backend,
+        provider_id: current_cfg.provider_scope.provider_id.clone(),
+        discovered: current_cfg,
+        batch: Some((make_batch(60_000), tokio::time::Instant::now())),
+        discovered_windows: (Some(60_000), None),
+        permit: None,
+    })
+    .unwrap_or_else(|_| panic!("actor open"));
+    mailbox_barrier(&tx).await;
+    assert_eq!(published.borrow().known(), Some(60_000));
+    assert!(!lock_endpoint(&endpoint).prompt_cache.enabled);
     tx.send(SamplerCommand::Stop)
         .unwrap_or_else(|_| panic!("actor open"));
     actor.await.unwrap();
@@ -81,13 +130,32 @@ async fn early_cache_switch_preserves_named_startup_discovery() {
 
 #[tokio::test]
 async fn native_request_actual_pending_owner_survives_submitter_and_releases_on_cancel_or_stop() {
+    use tokio::io::AsyncReadExt;
+
     for cancel in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let _ = entered_tx.send(());
+            let _ = hold_rx.await;
+            drop(socket);
+        });
+
         let budget = ContentBudget::new(256, 1024 * 1024);
         let (tx, rx) = mpsc::unbounded_channel();
-        let (events, _) = broadcast::channel(16);
+        let (events, mut event_rx) = broadcast::channel(16);
         let sink = crate::delivery::SamplingSink::new(events);
         let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
-        let (windows, _) = watch::channel((256000, 8192));
+        let (windows, _) = watch::channel(ModelWindows::new(None, 8192));
+        let mut initial = super::tests::scoped(&base, 0, 256000);
+        initial.auth_scheme = protocol::AuthScheme::None;
+        initial.model_discovery = false;
+        let scope = initial.provider_scope.clone();
         let actor = tokio::spawn(run(
             rx,
             tx.clone(),
@@ -95,9 +163,11 @@ async fn native_request_actual_pending_owner_survives_submitter_and_releases_on_
             runtime,
             windows,
             crate::client::sampling_client(),
+            initial,
+            None,
             None,
         ));
-        let request = payload(&budget, configuration().provider_scope);
+        let request = payload(&budget, scope);
         let estimate = crate::estimate_request_token_budget(&request);
         let submitted = tokio::spawn({
             let tx = tx.clone();
@@ -107,12 +177,16 @@ async fn native_request_actual_pending_owner_survives_submitter_and_releases_on_
                     request,
                     token_estimate: estimate,
                     permit: None,
+                    attempt: None,
                 })
                 .unwrap_or_else(|_| panic!("actor open"));
             }
         });
         submitted.await.unwrap();
-        mailbox_barrier(&tx).await;
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             budget.snapshot().bytes >= "actual request body".len() * 128,
             "pending actual DTO remains paid after submitter completes"
@@ -122,14 +196,37 @@ async fn native_request_actual_pending_owner_survives_submitter_and_releases_on_
                 request_id: "pending".into(),
             })
             .unwrap_or_else(|_| panic!("actor open"));
-            mailbox_barrier(&tx).await;
-            assert_eq!(budget.snapshot().bytes, 0);
+            let event = tokio::time::timeout(Duration::from_secs(3), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                event,
+                SamplingEvent::Error {
+                    request_id,
+                    error: SamplingError::Cancelled,
+                } if request_id == "pending"
+            ));
+            let released = tokio::time::timeout(Duration::from_secs(3), async {
+                while budget.snapshot().bytes != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(released.is_ok(), "cancelled request must release budget");
         }
         tx.send(SamplerCommand::Stop)
             .unwrap_or_else(|_| panic!("actor open"));
         actor.await.unwrap();
-        assert_eq!(budget.snapshot().bytes, 0);
-        assert_eq!(budget.snapshot().items, 0);
+        let released = tokio::time::timeout(Duration::from_secs(3), async {
+            while budget.snapshot().bytes != 0 || budget.snapshot().items != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "stopped actor must release budget");
+        let _ = hold_tx.send(());
+        let _ = server.await;
     }
 }
 
@@ -161,7 +258,7 @@ async fn native_request_actual_blocking_owner_survives_cancel_and_caller_future_
             cancel.cancel();
             assert!(matches!(
                 task.await.unwrap(),
-                Err(AttemptOutcome::Cancelled)
+                Err(outcome) if matches!(*outcome, AttemptOutcome::Cancelled)
             ));
         }
         assert!(
@@ -248,28 +345,34 @@ async fn native_request_actual_guarded_ready_queue_keeps_same_allocation() {
     let ptr = request.items.as_ptr();
     let estimate = crate::estimate_request_token_budget(&request);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let (events, _) = broadcast::channel(16);
-    let sink = crate::delivery::SamplingSink::new(events);
-    spawn_guarded_resolution(
-        access,
-        permit.snapshot.clone(),
-        0,
-        &crate::client::sampling_client(),
-        "guarded".into(),
+    let attempt = crate::AttemptWindow {
+        generation: 0,
+        scope: config.provider_scope.clone(),
+        value: None,
+        max_output: config.max_completion_tokens,
+        auth: Some(permit.auth_generation()),
+        source: crate::windows::SourceId(0),
+    };
+    tx.send(SamplerCommand::GuardedReady {
+        cache_limit: Default::default(),
+        attempt,
+        request_id: "guarded".into(),
         request,
-        estimate,
-        &mut HashMap::new(),
-        &mut PendingCancels::new(MAX_PENDING_CANCELS),
-        &tx,
-        &sink,
-    );
+        token_estimate: estimate,
+        config,
+        batch: None,
+        discovered_windows: (None, None),
+        permit: permit.snapshot.clone(),
+        endpoint_generation: 0,
+    })
+    .unwrap();
     let command = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(budget.snapshot().bytes >= "actual request body".len() * 128);
     let SamplerCommand::GuardedReady { request, .. } = command else {
-        panic!("guarded resolution must carry actual request");
+        panic!("guarded ready must carry actual request");
     };
     assert_eq!(request.items.as_ptr(), ptr);
     assert!(
@@ -292,7 +395,7 @@ async fn native_request_actual_guarded_resolution_await_keeps_owner_until_cancel
         let n = socket.read(&mut bytes).await.unwrap();
         assert!(std::str::from_utf8(&bytes[..n])
             .unwrap()
-            .starts_with("GET /models"));
+            .starts_with("POST /chat/completions"));
         let _ = entered_tx.send(());
         let _ = release_rx.await;
         drop(socket);
@@ -300,7 +403,7 @@ async fn native_request_actual_guarded_resolution_await_keeps_owner_until_cancel
     let mut config = configuration();
     config.base_url = base;
     config.auth_scheme = protocol::AuthScheme::None;
-    config.model_discovery = true;
+    config.model_discovery = false;
     config.context_window_overridden = false;
     config.max_completion_tokens_overridden = false;
     let source = Arc::new(Source {
@@ -310,16 +413,24 @@ async fn native_request_actual_guarded_resolution_await_keeps_owner_until_cancel
     let access = Arc::new(GuardedAccess::new(source, config.provider_scope.clone()));
     let permit = access.begin(&config.provider_scope).unwrap();
     let budget = ContentBudget::new(256, 1024 * 1024);
-    let request = payload(&budget, config.provider_scope);
+    let request = payload(&budget, config.provider_scope.clone());
     let estimate = crate::estimate_request_token_budget(&request);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(16);
     let sink = crate::delivery::SamplingSink::new(events);
     let mut tokens = HashMap::new();
-    spawn_guarded_resolution(
-        access,
-        permit.snapshot.clone(),
-        0,
+    let attempt = crate::AttemptWindow {
+        generation: 0,
+        scope: config.provider_scope.clone(),
+        value: None,
+        max_output: config.max_completion_tokens,
+        auth: Some(permit.auth_generation()),
+        source: crate::windows::SourceId(0),
+    };
+    spawn_request(
+        &config,
+        &attempt,
+        Default::default(),
         &crate::client::sampling_client(),
         "resolve".into(),
         request,
@@ -335,7 +446,7 @@ async fn native_request_actual_guarded_resolution_await_keeps_owner_until_cancel
         .unwrap();
     assert!(
         budget.snapshot().bytes >= "actual request body".len() * 128,
-        "real resolver owns actual request across HTTP await"
+        "real request task owns actual request across HTTP await"
     );
     tokens["resolve"].cancel();
     let finished = tokio::time::timeout(Duration::from_secs(3), rx.recv())

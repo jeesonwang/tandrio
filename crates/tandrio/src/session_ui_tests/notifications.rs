@@ -264,7 +264,7 @@ async fn assert_loop_notices(
     );
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.hosted = hosted;
     let systems = view.systems.clone();

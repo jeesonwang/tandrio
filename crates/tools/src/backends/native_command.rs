@@ -188,7 +188,8 @@ impl CommandBackend for NativeCommandBackend {
                 return Err(BackendError::conflict("approved shell environment changed"));
             }
         }
-        self.spawn_local(spec, cancel, || Ok(()))
+        self.spawn_local(spec, cancel, || Ok::<(), Box<BackendError>>(()))
+            .map_err(BackendError::from)
     }
 }
 
@@ -904,14 +905,14 @@ mod release_tests {
                 let runtime = runtime.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    runtime.block_on(handle.release())
+                    runtime.block_on(handle.release()).is_err()
                 })
             })
             .collect();
         barrier.wait();
         for thread in threads {
             assert!(
-                thread.join().unwrap().is_err(),
+                thread.join().unwrap(),
                 "concurrent failed release remains unconfirmed"
             );
         }

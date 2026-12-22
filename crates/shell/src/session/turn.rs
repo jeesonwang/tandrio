@@ -27,6 +27,7 @@ use tools::{
 
 use super::compact::{format_unconfirmed, CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
+use super::context::{ContextState, Projection};
 use super::mentions::{
     attach_for_turn, emit_attach_skip_notices, request_reads, AttachResult, MentionInput,
 };
@@ -227,7 +228,7 @@ enum HardCompactAction {
 }
 
 struct HardCompactWindow {
-    window: u64,
+    window: Option<u64>,
     has_compaction_continuation: bool,
 }
 
@@ -259,26 +260,29 @@ async fn try_hard_compact(
             before_tokens,
             after_tokens,
             request_tokens,
+            bound_window,
             ..
         }) => {
             turn.record_success(before_tokens, after_tokens);
-            if request_tokens > window {
-                ctx.compact.suppress_sticky();
+            if bound_window.is_some_and(|w| request_tokens > w) {
+                ctx.compact.suppress_sticky_for(bound_window);
             }
             HardCompactAction::Continue
         }
         Ok(CompactOutcome::NothingToCompact) => {
             if has_compaction_continuation {
-                ctx.compact.suppress_sticky();
+                ctx.compact.suppress_sticky_for(window);
             }
             HardCompactAction::FallThrough
         }
-        Ok(CompactOutcome::Failed { kind, .. }) => {
+        Ok(CompactOutcome::Failed {
+            kind, bound_window, ..
+        }) => {
             if let Some(outcome) = budget_turn_outcome(&ctx.events) {
                 return HardCompactAction::Return(outcome);
             }
             match kind {
-                CompactFailKind::Size => ctx.compact.suppress_sticky(),
+                CompactFailKind::Size => ctx.compact.suppress_sticky_for(bound_window),
                 CompactFailKind::Transient => ctx.compact.suppress_turn(),
             }
             HardCompactAction::FallThrough
@@ -369,7 +373,12 @@ async fn prepare_turn(
                 prompt_id: prompt_id.to_string(),
                 step: TurnPreparation::RefreshCatalog,
             });
-            if let Err(error) = ctx.extensions.run_refresh(cancel, &ctx.bridge).await {
+            let before_mcp_generation = ctx.bridge.snapshot().generation;
+            let refresh_res = ctx.extensions.run_refresh(cancel, &ctx.bridge).await;
+            if ctx.bridge.snapshot().generation != before_mcp_generation {
+                ctx.context_state.invalidate();
+            }
+            if let Err(error) = refresh_res {
                 return if error == "cancelled" {
                     PrepareOutcome::Cancelled
                 } else {
@@ -919,6 +928,22 @@ fn budget_filtered_request(
     Ok((estimate_request_token_budget(req), omitted))
 }
 
+// The attachment blocks and target prompt are fixed for one turn. Only requests
+// that actually reinsert them can reuse usage from an attached sample.
+fn turn_usage_matches(
+    state: &ContextState,
+    projection: &Projection,
+    attachment_anchor: Option<&Projection>,
+    has_attachments: bool,
+) -> bool {
+    match attachment_anchor {
+        Some(anchor) => {
+            has_attachments && anchor == projection && state.revision() == projection.revision
+        }
+        None => state.matches(projection),
+    }
+}
+
 fn request_has_compaction_continuation(items: &[ConversationItem]) -> bool {
     items.iter().any(|item| {
         matches!(
@@ -946,36 +971,28 @@ pub(crate) struct TurnExecution {
     spawn_models: SpawnModels,
     tools: tools::ToolSnapshot,
     extension_context: String,
+    extension_spans: Vec<agent::PromptSpan>,
 }
 
 impl TurnExecution {
     fn request_tools(&self, ctx: &TurnCtx) -> Vec<protocol::ToolSpec> {
-        let Some(surface) = &ctx.inherited_fork_surface else {
-            return self.tools.definitions();
-        };
-        let mut specs = surface.tool_specs.clone();
-        if ctx.bridge.agent_control().is_some() && self.tools.contains("spawn_agent") {
-            if let Some(spawn) = specs.iter_mut().find(|spec| spec.name == "spawn_agent") {
-                tools::SpawnAgentTool::set_model_grades(
-                    &mut spawn.parameters,
-                    self.spawn_models.has_grades(),
-                );
-                spawn.description = tools::SpawnAgentTool::DESCRIPTION.to_string();
-            }
-        }
-        // Refresh the inherited wait declaration while preserving its timeout bounds and tool order.
-        if let Some(wait) = specs.iter_mut().find(|spec| spec.name == "wait_agent") {
-            if let Some(properties) = wait
-                .parameters
-                .get_mut("properties")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                properties.retain(|name, _| name == "timeout_ms");
-            }
-            wait.description = tools::WaitAgentTool::DESCRIPTION.to_string();
-        }
-        specs
+        super::context::request_tools(
+            ctx.inherited_fork_surface
+                .as_ref()
+                .map(|surface| surface.tool_specs.as_slice()),
+            &self.tools,
+            ctx.bridge.agent_control().is_some(),
+            self.spawn_models.has_grades(),
+        )
     }
+}
+
+fn is_root_primary_session(ctx: &TurnCtx) -> bool {
+    ctx.caller_taint.as_ref().is_some_and(|t| t.is_root())
+        && ctx
+            .event_correlation
+            .as_ref()
+            .is_some_and(|c| c.parent_session_id.is_none())
 }
 
 pub(super) fn active_turn_id(ctx: &TurnCtx) -> Option<String> {
@@ -1008,6 +1025,8 @@ fn capture_fork_request_surface(
     req: &protocol::RequestBuilder,
     binding: &super::prompt_cache::SampleBinding<'_>,
     effective_thinking_level: Option<ThinkingLevel>,
+    extension_context: &str,
+    extension_spans: &[agent::PromptSpan],
 ) -> Arc<crate::subagents::ForkRequestSurface> {
     let effective_system_prompt = req
         .items
@@ -1023,6 +1042,18 @@ fn capture_fork_request_surface(
         }
         _ => None,
     });
+    let system_spans = req
+        .items
+        .first()
+        .and_then(|item| match item {
+            ConversationItem::System(system) => Some(ctx.context_state.request_system_spans(
+                &system.content,
+                extension_context,
+                extension_spans,
+            )),
+            _ => None,
+        })
+        .unwrap_or_default();
     let base_route = ctx
         .live_route
         .as_ref()
@@ -1074,6 +1105,7 @@ fn capture_fork_request_surface(
     effective_route.thinking_level = effective_thinking_level;
     Arc::new(crate::subagents::ForkRequestSurface {
         effective_system_prompt,
+        system_spans,
         tool_specs: req.tools.clone(),
         inherited_environment_context,
         effective_route,
@@ -1416,6 +1448,11 @@ async fn process_conversation_turn_inner(
         AttachResult::default()
     };
 
+    let append_attachments = |req: &mut protocol::RequestBuilder| match prompt_index {
+        Some(index) => req.append_user_attachments(index, &attached.blocks),
+        None => Ok(None),
+    };
+    let mut attachment_anchor = None;
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut loop_turn_count = 1u32;
     let mut paused_turn_continuations = 0u32;
@@ -1461,12 +1498,26 @@ async fn process_conversation_turn_inner(
             }
         }
 
+        use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
+        let binding = tokio::select! {
+            _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+            res = SampleBinding::select(&ctx, sampling.as_ref()) => match res {
+                Ok(binding) => binding,
+                Err(error) => return TurnOutcome::Error { message: error.to_string() },
+            }
+        };
         let tools = exec.request_tools(&ctx);
+        let sample_revision = ctx.context_state.revision();
+        let sample_projection = Projection {
+            scope: binding.scope().clone(),
+            images: ctx.accepts_images,
+            revision: sample_revision,
+        };
         let chat_request = match ctx
             .chat
             .build_request_with_extension_context_budget(
                 tools,
-                ctx.provider_scope.clone(),
+                binding.scope().clone(),
                 exec.extension_context.clone(),
                 ctx.events.budget(),
             )
@@ -1480,14 +1531,9 @@ async fn process_conversation_turn_inner(
             Ok(req) => req,
             Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
         };
-        let attachment_row = match prompt_index {
-            Some(index) => match req.append_user_attachments(index, &attached.blocks) {
-                Ok(row) => row,
-                Err(_) => {
-                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
-                }
-            },
-            None => None,
+        let attachment_row = match append_attachments(&mut req) {
+            Ok(row) => row,
+            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
         };
         let observed_search_results: Vec<&protocol::ToolResultItem> = chat_request
             .observed_tool_search_rows
@@ -1508,24 +1554,38 @@ async fn process_conversation_turn_inner(
                     return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
                 }
             };
-        let estimated_input_tokens = super::compact::compact_decision_tokens(
-            ctx.accepts_images,
-            chat_request
-                .ledger
-                .effective_input_tokens(token_estimate.input_tokens()),
-            token_estimate,
+        #[cfg(test)]
+        {
+            let (estimate, breakdown) = super::context::breakdown::collect(&req, &[], &exec.tools);
+            assert_eq!(estimate, token_estimate);
+            super::context::breakdown::check_totals(&breakdown, estimate);
+        }
+        let valid = turn_usage_matches(
+            &ctx.context_state,
+            &sample_projection,
+            attachment_anchor.as_ref(),
+            attachment_row.is_some(),
         );
+        let estimated_input_tokens = super::context::occupancy(
+            &chat_request.ledger,
+            valid,
+            ctx.accepts_images,
+            token_estimate,
+        )
+        .decision;
         let has_compaction_continuation = request_has_compaction_continuation(&req.items);
-        let window = ctx.sampler.context_window();
-        let suppressed = ctx.compact.load();
+        let window = binding.window();
+        let suppressed = ctx.compact.load_for(window);
         let auto = turn.allow(CompactTrigger::Auto, suppressed, estimated_input_tokens)
-            && super::compact::should_auto_compact(
-                estimated_input_tokens,
-                window,
-                ctx.sampler.auto_compact_threshold_percent(),
-            );
+            && window.is_some_and(|w| {
+                super::compact::should_auto_compact(
+                    estimated_input_tokens,
+                    w,
+                    ctx.sampler.auto_compact_threshold_percent(),
+                )
+            });
         let hard = turn.allow(CompactTrigger::Hard, suppressed, estimated_input_tokens)
-            && estimated_input_tokens > window;
+            && window.is_some_and(|w| estimated_input_tokens > w);
         if auto || hard {
             if cancel.is_cancelled() {
                 return TurnOutcome::Cancelled;
@@ -1545,26 +1605,29 @@ async fn process_conversation_turn_inner(
                     before_tokens,
                     after_tokens,
                     request_tokens,
+                    bound_window,
                     ..
                 }) => {
                     turn.record_success(before_tokens, after_tokens);
-                    if request_tokens > window {
-                        ctx.compact.suppress_sticky();
+                    if bound_window.is_some_and(|w| request_tokens > w) {
+                        ctx.compact.suppress_sticky_for(bound_window);
                     }
                     last_paused_text = None;
                     continue;
                 }
                 Ok(CompactOutcome::NothingToCompact) => {
                     if hard && has_compaction_continuation {
-                        ctx.compact.suppress_sticky();
+                        ctx.compact.suppress_sticky_for(window);
                     }
                 }
-                Ok(CompactOutcome::Failed { kind, .. }) => {
+                Ok(CompactOutcome::Failed {
+                    kind, bound_window, ..
+                }) => {
                     if let Some(outcome) = budget_turn_outcome(&ctx.events) {
                         return outcome;
                     }
                     match kind {
-                        CompactFailKind::Size => ctx.compact.suppress_sticky(),
+                        CompactFailKind::Size => ctx.compact.suppress_sticky_for(bound_window),
                         CompactFailKind::Transient => ctx.compact.suppress_turn(),
                     }
                 }
@@ -1609,14 +1672,6 @@ async fn process_conversation_turn_inner(
             return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
         stamp_parallel_tool_calls(&mut req, &ctx);
-        use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
-        let binding = tokio::select! {
-            _ = cancel.cancelled() => return TurnOutcome::Cancelled,
-            res = SampleBinding::select(&ctx, sampling.as_ref()) => match res {
-                Ok(binding) => binding,
-                Err(error) => return TurnOutcome::Error { message: error.to_string() },
-            }
-        };
         if req.set_route(binding.scope()).is_err() {
             return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
@@ -1627,8 +1682,14 @@ async fn process_conversation_turn_inner(
             };
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
-        let step_surface =
-            capture_fork_request_surface(&ctx, &req, &binding, effective_thinking_level);
+        let step_surface = capture_fork_request_surface(
+            &ctx,
+            &req,
+            &binding,
+            effective_thinking_level,
+            &exec.extension_context,
+            &exec.extension_spans,
+        );
         let step_role_catalog = Arc::new(
             ctx.role_catalog
                 .read()
@@ -1728,7 +1789,7 @@ async fn process_conversation_turn_inner(
                 if error.is_context_overflow_hint()
                     && turn.allow(
                         CompactTrigger::Hard,
-                        ctx.compact.load(),
+                        ctx.compact.load_for(window),
                         estimated_input_tokens,
                     )
                 {
@@ -1817,8 +1878,8 @@ async fn process_conversation_turn_inner(
             && (paused_turn_continuations >= MAX_PAUSED_TURN_CONTINUATIONS
                 || total_paused_turn_continuations >= MAX_TOTAL_PAUSED_TURN_CONTINUATIONS);
         if !pause_turn_capped {
-            if let Some(input) = reported_overflow_input(&response, window) {
-                if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
+            if let Some(input) = window.and_then(|w| reported_overflow_input(&response, w)) {
+                if turn.allow(CompactTrigger::Hard, ctx.compact.load_for(window), input) {
                     if let Some(d) = stream_dispatcher.take() {
                         d.abort_discard().await;
                     }
@@ -1903,6 +1964,16 @@ async fn process_conversation_turn_inner(
             }
         }
         let parent_history_len = sample_anchor.item_count as usize;
+        let complete = stop_reason != Some(StopReason::ProviderRefusal)
+            && response
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.completeness == protocol::UsageCompleteness::Complete);
+        if attachment_row.is_some() {
+            // A concurrent history snapshot must not pair the new ledger with
+            // the previous shared anchor while we await the commit.
+            ctx.context_state.confirm(sample_projection.clone(), false);
+        }
         let committed_batch = match persist_sample_response(
             &ctx,
             sample_anchor,
@@ -1914,7 +1985,15 @@ async fn process_conversation_turn_inner(
         )
         .await
         {
-            Ok(batch) => batch,
+            Ok(batch) => {
+                attachment_anchor = if attachment_row.is_some() {
+                    complete.then_some(sample_projection)
+                } else {
+                    ctx.context_state.confirm(sample_projection, complete);
+                    None
+                };
+                batch
+            }
             Err(error) => {
                 if let Some(d) = stream_dispatcher.take() {
                     d.abort_discard().await;
@@ -1956,11 +2035,12 @@ async fn process_conversation_turn_inner(
                 }
             };
             if stop_reason != Some(StopReason::PauseTurn) {
+                let post_revision = ctx.context_state.revision();
                 let chat_request = match ctx
                     .chat
                     .build_request_with_extension_context_budget(
                         exec.request_tools(&ctx),
-                        ctx.provider_scope.clone(),
+                        binding.scope().clone(),
                         exec.extension_context.clone(),
                         ctx.events.budget(),
                     )
@@ -1975,14 +2055,12 @@ async fn process_conversation_turn_inner(
                         return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
                     }
                 };
-                if let Some(index) = prompt_index {
-                    if req
-                        .append_user_attachments(index, &attached.blocks)
-                        .is_err()
-                    {
-                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+                let post_attachment_row = match append_attachments(&mut req) {
+                    Ok(row) => row,
+                    Err(_) => {
+                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
                     }
-                }
+                };
                 let (token_estimate, _images_omitted) =
                     match budget_filtered_request(&mut req, ctx.accepts_images) {
                         Ok(estimate) => estimate,
@@ -1993,21 +2071,40 @@ async fn process_conversation_turn_inner(
                             )
                         }
                     };
-                let ledger_effective = chat_request
-                    .ledger
-                    .effective_input_tokens(token_estimate.input_tokens());
-                let occupancy = super::compact::compact_decision_tokens(
+                let post_projection = Projection {
+                    scope: binding.scope().clone(),
+                    images: ctx.accepts_images,
+                    revision: post_revision,
+                };
+                let valid = turn_usage_matches(
+                    &ctx.context_state,
+                    &post_projection,
+                    attachment_anchor.as_ref(),
+                    post_attachment_row.is_some(),
+                );
+                let occ = super::context::occupancy(
+                    &chat_request.ledger,
+                    valid,
                     ctx.accepts_images,
-                    ledger_effective,
                     token_estimate,
                 );
+                let ledger_effective = occ.used;
+                let occupancy = occ.decision;
                 let has_compaction_continuation = request_has_compaction_continuation(&req.items);
-                let over_window = if ctx.accepts_images {
-                    ledger_effective > window
-                } else {
-                    occupancy > window
-                };
-                if over_window && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy) {
+                let over_window = window.is_some_and(|w| {
+                    if ctx.accepts_images {
+                        ledger_effective > w
+                    } else {
+                        occupancy > w
+                    }
+                });
+                if over_window
+                    && turn.allow(
+                        CompactTrigger::Hard,
+                        ctx.compact.load_for(window),
+                        occupancy,
+                    )
+                {
                     if cancel.is_cancelled() {
                         return TurnOutcome::Cancelled;
                     }
@@ -2046,6 +2143,16 @@ async fn process_conversation_turn_inner(
                     }
                 }
             }
+            let capped_without_answer =
+                pause_turn_capped && !has_visible_answer && last_paused_text.is_none();
+            if stop_reason != Some(StopReason::ProviderRefusal)
+                && !capped_without_answer
+                && !is_commentary_only
+                && !cancel.is_cancelled()
+                && is_root_primary_session(&ctx)
+            {
+                ctx.sampler.note_primary_success(binding.attempt());
+            }
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
                 if pause_turn_capped {
                     emit_pause_turn_cap_notice(&ctx);
@@ -2078,6 +2185,13 @@ async fn process_conversation_turn_inner(
                 }
                 Err(outcome) => return outcome,
             }
+        }
+
+        if stop_reason != Some(StopReason::ProviderRefusal)
+            && !cancel.is_cancelled()
+            && is_root_primary_session(&ctx)
+        {
+            ctx.sampler.note_primary_success(binding.attempt());
         }
 
         last_paused_text = None;
@@ -3054,8 +3168,12 @@ pub(crate) fn spawn_turn_supervisor(
             return TurnOutcome::Cancelled;
         }
         let spawn_models = SpawnModels::for_session(&ctx);
+        let spawn_before = ctx.bridge.tool_definitions();
         ctx.bridge.refresh_spawn_grades(spawn_models.has_grades());
         let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
+        if spawn_before != snapshot.tools.definitions() {
+            ctx.context_state.invalidate();
+        }
         let extension_context = if ctx.inherited_fork_surface.is_some() {
             String::new()
         } else {
@@ -3065,6 +3183,11 @@ pub(crate) fn spawn_turn_supervisor(
             spawn_models,
             tools: snapshot.tools,
             extension_context,
+            extension_spans: if ctx.inherited_fork_surface.is_some() {
+                Vec::new()
+            } else {
+                snapshot.spans
+            },
         };
         let sampling = match admitted_sampling
             .map(Ok)
@@ -4073,6 +4196,112 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn attachment_usage_requires_the_same_visible_projection() {
+        let state = super::ContextState::default();
+        let anchor = super::Projection {
+            scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
+            images: true,
+            revision: state.revision(),
+        };
+        let matches = |projection, attached| {
+            super::turn_usage_matches(&state, projection, Some(&anchor), attached)
+        };
+        assert!(matches(&anchor, true));
+        assert!(!matches(&anchor, false));
+        let mut changed = anchor.clone();
+        changed.images = false;
+        assert!(!matches(&changed, true));
+        state.invalidate();
+        assert!(!matches(&anchor, true));
+    }
+
+    #[tokio::test]
+    async fn mention_usage_expires_with_the_attachment_and_preserves_cache_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "attached text").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"ok\0no").unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let scripts = [1_000, 50_000, 2_000].map(|input| {
+            completed_with_usage(
+                "ok",
+                Some(TokenUsage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(10),
+                    total_tokens: Some(input + 10),
+                    cached_input_tokens: Some(100),
+                    completeness: UsageCompleteness::Complete,
+                    ..Default::default()
+                }),
+            )
+        });
+        // The attached response fits, but reusing its total on the next
+        // prompt would put that request over the auto-compaction threshold.
+        let (sampler, probe) = scripted_handle_with_limits(scripts.into(), 51_000, 128);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let mut events = handle.subscribe().unwrap();
+        for (text, expected) in [
+            ("ordinary", Some(1_010)),
+            ("@a.txt", None),
+            ("@bin.dat", Some(2_010)),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
+                prompt_id: text.into(),
+                text: text.into(),
+                route: FollowUpRoute::Queue,
+                respond_to: tx,
+                image_spans: Vec::new(),
+            });
+            assert_eq!(
+                timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+                TurnOutcome::Completed {
+                    final_text: "ok".into()
+                }
+            );
+            let report = handle.context_snapshot().await.unwrap();
+            assert_eq!(report.provider, expected.is_some(), "{text}");
+            assert_eq!(report.used, expected.or(report.estimate), "{text}");
+            if expected.is_none() {
+                assert!(report.estimate.is_some());
+                assert_ne!(report.used, Some(50_010));
+                assert_eq!(report.cache.total_input_tokens, 51_000);
+                assert_eq!(report.cache.total_cached_input_tokens, 200);
+                let mut displayed = None;
+                while let Ok(event) = events.try_recv() {
+                    if let SessionEvent::Usage {
+                        used_tokens,
+                        used_known: true,
+                        last_input_tokens: Some(50_000),
+                        ..
+                    } = event
+                    {
+                        displayed = Some(used_tokens);
+                    }
+                }
+                assert_eq!(displayed, report.estimate);
+            }
+        }
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 3);
+        assert!(user_contents(&requests[1].items)
+            .iter()
+            .any(|content| content.contains("<attached_file")));
+        assert!(user_contents(&requests[2].items)
+            .iter()
+            .all(|content| !content.contains("<attached_file")));
+    }
+
     #[tokio::test]
     async fn mention_attach_stays_on_current_user_encode() {
         let dir = tempfile::tempdir().unwrap();
@@ -4513,6 +4742,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -4743,6 +4973,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let handle2 = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4904,6 +5135,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let handle3 = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5047,6 +5279,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5397,6 +5630,7 @@ mod tests {
                 workspace_trust_source: None,
                 pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(
                 ),
+                context_state: Default::default(),
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -5594,6 +5828,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5868,6 +6103,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -6016,6 +6252,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -6260,6 +6497,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
 
         let outcome = super::process_conversation_turn(
@@ -6279,6 +6517,7 @@ mod tests {
                 spawn_models: Default::default(),
                 tools: tools::ToolSnapshot::default(),
                 extension_context: String::new(),
+                extension_spans: Vec::new(),
             },
             super::TurnKey {
                 prompt_id: "p-agent-pause".into(),
@@ -6385,6 +6624,7 @@ mod tests {
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: Some(Arc::new(crate::subagents::ForkRequestSurface {
                 effective_system_prompt: String::new(),
+                system_spans: Vec::new(),
                 tool_specs: vec![spawn_spec.clone()],
                 inherited_environment_context: None,
                 effective_route: crate::subagents::PersistedRouteSettings {
@@ -6410,11 +6650,13 @@ mod tests {
             })),
             workspace_trust_source: None,
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let exec = super::TurnExecution {
             spawn_models: Default::default(),
             tools: tools::ToolSnapshot::default(),
             extension_context: String::new(),
+            extension_spans: Vec::new(),
         };
         let tools_out = exec.request_tools(&ctx);
         assert_eq!(tools_out, vec![spawn_spec]);

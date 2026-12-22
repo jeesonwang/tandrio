@@ -314,6 +314,8 @@ pub struct CacheUsageSnapshot {
     pub last_cached_input_tokens: Option<u64>,
     pub total_input_tokens: u64,
     pub total_cached_input_tokens: u64,
+    pub cache_counts_incomplete: bool,
+    pub reported_zero: bool,
 }
 
 impl From<&chat::TokenLedger> for CacheUsageSnapshot {
@@ -323,19 +325,43 @@ impl From<&chat::TokenLedger> for CacheUsageSnapshot {
             last_cached_input_tokens: ledger.last_cached_input_tokens,
             total_input_tokens: ledger.total_input_tokens,
             total_cached_input_tokens: ledger.total_cached_input_tokens,
+            cache_counts_incomplete: ledger.cache_counts_incomplete,
+            reported_zero: ledger.reported_zero,
         }
     }
 }
 
 impl CacheUsageSnapshot {
+    /// Cache counters are cumulative, but a reported zero belongs only to the
+    /// exact projection that produced it.
+    pub(super) fn for_projection(ledger: &chat::TokenLedger, valid: bool) -> Self {
+        Self {
+            reported_zero: valid && ledger.reported_zero,
+            ..Self::from(ledger)
+        }
+    }
+
     /// Pair this ledger reading with the occupancy of the same context.
     pub fn event(self, used_tokens: u64) -> SessionEvent {
+        self.event_for_display(Some(used_tokens))
+    }
+
+    /// Pair this ledger reading with an optional display occupancy.
+    /// `None` encodes `used_tokens = 0, used_known = false` so UIs clear stale values.
+    pub fn event_for_display(self, used_tokens: Option<u64>) -> SessionEvent {
+        let (used_tokens, used_known) = match used_tokens {
+            Some(used_tokens) => (used_tokens, true),
+            None => (0, false),
+        };
         SessionEvent::Usage {
             used_tokens,
+            used_known,
             last_input_tokens: self.last_input_tokens,
             last_cached_input_tokens: self.last_cached_input_tokens,
             total_input_tokens: self.total_input_tokens,
             total_cached_input_tokens: self.total_cached_input_tokens,
+            cache_counts_incomplete: self.cache_counts_incomplete,
+            reported_zero: self.reported_zero,
         }
     }
 }
@@ -346,19 +372,47 @@ impl SessionEvent {
         match *self {
             Self::Usage {
                 used_tokens,
+                used_known,
                 last_input_tokens,
                 last_cached_input_tokens,
                 total_input_tokens,
                 total_cached_input_tokens,
-            } => Some((
+                cache_counts_incomplete,
+                reported_zero,
+            } if used_known => Some((
                 used_tokens,
                 CacheUsageSnapshot {
                     last_input_tokens,
                     last_cached_input_tokens,
                     total_input_tokens,
                     total_cached_input_tokens,
+                    cache_counts_incomplete,
+                    reported_zero,
                 },
             )),
+            _ => None,
+        }
+    }
+
+    /// Return cache counters from a usage event regardless of occupancy knowledge.
+    pub fn cache_usage(&self) -> Option<CacheUsageSnapshot> {
+        match *self {
+            Self::Usage {
+                last_input_tokens,
+                last_cached_input_tokens,
+                total_input_tokens,
+                total_cached_input_tokens,
+                cache_counts_incomplete,
+                reported_zero,
+                ..
+            } => Some(CacheUsageSnapshot {
+                last_input_tokens,
+                last_cached_input_tokens,
+                total_input_tokens,
+                total_cached_input_tokens,
+                cache_counts_incomplete,
+                reported_zero,
+            }),
             _ => None,
         }
     }
@@ -509,13 +563,17 @@ pub enum SessionEvent {
     },
     Usage {
         used_tokens: u64,
+        used_known: bool,
         last_input_tokens: Option<u64>,
         last_cached_input_tokens: Option<u64>,
         total_input_tokens: u64,
         total_cached_input_tokens: u64,
+        cache_counts_incomplete: bool,
+        reported_zero: bool,
     },
     ModelWindows {
         context_window: u64,
+        context_window_known: bool,
         max_completion_tokens: u32,
     },
     OperationStarted {
@@ -741,9 +799,14 @@ pub(crate) struct PreparedRouteRefresh {
     window: PreparedSessionEvent,
     usage: PreparedSessionEvent,
     policy: EventDeliveryPolicy,
+    windows: sampler::ModelWindows,
 }
 
 impl PreparedRouteRefresh {
+    pub(crate) fn windows(&self) -> sampler::ModelWindows {
+        self.windows
+    }
+
     /// The receiver closes under this same lock. Publish both ordinary queue
     /// nodes without letting another producer send between them.
     pub(crate) fn publish(mut self) -> Result<(), ()> {
@@ -1244,11 +1307,13 @@ enum QueuedEvent {
     Plain(SessionEvent),
     RouteWindow {
         context_window: u64,
+        context_window_known: bool,
         max_completion_tokens: u32,
         inflight: Option<Inflight>,
     },
     RouteUsage {
         used_tokens: u64,
+        used_known: bool,
         cache: CacheUsageSnapshot,
         context_window: u64,
         inflight: Option<Inflight>,
@@ -1264,25 +1329,42 @@ impl QueuedEvent {
             (
                 SessionEvent::ModelWindows {
                     context_window,
+                    context_window_known,
                     max_completion_tokens,
                 },
                 Some(RouteUsageOrigin::Window),
             ) => Self::RouteWindow {
                 context_window,
+                context_window_known,
                 max_completion_tokens,
                 inflight,
             },
-            (event, Some(RouteUsageOrigin::Usage { context_window })) => {
-                let (used_tokens, cache) = event
-                    .usage()
-                    .expect("route usage origin must match its event");
-                Self::RouteUsage {
+            (
+                SessionEvent::Usage {
                     used_tokens,
-                    cache,
-                    context_window,
-                    inflight,
-                }
-            }
+                    used_known,
+                    last_input_tokens,
+                    last_cached_input_tokens,
+                    total_input_tokens,
+                    total_cached_input_tokens,
+                    cache_counts_incomplete,
+                    reported_zero,
+                },
+                Some(RouteUsageOrigin::Usage { context_window }),
+            ) => Self::RouteUsage {
+                used_tokens,
+                used_known,
+                cache: CacheUsageSnapshot {
+                    last_input_tokens,
+                    last_cached_input_tokens,
+                    total_input_tokens,
+                    total_cached_input_tokens,
+                    cache_counts_incomplete,
+                    reported_zero,
+                },
+                context_window,
+                inflight,
+            },
             (event, None) => {
                 assert!(inflight.is_none());
                 Self::Plain(event)
@@ -1303,11 +1385,13 @@ impl QueuedEvent {
             Self::Plain(event) => (event, None, None),
             Self::RouteWindow {
                 context_window,
+                context_window_known,
                 max_completion_tokens,
                 inflight,
             } => (
                 SessionEvent::ModelWindows {
                     context_window,
+                    context_window_known,
                     max_completion_tokens,
                 },
                 Some(RouteUsageOrigin::Window),
@@ -1315,11 +1399,12 @@ impl QueuedEvent {
             ),
             Self::RouteUsage {
                 used_tokens,
+                used_known,
                 cache,
                 context_window,
                 inflight,
             } => (
-                cache.event(used_tokens),
+                cache.event_for_display(used_known.then_some(used_tokens)),
                 Some(RouteUsageOrigin::Usage { context_window }),
                 Some(inflight),
             ),
@@ -2577,9 +2662,8 @@ impl SessionEventSender {
 
     pub(crate) fn prepare_route_refresh(
         &self,
-        context_window: u64,
-        max_completion_tokens: u32,
-        used_tokens: u64,
+        windows: sampler::ModelWindows,
+        used_tokens: Option<u64>,
         cache: CacheUsageSnapshot,
         mut reservation: RouteOutboxReservation,
     ) -> Result<PreparedRouteRefresh, ()> {
@@ -2611,14 +2695,17 @@ impl SessionEventSender {
         };
         let window = prepare(
             SessionEvent::ModelWindows {
-                context_window,
-                max_completion_tokens,
+                context_window: windows.context_window,
+                context_window_known: windows.context_window_known,
+                max_completion_tokens: windows.max_completion_tokens,
             },
             RouteUsageOrigin::Window,
         )?;
         let usage = prepare(
-            cache.event(used_tokens),
-            RouteUsageOrigin::Usage { context_window },
+            cache.event_for_display(used_tokens),
+            RouteUsageOrigin::Usage {
+                context_window: windows.context_window,
+            },
         )?;
         let closed = self
             .shared
@@ -2632,6 +2719,7 @@ impl SessionEventSender {
             window,
             usage,
             policy: reservation.policy,
+            windows,
         })
     }
 
@@ -4664,6 +4752,31 @@ pub enum SubscribeError {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn usage_event_preserves_cache_visibility_flags_and_unknown_used() {
+        use super::*;
+
+        let ledger = chat::TokenLedger {
+            last_input_tokens: Some(10),
+            total_input_tokens: 10,
+            total_cached_input_tokens: 4,
+            cache_counts_incomplete: true,
+            reported_zero: false,
+            ..Default::default()
+        };
+        let cache = CacheUsageSnapshot::from(&ledger);
+        assert!(cache.cache_counts_incomplete);
+        let event = cache.event_for_display(None);
+        assert_eq!(event.usage(), None);
+        assert_eq!(event.cache_usage(), Some(cache));
+
+        let zero = CacheUsageSnapshot {
+            reported_zero: true,
+            ..Default::default()
+        };
+        assert_eq!(zero.event(0).usage(), Some((0, zero)));
+    }
+
+    #[test]
     fn stale_scoped_tool_identity_cannot_change_the_new_turn() {
         use super::*;
 
@@ -4841,8 +4954,13 @@ mod tests {
         ));
         let baseline = budget.snapshot();
         let reservation = sender.reserve_route_outbox().unwrap().unwrap();
+        let sample_windows = sampler::ModelWindows {
+            context_window: 100,
+            context_window_known: true,
+            max_completion_tokens: 20,
+        };
         assert!(sender
-            .prepare_route_refresh(100, 20, 12, Default::default(), reservation)
+            .prepare_route_refresh(sample_windows, Some(12), Default::default(), reservation)
             .is_err());
         assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
         assert_eq!(admission.pending_claims_for_test(), 0);
@@ -4855,7 +4973,7 @@ mod tests {
         reject_exact_usage.store(false, Ordering::Release);
         let reservation = sender.reserve_route_outbox().unwrap().unwrap();
         let refresh = sender
-            .prepare_route_refresh(100, 20, 12, Default::default(), reservation)
+            .prepare_route_refresh(sample_windows, Some(12), Default::default(), reservation)
             .unwrap();
         assert_eq!(sender.shared.outbox.lock().unwrap().items, 2);
         refresh.publish().unwrap();
@@ -4863,6 +4981,7 @@ mod tests {
             receiver.try_recv(),
             Ok(SessionEvent::ModelWindows {
                 context_window: 100,
+                context_window_known: true,
                 max_completion_tokens: 20,
             })
         ));
@@ -4891,6 +5010,77 @@ mod tests {
         receiver.finish_write_token(window_token);
         assert_eq!(admission.pending_claims_for_test(), 0);
         assert_eq!(budget.snapshot(), baseline);
+
+        for known in [false, true, false] {
+            let windows = sampler::ModelWindows {
+                context_window: 256000,
+                context_window_known: known,
+                max_completion_tokens: 4096,
+            };
+            let reservation = sender.reserve_route_outbox().unwrap().unwrap();
+            let refresh = sender
+                .prepare_route_refresh(windows, Some(12), Default::default(), reservation)
+                .unwrap();
+            refresh.publish().unwrap();
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(SessionEvent::ModelWindows {
+                    context_window: 256000,
+                    context_window_known,
+                    max_completion_tokens: 4096,
+                }) if context_window_known == known
+            ));
+            assert_eq!(receiver.last_usage_origin(), Some(RouteUsageOrigin::Window));
+            let window_token = receiver.last_write_token().expect("route window token");
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(SessionEvent::Usage {
+                    used_tokens: 12,
+                    ..
+                })
+            ));
+            assert_eq!(
+                receiver.last_usage_origin(),
+                Some(RouteUsageOrigin::Usage {
+                    context_window: 256000
+                })
+            );
+            let usage_token = receiver.last_write_token().expect("route usage token");
+            assert_ne!(usage_token, window_token);
+            receiver.finish_write_token(usage_token);
+            receiver.finish_write_token(window_token);
+            assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+            assert_eq!(admission.pending_claims_for_test(), 0);
+            assert_eq!(budget.snapshot(), baseline);
+        }
+    }
+
+    #[test]
+    fn route_window_channel_preserves_known_flag_flips_on_same_compatibility_limit() {
+        use super::*;
+
+        let (sender, mut receiver) = session_event_channel();
+        for known in [false, true, false] {
+            let windows = sampler::ModelWindows {
+                context_window: 256000,
+                context_window_known: known,
+                max_completion_tokens: 4096,
+            };
+            sender
+                .send_route_window(SessionEvent::ModelWindows {
+                    context_window: windows.context_window,
+                    context_window_known: known,
+                    max_completion_tokens: windows.max_completion_tokens,
+                })
+                .unwrap();
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(SessionEvent::ModelWindows {
+                    context_window_known,
+                    ..
+                }) if context_window_known == known
+            ));
+        }
     }
 
     #[test]
@@ -4915,7 +5105,16 @@ mod tests {
             let baseline = budget.snapshot();
             let reservation = sender.reserve_route_outbox().unwrap().unwrap();
             let refresh = sender
-                .prepare_route_refresh(100, 20, 12, Default::default(), reservation)
+                .prepare_route_refresh(
+                    sampler::ModelWindows {
+                        context_window: 100,
+                        context_window_known: true,
+                        max_completion_tokens: 20,
+                    },
+                    Some(12),
+                    Default::default(),
+                    reservation,
+                )
                 .unwrap();
             let receiver = if close {
                 drop(receiver);
@@ -5166,6 +5365,7 @@ mod tests {
             .send_route_reserved(
                 SessionEvent::ModelWindows {
                     context_window: 100,
+                    context_window_known: true,
                     max_completion_tokens: 10,
                 },
                 Some(RouteUsageOrigin::Window),
@@ -5181,6 +5381,7 @@ mod tests {
         native
             .send_route_window(SessionEvent::ModelWindows {
                 context_window: 200,
+                context_window_known: true,
                 max_completion_tokens: 10,
             })
             .unwrap();
@@ -5241,6 +5442,7 @@ mod tests {
             .send_route_reserved(
                 SessionEvent::ModelWindows {
                     context_window: 100,
+                    context_window_known: true,
                     max_completion_tokens: 10,
                 },
                 Some(RouteUsageOrigin::Window),
@@ -5288,6 +5490,7 @@ mod tests {
             .send_route_reserved(
                 SessionEvent::ModelWindows {
                     context_window: 100,
+                    context_window_known: true,
                     max_completion_tokens: 10,
                 },
                 Some(RouteUsageOrigin::Window),
@@ -5495,6 +5698,7 @@ mod tests {
             .send_route_reserved(
                 SessionEvent::ModelWindows {
                     context_window: 100,
+                    context_window_known: true,
                     max_completion_tokens: 10,
                 },
                 Some(RouteUsageOrigin::Window),
@@ -5598,6 +5802,7 @@ mod tests {
             sender
                 .send_route_window(SessionEvent::ModelWindows {
                     context_window: 100,
+                    context_window_known: true,
                     max_completion_tokens: 10,
                 })
                 .unwrap();
@@ -6292,14 +6497,24 @@ fn pc_observe_route_roundtrip() {
         last_cached_input_tokens: Some(25),
         total_input_tokens: 400,
         total_cached_input_tokens: 100,
+        ..Default::default()
     };
     let (tx, mut rx) = session_event_channel();
     tx.send(cache.event(101)).unwrap();
     let held = tx.reserve_route_outbox().unwrap().unwrap();
-    tx.prepare_route_refresh(2048, 512, 101, cache, held)
-        .unwrap()
-        .publish()
-        .unwrap();
+    tx.prepare_route_refresh(
+        sampler::ModelWindows {
+            context_window: 2048,
+            context_window_known: true,
+            max_completion_tokens: 512,
+        },
+        Some(101),
+        cache,
+        held,
+    )
+    .unwrap()
+    .publish()
+    .unwrap();
     for origin in [
         None,
         Some(RouteUsageOrigin::Usage {

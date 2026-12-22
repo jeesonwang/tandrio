@@ -1317,10 +1317,7 @@ fn copy_references(source: &Path, target: &Path, names: &BTreeSet<String>) -> Ch
     if names.is_empty() {
         return Ok(());
     }
-    let meta = match std::fs::symlink_metadata(source) {
-        Ok(meta) => meta,
-        Err(error) => return Err(error.into()),
-    };
+    let meta = std::fs::symlink_metadata(source)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(invalid("unsafe session attachment directory"));
     }

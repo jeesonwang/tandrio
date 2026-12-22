@@ -254,6 +254,7 @@ list.
 | `/tasks` | `↑/↓` or `j/k` select, `Enter` open a task log, `x`, `s`, or `Delete` stop the task, `PageUp/PageDown` page the log, `r` retry a failed page, `q` or `Esc` go back |
 | `/changes` | `↑/↓` or `j/k` scroll, `Home/End` jump, `→` show paths, `←` or `Esc` return |
 | `/status` and detail lists | `↑/↓` or `j/k` select, `Enter` copy, `→` open details, `←` or `Esc` return |
+| `/context` | `↑/↓` select a source or prompt, `Enter` expands or collapses details, `Page Up/Page Down` scroll, `Esc` closes |
 | `/subagents` | `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` open the selected child, `Esc` close |
 
 Confirmation cards use `y` to confirm and `n` or `Esc` to cancel unless the

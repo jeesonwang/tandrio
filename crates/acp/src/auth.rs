@@ -178,6 +178,7 @@ struct ConnectionState {
     captured: Option<String>,
     catalog: ProviderOverlaySnapshot,
     holds: BTreeMap<String, Vec<protocol::ContentReservation>>,
+    dynamic_providers: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,16 +319,36 @@ impl ConnectionAuth {
         if snapshot.disabled.contains(provider) {
             return Err(AuthError::ProviderDisabled);
         }
+        let before_grant_gen = state.generation;
         match self.load_credentials(state, provider, &snapshot) {
             Ok(credentials) => {
                 remember(state, provider, credentials);
                 if state.logged.insert(provider.into()) {
                     advance(state);
+                    if state.generation == before_grant_gen.saturating_add(1) {
+                        self.catalog.update(|catalog| {
+                            if let Some((obs_gen, observed_at)) =
+                                catalog.observed.get(provider).copied()
+                            {
+                                if obs_gen == before_grant_gen {
+                                    catalog.observed.insert(
+                                        provider.to_owned(),
+                                        (state.generation, observed_at),
+                                    );
+                                }
+                            }
+                        });
+                        if let Some((obs_gen, _)) = state.catalog.observed.get_mut(provider) {
+                            if *obs_gen == before_grant_gen {
+                                *obs_gen = state.generation;
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
             Err(error) => {
-                revoke(state, provider);
+                self.revoke_provider(state, provider);
                 Err(error)
             }
         }
@@ -383,6 +404,12 @@ impl ConnectionAuth {
         })
         .await
         .map_err(|_| AuthError::AuthRequired)?;
+        let observed_at = tokio::time::Instant::now();
+        let cards: BTreeMap<String, sampler::WindowCard> = models
+            .iter()
+            .map(|model| (model.id.clone(), model.card))
+            .collect();
+        let is_dynamic = self.absent_from_source(provider).unwrap_or(false);
         let credentials = discovered_credentials(self.source.as_ref(), provider, &overlay, models)?;
         let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
         if state.generation != generation {
@@ -390,12 +417,29 @@ impl ConnectionAuth {
         }
         let snapshot = self.catalog.snapshot();
         let current = snapshot.overrides.get(provider);
-        if snapshot.disabled.contains(provider)
-            || current.map(|item| item.base_url.as_str()) != Some(overlay.base_url.as_str())
-            || current.map(|item| item.api_type.as_str()) != Some(overlay.api_type.as_str())
-            || current.map(|item| item.headers.pairs()) != Some(overlay.headers.pairs())
-        {
+        if snapshot.disabled.contains(provider) || !overlay_matches(current, &overlay) {
             return Err(AuthError::AuthRequired);
+        }
+        let Some(filtered) = commit_discovered_windows(
+            &self.catalog,
+            provider,
+            &overlay,
+            cards,
+            &credentials,
+            generation,
+            observed_at,
+        ) else {
+            return Err(AuthError::AuthRequired);
+        };
+        state.catalog.windows.insert(provider.to_string(), filtered);
+        state
+            .catalog
+            .observed
+            .insert(provider.to_string(), (generation, observed_at));
+        if is_dynamic {
+            state.dynamic_providers.insert(provider.to_string());
+        } else {
+            state.dynamic_providers.remove(provider);
         }
         state.discovered.insert(provider.to_string(), credentials);
         state
@@ -524,10 +568,13 @@ impl ConnectionAuth {
         state.pending.clear();
         state.captured = None;
         state.holds.clear();
+        state.dynamic_providers.clear();
         advance(&mut state);
         self.catalog.update(|catalog| {
             catalog.overrides.clear();
             catalog.models.clear();
+            catalog.windows.clear();
+            catalog.observed.clear();
         });
         state.catalog = self.catalog.snapshot();
         Ok(())
@@ -553,6 +600,7 @@ impl ConnectionAuth {
         state.pending.insert(id.to_string());
         state.aux_scopes.retain(|(provider, _)| provider != id);
         state.discovered.remove(id);
+        state.dynamic_providers.remove(id);
         observe_catalog(&mut state, &self.catalog.snapshot());
         Ok(())
     }
@@ -626,6 +674,7 @@ impl ConnectionAuth {
             Err(_) => None,
             Ok(models) => Some(models),
         };
+        let observed_at = models.as_ref().map(|_| tokio::time::Instant::now());
         let mut routes = Vec::new();
         // A gateway may serve inference without implementing model discovery.
         // Validate the configured models before publishing any part of the overlay.
@@ -636,18 +685,39 @@ impl ConnectionAuth {
             Err(AuthError::AuthRequired) if !extend_grant || self.absent_from_source(id)? => None,
             Err(err) => return Err(err),
         };
+        let is_dynamic = configured.is_none();
         let mut ids = Vec::new();
+        let mut cards = BTreeMap::new();
         let discovered = if let Some(models) = models {
             ids = models.iter().map(|model| model.id.clone()).collect();
+            for model in &models {
+                cards.insert(model.id.clone(), model.card);
+            }
             let credentials = discovered_credentials(self.source.as_ref(), id, &overlay, models)?;
             for model in &ids {
-                let config = configured
+                let user_cfg = configured
                     .as_ref()
-                    .and_then(|state| state.models.get(model))
-                    .or_else(|| credentials.models.get(model))
+                    .and_then(|state| state.models.get(model));
+                let dir_cfg = credentials.models.get(model);
+                let config = user_cfg
+                    .or(dir_cfg)
                     .ok_or(AuthError::InvalidConfiguration)?;
                 let mut route = crate::factory::route_snapshot_for(id, &overlay, model)
                     .map_err(|_| AuthError::InvalidConfiguration)?;
+                if let Some(user_cfg) = user_cfg.filter(|c| c.context_window_overridden) {
+                    route.endpoint.context_window = user_cfg.context_window;
+                    route.endpoint.context_window_overridden = true;
+                } else if let Some(dir_window) = cards.get(model).and_then(card_active_window) {
+                    route.endpoint.context_window = dir_window;
+                    route.endpoint.context_window_overridden = false;
+                }
+                if let Some(user_cfg) = user_cfg.filter(|c| c.max_completion_tokens_overridden) {
+                    route.endpoint.max_completion_tokens = user_cfg.max_completion_tokens;
+                    route.endpoint.max_completion_tokens_overridden = true;
+                } else if let Some(dir_cfg) = dir_cfg.filter(|c| c.max_completion_tokens > 0) {
+                    route.endpoint.max_completion_tokens = dir_cfg.max_completion_tokens;
+                    route.endpoint.max_completion_tokens_overridden = false;
+                }
                 route.endpoint.prompt_cache = config.prompt_cache.clone();
                 route.endpoint.prompt_cache_overrides = config.prompt_cache_overrides.clone();
                 routes.push(route);
@@ -661,13 +731,39 @@ impl ConnectionAuth {
         if state.generation != before {
             return Err(AuthError::AuthRequired);
         }
+        let staged_grant = if extend_grant && discovered.is_some() {
+            configured.or_else(|| discovered.clone())
+        } else {
+            None
+        };
+        let mut next_gen = state
+            .generation
+            .checked_add(1)
+            .expect("authorization generation exhausted");
+        if let Some(grant) = staged_grant.as_ref() {
+            if credentials_changed(state.credentials.get(id), grant) {
+                next_gen = next_gen
+                    .checked_add(1)
+                    .expect("authorization generation exhausted");
+            }
+        }
         self.catalog.update(|catalog| {
             catalog.overrides.insert(id.to_owned(), overlay);
             catalog.disabled.remove(id);
-            if discovered.is_some() {
+            if let Some(observed_at) = observed_at {
+                let filtered: BTreeMap<String, sampler::WindowCard> = cards
+                    .into_iter()
+                    .filter(|(model_id, _)| ids.iter().any(|allowed| allowed == model_id))
+                    .collect();
                 catalog.models.insert(id.to_owned(), ids);
+                catalog.windows.insert(id.to_owned(), filtered);
+                catalog
+                    .observed
+                    .insert(id.to_owned(), (next_gen, observed_at));
             } else {
                 catalog.models.remove(id);
+                catalog.windows.remove(id);
+                catalog.observed.remove(id);
             }
         });
         let mut holds = std::mem::take(&mut *body_holds.lock().expect("discovery holds"));
@@ -675,11 +771,11 @@ impl ConnectionAuth {
         state.holds.insert(id.to_owned(), holds);
         state.pending.insert(id.to_owned());
         state.aux_scopes.retain(|(provider, _)| provider != id);
-        let staged_grant = if extend_grant && discovered.is_some() {
-            configured.or_else(|| discovered.clone())
+        if discovered.is_some() && is_dynamic {
+            state.dynamic_providers.insert(id.to_owned());
         } else {
-            None
-        };
+            state.dynamic_providers.remove(id);
+        }
         if let Some(credentials) = discovered {
             state.discovered.insert(id.to_owned(), credentials);
         } else {
@@ -691,6 +787,7 @@ impl ConnectionAuth {
             remember(&mut state, id, grant);
             state.logged.insert(id.to_owned());
         }
+        debug_assert_eq!(state.generation, next_gen);
         Ok(routes)
     }
     fn reserve(
@@ -748,7 +845,7 @@ impl ConnectionAuth {
                 }
                 Err(error) => {
                     if state.logged.contains(provider) || state.credentials.contains_key(provider) {
-                        revoke(&mut state, provider);
+                        self.revoke_provider(&mut state, provider);
                     } else {
                         state.aux_scopes.retain(|(p, _)| p != provider);
                     }
@@ -764,6 +861,102 @@ impl ConnectionAuth {
 
     pub fn aux_sampling_access(self: &Arc<Self>) -> Arc<dyn SamplingAccess> {
         Arc::new(AuxSamplingAccess(Arc::clone(self)))
+    }
+
+    fn revoke_provider(&self, state: &mut ConnectionState, provider: &str) {
+        revoke(state, provider);
+        self.catalog.update(|catalog| {
+            catalog.windows.remove(provider);
+            catalog.observed.remove(provider);
+        });
+        state.catalog.windows.remove(provider);
+        state.catalog.observed.remove(provider);
+    }
+}
+
+fn card_active_window(card: &sampler::WindowCard) -> Option<u64> {
+    (!card.unloaded)
+        .then_some(card.runtime)
+        .flatten()
+        .or(card.catalog)
+        .filter(|&n| n > 0)
+}
+
+fn overlay_matches(
+    current: Option<&ProviderEndpointOverride>,
+    expected: &ProviderEndpointOverride,
+) -> bool {
+    current.is_some_and(|item| {
+        item.base_url == expected.base_url
+            && item.api_type == expected.api_type
+            && item.headers.pairs() == expected.headers.pairs()
+    })
+}
+
+fn allowed_model(
+    state: &ConnectionState,
+    snapshot: &ProviderOverlaySnapshot,
+    provider: &str,
+    model: &str,
+) -> bool {
+    if let Some(models) = snapshot.models.get(provider) {
+        models.iter().any(|id| id == model)
+    } else {
+        state
+            .credentials
+            .get(provider)
+            .is_some_and(|creds| creds.models.contains_key(model))
+    }
+}
+
+fn commit_discovered_windows(
+    catalog: &CatalogAccess,
+    provider: &str,
+    overlay: &ProviderEndpointOverride,
+    cards: BTreeMap<String, sampler::WindowCard>,
+    credentials: &CredentialState,
+    generation: u64,
+    observed_at: tokio::time::Instant,
+) -> Option<BTreeMap<String, sampler::WindowCard>> {
+    let mut committed = None;
+    catalog.update(|snapshot| {
+        if snapshot.disabled.contains(provider)
+            || !overlay_matches(snapshot.overrides.get(provider), overlay)
+        {
+            return;
+        }
+        let filtered: BTreeMap<String, sampler::WindowCard> = match snapshot.models.get(provider) {
+            Some(allowed) => cards
+                .into_iter()
+                .filter(|(id, _)| allowed.iter().any(|allowed_id| allowed_id == id))
+                .collect(),
+            None => cards
+                .into_iter()
+                .filter(|(id, _)| credentials.models.contains_key(id))
+                .collect(),
+        };
+        snapshot
+            .windows
+            .insert(provider.to_string(), filtered.clone());
+        snapshot
+            .observed
+            .insert(provider.to_string(), (generation, observed_at));
+        committed = Some(filtered);
+    });
+    committed
+}
+
+fn refresh_allowed_locked(state: &ConnectionState, provider: &str, model: &str) -> bool {
+    if state.dynamic_providers.contains(provider) {
+        return true;
+    }
+    let Some(creds) = state.credentials.get(provider) else {
+        return false;
+    };
+    if let Some(config) = creds.models.get(model) {
+        config.model_discovery
+    } else {
+        !creds.models.is_empty() && creds.models.values().all(|config| config.model_discovery)
     }
 }
 
@@ -828,7 +1021,7 @@ impl SamplingAccess for ConnectionAuth {
         let credentials = match self.load_credentials(&state, &scope.provider_id, &snapshot) {
             Ok(value) => value,
             Err(_) => {
-                revoke(&mut state, &scope.provider_id);
+                self.revoke_provider(&mut state, &scope.provider_id);
                 return Err(SamplingAccessError::AuthRequired);
             }
         };
@@ -855,7 +1048,7 @@ impl SamplingAccess for ConnectionAuth {
         let credentials = match self.load_credentials(&state, &scope.provider_id, &snapshot) {
             Ok(value) => value,
             Err(_) => {
-                revoke(&mut state, &scope.provider_id);
+                self.revoke_provider(&mut state, &scope.provider_id);
                 return false;
             }
         };
@@ -864,6 +1057,99 @@ impl SamplingAccess for ConnectionAuth {
         valid_scope
             && state.generation == permit.auth_generation()
             && same_catalog(&snapshot, &self.catalog.snapshot())
+    }
+    fn directory_seed(&self, scope: &ProviderScope) -> Option<sampler::DirectorySeed> {
+        let mut state = self.state.lock().ok()?;
+        let snapshot = self.catalog.snapshot();
+        observe_catalog(&mut state, &snapshot);
+        if !provider_authorized(&state, &snapshot, &scope.provider_id)
+            || !snapshot.overrides.contains_key(&scope.provider_id)
+        {
+            return None;
+        }
+        let &(observed_gen, observed_at) = snapshot.observed.get(&scope.provider_id)?;
+        if observed_gen != state.generation {
+            return None;
+        }
+        let raw_cards = snapshot.windows.get(&scope.provider_id)?;
+        let cards = raw_cards
+            .iter()
+            .filter(|(model_id, _)| allowed_model(&state, &snapshot, &scope.provider_id, model_id))
+            .map(|(model_id, card)| (model_id.clone(), *card))
+            .collect();
+        let refresh_allowed = refresh_allowed_locked(&state, &scope.provider_id, &scope.model);
+        Some(sampler::DirectorySeed {
+            auth_generation: state.generation,
+            observed_at,
+            cards,
+            refresh_allowed,
+        })
+    }
+    fn refresh_directory<'a>(
+        &'a self,
+        permit: &'a SamplingPermit,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<sampler::DiscoveredModel>, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let provider = permit.scope().provider_id.clone();
+            if !self.is_current(permit) {
+                return Err("authentication required".into());
+            }
+            let (overlay, generation) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "credential source unavailable".to_string())?;
+                let snapshot = self.catalog.snapshot();
+                observe_catalog(&mut state, &snapshot);
+                if state.generation != permit.auth_generation()
+                    || !provider_authorized(&state, &snapshot, &provider)
+                {
+                    return Err("authentication required".into());
+                }
+                if !refresh_allowed_locked(&state, &provider, &permit.scope().model) {
+                    return Err("directory unavailable".into());
+                }
+                let overlay = snapshot
+                    .overrides
+                    .get(&provider)
+                    .cloned()
+                    .ok_or_else(|| "directory unavailable".to_string())?;
+                (overlay, state.generation)
+            };
+            let (admit, _body_holds) = self.discovery_admit();
+            let models = sampler::discover_standard_models(&sampler::DiscoveryRequest {
+                base_url: overlay.base_url.clone(),
+                headers: overlay.headers.pairs().to_vec(),
+                admit,
+            })
+            .await?;
+            if !self.is_current(permit) {
+                return Err("authentication required".into());
+            }
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "credential source unavailable".to_string())?;
+            let snapshot = self.catalog.snapshot();
+            observe_catalog(&mut state, &snapshot);
+            if state.generation != generation
+                || state.generation != permit.auth_generation()
+                || !provider_authorized(&state, &snapshot, &provider)
+                || !overlay_matches(snapshot.overrides.get(&provider), &overlay)
+            {
+                return Err("authentication required".into());
+            }
+            Ok(models
+                .into_iter()
+                .filter(|model| allowed_model(&state, &snapshot, &provider, &model.id))
+                .collect())
+        })
     }
 }
 
@@ -894,7 +1180,7 @@ impl SamplingAccess for AuxSamplingAccess {
                 if state.logged.contains(&scope.provider_id)
                     || state.credentials.contains_key(&scope.provider_id)
                 {
-                    revoke(&mut state, &scope.provider_id);
+                    self.0.revoke_provider(&mut state, &scope.provider_id);
                 } else {
                     state.aux_scopes.retain(|(p, _)| p != &scope.provider_id);
                 }
@@ -931,7 +1217,7 @@ impl SamplingAccess for AuxSamplingAccess {
                 if state.logged.contains(&scope.provider_id)
                     || state.credentials.contains_key(&scope.provider_id)
                 {
-                    revoke(&mut state, &scope.provider_id);
+                    self.0.revoke_provider(&mut state, &scope.provider_id);
                 } else {
                     state.aux_scopes.retain(|(p, _)| p != &scope.provider_id);
                 }
@@ -1022,9 +1308,11 @@ fn discovered_credentials(
     for model in models {
         let window = model
             .context_window
+            .filter(|&n| n > 0)
             .unwrap_or(sampler::DEFAULT_CONTEXT_WINDOW);
         let max_out = model
             .max_completion_tokens
+            .filter(|&n| n > 0)
             .unwrap_or(sampler::DEFAULT_MAX_COMPLETION_TOKENS);
         configs.push(SamplerConfig {
             base_url: overlay.base_url.clone(),
@@ -1037,9 +1325,9 @@ fn discovered_credentials(
             command_cwd: None,
             query_params: Vec::new(),
             context_window: window,
-            context_window_overridden: model.context_window.is_some(),
+            context_window_overridden: false,
             max_completion_tokens: max_out,
-            max_completion_tokens_overridden: model.max_completion_tokens.is_some(),
+            max_completion_tokens_overridden: false,
             auto_compact_threshold_percent: sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             model_discovery: false,
             models_url: None,
@@ -1070,6 +1358,7 @@ fn advance(state: &mut ConnectionState) {
 }
 fn revoke(state: &mut ConnectionState, provider: &str) {
     state.aux_scopes.retain(|(p, _)| p != provider);
+    state.dynamic_providers.remove(provider);
     let removed = state.logged.remove(provider) | state.credentials.remove(provider).is_some();
     if removed {
         advance(state);
@@ -1092,8 +1381,8 @@ fn same_catalog(a: &ProviderOverlaySnapshot, b: &ProviderOverlaySnapshot) -> boo
             })
         })
 }
-fn remember(state: &mut ConnectionState, id: &str, credentials: CredentialState) {
-    let existing_changed = matches!(state.credentials.get(id), Some(old) if
+fn credentials_changed(old: Option<&CredentialState>, credentials: &CredentialState) -> bool {
+    matches!(old, Some(old) if
         old.models.len() != credentials.models.len()
             || old.models.iter().any(|(model, a)| {
                 credentials
@@ -1101,7 +1390,10 @@ fn remember(state: &mut ConnectionState, id: &str, credentials: CredentialState)
                     .get(model)
                     .is_none_or(|b| !same_config(a, b))
             })
-    );
+    )
+}
+fn remember(state: &mut ConnectionState, id: &str, credentials: CredentialState) {
+    let existing_changed = credentials_changed(state.credentials.get(id), &credentials);
     if existing_changed {
         advance(state);
     }
@@ -1312,5 +1604,136 @@ mod tests {
             validate_config("named", &literal_bad_val),
             Err(AuthError::InvalidConfiguration)
         );
+    }
+
+    #[test]
+    fn refresh_allowed_is_deterministic_for_mixed_model_policies() {
+        let mk = |model: &str, discovery: bool| {
+            let mut cfg = test_sampler_config("named", vec![], sampler::HeaderValues::Literal);
+            cfg.model = model.into();
+            cfg.provider_scope.model = model.into();
+            cfg.model_discovery = discovery;
+            cfg
+        };
+
+        let mut state = ConnectionState::default();
+        assert!(!refresh_allowed_locked(&state, "named", "unknown"));
+
+        state.dynamic_providers.insert("named".into());
+        assert!(refresh_allowed_locked(&state, "named", "unknown"));
+        state.dynamic_providers.clear();
+
+        // Mixed policy: order must not matter (a=true, z=false vs a=false, z=true).
+        for (a_disc, z_disc) in [(true, false), (false, true)] {
+            state.credentials.insert(
+                "named".into(),
+                CredentialState::new("named", vec![mk("a", a_disc), mk("z", z_disc)]).unwrap(),
+            );
+            assert_eq!(refresh_allowed_locked(&state, "named", "a"), a_disc);
+            assert_eq!(refresh_allowed_locked(&state, "named", "z"), z_disc);
+            assert!(!refresh_allowed_locked(&state, "named", "unknown"));
+        }
+
+        state.credentials.insert(
+            "named".into(),
+            CredentialState::new("named", vec![mk("a", true), mk("z", true)]).unwrap(),
+        );
+        assert!(refresh_allowed_locked(&state, "named", "unknown"));
+
+        state.credentials.insert(
+            "named".into(),
+            CredentialState::new("named", vec![mk("a", false), mk("z", false)]).unwrap(),
+        );
+        assert!(!refresh_allowed_locked(&state, "named", "unknown"));
+    }
+
+    #[tokio::test]
+    async fn commit_discovered_windows_skips_disabled_or_replaced_overlay() {
+        let overlay = ProviderEndpointOverride {
+            api_type: "chat_completions".into(),
+            base_url: "https://old.example/v1".into(),
+            headers: crate::SecretHeaders::from_pairs(vec![]),
+        };
+        let mut cfg_a = test_sampler_config("named", vec![], sampler::HeaderValues::Literal);
+        cfg_a.model = "a".into();
+        cfg_a.provider_scope.model = "a".into();
+        let mut cfg_b = test_sampler_config("named", vec![], sampler::HeaderValues::Literal);
+        cfg_b.model = "b".into();
+        cfg_b.provider_scope.model = "b".into();
+        let creds = CredentialState::new("named", vec![cfg_a, cfg_b]).unwrap();
+        let cards = BTreeMap::from([
+            (
+                "a".into(),
+                sampler::WindowCard {
+                    catalog: Some(32_000),
+                    ..Default::default()
+                },
+            ),
+            (
+                "b".into(),
+                sampler::WindowCard {
+                    catalog: Some(64_000),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let now = tokio::time::Instant::now();
+
+        // Disabled between snapshot and catalog.update: writes nothing.
+        let catalog = Arc::new(CatalogAccess::default());
+        ProviderOverlay::new(catalog.clone()).replace_prepared("named", overlay.clone());
+        catalog.set_provider_disabled("named", true);
+        assert!(commit_discovered_windows(
+            &catalog,
+            "named",
+            &overlay,
+            cards.clone(),
+            &creds,
+            3,
+            now
+        )
+        .is_none());
+        let snap = catalog.snapshot();
+        assert!(!snap.windows.contains_key("named"));
+        assert!(!snap.observed.contains_key("named"));
+
+        // Replaced between snapshot and catalog.update: writes nothing.
+        let catalog = Arc::new(CatalogAccess::default());
+        let po = ProviderOverlay::new(catalog.clone());
+        po.replace_prepared("named", overlay.clone());
+        po.replace(
+            "named",
+            "chat_completions",
+            "https://new.example/v1",
+            vec![],
+        )
+        .unwrap();
+        assert!(commit_discovered_windows(
+            &catalog,
+            "named",
+            &overlay,
+            cards.clone(),
+            &creds,
+            3,
+            now
+        )
+        .is_none());
+        let snap = catalog.snapshot();
+        assert!(!snap.windows.contains_key("named"));
+        assert!(!snap.observed.contains_key("named"));
+
+        // Matching overlay with restricted models: commits filtered cards and observed atomically.
+        let catalog = Arc::new(CatalogAccess::default());
+        ProviderOverlay::new(catalog.clone()).replace_prepared("named", overlay.clone());
+        catalog.update(|s| {
+            s.models.insert("named".into(), vec!["a".into()]);
+        });
+        let committed =
+            commit_discovered_windows(&catalog, "named", &overlay, cards, &creds, 3, now)
+                .expect("matching overlay commits");
+        assert_eq!(committed.keys().cloned().collect::<Vec<_>>(), vec!["a"]);
+        let snap = catalog.snapshot();
+        assert_eq!(snap.windows["named"], committed);
+        assert_eq!(snap.observed["named"], (3, now));
     }
 }

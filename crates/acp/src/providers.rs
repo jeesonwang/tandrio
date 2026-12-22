@@ -35,6 +35,8 @@ impl ProviderOverlay {
         self.catalog.update(|state| {
             state.overrides.insert(id.into(), value);
             state.models.remove(id);
+            state.windows.remove(id);
+            state.observed.remove(id);
             state.disabled.remove(id);
         });
     }

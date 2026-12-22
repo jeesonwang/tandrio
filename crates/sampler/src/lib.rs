@@ -18,16 +18,18 @@ mod retry;
 mod stream;
 mod structured_response;
 pub use structured_response::StructuredResponseFailure;
+mod windows;
 
 #[cfg(feature = "test-util")]
 pub mod scripted;
 
 pub use access::{
-    SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner, SamplingPermit,
+    DirectorySeed, SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner,
+    SamplingPermit,
 };
 pub use budget::{
-    estimate_request_token_budget, minimum_output_tokens, resolve_output_budget,
-    OutputBudgetShortfall, RequestTokenEstimate,
+    estimate_request_token_budget, estimate_with_parts, minimum_output_tokens,
+    resolve_output_budget, OutputBudgetShortfall, RequestTokenEstimate, TokenPart,
 };
 pub use client::{
     endpoint_url, shared_sampling_client, validate_configured_header_name, validate_header,
@@ -39,14 +41,15 @@ pub use config::{
 };
 pub use events::{SamplingError, SamplingEvent};
 pub use handle::{
-    EndpointUpdate, EndpointUpdateFailure, NativeTurnBinding, SamplerHandle, TurnSampling,
+    AttemptWindow, EndpointUpdate, EndpointUpdateFailure, NativeTurnBinding, RoutePreview,
+    SamplerHandle, TurnSampling,
 };
 pub use headers::{
     invalidate_header_command_keys, invalidate_header_commands, is_protected_header_name,
     is_sensitive_header_name, resolve_request_headers, resolve_request_headers_in_dir,
     HeaderValues, ResolvedRequestHeaders, DEFAULT_USER_AGENT,
 };
-pub use models::{discover_standard_models, DiscoveredModel, DiscoveryRequest};
+pub use models::{discover_standard_models, DiscoveredModel, DiscoveryRequest, WindowCard};
 pub use one_shot::{
     complete_once, ContextHeadroomEvidence, OneShotCompletion, OneShotFailure, OneShotSampler,
     OneShotSamplingError, SamplingEndpointIdentity,
@@ -56,6 +59,7 @@ pub use stream::chat_completions::ChatCompletionsAccumulator;
 pub use stream::messages::MessagesAccumulator;
 pub use stream::responses::ResponsesAccumulator;
 pub use stream::{Delta, ParsedSseEvent, SseParseError, SseParser, MAX_SSE_EVENT_BYTES};
+pub use windows::{ModelWindows, WindowKind, WindowValue};
 
 #[cfg(feature = "test-util")]
 pub use scripted::{

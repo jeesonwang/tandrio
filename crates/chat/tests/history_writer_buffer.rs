@@ -162,8 +162,7 @@ async fn actual_file_writer_does_not_retain_an_independent_content_chunk() {
     assert_eq!(
         bytes
             .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .next_back()
+            .rfind(|line| !line.is_empty())
             .unwrap()
             .len(),
         MAX
@@ -216,7 +215,7 @@ async fn assert_sidecar_sweep_does_not_read_a_second_full_history() {
             .unwrap();
         // Many short physical lines keep the parser's per-line buffer small.
         let mut padding = [b' '; 8192];
-        for line in padding.chunks_exact_mut(256) {
+        for line in padding.as_chunks_mut::<256>().0 {
             line[255] = b'\n';
         }
         for _ in 0..160 {

@@ -26,23 +26,17 @@ pub(crate) async fn apply_discovered_model_capabilities(
     apply_discovered_model_capabilities_with_client(config, &crate::client::sampling_client()).await
 }
 
-pub(crate) async fn apply_discovered_model_capabilities_with_client(
-    config: &mut SamplerConfig,
-    client: &SamplingHttpClient,
-) -> ModelCapabilities {
-    if !config.model_discovery {
-        return ModelCapabilities::default();
-    }
-    if config.context_window_overridden
-        && config.max_completion_tokens_overridden
-        && config.parallel_tool_calls_overridden
-    {
-        return ModelCapabilities::default();
-    }
+pub(crate) fn can_discover(config: &SamplerConfig) -> bool {
+    config.model_discovery
+        && !(config.context_window_overridden
+            && config.max_completion_tokens_overridden
+            && config.parallel_tool_calls_overridden)
+}
 
-    let Some(capabilities) = fetch_model_capabilities(config, client).await else {
-        return ModelCapabilities::default();
-    };
+pub(crate) fn apply_model_capabilities(
+    config: &mut SamplerConfig,
+    capabilities: ModelCapabilities,
+) {
     if !config.context_window_overridden {
         if let Some(context_window) = capabilities.context_window {
             config.context_window = context_window;
@@ -58,13 +52,51 @@ pub(crate) async fn apply_discovered_model_capabilities_with_client(
             config.parallel_tool_calls = Some(parallel);
         }
     }
+}
+
+pub(crate) async fn discover_catalog_batch_with_client(
+    config: &SamplerConfig,
+    client: &SamplingHttpClient,
+) -> Option<DiscoveryBatch> {
+    if !can_discover(config) {
+        return None;
+    }
+    fetch_catalog_batch(config, client).await
+}
+
+#[cfg(test)]
+pub(crate) async fn apply_discovered_model_capabilities_with_client(
+    config: &mut SamplerConfig,
+    client: &SamplingHttpClient,
+) -> ModelCapabilities {
+    let Some(batch) = discover_catalog_batch_with_client(config, client).await else {
+        return ModelCapabilities::default();
+    };
+    let capabilities = batch.active;
+    apply_model_capabilities(config, capabilities);
     capabilities
 }
 
+#[cfg(test)]
 async fn fetch_model_capabilities(
     config: &SamplerConfig,
     client: &SamplingHttpClient,
 ) -> Option<ModelCapabilities> {
+    let caps = fetch_catalog_batch(config, client).await?.active;
+    if caps.context_window.is_none()
+        && caps.max_completion_tokens.is_none()
+        && caps.supports_parallel_tool_calls.is_none()
+    {
+        None
+    } else {
+        Some(caps)
+    }
+}
+
+async fn fetch_catalog_batch(
+    config: &SamplerConfig,
+    client: &SamplingHttpClient,
+) -> Option<DiscoveryBatch> {
     let mut redactor = ErrorRedactor::from_config_for_request(config);
     let (models_base_url, path, inherit_request_config) = match &config.models_url {
         Some(models_url) => {
@@ -179,18 +211,21 @@ async fn fetch_model_capabilities(
         body_bytes.extend_from_slice(&chunk);
     }
     let body = serde_json::from_slice::<Value>(&body_bytes).ok()?;
-    parse_model_capabilities(&body, &config.model)
+    Some(parse_catalog_batch(&body, &config.model))
 }
 
-fn parse_model_capabilities(body: &Value, model: &str) -> Option<ModelCapabilities> {
-    let entries = body.get("data")?.as_array()?;
-    let entry = entries.iter().find(|entry| model_matches(entry, model))?;
-    let object = entry.as_object()?;
-    let metadata = object.get("_meta").and_then(Value::as_object);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowCard {
+    pub catalog: Option<u64>,
+    pub runtime: Option<u64>,
+    pub lazy: bool,
+    pub unloaded: bool,
+}
 
-    let context_window = first_u64(
-        object,
-        metadata,
+fn window_card(o: &Map<String, Value>) -> WindowCard {
+    let catalog = first_u64(
+        o,
+        o.get("_meta").and_then(Value::as_object),
         &[
             "context_window",
             "contextWindow",
@@ -198,8 +233,83 @@ fn parse_model_capabilities(body: &Value, model: &str) -> Option<ModelCapabiliti
             "maxModelLen",
             "totalContextTokens",
         ],
-    );
-    let max_completion_tokens = first_u64(
+    )
+    .or_else(|| get_positive_u64(o, "context_length"))
+    .or_else(|| get_positive_u64(o.get("metadata")?.as_object()?, "context_window"));
+    let state = o.get("state").and_then(Value::as_str);
+    let lazy =
+        matches!(state, Some("loaded" | "not-loaded")) && o.contains_key("loaded_context_length");
+    let runtime = (state == Some("loaded"))
+        .then(|| get_positive_u64(o, "loaded_context_length"))
+        .flatten();
+    WindowCard {
+        catalog,
+        runtime,
+        lazy,
+        unloaded: state == Some("not-loaded"),
+    }
+}
+
+#[derive(Default)]
+struct Values {
+    first: Option<u64>,
+    conflict: bool,
+}
+
+impl Values {
+    fn add(&mut self, n: Option<u64>) {
+        if let Some(n) = n {
+            self.conflict |= self.first.is_some_and(|old| old != n);
+            self.first.get_or_insert(n);
+        }
+    }
+
+    fn finish(&self) -> Option<u64> {
+        self.first.filter(|_| !self.conflict)
+    }
+}
+
+#[derive(Default)]
+struct CardAccumulator {
+    catalog: Values,
+    runtime: Values,
+    lazy: bool,
+    unloaded: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct DiscoveryBatch {
+    pub(crate) cards: std::collections::BTreeMap<String, WindowCard>,
+    pub(crate) active: ModelCapabilities,
+}
+
+fn entry_model_ids(
+    object: &Map<String, Value>,
+    metadata: Option<&Map<String, Value>>,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push_from = |map: &Map<String, Value>| {
+        for key in ["id", "model", "modelId"] {
+            if let Some(raw) = map.get(key).and_then(Value::as_str) {
+                let id = raw.trim();
+                if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+    };
+    push_from(object);
+    if let Some(meta) = metadata {
+        push_from(meta);
+    }
+    ids
+}
+
+fn max_completion_tokens_from_object(
+    object: &Map<String, Value>,
+    metadata: Option<&Map<String, Value>>,
+) -> Option<u32> {
+    first_u64(
         object,
         metadata,
         &[
@@ -209,30 +319,93 @@ fn parse_model_capabilities(body: &Value, model: &str) -> Option<ModelCapabiliti
             "maxOutputTokens",
         ],
     )
-    .and_then(|value| u32::try_from(value).ok());
+    .and_then(|value| u32::try_from(value).ok())
+}
 
-    let supports_parallel_tool_calls = first_bool(
-        object,
-        metadata,
-        &[
-            "supports_parallel_tool_calls",
-            "supportsParallelToolCalls",
-            "parallel_tool_calls",
-            "parallelToolCalls",
-        ],
-    );
+pub(crate) fn parse_catalog_batch(body: &Value, active: &str) -> DiscoveryBatch {
+    let Some(entries) = body.get("data").and_then(Value::as_array) else {
+        return DiscoveryBatch::default();
+    };
+    let mut accumulators: std::collections::BTreeMap<String, CardAccumulator> =
+        std::collections::BTreeMap::new();
+    let mut matched_active = false;
+    let mut active_caps = ModelCapabilities::default();
 
-    if context_window.is_none()
-        && max_completion_tokens.is_none()
-        && supports_parallel_tool_calls.is_none()
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let metadata = object.get("_meta").and_then(Value::as_object);
+        let card = window_card(object);
+
+        if !active.is_empty() && !matched_active && model_matches(entry, active) {
+            matched_active = true;
+            active_caps.max_completion_tokens = max_completion_tokens_from_object(object, metadata);
+            active_caps.supports_parallel_tool_calls = first_bool(
+                object,
+                metadata,
+                &[
+                    "supports_parallel_tool_calls",
+                    "supportsParallelToolCalls",
+                    "parallel_tool_calls",
+                    "parallelToolCalls",
+                ],
+            );
+        }
+
+        for id in entry_model_ids(object, metadata) {
+            let acc = accumulators.entry(id).or_default();
+            acc.catalog.add(card.catalog);
+            acc.lazy |= card.lazy;
+            if card.unloaded {
+                acc.runtime = Values::default();
+                acc.unloaded = true;
+            } else if !acc.unloaded {
+                acc.runtime.add(card.runtime);
+            }
+        }
+    }
+
+    let cards: std::collections::BTreeMap<String, WindowCard> = accumulators
+        .into_iter()
+        .map(|(id, acc)| {
+            (
+                id,
+                WindowCard {
+                    catalog: acc.catalog.finish(),
+                    runtime: acc.runtime.finish(),
+                    lazy: acc.lazy,
+                    unloaded: acc.unloaded,
+                },
+            )
+        })
+        .collect();
+
+    if !active.is_empty() {
+        if let Some(card) = cards.get(active) {
+            active_caps.context_window = (!card.unloaded)
+                .then_some(card.runtime)
+                .flatten()
+                .or(card.catalog);
+        }
+    }
+
+    DiscoveryBatch {
+        cards,
+        active: active_caps,
+    }
+}
+
+#[cfg(test)]
+fn parse_model_capabilities(body: &Value, model: &str) -> Option<ModelCapabilities> {
+    let caps = parse_catalog_batch(body, model).active;
+    if caps.context_window.is_none()
+        && caps.max_completion_tokens.is_none()
+        && caps.supports_parallel_tool_calls.is_none()
     {
         None
     } else {
-        Some(ModelCapabilities {
-            context_window,
-            max_completion_tokens,
-            supports_parallel_tool_calls,
-        })
+        Some(caps)
     }
 }
 
@@ -301,6 +474,7 @@ pub struct DiscoveredModel {
     pub id: String,
     pub context_window: Option<u64>,
     pub max_completion_tokens: Option<u32>,
+    pub card: WindowCard,
 }
 
 const DISCOVERY_BODY_LIMIT: usize = 4 * 1024 * 1024;
@@ -358,7 +532,10 @@ fn parse_standard_catalog(body: &Value) -> Result<Vec<DiscoveredModel>, String> 
     let mut models = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for entry in entries {
-        let id = entry
+        let Some(object) = entry.as_object() else {
+            return Err("empty model id".into());
+        };
+        let id = object
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -370,11 +547,14 @@ fn parse_standard_catalog(body: &Value) -> Result<Vec<DiscoveredModel>, String> 
         if !seen.insert(id.clone()) {
             return Err("duplicate model id".into());
         }
-        let capabilities = parse_model_capabilities(body, &id).unwrap_or_default();
+        let metadata = object.get("_meta").and_then(Value::as_object);
+        let card = window_card(object);
+        let max_completion_tokens = max_completion_tokens_from_object(object, metadata);
         models.push(DiscoveredModel {
             id,
-            context_window: capabilities.context_window,
-            max_completion_tokens: capabilities.max_completion_tokens,
+            context_window: card.runtime.or(card.catalog),
+            max_completion_tokens,
+            card,
         });
     }
     Ok(models)
@@ -613,35 +793,196 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sampler_runtime_is_updated_after_background_discovery() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": [{
-                    "id": "Qwen/Qwen3-32B",
-                    "max_model_len": 4096
-                }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let handle = crate::SamplerHandle::spawn(config(&server));
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while handle.context_window() != 4_096 {
-                tokio::task::yield_now().await;
-            }
-        })
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();
+        let (second_entered_tx, second_entered_rx) = tokio::sync::oneshot::channel();
+        let (second_release_tx, second_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        let server_task = tokio::spawn(async move {
+            // First GET returns A with max_output_tokens + parallel_tool_calls and sibling B=32000.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = serde_json::json!({
+                "data": [
+                    {
+                        "id": "Qwen/Qwen3-32B",
+                        "max_model_len": 4096,
+                        "max_output_tokens": 1024,
+                        "supports_parallel_tool_calls": false
+                    },
+                    {
+                        "id": "B",
+                        "context_window": 32000
+                    }
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            drop(sock);
+            let _ = first_done_tx.send(());
+
+            // Second GET blocks until released after assertions on cached B.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = second_entered_tx.send(());
+            let _ = second_release_rx.await;
+            drop(sock);
+        });
+
+        let mut cfg = SamplerConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("test-key".into()),
+            model: "Qwen/Qwen3-32B".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            header_values: Default::default(),
+            command_cwd: None,
+            query_params: Vec::new(),
+            context_window: crate::config::DEFAULT_CONTEXT_WINDOW,
+            context_window_overridden: false,
+            max_completion_tokens: crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
+            max_completion_tokens_overridden: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+            auto_compact_threshold_percent: crate::config::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+            model_discovery: true,
+            models_url: None,
+            models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
+            include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
+            provider_scope: crate::derive_provider_scope(
+                ApiBackend::ChatCompletions,
+                None,
+                "Qwen/Qwen3-32B",
+                &format!("http://{addr}/v1"),
+            )
+            .unwrap(),
+        };
+        cfg.model_discovery = true;
+        let handle = crate::SamplerHandle::spawn(cfg);
+        let mut rx = handle.model_windows();
+        tokio::time::timeout(Duration::from_secs(2), first_done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|w| w.known() == Some(4_096) && w.max_completion_tokens == 1_024),
+        )
         .await
-        .expect("model discovery must update the sampler runtime");
-
+        .unwrap()
+        .unwrap();
         assert_eq!(handle.context_window(), 4_096);
+        assert_eq!(handle.max_completion_tokens(), 1_024);
+        assert_eq!(handle.parallel_tool_calls(), Some(false));
+
+        // Switching to B must immediately hit cached B=32000 while clearing A's output/parallel caps.
+        handle
+            .update_model("B".into(), None, None)
+            .expect("switch to B");
+        assert_eq!(handle.known_context_window(), Some(32_000));
         assert_eq!(
             handle.max_completion_tokens(),
             crate::config::DEFAULT_MAX_COMPLETION_TOKENS
         );
+        assert_eq!(handle.parallel_tool_calls(), None);
+
+        tokio::time::timeout(Duration::from_secs(2), second_entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _ = second_release_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_binding_does_not_wait_for_catalog() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(2))
+                    .set_body_json(
+                        json!({"data":[{"id":"Qwen/Qwen3-32B","context_length":256000}]}),
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let h = crate::SamplerHandle::spawn(config(&server));
+        let mut rx = h.model_windows();
+        tokio::time::timeout(Duration::from_secs(1), h.bind_native_turn())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx.borrow().known(), Some(256000));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_route_label_is_part_of_discovery_source() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data":[{"id":"Qwen/Qwen3-32B","context_window":64000}]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cfg = config(&server);
+        let handle = crate::SamplerHandle::spawn_named(cfg.clone(), "alpha".into());
+        let mut rx = handle.model_windows();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            rx.wait_for(|w| w.known() == Some(64000)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        handle
+            .update_endpoint_for_route(endpoint_for(&cfg), "beta")
+            .unwrap();
+        assert_eq!(handle.known_context_window(), None);
+        // Second GET hits the default unmounted 404 response; wait for it to finish and confirm
+        // beta does not fall back to alpha's cached 64000.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if server
+                    .received_requests()
+                    .await
+                    .is_some_and(|reqs| reqs.len() >= 2)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(handle.known_context_window(), None);
     }
 
     #[tokio::test]
@@ -950,7 +1291,14 @@ mod tests {
         .expect("discovery fills the non-overridden max completion window");
         assert_eq!(handle.context_window(), 64_000);
         assert_eq!(handle.max_completion_tokens(), 4_096);
-        assert_eq!(*handle.model_windows().borrow(), (64_000, 4_096));
+        assert_eq!(
+            *handle.model_windows().borrow(),
+            crate::ModelWindows {
+                context_window: 64_000,
+                context_window_known: true,
+                max_completion_tokens: 4_096,
+            }
+        );
         let endpoint = handle.current_endpoint();
         assert_eq!(endpoint.context_window, 64_000);
         assert!(endpoint.context_window_overridden);
@@ -1078,7 +1426,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(handle.context_window(), 222_000);
         assert_eq!(handle.max_completion_tokens(), 222);
-        assert_eq!(*handle.model_windows().borrow(), (222_000, 222));
+        assert_eq!(
+            *handle.model_windows().borrow(),
+            crate::ModelWindows {
+                context_window: 222_000,
+                context_window_known: true,
+                max_completion_tokens: 222,
+            }
+        );
         assert!(!handle.current_endpoint().accepts_images);
     }
 
@@ -1522,5 +1877,122 @@ mod tests {
         .await
         .unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn catalog_batch_keeps_siblings() {
+        let body = json!({"data":[
+            {"id":"org/A","context_length":"65536"},
+            {"id":"B","metadata":{"context_window":32768}}
+        ]});
+        let rows = parse_standard_catalog(&body).unwrap();
+        assert_eq!(rows[0].context_window, Some(65536));
+        assert_eq!(rows[1].context_window, Some(32768));
+        assert_eq!(rows[0].card.catalog, Some(65536));
+        assert_eq!(rows[1].card.catalog, Some(32768));
+    }
+
+    #[test]
+    fn catalog_batch_rejects_guesses() {
+        let b = parse_catalog_batch(
+            &json!({"data":[
+                {"_meta":{"modelId":"org/A","contextWindow":"33"},"maxModelLen":0,"context_length":44},
+                {"id":"B","context_window":1,"state":"loaded","loaded_context_length":9},
+                {"model":"B","context_window":2,"state":"loaded","loaded_context_length":9},
+                {"id":"C","limits":{"max_input_tokens":96000,"max_output_tokens":32000}},
+                {"id":"D","context_window":false,"context_length":"18446744073709551616",
+                 "metadata":{"context_window":"71"}}
+            ]}),
+            "absent",
+        );
+        assert_eq!(b.cards["org/A"].catalog, Some(33));
+        assert_eq!(
+            (b.cards["B"].catalog, b.cards["B"].runtime),
+            (None, Some(9))
+        );
+        assert_eq!(b.cards["C"].catalog, None);
+        assert_eq!(b.cards["D"].catalog, Some(71));
+        assert_eq!(b.active, ModelCapabilities::default());
+    }
+
+    #[test]
+    fn catalog_batch_unloaded_clears_runtime_and_extracts_active_caps() {
+        let b = parse_catalog_batch(
+            &json!({"data":[
+                {"id":"A","model":"A","context_window":32768,"state":"loaded","loaded_context_length":16384,"max_output_tokens":4096,"supports_parallel_tool_calls":false},
+                {"id":"A","state":"not-loaded","loaded_context_length":16384},
+                {"id":"L","context_window":65536,"state":"loaded","loaded_context_length":8192},
+                {"id":"L","state":"loaded","loaded_context_length":16384}
+            ]}),
+            "A",
+        );
+        assert_eq!(
+            b.cards["A"],
+            WindowCard {
+                catalog: Some(32768),
+                runtime: None,
+                lazy: true,
+                unloaded: true,
+            }
+        );
+        assert_eq!(
+            b.cards["L"],
+            WindowCard {
+                catalog: Some(65536),
+                runtime: None,
+                lazy: true,
+                unloaded: false,
+            }
+        );
+        assert_eq!(
+            b.active,
+            ModelCapabilities {
+                context_window: Some(32768),
+                max_completion_tokens: Some(4096),
+                supports_parallel_tool_calls: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn catalog_batch_unloaded_before_loaded_discards_runtime() {
+        let b = parse_catalog_batch(
+            &json!({"data":[
+                {"id":"U","state":"not-loaded","context_window":49152},
+                {"model":"U","state":"loaded","loaded_context_length":16384}
+            ]}),
+            "U",
+        );
+        assert_eq!(
+            b.cards["U"],
+            WindowCard {
+                catalog: Some(49152),
+                runtime: None,
+                lazy: true,
+                unloaded: true,
+            }
+        );
+        assert_eq!(b.active.context_window, Some(49152));
+    }
+
+    #[test]
+    fn catalog_batch_unloaded_without_catalog_has_no_active_context_window() {
+        let b = parse_catalog_batch(
+            &json!({"data":[
+                {"id":"U","state":"not-loaded","loaded_context_length":16384},
+                {"model":"U","state":"loaded","loaded_context_length":16384}
+            ]}),
+            "U",
+        );
+        assert_eq!(
+            b.cards["U"],
+            WindowCard {
+                catalog: None,
+                runtime: None,
+                lazy: true,
+                unloaded: true,
+            }
+        );
+        assert_eq!(b.active.context_window, None);
     }
 }

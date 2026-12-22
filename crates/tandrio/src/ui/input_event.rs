@@ -1,4 +1,8 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use protocol::ImageSpan;
 
@@ -201,4 +205,175 @@ pub enum InputEvent {
     },
     Eof,
     Error(String),
+}
+
+/// Capacity of the normal input queue feeding one session UI.
+pub const SESSION_INPUT_CHANNEL_CAPACITY: usize = 64;
+const SESSION_INPUT_CONTROL_CAPACITY: usize = 8;
+
+struct QueuedInput {
+    event: InputEvent,
+    control: bool,
+    // Deferred input still counts against its lane until it is delivered.
+    _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
+struct InputSlots {
+    normal: Arc<Semaphore>,
+    control: Arc<Semaphore>,
+}
+
+/// One FIFO with separate capacity reserved for interrupt and exit events.
+#[derive(Clone)]
+pub struct InputEventSender {
+    tx: mpsc::Sender<QueuedInput>,
+    slots: InputSlots,
+}
+
+pub struct InputEventReceiver {
+    rx: mpsc::Receiver<QueuedInput>,
+    slots: InputSlots,
+    deferred: VecDeque<QueuedInput>,
+}
+
+pub fn input_event_channel() -> (InputEventSender, InputEventReceiver) {
+    let slots = InputSlots {
+        normal: Arc::new(Semaphore::new(SESSION_INPUT_CHANNEL_CAPACITY)),
+        control: Arc::new(Semaphore::new(SESSION_INPUT_CONTROL_CAPACITY)),
+    };
+    let (tx, rx) = mpsc::channel(SESSION_INPUT_CHANNEL_CAPACITY + SESSION_INPUT_CONTROL_CAPACITY);
+    (
+        InputEventSender {
+            tx,
+            slots: slots.clone(),
+        },
+        InputEventReceiver {
+            rx,
+            slots,
+            deferred: VecDeque::new(),
+        },
+    )
+}
+
+impl Drop for InputEventReceiver {
+    fn drop(&mut self) {
+        self.slots.normal.close();
+        self.slots.control.close();
+    }
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "Both public send methods return the original InputEvent by value for retry"
+)]
+impl InputEventSender {
+    fn is_control(event: &InputEvent) -> bool {
+        matches!(
+            event,
+            InputEvent::CtrlC { .. } | InputEvent::Eof | InputEvent::Error(_)
+        ) || matches!(
+            event,
+            InputEvent::Line(line)
+                if matches!(
+                    crate::input::parse_input(line),
+                    crate::input::ParsedInput::Slash(crate::input::SlashCommand::Exit)
+                )
+        )
+    }
+
+    fn lane(&self, control: bool) -> Arc<Semaphore> {
+        Arc::clone(if control {
+            &self.slots.control
+        } else {
+            &self.slots.normal
+        })
+    }
+
+    fn enqueue(
+        &self,
+        event: InputEvent,
+        control: bool,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<(), InputEvent> {
+        // The two permit limits sum to channel capacity, so a reserved event
+        // always fits unless the receiver has already closed.
+        self.tx
+            .try_send(QueuedInput {
+                event,
+                control,
+                _permit: permit,
+            })
+            .map_err(|error| error.into_inner().event)
+    }
+
+    /// Try to enqueue an event without dropping it. A full queue returns the event.
+    pub fn send(&self, event: InputEvent) -> Result<(), InputEvent> {
+        let control = Self::is_control(&event);
+        let Ok(permit) = self.lane(control).try_acquire_owned() else {
+            return Err(event);
+        };
+        self.enqueue(event, control, permit)
+    }
+
+    /// Wait for bounded queue capacity and enqueue an event without dropping it.
+    pub async fn send_async(&self, event: InputEvent) -> Result<(), InputEvent> {
+        let control = Self::is_control(&event);
+        let Ok(permit) = self.lane(control).acquire_owned().await else {
+            return Err(event);
+        };
+        self.enqueue(event, control, permit)
+    }
+}
+
+impl InputEventReceiver {
+    pub async fn recv(&mut self) -> Option<InputEvent> {
+        if let Some(input) = self.deferred.pop_front() {
+            return Some(input.event);
+        }
+        self.rx.recv().await.map(|input| input.event)
+    }
+
+    /// Only bypass earlier input when the route queue cannot accept more.
+    pub async fn recv_control(&mut self) -> Option<InputEvent> {
+        while let Some(input) = self.rx.recv().await {
+            if input.control {
+                return Some(input.event);
+            }
+            self.deferred.push_back(input);
+        }
+        if self.deferred.is_empty() {
+            return None;
+        }
+        // Let the pending route receipt wake the event loop to drain input.
+        std::future::pending().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exit_respects_fifo_unless_the_route_queue_is_blocked() {
+        let (tx, mut rx) = input_event_channel();
+        tx.send(InputEvent::CyclePermission).unwrap();
+        tx.send(InputEvent::Line("/exit".into())).unwrap();
+        assert!(matches!(rx.recv().await, Some(InputEvent::CyclePermission)));
+        assert!(matches!(rx.recv().await, Some(InputEvent::Line(line)) if line == "/exit"));
+
+        for i in 0..SESSION_INPUT_CHANNEL_CAPACITY {
+            tx.send(InputEvent::Line(i.to_string())).unwrap();
+        }
+        tx.send(InputEvent::Eof).unwrap();
+        assert!(matches!(rx.recv_control().await, Some(InputEvent::Eof)));
+        assert!(tx.send(InputEvent::CyclePermission).is_err());
+        drop(tx);
+        for i in 0..SESSION_INPUT_CHANNEL_CAPACITY {
+            assert!(
+                matches!(rx.recv().await, Some(InputEvent::Line(line)) if line == i.to_string())
+            );
+        }
+        assert!(rx.recv().await.is_none());
+    }
 }

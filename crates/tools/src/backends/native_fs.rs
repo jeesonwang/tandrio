@@ -427,14 +427,15 @@ impl FileBackend for NativeFileBackend {
         let this = self.clone();
         let logical = path.logical_path.clone();
         let cancel = op.cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<_, Box<BackendError>> {
             if cancel.is_cancelled() {
-                return Err(BackendError::cancelled());
+                return Err(BackendError::cancelled().into());
             }
-            this.read_snapshot(&logical).map_err(BackendError::from)
+            this.read_snapshot(&logical)
         })
         .await
         .map_err(|err| BackendError::io(format!("blocking read task failed: {err}")))?
+        .map_err(BackendError::from)
     }
 
     async fn read_binary(
@@ -448,14 +449,15 @@ impl FileBackend for NativeFileBackend {
         let this = self.clone();
         let logical = path.logical_path.clone();
         let cancel = op.cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<_, Box<BackendError>> {
             if cancel.is_cancelled() {
-                return Err(BackendError::cancelled());
+                return Err(BackendError::cancelled().into());
             }
-            this.read_bytes(&logical).map_err(BackendError::from)
+            this.read_bytes(&logical)
         })
         .await
         .map_err(|err| BackendError::io(format!("blocking read task failed: {err}")))?
+        .map_err(BackendError::from)
     }
 
     async fn read_image(
@@ -469,9 +471,9 @@ impl FileBackend for NativeFileBackend {
         let this = self.clone();
         let logical = path.logical_path.clone();
         let cancel = op.cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<_, Box<BackendError>> {
             if cancel.is_cancelled() {
-                return Err(BackendError::cancelled());
+                return Err(BackendError::cancelled().into());
             }
             let root = this.anchor(&logical)?;
             let mut file = if let Some(root) = this.pinned_root(&logical)? {
@@ -487,7 +489,7 @@ impl FileBackend for NativeFileBackend {
                     Ok(0) => break,
                     Ok(n) => count += n,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(map_read_error(error)),
+                    Err(error) => return Err(map_read_error(error).into()),
                 }
             }
             if !super::is_image_signature(&prefix[..count]) {
@@ -503,14 +505,15 @@ impl FileBackend for NativeFileBackend {
                 .read_to_end(&mut bytes)
                 .map_err(map_read_error)?;
             if this.read_limits.is_some_and(|(max, _)| bytes.len() > max) {
-                return Err(BackendError::unsupported(
+                return Err(Box::new(BackendError::unsupported(
                     "native read content limit exceeded",
-                ));
+                )));
             }
             Ok(Some(bytes))
         })
         .await
         .map_err(|err| BackendError::io(format!("blocking image read task failed: {err}")))?
+        .map_err(BackendError::from)
     }
 
     async fn list_dir(
@@ -525,9 +528,9 @@ impl FileBackend for NativeFileBackend {
         let logical = path.logical_path.clone();
         let phase = op.phase.clone();
         let cancel = op.cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<_, Box<BackendError>> {
             if cancel.is_cancelled() {
-                return Err(BackendError::cancelled());
+                return Err(BackendError::cancelled().into());
             }
             let root = this.anchor(&logical)?;
             let entries = if let Some(root) = this.pinned_root(&logical)? {
@@ -559,6 +562,7 @@ impl FileBackend for NativeFileBackend {
         })
         .await
         .map_err(|err| BackendError::io(format!("blocking list_dir task failed: {err}")))?
+        .map_err(BackendError::from)
     }
 
     async fn write_text(

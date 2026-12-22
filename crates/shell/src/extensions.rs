@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent::render_skill_catalog;
+use agent::{PartKind, PromptSpan};
 use mcp::{McpRuntime, McpServerConfig};
 use skills::{discover, DiscoveryRoots, SkillCatalog, SkillsConfig};
 use tools::{git_root, ToolSnapshot};
@@ -20,6 +20,7 @@ pub struct ExtensionTurnSnapshot {
     pub tools: ToolSnapshot,
     pub skills: Arc<SkillCatalog>,
     pub extension_context: String,
+    pub spans: Vec<PromptSpan>,
 }
 
 impl ExtensionRuntime {
@@ -105,7 +106,76 @@ impl ExtensionRuntime {
 }
 
 pub fn skill_extension_context(catalog: &SkillCatalog) -> String {
-    render_skill_catalog(catalog)
+    skill_extension_context_with_spans(catalog).0
+}
+
+fn skill_extension_context_with_spans(catalog: &SkillCatalog) -> (String, Vec<PromptSpan>) {
+    let (listing, ranges) = match catalog.model_listing_with_ranges() {
+        Ok(value) => value,
+        Err(_) => return (String::new(), Vec::new()),
+    };
+    if listing.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let prefix = format!(
+        "{}\n\n{}\n",
+        agent::SKILL_CATALOG_INSTRUCTIONS,
+        agent::SKILL_CATALOG_BEGIN
+    );
+    let text = format!("{prefix}{listing}{0}", agent::SKILL_CATALOG_END);
+    let mut spans = Vec::new();
+    spans.push(PromptSpan {
+        bytes: 0..prefix.len(),
+        kind: PartKind::Extension,
+        label: "Skill catalog instructions".to_owned(),
+    });
+    for (name, range) in ranges {
+        spans.push(PromptSpan {
+            bytes: prefix.len() + range.start..prefix.len() + range.end,
+            kind: PartKind::Extension,
+            label: format!("Skill {name}"),
+        });
+    }
+    spans.push(PromptSpan {
+        bytes: prefix.len() + listing.len()..text.len(),
+        kind: PartKind::Extension,
+        label: "Skill catalog boundary".to_owned(),
+    });
+    (text, spans)
+}
+
+fn append_extension_part(
+    out: &mut String,
+    spans: &mut Vec<PromptSpan>,
+    text: &str,
+    local_spans: &[PromptSpan],
+    fallback_label: &str,
+) {
+    let start = out.len();
+    if !spans.is_empty() {
+        out.push_str("\n\n");
+    }
+    let content_start = out.len();
+    out.push_str(text);
+    if local_spans.is_empty() {
+        spans.push(PromptSpan {
+            bytes: start..out.len(),
+            kind: PartKind::Extension,
+            label: fallback_label.to_owned(),
+        });
+        return;
+    }
+    for (index, span) in local_spans.iter().enumerate() {
+        spans.push(PromptSpan {
+            bytes: if index == 0 && span.bytes.start == 0 {
+                start
+            } else {
+                content_start + span.bytes.start
+            }..content_start + span.bytes.end,
+            kind: span.kind,
+            label: span.label.clone(),
+        });
+    }
 }
 
 pub fn build_turn_extension_context(
@@ -113,21 +183,38 @@ pub fn build_turn_extension_context(
     load_skill_allowed: bool,
     tools: &ToolSnapshot,
 ) -> String {
+    build_turn_extension_context_with_spans(catalog, load_skill_allowed, tools).0
+}
+
+pub fn build_turn_extension_context_with_spans(
+    catalog: &SkillCatalog,
+    load_skill_allowed: bool,
+    tools: &ToolSnapshot,
+) -> (String, Vec<PromptSpan>) {
     let skills = if load_skill_allowed
         && tools.contains("load_skill")
         && (tools.is_bridge_available() || !tools.is_deferred_and_hidden("load_skill"))
     {
-        skill_extension_context(catalog)
+        skill_extension_context_with_spans(catalog)
     } else {
-        String::new()
+        (String::new(), Vec::new())
     };
     let deferred = tools.render_deferred_tools_reminder();
-    match (skills.is_empty(), deferred.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => skills,
-        (true, false) => deferred,
-        (false, false) => format!("{skills}\n\n{deferred}"),
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    if !skills.0.is_empty() {
+        append_extension_part(&mut text, &mut spans, &skills.0, &skills.1, "Skill catalog");
     }
+    if !deferred.is_empty() {
+        append_extension_part(
+            &mut text,
+            &mut spans,
+            &deferred,
+            &[],
+            "Deferred tools reminder",
+        );
+    }
+    (text, spans)
 }
 
 fn discover_catalog(roots: &DiscoveryRoots, config: &SkillsConfig) -> SkillCatalog {

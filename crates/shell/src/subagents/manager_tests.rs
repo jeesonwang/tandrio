@@ -14398,6 +14398,7 @@ fn fork_surface_slot_pins_active_batch_past_128_and_trims_after_drop() {
         parent_history_len: 0,
         surface: Arc::new(ForkRequestSurface {
             effective_system_prompt: format!("sys-{label}"),
+            system_spans: Vec::new(),
             tool_specs: Vec::new(),
             inherited_environment_context: None,
             effective_route: crate::PersistedRouteSettings {

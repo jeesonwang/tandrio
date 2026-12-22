@@ -252,9 +252,13 @@ impl TuiView {
                 scroll,
             ));
             card_selected = (!overlay.items.is_empty()).then_some(selected);
-        } else if self.overlays.subagents.is_some() && screen.card.height > 0 {
+        } else if let Some(state) = self
+            .overlays
+            .subagents
+            .as_ref()
+            .filter(|_| screen.card.height > 0)
+        {
             let lines = subagents_overlay::render_rows(self.theme, &self.subagents, inner_w.max(1));
-            let state = self.overlays.subagents.as_ref().expect("subagents state");
             let selected = state.selected;
             let invalidated = state.selection_invalidated;
             let footer_rows = u16::from(invalidated);

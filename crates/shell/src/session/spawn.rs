@@ -83,11 +83,6 @@ pub(crate) fn prepare_session(
     let live_route = turn_ctx.live_route.clone();
     #[cfg(any(test, feature = "test-support"))]
     let actor_hooks = ActorTestHooks::default();
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        turn_ctx.test_hooks.model_switch_test_pause =
-            Arc::clone(&actor_hooks.model_switch_test_pause);
-    }
     let events = turn_ctx.events.clone();
     let rewind = Arc::clone(&turn_ctx.rewind);
     let hub = SessionHub::new();

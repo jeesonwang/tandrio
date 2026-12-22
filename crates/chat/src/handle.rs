@@ -1710,6 +1710,7 @@ fn load_validated_ledger(
             let item_count = items.len() as u64;
             let (notices, invalidate) = usage::reconcile_notice_book(&meta, items);
             let mut ledger = meta.usage;
+            ledger.clear_incomplete_if_no_input_history();
             if meta.jsonl_item_count > item_count || ledger.usage_anchor_item_count > item_count {
                 tracing::warn!(
                     meta_items = meta.jsonl_item_count,

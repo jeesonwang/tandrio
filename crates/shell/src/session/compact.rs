@@ -182,12 +182,14 @@ pub(crate) enum CompactOutcome {
         after_tokens: u64,
         request_tokens: u64,
         retained_summary: Option<String>,
+        bound_window: Option<u64>,
     },
     NothingToCompact,
     Cancelled,
     Failed {
         message: String,
         kind: CompactFailKind,
+        bound_window: Option<u64>,
     },
     /// Commit or lifecycle receipt is not a clean success. `committed` is set
     /// only after `commit_compact` has already returned.
@@ -203,15 +205,6 @@ pub(crate) enum CompactOutcome {
 
 /// Present in the command or turn error when the terminal notification never left.
 pub const COMPACTION_TERMINAL_UNDELIVERED: &str = "compaction terminal undelivered";
-
-#[derive(Clone, Copy)]
-pub(crate) struct TargetCompactionSpec<'a> {
-    pub target_scope: &'a protocol::ProviderScope,
-    pub target_accepts_images: bool,
-    pub target_budget_tokens: u64,
-    pub summary_token_cap: u32,
-    pub require_verbatim_current_scope: bool,
-}
 
 pub async fn compact_chat(
     ctx: &TurnCtx,
@@ -230,31 +223,6 @@ pub async fn compact_chat(
         extension_context,
         images_omitted_emitted,
         permit,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn compact_chat_for_target(
-    ctx: &TurnCtx,
-    cancel: &CancellationToken,
-    focus: Option<&str>,
-    tools: &tools::ToolSnapshot,
-    extension_context: &str,
-    images_omitted_emitted: &AtomicBool,
-    permit: Option<&SamplingPermit>,
-    target: TargetCompactionSpec<'_>,
-) -> Result<CompactOutcome, ChatError> {
-    compact_chat_inner(
-        ctx,
-        cancel,
-        focus,
-        tools,
-        extension_context,
-        images_omitted_emitted,
-        permit,
-        Some(target),
     )
     .await
 }
@@ -268,7 +236,6 @@ async fn compact_chat_inner(
     extension_context: &str,
     images_omitted_emitted: &AtomicBool,
     permit: Option<&SamplingPermit>,
-    target_spec: Option<TargetCompactionSpec<'_>>,
 ) -> Result<CompactOutcome, ChatError> {
     let snapshot = ctx.chat.snapshot_for_compact().await?;
     let items = snapshot.items.clone();
@@ -279,6 +246,7 @@ async fn compact_chat_inner(
         return Ok(CompactOutcome::Failed {
             message: "compaction failed: no system message in conversation history".into(),
             kind: CompactFailKind::Transient,
+            bound_window: None,
         });
     }
     let started_at = Instant::now();
@@ -286,6 +254,7 @@ async fn compact_chat_inner(
         return Ok(CompactOutcome::Failed {
             message: "compaction identity failed".into(),
             kind: CompactFailKind::Transient,
+            bound_window: None,
         });
     }
     let effective_extension_context = if ctx.inherited_fork_surface.is_some() {
@@ -311,6 +280,7 @@ async fn compact_chat_inner(
             return Ok(CompactOutcome::Failed {
                 message: format!("compaction identity failed: {message}"),
                 kind: CompactFailKind::Transient,
+                bound_window: None,
             });
         }
     };
@@ -329,6 +299,7 @@ async fn compact_chat_inner(
         return Ok(CompactOutcome::Failed {
             message: notify_message(fault).into(),
             kind: CompactFailKind::Transient,
+            bound_window: None,
         });
     }
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
@@ -348,7 +319,6 @@ async fn compact_chat_inner(
             focus,
             images_omitted_emitted,
             permit,
-            target_spec,
         },
     )
     .await;
@@ -360,6 +330,7 @@ async fn compact_chat_inner(
             after_tokens,
             request_tokens,
             retained_summary,
+            bound_window,
         }) => {
             if let Some(summary) = retained_summary.as_ref() {
                 if let Err(fault) = deliver_compaction(
@@ -397,16 +368,25 @@ async fn compact_chat_inner(
                 after_tokens,
                 request_tokens,
                 retained_summary,
+                bound_window,
             })
         }
-        Ok(CompactOutcome::Failed { message, kind }) => Ok(finish_known(
+        Ok(CompactOutcome::Failed {
+            message,
+            kind,
+            bound_window,
+        }) => Ok(finish_known(
             ctx,
             cancel,
             id,
             epoch,
             CompactionTerminal::Failed,
             Some(message.clone()),
-            CompactOutcome::Failed { message, kind },
+            CompactOutcome::Failed {
+                message,
+                kind,
+                bound_window,
+            },
         )),
         Ok(CompactOutcome::Cancelled) => Ok(finish_known(
             ctx,
@@ -431,6 +411,7 @@ async fn compact_chat_inner(
                 CompactOutcome::Failed {
                     message,
                     kind: CompactFailKind::Transient,
+                    bound_window: None,
                 },
             ) {
                 CompactOutcome::Failed { .. } => Err(error),
@@ -568,6 +549,7 @@ async fn estimated_context_tokens(
     tool_defs: &[protocol::ToolSpec],
     extension_context: &str,
 ) -> Result<u64, ChatError> {
+    let revision = ctx.context_state.revision();
     let chat_request = ctx
         .chat
         .build_request_with_extension_context_budget(
@@ -585,13 +567,15 @@ async fn estimated_context_tokens(
         .filter_images(ctx.accepts_images)
         .map_err(|_| ChatError::ContentBudgetExceeded)?;
     let estimate = estimate_request_token_budget(&request);
-    Ok(compact_decision_tokens(
-        ctx.accepts_images,
-        chat_request
-            .ledger
-            .effective_input_tokens(estimate.input_tokens()),
-        estimate,
-    ))
+    let valid = ctx.context_state.matches(&super::context::Projection {
+        scope: ctx.provider_scope.clone(),
+        images: ctx.accepts_images,
+        revision,
+    });
+    Ok(
+        super::context::occupancy(&chat_request.ledger, valid, ctx.accepts_images, estimate)
+            .decision,
+    )
 }
 
 fn estimate_candidate_request_tokens(
@@ -623,6 +607,17 @@ impl CompactInputStage {
             Self::Lossy => None,
         }
     }
+}
+
+fn stage_limit(window: Option<u64>, stage: CompactInputStage) -> u64 {
+    window.unwrap_or_else(|| {
+        SUMMARY_BUDGET_RESERVE_TOKENS
+            + match stage {
+                CompactInputStage::Verbatim => 32_768,
+                CompactInputStage::Fitted => 16_384,
+                CompactInputStage::Lossy => 8_192,
+            }
+    })
 }
 
 fn with_prompt(
@@ -879,86 +874,6 @@ fn project_lossy_compact_items_with(
     (coalesce_adjacent_turns(lossy), dropped_images)
 }
 
-fn project_target_reasoning(
-    reasoning: protocol::ReasoningItem,
-    current_scope: &ProviderScope,
-) -> Option<ConversationItem> {
-    if reasoning.scope == *current_scope {
-        Some(ConversationItem::Reasoning(reasoning))
-    } else {
-        reasoning
-            .display_text()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .map(|text| ConversationItem::assistant(text, Vec::new()))
-    }
-}
-
-fn project_target_backend_tool_call(
-    call: protocol::BackendToolCallItem,
-    current_scope: &ProviderScope,
-) -> Option<ConversationItem> {
-    if call.scope == *current_scope && current_scope.backend == protocol::ApiBackend::Responses {
-        Some(ConversationItem::BackendToolCall(call))
-    } else {
-        call.summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|summary| ConversationItem::assistant(summary.to_string(), Vec::new()))
-    }
-}
-
-fn prepare_target_summarizer_history(
-    items: Vec<ConversationItem>,
-    excluded_indexes: &BTreeSet<u64>,
-    current_scope: &ProviderScope,
-) -> Vec<ConversationItem> {
-    let omitted = chat::omit_excluded_turns(&items, excluded_indexes);
-    let mut prepared: Vec<ConversationItem> = omitted
-        .into_iter()
-        .filter_map(|item| {
-            if item.is_environment_context() || matches!(item, ConversationItem::SessionMeta(_)) {
-                return None;
-            }
-            match item {
-                ConversationItem::Reasoning(r) => project_target_reasoning(r, current_scope),
-                ConversationItem::BackendToolCall(b) => {
-                    project_target_backend_tool_call(b, current_scope)
-                }
-                other => Some(other),
-            }
-        })
-        .collect();
-    while matches!(
-        prepared.last(),
-        Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty()
-    ) {
-        prepared.pop();
-    }
-    chat::fill_missing_tool_results(&mut prepared);
-    prepared
-}
-
-fn strip_non_target_replayable(
-    items: &[ConversationItem],
-    target_scope: &ProviderScope,
-) -> Vec<ConversationItem> {
-    items
-        .iter()
-        .filter(|item| match item {
-            ConversationItem::Reasoning(r) => {
-                super::model_switch::is_target_replayable_reasoning(r, target_scope)
-            }
-            ConversationItem::BackendToolCall(b) => {
-                super::model_switch::is_target_replayable_backend_tool_call(b, target_scope)
-            }
-            _ => true,
-        })
-        .cloned()
-        .collect()
-}
-
 pub(crate) fn resolve_live_environment(ctx: &TurnCtx) -> String {
     let remote_ws = ctx.policy.policy.uses_remote_paths();
     let env_shell = environment_shell_for_bridge(&ctx.bridge, remote_ws);
@@ -1004,7 +919,7 @@ fn compact_stage_items(
         stage,
         history,
         prompt,
-        context_window,
+        Some(context_window),
         tool_tokens,
         required_notices,
         true,
@@ -1017,7 +932,7 @@ fn compact_stage_items_with(
     stage: CompactInputStage,
     history: &[ConversationItem],
     prompt: &ConversationItem,
-    context_window: u64,
+    bound_window: Option<u64>,
     tool_tokens: u64,
     required_notices: &[ConversationItem],
     allow_backend_placeholder: bool,
@@ -1049,6 +964,7 @@ fn compact_stage_items_with(
     let reserved_tokens = tool_tokens
         .saturating_add(estimate_items_tokens(required_notices))
         .saturating_add(estimate_items_tokens(std::slice::from_ref(prompt)));
+    let stage_window = stage_limit(bound_window, stage);
     let ((projected, dropped_images), budget) = match stage {
         CompactInputStage::Fitted => (
             project_fitted_compact_items_with(
@@ -1056,15 +972,47 @@ fn compact_stage_items_with(
                 allow_backend_placeholder,
                 preserve_target_text,
             ),
-            compact_input_budget(context_window, reserved_tokens),
+            compact_input_budget(stage_window, reserved_tokens),
         ),
-        CompactInputStage::Lossy => (
-            project_lossy_compact_items_with(history, preserve_target_text),
-            lossy_input_budget(context_window, reserved_tokens),
-        ),
+        CompactInputStage::Lossy => {
+            let base = lossy_input_budget(stage_window, reserved_tokens);
+            let budget = if bound_window.is_none() {
+                base.min(compact_input_budget(stage_window, reserved_tokens))
+            } else {
+                base
+            };
+            (
+                project_lossy_compact_items_with(history, preserve_target_text),
+                budget,
+            )
+        }
         CompactInputStage::Verbatim => unreachable!("handled above"),
     };
-    let mut fitted = fit_conversation_to_budget(projected, budget);
+    let mut fitted = if bound_window.is_none() {
+        let input_cap = stage_window.saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS);
+        let mut fit_budget = budget;
+        let mut candidate_fitted = fit_conversation_to_budget(projected.clone(), fit_budget);
+        loop {
+            let mut check = candidate_fitted.clone();
+            check.extend_from_slice(required_notices);
+            let wire = coalesce_compact_wire_turns(with_prompt(check, prompt));
+            // Truncation markers and turn-coalescing separators can push the
+            // finalized wire estimate slightly above the pre-fit budget.
+            let est = estimate_items_tokens(&wire).saturating_add(tool_tokens);
+            if est <= input_cap || fit_budget <= 1 {
+                break candidate_fitted;
+            }
+            let excess = est.saturating_sub(input_cap).max(1);
+            let next_budget = fit_budget.saturating_sub(excess).max(1);
+            if next_budget >= fit_budget {
+                break candidate_fitted;
+            }
+            fit_budget = next_budget;
+            candidate_fitted = fit_conversation_to_budget(projected.clone(), fit_budget);
+        }
+    } else {
+        fit_conversation_to_budget(projected, budget)
+    };
     fitted.extend_from_slice(required_notices);
     (with_prompt(fitted, prompt), dropped_images)
 }
@@ -1111,11 +1059,10 @@ struct CompactionParams<'a> {
     focus: Option<&'a str>,
     images_omitted_emitted: &'a AtomicBool,
     permit: Option<&'a SamplingPermit>,
-    target_spec: Option<TargetCompactionSpec<'a>>,
 }
 
 #[derive(Clone, Copy)]
-struct TargetEvalContext<'a> {
+struct CompactionEvalContext<'a> {
     snapshot: &'a CompactSnapshot,
     budget: u64,
     tool_defs: &'a [protocol::ToolSpec],
@@ -1125,7 +1072,7 @@ struct TargetEvalContext<'a> {
     excluded: Option<&'a BTreeSet<u64>>,
 }
 
-impl TargetEvalContext<'_> {
+impl CompactionEvalContext<'_> {
     fn estimate_tokens(&self, items: &[ConversationItem]) -> u64 {
         estimate_candidate_request_tokens(
             self.snapshot
@@ -1137,131 +1084,6 @@ impl TargetEvalContext<'_> {
         )
     }
 }
-
-struct TargetVisiblePartition {
-    visible_items: Vec<ConversationItem>,
-    trailing_excluded: Vec<ConversationItem>,
-}
-
-fn partition_target_excluded_tail(
-    items: &[ConversationItem],
-    excluded: &BTreeSet<u64>,
-) -> TargetVisiblePartition {
-    if excluded.is_empty() {
-        return TargetVisiblePartition {
-            visible_items: items.to_vec(),
-            trailing_excluded: Vec::new(),
-        };
-    }
-    let mut skipping = false;
-    let mut visible_items = Vec::with_capacity(items.len());
-    let mut visible_raw_indices = Vec::with_capacity(items.len());
-    let mut skipped_mask = vec![false; items.len()];
-    for (raw_idx, item) in items.iter().enumerate() {
-        if let ConversationItem::User(user) = item {
-            skipping = user
-                .prompt_index
-                .is_some_and(|index| excluded.contains(&index));
-            if skipping {
-                skipped_mask[raw_idx] = true;
-                continue;
-            }
-            visible_items.push(item.clone());
-            visible_raw_indices.push(raw_idx);
-            continue;
-        }
-        if matches!(
-            item,
-            ConversationItem::System(_)
-                | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_)
-        ) {
-            visible_items.push(item.clone());
-            visible_raw_indices.push(raw_idx);
-            continue;
-        }
-        if skipping {
-            skipped_mask[raw_idx] = true;
-            continue;
-        }
-        visible_items.push(item.clone());
-        visible_raw_indices.push(raw_idx);
-    }
-    let raw_tail_start = last_turn_anchor_index(&visible_items)
-        .map(|v_idx| visible_raw_indices[v_idx] + 1)
-        .unwrap_or_else(|| {
-            items
-                .iter()
-                .rposition(chat::is_fork_boundary_reminder)
-                .map_or(0, |idx| idx + 1)
-                .max(
-                    items
-                        .iter()
-                        .rposition(|item| {
-                            matches!(
-                                item,
-                                ConversationItem::TurnAborted(t) if t.reason == "fork_boundary"
-                            )
-                        })
-                        .map_or(0, |idx| idx + 1),
-                )
-        });
-    let mut trailing_excluded = Vec::new();
-    let mut saw_excluded_user = false;
-    for (raw_idx, item) in items.iter().enumerate().skip(raw_tail_start) {
-        if !skipped_mask[raw_idx] {
-            continue;
-        }
-        if matches!(item, ConversationItem::User(_)) {
-            saw_excluded_user = true;
-        }
-        if saw_excluded_user {
-            trailing_excluded.push(item.clone());
-        }
-    }
-    TargetVisiblePartition {
-        visible_items,
-        trailing_excluded,
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-async fn await_before_compaction_commit_pause(ctx: &TurnCtx, cancel: &CancellationToken) {
-    let pair = {
-        let mut slot = ctx
-            .test_hooks
-            .model_switch_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if matches!(
-            slot.as_ref(),
-            Some(super::ModelSwitchTestPause::BeforeCompactionCommit { .. })
-        ) {
-            match slot.take() {
-                Some(super::ModelSwitchTestPause::BeforeCompactionCommit { started, release }) => {
-                    Some((started, release))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
-    };
-    let Some((started, release)) = pair else {
-        return;
-    };
-    let released = release.notified();
-    tokio::pin!(released);
-    released.as_mut().enable();
-    started.notify_one();
-    tokio::select! {
-        _ = cancel.cancelled() => {}
-        _ = &mut released => {}
-    }
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-async fn await_before_compaction_commit_pause(_ctx: &TurnCtx, _cancel: &CancellationToken) {}
 
 async fn compact_full_replace(
     ctx: &TurnCtx,
@@ -1278,7 +1100,6 @@ async fn compact_full_replace(
         focus,
         images_omitted_emitted,
         permit,
-        target_spec,
     } = params;
     let CompactHistory {
         snapshot,
@@ -1289,127 +1110,31 @@ async fn compact_full_replace(
         return Ok(CompactOutcome::Cancelled);
     }
     let excluded = ctx.chat.excluded_prompt_indexes().await?;
-    let (target_partition, target_require_verbatim) = if let Some(spec) = target_spec {
-        let partition = partition_target_excluded_tail(&items, &excluded);
-        let compat = match super::model_switch::inspect_cross_provider_history(
-            &partition.visible_items,
-            &ctx.provider_scope,
-            spec.target_scope,
-        ) {
-            Ok(compat) => compat,
-            Err(reason) => {
-                return Ok(CompactOutcome::Failed {
-                    message: reason,
-                    kind: CompactFailKind::Transient,
-                });
-            }
-        };
-        let require_verbatim =
-            spec.require_verbatim_current_scope || compat.require_verbatim_current_scope;
-        (Some(partition), require_verbatim)
-    } else {
-        (None, false)
-    };
-    let context_window = ctx.sampler.context_window();
     let (quiet_events, _quiet_rx) = session_event_channel();
-    let mut prompt_text = build_summarizer_prompt(focus);
-    if let Some(spec) = target_spec {
-        prompt_text.push_str(&format!(
-            "\n\nKeep the summary concise and within approximately {} tokens.",
-            spec.summary_token_cap
-        ));
-    }
-    let prompt = ConversationItem::user(prompt_text);
+    let prompt = ConversationItem::user(build_summarizer_prompt(focus));
     let tool_defs = tool_defs.to_vec();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
     let live_environment = resolve_live_environment(ctx);
-    let fit_budget = target_spec.map_or(context_window, |spec| spec.target_budget_tokens);
-    let fit_scope = target_spec.map_or(&ctx.provider_scope, |spec| spec.target_scope);
-    let fit_accepts_images =
-        target_spec.map_or(ctx.accepts_images, |spec| spec.target_accepts_images);
-    let target_excluded = target_spec.map(|_| &excluded);
-    let eval_ctx = TargetEvalContext {
+    let eval_ctx = CompactionEvalContext {
+        budget: 0,
         snapshot: &snapshot,
-        budget: fit_budget,
         tool_defs: &tool_defs,
         extension_context,
-        scope: fit_scope,
-        accepts_images: fit_accepts_images,
-        excluded: target_excluded,
+        scope: &ctx.provider_scope,
+        accepts_images: ctx.accepts_images,
+        excluded: None,
     };
-    let visible_items = target_partition
-        .as_ref()
-        .map_or(items.as_ref(), |p| p.visible_items.as_slice());
+    let visible_items = items.as_ref();
     let mut cached_agents_plan: Option<Option<CompactionAgentPlan>> = None;
     let mut cached_extra_reminders: Option<Vec<String>> = None;
-    let mut retained_notices: BTreeSet<u64> = if let Some(spec) = target_spec {
-        let agents_plan = build_compaction_agents_plan(ctx, visible_items, cancel).await;
-        let extra_reminders = compact_skeleton_reminders(ctx, agents_plan.as_ref()).await;
-        let target_tail_items = strip_non_target_replayable(visible_items, spec.target_scope);
-        let initial_tail = if let Some(anchor) = last_turn_anchor_index(&target_tail_items) {
-            let skeleton_tokens = assemble_compacted_history_with(
-                &target_tail_items,
-                &"x".repeat(MIN_SUMMARY_SEED_CHARS),
-                CompactAssembleOptions {
-                    tail_token_budget: 0,
-                    extra_reminders: extra_reminders.clone(),
-                },
-            )
-            .map(|skeleton| {
-                let mut skeleton = chat::overlay_live_envelope(skeleton, &items);
-                protocol::apply_environment_context(&mut skeleton, live_environment.clone());
-                eval_ctx.estimate_tokens(&skeleton)
-            })
-            .unwrap_or(spec.target_budget_tokens);
-            let mut tail_budget = WORKING_TAIL_TOKEN_BUDGET
-                .min(spec.target_budget_tokens.saturating_sub(skeleton_tokens));
-            let mut candidate_tail =
-                chat::select_working_tail(&target_tail_items[anchor + 1..], tail_budget);
-            while !candidate_tail.is_empty() {
-                let mut check_src = target_tail_items[..=anchor].to_vec();
-                check_src.extend(candidate_tail.iter().cloned());
-                let Ok(mut check_items) = assemble_compacted_history_with(
-                    &check_src,
-                    &"x".repeat(MIN_SUMMARY_SEED_CHARS),
-                    CompactAssembleOptions {
-                        tail_token_budget: WORKING_TAIL_TOKEN_BUDGET,
-                        extra_reminders: extra_reminders.clone(),
-                    },
-                ) else {
-                    candidate_tail.clear();
-                    break;
-                };
-                check_items = chat::overlay_live_envelope(check_items, &items);
-                protocol::apply_environment_context(&mut check_items, live_environment.clone());
-                let req_tokens = eval_ctx.estimate_tokens(&check_items);
-                if req_tokens <= spec.target_budget_tokens {
-                    break;
-                }
-                let excess = req_tokens.saturating_sub(spec.target_budget_tokens).max(1);
-                tail_budget = tail_budget.saturating_sub(excess);
-                candidate_tail =
-                    chat::select_working_tail(&target_tail_items[anchor + 1..], tail_budget);
-            }
-            candidate_tail
-        } else {
-            Vec::new()
-        };
-        cached_agents_plan = Some(agents_plan);
-        cached_extra_reminders = Some(extra_reminders);
-        initial_tail
-            .into_iter()
-            .filter_map(|item| item_notice_seq(&item))
-            .collect()
-    } else {
-        last_turn_anchor_index(&items)
-            .map(|index| chat::select_working_tail(&items[index + 1..], WORKING_TAIL_TOKEN_BUDGET))
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|item| item_notice_seq(&item))
-            .collect()
-    };
+    let mut retained_notices: BTreeSet<u64> = last_turn_anchor_index(&items)
+        .map(|index| chat::select_working_tail(&items[index + 1..], WORKING_TAIL_TOKEN_BUDGET))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| item_notice_seq(&item))
+        .collect();
     let anchor_items = visible_items;
-    let fitted = loop {
+    let (fitted, accepted_stage, bound_window) = loop {
         let required_notices: Vec<ConversationItem> = last_turn_anchor_index(anchor_items)
             .map(|index| &anchor_items[index + 1..])
             .unwrap_or_default()
@@ -1423,24 +1148,18 @@ async fn compact_full_replace(
             })
             .cloned()
             .collect();
-        let prepared_summary_source = if target_spec.is_some() {
-            prepare_target_summarizer_history(
-                summarizer_source(&items, &retained_notices),
-                &excluded,
-                &ctx.provider_scope,
-            )
-        } else {
-            prepare_compact_history_excluding(
-                summarizer_source(&items, &retained_notices),
-                &excluded,
-            )
-        };
+        let prepared_summary_source = prepare_compact_history_excluding(
+            summarizer_source(&items, &retained_notices),
+            &excluded,
+        );
         let summary_filter =
             protocol::filter_images_for_model(&prepared_summary_source, ctx.accepts_images);
         let summary_omitted = summary_filter.omitted;
         let summary_history = summary_filter.items;
         let mut last_error: Option<String> = None;
         let mut last_failure_was_overflow = false;
+        let mut last_bound_window: Option<u64> = None;
+        let mut last_overflow_input_tokens: Option<u64> = None;
         let mut cleaned = None;
         let mut stage = Some(CompactInputStage::Verbatim);
 
@@ -1449,81 +1168,120 @@ async fn compact_full_replace(
                 return Ok(CompactOutcome::Cancelled);
             }
             last_failure_was_overflow = false;
-            let (stage_tool_tokens, stage_tools) = if matches!(current, CompactInputStage::Verbatim)
-            {
-                (tool_tokens, tool_defs.clone())
-            } else {
-                (0, Vec::new())
-            };
-            let (request_items, stage_dropped_images) = compact_stage_items_with(
-                current,
-                &summary_history,
-                &prompt,
-                context_window,
-                stage_tool_tokens,
-                &required_notices,
-                target_spec.is_none(),
-                target_spec.is_some(),
-            );
-            let mut request = compact_summarizer_request(
-                &ctx.provider_scope,
-                current,
-                request_items,
-                stage_tools,
-            );
-            if let Some(path) = ctx.chat.persistent_path() {
-                if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
-                    request.image_root = Some(path.with_file_name(format!("{file_name}.images")));
-                }
-            }
-            if estimate_request_token_budget(&request).input_tokens() > context_window {
-                last_failure_was_overflow = true;
-                stage = if target_require_verbatim {
-                    None
-                } else {
-                    current.next()
-                };
-                if stage.is_none() {
-                    return Ok(CompactOutcome::Failed {
-                        message: last_error.unwrap_or_else(|| {
-                            "compaction failed: compact input exceeds context window".into()
+            // Rebind on each logical attempt, but reuse the frozen allocation
+            // when the inputs to stage fitting and cache stamping are unchanged.
+            let mut cached = None;
+            for _ in 0..MAX_SUMMARY_ATTEMPTS {
+                use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
+                let binding = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(CompactOutcome::Cancelled),
+                    res = SampleBinding::select(ctx, permit) => match res {
+                        Ok(binding) => binding,
+                        Err(error) => return Ok(CompactOutcome::Failed {
+                            message: error.to_string(),
+                            kind: CompactFailKind::Transient,
+                            bound_window: None,
                         }),
-                        kind: CompactFailKind::Size,
-                    });
-                }
-                continue;
-            }
+                    }
+                };
+                let stage_bound_window = binding.window();
+                last_bound_window = stage_bound_window;
+                let stage_scope = binding.scope();
+                let key = (
+                    stage_bound_window,
+                    stage_scope.clone(),
+                    binding.policy().clone(),
+                );
+                let (request, cache_trace, stage_dropped_images, request_input_tokens) =
+                    if let Some((_, prepared)) = cached.take().filter(|(old, _)| *old == key) {
+                        prepared
+                    } else {
+                        let stage_cap = stage_limit(stage_bound_window, current);
+                        let stage_input_cap = match stage_bound_window {
+                            Some(w) => w,
+                            None => stage_cap.saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS),
+                        };
+                        let (stage_tool_tokens, stage_tools) =
+                            if matches!(current, CompactInputStage::Verbatim) {
+                                let tokens = if stage_scope == &ctx.provider_scope {
+                                    tool_tokens
+                                } else {
+                                    estimate_compaction_tool_tokens(stage_scope, &tool_defs)
+                                };
+                                (tokens, tool_defs.clone())
+                            } else {
+                                (0, Vec::new())
+                            };
+                        let (request_items, stage_dropped_images) = compact_stage_items_with(
+                            current,
+                            &summary_history,
+                            &prompt,
+                            stage_bound_window,
+                            stage_tool_tokens,
+                            &required_notices,
+                            true,
+                            false,
+                        );
+                        let mut request = compact_summarizer_request(
+                            stage_scope,
+                            current,
+                            request_items,
+                            stage_tools,
+                        );
+                        if let Some(path) = ctx.chat.persistent_path() {
+                            if let Some(file_name) = path.file_name().and_then(|name| name.to_str())
+                            {
+                                request.image_root =
+                                    Some(path.with_file_name(format!("{file_name}.images")));
+                            }
+                        }
+                        let request_input_tokens =
+                            estimate_request_token_budget(&request).input_tokens();
+                        let exceeds_cap = request_input_tokens > stage_input_cap;
+                        let cannot_shrink = stage_bound_window.is_none()
+                            && last_overflow_input_tokens
+                                .is_some_and(|prev| request_input_tokens >= prev);
+                        if exceeds_cap || cannot_shrink {
+                            last_failure_was_overflow = true;
+                            stage = current.next();
+                            if stage.is_none() {
+                                let fallback = if cannot_shrink && !exceeds_cap {
+                                    "compaction failed: compact input cannot shrink after context overflow"
+                                } else {
+                                    "compaction failed: compact input exceeds context window"
+                                };
+                                return Ok(CompactOutcome::Failed {
+                                    message: last_error.unwrap_or_else(|| fallback.into()),
+                                    kind: CompactFailKind::Size,
+                                    bound_window: stage_bound_window,
+                                });
+                            }
+                            continue 'stages;
+                        }
 
-            // Stage producers above remain a separate preallocation boundary.
-            // Adoption owns this actual request through all retries and queues.
-            let budget = ctx.events.budget();
-            let mut request = protocol::RequestBuilder::adopt(request, budget.as_ref())
-                .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            if let Some(spec) = target_spec {
-                request.set_max_output_tokens(Some(spec.summary_token_cap));
-            }
-            super::turn::stamp_reasoning(&mut request, ctx, None)
-                .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
-            let binding = tokio::select! {
-                _ = cancel.cancelled() => return Ok(CompactOutcome::Cancelled),
-                res = SampleBinding::select(ctx, permit) => match res {
-                    Ok(binding) => binding,
-                    Err(error) => return Ok(CompactOutcome::Failed {
-                        message: error.to_string(), kind: CompactFailKind::Transient,
-                    }),
-                }
-            };
-            request
-                .set_route(binding.scope())
-                .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            let cache_trace =
-                stamp_prompt_cache(ctx, &mut request, &binding, CacheRequestKind::Compaction)
-                    .await?;
-            let request = request.freeze();
-            let mut attempt = 0;
-            while attempt < MAX_SUMMARY_ATTEMPTS {
-                attempt += 1;
+                        // Adoption owns this attempt through transport retries and queues.
+                        let budget = ctx.events.budget();
+                        let mut request = protocol::RequestBuilder::adopt(request, budget.as_ref())
+                            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+                        super::turn::stamp_reasoning(&mut request, ctx, None)
+                            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+                        request
+                            .set_route(binding.scope())
+                            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+                        let cache_trace = stamp_prompt_cache(
+                            ctx,
+                            &mut request,
+                            &binding,
+                            CacheRequestKind::Compaction,
+                        )
+                        .await?;
+                        (
+                            request.freeze(),
+                            cache_trace,
+                            stage_dropped_images,
+                            request_input_tokens,
+                        )
+                    };
                 if cancel.is_cancelled() {
                     return Ok(CompactOutcome::Cancelled);
                 }
@@ -1542,6 +1300,7 @@ async fn compact_full_replace(
                     return Ok(CompactOutcome::Failed {
                         message: error.to_string(),
                         kind: CompactFailKind::Transient,
+                        bound_window: stage_bound_window,
                     });
                 }
                 let sampled = drain_sample(
@@ -1554,6 +1313,23 @@ async fn compact_full_replace(
                 )
                 .await;
                 drop(current_guard);
+                if let SampleOut::Response { response, .. } = &sampled {
+                    super::prompt_cache::record_completion(
+                        &cache_trace,
+                        &request_id,
+                        CacheRequestKind::Compaction,
+                        response.usage.as_ref(),
+                    );
+                }
+                cached = Some((
+                    key,
+                    (
+                        request,
+                        cache_trace,
+                        stage_dropped_images,
+                        request_input_tokens,
+                    ),
+                ));
                 match sampled {
                     SampleOut::Outcome(TurnOutcome::Cancelled)
                     | SampleOut::Error(sampler::SamplingError::Cancelled) => {
@@ -1562,15 +1338,10 @@ async fn compact_full_replace(
                     SampleOut::Error(error) if error.is_context_overflow_hint() => {
                         last_error = Some(error.to_string());
                         last_failure_was_overflow = true;
+                        last_overflow_input_tokens = Some(request_input_tokens);
                         break;
                     }
                     SampleOut::Response { response, .. } => {
-                        super::prompt_cache::record_completion(
-                            &cache_trace,
-                            &request_id,
-                            CacheRequestKind::Compaction,
-                            response.usage.as_ref(),
-                        );
                         if response.stop_reason == Some(protocol::StopReason::MaxTokens) {
                             last_error =
                                 Some("compaction failed: summary truncated by max_tokens".into());
@@ -1597,7 +1368,8 @@ async fn compact_full_replace(
                             }
                             continue;
                         }
-                        cleaned = Some(format_compact_summary(&text));
+                        cleaned =
+                            Some((format_compact_summary(&text), current, stage_bound_window));
                         break 'stages;
                     }
                     SampleOut::Error(error) => {
@@ -1623,20 +1395,14 @@ async fn compact_full_replace(
                     }
                 }
             }
-            stage = if target_require_verbatim
-                || (target_spec.is_some() && !last_failure_was_overflow)
-            {
-                None
-            } else {
-                current.next()
-            };
+            stage = current.next();
         }
 
         if cancel.is_cancelled() {
             return Ok(CompactOutcome::Cancelled);
         }
 
-        let Some(cleaned) = cleaned else {
+        let Some((cleaned, accepted_stage, bound_window)) = cleaned else {
             return Ok(CompactOutcome::Failed {
                 message: last_error.unwrap_or_else(|| "compaction failed: empty summary".into()),
                 kind: if last_failure_was_overflow {
@@ -1644,6 +1410,7 @@ async fn compact_full_replace(
                 } else {
                     CompactFailKind::Transient
                 },
+                bound_window: last_bound_window,
             });
         };
 
@@ -1668,25 +1435,7 @@ async fn compact_full_replace(
                         }
                     }
                 }
-                if let Some(spec) = target_spec {
-                    match item {
-                        ConversationItem::Reasoning(r) => {
-                            super::model_switch::is_target_replayable_reasoning(
-                                r,
-                                spec.target_scope,
-                            )
-                        }
-                        ConversationItem::BackendToolCall(b) => {
-                            super::model_switch::is_target_replayable_backend_tool_call(
-                                b,
-                                spec.target_scope,
-                            )
-                        }
-                        _ => true,
-                    }
-                } else {
-                    true
-                }
+                true
             })
             .map(|(_, item)| item)
             .cloned()
@@ -1708,20 +1457,28 @@ async fn compact_full_replace(
                 return Ok(CompactOutcome::Failed {
                     message: "compaction failed: no system message in conversation history".into(),
                     kind: CompactFailKind::Transient,
+                    bound_window,
                 });
             }
         };
+        let stage_fit_budget = stage_limit(bound_window, accepted_stage);
+        let mut stage_eval_ctx = eval_ctx;
+        stage_eval_ctx.budget = stage_fit_budget;
         let mut fitted = new_items;
-        let assembled_request_tokens = eval_ctx.estimate_tokens(&fitted);
-        if assembled_request_tokens > fit_budget {
-            fitted = shrink_assembled_history_excluding(fitted, assembled_request_tokens, eval_ctx);
+        let assembled_request_tokens = stage_eval_ctx.estimate_tokens(&fitted);
+        if assembled_request_tokens > stage_fit_budget {
+            fitted = shrink_assembled_history_excluding(
+                fitted,
+                assembled_request_tokens,
+                stage_eval_ctx,
+            );
         }
-        if eval_ctx.estimate_tokens(&fitted) > fit_budget {
+        if stage_eval_ctx.estimate_tokens(&fitted) > stage_fit_budget {
             if let Some(plan) = agents_plan {
-                fitted = fit_agents_md_compaction_reminder(fitted, plan, eval_ctx);
+                fitted = fit_agents_md_compaction_reminder(fitted, plan, stage_eval_ctx);
             }
         }
-        if eval_ctx.estimate_tokens(&fitted) > fit_budget {
+        if stage_eval_ctx.estimate_tokens(&fitted) > stage_fit_budget {
             fitted = drop_extra_compaction_reminders(
                 fitted,
                 &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
@@ -1735,63 +1492,49 @@ async fn compact_full_replace(
             })
             .collect();
         if !lost_notices.is_empty() {
-            if target_spec.is_some() {
-                return Ok(CompactOutcome::Failed {
-                    message: "compacted context could not retain late notices within target budget"
-                        .into(),
-                    kind: CompactFailKind::Size,
-                });
-            }
             // Each retry moves every lost notice into the summary input. The set
             // strictly shrinks, bounding retries by the original retained notices.
             retained_notices.retain(|sequence| !lost_notices.contains(sequence));
             continue;
         }
-        break fitted;
+        break (fitted, accepted_stage, bound_window);
     };
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
-    let mut fitted = fitted;
+    let fitted = fitted;
     let candidate_tokens = eval_ctx.estimate_tokens(&fitted);
-    if let Some(spec) = target_spec {
-        if candidate_tokens > spec.target_budget_tokens {
-            return Ok(CompactOutcome::Failed {
-                message: format!(
-                    "compacted context ({candidate_tokens} tokens) exceeds target budget ({} tokens)",
-                    spec.target_budget_tokens
-                ),
-                kind: CompactFailKind::Size,
-            });
-        }
-    }
-    if let Some(partition) = target_partition {
-        fitted.extend(partition.trailing_excluded);
+    let commit_cap = match bound_window {
+        Some(w) => w.max(candidate_tokens),
+        None => stage_limit(None, accepted_stage),
+    };
+    if bound_window.is_none() && candidate_tokens > commit_cap {
+        return Ok(CompactOutcome::Failed {
+            message: "compaction failed: candidate exceeds working budget".into(),
+            kind: CompactFailKind::Size,
+            bound_window: None,
+        });
     }
     ctx.chat.capture_rewind_history(&items).await?;
     let tools_for_budget = tool_defs.clone();
     let extension_for_budget = extension_context.to_string();
-    let scope = fit_scope.clone();
-    let excluded_for_budget = target_excluded.cloned().unwrap_or_default();
+    let scope = ctx.provider_scope.clone();
+    let accepts_images = ctx.accepts_images;
+    // Known-window compaction may still commit an irreducible skeleton; unknown-window
+    // compaction enforces its independent cap above and again after merging notices.
     let budget_snapshot = snapshot.clone();
-    // An irreducible skeleton may still exceed the window for standard compaction.
-    // Target-constrained compaction rejects overflow above and enforces strict target budget B.
     let budget = CompactCommitBudget {
-        context_window: target_spec.map_or_else(
-            || context_window.max(candidate_tokens),
-            |spec| spec.target_budget_tokens,
-        ),
+        context_window: commit_cap,
         estimate: Arc::new(move |merged| {
             estimate_candidate_request_tokens(
-                budget_snapshot.candidate_model_context(merged, &excluded_for_budget),
+                budget_snapshot.candidate_model_context(merged, &BTreeSet::new()),
                 &tools_for_budget,
                 &extension_for_budget,
                 &scope,
-                fit_accepts_images,
+                accepts_images,
             )
         }),
     };
-    await_before_compaction_commit_pause(ctx, cancel).await;
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
@@ -1807,8 +1550,10 @@ async fn compact_full_replace(
         return Ok(CompactOutcome::Failed {
             message: "compaction persistence failed before commit".into(),
             kind: CompactFailKind::Transient,
+            bound_window,
         });
     }
+    ctx.context_state.invalidate();
     super::file_read_history::compact_file_reads(ctx, &committed, &mut reads_ready, cancel).await?;
     drop(reads_ready);
     ctx.events.set_history_epoch(committed.epoch);
@@ -1857,6 +1602,7 @@ async fn compact_full_replace(
         after_tokens,
         request_tokens,
         retained_summary,
+        bound_window,
     })
 }
 
@@ -2332,7 +2078,7 @@ fn render_compaction_agents_reminder(
 fn fit_agents_md_compaction_reminder(
     mut fitted: Vec<ConversationItem>,
     plan: &CompactionAgentPlan,
-    eval: TargetEvalContext<'_>,
+    eval: CompactionEvalContext<'_>,
 ) -> Vec<ConversationItem> {
     let Some(idx) = fitted.iter().position(|item| {
         matches!(
@@ -2603,7 +2349,7 @@ fn lossy_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
 fn shrink_assembled_history_excluding(
     mut fitted: Vec<ConversationItem>,
     mut assembled_request_tokens: u64,
-    eval: TargetEvalContext<'_>,
+    eval: CompactionEvalContext<'_>,
 ) -> Vec<ConversationItem> {
     if eval.excluded.is_none_or(BTreeSet::is_empty) {
         return shrink_assembled_history(
@@ -3044,14 +2790,16 @@ pub(crate) fn compact_decision_tokens(
     }
 }
 
+pub(crate) fn compact_at(w: u64, p: u8) -> u64 {
+    (u128::from(w) * u128::from(p.min(100))).div_ceil(100) as u64
+}
+
 pub(crate) fn should_auto_compact(
     estimated_input_tokens: u64,
     context_window: u64,
     threshold_percent: u8,
 ) -> bool {
-    context_window > 0
-        && estimated_input_tokens.saturating_mul(100)
-            >= context_window.saturating_mul(u64::from(threshold_percent))
+    context_window > 0 && estimated_input_tokens >= compact_at(context_window, threshold_percent)
 }
 
 pub(crate) fn build_summarizer_prompt(focus: Option<&str>) -> String {
@@ -3277,6 +3025,49 @@ mod tests {
     }
 
     #[test]
+    fn unknown_stage_reserve_leaves_history_room() {
+        use CompactInputStage::*;
+        let caps = [Verbatim, Fitted, Lossy].map(|s| stage_limit(None, s));
+        assert_eq!(caps, [65536, 49152, 40960]);
+        assert_eq!(stage_limit(Some(10001), Lossy), 10001);
+        assert_eq!(compact_input_budget(caps[1], 0), 16384);
+    }
+
+    #[test]
+    fn unknown_lossy_stage_respects_reserve_adjusted_cap() {
+        let history = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u", 1),
+            ConversationItem::assistant("x".repeat(60_000), vec![]),
+        ];
+        let prompt = ConversationItem::user("summarize");
+        let (items, _) = compact_stage_items_with(
+            CompactInputStage::Lossy,
+            &history,
+            &prompt,
+            None,
+            0,
+            &[],
+            true,
+            false,
+        );
+        let request = compact_summarizer_request(
+            &ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "gpt-5"),
+            CompactInputStage::Lossy,
+            items,
+            Vec::new(),
+        );
+        let input_cap = stage_limit(None, CompactInputStage::Lossy) - SUMMARY_BUDGET_RESERVE_TOKENS;
+        assert_eq!(input_cap, 8_192);
+        assert!(
+            estimate_request_token_budget(&request).input_tokens() <= input_cap,
+            "unknown Lossy request exceeded reserve-adjusted cap: {} > {}",
+            estimate_request_token_budget(&request).input_tokens(),
+            input_cap
+        );
+    }
+
+    #[test]
     fn lossy_budget_is_seventy_percent_minus_tools() {
         assert_eq!(lossy_input_budget(100_000, 0), 70_000);
         assert_eq!(lossy_input_budget(100_000, 5_000), 65_000);
@@ -3318,6 +3109,8 @@ mod tests {
 
     #[test]
     fn auto_compact_threshold_does_not_round_down_small_windows() {
+        assert_eq!(compact_at(3, 50), 2);
+        assert_eq!(compact_at(100, 120), 100);
         assert!(!should_auto_compact(1, 3, 50));
         assert!(should_auto_compact(2, 3, 50));
     }
@@ -4599,7 +4392,7 @@ mod tests {
             9,
             "all three actual stages retry three times"
         );
-        for stage in requests.chunks_exact(3) {
+        for stage in requests.as_chunks::<3>().0 {
             assert!(
                 stage[0].items.len() > 1,
                 "real nonempty stage storage, not an empty Vec sentinel"
@@ -5226,6 +5019,57 @@ mod tests {
         // Trailing half tag must be rejected.
         let half_tag = format!("{}<summar", "Plain body ".repeat(60));
         assert_eq!(format_compact_summary(&half_tag), "");
+    }
+
+    #[tokio::test]
+    async fn summary_retry_rebinds_window_after_truncated_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("retry.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut response = ConversationResponse::assistant("truncated", vec![]);
+        response.stop_reason = Some(protocol::StopReason::MaxTokens);
+        let (sampler, probe) = scripted_handle(vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response,
+                }],
+            },
+            completed_text(&"second summary ".repeat(100)),
+        ]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler.clone(),
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&chat, 2, "work").await;
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        // Even the summarizer prompt alone no longer fits.
+        sampler.test_set_runtime_windows(1, 1);
+        release.notify_one();
+        let result = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+        assert!(result.is_err());
+        assert!(!chat
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .any(is_continuation_reminder));
     }
 
     #[tokio::test]
@@ -5940,6 +5784,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let roots = skills::DiscoveryRoots {
             cwd: PathBuf::from("/remote/repo"),
@@ -5988,1015 +5833,5 @@ mod tests {
             &HashSet::new(),
             false,
         ));
-    }
-
-    fn target_test_ctx(
-        dir: &Path,
-        name: &str,
-        chat: ChatStateHandle,
-        sampler: sampler::SamplerHandle,
-        provider_scope: ProviderScope,
-    ) -> (TurnCtx, super::super::SessionEventReceiver) {
-        let (events, rx) = super::super::session_event_channel();
-        let ctx = TurnCtx {
-            workspace: None,
-            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
-            sampler,
-            current_request_id: Arc::new(std::sync::Mutex::new(None)),
-            chat,
-            bridge: Arc::new(tools::ToolBridge::mvp()),
-            permission: Arc::new(AtomicPermission::deny_by_default()),
-            provider_scope,
-            policy: tools::SessionPolicy::default(),
-            events,
-            max_turns: None,
-            rewind: Arc::new(super::super::RewindState::new(dir.join(name))),
-            compact: super::super::CompactPolicy::new(),
-            cwd: dir.to_path_buf(),
-            extensions: super::super::ExtensionOps::disabled(),
-            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            test_hooks: super::super::TurnTestHooks::default(),
-            accepts_images: true,
-            routes: Vec::new(),
-            default_thinking_level: ThinkingLevel::Medium,
-            route_name: String::new(),
-            reasoning: false,
-            thinking_level: TurnCtx::idle_thinking_level(),
-            thinking_map: BTreeMap::new(),
-            sampling_blocked: false,
-            startup_route: None,
-            live_route: None,
-            steer_note: super::super::INTERJECTION_NOTE,
-            resume_queue_after_cancel: false,
-            changes: None,
-            executor_session_id: String::new(),
-            change_turn: TurnCtx::idle_change_turn(),
-            background_task_auto_wake: true,
-            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
-            inbox_drainer: None,
-            current_turn_id: TurnCtx::idle_current_turn_id(),
-            live_root_policy: None,
-            caller_taint: None,
-            event_correlation: None,
-            tandrio_home: None,
-            protected_skill_roots: Vec::new(),
-            repo_root: None,
-            auto_title_enabled: false,
-            aux_model: TurnCtx::idle_aux_model(),
-            effort_auto: TurnCtx::idle_effort_auto(),
-            agents_md_enabled: false,
-            discovery_files: None,
-            role_catalog: TurnCtx::idle_role_catalog(),
-            system_prompt_spec: None,
-            agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
-            agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
-            request_surfaces: TurnCtx::idle_request_surfaces(),
-            inherited_fork_surface: None,
-            workspace_trust_source: None,
-            pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
-        };
-        (ctx, rx)
-    }
-
-    #[tokio::test]
-    async fn target_compaction_rejects_summaryless_foreign_backend_tool_call_without_placeholder() {
-        let dir = tempfile::tempdir().unwrap();
-        let current_scope = ProviderScope::new(ApiBackend::Responses, "openai", "gpt-cur");
-        let target_scope =
-            ProviderScope::new(ApiBackend::ChatCompletions, "other", "deepseek-target");
-        let third_scope = ProviderScope::new(ApiBackend::Responses, "third", "o-third");
-
-        // 0. Fitted stage under target compaction must never synthesize "[Backend tool call: ...]".
-        let summaryless_call = ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
-            scope: current_scope.clone(),
-            id: "btc-fitted".into(),
-            name: "web_search".into(),
-            raw: protocol::ProviderRawItem::new(r#"{"type":"web_search_call"}"#.into()).unwrap(),
-            summary: None,
-        });
-        let (fitted_target, _) = compact_stage_items_with(
-            CompactInputStage::Fitted,
-            &[ConversationItem::system("sys"), summaryless_call],
-            &ConversationItem::user("summarize"),
-            64_000,
-            0,
-            &[],
-            false,
-            true,
-        );
-        assert!(fitted_target.iter().all(|item| match item {
-            ConversationItem::Assistant(a) => !a.content.contains("[Backend tool call:"),
-            _ => true,
-        }));
-
-        // 1. Non-current summaryless foreign BackendToolCall must fail without fabricating "[Backend tool call: ...]".
-        let chat_reject = ChatStateHandle::spawn(dir.path().join("reject.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        chat_reject
-            .push_indexed_user_message("u1".into(), 1)
-            .await
-            .unwrap();
-        chat_reject
-            .push_item(ConversationItem::BackendToolCall(
-                protocol::BackendToolCallItem {
-                    scope: third_scope,
-                    id: "btc-third".into(),
-                    name: "web_search".into(),
-                    raw: protocol::ProviderRawItem::new(r#"{"type":"web_search_call"}"#.into())
-                        .unwrap(),
-                    summary: None,
-                },
-            ))
-            .await
-            .unwrap();
-        chat_reject
-            .push_assistant(AssistantItem {
-                content: "done".into(),
-                tool_calls: vec![],
-                created_at: None,
-                display: None,
-                phase: None,
-                responses_tool_ids_paired: None,
-            })
-            .await
-            .unwrap();
-        chat_reject
-            .push_indexed_user_message("u2".into(), 2)
-            .await
-            .unwrap();
-        let (sampler_reject, probe_reject) =
-            scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
-        let (ctx_reject, _rx_reject) = target_test_ctx(
-            dir.path(),
-            "reject.jsonl",
-            chat_reject,
-            sampler_reject,
-            current_scope.clone(),
-        );
-        let tools_snap = ctx_reject
-            .extensions
-            .turn_snapshot(&ctx_reject.bridge)
-            .tools;
-        let cancel = CancellationToken::new();
-        let omitted_flag = AtomicBool::new(false);
-        let outcome = compact_chat_for_target(
-            &ctx_reject,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &omitted_flag,
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: 16_000,
-                summary_token_cap: 1_024,
-                require_verbatim_current_scope: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            outcome,
-            CompactOutcome::Failed { ref message, .. }
-                if message.contains("summaryless foreign backend tool call")
-        ));
-        assert!(
-            probe_reject.captured_requests().is_empty(),
-            "must reject summaryless foreign BackendToolCall without sending Fitted placeholder"
-        );
-
-        // 2. When require_verbatim_current_scope = true and Verbatim overflows active window,
-        //    refuse fallback to Fitted/Lossy and fail cleanly with CompactFailKind::Size.
-        let chat_overflow = ChatStateHandle::spawn(dir.path().join("overflow.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        chat_overflow
-            .push_indexed_user_message("u1".into(), 1)
-            .await
-            .unwrap();
-        chat_overflow
-            .push_item(ConversationItem::BackendToolCall(
-                protocol::BackendToolCallItem {
-                    scope: current_scope.clone(),
-                    id: "btc-cur".into(),
-                    name: "web_search".into(),
-                    raw: protocol::ProviderRawItem::new(format!(
-                        r#"{{"type":"web_search_call","payload":"{}"}}"#,
-                        "x".repeat(2_000)
-                    ))
-                    .unwrap(),
-                    summary: None,
-                },
-            ))
-            .await
-            .unwrap();
-        let (sampler_overflow, probe_overflow) = scripted_handle_with_limits(
-            vec![completed_text(&"valid summary ".repeat(50))],
-            128,
-            32,
-        );
-        let (ctx_overflow, _rx_overflow) = target_test_ctx(
-            dir.path(),
-            "overflow.jsonl",
-            chat_overflow,
-            sampler_overflow,
-            current_scope.clone(),
-        );
-        let overflow_out = compact_chat_for_target(
-            &ctx_overflow,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: 16_000,
-                summary_token_cap: 512,
-                require_verbatim_current_scope: true,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            overflow_out,
-            CompactOutcome::Failed {
-                kind: CompactFailKind::Size,
-                ..
-            }
-        ));
-        assert!(
-            probe_overflow.captured_requests().is_empty(),
-            "must NOT fall back to Fitted/Lossy when require_verbatim_current_scope is true"
-        );
-
-        // 3. When Verbatim fits active window with require_verbatim_current_scope = true:
-        //    summarizer receives current_scope Reasoning & BackendToolCall verbatim + max_output_tokens,
-        //    and assembled target history strips non-target-replayable Reasoning & BackendToolCall.
-        let chat_ok = ChatStateHandle::spawn(dir.path().join("ok.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        chat_ok
-            .push_indexed_user_message("u1".into(), 1)
-            .await
-            .unwrap();
-        let cur_reasoning = ConversationItem::Reasoning(protocol::ReasoningItem {
-            scope: current_scope.clone(),
-            text: None,
-            encrypted: Some("enc-current".into()),
-            id: Some("rs-cur".into()),
-            raw: None,
-            duration_ms: None,
-        });
-        let cur_btc = ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
-            scope: current_scope.clone(),
-            id: "btc-ok".into(),
-            name: "web_search".into(),
-            raw: protocol::ProviderRawItem::new(r#"{"type":"web_search_call"}"#.into()).unwrap(),
-            summary: None,
-        });
-        chat_ok.push_item(cur_reasoning.clone()).await.unwrap();
-        chat_ok.push_item(cur_btc.clone()).await.unwrap();
-        chat_ok
-            .push_indexed_user_message("u2".into(), 2)
-            .await
-            .unwrap();
-        // Post-anchor non-target-replayable items must be stripped from target tail and kept in summarizer_source.
-        chat_ok.push_item(cur_reasoning.clone()).await.unwrap();
-        chat_ok.push_item(cur_btc.clone()).await.unwrap();
-
-        let (sampler_ok, probe_ok) = scripted_handle_with_limits(
-            vec![completed_text(&"valid summary ".repeat(45))],
-            64_000,
-            4_096,
-        );
-        let (ctx_ok, _rx_ok) = target_test_ctx(
-            dir.path(),
-            "ok.jsonl",
-            chat_ok.clone(),
-            sampler_ok,
-            current_scope,
-        );
-        let ok_out = compact_chat_for_target(
-            &ctx_ok,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: 16_000,
-                summary_token_cap: 777,
-                require_verbatim_current_scope: true,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(ok_out, CompactOutcome::Compacted { .. }));
-        let reqs = probe_ok.captured_requests();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].max_output_tokens(), Some(777));
-        assert!(reqs[0].items.contains(&cur_reasoning));
-        assert!(reqs[0].items.contains(&cur_btc));
-        let final_items = chat_ok.items().await.unwrap();
-        assert!(final_items.iter().all(|item| !matches!(
-            item,
-            ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)
-        )));
-    }
-
-    #[tokio::test]
-    async fn target_compaction_single_pass_folds_overflowing_notices_and_rejects_oversized_candidate_before_commit(
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let current_scope = ProviderScope::new(ApiBackend::ChatCompletions, "old", "old-model");
-        let target_scope = ProviderScope::new(ApiBackend::ChatCompletions, "new", "new-model");
-        let cancel = CancellationToken::new();
-
-        // A. Huge post-anchor notice cannot fit target_budget_tokens alongside skeleton -> excluded
-        //    from initial retained_notices up front and folded into summarizer_source in 1 pass.
-        let chat_fold = ChatStateHandle::spawn(dir.path().join("fold.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        chat_fold
-            .push_indexed_user_message("u1".into(), 1)
-            .await
-            .unwrap();
-        chat_fold
-            .push_assistant(AssistantItem {
-                content: "a1".into(),
-                tool_calls: vec![],
-                created_at: None,
-                display: None,
-                phase: None,
-                responses_tool_ids_paired: None,
-            })
-            .await
-            .unwrap();
-        chat_fold
-            .push_indexed_user_message("u2".into(), 2)
-            .await
-            .unwrap();
-        chat_fold
-            .append_agent_message(protocol::AgentMessageDraft {
-                message_id: "msg-large".into(),
-                sender_session_id: "s-sub".into(),
-                sender_path: "/sub".into(),
-                recipient_session_id: "s-root".into(),
-                recipient_path: "/root".into(),
-                kind: protocol::AgentMessageKind::TurnResult,
-                turn_id: Some("t1".into()),
-                status: Some(protocol::AgentTurnStatus::Completed),
-                body: "N".repeat(4_000),
-                truncated: false,
-            })
-            .await
-            .unwrap();
-
-        let summary_text = "valid summary ".repeat(40);
-        let (sampler_fold, probe_fold) =
-            scripted_handle_with_limits(vec![completed_text(&summary_text)], 64_000, 4_096);
-        let (ctx_fold, _rx_fold) = target_test_ctx(
-            dir.path(),
-            "fold.jsonl",
-            chat_fold.clone(),
-            sampler_fold,
-            current_scope.clone(),
-        );
-        let tools_snap = ctx_fold.extensions.turn_snapshot(&ctx_fold.bridge).tools;
-        let tool_defs = tools_snap.definitions();
-        let live_env = resolve_live_environment(&ctx_fold);
-        let bare_skeleton = vec![
-            ConversationItem::system("sys"),
-            ConversationItem::user(live_env.clone()),
-            ConversationItem::indexed_user("u2", 2),
-            ConversationItem::SystemReminder(protocol::SystemReminderItem {
-                content: format!("{CONTINUATION_PREFIX}{summary_text}"),
-                compaction_summary: true,
-                fork_file_invalidations: Vec::new(),
-            }),
-        ];
-        let skeleton_plus_summary =
-            estimate_candidate_request_tokens(bare_skeleton, &tool_defs, "", &target_scope, false);
-        // Budget accommodates compacted skeleton + summary, but NOT the 4000-byte notice.
-        let fold_out = compact_chat_for_target(
-            &ctx_fold,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: skeleton_plus_summary + 120,
-                summary_token_cap: 300,
-                require_verbatim_current_scope: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(fold_out, CompactOutcome::Compacted { .. }));
-        let fold_reqs = probe_fold.captured_requests();
-        assert_eq!(fold_reqs.len(), 1, "must finish in a single summary pass");
-        assert!(fold_reqs[0].items.iter().any(|item| matches!(
-            item,
-            ConversationItem::AgentMessage(msg) if msg.message_id == "msg-large"
-        )));
-
-        // B. Oversized summary causes candidate_tokens > target_budget_tokens -> fails BEFORE
-        //    capture_rewind_history or commit_compact in a single summary pass.
-        let chat_over = ChatStateHandle::spawn(dir.path().join("over.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        chat_over
-            .push_indexed_user_message("u1".into(), 1)
-            .await
-            .unwrap();
-        chat_over
-            .push_assistant(AssistantItem {
-                content: "a1".into(),
-                tool_calls: vec![],
-                created_at: None,
-                display: None,
-                phase: None,
-                responses_tool_ids_paired: None,
-            })
-            .await
-            .unwrap();
-        chat_over
-            .push_indexed_user_message("u2".into(), 2)
-            .await
-            .unwrap();
-        let before_items = chat_over.items().await.unwrap();
-        let (sampler_over, probe_over) = scripted_handle_with_limits(
-            vec![completed_text(&"oversized summary ".repeat(200))],
-            64_000,
-            4_096,
-        );
-        let (ctx_over, _rx_over) = target_test_ctx(
-            dir.path(),
-            "over.jsonl",
-            chat_over.clone(),
-            sampler_over,
-            current_scope.clone(),
-        );
-        let over_out = compact_chat_for_target(
-            &ctx_over,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: skeleton_plus_summary + 50,
-                summary_token_cap: 250,
-                require_verbatim_current_scope: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            over_out,
-            CompactOutcome::Failed {
-                kind: CompactFailKind::Size,
-                ..
-            }
-        ));
-        assert_eq!(probe_over.captured_requests().len(), 1);
-        assert_eq!(chat_over.items().await.unwrap(), before_items);
-        assert!(!chat::rewind_history_path(&dir.path().join("over.jsonl")).exists());
-
-        // C. Retained notice fits with 500-char seed, yet gets dropped when actual summary
-        //    is longer -> fails in a single pass without retrying summarizer.
-        let chat_lost = ChatStateHandle::spawn(dir.path().join("lost.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        chat_lost
-            .push_indexed_user_message("u1".into(), 1)
-            .await
-            .unwrap();
-        chat_lost
-            .push_assistant(AssistantItem {
-                content: "a1".into(),
-                tool_calls: vec![],
-                created_at: None,
-                display: None,
-                phase: None,
-                responses_tool_ids_paired: None,
-            })
-            .await
-            .unwrap();
-        chat_lost
-            .push_indexed_user_message("u2".into(), 2)
-            .await
-            .unwrap();
-        chat_lost
-            .append_agent_message(protocol::AgentMessageDraft {
-                message_id: "msg-edge".into(),
-                sender_session_id: "s-sub".into(),
-                sender_path: "/sub".into(),
-                recipient_session_id: "s-root".into(),
-                recipient_path: "/root".into(),
-                kind: protocol::AgentMessageKind::TurnResult,
-                turn_id: Some("t2".into()),
-                status: Some(protocol::AgentTurnStatus::Completed),
-                body: "M".repeat(1_200),
-                truncated: false,
-            })
-            .await
-            .unwrap();
-        let lost_items = chat_lost.items().await.unwrap();
-        let notice_item = lost_items.last().unwrap().clone();
-        let seed_skeleton_with_notice = vec![
-            ConversationItem::system("sys"),
-            ConversationItem::user(live_env),
-            ConversationItem::indexed_user("u2", 2),
-            notice_item,
-            ConversationItem::SystemReminder(protocol::SystemReminderItem {
-                content: format!(
-                    "{CONTINUATION_PREFIX}{}",
-                    "x".repeat(MIN_SUMMARY_SEED_CHARS)
-                ),
-                compaction_summary: true,
-                fork_file_invalidations: Vec::new(),
-            }),
-        ];
-        let seed_with_notice_tokens = estimate_candidate_request_tokens(
-            seed_skeleton_with_notice,
-            &tool_defs,
-            "",
-            &target_scope,
-            false,
-        );
-        let (sampler_lost, probe_lost) = scripted_handle_with_limits(
-            vec![
-                completed_text(&"longer summary ".repeat(80)),
-                completed_text(&"valid summary ".repeat(40)),
-            ],
-            64_000,
-            4_096,
-        );
-        let (ctx_lost, _rx_lost) = target_test_ctx(
-            dir.path(),
-            "lost.jsonl",
-            chat_lost.clone(),
-            sampler_lost,
-            current_scope,
-        );
-        let lost_out = compact_chat_for_target(
-            &ctx_lost,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: seed_with_notice_tokens + 10,
-                summary_token_cap: 300,
-                require_verbatim_current_scope: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            lost_out,
-            CompactOutcome::Failed {
-                kind: CompactFailKind::Size,
-                ref message,
-            } if message.contains("could not retain late notices")
-        ));
-        assert_eq!(
-            probe_lost.captured_requests().len(),
-            1,
-            "target compaction must NEVER retry a second summary pass"
-        );
-    }
-
-    #[tokio::test]
-    async fn target_compaction_excludes_excluded_last_turn_from_budget_and_preserves_boundary() {
-        let dir = tempfile::tempdir().unwrap();
-        let current_scope = ProviderScope::new(ApiBackend::ChatCompletions, "old", "old-model");
-        let target_scope = ProviderScope::new(ApiBackend::ChatCompletions, "new", "new-model");
-        let cancel = CancellationToken::new();
-
-        // Subcase A: Last turn (p2) is excluded and much larger than target_budget_tokens.
-        // Target compaction must judge budget on visible target reading view, succeed,
-        // preserve p2 in persisted items + excluded_prompt_indexes, and pass verify_final_target_fit.
-        let chat_a = ChatStateHandle::spawn(dir.path().join("excl_a.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        let p1 = chat_a.reserve_prompt_index().await.unwrap();
-        chat_a
-            .push_indexed_user_message("visible turn 1".into(), p1)
-            .await
-            .unwrap();
-        chat_a
-            .push_assistant(AssistantItem {
-                content: "reply 1".into(),
-                tool_calls: vec![],
-                created_at: None,
-                display: None,
-                phase: None,
-                responses_tool_ids_paired: None,
-            })
-            .await
-            .unwrap();
-        let p2 = chat_a.reserve_prompt_index().await.unwrap();
-        chat_a
-            .push_indexed_user_message("E".repeat(12_000), p2)
-            .await
-            .unwrap();
-        chat_a.associate_prompt_id("turn-excl-a", p2).await.unwrap();
-        chat_a
-            .exclude_turn_from_model_context("turn-excl-a")
-            .await
-            .unwrap();
-
-        let summary_text = "valid summary ".repeat(40);
-        let (sampler_a, _probe_a) =
-            scripted_handle_with_limits(vec![completed_text(&summary_text)], 64_000, 4_096);
-        let (ctx_a, _rx_a) = target_test_ctx(
-            dir.path(),
-            "excl_a.jsonl",
-            chat_a.clone(),
-            sampler_a,
-            current_scope.clone(),
-        );
-        let tools_snap = ctx_a.extensions.turn_snapshot(&ctx_a.bridge).tools;
-        let tool_defs = tools_snap.definitions();
-        let live_env = resolve_live_environment(&ctx_a);
-        let visible_base_tokens = estimate_candidate_request_tokens(
-            vec![
-                ConversationItem::system("sys"),
-                ConversationItem::user(live_env.clone()),
-            ],
-            &tool_defs,
-            "",
-            &target_scope,
-            false,
-        );
-        // Budget fits visible reading view, while excluded p2 alone is 3,000+ tokens larger.
-        let budget_a = visible_base_tokens + 400;
-        let out_a = compact_chat_for_target(
-            &ctx_a,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: budget_a,
-                summary_token_cap: 300,
-                require_verbatim_current_scope: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(out_a, CompactOutcome::Compacted { .. }),
-            "excluded last turn must not inflate target budget and fail with Size"
-        );
-        let excluded_after_a = chat_a.excluded_prompt_indexes().await.unwrap();
-        assert!(
-            excluded_after_a.contains(&p2),
-            "commit_compact must preserve excluded prompt boundary: {excluded_after_a:?}"
-        );
-        let items_after_a = chat_a.items().await.unwrap();
-        let visible_after_a = chat::omit_excluded_turns(&items_after_a, &excluded_after_a);
-        assert!(
-            visible_after_a.iter().any(
-                |item| matches!(item, ConversationItem::User(u) if u.content == "visible turn 1")
-            ),
-            "visible turn 1 must be preserved as last visible anchor: {visible_after_a:?}"
-        );
-        assert!(
-            visible_after_a.iter().any(is_continuation_reminder),
-            "compaction summary must remain visible after omit_excluded_turns: {visible_after_a:?}"
-        );
-        assert!(super::super::model_switch::verify_final_target_fit(
-            &items_after_a,
-            &excluded_after_a,
-            &live_env,
-            "",
-            &tool_defs,
-            &target_scope,
-            false,
-            &current_scope,
-            budget_a,
-        )
-        .is_ok());
-
-        // Subcase B: Huge excluded turn p2 followed by an un-excluded interjection + AgentMessage notice.
-        // Visible tail + notice fits target_budget_tokens, so initial_tail & shrink must NOT drop
-        // or over-truncate the notice because of p2's excluded token weight.
-        let chat_b = ChatStateHandle::spawn(dir.path().join("excl_b.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        let bp1 = chat_b.reserve_prompt_index().await.unwrap();
-        chat_b
-            .push_indexed_user_message("visible turn 1".into(), bp1)
-            .await
-            .unwrap();
-        chat_b
-            .push_assistant(AssistantItem {
-                content: "reply 1".into(),
-                tool_calls: vec![],
-                created_at: None,
-                display: None,
-                phase: None,
-                responses_tool_ids_paired: None,
-            })
-            .await
-            .unwrap();
-        let bp2 = chat_b.reserve_prompt_index().await.unwrap();
-        chat_b
-            .push_indexed_user_message("E".repeat(12_000), bp2)
-            .await
-            .unwrap();
-        chat_b
-            .associate_prompt_id("turn-excl-b", bp2)
-            .await
-            .unwrap();
-        chat_b
-            .exclude_turn_from_model_context("turn-excl-b")
-            .await
-            .unwrap();
-        chat_b
-            .push_item(ConversationItem::interjection_user("keep steer"))
-            .await
-            .unwrap();
-        chat_b
-            .append_agent_message(protocol::AgentMessageDraft {
-                message_id: "msg-keep".into(),
-                sender_session_id: "s-sub".into(),
-                sender_path: "/sub".into(),
-                recipient_session_id: "s-root".into(),
-                recipient_path: "/root".into(),
-                kind: protocol::AgentMessageKind::TurnResult,
-                turn_id: Some("t-keep".into()),
-                status: Some(protocol::AgentTurnStatus::Completed),
-                body: "keep this notice".into(),
-                truncated: false,
-            })
-            .await
-            .unwrap();
-
-        let items_b_before = chat_b.items().await.unwrap();
-        let notice_b = items_b_before.last().unwrap().clone();
-        let visible_skeleton_b = vec![
-            ConversationItem::system("sys"),
-            ConversationItem::user(live_env.clone()),
-            ConversationItem::interjection_user("keep steer"),
-            notice_b,
-            ConversationItem::SystemReminder(protocol::SystemReminderItem {
-                content: format!("{CONTINUATION_PREFIX}{summary_text}"),
-                compaction_summary: true,
-                fork_file_invalidations: Vec::new(),
-            }),
-        ];
-        let budget_b = estimate_candidate_request_tokens(
-            visible_skeleton_b,
-            &tool_defs,
-            "",
-            &target_scope,
-            false,
-        ) + 100;
-        let (sampler_b, probe_b) =
-            scripted_handle_with_limits(vec![completed_text(&summary_text)], 64_000, 4_096);
-        let (ctx_b, _rx_b) = target_test_ctx(
-            dir.path(),
-            "excl_b.jsonl",
-            chat_b.clone(),
-            sampler_b,
-            current_scope.clone(),
-        );
-        let out_b = compact_chat_for_target(
-            &ctx_b,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: budget_b,
-                summary_token_cap: 300,
-                require_verbatim_current_scope: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(out_b, CompactOutcome::Compacted { .. }));
-        assert_eq!(probe_b.captured_requests().len(), 1);
-        let items_after_b = chat_b.items().await.unwrap();
-        assert!(
-            items_after_b.iter().any(|item| matches!(
-                item,
-                ConversationItem::AgentMessage(msg) if msg.message_id == "msg-keep"
-            )),
-            "retained notice after excluded turn must not be dropped due to excluded token inflation"
-        );
-        assert!(chat_b
-            .excluded_prompt_indexes()
-            .await
-            .unwrap()
-            .contains(&bp2));
-        let excluded_after_b = chat_b.excluded_prompt_indexes().await.unwrap();
-        let visible_after_b = chat::omit_excluded_turns(&items_after_b, &excluded_after_b);
-        assert!(visible_after_b.iter().any(
-            |item| matches!(item, ConversationItem::User(u) if u.content == "visible turn 1")
-        ));
-        assert!(visible_after_b.iter().any(is_continuation_reminder));
-    }
-
-    #[tokio::test]
-    async fn target_compaction_stops_on_max_tokens_and_enforces_compat_verbatim_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let current_scope = ProviderScope::new(ApiBackend::Responses, "old", "old-model");
-        let target_scope = ProviderScope::new(ApiBackend::ChatCompletions, "new", "new-model");
-        let cancel = CancellationToken::new();
-
-        // A. MaxTokens on Verbatim under target_spec must NOT degrade into Fitted or Lossy.
-        let chat_mt = ChatStateHandle::spawn(dir.path().join("mt.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        chat_mt
-            .push_indexed_user_message("u1".into(), 1)
-            .await
-            .unwrap();
-        chat_mt
-            .push_assistant(AssistantItem {
-                content: "a1".into(),
-                tool_calls: vec![protocol::ToolCall {
-                    id: "call_1".into(),
-                    name: "read_file".into(),
-                    arguments: "{\"path\":\"a.txt\"}".into(),
-                }],
-                created_at: None,
-                display: None,
-                phase: None,
-                responses_tool_ids_paired: None,
-            })
-            .await
-            .unwrap();
-        chat_mt
-            .push_tool_result(protocol::ToolResultItem {
-                ok: Some(true),
-                tool_call_id: "call_1".into(),
-                content: "file contents".into(),
-                images: vec![],
-                display: None,
-                outcome: None,
-                control: None,
-            })
-            .await
-            .unwrap();
-        chat_mt
-            .push_indexed_user_message("u2".into(), 2)
-            .await
-            .unwrap();
-
-        let mut truncated = ConversationResponse::assistant(
-            format!("<summary>\n{}\n</summary>", "word ".repeat(150)),
-            vec![],
-        );
-        truncated.stop_reason = Some(protocol::StopReason::MaxTokens);
-        let scripts = (0..9)
-            .map(|_| {
-                ScriptedResponse::Events(vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: truncated.clone(),
-                }])
-            })
-            .collect();
-        let (sampler_mt, probe_mt) = scripted_handle_with_limits(scripts, 64_000, 4_096);
-        let (ctx_mt, _rx_mt) = target_test_ctx(
-            dir.path(),
-            "mt.jsonl",
-            chat_mt.clone(),
-            sampler_mt,
-            current_scope.clone(),
-        );
-        let tools_snap = ctx_mt.extensions.turn_snapshot(&ctx_mt.bridge).tools;
-        let mt_out = compact_chat_for_target(
-            &ctx_mt,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: 16_000,
-                summary_token_cap: 300,
-                require_verbatim_current_scope: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            mt_out,
-            CompactOutcome::Failed {
-                kind: CompactFailKind::Transient,
-                ref message,
-            } if message.contains("max_tokens")
-        ));
-        let mt_reqs = probe_mt.captured_requests();
-        assert_eq!(
-            mt_reqs.len(),
-            MAX_SUMMARY_ATTEMPTS,
-            "target compaction hitting MaxTokens must stop after Verbatim without entering Fitted/Lossy"
-        );
-        assert!(mt_reqs.iter().all(|req| matches!(
-            req.items.first(),
-            Some(ConversationItem::System(s)) if s.content == "sys"
-        )));
-
-        // B. compat.require_verbatim_current_scope protects against Fitted/Lossy fallback even if
-        //    TargetCompactionSpec.require_verbatim_current_scope was passed as false.
-        let chat_compat = ChatStateHandle::spawn(dir.path().join("compat.jsonl"), "sys".into())
-            .await
-            .unwrap();
-        chat_compat
-            .push_indexed_user_message("u1".into(), 1)
-            .await
-            .unwrap();
-        chat_compat
-            .push_item(ConversationItem::BackendToolCall(
-                protocol::BackendToolCallItem {
-                    scope: current_scope.clone(),
-                    id: "btc-cur".into(),
-                    name: "web_search".into(),
-                    raw: protocol::ProviderRawItem::new(format!(
-                        r#"{{"type":"web_search_call","payload":"{}"}}"#,
-                        "x".repeat(2_000)
-                    ))
-                    .unwrap(),
-                    summary: None,
-                },
-            ))
-            .await
-            .unwrap();
-        let (sampler_compat, probe_compat) = scripted_handle_with_limits(
-            vec![completed_text(&"valid summary ".repeat(50))],
-            128,
-            32,
-        );
-        let (ctx_compat, _rx_compat) = target_test_ctx(
-            dir.path(),
-            "compat.jsonl",
-            chat_compat,
-            sampler_compat,
-            current_scope,
-        );
-        let compat_out = compact_chat_for_target(
-            &ctx_compat,
-            &cancel,
-            None,
-            &tools_snap,
-            "",
-            &AtomicBool::new(false),
-            None,
-            TargetCompactionSpec {
-                target_scope: &target_scope,
-                target_accepts_images: false,
-                target_budget_tokens: 16_000,
-                summary_token_cap: 512,
-                require_verbatim_current_scope: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            compat_out,
-            CompactOutcome::Failed {
-                kind: CompactFailKind::Size,
-                ..
-            }
-        ));
-        assert!(probe_compat.captured_requests().is_empty());
     }
 }

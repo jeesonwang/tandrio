@@ -12,13 +12,12 @@ use protocol::{
 };
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{AgentHost, SessionEvent, SessionWiring};
-use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
-    run_session_loop_with_factory, InputEvent, PromptQueueView, SessionFactory, TerminalEvents,
-    UiOperation,
+    input_event_channel, run_session_loop_with_factory, InputEvent, InputEventSender,
+    PromptQueueView, SessionFactory, TerminalEvents, UiOperation,
 };
 use crate::tui::{
     render_entry, SessionView, SkillSlashEntry, SystemKind, ToastKind, ToolStatus, TranscriptEntry,
@@ -230,7 +229,7 @@ impl SessionView for CaptureView {
 
     fn set_model(&mut self, _model: &str) {}
     fn set_header(&mut self, _branch: Option<&str>, _cwd: &Path) {}
-    fn set_context_window(&mut self, _window: u64) {}
+    fn set_context_window(&mut self, _window: Option<u64>) {}
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
         self.transcript
@@ -299,7 +298,7 @@ fn identities(model: &TranscriptModel) -> Vec<String> {
 struct LiveUi {
     permission: Arc<InteractivePermission>,
     session_path: PathBuf,
-    input_tx: mpsc::UnboundedSender<InputEvent>,
+    input_tx: InputEventSender,
     ui: tokio::task::JoinHandle<i32>,
     transcript: Arc<Mutex<TranscriptModel>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
@@ -334,7 +333,7 @@ async fn spawn_live_ui(scripts: Vec<ScriptedResponse>, with_mcp: bool, with_skil
     }
     let session_path = handle.session_path();
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = CaptureView::new();
     let transcript = view.transcript.clone();
     let permission_ask = view.permission_ask.clone();

@@ -410,15 +410,10 @@ pub fn is_image_signature(input: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackendError, BackendErrorKind, BackendResult, ExecutionOwner};
+    use super::{BackendError, BackendErrorKind, ExecutionOwner};
 
-    async fn caller(result: Result<(), Box<BackendError>>) -> BackendResult<()> {
-        result?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn boxed_error_preserves_public_fields_and_write_state() {
+    #[test]
+    fn boxed_error_preserves_public_fields_and_write_state() {
         let owner = ExecutionOwner {
             session_id: "session".into(),
             executor_id: Some("executor".into()),
@@ -433,7 +428,7 @@ mod tests {
         error.operation_id = Some(String::from("operation"));
         error.owner = Some(owner.clone());
         let expected = error.clone();
-        let error = caller(Err(Box::new(error))).await.unwrap_err();
+        let error = BackendError::from(Box::new(error));
         assert_eq!(error, expected);
         assert_eq!(error.owner, Some(owner));
         assert_eq!(error.operation_id.as_deref(), Some("operation"));
@@ -443,14 +438,14 @@ mod tests {
         assert!(error.to_string().contains("private detail"));
     }
 
-    #[tokio::test]
-    async fn boxed_cancel_preserves_proved_unstarted() {
+    #[test]
+    fn boxed_cancel_preserves_proved_unstarted() {
         for error in [
             BackendError::cancelled_before_start(),
             BackendError::cancelled(),
         ] {
             let expected = error.clone();
-            let error = caller(Err(Box::new(error))).await.unwrap_err();
+            let error = BackendError::from(Box::new(error));
             assert_eq!(error, expected);
             assert_eq!(error.proved_unstarted(), expected.proved_unstarted());
             assert!(!error.quarantine_recorded());

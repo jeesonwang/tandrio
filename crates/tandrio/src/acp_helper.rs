@@ -26,15 +26,15 @@ pub async fn run_acp_helper() -> i32 {
         return exec_job(&args[0]).await;
     }
     let mut roots = Vec::new();
-    let mut pairs = args.chunks_exact(2);
-    for pair in &mut pairs {
-        if pair[0] != "--workspace-root" || !Path::new(&pair[1]).is_absolute() {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    for [flag, root] in pairs {
+        if flag != "--workspace-root" || !Path::new(root).is_absolute() {
             eprintln!("tandrio-acp-helper: invalid workspace root arguments");
             return 2;
         }
-        roots.push(PathBuf::from(&pair[1]));
+        roots.push(PathBuf::from(root));
     }
-    if !pairs.remainder().is_empty() {
+    if !remainder.is_empty() {
         eprintln!("tandrio-acp-helper: invalid workspace root arguments");
         return 2;
     }

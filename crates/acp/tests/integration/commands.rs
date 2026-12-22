@@ -112,6 +112,43 @@ impl Probes {
         )
     }
 
+    fn privacy_factory(&self, root: &std::path::Path) -> Arc<dyn acp::SessionFactory> {
+        let submits = Arc::clone(&self.submits);
+        Arc::new(
+            acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+                root: root.to_path_buf(),
+            })
+            .with_permission_mode(shell::PermissionMode::Bypass)
+            .with_sampler_factory(move || {
+                let (handle, probe) = sampler::scripted_handle(vec![
+                    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant(
+                            "",
+                            vec![protocol::ToolCall {
+                                id: "RAW_TOOL_CANARY_CALL".into(),
+                                name: "todo_write".into(),
+                                arguments: json!({
+                                    "todos": [{
+                                        "id": "RAW_TOOL_CANARY",
+                                        "content": "RAW_TOOL_CANARY /private/tandrio/secret \u{1b}[31m中文"
+                                    }]
+                                })
+                                .to_string(),
+                            }],
+                        ),
+                    }]),
+                    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("one", vec![]),
+                    }]),
+                ]);
+                submits.lock().expect("probes").push(probe.submits);
+                handle
+            }),
+        )
+    }
+
     fn calls(&self) -> u32 {
         self.submits
             .lock()
@@ -286,6 +323,318 @@ fn session_transcript(rig: &AcpTestRig, session: &str) -> String {
         .unwrap_or_else(|| panic!("missing transcript for {session} under {}", root.display()));
     std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+async fn context_turn(rig: &mut AcpTestRig, session: &str, command: &str) -> (Value, Vec<Value>) {
+    let before = updates(rig).len();
+    let idle = idle_count(rig);
+    let reply = rig.call("session/prompt", prompt(session, command)).await;
+    if rig.protocol_flavor() == ProtocolFlavor::V2 {
+        assert!(reply["result"]["messageId"].is_string(), "{reply}");
+        wait_new_idle(rig, idle).await;
+    }
+    let events = updates(rig).split_off(before);
+    if rig.protocol_flavor() == ProtocolFlavor::V2 {
+        let echo = events
+            .iter()
+            .position(|e| {
+                e["sessionUpdate"] == "user_message"
+                    && e["messageId"] == reply["result"]["messageId"]
+                    && message_text(e) == command
+            })
+            .expect("matching v2 echo");
+        let running = events
+            .iter()
+            .position(|e| e["state"] == "running")
+            .expect("running");
+        let idle = events
+            .iter()
+            .position(|e| e["state"] == "idle")
+            .expect("idle");
+        assert!(echo < running && running < idle, "{events:?}");
+        for (index, event) in events.iter().enumerate() {
+            if matches!(
+                event["sessionUpdate"].as_str(),
+                Some("agent_message" | "agent_message_chunk")
+            ) {
+                assert!(running < index && index < idle, "{events:?}");
+            }
+        }
+    }
+    (reply, events)
+}
+
+async fn check_read_only_context(version: ProtocolFlavor) {
+    let (mut rig, probes) = start(version, false).await;
+    let session = rig.open_session().await;
+    let cell = rig.gateway().lifecycle().session(&session).unwrap();
+    let handle = cell.handle();
+    let first = rig.call("session/prompt", prompt(&session, "alpha")).await;
+    assert!(first.get("error").is_none(), "{first}");
+    if version == ProtocolFlavor::V2 {
+        wait_idle_after_user(&mut rig, &session, "alpha").await;
+    }
+    let transcript = session_transcript(&rig, &session);
+    let meta = chat::usage::meta_path_for(&handle.session_path());
+    let next_index = || {
+        chat::usage::read_meta(&meta)
+            .unwrap()
+            .unwrap()
+            .next_prompt_index
+    };
+    let next = next_index();
+    let history = handle.items().await.unwrap();
+    let snapshot = handle.context_snapshot().await.unwrap();
+    let expected = snapshot
+        .plain_text(Some(acp::ServerLimits::default().text_bytes))
+        .unwrap();
+    assert!(expected.contains("Context Details"));
+    for (command, response) in [
+        ("/context", expected.as_str()),
+        (
+            "/context extra",
+            "invalid usage for /context; usage: /context",
+        ),
+    ] {
+        let (reply, events) = context_turn(&mut rig, &session, command).await;
+        if version == ProtocolFlavor::V1 {
+            assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        } else {
+            assert!(events
+                .iter()
+                .any(|e| e["state"] == "idle" && e["stopReason"] == "end_turn"));
+        }
+        assert!(
+            events.iter().any(|event| message_text(event) == response),
+            "{events:?}"
+        );
+        assert_eq!(probes.calls(), 1);
+        assert_eq!(session_transcript(&rig, &session), transcript);
+        assert_eq!(next_index(), next);
+        assert_eq!(handle.items().await.unwrap(), history);
+        assert_eq!(handle.context_snapshot().await.unwrap(), snapshot);
+    }
+
+    let second = rig.call("session/prompt", prompt(&session, "beta")).await;
+    assert!(second.get("error").is_none(), "{second}");
+    if version == ProtocolFlavor::V2 {
+        wait_idle_after_user(&mut rig, &session, "beta").await;
+    }
+    assert_eq!(probes.calls(), 2);
+    assert!(handle.items().await.unwrap().iter().any(|item| {
+        matches!(item, protocol::ConversationItem::User(user)
+            if user.content == "beta" && user.prompt_index == Some(next))
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_v1_preserves_history_and_next_prompt_index() {
+    check_read_only_context(ProtocolFlavor::V1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_v2_preserves_history_and_next_prompt_index() {
+    check_read_only_context(ProtocolFlavor::V2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_v2_rejects_oversized_echo_and_keeps_session_usable() {
+    use agent_client_protocol::schema::v2;
+
+    let probes = Probes::new();
+    let home = tempfile::tempdir().unwrap();
+    let limits = acp::ServerLimits {
+        text_bytes: 64 * 1024,
+        outbound_bytes: 128 * 1024,
+        outbound_reserved_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let factory = probes.factory(home.path());
+    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V2, limits, factory, home).await;
+    assert!(rig.initialize().await.get("result").is_some());
+    let session = rig.open_session().await;
+    let cell = rig.gateway().lifecycle().session(&session).unwrap();
+    let history = cell.handle().items().await.unwrap();
+    let capacity = limits.outbound_bytes - limits.outbound_reserved_bytes;
+
+    // Escaping alone makes the first echo too large. The second echo fits with
+    // the reply reservation, but leaves no room for the running update.
+    let escaped = format!("/context{}", "\n".repeat(capacity / 2));
+    let echo = v2::UserMessage::new("u2").content(vec![v2::ContentBlock::Text(
+        v2::TextContent::new("/context extra"),
+    )]);
+    let params = serde_json::to_value(v2::UpdateSessionNotification::new(
+        session.as_str(),
+        v2::SessionUpdate::UserMessage(echo),
+    ))
+    .unwrap();
+    let overhead = agent_client_protocol::accounted_notification_bytes("session/update", &params);
+    let tight = format!("/context extra{}", " ".repeat(capacity - overhead - 64));
+
+    for command in [escaped, tight] {
+        assert!(command.len() < limits.text_bytes);
+        let before = updates(&rig).len();
+        let reply = rig.call("session/prompt", prompt(&session, &command)).await;
+        assert_eq!(
+            reply["error"]["message"], "outbound budget exceeded",
+            "{reply}"
+        );
+        assert!(updates(&rig)[before..].iter().all(|event| {
+            event["sessionUpdate"] != "user_message" && event["state"] != "running"
+        }));
+        assert_eq!(cell.handle().items().await.unwrap(), history);
+        assert_eq!(probes.calls(), 0);
+    }
+
+    let (_, events) = context_turn(&mut rig, &session, "/context").await;
+    assert!(events
+        .iter()
+        .any(|e| e["state"] == "idle" && e["stopReason"] == "end_turn"));
+    let next = rig
+        .call("session/prompt", prompt(&session, "still usable"))
+        .await;
+    assert!(next["result"]["messageId"].is_string(), "{next}");
+    wait_idle_after_user(&mut rig, &session, "still usable").await;
+    assert_eq!(probes.calls(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_budget_preserves_whole_groups_or_returns_error() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        for text_bytes in [2048, 32] {
+            let probes = Probes::new();
+            let home = tempfile::tempdir().unwrap();
+            let limits = acp::ServerLimits {
+                text_bytes,
+                ..Default::default()
+            };
+            let factory = probes.factory(home.path());
+            let mut rig = AcpTestRig::start_with_factory(version, limits, factory, home).await;
+            assert!(rig.initialize().await.get("result").is_some());
+            let session = rig.open_session().await;
+            let cell = rig.gateway().lifecycle().session(&session).unwrap();
+            for index in 1..=32 {
+                let mut item = protocol::ConversationItem::user("private input 中文");
+                if let protocol::ConversationItem::User(user) = &mut item {
+                    user.prompt_index = Some(index);
+                }
+                cell.handle().push_item(item).await.unwrap();
+            }
+            let snapshot = cell.handle().context_snapshot().await.unwrap();
+            let transcript = session_transcript(&rig, &session);
+            for command in ["/context", "/context extra"] {
+                let (reply, events) = context_turn(&mut rig, &session, command).await;
+                let reports: Vec<_> = events
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e["sessionUpdate"].as_str(),
+                            Some("agent_message_chunk" | "agent_message")
+                        )
+                    })
+                    .map(message_text)
+                    .collect();
+                if text_bytes == 2048 {
+                    let expected = if command == "/context" {
+                        let expected = snapshot.plain_text(Some(text_bytes)).unwrap();
+                        assert!(
+                            expected.contains("omitted") && expected.contains("Prompt Cache"),
+                            "{expected}"
+                        );
+                        expected
+                    } else {
+                        "invalid usage for /context; usage: /context".to_owned()
+                    };
+                    assert_eq!(reports, vec![expected]);
+                } else {
+                    assert!(reports.is_empty(), "{reports:?}");
+                    if version == ProtocolFlavor::V1 {
+                        assert_eq!(
+                            reply["error"]["message"], "outbound budget exceeded",
+                            "{reply}"
+                        );
+                    } else {
+                        assert!(
+                            events.iter().any(|e| e["state"] == "idle"
+                                && e.to_string().contains("outbound budget exceeded")),
+                            "{events:?}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(session_transcript(&rig, &session), transcript);
+            assert_eq!(probes.calls(), 0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_command_is_local() {
+    let probes = Probes::new();
+    let home = tempfile::tempdir().expect("home");
+    let factory = probes.privacy_factory(home.path());
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let opened = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await;
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{opened}"))
+        .to_string();
+    let names: Vec<_> = opened["result"]["availableCommands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{opened}"))
+        .iter()
+        .filter_map(|command| command["name"].as_str())
+        .collect();
+    assert!(names.contains(&"context"), "{opened}");
+    let sensitive =
+        "RAW_PROMPT_CANARY /private/tandrio/secret \u{1b}[2K中文 and tool history RAW_TOOL_CANARY";
+    let idles_before_turn = idle_count(&rig);
+    let turn = rig
+        .call("session/prompt", prompt(&session, sensitive))
+        .await;
+    assert!(turn.get("error").is_none(), "{turn}");
+    wait_new_idle(&mut rig, idles_before_turn).await;
+    let calls = probes.calls();
+    assert_eq!(calls, 2);
+    let idles_before_context = idle_count(&rig);
+    let out = rig
+        .call("session/prompt", prompt(&session, "/context"))
+        .await;
+    assert!(out.get("error").is_none(), "{out}");
+    let context = wait_text(&mut rig, "Context Details").await;
+    let context_text = message_text(&context);
+    let context_text = if context_text.is_empty() {
+        context.to_string()
+    } else {
+        context_text
+    };
+    for needle in [
+        "RAW_PROMPT_CANARY",
+        "RAW_TOOL_CANARY",
+        "/private/",
+        "SECRET_KEY",
+        "\u{1b}",
+    ] {
+        assert!(
+            !context_text.contains(needle),
+            "sensitive text leaked: {needle}"
+        );
+    }
+    wait_new_idle(&mut rig, idles_before_context).await;
+    assert_eq!(probes.calls(), calls);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

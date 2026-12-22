@@ -327,6 +327,10 @@ impl OneShotSampler {
     /// Execute a single bounded one-shot completion using a permit bound to this
     /// sampler instance. Validates budget ownership, executor identity, access
     /// owner, currentness, replay scope, model, and context budget before any HTTP call.
+    #[allow(
+        clippy::result_large_err,
+        reason = "The public one-shot API returns owned endpoint and context evidence by value."
+    )]
     pub async fn complete_once_with_permit(
         &self,
         permit: &SamplingPermit,
@@ -385,10 +389,15 @@ impl OneShotSampler {
             self.budget.clone(),
         )
         .await
+        .map_err(|failure| *failure)
     }
 
     /// Execute a single bounded one-shot completion on a native sampler.
     /// Guarded samplers reject this path and require [`Self::complete_once_with_permit`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "The public one-shot API returns owned endpoint and context evidence by value."
+    )]
     pub async fn complete_once_native(
         &self,
         config: &SamplerConfig,
@@ -419,6 +428,10 @@ impl OneShotSampler {
 /// clients keep their own defaults. For requests carrying a prompt cache key or
 /// dynamic headers, use [`crate::shared_sampling_client`] or
 /// [`SamplingHttpClient::from_builder`] to limit redirects to the original origin.
+#[allow(
+    clippy::result_large_err,
+    reason = "The public one-shot API returns owned endpoint and context evidence by value."
+)]
 pub async fn complete_once(
     client: impl Into<SamplingHttpClient>,
     config: &SamplerConfig,
@@ -449,6 +462,7 @@ pub async fn complete_once(
         None,
     )
     .await
+    .map_err(|failure| *failure)
 }
 
 fn normalized_request_payload(
@@ -527,7 +541,7 @@ async fn complete_once_inner_with_deadline(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     budget: Option<Arc<ContentBudget>>,
-) -> Result<OneShotCompletion, OneShotFailure> {
+) -> Result<OneShotCompletion, Box<OneShotFailure>> {
     let mut headroom = ContextHeadroomEvidence::Unknown;
     let result = async {
         if cancel.is_cancelled() {
@@ -629,7 +643,7 @@ async fn complete_once_inner_with_deadline(
             response,
             endpoint: endpoint.identity,
         }),
-        Err(error) => Err(endpoint.failure(error, headroom)),
+        Err(error) => Err(Box::new(endpoint.failure(error, headroom))),
     }
 }
 
@@ -657,7 +671,7 @@ async fn encode_one_shot_body(
                 budget.cloned(),
             ) => res,
         };
-        encoded.map_err(|outcome| map_attempt_outcome_error(outcome, redactor))
+        encoded.map_err(|outcome| map_attempt_outcome_error(*outcome, redactor))
     } else {
         encode_body(
             config.api_backend,

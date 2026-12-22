@@ -26,6 +26,8 @@ use crate::gateway::ClientPeer;
 use crate::session::SessionPermit;
 use crate::transport::{ClientMethod, ResourceOwner};
 
+type BoxedBackendResult<T> = Result<T, Box<BackendError>>;
+
 const CLIENT_AUTHORITY: &str = "client";
 
 /// Independent client filesystem caps. v2 never calls client fs methods.
@@ -296,7 +298,7 @@ impl ClientFileBackend {
         path: &PathIdentity,
         intent: FileIntent,
         op: &BackendOperationContext,
-    ) -> BackendResult<()> {
+    ) -> BoxedBackendResult<()> {
         if !self.remote() {
             return Ok(());
         }
@@ -309,25 +311,25 @@ impl ClientFileBackend {
                 .resolve(&path.logical_path, FileIntent::Write, op)
                 .await?;
             if writable.logical_path != path.logical_path {
-                return Err(BackendError::denied(
+                return Err(Box::new(BackendError::denied(
                     "remote workspace write identity mismatch",
-                ));
+                )));
             }
         }
         let current = verifier
             .resolve(&path.logical_path, FileIntent::Read, op)
             .await?;
         if current.logical_path != path.logical_path || current.verified != path.verified {
-            return Err(BackendError::conflict(
+            return Err(Box::new(BackendError::conflict(
                 "remote workspace path identity changed",
-            ));
+            )));
         }
         Ok(())
     }
 
-    async fn session_id(&self, op: &BackendOperationContext) -> BackendResult<String> {
+    async fn session_id(&self, op: &BackendOperationContext) -> BoxedBackendResult<String> {
         if self.direct_session_closed {
-            return Err(BackendError::denied("client session is closed"));
+            return Err(Box::new(BackendError::denied("client session is closed")));
         }
         if let Some(permit) = &self.caps.permit {
             if let Some(root) = bound_session(&permit.id()) {
@@ -342,10 +344,9 @@ impl ClientFileBackend {
                         .expect("subagents")
                         .clone()
                         .ok_or_else(|| BackendError::denied("child session is not bound"))?;
-                    return projection
-                        .execution_session(owner)
-                        .await
-                        .map_err(|_| BackendError::denied("child session is not available"));
+                    return projection.execution_session(owner).await.map_err(|_| {
+                        Box::new(BackendError::denied("child session is not available"))
+                    });
                 }
                 return Ok(root);
             }
@@ -358,7 +359,7 @@ impl ClientFileBackend {
         }
         bound_session(&self.session_id)
             .or_else(|| bound_session(&self.caps.session_id))
-            .ok_or_else(|| BackendError::denied("client session id is not bound"))
+            .ok_or_else(|| Box::new(BackendError::denied("client session id is not bound")))
     }
 
     fn ensure_identity(&self, path: &PathIdentity) -> Result<(), ClientFileError> {
@@ -757,7 +758,7 @@ impl FileBackend for ClientFileBackend {
         // The permit gate orders task registration against session close.
         // Registration precedes spawning, and cleanup waits for the launch
         // handshake if it races the spawn on another runtime worker.
-        let launch = move || -> BackendResult<()> {
+        let launch = move || -> BoxedBackendResult<()> {
             let lease = peer
                 .register_write_task(owner.clone(), Box::new(resource))
                 .map_err(|_| BackendError::io("could not register client write owner"))?;
@@ -867,19 +868,21 @@ impl FileBackend for ClientFileBackend {
                 for identity in &fallback_keys {
                     identity.note_unconfirmed(&fallback_authority, &fallback_id, &fallback_exec);
                 }
-                return Err(BackendError::commit_unknown(
-                    fallback_id,
-                    fallback_exec,
-                    "client write task owner disappeared",
-                )
-                .with_quarantine_recorded());
+                return Err(Box::new(
+                    BackendError::commit_unknown(
+                        fallback_id,
+                        fallback_exec,
+                        "client write task owner disappeared",
+                    )
+                    .with_quarantine_recorded(),
+                ));
             }
             Ok(())
         };
         if let Some(permit) = &self.caps.permit {
             permit
                 .while_live(launch)
-                .unwrap_or_else(|| Err(BackendError::cancelled_before_start()))?;
+                .ok_or_else(BackendError::cancelled_before_start)??;
         } else {
             launch()?;
         }

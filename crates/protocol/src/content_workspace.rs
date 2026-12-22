@@ -200,14 +200,10 @@ pub async fn with_content_workspace<F: Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::task::{Context, Poll, Wake, Waker};
-    struct Noop;
-    impl Wake for Noop {
-        fn wake(self: Arc<Self>) {}
-    }
+    use std::task::{Context, Poll, Waker};
     fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
-        let waker = Waker::from(Arc::new(Noop));
-        future.poll(&mut Context::from_waker(&waker))
+        let waker = Waker::noop();
+        future.poll(&mut Context::from_waker(waker))
     }
     #[test]
     fn nested_workspace_uses_prepaid_parent_at_full_quota() {

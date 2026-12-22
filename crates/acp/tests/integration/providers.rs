@@ -833,3 +833,283 @@ async fn selecting_a_discovered_model_samples_that_provider_and_model() {
     assert_eq!(permit.scope().provider_id, "fresh");
     assert_eq!(permit.scope().model, "real-model-id");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauth_set_model_then_authenticate_seeds_window_with_single_get() {
+    use sampler::{SamplerConfig, SamplerHandle, SamplingAccess, SamplingAccessError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gets = get_hits.clone();
+    let posts = post_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let gets = gets.clone();
+            let posts = posts.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 16 * 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_get = req.starts_with("GET ");
+                let (content_type, body) = if is_get {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "application/json",
+                        r#"{"data":[{"id":"A"},{"id":"B","context_window":32000}]}"#,
+                    )
+                } else {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/v1");
+    let catalog = Arc::new(CatalogAccess::default());
+    let auth = Arc::new(ConnectionAuth::new(Arc::new(Empty), "fresh", catalog.clone()).unwrap());
+    let ids = auth
+        .install_endpoint("fresh", "chat_completions", &url, vec![])
+        .await
+        .unwrap();
+    assert_eq!(ids, vec!["A", "B"]);
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+
+    // Redacted session handle starts on A while still unauthenticated, then switches to B.
+    let cfg = SamplerConfig {
+        base_url: url.clone(),
+        api_key: None,
+        model: "A".into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: protocol::AuthScheme::None,
+        headers: vec![],
+        header_values: sampler::HeaderValues::Literal,
+        command_cwd: None,
+        query_params: vec![],
+        context_window: 128_000,
+        context_window_overridden: true,
+        max_completion_tokens: sampler::DEFAULT_MAX_COMPLETION_TOKENS,
+        max_completion_tokens_overridden: false,
+        auto_compact_threshold_percent: sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
+        include_stream_options: false,
+        accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        generation: 0,
+        provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "fresh", "A"),
+    };
+    let handle = SamplerHandle::spawn_with_access(cfg, auth.clone());
+    handle.update_model("B".into(), None, None).unwrap();
+    assert_eq!(handle.known_context_window(), None);
+    assert!(matches!(
+        handle.begin_turn(),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+    assert_eq!(post_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+
+    // Authenticate without repeating GET /models; seed must be visible before the first turn.
+    let prepared = auth
+        .prepare_login(acp::CONFIGURED_CREDENTIALS)
+        .await
+        .unwrap();
+    assert_eq!(prepared, "fresh");
+    auth.commit_login(&prepared).unwrap();
+
+    let scope_b = ProviderScope::new(ApiBackend::ChatCompletions, "fresh", "B");
+    let seed_first = auth
+        .directory_seed(&scope_b)
+        .expect("authorized overlay seed after authenticate");
+    assert!(seed_first.refresh_allowed);
+    assert_eq!(handle.known_context_window(), Some(32_000));
+    assert_eq!(handle.known_context_window(), Some(32_000));
+    let seed_second = auth.directory_seed(&scope_b).unwrap();
+    assert_eq!(seed_second.observed_at, seed_first.observed_at);
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+
+    // First turn uses the seeded window and still performs no extra GET /models.
+    let permit = handle.begin_turn().unwrap();
+    let mut events = handle.subscribe();
+    handle
+        .submit_with_permit(
+            "seeded-turn".into(),
+            protocol::ConversationRequest::new(
+                permit.replay_scope().clone(),
+                vec![protocol::ConversationItem::user("hi")],
+                vec![],
+            ),
+            &permit,
+        )
+        .unwrap();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            sampler::SamplingEvent::Completed { .. } => break,
+            sampler::SamplingEvent::Error { error, .. } => panic!("turn failed: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(handle.known_context_window(), Some(32_000));
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_discovery_disabled_overlay_sends_no_window_get() {
+    use sampler::{SamplerConfig, SamplerHandle, SamplingAccess};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gets = get_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let gets = gets.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 4096];
+                let _ = socket.read(&mut buf).await;
+                gets.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"data":[{"id":"m"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/v1");
+    struct NoDiscoverySource {
+        url: String,
+    }
+    impl CredentialSource for NoDiscoverySource {
+        fn reload(&self, provider: &str) -> Result<acp::CredentialState, acp::AuthError> {
+            if provider != "main" {
+                return Err(acp::AuthError::InvalidProvider);
+            }
+            acp::CredentialState::new(
+                "main",
+                vec![SamplerConfig {
+                    base_url: self.url.clone(),
+                    api_key: None,
+                    model: "m".into(),
+                    api_backend: ApiBackend::ChatCompletions,
+                    auth_scheme: protocol::AuthScheme::None,
+                    headers: vec![],
+                    header_values: sampler::HeaderValues::Literal,
+                    command_cwd: None,
+                    query_params: vec![],
+                    context_window: sampler::DEFAULT_CONTEXT_WINDOW,
+                    context_window_overridden: false,
+                    max_completion_tokens: sampler::DEFAULT_MAX_COMPLETION_TOKENS,
+                    max_completion_tokens_overridden: false,
+                    auto_compact_threshold_percent: sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+                    model_discovery: false,
+                    models_url: None,
+                    models_inherit_request_config: false,
+                    prompt_cache: Default::default(),
+                    prompt_cache_overrides: Default::default(),
+                    include_stream_options: false,
+                    accepts_images: false,
+                    parallel_tool_calls: None,
+                    parallel_tool_calls_overridden: false,
+                    generation: 0,
+                    provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "main", "m"),
+                }],
+            )
+        }
+        fn known_providers(&self) -> Result<Vec<String>, acp::AuthError> {
+            Ok(vec!["main".into()])
+        }
+    }
+
+    let catalog = Arc::new(CatalogAccess::default());
+    let auth = Arc::new(
+        ConnectionAuth::new(
+            Arc::new(NoDiscoverySource { url: url.clone() }),
+            "main",
+            catalog,
+        )
+        .unwrap(),
+    );
+    auth.install_endpoint("main", "chat_completions", &url, vec![])
+        .await
+        .unwrap();
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+    auth.login_provider(acp::CONFIGURED_CREDENTIALS, "main")
+        .unwrap();
+
+    let scope = ProviderScope::new(ApiBackend::ChatCompletions, "main", "m");
+    let seed = auth.directory_seed(&scope).expect("seed present");
+    assert!(!seed.refresh_allowed);
+
+    let cfg = auth.begin_turn(&scope).unwrap();
+    assert_eq!(
+        auth.refresh_directory(&cfg).await,
+        Err("directory unavailable".to_string())
+    );
+    let handle = SamplerHandle::spawn_with_access(
+        SamplerConfig {
+            base_url: url,
+            api_key: None,
+            model: "m".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: vec![],
+            header_values: sampler::HeaderValues::Literal,
+            command_cwd: None,
+            query_params: vec![],
+            context_window: sampler::DEFAULT_CONTEXT_WINDOW,
+            context_window_overridden: false,
+            max_completion_tokens: sampler::DEFAULT_MAX_COMPLETION_TOKENS,
+            max_completion_tokens_overridden: false,
+            auto_compact_threshold_percent: sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
+            include_stream_options: false,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+            generation: 0,
+            provider_scope: scope,
+        },
+        auth.clone(),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(handle.known_context_window(), None);
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+}

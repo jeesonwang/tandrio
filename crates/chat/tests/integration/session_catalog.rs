@@ -296,7 +296,7 @@ fn old_history_backfill_uses_verified_cwd_or_environment_not_hash() {
         .iter()
         .find(|item| item.session_id == verified_id)
         .unwrap();
-    assert_eq!(verified_item.workspace.roots(), &[cwd.clone()]);
+    assert_eq!(verified_item.workspace.roots(), std::slice::from_ref(&cwd));
     assert_eq!(verified_item.title.as_deref(), Some("verified"));
     assert!(verified_item.updated_at.contains('T'));
     for id in [&stale_id, &mismatch_id] {
@@ -305,7 +305,7 @@ fn old_history_backfill_uses_verified_cwd_or_environment_not_hash() {
             .iter()
             .find(|item| item.session_id == *id)
             .unwrap_or_else(|| panic!("proved directory hid {id}"));
-        assert_eq!(item.workspace.roots(), &[cwd.clone()]);
+        assert_eq!(item.workspace.roots(), std::slice::from_ref(&cwd));
     }
 
     let all = catalog.snapshot(None).unwrap();
@@ -320,7 +320,7 @@ fn old_history_backfill_uses_verified_cwd_or_environment_not_hash() {
         .into_iter()
         .find(|item| item.session_id == env_id)
         .unwrap();
-    assert_eq!(env_item.workspace.roots(), &[cwd.clone()]);
+    assert_eq!(env_item.workspace.roots(), std::slice::from_ref(&cwd));
     assert_eq!(env_item.title.as_deref(), Some("from env"));
     assert!(
         all.diagnostics.iter().any(|line| {

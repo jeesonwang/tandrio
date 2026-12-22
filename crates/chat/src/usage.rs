@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::persist;
 
+fn missing_cache_history() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenLedger {
     pub authoritative_total: Option<u64>,
@@ -25,6 +29,10 @@ pub struct TokenLedger {
     pub total_input_tokens: u64,
     #[serde(default)]
     pub total_cached_input_tokens: u64,
+    #[serde(default = "missing_cache_history")]
+    pub cache_counts_incomplete: bool,
+    #[serde(default)]
+    pub reported_zero: bool,
 }
 
 impl TokenLedger {
@@ -47,6 +55,7 @@ impl TokenLedger {
             self.total_cached_input_tokens = self
                 .total_cached_input_tokens
                 .saturating_add(usage.cached_input_tokens.unwrap_or(0));
+            self.cache_counts_incomplete |= usage.cached_input_tokens.is_none();
         }
     }
 
@@ -58,6 +67,11 @@ impl TokenLedger {
     ) {
         self.last_usage_completeness = usage.completeness;
         self.authoritative_total = usage.authoritative_context_total();
+        self.reported_zero = usage.completeness == UsageCompleteness::Complete
+            && (usage.total_tokens == Some(0)
+                || (usage.total_tokens.is_none()
+                    && usage.input_tokens == Some(0)
+                    && usage.output_tokens == Some(0)));
         self.estimate_at_last_response = current_estimate;
         self.estimated_since_model = 0;
         self.usage_anchor_item_count = current_item_count;
@@ -91,6 +105,7 @@ impl TokenLedger {
             };
             self.authoritative_total = Some(reseeded.min(total));
         }
+        self.reported_zero = false;
         self.estimate_at_last_response = new_estimate;
         self.estimated_since_model = 0;
         self.usage_anchor_item_count = new_item_count;
@@ -110,6 +125,7 @@ impl TokenLedger {
         Self {
             total_input_tokens: self.total_input_tokens,
             total_cached_input_tokens: self.total_cached_input_tokens,
+            cache_counts_incomplete: self.cache_counts_incomplete,
             ..Self::reseeded_for_items(items)
         }
     }
@@ -120,6 +136,14 @@ impl TokenLedger {
         self.last_cached_input_tokens = None;
         self.total_input_tokens = 0;
         self.total_cached_input_tokens = 0;
+        self.cache_counts_incomplete = false;
+        self.reported_zero = false;
+    }
+
+    pub(crate) fn clear_incomplete_if_no_input_history(&mut self) {
+        if self.total_input_tokens == 0 && self.last_input_tokens.is_none() {
+            self.cache_counts_incomplete = false;
+        }
     }
 
     pub fn restore_against_items(&mut self, items: &[ConversationItem]) {
@@ -191,6 +215,7 @@ impl TokenLedger {
 
     pub(crate) fn clear_authoritative(&mut self) {
         self.authoritative_total = None;
+        self.reported_zero = false;
         self.estimated_since_model = 0;
         self.last_usage_completeness = UsageCompleteness::Missing;
         self.usage_anchor_item_count = 0;
@@ -600,6 +625,99 @@ mod tests {
         assert_eq!(stats(&ledger)["last_cached_input_tokens"], 0);
         assert_eq!(ledger.estimate_at_last_response, 6);
         assert_eq!(ledger.usage_anchor_item_count, 7);
+
+        let mut mixed = TokenLedger::default();
+        assert!(!mixed.cache_counts_incomplete);
+        mixed.record_usage(&partial(Some(10), Some(0)), 1, 2);
+        assert!(!mixed.cache_counts_incomplete);
+        mixed.record_usage(&partial(Some(20), None), 2, 3);
+        assert!(mixed.cache_counts_incomplete);
+        assert_eq!(mixed.total_input_tokens, 30);
+
+        let rewound = mixed.for_rewind(&[ConversationItem::user("keep")]);
+        assert!(rewound.cache_counts_incomplete);
+        assert_eq!(rewound.total_input_tokens, 30);
+        let mut forked = mixed.clone();
+        forked.reset_cache_usage_for_fork();
+        assert!(!forked.cache_counts_incomplete);
+        assert_eq!(forked.total_input_tokens, 0);
+
+        let old_empty: TokenLedger = serde_json::from_str(
+            r#"{"authoritative_total":null,"estimate_at_last_response":0,"estimated_since_model":0,"last_usage_completeness":"missing","usage_anchor_item_count":0}"#,
+        )
+        .unwrap();
+        assert!(old_empty.cache_counts_incomplete);
+        let mut old_empty_loaded = old_empty;
+        old_empty_loaded.clear_incomplete_if_no_input_history();
+        assert!(!old_empty_loaded.cache_counts_incomplete);
+
+        let old_with_input: TokenLedger = serde_json::from_str(
+            r#"{"authoritative_total":null,"estimate_at_last_response":0,"estimated_since_model":0,"last_usage_completeness":"partial","usage_anchor_item_count":0,"total_input_tokens":10}"#,
+        )
+        .unwrap();
+        assert!(old_with_input.cache_counts_incomplete);
+        let mut old_with_input_loaded = old_with_input;
+        old_with_input_loaded.clear_incomplete_if_no_input_history();
+        assert!(old_with_input_loaded.cache_counts_incomplete);
+    }
+
+    #[test]
+    fn reported_zero_is_not_a_default_ledger() {
+        let mut l = TokenLedger::default();
+        assert!(!l.reported_zero);
+        l.record_usage(
+            &TokenUsage {
+                total_tokens: Some(0),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            0,
+            0,
+        );
+        assert!(l.reported_zero);
+        assert_eq!(l.authoritative_total, None);
+        assert_eq!(l.effective_input_tokens(12), 12);
+        l.clear_authoritative();
+        assert!(!l.reported_zero);
+
+        l.record_usage(
+            &TokenUsage {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                completeness: UsageCompleteness::Missing,
+                ..Default::default()
+            },
+            0,
+            0,
+        );
+        assert!(!l.reported_zero);
+
+        l.record_usage(
+            &TokenUsage {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            0,
+            0,
+        );
+        assert!(l.reported_zero);
+        l.reseed_after_compaction(0, 0);
+        assert!(!l.reported_zero);
+
+        l.record_usage(
+            &TokenUsage {
+                total_tokens: Some(0),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            0,
+            0,
+        );
+        assert!(l.reported_zero);
+        l.reset_cache_usage_for_fork();
+        assert!(!l.reported_zero);
     }
 
     #[test]

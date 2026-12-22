@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +48,32 @@ use crate::subagents::{
 };
 
 pub(super) const EXTENSION_BUSY: &str = "busy";
+
+#[cfg(any(test, feature = "test-support"))]
+async fn read_model_context_usage_snapshot(
+    chat: &chat::ChatStateHandle,
+    hold: Option<super::ContextSnapshotReadHold>,
+) -> chat::ChatResult<(chat::HistorySnapshot, chat::TokenLedger)> {
+    let mut snapshot = Box::pin(chat.model_context_usage_snapshot());
+    let Some(hold) = hold else {
+        return snapshot.await;
+    };
+    let first_poll = std::future::poll_fn(|cx| match snapshot.as_mut().poll(cx) {
+        std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+        std::task::Poll::Pending => {
+            hold.started.notify_one();
+            std::task::Poll::Ready(None)
+        }
+    })
+    .await;
+    match first_poll {
+        Some(result) => result,
+        None => {
+            hold.release.notified().await;
+            snapshot.await
+        }
+    }
+}
 
 fn apply_permission_mode(permission: &dyn tools::PermissionHandle, mode: super::PermissionMode) {
     match mode {
@@ -227,11 +254,8 @@ pub(crate) struct SessionActor {
     pub(super) client_insert_pending: bool,
     phase: CoreTurnPhase,
     pub(super) holding_release: Option<String>,
-    /// True while a nested `poll_rewind`, `run_manual_compact`, or `run_switch_model_with_recovery` event loop is active.
+    /// True while a nested rewind or manual compaction event loop is active.
     pub(super) nested_operation_active: bool,
-    /// Cached `/models`-discovered `(context_window, max_completion_tokens)` keyed by route + endpoint identity.
-    pub(super) discovered_route_windows:
-        HashMap<super::DiscoveredRouteEndpointKey, (Option<u64>, Option<u32>)>,
     /// Prompt id of a local command that must finish writing before the next sampler starts.
     local_hold: Option<String>,
     local_finish: Option<LocalFinish>,
@@ -253,6 +277,7 @@ pub(crate) struct SessionActor {
     waiting_user: bool,
     /// The initial committed window is announced once even when it matches the route.
     pub(super) windows_announced: bool,
+    pub(super) last_published_windows: Option<sampler::ModelWindows>,
     pub(super) route_publication_unconfirmed: bool,
     local_teardown_done: bool,
     shutdown_report: Option<Result<tools::ShutdownCleanupReport, String>>,
@@ -333,7 +358,6 @@ impl SessionActor {
             phase: CoreTurnPhase::Idle,
             holding_release: None,
             nested_operation_active: false,
-            discovered_route_windows: HashMap::new(),
             release_starts_queue: false,
             release_selected: None,
             released_turns: HashSet::new(),
@@ -349,6 +373,7 @@ impl SessionActor {
             #[cfg(feature = "test-local-accepted")]
             local_finish_pause: None,
             windows_announced: false,
+            last_published_windows: None,
             route_publication_unconfirmed: false,
             local_teardown_done: false,
             shutdown_report: None,
@@ -947,6 +972,67 @@ impl SessionActor {
         }
         self.cancel_skills_reload();
         self.cancel_resources_reload(false);
+    }
+
+    fn start_local_query(
+        &mut self,
+        prompt_id: String,
+        text: String,
+        cancel: CancellationToken,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if respond_to.is_closed() {
+            return;
+        }
+        if cancel.is_cancelled() || self.cancel_episode.is_some() {
+            let _ = respond_to.send(Err("cancelled".into()));
+            return;
+        }
+        if self.sampler_gate_closed() {
+            let _ = respond_to.send(Err("session operation in progress".into()));
+            return;
+        }
+        // Reserve both the echo and terminal before accepting the query.
+        // The event source owns the payload through physical delivery.
+        let generation = self.allocate_turn_generation();
+        let events = &self.turn_ctx.events;
+        let Ok(completion) = events.prepare_local_completion(&prompt_id) else {
+            let _ = respond_to.send(Err("content budget exceeded".into()));
+            return;
+        };
+        let mut start = match events.prepare_turn_start(
+            &prompt_id,
+            generation,
+            SessionEvent::PromptStarted {
+                prompt_id: prompt_id.clone(),
+                text,
+                skill_name: None,
+            },
+            &mut None,
+        ) {
+            Ok(start) if start.can_bind_start(&prompt_id, generation) => start,
+            _ => {
+                let _ = respond_to.send(Err("content budget exceeded".into()));
+                return;
+            }
+        };
+        completion.commit();
+        if !events.set_turn_generation(&prompt_id, generation) {
+            self.complete_before_start(&prompt_id, &TurnOutcome::Cancelled);
+            let _ = respond_to.send(Err("completion source unavailable".into()));
+            return;
+        }
+        if !start.bind_committed_start(&prompt_id, generation) || start.send(&mut None).is_err() {
+            events.abandon_unpublished_start(&prompt_id, generation);
+            let _ = respond_to.send(Err("session event delivery unavailable".into()));
+            return;
+        }
+        if respond_to.send(Ok(())).is_err() {
+            let _ = events.send_local_turn_ended(&prompt_id, true, true);
+            return;
+        }
+        self.local_hold = Some(prompt_id);
+        self.local_finish = Some(LocalFinish::Pending(cancel));
     }
 
     async fn handle_insert_local(
@@ -6052,74 +6138,6 @@ impl SessionActor {
         );
     }
 
-    fn prune_discovered_windows_on_catalog_change(
-        &mut self,
-        old_routes: &[RouteSnapshot],
-        replaced_providers: Option<&std::collections::BTreeSet<String>>,
-    ) {
-        self.discovered_route_windows.retain(|key, _| {
-            if let Some(providers) = replaced_providers {
-                if !providers.contains(&key.route_name) {
-                    return true;
-                }
-            }
-            self.turn_ctx.routes.iter().any(|r| {
-                r.route_name == key.route_name
-                    && r.model_id == key.model_id
-                    && key.matches_endpoint(&r.endpoint)
-            })
-        });
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            let active_key = (
-                self.turn_ctx.route_name.clone(),
-                self.turn_ctx.provider_scope.model.clone(),
-            );
-            let active_endpoint = self.turn_ctx.sampler.current_endpoint();
-            self.test_hooks
-                .test_discovered_window_overrides
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .retain(|(route_name, model_id), _| {
-                    if let Some(providers) = replaced_providers {
-                        if !providers.contains(route_name) {
-                            return true;
-                        }
-                    }
-                    let Some(new_route) = self
-                        .turn_ctx
-                        .routes
-                        .iter()
-                        .find(|r| r.route_name == *route_name && r.model_id == *model_id)
-                    else {
-                        return false;
-                    };
-                    let old_endpoint = old_routes
-                        .iter()
-                        .find(|r| r.route_name == *route_name && r.model_id == *model_id)
-                        .map(|r| &r.endpoint)
-                        .or_else(|| {
-                            (active_key.0 == *route_name && active_key.1 == *model_id)
-                                .then_some(&active_endpoint)
-                        })
-                        .or_else(|| {
-                            self.turn_ctx
-                                .startup_route
-                                .as_ref()
-                                .filter(|r| r.route_name == *route_name && r.model_id == *model_id)
-                                .map(|r| &r.endpoint)
-                        });
-                    old_endpoint.is_some_and(|old| {
-                        old.base_url == new_route.endpoint.base_url
-                            && old.api_backend == new_route.endpoint.api_backend
-                            && old.models_url == new_route.endpoint.models_url
-                    })
-                });
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
-        let _ = old_routes;
-    }
-
     async fn replace_route_catalog(
         &mut self,
         mut routes: Vec<RouteSnapshot>,
@@ -6148,8 +6166,7 @@ impl SessionActor {
                     .apply_prompt_cache_switch(global);
             }
         }
-        let old_routes = std::mem::replace(&mut self.turn_ctx.routes, routes);
-        self.prune_discovered_windows_on_catalog_change(&old_routes, None);
+        self.turn_ctx.routes = routes;
         self.turn_ctx.default_thinking_level = default_thinking_level;
         self.turn_ctx
             .aux_model
@@ -6224,6 +6241,14 @@ impl SessionActor {
             SessionCommand::ReadConfig { respond_to } => {
                 let _ = respond_to.send(self.committed_config());
             }
+            // A closed actor cannot vouch for the previously active route.
+            SessionCommand::SamplingBlocked { .. } => {}
+            SessionCommand::StartLocalQuery { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::ContextSnapshot { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
 
             SessionCommand::SubmitSubagentPrompt {
                 accept, respond_to, ..
@@ -6282,8 +6307,10 @@ impl SessionActor {
             SessionCommand::Rewind { respond_to, .. } => {
                 let _ = respond_to.send(RewindReport::error("session shut down"));
             }
-            SessionCommand::SetRoute { respond_to, .. }
-            | SessionCommand::SetModel { respond_to, .. }
+            SessionCommand::SetRoute { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::SetModel { respond_to, .. }
             | SessionCommand::SetEffort { respond_to, .. }
             | SessionCommand::SetEffortAuto { respond_to, .. }
             | SessionCommand::SetSkillEnabled { respond_to, .. }
@@ -6291,11 +6318,6 @@ impl SessionActor {
             | SessionCommand::Reload { respond_to, .. }
             | SessionCommand::SkillsReload { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
-            }
-            SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                let _ = respond_to.send(Err(super::ModelSwitchError::ModelUnchanged {
-                    reason: "session shut down".into(),
-                }));
             }
             SessionCommand::ReloadResources { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
@@ -6726,9 +6748,13 @@ impl SessionActor {
             return;
         }
         let op = self.extension_op.take().expect("matched in-flight op");
+        let before_mcp_generation = self.turn_ctx.bridge.snapshot().generation;
         self.turn_ctx
             .extensions
             .apply_mcp_tools(&self.turn_ctx.bridge);
+        if self.turn_ctx.bridge.snapshot().generation != before_mcp_generation {
+            self.turn_ctx.context_state.invalidate();
+        }
         self.turn_ctx
             .extensions
             .commit_completion(status, next_generation);
@@ -6772,7 +6798,158 @@ impl SessionActor {
             endpoint,
             self.unavailable_providers(),
             self.turn_ctx.routes.clone(),
+            self.turn_ctx.sampler.active_windows(),
         )
+    }
+
+    async fn context_snapshot(&self) -> Result<super::ContextReport, String> {
+        let scope = self.turn_ctx.provider_scope.clone();
+        let images = self.turn_ctx.accepts_images;
+        let route_name = self.turn_ctx.route_name.clone();
+        let revision = self.turn_ctx.context_state.revision();
+        let anchor_epoch = self.turn_ctx.context_state.anchor_epoch();
+        let endpoint = self.turn_ctx.sampler.current_endpoint();
+        let projection = super::context::Projection {
+            scope: scope.clone(),
+            images,
+            revision,
+        };
+        let windows = self.turn_ctx.sampler.active_windows();
+        let snapshot_identity = super::context::SnapshotIdentity {
+            windows,
+            auth_generation: self.turn_ctx.sampler.active_auth_generation(),
+        };
+        let threshold = self.turn_ctx.sampler.auto_compact_threshold_percent();
+        let cache_enabled = super::in_effect_endpoint(&self.turn_ctx.sampler, images)
+            .prompt_cache
+            .enabled;
+        let extension_snapshot = self
+            .turn_ctx
+            .extensions
+            .turn_snapshot(&self.turn_ctx.bridge);
+        let spawn_models = crate::subagents::model::SpawnModels::for_session(&self.turn_ctx);
+        let request_tools = super::context::request_tools(
+            self.turn_ctx
+                .inherited_fork_surface
+                .as_ref()
+                .map(|surface| surface.tool_specs.as_slice()),
+            &extension_snapshot.tools,
+            self.turn_ctx.bridge.agent_control().is_some(),
+            spawn_models.has_grades(),
+        );
+        let extension = if self.turn_ctx.inherited_fork_surface.is_some() {
+            String::new()
+        } else {
+            extension_snapshot.extension_context.clone()
+        };
+        let extension_spans = if self.turn_ctx.inherited_fork_surface.is_some() {
+            Vec::new()
+        } else {
+            extension_snapshot.spans.clone()
+        };
+
+        #[cfg(any(test, feature = "test-support"))]
+        let snapshot_result = {
+            let hold = self
+                .turn_ctx
+                .test_hooks
+                .context_snapshot_read_hold
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            read_model_context_usage_snapshot(&self.turn_ctx.chat, hold).await
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let snapshot_result = self.turn_ctx.chat.model_context_usage_snapshot().await;
+        let (items, ledger) = snapshot_result.map_err(|error| error.to_string())?;
+
+        let current_identity = super::context::SnapshotIdentity {
+            windows: self.turn_ctx.sampler.active_windows(),
+            auth_generation: self.turn_ctx.sampler.active_auth_generation(),
+        };
+        if !super::context::snapshot_identity_stable(snapshot_identity, current_identity)
+            || self.turn_ctx.context_state.revision() != revision
+            || self.turn_ctx.context_state.anchor_epoch() != anchor_epoch
+            || self.turn_ctx.provider_scope != scope
+            || self.turn_ctx.accepts_images != images
+            || self.turn_ctx.route_name != route_name
+            || endpoint != self.turn_ctx.sampler.current_endpoint()
+        {
+            return Err("context changed while reading snapshot".into());
+        }
+
+        let request = super::context::project(
+            &self.turn_ctx,
+            &items,
+            scope,
+            images,
+            request_tools,
+            &extension,
+        )
+        .map_err(|error| error.to_string())?;
+        let system_spans = request
+            .items
+            .iter()
+            .find_map(|item| match item {
+                protocol::ConversationItem::System(system) => {
+                    Some(self.turn_ctx.context_state.request_system_spans(
+                        &system.content,
+                        &extension,
+                        &extension_spans,
+                    ))
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let (estimate, breakdown) =
+            super::context::breakdown::collect(&request, &system_spans, &extension_snapshot.tools);
+        let valid = self.turn_ctx.context_state.matches(&projection);
+        let occupancy = super::context::occupancy(&ledger, valid, images, estimate);
+        let estimate_tokens = estimate.input_tokens();
+        let conservative_tokens = estimate.conservative_input_tokens();
+        let has_estimate = estimate_tokens > 0 || conservative_tokens > 0;
+        let cache = super::CacheUsageSnapshot::for_projection(&ledger, valid);
+        let used =
+            (has_estimate || occupancy.provider || cache.reported_zero).then_some(occupancy.used);
+        let known_zero = occupancy.provider || cache.reported_zero;
+        let window = windows.known();
+        let space = window
+            .zip(used)
+            .map(|(window, used)| super::space(window, threshold, used, occupancy.decision));
+
+        let final_identity = super::context::SnapshotIdentity {
+            windows: self.turn_ctx.sampler.active_windows(),
+            auth_generation: self.turn_ctx.sampler.active_auth_generation(),
+        };
+        if !super::context::snapshot_identity_stable(snapshot_identity, final_identity)
+            || self.turn_ctx.context_state.revision() != revision
+            || self.turn_ctx.context_state.anchor_epoch() != anchor_epoch
+            || self.turn_ctx.provider_scope != projection.scope
+            || self.turn_ctx.accepts_images != images
+            || self.turn_ctx.route_name != route_name
+            || endpoint != self.turn_ctx.sampler.current_endpoint()
+        {
+            return Err("context changed while reading snapshot".into());
+        }
+
+        Ok(super::ContextReport {
+            model: self.turn_ctx.provider_scope.model.clone(),
+            window,
+            used,
+            estimate: has_estimate
+                .then_some(estimate_tokens)
+                .or_else(|| known_zero.then_some(0)),
+            conservative: has_estimate
+                .then_some(conservative_tokens)
+                .or_else(|| known_zero.then_some(0)),
+            provider: occupancy.provider,
+            threshold,
+            space,
+            breakdown,
+            cache_enabled,
+            cache,
+            cache_counts_incomplete: ledger.cache_counts_incomplete,
+        })
     }
 
     fn committed_config_with_endpoint(
@@ -6780,6 +6957,7 @@ impl SessionActor {
         endpoint: sampler::EndpointUpdate,
         disabled: std::collections::BTreeSet<String>,
         routes: Vec<super::RouteSnapshot>,
+        windows: sampler::ModelWindows,
     ) -> super::CommittedConfig {
         let mode = if self.turn_ctx.permission.bypass() {
             super::PermissionMode::Bypass
@@ -6809,8 +6987,9 @@ impl SessionActor {
             effort: self.stored_thinking(),
             effort_auto: self.turn_ctx.effort_auto.load(Ordering::Acquire),
             mode,
-            context_window: self.turn_ctx.sampler.context_window(),
-            max_output: self.turn_ctx.sampler.max_completion_tokens(),
+            context_window: windows.context_window,
+            context_window_known: windows.context_window_known,
+            max_output: windows.max_completion_tokens,
             compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
             unavailable_providers: disabled,
         }
@@ -6835,6 +7014,10 @@ impl SessionActor {
             .map(|budget| budget.snapshot().max_bytes)
             .unwrap_or(usize::MAX);
         let mut result = Err("configuration snapshot unavailable".to_owned());
+        // ACP may hold its catalog read lock throughout the callback. Window
+        // synchronization takes the auth lock, which logout holds before
+        // writing the catalog, so it must finish before that callback starts.
+        let windows = self.turn_ctx.sampler.active_windows();
         provider(&mut |disabled| {
             result = self.turn_ctx.sampler.with_current_endpoint(|endpoint| {
                 let selected = if let super::SessionConfigChange::Route { provider, model } = change
@@ -6901,8 +7084,12 @@ impl SessionActor {
                     .chain(selected)
                     .cloned()
                     .collect();
-                let config =
-                    self.committed_config_with_endpoint(endpoint, disabled.clone(), routes);
+                let config = self.committed_config_with_endpoint(
+                    endpoint,
+                    disabled.clone(),
+                    routes,
+                    windows,
+                );
                 let mut failure = None;
                 self.turn_ctx
                     .events
@@ -6927,7 +7114,12 @@ impl SessionActor {
             // exact post-commit allocation; disabled is the frozen paid view.
             let endpoint =
                 super::in_effect_endpoint(&self.turn_ctx.sampler, self.turn_ctx.accepts_images);
-            self.committed_config_with_endpoint(endpoint, disabled, self.turn_ctx.routes.clone())
+            self.committed_config_with_endpoint(
+                endpoint,
+                disabled,
+                self.turn_ctx.routes.clone(),
+                self.turn_ctx.sampler.active_windows(),
+            )
         });
     }
 
@@ -7025,6 +7217,9 @@ impl SessionActor {
             }
             SessionCommand::ReadConfig { respond_to } => {
                 let _ = respond_to.send(self.committed_config());
+            }
+            SessionCommand::SamplingBlocked { respond_to } => {
+                let _ = respond_to.send(self.turn_ctx.sampling_blocked);
             }
             SessionCommand::Delete { respond_to } => {
                 // The current worker may already have been taken out of self.running.
@@ -7207,6 +7402,7 @@ impl SessionActor {
                     .await;
                     rx.await
                         .unwrap_or_else(|_| Err("configuration commit failed".into()))
+                        .map(|_| ())
                 }
                 super::SessionConfigChange::Effort(level) => {
                     let (tx, rx) = oneshot::channel();
@@ -7243,15 +7439,10 @@ impl SessionActor {
                             .iter()
                             .map(|route| route.route_name.clone())
                             .collect();
-                        let old_routes = self.turn_ctx.routes.clone();
                         self.turn_ctx
                             .routes
                             .retain(|route| !providers.contains(&route.route_name));
                         self.turn_ctx.routes.extend(routes);
-                        self.prune_discovered_windows_on_catalog_change(
-                            &old_routes,
-                            Some(&providers),
-                        );
                         self.turn_ctx
                             .aux_model
                             .sync_catalog_routes(&self.turn_ctx.routes);
@@ -7305,14 +7496,6 @@ impl SessionActor {
             || self.has_reload_in_flight()
     }
 
-    pub(super) fn switch_recovery_busy(&self) -> bool {
-        self.route_switch_busy()
-            || self.nested_operation_active
-            || self.holding_release.is_some()
-            || self.local_hold.is_some()
-            || self.extension_op.is_some()
-    }
-
     fn stored_thinking(&self) -> Option<protocol::ThinkingLevel> {
         *self
             .turn_ctx
@@ -7327,78 +7510,6 @@ impl SessionActor {
             .thinking_level
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = level;
-    }
-
-    pub(super) fn current_config_revision(&self) -> u64 {
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.config_revision.wrapping_add(
-                self.test_hooks
-                    .test_config_revision_bump
-                    .load(Ordering::SeqCst),
-            )
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
-        self.config_revision
-    }
-
-    pub(super) fn record_live_discovered_windows(&mut self) {
-        let (w, o) = self.turn_ctx.sampler.discovered_windows();
-        if w.is_none() && o.is_none() {
-            return;
-        }
-        let current_endpoint = self.turn_ctx.sampler.current_endpoint();
-        if current_endpoint.model != self.turn_ctx.provider_scope.model {
-            return;
-        }
-        let key = super::DiscoveredRouteEndpointKey::from_endpoint(
-            &self.turn_ctx.route_name,
-            &self.turn_ctx.provider_scope.model,
-            &current_endpoint,
-        );
-        let entry = self
-            .discovered_route_windows
-            .entry(key)
-            .or_insert((None, None));
-        if let Some(w) = w.filter(|&w| w > 0) {
-            entry.0 = Some(w);
-        }
-        if let Some(o) = o.filter(|&o| o > 0) {
-            entry.1 = Some(o);
-        }
-    }
-
-    pub(super) fn lookup_discovered_windows(
-        &mut self,
-        target: &RouteSnapshot,
-    ) -> (Option<u64>, Option<u32>) {
-        self.record_live_discovered_windows();
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(&override_windows) = self
-            .test_hooks
-            .test_discovered_window_overrides
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(target.route_name.clone(), target.model_id.clone()))
-        {
-            return override_windows;
-        }
-        let key = super::DiscoveredRouteEndpointKey::from_route(target);
-        let mut cached = self
-            .discovered_route_windows
-            .get(&key)
-            .copied()
-            .unwrap_or((None, None));
-        let current_endpoint = self.turn_ctx.sampler.current_endpoint();
-        if self.turn_ctx.route_name == target.route_name
-            && self.turn_ctx.provider_scope.model == target.model_id
-            && key.matches_endpoint(&current_endpoint)
-        {
-            let live = self.turn_ctx.sampler.discovered_windows();
-            cached.0 = live.0.filter(|&w| w > 0).or(cached.0);
-            cached.1 = live.1.filter(|&o| o > 0).or(cached.1);
-        }
-        cached
     }
 
     pub(super) fn compute_route_transition(
@@ -7439,11 +7550,20 @@ impl SessionActor {
         (append_route, thinking, previous, saved)
     }
 
-    pub(super) fn try_update_route_endpoint_checked(
+    fn try_update_prepared_route_checked(
         &self,
         endpoint: sampler::EndpointUpdate,
         route_name: &str,
+        preview: sampler::RoutePreview,
     ) -> Result<(), sampler::EndpointUpdateFailure> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .test_hooks
+            .fail_next_route_preview_stale
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(sampler::EndpointUpdateFailure::StalePreview);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if self
             .test_hooks
@@ -7454,7 +7574,7 @@ impl SessionActor {
         }
         self.turn_ctx
             .sampler
-            .try_update_route_endpoint(endpoint, route_name)
+            .try_update_prepared_route(endpoint, route_name, preview)
     }
 
     pub(super) async fn publish_committed_route(
@@ -7477,23 +7597,36 @@ impl SessionActor {
             };
             let _ = self.save_config_state(stored).await;
         }
+        let old_scope = self.turn_ctx.provider_scope.clone();
+        let old_images = self.turn_ctx.accepts_images;
         self.turn_ctx.accepts_images = accepts_images;
         self.store_thinking(thinking);
         self.turn_ctx.route_name = snapshot.route_name;
         self.turn_ctx.provider_scope = scope;
+        if self.turn_ctx.provider_scope != old_scope || self.turn_ctx.accepts_images != old_images {
+            self.turn_ctx.context_state.invalidate();
+        }
         self.turn_ctx.sampling_blocked = false;
         self.sync_aux_live_slot();
         self.bind_catalog_provider_origin();
         self.turn_ctx.compact.clear_sticky();
         if let Some(refresh) = refresh {
+            let windows = refresh.windows();
             if refresh.publish().is_err() {
                 self.route_publication_unconfirmed = true;
                 self.turn_ctx.sampling_blocked = true;
                 return Err(());
             }
             self.windows_announced = true;
-        } else {
-            self.note_windows_and_usage(true, route_outbox).await;
+            self.last_published_windows = Some(windows);
+        } else if self
+            .note_windows_and_usage(true, route_outbox)
+            .await
+            .is_err()
+        {
+            self.route_publication_unconfirmed = true;
+            self.turn_ctx.sampling_blocked = true;
+            return Err(());
         }
         self.route_publication_unconfirmed = false;
         Ok(())
@@ -7503,10 +7636,9 @@ impl SessionActor {
         &mut self,
         route_name: String,
         model_id: String,
-        respond_to: oneshot::Sender<Result<(), String>>,
+        respond_to: oneshot::Sender<Result<super::RouteChange, String>>,
         request_live: impl Fn() -> bool,
     ) {
-        self.record_live_discovered_windows();
         if self.unavailable_providers().contains(&route_name) {
             let _ = respond_to.send(Err("provider is disabled".into()));
             return;
@@ -7530,14 +7662,6 @@ impl SessionActor {
         };
         let same = self.turn_ctx.route_name == route_name
             && self.turn_ctx.provider_scope.model == model_id;
-        if same
-            && !self.turn_ctx.sampling_blocked
-            && self.turn_ctx.sampler.current_endpoint() == snapshot.endpoint
-        {
-            self.bind_catalog_provider_origin();
-            let _ = respond_to.send(Ok(()));
-            return;
-        }
         // Reserve both control slots before saving or changing the route. The
         // actual values still acquire their own processing/source claims.
         let mut route_outbox = match self.turn_ctx.events.reserve_route_outbox() {
@@ -7562,7 +7686,35 @@ impl SessionActor {
                 return;
             }
         };
-        let refresh = if self.turn_ctx.events.has_processing() {
+        let ep = &snapshot.endpoint;
+        if !self.turn_ctx.sampler.is_guarded()
+            && ep.auth_scheme != protocol::AuthScheme::None
+            && ep
+                .api_key
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty())
+        {
+            let _ = respond_to.send(Err(format!(
+                "no API key configured for {route_name}/{model_id}"
+            )));
+            return;
+        }
+        let unchanged = same
+            && !self.turn_ctx.sampling_blocked
+            && self.turn_ctx.reasoning == snapshot.reasoning
+            && self.turn_ctx.thinking_map == snapshot.thinking_map
+            && self.turn_ctx.sampler.current_endpoint() == snapshot.endpoint;
+        if unchanged {
+            self.bind_catalog_provider_origin();
+            let _ = respond_to.send(Ok(super::RouteChange::Unchanged));
+            return;
+        }
+        let mut preview = self
+            .turn_ctx
+            .sampler
+            .preview_windows(&snapshot.route_name, &snapshot.endpoint);
+        let mut refresh = if self.turn_ctx.events.has_processing() {
+            let revision = self.turn_ctx.context_state.revision();
             let staged = match self.turn_ctx.chat.prepare_route_usage(saved).await {
                 Ok(staged) => staged,
                 Err(_) => {
@@ -7570,21 +7722,34 @@ impl SessionActor {
                     return;
                 }
             };
-            let context = if self.turn_ctx.inherited_fork_surface.is_some() {
-                String::new()
-            } else {
-                self.turn_ctx
-                    .extensions
-                    .extension_context(&self.turn_ctx.bridge)
+            let (tools, context) = super::context::surface(&self.turn_ctx);
+            let projection = super::context::Projection {
+                scope: scope.clone(),
+                images: snapshot.endpoint.accepts_images,
+                revision,
             };
-            let usage = staged.ledger.effective_input_tokens(
-                chat::estimate_items_tokens_with_extension_context(&staged.context, &context),
+            let valid = self.turn_ctx.context_state.matches(&projection);
+            let req = super::context::project(
+                &self.turn_ctx,
+                &staged.context,
+                scope.clone(),
+                snapshot.endpoint.accepts_images,
+                tools,
+                &context,
             );
+            let usage = req.ok().map(|req| {
+                super::context::occupancy(
+                    &staged.ledger,
+                    valid,
+                    snapshot.endpoint.accepts_images,
+                    sampler::estimate_request_token_budget(&req),
+                )
+                .used
+            });
             let refresh = match self.turn_ctx.events.prepare_route_refresh(
-                snapshot.endpoint.context_window,
-                snapshot.endpoint.max_completion_tokens,
+                preview.windows,
                 usage,
-                super::CacheUsageSnapshot::from(&staged.ledger),
+                super::CacheUsageSnapshot::for_projection(&staged.ledger, valid),
                 route_outbox.take().expect("reserved route output"),
             ) {
                 Ok(refresh) => refresh,
@@ -7637,8 +7802,86 @@ impl SessionActor {
             }
             None
         };
-        let result =
-            self.try_update_route_endpoint_checked(snapshot.endpoint.clone(), &snapshot.route_name);
+        let mut retried_preview = false;
+        let result = loop {
+            let result = self.try_update_prepared_route_checked(
+                snapshot.endpoint.clone(),
+                &snapshot.route_name,
+                preview,
+            );
+            if !matches!(result, Err(sampler::EndpointUpdateFailure::StalePreview))
+                || retried_preview
+            {
+                break result;
+            }
+            retried_preview = true;
+            drop(refresh.take());
+            preview = self
+                .turn_ctx
+                .sampler
+                .preview_windows(&snapshot.route_name, &snapshot.endpoint);
+            if self.turn_ctx.events.has_processing() {
+                let (items, ledger) = match self.turn_ctx.chat.model_context_usage_snapshot().await
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => {
+                        self.route_publication_unconfirmed = true;
+                        self.turn_ctx.sampling_blocked = true;
+                        let _ = respond_to.send(Err("route usage snapshot unavailable".into()));
+                        return;
+                    }
+                };
+                let revision = self.turn_ctx.context_state.revision();
+                let (tools, context) = super::context::surface(&self.turn_ctx);
+                let projection = super::context::Projection {
+                    scope: scope.clone(),
+                    images: snapshot.endpoint.accepts_images,
+                    revision,
+                };
+                let valid = self.turn_ctx.context_state.matches(&projection);
+                let usage = super::context::project(
+                    &self.turn_ctx,
+                    &items,
+                    scope.clone(),
+                    snapshot.endpoint.accepts_images,
+                    tools,
+                    &context,
+                )
+                .ok()
+                .map(|req| {
+                    super::context::occupancy(
+                        &ledger,
+                        valid,
+                        snapshot.endpoint.accepts_images,
+                        sampler::estimate_request_token_budget(&req),
+                    )
+                    .used
+                });
+                let reservation = match self.turn_ctx.events.reserve_route_outbox() {
+                    Ok(Some(reservation)) => reservation,
+                    _ => {
+                        self.route_publication_unconfirmed = true;
+                        self.turn_ctx.sampling_blocked = true;
+                        let _ = respond_to.send(Err("route notification budget exceeded".into()));
+                        return;
+                    }
+                };
+                refresh = match self.turn_ctx.events.prepare_route_refresh(
+                    preview.windows,
+                    usage,
+                    super::CacheUsageSnapshot::for_projection(&ledger, valid),
+                    reservation,
+                ) {
+                    Ok(refresh) => Some(refresh),
+                    Err(()) => {
+                        self.route_publication_unconfirmed = true;
+                        self.turn_ctx.sampling_blocked = true;
+                        let _ = respond_to.send(Err("route notification budget exceeded".into()));
+                        return;
+                    }
+                };
+            }
+        };
         match result {
             Ok(()) => {}
             Err(sampler::EndpointUpdateFailure::Unconfirmed) => {
@@ -7655,6 +7898,12 @@ impl SessionActor {
                 }
                 return;
             }
+            Err(sampler::EndpointUpdateFailure::StalePreview) => {
+                self.route_publication_unconfirmed = true;
+                self.turn_ctx.sampling_blocked = true;
+                let _ = respond_to.send(Err("sampler route preview is stale".into()));
+                return;
+            }
         }
         if self
             .publish_committed_route(snapshot, scope, thinking, refresh, &mut route_outbox)
@@ -7664,65 +7913,77 @@ impl SessionActor {
             let _ = respond_to.send(Err("route notification unconfirmed".into()));
             return;
         }
-        let _ = respond_to.send(Ok(()));
+        let _ = respond_to.send(Ok(super::RouteChange::Changed));
     }
 
     /// Returns true when the committed window changed and usage must be refreshed.
-    fn note_runtime_windows(&mut self, route_committed: bool) -> bool {
-        self.record_live_discovered_windows();
-        let context_window = self.turn_ctx.sampler.context_window();
-        let max_completion_tokens = self.turn_ctx.sampler.max_completion_tokens();
-        let sampler_model = self.turn_ctx.sampler.model();
+    fn note_runtime_windows(&mut self, route_committed: bool) -> Result<bool, ()> {
+        let windows = self.turn_ctx.sampler.active_windows();
+        self.turn_ctx.compact.sync_window(windows.known());
+        let endpoint = self.turn_ctx.sampler.current_endpoint();
         let Some(slot) = self.turn_ctx.live_route.clone() else {
-            return false;
+            return Ok(false);
         };
+        let windows_changed = self
+            .last_published_windows
+            .is_some_and(|prev| prev != windows);
         let (changed, aligned) = {
             let mut live = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let aligned = live.endpoint.model == sampler_model && live.model_id == sampler_model;
+            let aligned = super::route_endpoint_aligned(
+                &self.turn_ctx.route_name,
+                &self.turn_ctx.provider_scope.model,
+                &live,
+                &endpoint,
+            );
+            let live_changed = live.endpoint.context_window != windows.context_window
+                || live.endpoint.max_completion_tokens != windows.max_completion_tokens;
             let changed = if !aligned {
                 // A later window belongs to the route only after that route is committed.
                 // The first announce is the sampler the session is already executing on.
                 if self.windows_announced {
-                    return false;
+                    return Ok(false);
                 }
                 false
-            } else if live.endpoint.context_window == context_window
-                && live.endpoint.max_completion_tokens == max_completion_tokens
-            {
-                false
-            } else {
-                live.endpoint.context_window = context_window;
-                live.endpoint.max_completion_tokens = max_completion_tokens;
+            } else if live_changed || windows_changed {
+                live.endpoint.context_window = windows.context_window;
+                live.endpoint.max_completion_tokens = windows.max_completion_tokens;
                 true
+            } else {
+                false
             };
             (changed, aligned)
         };
         let first = !self.windows_announced;
-        if !(changed || first) {
-            return false;
+        if !(changed || first || route_committed) {
+            return Ok(false);
         }
         if changed {
             self.sync_aux_live_slot();
             self.publish_live_config();
         }
         self.windows_announced = true;
+        self.last_published_windows = Some(windows);
         let event = SessionEvent::ModelWindows {
-            context_window,
-            max_completion_tokens,
+            context_window: windows.context_window,
+            context_window_known: windows.context_window_known,
+            max_completion_tokens: windows.max_completion_tokens,
         };
         if route_committed && aligned {
-            let _ = self.turn_ctx.events.send_route_window(event);
+            self.turn_ctx
+                .events
+                .send_route_window(event)
+                .map_err(|_| ())?;
         } else {
-            let _ = self.turn_ctx.events.send(event);
+            self.turn_ctx.events.send(event).map_err(|_| ())?;
         }
-        changed
+        Ok(changed)
     }
 
     pub(super) async fn note_windows_and_usage(
         &mut self,
         route_committed: bool,
         reservation: &mut Option<super::events::RouteOutboxReservation>,
-    ) {
+    ) -> Result<(), ()> {
         // Reproduce a same-model window change between route publication and
         // the following window reconciliation without relying on task timing.
         #[cfg(test)]
@@ -7736,17 +7997,18 @@ impl SessionActor {
         }
         // A route commit already published its window in the live slot.
         // Refresh usage even when the sampler and the committed slot agree.
-        if self.note_runtime_windows(route_committed) || route_committed {
+        if self.note_runtime_windows(route_committed)? || route_committed {
             self.turn_ctx
                 .emit_usage_with_route_origin(route_committed, reservation)
-                .await;
+                .await?;
         }
+        Ok(())
     }
 
     async fn finish_failed_switch(
         &mut self,
         previous: protocol::RouteItem,
-        respond_to: oneshot::Sender<Result<(), String>>,
+        respond_to: oneshot::Sender<Result<super::RouteChange, String>>,
     ) {
         if self.append_config_route(previous).await.is_err() {
             self.turn_ctx.sampling_blocked = true;
@@ -8263,9 +8525,14 @@ impl SessionActor {
     }
 
     async fn apply_route_bind(&mut self, bind: RouteBind, origin: Option<ProviderOrigin>) {
+        let old_scope = self.turn_ctx.provider_scope.clone();
+        let old_images = self.turn_ctx.accepts_images;
         self.turn_ctx.route_name = bind.state.route_name;
         self.turn_ctx.provider_scope = bind.state.provider_scope;
         self.turn_ctx.accepts_images = bind.state.accepts_images;
+        if self.turn_ctx.provider_scope != old_scope || self.turn_ctx.accepts_images != old_images {
+            self.turn_ctx.context_state.invalidate();
+        }
         self.turn_ctx.reasoning = bind.state.reasoning;
         if !self.turn_ctx.reasoning && self.turn_ctx.effort_auto.swap(false, Ordering::AcqRel) {
             let stored = super::config_commit::StoredConfig {
@@ -8444,6 +8711,14 @@ impl SessionActor {
             }
             Some(SessionCommand::ReadConfig { respond_to }) => {
                 let _ = respond_to.send(self.committed_config());
+                None
+            }
+            Some(SessionCommand::SamplingBlocked { respond_to }) => {
+                let _ = respond_to.send(self.turn_ctx.sampling_blocked);
+                None
+            }
+            Some(SessionCommand::ContextSnapshot { respond_to }) => {
+                let _ = respond_to.send(self.context_snapshot().await);
                 None
             }
             None => {
@@ -8711,6 +8986,15 @@ impl SessionActor {
                 finish_pause,
             }) => {
                 self.inspect_local_accepted(respond_to, exit_probe, finish_pause);
+                None
+            }
+            Some(SessionCommand::StartLocalQuery {
+                prompt_id,
+                text,
+                cancel,
+                respond_to,
+            }) => {
+                self.start_local_query(prompt_id, text, cancel, respond_to);
                 None
             }
             Some(SessionCommand::InsertLocal {
@@ -9016,6 +9300,8 @@ impl SessionActor {
                         self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
                     }
                     Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
+                    Some(SessionCommand::SamplingBlocked { respond_to }) => { let _ = respond_to.send(self.turn_ctx.sampling_blocked); }
+                    Some(SessionCommand::ContextSnapshot { respond_to }) => { let _ = respond_to.send(self.context_snapshot().await); }
 
                     None => {
                         nested.mailbox_closed = true;
@@ -9207,6 +9493,9 @@ impl SessionActor {
                     Some(SessionCommand::InspectLocalAccepted { respond_to, exit_probe, finish_pause }) => {
                         self.inspect_local_accepted(respond_to, exit_probe, finish_pause);
                     }
+                    Some(SessionCommand::StartLocalQuery { prompt_id, text, cancel, respond_to }) => {
+                        self.start_local_query(prompt_id, text, cancel, respond_to);
+                    }
                     Some(SessionCommand::InsertLocal { prompt_id, text, image_spans, client_submission, accepted_to }) => {
                         self.handle_insert_local(prompt_id, text, image_spans, client_submission, accepted_to).await;
                     }
@@ -9275,13 +9564,11 @@ impl SessionActor {
                     | Some(SessionCommand::SkillsReload { respond_to, .. })
                     | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
                     | Some(SessionCommand::SetModel { respond_to, .. })
-                    | Some(SessionCommand::SetRoute { respond_to, .. }) => {
+                    => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
-                    Some(SessionCommand::SwitchModelWithRecovery { respond_to, .. }) => {
-                        let _ = respond_to.send(Err(super::ModelSwitchError::ModelUnchanged {
-                            reason: EXTENSION_BUSY.into(),
-                        }));
+                    Some(SessionCommand::SetRoute { respond_to, .. }) => {
+                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
                     Some(SessionCommand::ReloadResources { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
@@ -9530,19 +9817,14 @@ impl SessionActor {
                             | SessionCommand::Reload { respond_to, .. }
                             | SessionCommand::SkillsReload { respond_to, .. }
                             | SessionCommand::SetSkillEnabled { respond_to, .. }
-                            | SessionCommand::SetModel { respond_to, .. }
-                            | SessionCommand::SetRoute { respond_to, .. } => {
+                            | SessionCommand::SetModel { respond_to, .. } => {
+                                let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                            }
+                            SessionCommand::SetRoute { respond_to, .. } => {
                                 let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                             }
                             SessionCommand::ReloadResources { respond_to, .. } => {
                                 let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
-                            }
-                            SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                                let _ = respond_to.send(Err(
-                                    super::ModelSwitchError::ModelUnchanged {
-                                        reason: EXTENSION_BUSY.into(),
-                                    },
-                                ));
                             }
                             SessionCommand::SetEffort { level, respond_to } => {
                                 self.apply_set_effort(level, respond_to).await;
@@ -9586,17 +9868,22 @@ impl SessionActor {
             self.answer_fork_snapshot(respond_to).await;
         }
         match &result {
-            Ok(CompactOutcome::Compacted { request_tokens, .. }) => {
+            Ok(CompactOutcome::Compacted {
+                request_tokens,
+                bound_window,
+                ..
+            }) => {
                 self.turn_ctx.compact.clear_sticky();
-                if *request_tokens > self.turn_ctx.sampler.context_window() {
-                    self.turn_ctx.compact.suppress_sticky();
+                if bound_window.is_some_and(|w| *request_tokens > w) {
+                    self.turn_ctx.compact.suppress_sticky_for(*bound_window);
                 }
             }
             Ok(CompactOutcome::Failed {
                 kind: CompactFailKind::Size,
+                bound_window,
                 ..
             }) => {
-                self.turn_ctx.compact.suppress_sticky();
+                self.turn_ctx.compact.suppress_sticky_for(*bound_window);
             }
             _ => {}
         }
@@ -9698,7 +9985,7 @@ impl SessionActor {
         }
         let mut windows = self.turn_ctx.sampler.model_windows();
         windows.borrow_and_update();
-        self.note_runtime_windows(false);
+        let _ = self.note_runtime_windows(false);
         let mut windows_open = true;
         let mut stop = false;
         loop {
@@ -9733,7 +10020,9 @@ impl SessionActor {
                     }
                     changed = windows.changed(), if windows_open => {
                         match changed {
-                            Ok(()) if !self.route_publication_unconfirmed => self.note_windows_and_usage(false, &mut None).await,
+                            Ok(()) if !self.route_publication_unconfirmed => {
+                                let _ = self.note_windows_and_usage(false, &mut None).await;
+                            }
                             Ok(()) => {},
                             Err(_) => windows_open = false,
                         }
@@ -9772,6 +10061,14 @@ impl SessionActor {
                     finish_pause,
                 }) => {
                     self.inspect_local_accepted(respond_to, exit_probe, finish_pause);
+                }
+                Some(SessionCommand::StartLocalQuery {
+                    prompt_id,
+                    text,
+                    cancel,
+                    respond_to,
+                }) => {
+                    self.start_local_query(prompt_id, text, cancel, respond_to);
                 }
                 Some(SessionCommand::InsertLocal {
                     prompt_id,
@@ -10092,10 +10389,24 @@ impl SessionActor {
                             continue;
                         }
                     };
+                    let before_surface = self
+                        .turn_ctx
+                        .extensions
+                        .turn_snapshot(&self.turn_ctx.bridge);
                     self.turn_ctx.extensions.set_skill_enabled(&name, enabled);
                     self.turn_ctx
                         .extensions
                         .publish_skills(&self.turn_ctx.bridge);
+                    let after_surface = self
+                        .turn_ctx
+                        .extensions
+                        .turn_snapshot(&self.turn_ctx.bridge);
+                    if before_surface.extension_context != after_surface.extension_context
+                        || before_surface.tools.generation != after_surface.tools.generation
+                        || before_surface.tools.definitions() != after_surface.tools.definitions()
+                    {
+                        self.turn_ctx.context_state.invalidate();
+                    }
                     let mut failure = None;
                     let result = notification
                         .send(&mut failure)
@@ -10128,6 +10439,12 @@ impl SessionActor {
                 Some(SessionCommand::ReadConfig { respond_to }) => {
                     let _ = respond_to.send(self.committed_config());
                 }
+                Some(SessionCommand::SamplingBlocked { respond_to }) => {
+                    let _ = respond_to.send(self.turn_ctx.sampling_blocked);
+                }
+                Some(SessionCommand::ContextSnapshot { respond_to }) => {
+                    let _ = respond_to.send(self.context_snapshot().await);
+                }
                 Some(SessionCommand::SetModel {
                     model,
                     context_window,
@@ -10143,18 +10460,6 @@ impl SessionActor {
                 }) => {
                     self.apply_set_route(route_name, model_id, respond_to, || true)
                         .await;
-                }
-                Some(SessionCommand::SwitchModelWithRecovery {
-                    route_name,
-                    model_id,
-                    respond_to,
-                }) => {
-                    if self
-                        .run_switch_model_with_recovery(route_name, model_id, respond_to)
-                        .await
-                    {
-                        stop = true;
-                    }
                 }
                 Some(SessionCommand::SetEffort { level, respond_to }) => {
                     self.apply_set_effort(level, respond_to).await;
@@ -11944,6 +12249,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let mut actor = SessionActor::new(
             agent::PromptProfile::default(),
@@ -12207,6 +12513,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let mut actor = SessionActor::new(
             agent::PromptProfile::default(),
@@ -12345,6 +12652,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let mut actor = SessionActor::new(
             agent::PromptProfile::default(),
@@ -12540,6 +12848,7 @@ mod tests {
             inherited_fork_surface: None,
             workspace_trust_source: None,
             pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+            context_state: Default::default(),
         };
         let actor = SessionActor::new(
             agent::PromptProfile::default(),
@@ -13589,131 +13898,6 @@ mod tests {
             !emitted_queued_steer.load(std::sync::atomic::Ordering::SeqCst),
             "StrictSteer must never emit PromptQueued"
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn switch_model_with_recovery_rejects_holds_extension_op_and_generation_drift() {
-        let dir = tempfile::tempdir().unwrap();
-        let jsonl = dir.path().join("switch-busy-holds.jsonl");
-        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
-            jsonl,
-            dir.path().to_path_buf(),
-            Vec::new(),
-            "test-route",
-            SubagentOrigins::default(),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            vec![],
-        );
-        let mut target_ep = actor.turn_ctx.sampler.current_endpoint();
-        target_ep.model = "target-model".into();
-        target_ep.base_url = "https://target.invalid/v1".into();
-        target_ep.context_window = 64_000;
-        target_ep.context_window_overridden = true;
-        target_ep.max_completion_tokens = 1_024;
-        target_ep.max_completion_tokens_overridden = true;
-        actor.turn_ctx.routes.push(crate::RouteSnapshot {
-            route_name: "target".into(),
-            model_id: "target-model".into(),
-            parallel_tool_calls: target_ep.parallel_tool_calls,
-            endpoint: target_ep,
-            reasoning: false,
-            startup_thinking: None,
-            thinking_map: BTreeMap::new(),
-        });
-
-        // 1. holding_release -> busy
-        actor.holding_release = Some("turn-held".into());
-        let (tx1, rx1) = oneshot::channel();
-        assert!(
-            !actor
-                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx1)
-                .await
-        );
-        assert_eq!(
-            rx1.await.unwrap(),
-            Err(super::super::ModelSwitchError::ModelUnchanged {
-                reason: super::EXTENSION_BUSY.into()
-            })
-        );
-        actor.holding_release = None;
-
-        // 2. local_hold -> busy
-        actor.local_hold = Some("local-held".into());
-        let (tx2, rx2) = oneshot::channel();
-        assert!(
-            !actor
-                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx2)
-                .await
-        );
-        assert_eq!(
-            rx2.await.unwrap(),
-            Err(super::super::ModelSwitchError::ModelUnchanged {
-                reason: super::EXTENSION_BUSY.into()
-            })
-        );
-        actor.local_hold = None;
-
-        // 3. extension_op -> busy
-        let (ext_tx, _ext_rx) = oneshot::channel();
-        actor.extension_op = Some(super::InFlightExtension {
-            operation_id: "op-1".into(),
-            epoch: 0,
-            generation: 0,
-            kind: super::super::ExtensionOperationKind::Reload,
-            cancel: CancellationToken::new(),
-            join: tokio::spawn(async {}),
-            respond_to: Some(ext_tx),
-        });
-        let (tx3, rx3) = oneshot::channel();
-        assert!(
-            !actor
-                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx3)
-                .await
-        );
-        assert_eq!(
-            rx3.await.unwrap(),
-            Err(super::super::ModelSwitchError::ModelUnchanged {
-                reason: super::EXTENSION_BUSY.into()
-            })
-        );
-        actor.extension_op = None;
-
-        // 4. Mid-switch extensions.generation() change (without epoch change) rejects before RouteItem commit.
-        let paused = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        *actor.test_hooks.model_switch_test_pause.lock().unwrap() = Some(
-            super::super::ModelSwitchTestPause::AfterCompactBeforeRouteCommit {
-                started: Arc::clone(&paused),
-                release: Arc::clone(&release),
-            },
-        );
-        let extensions = actor.turn_ctx.extensions.clone();
-        let next_gen = extensions.generation().saturating_add(1);
-        let pause_task = tokio::spawn({
-            let paused = Arc::clone(&paused);
-            let release = Arc::clone(&release);
-            async move {
-                paused.notified().await;
-                extensions.commit_completion(super::super::ExtensionServerStatus::Ready, next_gen);
-                release.notify_one();
-            }
-        });
-        let (tx4, rx4) = oneshot::channel();
-        assert!(
-            !actor
-                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx4)
-                .await
-        );
-        pause_task.await.unwrap();
-        assert_eq!(
-            rx4.await.unwrap(),
-            Err(super::super::ModelSwitchError::ModelUnchanged {
-                reason: "target configuration changed during model switch".into()
-            })
-        );
-
-        actor.shutdown_session().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

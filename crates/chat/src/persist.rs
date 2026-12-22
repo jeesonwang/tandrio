@@ -5043,7 +5043,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let v2_path = dir.path().join("v2.jsonl");
         let sys = ConversationItem::system("sys");
-        write_jsonl_file(&v2_path, &[sys.clone()]).await.unwrap();
+        write_jsonl_file(&v2_path, std::slice::from_ref(&sys))
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(&v2_path)
                 .unwrap()

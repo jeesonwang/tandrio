@@ -48,7 +48,10 @@ impl TuiView {
         }
     }
 
-    pub(super) fn changes_viewport_metrics(&self) -> (usize, usize) {
+    pub(super) fn changes_viewport(
+        &mut self,
+    ) -> Option<(&mut changes_overlay::ChangesState, usize, usize)> {
+        let show_paths = self.overlays.changes.as_ref()?.show_paths;
         let area = self.overlay_area_for(self.geometry.rail_area);
         let ctx = changes_overlay::ChangesRenderContext {
             snapshot: &self.changes,
@@ -58,12 +61,9 @@ impl TuiView {
             parent_session_name: self.bound_changes_parent_name.as_deref(),
             in_subagent: !self.subagent_view_stack.is_empty(),
         };
-        changes_overlay::viewport_metrics(
-            self.overlays.changes.as_ref().is_some_and(|s| s.show_paths),
-            self.theme,
-            area,
-            &ctx,
-        )
+        let (visible_rows, total_rows) =
+            changes_overlay::viewport_metrics(show_paths, self.theme, area, &ctx);
+        Some((self.overlays.changes.as_mut()?, visible_rows, total_rows))
     }
 
     #[cfg(test)]
@@ -475,8 +475,13 @@ impl SessionView for TuiView {
                 self.record_recent_display(display);
             }
         }
-        if let SessionEvent::Usage { used_tokens, .. } = event {
-            self.used_tokens = Some(*used_tokens);
+        if let SessionEvent::Usage {
+            used_tokens,
+            used_known,
+            ..
+        } = event
+        {
+            self.used_tokens = used_known.then_some(*used_tokens);
         }
         self.transcript
             .apply_event(event, Local::now(), Instant::now());
@@ -792,7 +797,7 @@ impl SessionView for TuiView {
         self.set_branch_segment(self.branch_cache.shown().cloned());
     }
 
-    fn set_context_window(&mut self, window: u64) {
+    fn set_context_window(&mut self, window: Option<u64>) {
         self.context_window = window;
         self.dirty = true;
     }

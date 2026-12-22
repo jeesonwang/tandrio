@@ -7,6 +7,7 @@ mod client_prompt;
 mod commands;
 mod compact;
 mod config_commit;
+mod context;
 #[cfg(any(test, feature = "test-support"))]
 pub use config_commit::config_save_fault;
 pub use config_commit::CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED;
@@ -23,7 +24,6 @@ pub use processing::{
 pub(crate) mod file_read_history;
 mod handle;
 mod mentions;
-mod model_switch;
 pub(crate) mod reload;
 mod rewind_cmd;
 pub mod rewind_state;
@@ -72,6 +72,16 @@ pub use tools::ShutdownCleanupReport;
 /// stop, not a model failure the parent can reload.
 pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
+pub use context::ContextState;
+pub use context::{
+    allocate, space, Breakdown, ContextReport, PromptRow, SourceRow, Space, CONTEXT_UNAVAILABLE,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteChange {
+    Changed,
+    Unchanged,
+}
 pub(crate) use events::{event_payload_bytes, WeakSessionEventSender};
 pub use events::{
     session_event_channel, AgentEventCorrelation, CacheUsageSnapshot, CompactionSummaryOp,
@@ -86,9 +96,6 @@ pub use handle::{
     SubmittedPrompt, SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
 };
 pub(crate) use handle::{EffectivePermissionRefresher, SessionRef};
-#[cfg(any(test, feature = "test-support"))]
-pub use model_switch::ModelSwitchTestPause;
-pub use model_switch::{ModelSwitchError, ModelSwitchFitStatus, ModelSwitchSuccess};
 pub use rewind_state::{RewindPreview, RewindState};
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
@@ -183,51 +190,41 @@ pub struct SubagentAcceptSendHold {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+pub struct ContextSnapshotReadHold {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
 pub struct TurnTestHooks {
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
-    pub model_switch_test_pause: Arc<Mutex<Option<ModelSwitchTestPause>>>,
+    pub context_snapshot_read_hold: Arc<Mutex<Option<ContextSnapshotReadHold>>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct DiscoveredRouteEndpointKey {
-    pub route_name: String,
-    pub model_id: String,
-    pub base_url: String,
-    pub api_backend: protocol::ApiBackend,
-    pub models_url: Option<String>,
+pub(crate) fn route_endpoint_aligned(
+    route_name: &str,
+    model_id: &str,
+    live: &RouteSnapshot,
+    endpoint: &sampler::EndpointUpdate,
+) -> bool {
+    live.route_name == route_name
+        && live.model_id == model_id
+        && live.model_id == endpoint.model
+        && live.endpoint.model == endpoint.model
+        && live.endpoint.base_url == endpoint.base_url
+        && live.endpoint.api_backend == endpoint.api_backend
+        && live.endpoint.models_url == endpoint.models_url
+        && live.endpoint.models_inherit_request_config == endpoint.models_inherit_request_config
+        && live.endpoint.auth_scheme == endpoint.auth_scheme
+        && live.endpoint.api_key == endpoint.api_key
+        && live.endpoint.headers == endpoint.headers
+        && live.endpoint.header_values == endpoint.header_values
+        && live.endpoint.query_params == endpoint.query_params
+        && live.endpoint.command_cwd == endpoint.command_cwd
 }
-
-impl DiscoveredRouteEndpointKey {
-    pub(crate) fn from_endpoint(
-        route_name: impl Into<String>,
-        model_id: impl Into<String>,
-        endpoint: &sampler::EndpointUpdate,
-    ) -> Self {
-        Self {
-            route_name: route_name.into(),
-            model_id: model_id.into(),
-            base_url: endpoint.base_url.clone(),
-            api_backend: endpoint.api_backend,
-            models_url: endpoint.models_url.clone(),
-        }
-    }
-
-    pub(crate) fn from_route(route: &RouteSnapshot) -> Self {
-        Self::from_endpoint(&route.route_name, &route.model_id, &route.endpoint)
-    }
-
-    pub(crate) fn matches_endpoint(&self, endpoint: &sampler::EndpointUpdate) -> bool {
-        self.base_url == endpoint.base_url
-            && self.api_backend == endpoint.api_backend
-            && self.models_url == endpoint.models_url
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) type DiscoveredWindowOverrides =
-    Arc<Mutex<std::collections::HashMap<(String, String), (Option<u64>, Option<u32>)>>>;
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
@@ -237,10 +234,8 @@ pub(crate) struct ActorTestHooks {
     pub(crate) fired_hold_epoch: Option<(u64, Option<String>)>,
     pub(crate) subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     pub(crate) accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
-    pub(crate) model_switch_test_pause: Arc<Mutex<Option<ModelSwitchTestPause>>>,
     pub(crate) fail_next_route_endpoint_unconfirmed: Arc<AtomicBool>,
-    pub(crate) test_discovered_window_overrides: DiscoveredWindowOverrides,
-    pub(crate) test_config_revision_bump: Arc<AtomicU64>,
+    pub(crate) fail_next_route_preview_stale: Arc<AtomicBool>,
 }
 
 /// Parent prompts that are queued and not yet leased for injection.
@@ -608,6 +603,8 @@ pub struct TurnCtx {
     pub workspace_trust_source: Option<Arc<dyn crate::host::WorkspaceTrustSource>>,
     /// Per-session slot storing the first non-empty denial guidance for the active turn.
     pub pending_approval_guidance: Arc<PendingApprovalGuidance>,
+    /// In-memory projection anchor qualifying provider usage against the current request shape.
+    pub context_state: Arc<ContextState>,
 }
 
 #[derive(Debug, Default)]
@@ -1078,57 +1075,75 @@ impl TurnCtx {
     }
 
     pub(crate) async fn emit_usage(&self) {
-        self.emit_usage_with_route_origin(false, &mut None).await;
+        let _ = self.emit_usage_with_route_origin(false, &mut None).await;
     }
 
     pub(crate) async fn emit_usage_with_route_origin(
         &self,
         route_committed: bool,
         reservation: &mut Option<events::RouteOutboxReservation>,
-    ) {
+    ) -> Result<(), ()> {
+        let revision = self.context_state.revision();
         let Ok((items, ledger)) = self.chat.model_context_usage_snapshot().await else {
-            return;
+            return Err(());
         };
-        let context = if self.inherited_fork_surface.is_some() {
-            String::new()
-        } else {
-            self.extensions.extension_context(&self.bridge)
-        };
-        let estimate = chat::estimate_items_tokens_with_extension_context(&items, &context);
-        let used = ledger.effective_input_tokens(estimate);
+        let (tools, extension) = context::surface(self);
+        let (used, cache) = context::projected_usage(
+            self,
+            &items,
+            &ledger,
+            self.provider_scope.clone(),
+            self.accepts_images,
+            tools,
+            &extension,
+            revision,
+        );
         // The window is the sampler the session is executing on. Sending it
         // with used lets a subscriber that missed the startup announce pair them,
         // and a changed window stays unpublished until this fresh used value.
-        let context_window = self.sampler.context_window();
+        let windows = self.sampler.active_windows();
+        let endpoint = self.sampler.current_endpoint();
         let route_committed = route_committed && {
-            let sampler_model = self.sampler.model();
             // A live presentation slot is optional. A successful sampler
             // route commit remains authoritative when no slot is installed.
             self.live_route.as_ref().is_none_or(|slot| {
                 let live = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                live.model_id == sampler_model && live.endpoint.model == sampler_model
+                route_endpoint_aligned(
+                    &self.route_name,
+                    &self.provider_scope.model,
+                    &live,
+                    &endpoint,
+                )
             })
         };
         let window = SessionEvent::ModelWindows {
-            context_window,
-            max_completion_tokens: self.sampler.max_completion_tokens(),
+            context_window: windows.context_window,
+            context_window_known: windows.context_window_known,
+            max_completion_tokens: windows.max_completion_tokens,
         };
-        let usage = CacheUsageSnapshot::from(&ledger).event(used);
+        let usage = cache.event_for_display(used);
         if route_committed {
-            let _ = self.events.send_route_reserved(
-                window,
-                Some(RouteUsageOrigin::Window),
-                reservation,
-            );
-            let _ = self.events.send_route_reserved(
-                usage,
-                Some(RouteUsageOrigin::Usage { context_window }),
-                reservation,
-            );
+            self.events
+                .send_route_reserved(window, Some(RouteUsageOrigin::Window), reservation)
+                .map_err(|_| ())?;
+            self.events
+                .send_route_reserved(
+                    usage,
+                    Some(RouteUsageOrigin::Usage {
+                        context_window: windows.context_window,
+                    }),
+                    reservation,
+                )
+                .map_err(|_| ())?;
         } else {
-            let _ = self.events.send_route_reserved(window, None, reservation);
-            let _ = self.events.send_route_reserved(usage, None, reservation);
+            self.events
+                .send_route_reserved(window, None, reservation)
+                .map_err(|_| ())?;
+            self.events
+                .send_route_reserved(usage, None, reservation)
+                .map_err(|_| ())?;
         }
+        Ok(())
     }
 }
 
@@ -1997,7 +2012,7 @@ impl ExtensionOps {
     pub fn turn_snapshot(&self, bridge: &ToolBridge) -> crate::ExtensionTurnSnapshot {
         let tools = bridge.snapshot();
         let skills = self.skills();
-        let extension_context = crate::build_turn_extension_context(
+        let (extension_context, spans) = crate::extensions::build_turn_extension_context_with_spans(
             &skills,
             bridge.tool_scope().allows("load_skill"),
             &tools,
@@ -2006,6 +2021,7 @@ impl ExtensionOps {
             tools,
             skills,
             extension_context,
+            spans,
         }
     }
 

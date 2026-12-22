@@ -1571,7 +1571,7 @@ impl TranscriptModel {
             };
             late.push((index, self.history_row(agent_id, &hist)));
         }
-        late.sort_by(|left, right| right.0.cmp(&left.0));
+        late.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
         for (index, entry) in late {
             let index = index.min(entries.len());
             entries.insert(index, entry);

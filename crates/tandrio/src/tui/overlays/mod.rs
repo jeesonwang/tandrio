@@ -1,4 +1,5 @@
 pub(crate) mod changes;
+pub(crate) mod context;
 pub(crate) mod copy;
 pub(crate) mod delete;
 pub(crate) mod detail_list;
@@ -41,6 +42,7 @@ use crate::ui::{InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh
 use shell::QueuedPromptView;
 
 pub(crate) use changes::ChangesState;
+pub(crate) use context::ContextPanel;
 pub(crate) use copy::CopyState;
 pub(crate) use delete::DeleteState;
 pub(crate) use detail_list::{DetailListKind, DetailListState};
@@ -287,6 +289,9 @@ impl OverlayHost {
             }
             OverlayOpen::Status { lines } => self.open_details(DetailListKind::Status(lines)),
             OverlayOpen::Worktrees { lines } => self.open_details(DetailListKind::Worktrees(lines)),
+            OverlayOpen::Context { report } => {
+                self.open_details(DetailListKind::Context(ContextPanel::new(report)))
+            }
             OverlayOpen::Subagents => {
                 self.subagents = Some(SubagentsState::with_last_opened(
                     self.last_opened_subagent_session_id.clone(),
@@ -501,7 +506,10 @@ impl OverlayHost {
     }
 
     pub fn close(&mut self, kind: OverlayKind) {
-        if (matches!(kind, OverlayKind::Status | OverlayKind::Worktrees) && !self.is_open(kind))
+        if (matches!(
+            kind,
+            OverlayKind::Status | OverlayKind::Worktrees | OverlayKind::Context
+        ) && !self.is_open(kind))
             || (kind == OverlayKind::Agents && self.agents.is_none())
             || (kind == OverlayKind::Changes && self.changes.is_none())
         {
@@ -513,7 +521,9 @@ impl OverlayHost {
             OverlayKind::Mcps => self.mcps = None,
             OverlayKind::Skills => self.skills = None,
             OverlayKind::Copy => self.copy = None,
-            OverlayKind::Status | OverlayKind::Worktrees => self.detail_list = None,
+            OverlayKind::Status | OverlayKind::Worktrees | OverlayKind::Context => {
+                self.detail_list = None
+            }
             OverlayKind::Subagents => self.subagents = None,
             OverlayKind::Agents => self.agents = None,
             OverlayKind::Model => self.model = None,
@@ -537,6 +547,7 @@ impl OverlayHost {
                 | OverlayKind::Resume
                 | OverlayKind::Status
                 | OverlayKind::Worktrees
+                | OverlayKind::Context
                 | OverlayKind::Model
                 | OverlayKind::Mcps
                 | OverlayKind::Skills
@@ -648,7 +659,7 @@ impl OverlayHost {
             OverlayKind::Mcps => self.mcps.is_some(),
             OverlayKind::Skills => self.skills.is_some(),
             OverlayKind::Copy => self.copy.is_some(),
-            OverlayKind::Status | OverlayKind::Worktrees => self
+            OverlayKind::Status | OverlayKind::Worktrees | OverlayKind::Context => self
                 .detail_list
                 .as_ref()
                 .is_some_and(|state| state.overlay_kind() == kind),
@@ -840,8 +851,9 @@ impl OverlayHost {
             return None;
         }
         if let Some(state) = &mut self.detail_list {
-            let close =
-                !overlay_blocks_modified_char(&key) && key.code == KeyCode::Esc && !state.expanded;
+            let close = !overlay_blocks_modified_char(&key)
+                && key.code == KeyCode::Esc
+                && (matches!(state.kind, DetailListKind::Context(_)) || !state.expanded);
             let kind = state.overlay_kind();
             let event = detail_list::handle_key(state, key, ctx, &mut self.clipboard_copy);
             if close {

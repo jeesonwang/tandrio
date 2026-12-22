@@ -1000,6 +1000,15 @@ pub(crate) async fn exclude_file_read_turn(
     ctx.bridge.file_reads().replace(Default::default());
     *init = FileReadInitialization::Pending;
     ctx.chat.exclude_turn_from_model_context(prompt_id).await?;
+    if ctx
+        .chat
+        .usage_snapshot()
+        .await
+        .ok()
+        .is_none_or(|ledger| ledger.authoritative_total.is_none())
+    {
+        ctx.context_state.invalidate();
+    }
     let (bundle, excluded) = ctx.chat.working_replay_bundle(true).await?;
     sync_reviewed_from_bundle(ctx.bridge.reviewed_declarations(), &bundle, &excluded);
     let candidates = replay_file_reads(

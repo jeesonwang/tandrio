@@ -470,12 +470,11 @@ fn get_local_git_config_risk(
 
     let mut effective: HashMap<&str, (&str, &str)> = HashMap::new();
     let fields: Vec<&str> = stripped.split('\0').collect();
-    if fields.len() % 2 != 0 {
+    let (pairs, remainder) = fields.as_chunks::<2>();
+    if !remainder.is_empty() {
         return PROBE_FAILED;
     }
-    for pair in fields.chunks_exact(2) {
-        let scope = pair[0];
-        let entry = pair[1];
+    for &[scope, entry] in pairs {
         let Some((key, value)) = entry.split_once('\n') else {
             return PROBE_FAILED;
         };

@@ -531,14 +531,8 @@ impl TuiView {
             return true;
         }
         self.overlays.reset_detail_scroll_on_input();
-        if self.overlays.changes.is_some() {
-            let (visible_rows, total_rows) = self.changes_viewport_metrics();
-            changes_overlay::scroll_by(
-                self.overlays.changes.as_mut().unwrap(),
-                dir,
-                visible_rows,
-                total_rows,
-            );
+        if let Some((state, visible_rows, total_rows)) = self.changes_viewport() {
+            changes_overlay::scroll_by(state, dir, visible_rows, total_rows);
             self.dirty = true;
             return true;
         }

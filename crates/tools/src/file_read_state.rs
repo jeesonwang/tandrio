@@ -1027,6 +1027,10 @@ impl EditGuardError {
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "Callers match EditGuardError::Backend by value to handle write outcomes."
+)]
 pub async fn validate_edit_precondition(
     ctx: &ToolContext,
     path: &Path,
@@ -1103,7 +1107,7 @@ pub async fn validate_edit_precondition(
             && ctx
                 .is_absent_for_write(&policy_path)
                 .await
-                .map_err(EditGuardError::Backend)?
+                .map_err(|error| EditGuardError::Backend(*error))?
         {
             return Ok(EditPrecondition::Missing);
         }

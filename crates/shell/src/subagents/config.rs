@@ -87,6 +87,8 @@ impl ReloadConfigError {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ForkRequestSurface {
     pub effective_system_prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_spans: Vec<agent::PromptSpan>,
     pub tool_specs: Vec<protocol::ToolSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_environment_context: Option<String>,

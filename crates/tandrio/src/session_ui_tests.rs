@@ -11,12 +11,13 @@ use crate::config::{
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
-    apply_restore_rows, apply_setting_cycle, handle_clear, handle_exit, open_session_picker,
-    resume_picker_entries, run_session_loop, run_session_loop_with_factory,
-    run_session_ui_with_input, show_settings, AfterCancel, CancelWait, CapturedTerminalEvent,
-    InputEvent, PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry,
-    SessionRuntime, SessionUiOptions, StatusSnapshot, TerminalEventCapture, TerminalEvents,
-    UiOperation,
+    apply_restore_rows, apply_setting_cycle, handle_clear, handle_exit, input_event_channel,
+    open_session_picker, resume_picker_entries, run_session_loop, run_session_loop_with_factory,
+    run_session_ui_with_input, show_settings, terminal_event_channel, AfterCancel, CancelWait,
+    CapturedTerminalEvent, InputEvent, InputEventSender, PreparedSession, PromptQueueView,
+    SessionFactory, SessionPickerEntry, SessionRuntime, SessionUiOptions, StatusSnapshot,
+    TerminalEventCapture, TerminalEventReceiver, TerminalEventSender, TerminalEvents, UiOperation,
+    ROUTE_INPUT_QUEUE_CAPACITY,
 };
 use crate::settings_menu::SettingId;
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind, TuiView};
@@ -229,6 +230,57 @@ pub(crate) fn test_sampler_config() -> SamplerConfig {
     }
 }
 
+fn test_committed_config() -> shell::CommittedConfig {
+    let config = test_sampler_config();
+    let model_id = config.model.clone();
+    let route = shell::RouteSnapshot {
+        route_name: "default".into(),
+        model_id: model_id.clone(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: config.base_url,
+            api_key: config.api_key,
+            api_backend: config.api_backend,
+            auth_scheme: config.auth_scheme,
+            headers: config.headers,
+            header_values: config.header_values,
+            command_cwd: config.command_cwd,
+            query_params: config.query_params,
+            model: model_id,
+            context_window: config.context_window,
+            max_completion_tokens: config.max_completion_tokens,
+            context_window_overridden: config.context_window_overridden,
+            max_completion_tokens_overridden: config.max_completion_tokens_overridden,
+            parallel_tool_calls: config.parallel_tool_calls,
+            parallel_tool_calls_overridden: config.parallel_tool_calls_overridden,
+            model_discovery: config.model_discovery,
+            models_url: config.models_url,
+            models_inherit_request_config: config.models_inherit_request_config,
+            prompt_cache: config.prompt_cache,
+            prompt_cache_overrides: config.prompt_cache_overrides,
+            include_stream_options: config.include_stream_options,
+            accepts_images: config.accepts_images,
+        },
+        parallel_tool_calls: config.parallel_tool_calls,
+        reasoning: true,
+        startup_thinking: None,
+        thinking_map: Default::default(),
+    };
+    shell::CommittedConfig {
+        revision: 0,
+        active_turn: None,
+        context_window: route.endpoint.context_window,
+        context_window_known: route.endpoint.context_window_overridden,
+        max_output: route.endpoint.max_completion_tokens,
+        route: route.clone(),
+        routes: vec![route],
+        effort: None,
+        effort_auto: false,
+        mode: shell::PermissionMode::Default,
+        compact_threshold: config.auto_compact_threshold_percent,
+        unavailable_providers: Default::default(),
+    }
+}
+
 fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
@@ -267,6 +319,7 @@ struct RecordingView<V: SessionView = NullView> {
     input_spans: Vec<ImageSpan>,
     input_sets: Arc<AtomicUsize>,
     systems: Arc<Mutex<Vec<String>>>,
+    system_kinds: Arc<Mutex<Vec<SystemKind>>>,
     delete_overlay: Arc<Mutex<Option<()>>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
     permission_modes: Arc<Mutex<Vec<(bool, bool, bool)>>>,
@@ -314,6 +367,7 @@ impl<V: SessionView> RecordingView<V> {
             input_spans: Vec::new(),
             input_sets: Arc::new(AtomicUsize::new(0)),
             systems: Arc::new(Mutex::new(Vec::new())),
+            system_kinds: Arc::new(Mutex::new(Vec::new())),
             delete_overlay: Arc::new(Mutex::new(None)),
             permission_ask: Arc::new(Mutex::new(None)),
             permission_modes: Arc::new(Mutex::new(Vec::new())),
@@ -366,6 +420,7 @@ impl<V: SessionView> SessionView for RecordingView<V> {
     }
     fn system(&mut self, text: &str, kind: SystemKind) {
         self.systems.lock().expect("systems").push(text.to_string());
+        self.system_kinds.lock().expect("system_kinds").push(kind);
         self.inner.system(text, kind);
     }
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
@@ -480,7 +535,7 @@ impl<V: SessionView> SessionView for RecordingView<V> {
     fn rail_task_metadata_demand(&self) -> bool {
         self.inner.rail_task_metadata_demand()
     }
-    fn set_context_window(&mut self, window: u64) {
+    fn set_context_window(&mut self, window: Option<u64>) {
         self.inner.set_context_window(window);
     }
     fn replace_items(&mut self, items: &[protocol::ConversationItem]) {
@@ -782,15 +837,14 @@ impl<V: SessionView> SessionView for RecordingView<V> {
     }
 }
 
-impl<V: SessionView> TerminalEvents for RecordingView<V> {
+impl<V: SessionView + TerminalEvents> TerminalEvents for RecordingView<V> {
     fn handle_terminal_at(
         &mut self,
         event: crossterm::event::Event,
-        _captured_at: std::time::Instant,
+        captured_at: std::time::Instant,
     ) -> Option<InputEvent> {
         self.terminal_events.fetch_add(1, Ordering::SeqCst);
-        let _ = event;
-        None
+        self.inner.handle_terminal_at(event, captured_at)
     }
 }
 
@@ -879,7 +933,11 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         deferred_worktrees: None,
         worktree_rx: None,
         delete_rx: None,
-        pending_model_switch: None,
+        route_receipt: None,
+        route_input_queue: std::collections::VecDeque::new(),
+        route_request_sequence: 0,
+        replaying_route_inputs: false,
+        route_input_replay_cancelled: false,
         pending_delete: false,
         pending_rewind: None,
         after_cancel: AfterCancel::None,
@@ -898,7 +956,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             used_tokens: None,
             cache_usage: Default::default(),
             prompt_cache_enabled: true,
-            context_window: 256_000,
+            context_window: Some(256_000),
             auto_compact_threshold_percent: 85,
             base_url: "https://example.invalid/v1".into(),
             small_model: shell::SmallModelRoute::Unconfigured,
@@ -1013,6 +1071,120 @@ pub(crate) fn runtime_with_mailbox() -> (SessionRuntime, mpsc::UnboundedReceiver
         Arc::new(AtomicPermission::deny_by_default()),
     );
     (rt, cmd_rx)
+}
+
+async fn run_context_command(
+    result: Result<shell::ContextReport, String>,
+    hosted: bool,
+) -> RecordingView {
+    let (mut runtime, mut commands) = runtime_with_mailbox();
+    let responder = tokio::spawn(async move {
+        match commands.recv().await {
+            Some(SessionCommand::ContextSnapshot { respond_to }) => {
+                let _ = respond_to.send(result);
+            }
+            _ => panic!("/context did not request a context snapshot"),
+        }
+    });
+    let mut view = RecordingView::new();
+    view.hosted = hosted;
+    runtime
+        .dispatch_input(InputEvent::Line("/context".into()), &mut view)
+        .await;
+    responder.await.expect("context snapshot responder");
+    view
+}
+
+fn context_report_with_sensitive_history() -> shell::ContextReport {
+    shell::ContextReport {
+        model: "gpt-5".into(),
+        window: Some(64_000),
+        used: Some(100),
+        estimate: Some(100),
+        provider: true,
+        threshold: 80,
+        breakdown: shell::Breakdown {
+            sources: vec![shell::SourceRow {
+                name: "Other tools".into(),
+                tokens: 30,
+                items: vec![(
+                    "RAW_TOOL_CANARY /private/tandrio/secret \u{1b}[31m中文".into(),
+                    30,
+                )],
+            }],
+            prompts: vec![shell::PromptRow {
+                index: Some(7),
+                ordinal: 0,
+                input: 20,
+                reply: 10,
+                tools: 30,
+                items: vec![
+                    (
+                        "RAW_PROMPT_CANARY /private/tandrio/secret \u{1b}[2K中文".into(),
+                        20,
+                    ),
+                    ("Tool result RAW_TOOL_CANARY SECRET_KEY".into(), 30),
+                ],
+            }],
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn context_command_paths_use_expected_output_channels_and_redact_output() {
+    let hosted_unavailable = run_context_command(Ok(shell::ContextReport::default()), true).await;
+    assert_eq!(
+        *hosted_unavailable.toasts.lock().unwrap(),
+        [shell::CONTEXT_UNAVAILABLE]
+    );
+    assert_eq!(
+        *hosted_unavailable.toast_kinds.lock().unwrap(),
+        [ToastKind::Danger]
+    );
+    assert!(hosted_unavailable.systems.lock().unwrap().is_empty());
+
+    let unhosted_unavailable =
+        run_context_command(Ok(shell::ContextReport::default()), false).await;
+    assert_eq!(
+        *unhosted_unavailable.systems.lock().unwrap(),
+        [shell::CONTEXT_UNAVAILABLE]
+    );
+    assert_eq!(
+        *unhosted_unavailable.system_kinds.lock().unwrap(),
+        [SystemKind::Error]
+    );
+    assert!(unhosted_unavailable.toasts.lock().unwrap().is_empty());
+
+    let hosted_error = run_context_command(Err("query failed".into()), true).await;
+    assert_eq!(
+        *hosted_error.toasts.lock().unwrap(),
+        ["context usage query failed: query failed"]
+    );
+    assert_eq!(
+        *hosted_error.toast_kinds.lock().unwrap(),
+        [ToastKind::Danger]
+    );
+    assert!(hosted_error.systems.lock().unwrap().is_empty());
+
+    let success = run_context_command(Ok(context_report_with_sensitive_history()), false).await;
+    let output = success.systems.lock().unwrap().clone();
+    assert_eq!(output.len(), 1);
+    assert_eq!(*success.system_kinds.lock().unwrap(), [SystemKind::Info]);
+    assert!(success.toasts.lock().unwrap().is_empty());
+    assert!(output[0].contains("Context Details"));
+    for needle in [
+        "RAW_PROMPT_CANARY",
+        "RAW_TOOL_CANARY",
+        "/private/",
+        "SECRET_KEY",
+        "\u{1b}",
+    ] {
+        assert!(
+            !output[0].contains(needle),
+            "sensitive text leaked: {needle}"
+        );
+    }
 }
 
 fn image_span(id: &str, start: usize, end: usize, placeholder: &str) -> ImageSpan {
@@ -1184,15 +1356,12 @@ fn spawn_idle_handle_with_command_results(
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -1219,8 +1388,8 @@ fn spawn_idle_handle_with_command_results(
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_idle_handle_at does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_idle_handle_at does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -1254,6 +1423,7 @@ fn spawn_idle_handle_with_command_results(
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -1391,15 +1561,12 @@ fn spawn_latched_handle_at(
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -1426,8 +1593,8 @@ fn spawn_latched_handle_at(
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_latched_handle_at does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_latched_handle_at does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -1461,6 +1628,7 @@ fn spawn_latched_handle_at(
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -1993,7 +2161,7 @@ async fn spawn_recording_ui_tracked(
     draft: Option<String>,
 ) -> (
     tokio::task::JoinHandle<i32>,
-    mpsc::UnboundedSender<InputEvent>,
+    InputEventSender,
     Arc<Mutex<Vec<String>>>,
     Arc<Mutex<Vec<String>>>,
     Arc<Mutex<PromptQueueView>>,
@@ -2001,7 +2169,7 @@ async fn spawn_recording_ui_tracked(
 ) {
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     if let Some(draft) = draft {
         *view.input_text.lock().expect("input_text") = Some(draft);
@@ -2951,7 +3119,7 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
     );
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.set_input("D");
     let input_text = view.input_text.clone();
@@ -3132,7 +3300,7 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
     );
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.set_input("D");
     let input_text = view.input_text.clone();
@@ -3339,7 +3507,7 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
     );
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.set_input("D");
     let input_text = view.input_text.clone();
@@ -4049,7 +4217,7 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
     )
     .await;
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
 
     let ui = tokio::spawn(run_session_loop(
         handle,
@@ -4105,7 +4273,7 @@ async fn permission_a_grants_path_and_allows() {
     )
     .await;
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
 
     let ui = tokio::spawn(run_session_loop(
         handle,
@@ -4184,7 +4352,7 @@ async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_byp
     )
     .await;
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
 
     let ui = tokio::spawn(run_session_loop(
         handle,
@@ -4254,7 +4422,7 @@ async fn slash_clear_during_turn_does_not_block_second_ctrl_c() {
     let handle = spawn_latched_handle(open_rx);
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
 
     let ui = tokio::spawn(run_session_loop(
         handle,
@@ -4291,7 +4459,7 @@ async fn slash_exit_during_turn_does_not_block_second_ctrl_c() {
     let handle = spawn_latched_handle(open_rx);
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
 
     let ui = tokio::spawn(run_session_loop(
         handle,
@@ -4500,7 +4668,7 @@ async fn session_actor_death_exits_nonzero() {
     let handle = dummy_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (_input_tx, input_rx) = input_event_channel();
     let code = timeout(
         Duration::from_secs(2),
         run_session_loop(
@@ -4541,7 +4709,7 @@ async fn reasoning_delta_does_not_change_final_text() {
     .await;
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let ui = tokio::spawn(run_session_loop(
         handle,
         events,
@@ -4571,7 +4739,7 @@ async fn slash_help_then_exit_returns_zero() {
             .unwrap(),
     );
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     input_tx.send(InputEvent::Line("/help".into())).unwrap();
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let code = timeout(
@@ -4601,7 +4769,7 @@ async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands(
     .await;
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let toasts = view.toasts.clone();
@@ -4744,7 +4912,7 @@ async fn permissions_command_respects_untrusted_workspace_effective_mode() {
     .await
     .unwrap();
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
     let ui = {
         let tui = Arc::clone(&tui);
@@ -4879,7 +5047,7 @@ async fn shift_tab_first_step_enables_accept_edits() {
             .unwrap(),
     );
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     input_tx.send(InputEvent::CyclePermission).unwrap();
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let code = timeout(
@@ -4912,7 +5080,7 @@ async fn shift_tab_cycles_default_accept_edits_always_approve() {
             .unwrap(),
     );
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     input_tx.send(InputEvent::CyclePermission).unwrap();
     input_tx.send(InputEvent::CyclePermission).unwrap();
     input_tx.send(InputEvent::CyclePermission).unwrap();
@@ -5160,7 +5328,7 @@ async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
     let handle = spawn_idle_handle_at(current.clone());
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let pickers = view.session_pickers.clone();
     let systems = view.systems.clone();
@@ -5397,7 +5565,7 @@ async fn resume_picker_delete_last_listed_session_refreshes_to_empty() {
     let handle = spawn_idle_handle_at(current.clone());
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
     view.hosted = true;
     let pickers = view.session_pickers.clone();
@@ -5485,7 +5653,7 @@ async fn resume_picker_can_return_to_a_session_after_switching_away() {
     .unwrap();
     let _retained_history = handle.fork_handle().unwrap();
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let bound = view.bound_changes.clone();
     let ui = tokio::spawn(async move {
@@ -5568,7 +5736,7 @@ async fn resume_busy_session_reports_a_toast_instead_of_a_transcript_error() {
     );
     let handle = spawn_idle_handle_at(current);
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.hosted = true;
     let systems = view.systems.clone();
@@ -5937,15 +6105,12 @@ fn spawn_latched_compact_handle(
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -5972,8 +6137,8 @@ fn spawn_latched_compact_handle(
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_latched_compact_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_latched_compact_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -6007,6 +6172,7 @@ fn spawn_latched_compact_handle(
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -6026,15 +6192,11 @@ fn spawn_latched_compact_handle(
 
 async fn start_compact_ui(
     cancel_open: oneshot::Receiver<()>,
-) -> (
-    tokio::task::JoinHandle<i32>,
-    mpsc::UnboundedSender<InputEvent>,
-    CompactLatch,
-) {
+) -> (tokio::task::JoinHandle<i32>, InputEventSender, CompactLatch) {
     let (handle, latch) = spawn_latched_compact_handle(cancel_open);
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let ui = tokio::spawn(run_session_loop(
         handle,
         events,
@@ -6334,15 +6496,12 @@ fn spawn_latched_rewind_handle_at(
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -6369,8 +6528,8 @@ fn spawn_latched_rewind_handle_at(
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_latched_rewind_handle_at does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_latched_rewind_handle_at does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -6404,6 +6563,7 @@ fn spawn_latched_rewind_handle_at(
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -6427,15 +6587,11 @@ fn spawn_latched_rewind_handle_at(
 
 async fn start_rewind_ui(
     cancel_open: oneshot::Receiver<()>,
-) -> (
-    tokio::task::JoinHandle<i32>,
-    mpsc::UnboundedSender<InputEvent>,
-    RewindLatch,
-) {
+) -> (tokio::task::JoinHandle<i32>, InputEventSender, RewindLatch) {
     let (handle, latch) = spawn_latched_rewind_handle(cancel_open);
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let ui = tokio::spawn(run_session_loop(
         handle,
         events,
@@ -6454,7 +6610,7 @@ async fn start_recording_rewind_ui(
     report: RewindReport,
 ) -> (
     tokio::task::JoinHandle<i32>,
-    mpsc::UnboundedSender<InputEvent>,
+    InputEventSender,
     RewindLatch,
     Arc<Mutex<Option<String>>>,
     Arc<Mutex<Vec<String>>>,
@@ -6463,7 +6619,7 @@ async fn start_recording_rewind_ui(
         spawn_latched_rewind_handle_at(complete, PathBuf::from("/tmp/rewind-latch.jsonl"), report);
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let input_text = view.input_text.clone();
     let systems = view.systems.clone();
@@ -6486,7 +6642,7 @@ async fn start_recording_rewind_ui(
     (ui, input_tx, latch, input_text, systems)
 }
 
-async fn confirm_rewind(input_tx: &mpsc::UnboundedSender<InputEvent>, latch: &RewindLatch) {
+async fn confirm_rewind(input_tx: &InputEventSender, latch: &RewindLatch) {
     input_tx
         .send(InputEvent::Line("/rewind 1 extra".into()))
         .unwrap();
@@ -7022,14 +7178,14 @@ async fn spawn_recording_ui_with_permission(
     first_prompt: Option<String>,
 ) -> (
     tokio::task::JoinHandle<i32>,
-    mpsc::UnboundedSender<InputEvent>,
+    InputEventSender,
     Arc<InteractivePermission>,
     Arc<Mutex<Option<()>>>,
     Arc<Mutex<Option<(String, String)>>>,
 ) {
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let delete_overlay = view.delete_overlay.clone();
     let permission_ask = view.permission_ask.clone();
@@ -7059,14 +7215,14 @@ async fn spawn_recording_ui(
     first_prompt: Option<String>,
 ) -> (
     tokio::task::JoinHandle<i32>,
-    mpsc::UnboundedSender<InputEvent>,
+    InputEventSender,
     Arc<Mutex<Vec<String>>>,
     Arc<Mutex<Vec<String>>>,
     Arc<Mutex<Option<()>>>,
 ) {
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let toasts = view.toasts.clone();
@@ -7094,14 +7250,11 @@ async fn spawn_ui_with_factory(
     handle: SessionHandle,
     factory: SessionFactory,
     first_prompt: Option<String>,
-    term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
-) -> (
-    tokio::task::JoinHandle<i32>,
-    mpsc::UnboundedSender<InputEvent>,
-) {
+    term_rx: Option<TerminalEventReceiver>,
+) -> (tokio::task::JoinHandle<i32>, InputEventSender) {
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let ui = tokio::spawn(async move {
         let mut view = NullView::default();
         run_session_loop_with_factory(
@@ -7213,15 +7366,12 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -7248,8 +7398,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_live_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_live_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -7283,6 +7433,7 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -7400,15 +7551,12 @@ fn spawn_latched_counted_handle(
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -7435,8 +7583,8 @@ fn spawn_latched_counted_handle(
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_latched_counted_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_latched_counted_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -7470,6 +7618,7 @@ fn spawn_latched_counted_handle(
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -7584,15 +7733,12 @@ fn spawn_gated_delete_handle(
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -7619,8 +7765,8 @@ fn spawn_gated_delete_handle(
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_gated_delete_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_gated_delete_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -7654,6 +7800,7 @@ fn spawn_gated_delete_handle(
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -7756,15 +7903,12 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -7791,8 +7935,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_failed_delete_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_failed_delete_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -7826,6 +7970,7 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -7933,15 +8078,12 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -7968,8 +8110,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_shutdown_counting_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_shutdown_counting_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -8003,6 +8145,7 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -8091,7 +8234,7 @@ async fn resume_waits_for_rewind_without_cancel() {
     let factory = hanging_factory(calls.clone());
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let ui = tokio::spawn(async move {
         let mut view = NullView::default();
         run_session_loop_with_factory(
@@ -8139,7 +8282,7 @@ async fn ctrl_c_during_rewind_toasts_and_does_not_cancel() {
     let (handle, latch) = spawn_latched_rewind_handle(open_rx);
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.hosted = true;
     let toasts = view.toasts.clone();
@@ -8214,8 +8357,8 @@ async fn replacement_future_keeps_terminal_and_tick_progressing() {
     let (handle, _) = spawn_live_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
+    let (term_tx, term_rx) = terminal_event_channel();
     let mut view = RecordingView::new();
     let ticks = view.ticks.clone();
     let terminals = view.terminal_events.clone();
@@ -8420,15 +8563,12 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -8455,8 +8595,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_injectable_live_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_injectable_live_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -8490,6 +8630,7 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(event_tx);
@@ -8512,7 +8653,7 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
     let (handle, inject) = spawn_injectable_live_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let ui_ops = view.ui_ops.clone();
     let turn_ended = view.turn_ended.clone();
@@ -8689,15 +8830,12 @@ fn spawn_hanging_reconnect_handle() -> (
                 }
                 SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -8724,8 +8862,8 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_hanging_reconnect_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_hanging_reconnect_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -8759,6 +8897,7 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(held);
@@ -8793,8 +8932,8 @@ async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
     let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
+    let (term_tx, term_rx) = terminal_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let ticks = view.ticks.clone();
@@ -8884,7 +9023,7 @@ async fn hanging_mcp_reconnect_second_submit_is_busy() {
     let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let ui = tokio::spawn(async move {
@@ -9163,15 +9302,12 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. }
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
-                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
-                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                        reason: "busy".into(),
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -9198,8 +9334,8 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::SubmitConfig { .. } => {
                     panic!("spawn_hanging_skill_handle does not support SubmitConfig");
                 }
-                SessionCommand::ReadConfig { .. } => {
-                    panic!("spawn_hanging_skill_handle does not support ReadConfig");
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
@@ -9233,6 +9369,7 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
                 }
+                _ => {}
             }
         }
         drop(held);
@@ -9258,8 +9395,8 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
     let (handle, _inject, reconnects, cancels) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
+    let (term_tx, term_rx) = terminal_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let ticks = view.ticks.clone();
@@ -9374,7 +9511,7 @@ async fn resources_reload_notifications_follow_the_view_output_channel() {
                 spawn_idle_handle_with_reload_result(dir.path().join("session.jsonl"), result);
             let events = handle.subscribe().unwrap();
             let (permission, asks_rx) = InteractivePermission::pair();
-            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            let (input_tx, input_rx) = input_event_channel();
             let mut view = RecordingView::new();
             view.hosted = hosted;
             let systems = view.systems.clone();
@@ -9488,7 +9625,7 @@ models = [
     .unwrap();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.hosted = true;
     let toasts = view.toasts.clone();
@@ -9621,7 +9758,7 @@ async fn hanging_skills_reload_second_submit_is_busy() {
     let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let ui = tokio::spawn(async move {
@@ -9700,8 +9837,8 @@ async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
     let (handle, skills, prompts) = spawn_hanging_skill_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
+    let (term_tx, term_rx) = terminal_event_channel();
     let mut view = RecordingView::new();
     let ticks = view.ticks.clone();
     let terminals = view.terminal_events.clone();
@@ -9782,7 +9919,7 @@ async fn mcps_lists_without_single_line_dump() {
     let (handle, _inject, _, _) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let ui = tokio::spawn(async move {
@@ -9831,7 +9968,7 @@ async fn skills_unknown_does_not_echo_user() {
     let (handle, _inject, _, _) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let turn_ended = view.turn_ended.clone();
@@ -9887,7 +10024,7 @@ async fn skill_command_prints_migration_hint() {
     let (handle, _inject, _, _) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let turn_ended = view.turn_ended.clone();
@@ -11274,7 +11411,7 @@ async fn resume_switch_releases_outgoing_history_after_shutdown_failure_or_timeo
             fail_with: (!timed_out).then(|| "injected outgoing shutdown failure".into()),
         }));
         let events = handle.subscribe().unwrap();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_event_channel();
         let mut view = RecordingView::new();
         let bound = view.bound_changes.clone();
         let ui = tokio::spawn(async move {
@@ -11367,7 +11504,7 @@ async fn ordinary_exit_releases_history_after_shutdown_failure_or_timeout() {
                 fail_with: (!timed_out).then(|| "injected ordinary exit shutdown failure".into()),
             }));
             let events = handle.subscribe().unwrap();
-            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            let (input_tx, input_rx) = input_event_channel();
             match exit_mode {
                 "command" => input_tx.send(InputEvent::Line("/exit".into())).unwrap(),
                 "eof" => input_tx.send(InputEvent::Eof).unwrap(),
@@ -11652,7 +11789,11 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
     let mut skills_cache = Vec::new();
     let mut reload_rx = None;
     let mut delete_rx = None;
-    let mut pending_model_switch = None;
+    let mut route_receipt = None;
+    let mut route_input_queue = std::collections::VecDeque::new();
+    let mut replaying_route_inputs = true;
+    let mut route_input_replay_cancelled = true;
+    route_input_queue.push_back(InputEvent::Line("stale old-session input".into()));
     let mut pending_line = None;
     let mut pending_rewind = None;
     let mut after_cancel = AfterCancel::None;
@@ -11675,7 +11816,10 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
             &mut skills_cache,
             &mut reload_rx,
             &mut delete_rx,
-            &mut pending_model_switch,
+            &mut route_receipt,
+            &mut route_input_queue,
+            &mut replaying_route_inputs,
+            &mut route_input_replay_cancelled,
             &mut pending_line,
             &mut pending_rewind,
             &mut after_cancel,
@@ -11684,7 +11828,13 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
             None,
         )
         .await;
-        (old_handle, view)
+        (
+            old_handle,
+            view,
+            route_input_queue,
+            replaying_route_inputs,
+            route_input_replay_cancelled,
+        )
     });
 
     let mut saw_confirm_shutdown = false;
@@ -11713,11 +11863,20 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
             cleanup_unconfirmed_task_ids: vec!["orphan-replace-task".into()],
             timed_out: false,
         }));
-    let (final_handle, final_view) = timeout(Duration::from_secs(2), install_task)
+    let (
+        final_handle,
+        final_view,
+        route_input_queue,
+        replaying_route_inputs,
+        route_input_replay_cancelled,
+    ) = timeout(Duration::from_secs(2), install_task)
         .await
         .expect("install_task within timeout")
         .expect("join install_task");
     assert_eq!(final_handle.session_id(), "new-session");
+    assert!(route_input_queue.is_empty());
+    assert!(!replaying_route_inputs);
+    assert!(!route_input_replay_cancelled);
     let systems = final_view.systems.lock().unwrap();
     assert!(
         systems.iter().any(|s| s.contains("orphan-replace-task")),
@@ -11814,7 +11973,7 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
                 cleanup_unconfirmed: false,
             }],
         });
-    rt.seed_completed_tasks(&[restored_item.clone()]);
+    rt.seed_completed_tasks(std::slice::from_ref(&restored_item));
     assert!(rt.reported_completed_tasks.contains("bg-task-restored"));
 
     let event_restored = SessionEvent::TaskCompleted {
@@ -12720,7 +12879,10 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
     let mut skills_cache = Vec::new();
     let mut reload_rx = None;
     let mut delete_rx = None;
-    let mut pending_model_switch = None;
+    let mut route_receipt = None;
+    let mut route_input_queue = std::collections::VecDeque::new();
+    let mut replaying_route_inputs = false;
+    let mut route_input_replay_cancelled = false;
     let mut pending_line = None;
     let mut pending_rewind = None;
     let mut after_cancel = AfterCancel::None;
@@ -12742,7 +12904,10 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
         &mut skills_cache,
         &mut reload_rx,
         &mut delete_rx,
-        &mut pending_model_switch,
+        &mut route_receipt,
+        &mut route_input_queue,
+        &mut replaying_route_inputs,
+        &mut route_input_replay_cancelled,
         &mut pending_line,
         &mut pending_rewind,
         &mut after_cancel,
@@ -13297,7 +13462,7 @@ async fn actor_exit_delete_error_records_exit_warning_and_exits_with_code_1() {
     );
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let exit_warnings = view.exit_warnings.clone();
     let ui = tokio::spawn(async move {
@@ -13377,7 +13542,7 @@ async fn non_actor_exit_delete_error_with_closed_inputs_records_delete_msg_in_ex
     );
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let exit_warnings = view.exit_warnings.clone();
     let ui = tokio::spawn(async move {
@@ -13475,7 +13640,7 @@ async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() 
     let events = warn_handle.subscribe().unwrap();
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let code = timeout(
         Duration::from_secs(5),
@@ -13511,7 +13676,7 @@ async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() 
 struct ForkUiHarness {
     tasks: Arc<tools::TaskRegistry>,
     ui: tokio::task::JoinHandle<i32>,
-    input_tx: mpsc::UnboundedSender<InputEvent>,
+    input_tx: InputEventSender,
     systems: Arc<Mutex<Vec<String>>>,
     toasts: Arc<Mutex<Vec<String>>>,
     fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
@@ -13615,7 +13780,7 @@ async fn spawn_fork_session_with_sampler(
     let source_id = handle.session_id();
     let source_path = handle.session_path();
     let events = handle.subscribe().expect("subscribe");
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.hosted = hosted;
     let systems = view.systems.clone();
@@ -13744,7 +13909,7 @@ async fn pc_request_user_fork_first_http() {
             .collect::<Vec<_>>()
     };
     let expected = format!("{}:m:gpt-5", h.source_id);
-    assert_eq!(keys(&h.source_id), [expected.clone()]);
+    assert_eq!(keys(&h.source_id), std::slice::from_ref(&expected));
     assert_eq!(keys(&child_id), [expected]);
     finish_fork_harness(h).await;
 }
@@ -14499,7 +14664,7 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
     .await
     .expect("spawn session");
     let events = handle.subscribe().expect("subscribe");
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let permission_ask = view.permission_ask.clone();
     let headers = view.headers.clone();
@@ -14652,7 +14817,7 @@ async fn fork_picker_marks_dirty_git_repo_and_rejects_pending_permission_prompt(
     .await
     .expect("spawn session");
     let events = handle.subscribe().expect("subscribe");
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.hosted = true;
     let fork_overlays = view.fork_overlays.clone();
@@ -14893,7 +15058,7 @@ async fn spawn_fork_session_with_config(
     let source_id = handle.session_id();
     let source_path = handle.session_path();
     let events = handle.subscribe().expect("subscribe");
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     view.hosted = hosted;
     let systems = view.systems.clone();
@@ -15546,30 +15711,7 @@ reasoning = false
                         guard.startup_thinking = None;
                         guard.thinking_map.clear();
                     }
-                    let _ = respond_to.send(Ok(()));
-                }
-                SessionCommand::SwitchModelWithRecovery {
-                    route_name,
-                    model_id,
-                    respond_to,
-                } => {
-                    recorded_clone
-                        .lock()
-                        .unwrap()
-                        .push(format!("route:{model_id}"));
-                    let mut guard = live_clone.lock().unwrap();
-                    guard.route_name = route_name.clone();
-                    guard.model_id = model_id.clone();
-                    if model_id == "gpt-5-plain" {
-                        guard.reasoning = false;
-                        guard.startup_thinking = None;
-                        guard.thinking_map.clear();
-                    }
-                    let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
-                        route_name,
-                        model_id,
-                        fit_status: shell::ModelSwitchFitStatus::DirectFit,
-                    }));
+                    let _ = respond_to.send(Ok(shell::RouteChange::Changed));
                 }
                 _ => {}
             }
@@ -15629,7 +15771,7 @@ reasoning = false
     assert!(rt.status.effort_auto);
     rt.dispatch_input(InputEvent::Line("/model gpt-5-plain".into()), &mut view)
         .await;
-    rt.finish_pending_model_switch_for_test(&mut view).await;
+    rt.finish_route_receipt_for_test(&mut view).await;
     assert!(!rt.status.effort_auto);
     assert!(!rt.status.reasoning);
 
@@ -15737,20 +15879,11 @@ reasoning = false
     let actor = tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::SetEffortAuto { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. } => {
+                SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
-                SessionCommand::SwitchModelWithRecovery {
-                    route_name,
-                    model_id,
-                    respond_to,
-                } => {
-                    let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
-                        route_name,
-                        model_id,
-                        fit_status: shell::ModelSwitchFitStatus::DirectFit,
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(shell::RouteChange::Changed));
                 }
                 _ => {}
             }
@@ -15793,7 +15926,7 @@ reasoning = false
 
     rt.dispatch_input(InputEvent::Line("/model gpt-5".into()), &mut view)
         .await;
-    rt.finish_pending_model_switch_for_test(&mut view).await;
+    rt.finish_route_receipt_for_test(&mut view).await;
     assert!(!rt.status.reasoning, "reasoning must update to false");
     assert!(
         !rt.status.effort_auto,
@@ -15910,20 +16043,11 @@ reasoning = false
     let actor = tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::SetEffortAuto { respond_to, .. }
-                | SessionCommand::SetRoute { respond_to, .. } => {
+                SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
-                SessionCommand::SwitchModelWithRecovery {
-                    route_name,
-                    model_id,
-                    respond_to,
-                } => {
-                    let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
-                        route_name,
-                        model_id,
-                        fit_status: shell::ModelSwitchFitStatus::DirectFit,
-                    }));
+                SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(shell::RouteChange::Changed));
                 }
                 _ => {}
             }
@@ -15952,7 +16076,7 @@ reasoning = false
 
     rt.dispatch_input(InputEvent::Line("/model gpt-5".into()), &mut view)
         .await;
-    rt.finish_pending_model_switch_for_test(&mut view).await;
+    rt.finish_route_receipt_for_test(&mut view).await;
     assert!(!rt.status.reasoning, "reasoning must update to false");
     assert!(
         !rt.status.effort_auto,
@@ -16173,7 +16297,7 @@ high = "high"
     .await
     .unwrap();
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let systems = view.systems.clone();
     let turn_ended = view.turn_ended.clone();
@@ -16398,7 +16522,7 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
     .await
     .unwrap();
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let permission_modes = view.permission_modes.clone();
     let systems = view.systems.clone();
@@ -16577,7 +16701,7 @@ async fn tui_syncs_persisted_effort_auto_on_startup_and_resume() {
     .await
     .unwrap();
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     let footers = view.model_footers.clone();
     let ui_ops = view.ui_ops.clone();
@@ -16664,7 +16788,7 @@ async fn manual_compact_ctrl_c_clears_cancelling_status_when_idle() {
     let (handle, latch) = spawn_latched_compact_handle(open_rx);
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
     let systems = Arc::clone(&view.systems);
     let cancelling_cleared = Arc::clone(&view.cancelling_cleared);
@@ -16813,7 +16937,7 @@ async fn prompt_queue_state_idle_clears_cancelling_when_cancel_wait_already_sett
     );
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
     let cancelling = Arc::clone(&view.cancelling);
     let cancelling_cleared = Arc::clone(&view.cancelling_cleared);
@@ -17028,7 +17152,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
     .unwrap();
     let events_b = handle_b.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view_b = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
     let systems_b = view_b.systems.clone();
     let slash_entries_b = view_b.skill_slash_entries.clone();
@@ -17241,6 +17365,9 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
+                SessionCommand::ReadConfig { respond_to } => {
+                    let _ = respond_to.send(test_committed_config());
+                }
                 SessionCommand::ListTasks { respond_to } => {
                     queries_tx.send(respond_to).unwrap();
                 }
@@ -17263,7 +17390,7 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
     });
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::new();
     *view.input_text.lock().unwrap() = Some("draft while loading".into());
     let draft = view.input_text.clone();
@@ -17565,7 +17692,7 @@ impl SessionView for SharedTuiView {
     fn set_header(&mut self, branch: Option<&str>, cwd: &std::path::Path) {
         self.0.lock().unwrap().set_header(branch, cwd);
     }
-    fn set_context_window(&mut self, window: u64) {
+    fn set_context_window(&mut self, window: Option<u64>) {
         self.0.lock().unwrap().set_context_window(window);
     }
     fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
@@ -18030,8 +18157,8 @@ async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_ro
 
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
+    let (term_tx, term_rx) = terminal_event_channel();
     let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
     let ui = {
         let tui = Arc::clone(&tui);
@@ -18286,8 +18413,8 @@ async fn subagent_ctrl_c_dedupes_in_flight_and_keeps_unconfirmed_not_interrupted
 
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
+    let (term_tx, term_rx) = terminal_event_channel();
     let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
     let ui = {
         let tui = Arc::clone(&tui);
@@ -18610,8 +18737,8 @@ async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
     let ext = handle.extensions().clone();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
+    let (term_tx, term_rx) = terminal_event_channel();
     let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
     let ui = {
         let tui = Arc::clone(&tui);
@@ -18864,8 +18991,8 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
         .unwrap();
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
+    let (term_tx, term_rx) = terminal_event_channel();
     let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
     let ui = {
         let tui = tui.clone();
@@ -19411,7 +19538,7 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
     .await
     .unwrap();
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
     let ui = {
         let tui = Arc::clone(&tui);
@@ -19528,7 +19655,7 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
         .wait()
         .await;
     let events2 = handle2.subscribe().unwrap();
-    let (input_tx2, input_rx2) = mpsc::unbounded_channel();
+    let (input_tx2, input_rx2) = input_event_channel();
     let perm2_input = Arc::clone(&perm2);
     let tui2 = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
     let ui2 = {
@@ -21394,7 +21521,7 @@ mod resume_live_source_tests {
         .await
         .unwrap();
         let events = handle.subscribe().unwrap();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_event_channel();
         let mut loop_view = RecordingView::new();
         let turn_ended = loop_view.turn_ended.clone();
         let systems = loop_view.systems.clone();
@@ -21624,7 +21751,7 @@ mod resume_live_source_tests {
         .await
         .unwrap();
         let events = resumed_handle.subscribe().unwrap();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_event_channel();
         let mut view = RecordingView::new();
         let bound_changes = view.bound_changes.clone();
         let turn_ended = view.turn_ended.clone();
@@ -21819,7 +21946,7 @@ mod resume_live_source_tests {
         .unwrap();
         let before_fork_legacy_bytes = std::fs::read(&legacy_path).unwrap();
         let events2 = legacy_handle.subscribe().unwrap();
-        let (tx2, rx2) = mpsc::unbounded_channel();
+        let (tx2, rx2) = input_event_channel();
         let mut view2 = RecordingView::new();
         let bound2 = view2.bound_changes.clone();
         let systems2 = view2.systems.clone();
@@ -23020,7 +23147,7 @@ mod resume_live_source_tests {
         .await;
         let events = handle.subscribe().unwrap();
         let (permission, asks_rx) = InteractivePermission::pair();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_event_channel();
         let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
         let shared_tui = Arc::new(Mutex::new(TuiView::headless_for_test(90, 24)));
         let mut view = RecordingView::with_inner(SharedTuiView(Arc::clone(&shared_tui)));
@@ -23443,7 +23570,7 @@ mod resume_live_source_tests {
         .await;
         let events = handle.subscribe().unwrap();
         let (permission, asks_rx) = InteractivePermission::pair();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_event_channel();
         let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
         let shared_tui = Arc::new(Mutex::new(TuiView::headless_for_test(90, 24)));
         let mut view = RecordingView::with_inner(SharedTuiView(Arc::clone(&shared_tui)));
@@ -23521,18 +23648,15 @@ mod resume_live_source_tests {
 struct PendingSwitchRequest {
     route_name: String,
     model_id: String,
-    respond_to:
-        tokio::sync::oneshot::Sender<Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>>,
+    respond_to: tokio::sync::oneshot::Sender<Result<shell::RouteChange, String>>,
 }
 
 struct ModelSwitchLoopFixture {
     _dir: tempfile::TempDir,
-    input_tx: mpsc::UnboundedSender<InputEvent>,
+    input_tx: InputEventSender,
     event_tx: shell::SessionEventSender,
     systems: Arc<Mutex<Vec<String>>>,
     toasts: Arc<Mutex<Vec<String>>>,
-    ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
-    input_text: Arc<Mutex<Option<String>>>,
     cancelling: Arc<AtomicUsize>,
     turn_begun: Arc<AtomicUsize>,
     model_footers: ModelFooterLog,
@@ -23541,8 +23665,8 @@ struct ModelSwitchLoopFixture {
     switch_notified: Arc<tokio::sync::Notify>,
     switch_count: Arc<AtomicUsize>,
     queued_prompts: Arc<Mutex<Vec<(String, shell::FollowUpRoute)>>>,
-    prompt_notified: Arc<tokio::sync::Notify>,
     cancel_notified: Arc<tokio::sync::Notify>,
+    term_tx: TerminalEventSender,
     routes: Vec<shell::RouteSnapshot>,
     live_slot: Arc<Mutex<shell::RouteSnapshot>>,
     ui: tokio::task::JoinHandle<i32>,
@@ -23559,6 +23683,12 @@ async fn wait_until<F: FnMut() -> bool>(mut pred: F, label: &str) {
 
 impl ModelSwitchLoopFixture {
     async fn spawn() -> Self {
+        Self::spawn_with_health_checks(None).await
+    }
+
+    async fn spawn_with_health_checks(
+        health_checks: Option<mpsc::Sender<oneshot::Sender<bool>>>,
+    ) -> Self {
         use clap::Parser;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -23632,7 +23762,6 @@ model_discovery = false
         let switch_notified = Arc::new(tokio::sync::Notify::new());
         let switch_count = Arc::new(AtomicUsize::new(0));
         let queued_prompts = Arc::new(Mutex::new(Vec::new()));
-        let prompt_notified = Arc::new(tokio::sync::Notify::new());
         let cancel_notified = Arc::new(tokio::sync::Notify::new());
 
         let actor_switches = Arc::clone(&switch_requests);
@@ -23640,8 +23769,9 @@ model_discovery = false
         let actor_switch_notify = Arc::clone(&switch_notified);
         let actor_switch_count = Arc::clone(&switch_count);
         let actor_prompts = Arc::clone(&queued_prompts);
-        let actor_prompt_notify = Arc::clone(&prompt_notified);
         let actor_cancel_notify = Arc::clone(&cancel_notified);
+        let actor_routes = routes.clone();
+        let actor_live_slot = Arc::clone(&live_slot);
 
         let actor = tokio::spawn(async move {
             let _keep_events = event_tx_keep;
@@ -23653,7 +23783,31 @@ model_discovery = false
             )> = Vec::new();
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    SessionCommand::SwitchModelWithRecovery {
+                    SessionCommand::SamplingBlocked { respond_to } => {
+                        if let Some(checks) = &health_checks {
+                            checks
+                                .try_send(respond_to)
+                                .expect("one health check per receipt");
+                        }
+                    }
+                    SessionCommand::ReadConfig { respond_to } => {
+                        let route = actor_live_slot.lock().expect("live route").clone();
+                        let _ = respond_to.send(shell::CommittedConfig {
+                            revision: 0,
+                            active_turn: None,
+                            context_window: route.endpoint.context_window,
+                            context_window_known: route.endpoint.context_window_overridden,
+                            max_output: route.endpoint.max_completion_tokens,
+                            route,
+                            routes: actor_routes.clone(),
+                            effort: None,
+                            effort_auto: false,
+                            mode: shell::PermissionMode::Default,
+                            compact_threshold: 85,
+                            unavailable_providers: Default::default(),
+                        });
+                    }
+                    SessionCommand::SetRoute {
                         route_name,
                         model_id,
                         respond_to,
@@ -23687,7 +23841,6 @@ model_discovery = false
                             .expect("prompts")
                             .push((text.clone(), route));
                         held_prompts.push((prompt_id, text, image_spans, respond_to));
-                        actor_prompt_notify.notify_one();
                     }
                     SessionCommand::Cancel {
                         drop_queue,
@@ -23727,13 +23880,12 @@ model_discovery = false
             }
         });
 
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_event_channel();
+        let (term_tx, term_rx) = terminal_event_channel();
         let shared_tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
         let mut view = RecordingView::with_inner(SharedTuiView(Arc::clone(&shared_tui)));
         let systems = Arc::clone(&view.systems);
         let toasts = Arc::clone(&view.toasts);
-        let ui_ops = Arc::clone(&view.ui_ops);
-        let input_text = Arc::clone(&view.input_text);
         let cancelling = Arc::clone(&view.cancelling);
         let turn_begun = Arc::clone(&view.turn_begun);
         let model_footers = view.model_footers.clone();
@@ -23747,7 +23899,7 @@ model_discovery = false
                 permission,
                 asks_rx,
                 Some(input_rx),
-                None,
+                Some(term_rx),
                 None,
                 sampler,
                 None,
@@ -23788,8 +23940,6 @@ model_discovery = false
             event_tx,
             systems,
             toasts,
-            ui_ops,
-            input_text,
             cancelling,
             turn_begun,
             model_footers,
@@ -23798,8 +23948,8 @@ model_discovery = false
             switch_notified,
             switch_count,
             queued_prompts,
-            prompt_notified,
             cancel_notified,
+            term_tx,
             routes,
             live_slot,
             ui,
@@ -23815,7 +23965,7 @@ model_discovery = false
             }
             timeout(Duration::from_secs(5), notified)
                 .await
-                .expect("SwitchModelWithRecovery request");
+                .expect("SetRoute request");
         }
     }
 
@@ -23916,23 +24066,12 @@ async fn picker_closes_only_after_confirmed_switch_and_stays_open_on_error() {
     fx.input_tx.send(submit_ev).unwrap();
 
     let first_req = fx.next_switch().await;
+    assert_eq!(first_req.route_name, "openai");
     assert_eq!(first_req.model_id, "gpt-5-mini");
     assert!(
         fx.shared_tui.lock().unwrap().overlays.model.is_some(),
-        "picker must remain open while SwitchModelWithRecovery is pending"
+        "picker must remain open while SetRoute is pending"
     );
-    wait_until(
-        || {
-            fx.ui_ops
-                .lock()
-                .unwrap()
-                .iter()
-                .flatten()
-                .any(|op| matches!(op, UiOperation::SwitchingModel { target } if target.contains("gpt-5-mini")))
-        },
-        "SwitchingModel progress op",
-    )
-    .await;
     assert_eq!(
         fx.model_footers
             .lock()
@@ -23943,17 +24082,10 @@ async fn picker_closes_only_after_confirmed_switch_and_stays_open_on_error() {
         "footer must remain unchanged before switch confirmation"
     );
 
-    let _ = first_req
-        .respond_to
-        .send(Err(shell::ModelSwitchError::ModelUnchanged {
-            reason: "upstream timeout".into(),
-        }));
+    let _ = first_req.respond_to.send(Err("upstream timeout".into()));
 
     wait_until(
-        || {
-            fx.has_notice("Model unchanged: upstream timeout")
-                && fx.ui_ops.lock().unwrap().last() == Some(&None)
-        },
+        || fx.has_notice("model route change failed: upstream timeout"),
         "error notice and cleared UI op",
     )
     .await;
@@ -23981,11 +24113,7 @@ async fn picker_closes_only_after_confirmed_switch_and_stays_open_on_error() {
 
     let second_req = fx.next_switch().await;
     fx.update_live_route("gpt-5-mini");
-    let _ = second_req.respond_to.send(Ok(shell::ModelSwitchSuccess {
-        route_name: second_req.route_name,
-        model_id: second_req.model_id,
-        fit_status: shell::ModelSwitchFitStatus::DirectFit,
-    }));
+    let _ = second_req.respond_to.send(Ok(shell::RouteChange::Changed));
 
     wait_until(
         || {
@@ -24014,34 +24142,13 @@ async fn ctrl_c_cancels_pending_switch_and_prompts_queue_while_switching() {
     let req = fx.next_switch().await;
     assert_eq!(req.model_id, "small-model");
 
-    wait_until(
-        || {
-            fx.ui_ops
-                .lock()
-                .unwrap()
-                .last()
-                .is_some_and(|op| matches!(op, Some(UiOperation::SwitchingModel { .. })))
-        },
-        "SwitchingModel op active",
-    )
-    .await;
-
     fx.input_tx
         .send(InputEvent::Line("queued mid-switch prompt".into()))
         .unwrap();
-    timeout(Duration::from_secs(5), async {
-        while fx.queued_prompts.lock().unwrap().is_empty() {
-            fx.prompt_notified.notified().await;
-        }
-    })
-    .await
-    .expect("mid-switch prompt queued");
-    assert_eq!(
-        fx.queued_prompts.lock().unwrap().as_slice(),
-        [(
-            "queued mid-switch prompt".to_string(),
-            shell::FollowUpRoute::Queue
-        )]
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        fx.queued_prompts.lock().unwrap().is_empty(),
+        "input must remain in the route FIFO while confirmation is pending"
     );
     assert_eq!(
         fx.turn_begun.load(Ordering::SeqCst),
@@ -24049,38 +24156,31 @@ async fn ctrl_c_cancels_pending_switch_and_prompts_queue_while_switching() {
         "mid-switch queued prompt must not begin turn prematurely"
     );
 
-    fx.input_tx
-        .send(InputEvent::CtrlC {
-            queue_edit_aborted: false,
-            editing_prompt_id: None,
-            edit_stash: None,
-        })
+    fx.term_tx
+        .send(TerminalEventCapture::default().capture(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('c'),
+                crossterm::event::KeyModifiers::CONTROL,
+            )),
+            None,
+        ))
         .unwrap();
     timeout(Duration::from_secs(5), fx.cancel_notified.notified())
         .await
         .expect("Ctrl+C dispatches SessionCommand::Cancel");
     assert!(fx.cancelling.load(Ordering::SeqCst) >= 1);
 
-    let _ = req
-        .respond_to
-        .send(Err(shell::ModelSwitchError::ModelUnchanged {
-            reason: "cancelled".into(),
-        }));
+    let _ = req.respond_to.send(Err("cancelled".into()));
 
     wait_until(
-        || {
-            fx.has_notice("Model unchanged: cancelled")
-                && fx
-                    .input_text
-                    .lock()
-                    .unwrap()
-                    .as_deref()
-                    .is_some_and(|s| s.contains("queued mid-switch prompt"))
-                && fx.ui_ops.lock().unwrap().last() == Some(&None)
-        },
-        "cancelled notice and restored queued prompt",
+        || fx.has_notice("model route change failed: cancelled"),
+        "cancelled route notice",
     )
     .await;
+    assert!(
+        fx.queued_prompts.lock().unwrap().is_empty(),
+        "blocked route input must not be replayed after a failed confirmation"
+    );
     assert_eq!(
         fx.model_footers
             .lock()
@@ -24094,8 +24194,163 @@ async fn ctrl_c_cancels_pending_switch_and_prompts_queue_while_switching() {
     fx.shutdown().await;
 }
 
+#[tokio::test]
+async fn ctrl_c_during_route_health_check_prevents_replay_even_if_reply_is_ready() {
+    for simultaneous in [false, true] {
+        let (checks, mut requests) = mpsc::channel(1);
+        let fx = ModelSwitchLoopFixture::spawn_with_health_checks(Some(checks)).await;
+        fx.input_tx
+            .send(InputEvent::Line("/model small-model".into()))
+            .unwrap();
+        let request = fx.next_switch().await;
+        // Admitting more than a channel's worth proves the UI has buffered
+        // input before the switch fails, without timing sleeps.
+        timeout(Duration::from_secs(5), async {
+            for index in 0..=crate::ui::SESSION_INPUT_CHANNEL_CAPACITY {
+                fx.input_tx
+                    .send_async(InputEvent::Line(format!("held {index}")))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .expect("input admitted during switch");
+        request
+            .respond_to
+            .send(Err("model switch failed".into()))
+            .unwrap();
+        let mut health = timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .expect("health request")
+            .unwrap();
+        fx.term_tx
+            .send(TerminalEventCapture::default().capture(
+                crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL,
+                )),
+                None,
+            ))
+            .unwrap();
+        // On the current-thread runtime both become ready before the UI polls again.
+        if simultaneous {
+            health.send(false).unwrap();
+        } else {
+            timeout(Duration::from_secs(5), fx.cancel_notified.notified())
+                .await
+                .expect("Ctrl+C must reach the actor while the health reply is withheld");
+            timeout(Duration::from_secs(5), health.closed())
+                .await
+                .expect("cancellation must release the pending health query");
+        }
+        wait_until(
+            || fx.has_notice("model route change failed: model switch failed"),
+            "failed switch settled after cancellation",
+        )
+        .await;
+        let prompts = Arc::clone(&fx.queued_prompts);
+        fx.shutdown().await;
+        assert!(
+            prompts.lock().unwrap().is_empty(),
+            "cancelled prompts must never replay"
+        );
+        assert!(requests.try_recv().is_err());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn duplicate_model_switch_is_rejected_while_pending() {
+async fn ctrl_c_clears_route_fifo_before_a_late_changed_receipt() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+    fx.input_tx
+        .send(InputEvent::Line("must not replay after ctrl-c".into()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(fx.queued_prompts.lock().unwrap().is_empty());
+
+    fx.term_tx
+        .send(TerminalEventCapture::default().capture(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('c'),
+                crossterm::event::KeyModifiers::CONTROL,
+            )),
+            None,
+        ))
+        .unwrap();
+    timeout(Duration::from_secs(5), fx.cancel_notified.notified())
+        .await
+        .expect("Ctrl+C must cancel the in-flight route");
+
+    fx.update_live_route("small-model");
+    let _ = req.respond_to.send(Ok(shell::RouteChange::Changed));
+    wait_until(
+        || {
+            fx.model_footers
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(id, _)| id == "small-model")
+        },
+        "late changed receipt updates the target footer",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        fx.queued_prompts.lock().unwrap().is_empty(),
+        "Ctrl+C-cancelled route FIFO must not replay after Changed"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_stays_reachable_when_route_fifo_is_full() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+
+    for index in 0..ROUTE_INPUT_QUEUE_CAPACITY {
+        fx.input_tx
+            .send_async(InputEvent::Line(format!("held input {index}")))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(fx.queued_prompts.lock().unwrap().is_empty());
+
+    fx.term_tx
+        .send(TerminalEventCapture::default().capture(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('c'),
+                crossterm::event::KeyModifiers::CONTROL,
+            )),
+            None,
+        ))
+        .unwrap();
+    timeout(Duration::from_secs(5), fx.cancel_notified.notified())
+        .await
+        .expect("Ctrl+C remains reachable with a full route FIFO");
+    assert!(fx.cancelling.load(Ordering::SeqCst) >= 1);
+
+    let _ = req.respond_to.send(Err("cancelled while full".into()));
+    wait_until(
+        || fx.has_notice("model route change failed: cancelled while full"),
+        "full FIFO cancellation notice",
+    )
+    .await;
+    assert!(fx.queued_prompts.lock().unwrap().is_empty());
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_model_switches_preserve_order_and_merge_adjacent_duplicates() {
     let fx = ModelSwitchLoopFixture::spawn().await;
 
     fx.input_tx
@@ -24107,29 +24362,15 @@ async fn duplicate_model_switch_is_rejected_while_pending() {
     fx.input_tx
         .send(InputEvent::Line("/model gpt-5-mini".into()))
         .unwrap();
-    fx.input_tx.send(InputEvent::Line("/model".into())).unwrap();
+    fx.input_tx
+        .send(InputEvent::Line("/model gpt-5-mini".into()))
+        .unwrap();
 
-    wait_until(
-        || fx.notice_count("Model switch already in progress") >= 2,
-        "two duplicate switch rejection notices",
-    )
-    .await;
-    assert_eq!(
-        fx.switch_count.load(Ordering::SeqCst),
-        1,
-        "duplicate /model must not dispatch a second SwitchModelWithRecovery"
-    );
-    assert!(
-        fx.shared_tui.lock().unwrap().overlays.model.is_none(),
-        "bare /model while pending must not open picker overlay"
-    );
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(fx.switch_count.load(Ordering::SeqCst), 1);
 
     fx.update_live_route("small-model");
-    let _ = req.respond_to.send(Ok(shell::ModelSwitchSuccess {
-        route_name: req.route_name,
-        model_id: req.model_id,
-        fit_status: shell::ModelSwitchFitStatus::Compacted,
-    }));
+    let _ = req.respond_to.send(Ok(shell::RouteChange::Changed));
     wait_until(
         || {
             fx.model_footers
@@ -24138,7 +24379,23 @@ async fn duplicate_model_switch_is_rejected_while_pending() {
                 .last()
                 .is_some_and(|(id, _)| id == "small-model")
         },
-        "in-flight switch still completes cleanly",
+        "first queued switch completes cleanly",
+    )
+    .await;
+    let next = fx.next_switch().await;
+    assert_eq!(next.model_id, "gpt-5-mini");
+    assert_eq!(fx.switch_count.load(Ordering::SeqCst), 2);
+    fx.update_live_route("gpt-5-mini");
+    let _ = next.respond_to.send(Ok(shell::RouteChange::Changed));
+    wait_until(
+        || {
+            fx.model_footers
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(id, _)| id == "gpt-5-mini")
+        },
+        "second queued switch completes cleanly",
     )
     .await;
 
@@ -24146,7 +24403,105 @@ async fn duplicate_model_switch_is_rejected_while_pending() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unknown_window_switch_skips_preparing_progress_and_emits_warning() {
+async fn route_fifo_backpressures_without_dropping_a_complete_input_event() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+
+    let queued_inputs = ROUTE_INPUT_QUEUE_CAPACITY + 1;
+    // The producer can fill the input channel before the UI gets a turn.
+    // Wait for admission of the extra event without requiring a route receipt.
+    timeout(Duration::from_secs(2), async {
+        for index in 0..queued_inputs {
+            fx.input_tx
+                .send_async(InputEvent::Line(format!("queued route input {index}")))
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .expect("the UI should buffer input while the switch is pending");
+
+    // Once the route FIFO is full, the extra event stays in the bounded input
+    // receiver until the route receipt opens space.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        fx.queued_prompts.lock().unwrap().is_empty(),
+        "route-buffered input must not be dispatched before confirmation"
+    );
+
+    fx.update_live_route("small-model");
+    let _ = req.respond_to.send(Ok(shell::RouteChange::Changed));
+    wait_until(
+        || fx.queued_prompts.lock().unwrap().len() == queued_inputs,
+        "all route-buffered inputs are delivered after confirmation",
+    )
+    .await;
+
+    {
+        let prompts = fx.queued_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), queued_inputs);
+        for (index, (text, _)) in prompts.iter().enumerate() {
+            assert_eq!(text, &format!("queued route input {index}"));
+        }
+    }
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sustained_route_input_is_bounded_and_lossless_after_confirmation() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+    let total = ROUTE_INPUT_QUEUE_CAPACITY * 4;
+    let producer_tx = fx.input_tx.clone();
+    let producer = tokio::spawn(async move {
+        for index in 0..total {
+            producer_tx
+                .send_async(InputEvent::Line(format!("continuous input {index}")))
+                .await
+                .unwrap();
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !producer.is_finished(),
+        "bounded producer should apply backpressure"
+    );
+    assert!(fx.queued_prompts.lock().unwrap().is_empty());
+
+    fx.update_live_route("small-model");
+    let _ = req.respond_to.send(Ok(shell::RouteChange::Changed));
+    timeout(Duration::from_secs(5), producer)
+        .await
+        .expect("producer should resume after route confirmation")
+        .expect("producer task");
+    wait_until(
+        || fx.queued_prompts.lock().unwrap().len() == total,
+        "all continuously produced inputs are delivered",
+    )
+    .await;
+
+    {
+        let prompts = fx.queued_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), total);
+        for (index, (text, _)) in prompts.iter().enumerate() {
+            assert_eq!(text, &format!("continuous input {index}"));
+        }
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_window_switch_updates_only_after_confirmation() {
     let fx = ModelSwitchLoopFixture::spawn().await;
     let unknown_route = fx
         .routes
@@ -24165,26 +24520,13 @@ async fn unknown_window_switch_skips_preparing_progress_and_emits_warning() {
     assert_eq!(req.model_id, "unknown-model");
 
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        !fx.ui_ops
-            .lock()
-            .unwrap()
-            .iter()
-            .flatten()
-            .any(|op| matches!(op, UiOperation::SwitchingModel { .. })),
-        "unknown target window must not show Preparing context progress"
-    );
 
     fx.update_live_route("unknown-model");
-    let _ = req.respond_to.send(Ok(shell::ModelSwitchSuccess {
-        route_name: req.route_name,
-        model_id: req.model_id,
-        fit_status: shell::ModelSwitchFitStatus::SkippedUnknownWindow,
-    }));
+    let _ = req.respond_to.send(Ok(shell::RouteChange::Changed));
 
     wait_until(
         || {
-            fx.has_notice(
+            !fx.has_notice(
                 "Target context window unknown; fit check skipped (next-turn overflow recovery remains active)",
             ) && fx
                 .model_footers
@@ -24193,7 +24535,7 @@ async fn unknown_window_switch_skips_preparing_progress_and_emits_warning() {
                 .last()
                 .is_some_and(|(id, _)| id == "unknown-model")
         },
-        "unknown-window warning and footer update",
+        "unknown-window footer update",
     )
     .await;
 
@@ -24252,14 +24594,10 @@ async fn error_notices_preserve_model_and_surface_exact_compacted_and_unconfirme
         .send(InputEvent::Line("/model small-model".into()))
         .unwrap();
     let req = fx.next_switch().await;
-    let _ = req
-        .respond_to
-        .send(Err(shell::ModelSwitchError::CompactedModelUnchanged {
-            reason: "post-compact overflow".into(),
-        }));
+    let _ = req.respond_to.send(Err("post-compact overflow".into()));
     wait_until(
-        || fx.has_notice("Context compacted; model unchanged: post-compact overflow"),
-        "CompactedModelUnchanged notice",
+        || fx.has_notice("model route change failed: post-compact overflow"),
+        "route change error notice",
     )
     .await;
     assert_eq!(
@@ -24275,14 +24613,10 @@ async fn error_notices_preserve_model_and_surface_exact_compacted_and_unconfirme
         .send(InputEvent::Line("/model gpt-5-mini".into()))
         .unwrap();
     let req = fx.next_switch().await;
-    let _ = req
-        .respond_to
-        .send(Err(shell::ModelSwitchError::UnconfirmedSamplingBlocked {
-            reason: "route save unconfirmed".into(),
-        }));
+    let _ = req.respond_to.send(Err("route save unconfirmed".into()));
     wait_until(
-        || fx.has_notice("Model switch state unconfirmed; sampling paused: route save unconfirmed"),
-        "UnconfirmedSamplingBlocked notice",
+        || fx.has_notice("model route change failed: route save unconfirmed"),
+        "route change error notice",
     )
     .await;
     assert_eq!(
@@ -24345,23 +24679,12 @@ max_completion_tokens = 1024
         let actor = tokio::spawn(async move {
             let mut fail_next = true;
             while let Some(cmd) = cmd_rx.recv().await {
-                if let SessionCommand::SwitchModelWithRecovery {
-                    route_name,
-                    model_id,
-                    respond_to,
-                } = cmd
-                {
+                if let SessionCommand::SetRoute { respond_to, .. } = cmd {
                     if fail_next {
                         fail_next = false;
-                        let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
-                            reason: "rejected".into(),
-                        }));
+                        let _ = respond_to.send(Err("rejected".into()));
                     } else {
-                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
-                            route_name,
-                            model_id,
-                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
-                        }));
+                        let _ = respond_to.send(Ok(shell::RouteChange::Changed));
                     }
                 }
             }
@@ -24378,7 +24701,7 @@ max_completion_tokens = 1024
         let mut view = RecordingView::new();
         rt.dispatch_input(InputEvent::Line("/model small-model".into()), &mut view)
             .await;
-        rt.finish_pending_model_switch_for_test(&mut view).await;
+        rt.finish_route_receipt_for_test(&mut view).await;
         assert!(
             rt.images_omitted_noted,
             "failed switch must not reset images_omitted_noted"
@@ -24386,7 +24709,7 @@ max_completion_tokens = 1024
 
         rt.dispatch_input(InputEvent::Line("/model small-model".into()), &mut view)
             .await;
-        rt.finish_pending_model_switch_for_test(&mut view).await;
+        rt.finish_route_receipt_for_test(&mut view).await;
         assert!(
             !rt.images_omitted_noted,
             "confirmed switch Ok(success) must reset images_omitted_noted"
@@ -24395,9 +24718,8 @@ max_completion_tokens = 1024
         let _ = actor.await;
     }
 
-    // 2. Live event_loop check: ModelWindows while pending_model_switch.is_some() resets
-    //    images_omitted_noted so mid-commit ImagesOmitted isn't swallowed, and Ok(success)
-    //    resets it again for subsequent turns.
+    // 2. Live event_loop check: pending ModelWindows and an Unchanged receipt
+    //    preserve images_omitted_noted, while Changed resets it.
     let fx = ModelSwitchLoopFixture::spawn().await;
     let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
     wait_until(
@@ -24419,21 +24741,18 @@ max_completion_tokens = 1024
     // Emit ModelWindows + ImagesOmitted as SessionActor does during commit before switch_res arrives.
     let _ = fx.event_tx.send(SessionEvent::ModelWindows {
         context_window: 8192,
+        context_window_known: true,
         max_completion_tokens: 1024,
     });
     let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
     wait_until(
-        || fx.notice_count("images omitted for this model") == 2,
-        "ModelWindows during pending_model_switch allows commit ImagesOmitted notice",
+        || fx.notice_count("images omitted for this model") == 1,
+        "pending ModelWindows keeps images omitted sticky",
     )
     .await;
 
     fx.update_live_route("small-model");
-    let _ = req.respond_to.send(Ok(shell::ModelSwitchSuccess {
-        route_name: req.route_name,
-        model_id: req.model_id,
-        fit_status: shell::ModelSwitchFitStatus::DirectFit,
-    }));
+    let _ = req.respond_to.send(Ok(shell::RouteChange::Changed));
     wait_until(
         || {
             fx.model_footers
@@ -24448,10 +24767,90 @@ max_completion_tokens = 1024
 
     let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
     wait_until(
-        || fx.notice_count("images omitted for this model") == 3,
+        || fx.notice_count("images omitted for this model") == 2,
         "confirmed Ok(success) reset images_omitted_noted for next turn",
     )
     .await;
 
     fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn unchanged_route_receipt_keeps_image_sticky_and_emits_no_model_notice() {
+    use clap::Parser;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let toml = r#"
+provider = "openai"
+model = "gpt-5"
+
+[[providers]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "test-key"
+
+[[providers.models]]
+id = "gpt-5"
+context_window = 128000
+max_completion_tokens = 4096
+
+[[providers.models]]
+id = "small-model"
+context_window = 8192
+max_completion_tokens = 1024
+"#;
+    let cfg = crate::config::load_config(
+        &crate::Cli::try_parse_from(["tandrio"]).expect("cli"),
+        &crate::EnvSnapshot::default(),
+        Some(toml),
+    )
+    .expect("load_config");
+    let (startup, routes) = crate::route_snapshots(&cfg);
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = shell::session_event_channel();
+    let handle = shell::SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "unchanged-route-test".into(),
+        dir.path().to_path_buf(),
+        dir.path().join("session.jsonl"),
+        Arc::new(AtomicPermission::allow_all()),
+    );
+    let actor = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            if let SessionCommand::SetRoute { respond_to, .. } = cmd {
+                let _ = respond_to.send(Ok(shell::RouteChange::Unchanged));
+            }
+        }
+    });
+
+    let mut rt = runtime_with_handle(handle);
+    rt.catalog = cfg.catalog;
+    rt.route_memory
+        .set_routes(routes, protocol::ThinkingLevel::Medium);
+    *rt.route_memory.live.lock().unwrap() = startup;
+    rt.images_omitted_noted = true;
+    let mut view = RecordingView::new();
+
+    rt.dispatch_input(InputEvent::Line("/model small-model".into()), &mut view)
+        .await;
+    rt.finish_route_receipt_for_test(&mut view).await;
+
+    assert!(
+        rt.images_omitted_noted,
+        "Unchanged must keep the image notice sticky"
+    );
+    assert!(
+        !view
+            .systems
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line == "model: small-model"),
+        "Unchanged must not emit model feedback"
+    );
+
+    drop(rt);
+    let _ = actor.await;
 }

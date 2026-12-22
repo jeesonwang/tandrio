@@ -24,6 +24,10 @@ use crate::resources::{OwnedResource, ResourceCleanupError, ResourceId, TurnLeas
 use crate::sdk_transport::WriteTicket;
 use crate::transport::{ConnectionId, OrderedOutbox, ResourceOwner, RpcToken};
 
+#[path = "session_context.rs"]
+mod context;
+use context::{LocalInput, LocalReceipt};
+
 pub struct RuntimeSession {
     pub handle: Arc<SessionHandle>,
     pub descriptor: chat::SessionDescriptor,
@@ -385,6 +389,7 @@ struct SessionInner {
     fallback_summary: Mutex<Option<PendingSummary>>,
     pending_neutral: Mutex<HashMap<String, PendingNeutral>>,
     root_cursor: Mutex<RootSourceCursor>,
+    query: Mutex<Option<context::ActiveQuery>>,
     skip_agent_journal: AtomicBool,
 }
 
@@ -1407,6 +1412,7 @@ impl SessionCell {
                 fallback_summary: Mutex::new(None),
                 pending_neutral: Mutex::new(HashMap::new()),
                 root_cursor: Mutex::new(RootSourceCursor::default()),
+                query: Mutex::new(None),
                 skip_agent_journal: AtomicBool::new(false),
             }),
         }
@@ -1563,6 +1569,17 @@ impl SessionCell {
         } else {
             self.intake(&request.prompt)
         };
+        if intake.is_context() {
+            return self
+                .drive_local_v1(
+                    rpc,
+                    prompt_id,
+                    LocalInput::Query(request.prompt),
+                    intake,
+                    turn_cancel,
+                )
+                .await;
+        }
         let store = ClientContentStore::open(self.inner.handle.session_path().as_path())
             .map_err(|_| ProtocolError::internal("client content store unavailable"))?;
         let prepared = self
@@ -1594,7 +1611,13 @@ impl SessionCell {
         };
         if !matches!(intake, Intake::Prompt | Intake::Skill { .. }) {
             return self
-                .drive_local_v1(rpc, prompt_id, prepared, intake, turn_cancel)
+                .drive_local_v1(
+                    rpc,
+                    prompt_id,
+                    LocalInput::Client(Box::new(prepared)),
+                    intake,
+                    turn_cancel,
+                )
                 .await;
         }
         let mut events = EventHold::take(&self.inner)?;
@@ -1711,6 +1734,18 @@ impl SessionCell {
         } else {
             self.intake(&request.prompt)
         };
+        if intake.is_context() {
+            return self
+                .drive_local_v2(
+                    rpc,
+                    share,
+                    message_id,
+                    LocalInput::Query(request.prompt),
+                    intake,
+                    turn_cancel,
+                )
+                .await;
+        }
         let store = ClientContentStore::open(self.inner.handle.session_path().as_path())
             .map_err(|_| ProtocolError::internal("client content store unavailable"))?;
         let prepare_cancel = self.inner.cancel.child_token();
@@ -1750,7 +1785,14 @@ impl SessionCell {
         }
         if !matches!(intake, Intake::Prompt | Intake::Skill { .. }) {
             return self
-                .drive_local_v2(rpc, share, message_id, prepared, intake, turn_cancel)
+                .drive_local_v2(
+                    rpc,
+                    share,
+                    message_id,
+                    LocalInput::Client(Box::new(prepared)),
+                    intake,
+                    turn_cancel,
+                )
                 .await;
         }
         let (done_tx, done_rx) = oneshot::channel();
@@ -3805,54 +3847,55 @@ impl SessionCell {
         &self,
         rpc: RpcToken,
         prompt_id: String,
-        prepared: crate::content::PreparedPrompt,
+        input: LocalInput,
         intake: Intake,
         turn_cancel: CancellationToken,
     ) -> AcpResult<()> {
-        let accepted = self
-            .inner
-            .handle
-            .insert_local_client(
-                prompt_id.clone(),
-                prepared.text.clone(),
-                prepared
-                    .client_submission
-                    .with_turn_cancel(turn_cancel.clone()),
-            )
-            .map_err(ProtocolError::internal)?;
-        match accepted.await {
-            Ok(Ok(accepted)) => {
+        let query = intake.is_context();
+        match self
+            .accept_local(rpc, &prompt_id, input, &turn_cancel, None)
+            .await
+        {
+            LocalReceipt::Client(accepted) => {
                 #[cfg(all(test, feature = "test-local-accepted"))]
                 self.pause_local_accepted(rpc, accepted, &prompt_id).await;
                 #[cfg(not(all(test, feature = "test-local-accepted")))]
                 let _ = accepted;
             }
-            Ok(Err(
-                rejection @ (PromptInsertError::NotInserted
-                | PromptInsertError::NotInsertedCleanupUnconfirmed),
-            )) => {
+            LocalReceipt::Query(_) => {}
+            LocalReceipt::Rejected(error) => {
                 self.clear_lifecycle_hold();
-                return self
-                    .finish(
-                        rpc,
-                        Err(ProtocolError::internal(rejection.to_string())),
-                        None,
-                        Vec::new(),
-                    )
-                    .await;
+                let reply = if error.code == ProtocolError::REQUEST_CANCELLED {
+                    Ok(v1::PromptResponse::new(v1::StopReason::Cancelled))
+                } else {
+                    Err(error)
+                };
+                return self.finish(rpc, reply, None, Vec::new()).await;
             }
-            Ok(Err(chat::PromptInsertError::CommitUnknown)) | Err(_) => {
+            LocalReceipt::CommitUnknown | LocalReceipt::Closed => {
                 let _ = self.inner.handle.seal_uncertain_receipt().await;
                 (self.inner.links.close_connection)();
                 return Ok(());
             }
         }
-        let mut events = EventHold::take(&self.inner)?;
+        let mut events = match EventHold::take(&self.inner) {
+            Ok(events) => events,
+            Err(error) if query => {
+                // The query already owns the actor hold even if its consumer closed.
+                let _ = self
+                    .admit_local_finish(prompt_id.clone(), String::new())
+                    .await;
+                self.inner.handle.release_local(prompt_id, false);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let executed = self
             .execute_local_intake(&prompt_id, intake, &turn_cancel)
             .await;
         let (text, deferred, mut failed) = match executed {
             Ok(result) => (result.text(), result.after_flush, None),
+            Err(error) if query => (String::new(), None, Some(error)),
             Err(error) => (error.message.clone(), None, Some(error)),
         };
         let finish_result = self.admit_local_finish(prompt_id.clone(), text).await;
@@ -3985,7 +4028,7 @@ impl SessionCell {
         rpc: RpcToken,
         share: ForegroundShare,
         message_id: String,
-        prepared: crate::content::PreparedPrompt,
+        input: LocalInput,
         intake: Intake,
         turn_cancel: CancellationToken,
     ) -> AcpResult<()> {
@@ -4001,20 +4044,14 @@ impl SessionCell {
             .lock()
             .expect("pump waiters")
             .insert(message_id.clone(), TurnWaiter::Standard(done_tx));
-        let accepted = self
-            .inner
-            .handle
-            .insert_local_client(
-                message_id.clone(),
-                prepared.text.clone(),
-                prepared
-                    .client_submission
-                    .with_turn_cancel(turn_cancel.clone()),
-            )
-            .map_err(ProtocolError::internal)?;
-        share.started.store(true, Ordering::SeqCst);
-        match accepted.await {
-            Ok(Ok(accepted)) => {
+        let query = intake.is_context();
+        let mut reply_error = None;
+        let mut echo = None;
+        match self
+            .accept_local(rpc, &message_id, input, &turn_cancel, Some(&share))
+            .await
+        {
+            LocalReceipt::Client(accepted) => {
                 #[cfg(all(test, feature = "test-local-accepted"))]
                 let observation = accepted.clone();
                 self.reply_v2(rpc, Ok(v2::PromptResponse::new(accepted.message_id)))?;
@@ -4022,35 +4059,55 @@ impl SessionCell {
                 self.pause_local_accepted(rpc, observation, &message_id)
                     .await;
             }
-            Ok(Err(
-                rejection @ (PromptInsertError::NotInserted
-                | PromptInsertError::NotInsertedCleanupUnconfirmed),
-            )) => {
+            LocalReceipt::Query(started) => {
+                // No chat receipt exists. The live id is the one the actor echoed.
+                reply_error = self
+                    .reply_v2(rpc, Ok(v2::PromptResponse::new(message_id.clone())))
+                    .err();
+                echo = started;
+            }
+            LocalReceipt::Rejected(error) => {
                 self.clear_lifecycle_hold();
                 self.forget_waiter(&message_id);
-                self.reply_v2(rpc, Err(ProtocolError::internal(rejection.to_string())))?;
+                self.reply_v2(rpc, Err(error))?;
                 share.finish();
                 return Ok(());
             }
-            Ok(Err(chat::PromptInsertError::CommitUnknown)) => {
+            LocalReceipt::CommitUnknown => {
                 self.forget_waiter(&message_id);
                 self.abandon_v2(rpc);
                 (self.inner.links.close_connection)();
                 share.hold_unfinished();
                 return Ok(());
             }
-            Err(_) => {
+            LocalReceipt::Closed => {
                 self.forget_waiter(&message_id);
                 self.reply_v2(rpc, Err(ProtocolError::internal("prompt receipt closed")))?;
                 share.hold_unfinished();
                 return Ok(());
             }
         }
-        let executed = self
-            .execute_local_intake(&message_id, intake, &turn_cancel)
-            .await;
+        let executed = async {
+            if let Some(error) = &reply_error {
+                return Err(error.clone());
+            }
+            if let Some(echo) = echo {
+                // Size the report only after the real echo and running update have
+                // passed the translator and released their outbox reservations.
+                let tickets = tokio::select! {
+                    result = echo => result.map_err(|_| ProtocolError::internal("local echo closed"))?,
+                    _ = self.inner.cancel.cancelled() => return Err(cancelled_error()),
+                };
+                self.inner.links.outbox.barrier(&tickets).await?;
+            }
+            self.execute_local_intake(&message_id, intake, &turn_cancel).await
+        }.await;
         let (text, deferred, failed) = match executed {
             Ok(result) => (result.text(), result.after_flush, false),
+            Err(error) if query => {
+                self.query_failure(&message_id, error);
+                (String::new(), None, true)
+            }
             Err(error) => (error.message.clone(), None, true),
         };
         let undelivered_terminal = failed && text.contains(shell::COMPACTION_TERMINAL_UNDELIVERED);
@@ -4079,7 +4136,7 @@ impl SessionCell {
             self.compensate_deferred(deferred).await;
             self.inner.handle.release_local(message_id, false);
             share.finish();
-            return Ok(());
+            return reply_error.map_or(Ok(()), Err);
         }
         self.finish_deferred(message_id, deferred).await;
         share.finish();
@@ -5621,7 +5678,8 @@ async fn admit_root_envelope(
                 updates.and_then(|updates| {
                     updates
                         .into_iter()
-                        .map(|update| {
+                        .map(|mut update| {
+                            inner.project_query_error(&packet.event, &mut update);
                             serde_json::to_value(v2::UpdateSessionNotification::new(
                                 inner.handle.session_id(),
                                 update,
@@ -5882,6 +5940,7 @@ async fn admit_root_envelope(
         }
         cursor.commit(&binding, &packet.event);
     }
+    inner.query_admitted(&packet.event, &packet.writes);
     packet.admitted = true;
     Ok(())
 }
@@ -6156,6 +6215,16 @@ fn prepare_public_journal_source(
     source: Option<&shell::PresentationSource>,
     before_assistant: Option<u64>,
 ) -> AcpResult<PublicJournalAdmission> {
+    if matches!(
+        update["sessionUpdate"].as_str(),
+        Some("user_message" | "user_message_chunk" | "agent_message" | "agent_message_chunk")
+    ) && inner.query_owns(source)
+    {
+        return Ok(PublicJournalAdmission {
+            row: None,
+            skip_agent: false,
+        });
+    }
     let skip_agent = matches!(
         update["sessionUpdate"].as_str(),
         Some("agent_message" | "agent_message_chunk")

@@ -660,6 +660,10 @@ impl AuxModelRouter {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Match the AuxLlmClient contract and preserve owned failure evidence for callers."
+    )]
     pub async fn complete(
         &self,
         role: AuxModelRole,
@@ -674,6 +678,10 @@ impl AuxModelRouter {
         Ok((resp, distinct))
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Match the AuxLlmClient contract and preserve owned failure evidence for callers."
+    )]
     pub async fn complete_on_route(
         &self,
         route: &RouteSnapshot,

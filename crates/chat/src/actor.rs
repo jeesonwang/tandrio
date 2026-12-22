@@ -3500,6 +3500,7 @@ async fn restore_after_rewind_rollback(
         *history_epoch = meta.history_epoch;
         if invalidate {
             ledger.authoritative_total = None;
+            ledger.reported_zero = false;
             ledger.authoritative_notice_seq = 0;
         }
     }
@@ -3514,6 +3515,7 @@ fn ledger_from_disk(path: &std::path::Path, items: &[ConversationItem]) -> Token
     match read_meta(&meta_path_for(path)) {
         Ok(Some(meta)) if meta.schema_version == persist::META_SCHEMA_VERSION => {
             let mut restored = meta.usage;
+            restored.clear_incomplete_if_no_input_history();
             let boundary = crate::model_context::ModelContextBoundary::load(path);
             let indexes = boundary.applicable_indexes(items, meta.history_epoch);
             restored.restore_against_items_excluding(items, &indexes);
@@ -3811,15 +3813,13 @@ fn merge_compact_candidate(
     let mut new_notices = Vec::new();
     for item in suffix {
         match item {
-            ConversationItem::BackgroundTaskNotice(notice) => {
-                if seen_seq.insert(notice.notice_seq) {
-                    new_notices.push(item.clone());
-                }
+            ConversationItem::BackgroundTaskNotice(notice)
+                if seen_seq.insert(notice.notice_seq) =>
+            {
+                new_notices.push(item.clone());
             }
-            ConversationItem::AgentMessage(msg) => {
-                if seen_seq.insert(msg.notice_seq) {
-                    new_notices.push(item.clone());
-                }
+            ConversationItem::AgentMessage(msg) if seen_seq.insert(msg.notice_seq) => {
+                new_notices.push(item.clone());
             }
             _ => {}
         }

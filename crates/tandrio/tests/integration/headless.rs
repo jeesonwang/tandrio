@@ -751,6 +751,7 @@ async fn pc_observe_headless() {
             last_cached_input_tokens: Some(25),
             total_input_tokens: 100,
             total_cached_input_tokens: 25,
+            ..Default::default()
         }),
         "{usage:?}"
     );

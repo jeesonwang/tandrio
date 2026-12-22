@@ -338,7 +338,7 @@ fn echo_user_pins_follow() {
 #[test]
 fn replace_items_keeps_usage_in_header() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.set_context_window(256_000);
+    v.set_context_window(Some(256_000));
     v.apply_event(&shell::CacheUsageSnapshot::default().event(12_000));
     v.replace_items(&[]);
     v.tick(Instant::now());
@@ -352,7 +352,7 @@ fn replace_items_keeps_usage_in_header() {
 #[test]
 fn reset_usage_clears_header_tokens() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.set_context_window(256_000);
+    v.set_context_window(Some(256_000));
     v.apply_event(&shell::CacheUsageSnapshot::default().event(12_000));
     v.replace_items(&[]);
     v.reset_usage();
@@ -422,7 +422,7 @@ fn token_usage_style_uses_session_threshold() {
 fn header_token_span_warns_at_threshold_not_cwd() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_header(None, Path::new("/tmp/token-color-cwd"));
-    v.set_context_window(256_000);
+    v.set_context_window(Some(256_000));
     v.apply_event(&shell::CacheUsageSnapshot::default().event(217_600));
     v.tick(Instant::now());
     let y = status_footer_row(&v);
@@ -450,7 +450,7 @@ fn header_token_span_warns_at_threshold_not_cwd() {
 fn header_token_span_uses_session_auto_compact_threshold() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_header(None, Path::new("/tmp/token-color-cwd"));
-    v.set_context_window(100);
+    v.set_context_window(Some(100));
     v.set_auto_compact_threshold_percent(80);
     v.apply_event(&shell::CacheUsageSnapshot::default().event(80));
     v.tick(Instant::now());

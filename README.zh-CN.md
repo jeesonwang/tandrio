@@ -126,7 +126,7 @@ tandrio --resume                          # 恢复当前目录最近的会话
 
 ## 配置
 
-优先级:**CLI 参数 > `TANDRIO_*` 环境变量 > `~/.tandrio/config.toml` > 内置默认值。** API Key 不能通过 CLI 参数传入,只能来自 `TANDRIO_API_KEY` 或 toml 中的 `api_key`。
+优先级:**CLI 参数 > `TANDRIO_*` 环境变量 > `~/.tandrio/config.toml` > 模型探测 > 内置默认值。** API Key 不能通过 CLI 参数传入,只能来自 `TANDRIO_API_KEY` 或 toml 中的 `api_key`。
 
 最小 `~/.tandrio/config.toml`:
 
@@ -142,13 +142,15 @@ model = "gpt-5"
 | `TANDRIO_API_KEY` | (必填,除非 `auth = "none"`) |
 | `TANDRIO_BASE_URL` | `https://api.openai.com/v1` |
 | `TANDRIO_MODEL` | `gpt-5` |
-| `TANDRIO_CONTEXT_WINDOW` | `256000` |
+| `TANDRIO_CONTEXT_WINDOW` | `探测值或未知` |
 | `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
 | `TANDRIO_HOME` | `~/.tandrio`(同时覆盖 `config.toml`、`sessions/`、`skills/` 与 `agents/` 根目录) |
 | `RUST_LOG` | (未设置;标准 `tracing` 过滤表达式,搭配 `--log-file` 生效) |
 
 命名 provider、模型列表、权限规则、MCP 服务器和 skills 路径等见 [docs/configuration.md](docs/configuration.md)(英文)。
+
+在 TUI 中,`/model <id>` 直接切换当前会话中的模型,成功后显示 `model: <label>`,不会调用旧模型。后台探测可以更新后续请求,同一目录探测到的模型不会增加选择器行。`/context` 显示估算用量、剩余容量、预留输出和独立的 prompt cache 命中率。`/status` 保留配置行和生效的 prompt cache 开关。窗口未知时仍会发送请求,用户可以手动执行 `/compact`,也可以在明确发生上下文超限后恢复。
 
 > [!WARNING]
 > 没有操作系统级沙箱。`bash` 可以读取文件工具拒绝的路径(包括 `.env`),也可以写入工作区之外。批准命令前请仔细检查;如希望在没有沙箱时拒绝所有 bash,请设置 `[workspace] bash_requires_sandbox = true`。详见 [docs/configuration.md](docs/configuration.md)。

@@ -3668,7 +3668,7 @@ async fn approval_classifier_preserves_multiline_bash_and_strips_legacy_steer_at
         user_authored_text: None,
     });
     let steer_transcript = build_classifier_transcript(
-        &[legacy_steer.clone()],
+        std::slice::from_ref(&legacy_steer),
         &tools,
         &PendingApprovalContext {
             tool_name: "bash",

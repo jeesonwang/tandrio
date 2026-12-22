@@ -24,6 +24,9 @@ use crate::common;
 use common::runtime::AcpTestRig;
 use common::trace::Trace;
 
+#[path = "v1_turn/progress.rs"]
+mod progress;
+
 struct Scripts {
     queue: Arc<Mutex<VecDeque<Vec<ScriptedResponse>>>>,
     probes: Arc<Mutex<Vec<ScriptedProbe>>>,
@@ -580,12 +583,23 @@ async fn v1_stop_reasons_stay_distinct() {
     assert_ne!(stop_reason(&refusal), "end_turn");
 
     let station_session = open(&mut gateway).await;
-    let station = gateway
-        .call(
+    let started = tokio::time::Instant::now();
+    let id = gateway
+        .begin_call(
             "session/prompt",
             prompt(&station_session, json!([text_block("stuck")])),
         )
         .await;
+    progress::wait(
+        gateway.peer_mut(),
+        started,
+        &station_session,
+        &id,
+        progress::Target::Stationarity,
+    )
+    .await
+    .unwrap();
+    let station = gateway.take_matching(&id).expect("stationarity response");
     assert!(station.get("result").is_none(), "{station}");
     assert_eq!(station["error"]["code"], -32603, "{station}");
     let message = station["error"]["message"].as_str().unwrap_or_default();
@@ -1013,6 +1027,16 @@ async fn v1_prompt_reply_waits_for_its_wire_id() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v1_bash_burst_drains_written_events_under_a_small_budget() {
+    // Draining 300 lines holds the process-wide native lock long enough
+    // to stall unrelated sessions waiting to start their next sample.
+    if crate::run_isolated_child_if_parent(
+        "TANDRIO_V1_BASH_BURST_CHILD",
+        "v1_turn::v1_bash_burst_drains_written_events_under_a_small_budget",
+    )
+    .await
+    {
+        return;
+    }
     let args = json!({
         "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(300)))'",
         "timeout": 30_000,
@@ -1039,53 +1063,38 @@ async fn v1_bash_burst_drains_written_events_under_a_small_budget() {
         AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory, home).await;
     assert!(gateway.initialize().await.get("result").is_some());
     let session = open(&mut gateway).await;
+    let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
+    let started = tokio::time::Instant::now();
     let id = gateway
         .begin_call(
             "session/prompt",
             prompt(&session, json!([text_block("run burst")])),
         )
         .await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut answered = std::collections::HashSet::new();
-    let response = loop {
-        let request = gateway.trace().frames.iter().rev().find_map(|frame| {
-            if frame["method"] != "session/request_permission" {
-                return None;
-            }
-            let request_id = frame["id"].as_str()?.to_owned();
-            (!answered.contains(&request_id)).then_some(request_id)
-        });
-        if let Some(request_id) = request {
-            answered.insert(request_id.clone());
-            gateway
-                .reply(
-                    &request_id,
-                    json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
-                )
-                .await;
-        }
-        if let Some(response) = gateway.take_matching(&id) {
-            break response;
-        }
-        let chunks = gateway
-            .trace()
-            .frames
-            .iter()
-            .filter(|frame| {
-                frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
-                    && frame["params"]["update"]["content"].is_array()
-            })
-            .count();
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "v1 burst did not finish; output updates={chunks}, content={}, queued={}",
+    progress::wait(
+        gateway.peer_mut(),
+        started,
+        &session,
+        &id,
+        progress::Target::Bash {
+            entered: None,
+            expected: &expected,
+        },
+    )
+    .await
+    .unwrap_or_else(|err| {
+        panic!(
+            "{err}, content={}, queued={}",
             gateway.content_bytes(),
             gateway.outbox_queued_bytes()
-        );
-        gateway.collect().await;
-    };
+        )
+    });
+    let response = gateway.take_matching(&id).expect("burst response");
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
-    let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
+    // Include any duplicate output queued behind the prompt response.
+    tokio::time::timeout_at(started + Duration::from_secs(60), gateway.collect())
+        .await
+        .expect("burst did not drain to 200 ms of silence within 60 seconds");
     assert_v1_strict_cumulative_bash_output(&gateway.trace().frames, &expected, 300);
     gateway
         .gateway()
@@ -1177,6 +1186,15 @@ fn assert_v1_strict_cumulative_bash_output(
 async fn v1_next_sample_waits_for_bash_output_to_be_written() {
     use std::sync::atomic::AtomicBool;
 
+    // Keep the other 300-line burst's process-wide native lock out of this wait.
+    if crate::run_isolated_child_if_parent(
+        "TANDRIO_V1_BASH_OUTPUT_BARRIER_CHILD",
+        "v1_turn::v1_next_sample_waits_for_bash_output_to_be_written",
+    )
+    .await
+    {
+        return;
+    }
     let args = json!({
         "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(300)))'",
         "timeout": 30_000,
@@ -1197,7 +1215,7 @@ async fn v1_next_sample_waits_for_bash_output_to_be_written() {
     let factory = scripts.factory(home.path(), None);
     let writer = Arc::new(common::write_gate::FinalGate {
         idle: false,
-        text: Some("0299"),
+        text: Some(progress::FINAL_LINES),
         update: Some("tool_call_update"),
         blocked: AtomicBool::new(true),
         failed: AtomicBool::new(false),
@@ -1215,39 +1233,26 @@ async fn v1_next_sample_waits_for_bash_output_to_be_written() {
     .await;
     assert!(gateway.initialize().await.get("result").is_some());
     let session = open(&mut gateway).await;
+    let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
+    let started = tokio::time::Instant::now();
     let id = gateway
         .begin_call(
             "session/prompt",
             prompt(&session, json!([text_block("run burst")])),
         )
         .await;
-    let entered = writer.entered.notified();
-    tokio::pin!(entered);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let mut answered = std::collections::HashSet::new();
-    loop {
-        let request = gateway.trace().frames.iter().rev().find_map(|frame| {
-            if frame["method"] != "session/request_permission" {
-                return None;
-            }
-            let request_id = frame["id"].as_str()?.to_owned();
-            (!answered.contains(&request_id)).then_some(request_id)
-        });
-        if let Some(request_id) = request {
-            answered.insert(request_id.clone());
-            gateway
-                .reply(
-                    &request_id,
-                    json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
-                )
-                .await;
-        }
-        tokio::select! {
-            _ = &mut entered => break,
-            _ = gateway.collect() => {},
-            _ = tokio::time::sleep_until(deadline) => panic!("last output did not reach the physical writer"),
-        }
-    }
+    progress::wait(
+        gateway.peer_mut(),
+        started,
+        &session,
+        &id,
+        progress::Target::Bash {
+            entered: Some(&writer.entered),
+            expected: &expected,
+        },
+    )
+    .await
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         scripts.submits(),
@@ -1259,7 +1264,6 @@ async fn v1_next_sample_waits_for_bash_output_to_be_written() {
     let response = gateway.wait_id(&id).await;
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
     assert_eq!(scripts.submits(), 2);
-    let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
     assert_v1_strict_cumulative_bash_output(&gateway.trace().frames, &expected, 300);
     gateway
         .gateway()

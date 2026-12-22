@@ -3498,6 +3498,9 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     let mut reload_rx = None;
     let mut delete_rx = None;
     let mut pending_model_switch = None;
+    let mut route_input_queue = std::collections::VecDeque::new();
+    let mut replaying_route_inputs = false;
+    let mut route_input_replay_cancelled = false;
     let mut pending_line = None;
     let mut pending_rewind = None;
     let mut after_cancel = crate::session_ui::AfterCancel::None;
@@ -3523,6 +3526,9 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         &mut reload_rx,
         &mut delete_rx,
         &mut pending_model_switch,
+        &mut route_input_queue,
+        &mut replaying_route_inputs,
+        &mut route_input_replay_cancelled,
         &mut pending_line,
         &mut pending_rewind,
         &mut after_cancel,
@@ -5427,6 +5433,9 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
     let mut reload_rx = None;
     let mut delete_rx = None;
     let mut pending_model_switch = None;
+    let mut route_input_queue = std::collections::VecDeque::new();
+    let mut replaying_route_inputs = false;
+    let mut route_input_replay_cancelled = false;
     let mut pending_line = None;
     let mut pending_rewind = None;
     let mut after_cancel = AfterCancel::None;
@@ -5450,6 +5459,9 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
             &mut reload_rx,
             &mut delete_rx,
             &mut pending_model_switch,
+            &mut route_input_queue,
+            &mut replaying_route_inputs,
+            &mut route_input_replay_cancelled,
             &mut pending_line,
             &mut pending_rewind,
             &mut after_cancel,

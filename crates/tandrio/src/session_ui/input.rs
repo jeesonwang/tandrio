@@ -15,7 +15,8 @@ use super::overlay_build::{
 };
 use super::restore::RestoreCapture;
 use super::runtime::{
-    AfterCancel, RewindOperation, SessionRuntime, SubagentCancelResult, SubagentSubmitResult,
+    AfterCancel, RewindOperation, RouteReceipt, SessionRuntime, SubagentCancelResult,
+    SubagentSubmitResult, ROUTE_INPUT_QUEUE_CAPACITY,
 };
 use super::session_ops::{
     cancel_active_permission_ask, cancel_all_question_asks, cancellable_busy, confirm_delete,
@@ -136,13 +137,98 @@ fn abort_queued_edit(
 }
 
 impl SessionRuntime {
+    fn route_input_is_control(input: &InputEvent) -> bool {
+        matches!(
+            input,
+            InputEvent::CtrlC { .. } | InputEvent::Eof | InputEvent::Error(_)
+        ) || matches!(
+            input,
+            InputEvent::Line(line)
+                if matches!(
+                    crate::input::parse_input(line),
+                    crate::input::ParsedInput::Slash(crate::input::SlashCommand::Exit)
+                )
+        )
+    }
+
+    fn same_adjacent_model_selection(left: &InputEvent, right: &InputEvent) -> bool {
+        let (InputEvent::Line(left), InputEvent::Line(right)) = (left, right) else {
+            return false;
+        };
+        match (
+            crate::input::parse_input(left),
+            crate::input::parse_input(right),
+        ) {
+            (
+                crate::input::ParsedInput::Slash(crate::input::SlashCommand::Model { id: left }),
+                crate::input::ParsedInput::Slash(crate::input::SlashCommand::Model { id: right }),
+            ) => left == right,
+            _ => false,
+        }
+    }
+
+    fn same_model_selection_as_receipt(input: &InputEvent, receipt: &RouteReceipt) -> bool {
+        let InputEvent::Line(line) = input else {
+            return false;
+        };
+        matches!(
+            crate::input::parse_input(line),
+            crate::input::ParsedInput::Slash(crate::input::SlashCommand::Model { id: Some(id) })
+                if id == receipt.resolved.model.id
+        )
+    }
+
+    fn queue_route_input(&mut self, input: InputEvent, _view: &mut dyn SessionView) {
+        if self
+            .route_input_queue
+            .back()
+            .is_some_and(|last| Self::same_adjacent_model_selection(last, &input))
+        {
+            return;
+        }
+        assert!(
+            self.route_input_queue.len() < ROUTE_INPUT_QUEUE_CAPACITY,
+            "event loop must stop receiving route-buffered input at the FIFO capacity"
+        );
+        self.route_input_queue.push_back(input);
+    }
+
+    pub(super) fn reject_route_inputs(&mut self, view: &mut dyn SessionView, reason: &str) {
+        // Distinguish consecutive errors so the notification history does not
+        // coalesce several rejected submissions into a single entry.
+        let count = self.route_input_queue.len();
+        for (index, input) in self.route_input_queue.drain(..).enumerate() {
+            if let InputEvent::SubagentSubmit {
+                session_id,
+                draft_generation,
+                ..
+            } = input
+            {
+                view.subagent_submit_settled(&session_id, draft_generation, Err(reason.to_owned()));
+            }
+            if count > 1 {
+                session_operation_error(view, &format!("{reason} ({} of {count})", index + 1));
+            } else {
+                session_operation_error(view, reason);
+            }
+        }
+    }
+
+    fn cancel_route_input_replay(&mut self, view: &mut dyn SessionView) {
+        if self.route_receipt.is_some() {
+            self.reject_route_inputs(view, "Queued input cancelled during model switch");
+            self.replaying_route_inputs = false;
+            self.route_input_replay_cancelled = true;
+        }
+    }
+
     fn subagent_submit_blocked_reason(&self) -> Option<&'static str> {
         if self.replace_phase.is_some()
             || delete_pending(&self.delete_rx, &self.after_cancel)
             || self.rewind_rx.is_some()
             || self.compact_rx.is_some()
             || self.reload_rx.is_some()
-            || self.pending_model_switch.is_some()
+            || self.route_receipt.is_some()
         {
             Some("session operation in progress")
         } else {
@@ -155,6 +241,21 @@ impl SessionRuntime {
         input: InputEvent,
         view: &mut dyn SessionView,
     ) -> Option<i32> {
+        if self.route_receipt.is_some()
+            && !self.replaying_route_inputs
+            && !Self::route_input_is_control(&input)
+        {
+            if self.route_input_queue.is_empty()
+                && self
+                    .route_receipt
+                    .as_ref()
+                    .is_some_and(|receipt| Self::same_model_selection_as_receipt(&input, receipt))
+            {
+                return None;
+            }
+            self.queue_route_input(input, view);
+            return None;
+        }
         match input {
             InputEvent::PermissionLine { prompt_id, line } => {
                 if self.replace_phase.is_none()
@@ -403,7 +504,7 @@ impl SessionRuntime {
                     session_operation_error(view, "cannot rewind while reload is running");
                     return None;
                 }
-                if self.pending_model_switch.is_some() {
+                if self.route_receipt.is_some() {
                     session_operation_error(
                         view,
                         "cannot rewind while model switch is in progress",
@@ -414,7 +515,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                 ) {
                     session_operation_error(view, reject_rewind_message(self.rewind_rx.is_some()));
                     return None;
@@ -445,10 +546,10 @@ impl SessionRuntime {
                     session_operation_error(view, "delete already in progress");
                     return None;
                 }
-                if cancellable_busy(&self.queue, &self.compact_rx, &self.pending_model_switch) {
+                if cancellable_busy(&self.queue, &self.compact_rx, &self.route_receipt) {
                     request_cancel(&self.handle, &mut self.cancel_wait);
                     self.after_cancel = AfterCancel::Delete;
-                    if self.queue.busy() || self.pending_model_switch.is_some() {
+                    if self.queue.busy() || self.route_receipt.is_some() {
                         view.set_cancelling();
                     }
                 } else {
@@ -636,7 +737,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &mut self.cancel_wait,
                     &mut self.replace_phase,
                     &self.factory,
@@ -682,7 +783,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.reload_rx,
                     &mut self.mcp_rx,
                     view,
@@ -696,7 +797,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.reload_rx,
                     &mut self.skills_rx,
                     view,
@@ -710,7 +811,7 @@ impl SessionRuntime {
                         queue: &self.queue,
                         compact_rx: &self.compact_rx,
                         rewind_rx: &self.rewind_rx,
-                        pending_model_switch: &self.pending_model_switch,
+                        route_receipt: &self.route_receipt,
                         skills_rx: &self.skills_rx,
                         reload_rx: &self.reload_rx,
                         skill_toggle_rx: &mut self.skill_toggle_rx,
@@ -1006,6 +1107,7 @@ impl SessionRuntime {
                     || self.queued_asks.iter().any(PermissionAsk::is_root_ask)
                     || self.active_question.is_some()
                     || !self.queued_questions.is_empty();
+                self.cancel_route_input_replay(view);
                 if self.compact_rx.is_some() {
                     self.queue.clear_unconfirmed();
                     if queue_edit_aborted {
@@ -1029,7 +1131,7 @@ impl SessionRuntime {
                 let root_outstanding = ctrl_c_work_outstanding(
                     &self.queue,
                     &self.compact_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     has_root_ask,
                     extension_busy,
                 );
@@ -1090,7 +1192,7 @@ impl SessionRuntime {
                 }
                 let warnings = handle_exit_with_warnings(
                     &self.handle,
-                    cancellable_busy(&self.queue, &self.compact_rx, &self.pending_model_switch),
+                    cancellable_busy(&self.queue, &self.compact_rx, &self.route_receipt),
                 )
                 .await;
                 view.add_exit_warnings(warnings);
@@ -1108,7 +1210,7 @@ impl SessionRuntime {
                 }
                 let warnings = handle_exit_with_warnings(
                     &self.handle,
-                    cancellable_busy(&self.queue, &self.compact_rx, &self.pending_model_switch),
+                    cancellable_busy(&self.queue, &self.compact_rx, &self.route_receipt),
                 )
                 .await;
                 view.add_exit_warnings(warnings);

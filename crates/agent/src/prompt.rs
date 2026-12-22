@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use protocol::{ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use skills::SkillCatalog;
 use tools::BackendShell;
 
-use crate::builder::PromptEnvironment;
+use crate::builder::{PartKind, PromptEnvironment, PromptSpan, PromptToolSurface};
 pub use crate::config::DEFAULT_MVP_PROMPT_TOOLS;
 use crate::config::{InteractionMode, PromptAudience, PromptProfile, SystemPromptBase};
 use crate::roles::AgentCapabilities;
@@ -22,10 +23,13 @@ pub const SUBAGENT_SYSTEM_PROMPT: &str = include_str!("../templates/subagent_pro
 pub const SKILL_CATALOG_BEGIN: &str = "<skill_catalog>";
 pub const SKILL_CATALOG_END: &str = "</skill_catalog>";
 
+pub const SKILL_CATALOG_INSTRUCTIONS: &str =
+    "Use `load_skill` to invoke a skill by its exact name below.";
+
 pub fn render_skill_catalog(catalog: &SkillCatalog) -> String {
     match catalog.model_listing() {
         Ok(listing) if !listing.is_empty() => format!(
-            "Use `load_skill` to invoke a skill by its exact name below.\n\n\
+            "{SKILL_CATALOG_INSTRUCTIONS}\n\n\
              {SKILL_CATALOG_BEGIN}\n{listing}{SKILL_CATALOG_END}"
         ),
         _ => String::new(),
@@ -81,6 +85,16 @@ fn default_builtin_tools() -> BTreeSet<String> {
         .iter()
         .map(|name| (*name).to_string())
         .collect()
+}
+
+fn default_prompt_tool_surface() -> PromptToolSurface {
+    let active_names = default_builtin_tools();
+    PromptToolSurface {
+        callable_names: active_names.clone(),
+        active_names,
+        can_background_bash: true,
+        ..PromptToolSurface::default()
+    }
 }
 
 fn format_backtick_list(items: &[&str]) -> String {
@@ -261,20 +275,138 @@ fn render_agents_md_section(agents: &str) -> String {
     format!("# Instruction files\n\n{agents}\n\n{INSTRUCTION_FILES_HINT}")
 }
 
+fn append_rendered_part(
+    out: &mut String,
+    spans: &mut Vec<PromptSpan>,
+    kind: PartKind,
+    label: &str,
+    text: &str,
+    local_spans: &[PromptSpan],
+) {
+    let start = out.len();
+    if !spans.is_empty() {
+        out.push_str("\n\n");
+    }
+    let content_start = out.len();
+    out.push_str(text);
+    if local_spans.is_empty() {
+        spans.push(PromptSpan {
+            bytes: start..out.len(),
+            kind,
+            label: label.to_owned(),
+        });
+        return;
+    }
+    for (index, local) in local_spans.iter().enumerate() {
+        let local_start = if index == 0 && local.bytes.start == 0 {
+            start
+        } else {
+            content_start + local.bytes.start
+        };
+        spans.push(PromptSpan {
+            bytes: local_start..content_start + local.bytes.end,
+            kind: local.kind,
+            label: local.label.clone(),
+        });
+    }
+}
+
+fn agents_section_with_spans(
+    agents: &str,
+    ranges: &[(String, Range<usize>)],
+) -> (String, Vec<PromptSpan>) {
+    let text = render_agents_md_section(agents);
+    if agents.is_empty() || ranges.is_empty() {
+        return (
+            text.clone(),
+            vec![PromptSpan {
+                bytes: 0..text.len(),
+                kind: PartKind::Project,
+                label: "Instruction #1".to_owned(),
+            }],
+        );
+    }
+
+    let prefix_len = "# Instruction files\n\n".len();
+    let mut local = vec![PromptSpan {
+        bytes: 0..prefix_len,
+        kind: PartKind::Project,
+        label: "Instruction #1".to_owned(),
+    }];
+    let mut cursor = 0usize;
+    for (index, (label, range)) in ranges.iter().enumerate() {
+        if range.start < cursor || range.end > agents.len() || range.start > range.end {
+            return (
+                text.clone(),
+                vec![PromptSpan {
+                    bytes: 0..text.len(),
+                    kind: PartKind::Project,
+                    label: "Instruction #1".to_owned(),
+                }],
+            );
+        }
+        if range.start > cursor {
+            local.push(PromptSpan {
+                bytes: prefix_len + cursor..prefix_len + range.start,
+                kind: PartKind::Project,
+                label: format!("Instruction #{}", index + 1),
+            });
+        }
+        local.push(PromptSpan {
+            bytes: prefix_len + range.start..prefix_len + range.end,
+            kind: PartKind::Project,
+            label: label.clone(),
+        });
+        cursor = range.end;
+    }
+    if cursor < agents.len() {
+        local.push(PromptSpan {
+            bytes: prefix_len + cursor..prefix_len + agents.len(),
+            kind: PartKind::Project,
+            label: format!("Instruction #{}", local.len() + 1),
+        });
+    }
+    let suffix_start = prefix_len + agents.len();
+    if suffix_start < text.len() {
+        local.push(PromptSpan {
+            bytes: suffix_start..text.len(),
+            kind: PartKind::Project,
+            label: format!("Instruction #{}", local.len() + 1),
+        });
+    }
+    (text, local)
+}
+
+fn join_prompt_parts(parts: Vec<(PartKind, String, Vec<PromptSpan>)>) -> (String, Vec<PromptSpan>) {
+    let mut out = String::new();
+    let mut spans = Vec::new();
+    for (kind, text, local_spans) in parts {
+        append_rendered_part(
+            &mut out,
+            &mut spans,
+            kind,
+            "System prompt",
+            &text,
+            &local_spans,
+        );
+    }
+    (out, spans)
+}
+
 /// Render the system prompt with the default prompt tool surface and explicit instructions.
 pub fn render_system_prompt(profile: &PromptProfile, is_git_repo: bool, agents: &str) -> String {
+    let tool_surface = default_prompt_tool_surface();
     render_system_prompt_with_tools_and_agents_and_git(
         profile,
         PromptAudience::Primary,
-        &default_builtin_tools(),
-        &BTreeSet::new(),
-        true,
+        &tool_surface,
         is_git_repo,
         agents,
     )
 }
 
-fn render_base_and_agents_parts(
+#[allow(clippy::too_many_arguments)]
+fn render_base_and_agents_parts_with_spans(
     profile: &PromptProfile,
     audience: PromptAudience,
     active_tools: &BTreeSet<String>,
@@ -282,7 +414,8 @@ fn render_base_and_agents_parts(
     can_background_bash: bool,
     is_git_repo: bool,
     agents: &str,
-) -> Vec<String> {
+    agent_ranges: &[(String, Range<usize>)],
+) -> Vec<(PartKind, String, Vec<PromptSpan>)> {
     let mut parts = Vec::new();
     match &profile.base {
         SystemPromptBase::Builtin => {
@@ -290,27 +423,40 @@ fn render_base_and_agents_parts(
                 PromptAudience::Primary => BUILTIN_SYSTEM_PROMPT,
                 PromptAudience::Subagent => SUBAGENT_SYSTEM_PROMPT,
             };
-            parts.push(base.trim_end().to_string());
+            parts.push((PartKind::System, base.trim_end().to_string(), Vec::new()));
         }
         SystemPromptBase::Custom(custom) => {
             if !custom.trim().is_empty() {
-                parts.push(custom.trim().to_string());
+                parts.push((PartKind::System, custom.trim().to_string(), Vec::new()));
             }
-            parts.push(render_host_security_invariants_section());
+            parts.push((
+                PartKind::System,
+                render_host_security_invariants_section(),
+                Vec::new(),
+            ));
         }
     }
     if is_git_repo {
-        parts.push(render_git_section(audience, profile.interaction_mode));
+        parts.push((
+            PartKind::System,
+            render_git_section(audience, profile.interaction_mode),
+            Vec::new(),
+        ));
     }
-    parts.push(render_tools_section(
-        audience,
-        profile.interaction_mode,
-        active_tools,
-        deferred_tools,
-        can_background_bash,
+    parts.push((
+        PartKind::System,
+        render_tools_section(
+            audience,
+            profile.interaction_mode,
+            active_tools,
+            deferred_tools,
+            can_background_bash,
+        ),
+        Vec::new(),
     ));
     if profile.include_agents_md && !agents.is_empty() {
-        parts.push(render_agents_md_section(agents));
+        let (text, spans) = agents_section_with_spans(agents, agent_ranges);
+        parts.push((PartKind::Project, text, spans));
     }
     parts
 }
@@ -318,22 +464,41 @@ fn render_base_and_agents_parts(
 pub(crate) fn render_system_prompt_with_tools_and_agents_and_git(
     profile: &PromptProfile,
     audience: PromptAudience,
-    active_tools: &BTreeSet<String>,
-    deferred_tools: &BTreeSet<String>,
-    can_background_bash: bool,
+    tool_surface: &PromptToolSurface,
     is_git_repo: bool,
     agents: &str,
 ) -> String {
-    render_base_and_agents_parts(
+    render_system_prompt_with_tools_and_agents_and_git_with_ranges(
         profile,
         audience,
-        active_tools,
-        deferred_tools,
+        tool_surface,
+        is_git_repo,
+        agents,
+        &[],
+    )
+    .0
+}
+
+pub(crate) fn render_system_prompt_with_tools_and_agents_and_git_with_ranges(
+    profile: &PromptProfile,
+    audience: PromptAudience,
+    tool_surface: &PromptToolSurface,
+    is_git_repo: bool,
+    agents: &str,
+    agent_ranges: &[(String, Range<usize>)],
+) -> (String, Vec<PromptSpan>) {
+    let can_background_bash =
+        tool_surface.can_background_bash && tool_surface.callable_names.contains("bash");
+    join_prompt_parts(render_base_and_agents_parts_with_spans(
+        profile,
+        audience,
+        &tool_surface.active_names,
+        &tool_surface.hidden_deferred_names,
         can_background_bash,
         is_git_repo,
         agents,
-    )
-    .join("\n\n")
+        agent_ranges,
+    ))
 }
 
 fn effective_registered_tools(caps: &AgentCapabilities) -> BTreeSet<String> {
@@ -541,8 +706,33 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git(
     agents: &str,
     is_git_repo: bool,
 ) -> String {
+    render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
+        profile,
+        capabilities,
+        agents,
+        is_git_repo,
+        &[],
+    )
+    .0
+}
+
+pub fn render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
+    profile: &PromptProfile,
+    capabilities: Option<&AgentCapabilities>,
+    agents: &str,
+    is_git_repo: bool,
+    agent_ranges: &[(String, Range<usize>)],
+) -> (String, Vec<PromptSpan>) {
     let Some(caps) = capabilities else {
-        return render_system_prompt(profile, is_git_repo, agents);
+        let tool_surface = default_prompt_tool_surface();
+        return render_system_prompt_with_tools_and_agents_and_git_with_ranges(
+            profile,
+            PromptAudience::Primary,
+            &tool_surface,
+            is_git_repo,
+            agents,
+            agent_ranges,
+        );
     };
 
     let effective_registered = effective_registered_tools(caps);
@@ -555,7 +745,7 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git(
         PromptAudience::Subagent
     };
 
-    let mut parts = render_base_and_agents_parts(
+    let mut parts = render_base_and_agents_parts_with_spans(
         profile,
         audience,
         &active_tools,
@@ -563,15 +753,16 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git(
         caps.can_background_bash,
         is_git_repo,
         agents,
+        agent_ranges,
     );
     let capabilities = render_capabilities_section(caps, profile, can_delegate);
     if !capabilities.is_empty() {
-        parts.push(capabilities);
+        parts.push((PartKind::System, capabilities, Vec::new()));
     }
     if let Some(coord_section) = render_multiagent_section(caps, &active_tools, &deferred_tools) {
-        parts.push(coord_section);
+        parts.push((PartKind::System, coord_section, Vec::new()));
     }
-    parts.join("\n\n")
+    join_prompt_parts(parts)
 }
 
 const FORK_BOUNDARY_TASK_PREVIEW_MAX_BYTES: usize = 2048;
@@ -636,6 +827,48 @@ pub fn render_fork_boundary_message_with_restrictions(
 #[cfg(test)]
 mod edit_prompt_tests {
     use super::*;
+
+    #[test]
+    fn prompt_spans_cover_exact_join() {
+        let mut out = String::new();
+        let mut spans = Vec::new();
+        append_rendered_part(&mut out, &mut spans, PartKind::System, "Base", "abc", &[]);
+        append_rendered_part(
+            &mut out,
+            &mut spans,
+            PartKind::Project,
+            "AGENTS.md",
+            "中",
+            &[],
+        );
+        assert_eq!(out, "abc\n\n中");
+        assert_eq!(spans[0].bytes, 0..3);
+        assert_eq!(spans[1].bytes, 3..8);
+    }
+
+    #[test]
+    fn rendered_prompt_spans_cover_agents_without_changing_text() {
+        let profile = PromptProfile::default();
+        let (with_ranges, spans) =
+            render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
+                &profile,
+                None,
+                "abc",
+                false,
+                &[("AGENTS.md".into(), 0..3)],
+            );
+        let without_ranges = render_system_prompt(&profile, false, "abc");
+        assert_eq!(with_ranges, without_ranges);
+        assert_eq!(spans.first().map(|span| span.bytes.start), Some(0));
+        assert_eq!(
+            spans.last().map(|span| span.bytes.end),
+            Some(with_ranges.len())
+        );
+        for pair in spans.windows(2) {
+            assert_eq!(pair[0].bytes.end, pair[1].bytes.start);
+        }
+        assert!(spans.iter().any(|span| span.label == "AGENTS.md"));
+    }
 
     #[test]
     fn shell_alternatives_match_active_file_tools() {

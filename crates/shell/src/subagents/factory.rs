@@ -758,6 +758,7 @@ impl ChildSessionFactory {
                         .unwrap_or(preview_env);
                     let synthesized = ForkRequestSurface {
                         effective_system_prompt: parent_sys.clone(),
+                        system_spans: Vec::new(),
                         tool_specs: preview_tools.clone(),
                         inherited_environment_context: Some(parent_env.clone()),
                         effective_route: config.reload_spec.route.clone(),
@@ -2634,6 +2635,7 @@ mod tests {
         }];
         let captured_surface_with_env = ForkRequestSurface {
             effective_system_prompt: "CAPTURED-SYS-PROMPT".to_string(),
+            system_spans: Vec::new(),
             tool_specs: captured_tools.clone(),
             inherited_environment_context: Some(
                 "<environment_context>CAPTURED-ENV</environment_context>".to_string(),
@@ -2643,6 +2645,7 @@ mod tests {
         };
         let captured_surface_no_env = ForkRequestSurface {
             effective_system_prompt: "CAPTURED-SYS-NO-ENV".to_string(),
+            system_spans: Vec::new(),
             tool_specs: captured_tools.clone(),
             inherited_environment_context: None,
             effective_route: parent_cfg.reload_spec.route.clone(),
