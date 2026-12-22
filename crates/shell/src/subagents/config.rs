@@ -15,7 +15,7 @@ use tools::{
 
 use crate::session::{PermissionMode, RouteSnapshot};
 
-pub const DEFAULT_MAX_RESIDENT_SUBAGENTS: usize = 4;
+pub const DEFAULT_MAX_RESIDENT_SUBAGENTS: usize = 6;
 
 pub fn default_child_role() -> AgentRole {
     AgentRole {

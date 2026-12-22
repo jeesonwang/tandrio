@@ -2907,7 +2907,7 @@ allOf = [{ minimum = +1.000_000_000_000_000_1 }]
 #[test]
 fn subagents_config_validates_roles_thinking_levels_and_wires_session() {
     let default_cfg = empty_cfg();
-    assert_eq!(default_cfg.max_resident_subagents, 4);
+    assert_eq!(default_cfg.max_resident_subagents, 6);
     assert_eq!(default_cfg.wait_bounds, tools::WaitBounds::DEFAULT);
     assert_eq!(default_cfg.role_catalog.roles().len(), 3);
 

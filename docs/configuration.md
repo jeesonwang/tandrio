@@ -195,6 +195,15 @@ Choosing **Stay restricted**, closing the card, or skipping it keeps this worksp
 
 Headless `-p` runs use the same trust settings without showing the card. A permission mode such as `--bypass` cannot grant workspace trust. ACP does not show this card.
 
+## Subagent limits
+
+```toml
+[subagents]
+max_resident = 6
+```
+
+`max_resident` defaults to `6` and limits how many subagents can stay resident across the entire session tree. Idle subagents count toward the limit. The root session does not. Set `max_resident = 0` to disable subagent creation.
+
 ## Subagent prompts
 
 With `fork_turns: none` the child starts fresh. The default `prompt_mode: extend` adds role instructions to the built-in prompt. Use `prompt_mode: full` to replace the built-in prose. Tandrio still supplies safety and interaction rules, Git guidance in repositories, tool guidance, enabled instruction files, applicable coordination details and any output schema. A child reports decisions to its parent.
