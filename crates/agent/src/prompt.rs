@@ -10,7 +10,8 @@ use crate::config::{InteractionMode, PromptAudience, PromptProfile, SystemPrompt
 use crate::roles::AgentCapabilities;
 
 const INSTRUCTION_FILES_HINT: &str =
-    "Do not search for instruction files or re-read inlined files for guidance.";
+    "Tandrio automatically lists nested instruction files it discovers. \
+    Do not search for instruction files or re-read inlined files for guidance.";
 
 /// Built-in system prompt body (`templates/prompt.md`).
 pub const BUILTIN_SYSTEM_PROMPT: &str = include_str!("../templates/prompt.md");
@@ -202,9 +203,6 @@ fn render_tools_section(
         ));
     }
 
-    if has_edit {
-        bullets.push("- `edit_file` accepts exact replacements without a prior read. Re-read if the file has changed since your last read or write.".to_string());
-    }
     if has_write && active_tools.contains("read_file") {
         bullets.push("- Before overwriting existing text with `write_file`, you need a visible `read_file` result, valid file attachment or confirmed `write_file`. A partial read counts. The normalized file hash must still match. Re-read after changes.".to_string());
     }
@@ -672,14 +670,14 @@ mod edit_prompt_tests {
     }
 
     #[test]
-    fn prompt_distinguishes_exact_edit_and_overwrite() {
-        for (names, edit, overwrite) in [
-            (vec!["read_file"], false, false),
-            (vec!["edit_file"], true, false),
-            (vec!["write_file", "edit_file"], true, false),
-            (vec!["read_file", "write_file"], false, true),
-            (vec!["read_file", "edit_file"], true, false),
-            (vec!["read_file", "edit_file", "write_file"], true, true),
+    fn prompt_limits_prior_read_guidance_to_overwrites() {
+        for (names, overwrite) in [
+            (vec!["read_file"], false),
+            (vec!["edit_file"], false),
+            (vec!["write_file", "edit_file"], false),
+            (vec!["read_file", "write_file"], true),
+            (vec!["read_file", "edit_file"], false),
+            (vec!["read_file", "edit_file", "write_file"], true),
         ] {
             let active = names.into_iter().map(String::from).collect();
             let deferred = BTreeSet::new();
@@ -690,7 +688,7 @@ mod edit_prompt_tests {
                 &deferred,
                 false,
             );
-            assert_eq!(section.contains("without a prior read"), edit, "{section}");
+            assert!(!section.contains("without a prior read"), "{section}");
             assert_eq!(
                 section.contains("Before overwriting"),
                 overwrite,

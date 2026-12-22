@@ -43,6 +43,18 @@ fn bridge_refusal(outcome: InvocationOutcome, message: impl AsRef<str>) -> Defer
     }
 }
 
+fn unregistered_target(snapshot: &ToolSnapshot, name: &str) -> DeferredCallRefusal {
+    let hint = if snapshot.is_bridge_available() {
+        "Run tool_search to find available deferred tools."
+    } else {
+        "No deferred-tool discovery is available in this session."
+    };
+    bridge_refusal(
+        InvocationOutcome::Failed,
+        format!("Deferred tool \"{name}\" is not registered in this session. {hint}"),
+    )
+}
+
 pub fn describe_bridged_argument_error(target_name: &str, message: &str) -> String {
     let trimmed = message.trim_end_matches('.');
     format!(
@@ -118,13 +130,7 @@ pub fn resolve_deferred_tool_call(
                     ),
                 ));
             }
-            return Err(bridge_refusal(
-                InvocationOutcome::Failed,
-                format!(
-                    "Deferred tool \"{}\" is not registered in this session.",
-                    parsed.name
-                ),
-            ));
+            return Err(unregistered_target(snapshot, &parsed.name));
         }
     };
 
@@ -136,13 +142,7 @@ pub fn resolve_deferred_tool_call(
     }
 
     let Some(target) = snapshot.get(&target_name) else {
-        return Err(bridge_refusal(
-            InvocationOutcome::Failed,
-            format!(
-                "Deferred tool \"{}\" is not registered in this session.",
-                parsed.name
-            ),
-        ));
+        return Err(unregistered_target(snapshot, &parsed.name));
     };
 
     if !snapshot.is_deferred_and_hidden(&target_name) {
@@ -256,6 +256,36 @@ mod tests {
     use crate::bridge::ToolBridge;
     use crate::deferred::ReviewedDeclarations;
     use crate::ToolScope;
+
+    #[test]
+    fn unknown_target_suggests_search_only_when_available() {
+        let args = serde_json::json!({"name": "unknown_tool", "arguments": {}});
+        let reviewed = ReviewedDeclarations::default();
+        let without_search = ToolBridge::mvp()
+            .with_tool_scope(ToolScope::Exclude(BTreeSet::from(["tool_search".into()])));
+        for (bridge, hint) in [
+            (
+                ToolBridge::mvp(),
+                "Run tool_search to find available deferred tools.",
+            ),
+            (
+                without_search,
+                "No deferred-tool discovery is available in this session.",
+            ),
+        ] {
+            let err = resolve_deferred_tool_call(&bridge.snapshot(), &reviewed, &args)
+                .err()
+                .expect("unknown target must fail");
+            assert_eq!(err.outcome, InvocationOutcome::Failed);
+            assert_eq!(
+                err.message,
+                format!(
+                    "{DEFERRED_TOOL_CALL_REFUSAL_PREFIX}Deferred tool \"unknown_tool\" \
+                     is not registered in this session. {hint}"
+                )
+            );
+        }
+    }
 
     #[test]
     fn declared_but_disallowed_tool_call_returns_denied_and_missing_returns_failed() {

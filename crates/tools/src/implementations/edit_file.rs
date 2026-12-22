@@ -114,7 +114,7 @@ impl Tool for EditFileTool {
         "Edit a file by exact string matching and replacement.\n\
          Omit the LINE_NUMBER| prefix from read_file. \
          Match once by including enough context or use replace_all for every match. Zero matches fail. \
-         No prior read is required. Re-read with read_file if the file changed since your last read or write. \
+         Re-read with read_file if the file changed since your last read or write. \
          Use write_file for whole-file replacement."
     }
 

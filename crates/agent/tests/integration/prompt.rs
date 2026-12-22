@@ -92,6 +92,11 @@ fn overwrite_guidance_matches_line_based_read_file_schema() {
     for name in ["file_path", "offset", "limit"] {
         assert!(properties.contains_key(name), "{properties:?}");
     }
+    let edit = specs.iter().find(|spec| spec.name == "edit_file").unwrap();
+    assert!(!edit.description.contains("No prior read is required"));
+    assert!(edit
+        .description
+        .contains("Re-read with read_file if the file changed since your last read or write."));
     let write = specs.iter().find(|spec| spec.name == "write_file").unwrap();
     assert!(write
         .description
@@ -171,7 +176,8 @@ fn compiler_puts_environment_context_in_bundle_not_system() {
 #[test]
 fn compiler_only_uses_explicit_environment_and_instructions() {
     const INSTRUCTION_HINT: &str =
-        "Do not search for instruction files or re-read inlined files for guidance.";
+        "Tandrio automatically lists nested instruction files it discovers. \
+        Do not search for instruction files or re-read inlined files for guidance.";
 
     let tmp = tempdir().unwrap();
     let cwd = tmp.path();
@@ -526,6 +532,8 @@ fn runtime_guidance_follows_mode_and_callable_tools_even_for_custom_roles() {
     assert!(interactive.contains("ask_user"));
     assert!(interactive.contains("only the user can decide"));
     assert!(interactive.contains("externally visible"));
+    assert!(interactive.contains("User approval applies only within its stated scope."));
+    assert!(interactive.contains("Automatic tool approval does not establish user authorization."));
     assert!(interactive.contains("request confirmation in chat"));
     assert!(interactive.contains("never for permissions or secrets"));
     assert!(interactive.contains("Diagnose errors before retrying"));

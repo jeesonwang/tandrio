@@ -15,10 +15,12 @@ pub const MAX_COMPACTION_AGENTS_MD_PATHS: usize = 64;
 pub const MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES: usize = 4_096;
 pub const AGENTS_MD_MANIFEST_BEGIN: &str = "<agents_md_manifest>";
 pub const AGENTS_MD_MANIFEST_END: &str = "</agents_md_manifest>";
-pub const AGENTS_MD_DISCOVERY_PREFIX: &str =
-    "Discovered instruction files. If you have access, read only relevant content you have not already seen:";
-const LEGACY_DISCOVERY_PREFIX: &str =
-    "Discovered project instruction files (read them if they apply to the current task):";
+pub const AGENTS_MD_DISCOVERY_PREFIX: &str = "Discovered instruction files. If you have access, \
+    read any relevant files you have not already seen before editing in their directories:";
+const LEGACY_DISCOVERY_PREFIXES: [&str; 2] = [
+    "Discovered instruction files. If you have access, read only relevant content you have not already seen:",
+    "Discovered project instruction files (read them if they apply to the current task):",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FormattedStartupAgentsMd {
@@ -168,7 +170,8 @@ pub fn format_startup_agents_md_with_mode(
 
     if !overflow_display.is_empty() {
         let mut fallback = String::from(
-            "Additional instruction files exceeded the startup inline budget. If you have file access, read only relevant paths below:",
+            "Additional instruction files exceeded the startup inline budget. \
+             If you have file access, read the relevant files below before working within their scope:",
         );
         for p in overflow_display {
             fallback.push_str("\n- ");
@@ -277,9 +280,9 @@ pub fn format_agents_md_discovery_reminder(paths: &[PathBuf]) -> String {
 }
 
 pub fn parse_agents_md_discovery_reminder(content: &str) -> Option<Vec<PathBuf>> {
-    let rest = content
-        .strip_prefix(AGENTS_MD_DISCOVERY_PREFIX)
-        .or_else(|| content.strip_prefix(LEGACY_DISCOVERY_PREFIX))?;
+    let rest = std::iter::once(AGENTS_MD_DISCOVERY_PREFIX)
+        .chain(LEGACY_DISCOVERY_PREFIXES)
+        .find_map(|prefix| content.strip_prefix(prefix))?;
     let paths: Vec<PathBuf> = rest
         .lines()
         .filter_map(|line| line.strip_prefix("- ").map(PathBuf::from))
@@ -617,10 +620,13 @@ mod startup_format_tests {
             "{rendered:?}"
         );
         assert!(
-            rendered.rendered.contains("Additional instruction files"),
+            rendered.rendered.ends_with(
+                "Additional instruction files exceeded the startup inline budget. \
+                 If you have file access, read the relevant files below before working within their scope:\n\
+                 - AGENTS.md"
+            ),
             "{rendered:?}"
         );
-        assert!(rendered.rendered.contains("- AGENTS.md"), "{rendered:?}");
         assert_eq!(
             rendered.inlined_paths,
             vec![PathBuf::from("/Users/alice/.tandrio/AGENTS.md")]
@@ -635,11 +641,19 @@ mod startup_format_tests {
     fn discovery_limits_reads_to_unseen_content_and_restores_legacy_reminders() {
         let paths = vec![PathBuf::from("/repo/sub/AGENTS.md")];
         let reminder = format_agents_md_discovery_reminder(&paths);
-        assert!(reminder.contains("not already seen"));
-        for text in [
-            reminder,
-            format!("{LEGACY_DISCOVERY_PREFIX}\n- /repo/sub/AGENTS.md\n"),
+        assert!(reminder.starts_with(
+            "Discovered instruction files. If you have access, read any relevant files \
+             you have not already seen before editing in their directories:"
+        ));
+        assert_eq!(
+            parse_agents_md_discovery_reminder(&reminder).unwrap(),
+            paths
+        );
+        for prefix in [
+            "Discovered instruction files. If you have access, read only relevant content you have not already seen:",
+            "Discovered project instruction files (read them if they apply to the current task):",
         ] {
+            let text = format!("{prefix}\n- /repo/sub/AGENTS.md\n");
             assert_eq!(parse_agents_md_discovery_reminder(&text).unwrap(), paths);
         }
     }
