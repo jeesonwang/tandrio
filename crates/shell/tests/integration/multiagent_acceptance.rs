@@ -7402,7 +7402,7 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
     assert_eq!(root_wire["tools"], child_wire["tools"]);
     assert_eq!(root_wire["input"][0], child_wire["input"][0]);
     assert!(root_wire["instructions"].as_str().unwrap().contains(
-        "use the most recent runtime-provided `<fork_context>` reminder for your identity, role, and task"
+        "follow the latest host `<fork_context>` for your identity, role, task and restrictions"
     ));
     let child_boundary = child_wire["input"]
         .as_array()

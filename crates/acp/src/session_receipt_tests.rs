@@ -1900,6 +1900,9 @@ async fn root_fallback_dropped_pending_append_resumes_original_request() {
         queue_notice_fallback(&cell.inner, &SessionEvent::ImagesOmitted).unwrap();
     }
     let mut tickets = Vec::new();
+    let path = cell.handle().session_path();
+    // Hold the first reply so a fast writer cannot start the second append in the same poll.
+    let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::NativeAppendResult);
     {
         let mut operation = Box::pin(commit_pending_fallbacks(&cell.inner, &mut tickets));
         assert!(
@@ -1907,9 +1910,8 @@ async fn root_fallback_dropped_pending_append_resumes_original_request() {
             "real native history request awaits its actor"
         );
     }
-    // This actor barrier establishes the original Push has actually committed.
-    cell.handle().history_epoch().await.unwrap();
-    let path = cell.handle().session_path();
+    gate.wait_entered().await;
+    gate.release();
     assert_eq!(fallback_history_count(&path), 1);
     assert_eq!(
         cell.inner.pending_fallback.lock().unwrap().len(),

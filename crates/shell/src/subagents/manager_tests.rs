@@ -12893,7 +12893,7 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
             other => panic!("missing system: {other:?}"),
         };
         assert!(
-            sys.contains("Never ask the user questions directly"),
+            sys.contains("Never ask the user directly."),
             "subagent prompt must forbid asking user: {sys}"
         );
     }
