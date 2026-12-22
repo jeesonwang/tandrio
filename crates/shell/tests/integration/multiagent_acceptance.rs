@@ -6853,6 +6853,69 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_reminds_parent_of_active_children_only() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let spawn = |name: &str| {
+        calls_response(vec![tool_call(
+            name,
+            "spawn_agent",
+            json!({"task_name": name, "message": "inspect files", "fork_turns": "none"}),
+        )])
+    };
+    let f = HostFixture::new(
+        vec![
+            spawn("finished"),
+            completed("first"),
+            spawn("active"),
+            completed("last"),
+            compact_summary("parent summary"),
+        ],
+        vec![(
+            "default",
+            vec![
+                vec![completed("done")],
+                vec![gated_text(started.clone(), release.clone(), "later")],
+            ],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    let control = f.control();
+    for name in ["finished", "active"] {
+        assert!(matches!(
+            prompt_outcome(&f.root_handle, name, name).await,
+            TurnOutcome::Completed { .. }
+        ));
+        if name == "finished" {
+            wait_for_status(control.as_ref(), "/root/finished", AgentStatus::Completed).await;
+        }
+    }
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    f.root_handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    let compacted = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+    release.notify_one();
+    assert_eq!(compacted, Ok(true));
+    let items = f.root_handle.items().await.unwrap();
+    assert!(
+        items.iter().any(|item| matches!(item,
+            ConversationItem::SystemReminder(r)
+                if r.content.contains("Active child agents at compaction")
+                && r.content.contains("/root/active") && !r.content.contains("/root/finished")
+        )),
+        "{items:?}"
+    );
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_point() {
     // 1. BackgroundWake on /root spawns /root/bgchild -> succeeds and taints anchored rewind point 1.
     let f = HostFixture::new(

@@ -147,24 +147,28 @@ fn delegation_defaults_preserve_user_and_tool_precedence() {
     let policy = tools::SpawnAgentTool::DELEGATION_POLICY;
     for rule in [
         "Never delegate or wait against an explicit prohibition",
-        "honor explicit user requests to delegate or wait",
+        "Honor explicit user requests to delegate or wait",
         "search locally first",
-        "Skip unavailable tools",
-        "For deferred tools use tool_search then tool_call",
+        "up to 3 queries",
+        "under about 30 lines",
+        "Keep blocking work local",
+        "in parallel in the same turn",
+        "disjoint write scopes",
+        "Do not serialize them or idle",
+        "meaningful non-overlapping work",
+        "Do not peek at their intermediate work, predict their results, or relaunch the same task",
+        "Check status or redirect as needed",
+        "Wait only when your next step is blocked on a result or the user asks you to wait",
+        "most specific listed role",
+        "omit `agent_type` to use the default role",
+        "Reuse the same agent",
+        "self-contained task",
+        "Verify and integrate results",
     ] {
         assert!(policy.contains(rule), "{rule}");
     }
-    assert!(policy.starts_with(concat!(
-        "Delegation policy:\n",
-        "- Do the work yourself by default. Spawn a subagent only for a concrete, bounded task that can run in parallel without blocking your immediate next step, or when the user explicitly asks for subagents or parallel agent work.\n",
-        "- Do not spawn a subagent to read a specific file, search for a specific definition or symbol, or inspect a small number of files. Use read_file, list_dir, and grep directly; they are faster.\n",
-        "- Before spawning, decide what you will do locally right now. Never delegate the task your next step depends on and then wait for it.\n",
-        "- Do not duplicate work between yourself and a subagent.\n",
-    )));
-    assert!(policy.contains("Reuse the same agent"));
-    assert!(policy.contains("self-contained task"));
-    assert!(policy.contains("Verify and integrate results"));
-    assert!(tools::SpawnAgentTool::DESCRIPTION.contains(policy));
+    assert!(!policy.contains("tool_search"));
+    assert!(!tools::SpawnAgentTool::DESCRIPTION.contains(policy));
 }
 
 #[test]
@@ -494,7 +498,8 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
     let spawn_spec = defs.iter().find(|s| s.name == "spawn_agent").unwrap();
     assert!(!properties(&spawn_spec.parameters).contains_key("description"));
     assert!(!properties(&spawn_spec.parameters).contains_key("model"));
-    assert!(spawn_spec.description.contains("no parent history"));
+    let fork = &properties(&spawn_spec.parameters)["fork_turns"]["description"];
+    assert!(fork.as_str().unwrap().contains("no parent history"));
     let mut graded = spawn_spec.parameters.clone();
     tools::SpawnAgentTool::set_model_grades(&mut graded, true);
     let schema = graded.to_string();

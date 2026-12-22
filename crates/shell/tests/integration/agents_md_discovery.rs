@@ -321,6 +321,64 @@ async fn first_access_outside_cwd_chain_reminds_agents_md_path_only() {
 }
 
 #[tokio::test]
+async fn inlined_guidance_does_not_replace_read_evidence_for_an_authorized_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("AGENTS.md");
+    write(&path, "Original rule");
+    let overwrite = |id| {
+        tool_call(
+            id,
+            "write_file",
+            r#"{"file_path":"AGENTS.md","content":"New rule"}"#,
+        )
+    };
+    let (sampler, probe) = scripted_handle(vec![
+        completed_with_calls("", vec![overwrite("before")]),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "read",
+                "read_file",
+                r#"{"file_path":"AGENTS.md"}"#,
+            )],
+        ),
+        completed_with_calls("", vec![overwrite("after")]),
+        completed_text("done"),
+    ]);
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: dir.path().join("sessions"),
+        })
+        .with_skill_roots(None, None, None)
+        .with_subagents(false)
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    let outcome = prompt_and_wait(&handle, "Replace AGENTS.md with New rule").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let requests = probe.captured_requests();
+    assert!(
+        matches!(requests[0].items.first(), Some(ConversationItem::System(s))
+        if s.content.contains("Original rule") && s.content.contains("for guidance") && s.content.contains("Before overwriting"))
+    );
+    assert!(requests[1]
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(r)
+        if r.ok == Some(false) && r.content.contains("before overwriting"))));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "New rule");
+    handle.shutdown().await.unwrap();
+    handle.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
 async fn no_git_does_not_discover_runtime_agents_md() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();

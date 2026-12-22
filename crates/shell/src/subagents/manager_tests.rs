@@ -6097,9 +6097,10 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
             Some(ConversationItem::System(s)) => s.content.as_str(),
             other => panic!("{label} missing system item: {other:?}"),
         };
-        assert!(
+        assert_eq!(
             sys.contains("# Agent Capabilities"),
-            "{label} system prompt missing capabilities"
+            tool_names.contains(&"spawn_agent"),
+            "{label} delegation guidance must match the child tool scope"
         );
         assert!(
             !sys.contains("<skill_catalog>\n") && !sys.contains("</skill_catalog>"),

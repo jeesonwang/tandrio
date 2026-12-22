@@ -115,7 +115,11 @@ impl<'a> PromptCompiler<'a> {
                 agents,
                 self.environment.is_git_repo,
             )
-        } else if let Some(surface) = &self.tool_surface {
+        } else if let Some(mut surface) = self.tool_surface {
+            // A restricted role can hide tools without exposing the deferred-tool bridge.
+            surface
+                .hidden_deferred_names
+                .retain(|name| surface.callable_names.contains(name));
             let can_background_bash =
                 surface.can_background_bash && surface.callable_names.contains("bash");
             render_system_prompt_with_tools_and_agents_and_git(

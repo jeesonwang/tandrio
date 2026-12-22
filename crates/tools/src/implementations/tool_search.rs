@@ -83,10 +83,7 @@ impl Tool for ToolSearchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Fetch parameter schemas for deferred tools listed in `<deferred_tools>`.\n\n\
-         Returns matched declarations in `<functions>`. Hidden deferred tools remain undeclared after search: \
-         invoke them via `tool_call` with exact name and schema-matching arguments. If a matched tool is already \
-         declared, call it directly (`tool_call` accepts hidden deferred tools only).\n\n\
+        "Fetch tool schemas in `<functions>`. Keywords search deferred tools only. Exact names also match active tools, which you call directly.\n\n\
          Query forms:\n\
          - \"select:ToolA,ToolB\" — exact names (MCP: `<server>__<tool>` or `mcp__<server>__<tool>`)\n\
          - \"keyword phrase\" — up to max_results best matches\n\
@@ -233,6 +230,13 @@ pub fn execute_tool_search(
     }
 
     let hidden = snapshot.hidden_deferred_names();
+    if hidden.is_empty() {
+        return ToolRunResult::new(
+            true,
+            "No deferred tools are available. Use the declared tools directly.",
+            "No deferred tools",
+        );
+    }
     let mut scored: Vec<(String, u32)> = Vec::new();
     for (name, registered) in snapshot.scope_allowed_tools() {
         if !hidden.contains(name) {
@@ -549,9 +553,9 @@ mod tests {
         let desc = tool.description();
         assert!(desc.len() < 650, "desc len = {}: {desc}", desc.len());
         assert!(!desc.contains("prompt-cache"), "{desc}");
-        assert!(desc.contains("<deferred_tools>"), "{desc}");
+        assert!(!desc.contains("<deferred_tools>"), "{desc}");
         assert!(desc.contains("<functions>"), "{desc}");
-        assert!(desc.contains("tool_call"), "{desc}");
+        assert!(!desc.contains("tool_call"), "{desc}");
         assert!(desc.contains("select:"), "{desc}");
     }
 }

@@ -53,6 +53,34 @@ fn catalog_at(cwd: &Path) -> SkillCatalog {
     .unwrap()
 }
 
+#[test]
+fn skill_catalog_requires_a_reachable_loader() {
+    let dir = tempfile::tempdir().unwrap();
+    write_skill(dir.path(), "audit", "Audit current diff", "workflow");
+    let catalog = Arc::new(catalog_at(dir.path()));
+    let mut bridge = ToolBridge::mvp()
+        .with_tools_config(tools::ToolsConfig::default().with_eager(["read_file"]));
+    let context = |bridge: &ToolBridge| {
+        shell::build_turn_extension_context(&catalog, true, &bridge.snapshot())
+    };
+    assert!(!context(&bridge).contains("<skill_catalog>"));
+    bridge.register_skill_loader(catalog.clone());
+    assert!(bridge.snapshot().is_deferred_and_hidden("load_skill"));
+    let rendered = context(&bridge);
+    let (skills, deferred) = rendered.split_once("<deferred_tools>").unwrap();
+    assert!(skills.contains("<skill_catalog>"));
+    assert!(skills.contains("Use `load_skill`"));
+    assert!(deferred.contains(
+        "Load a requested or clearly applicable skill by exact catalog name before starting its workflow."
+    ));
+    let restricted = bridge.with_tool_scope(tools::ToolScope::AllowSet(
+        ["read_file".into(), "load_skill".into()].into(),
+    ));
+    assert!(restricted.snapshot().is_deferred_and_hidden("load_skill"));
+    assert!(!restricted.snapshot().is_bridge_available());
+    assert!(context(&restricted).is_empty());
+}
+
 fn chmod_file(path: &Path, mode: u32) {
     let mut perms = fs::metadata(path).unwrap().permissions();
     perms.set_mode(mode);

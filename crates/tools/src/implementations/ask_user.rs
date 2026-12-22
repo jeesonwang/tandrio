@@ -37,7 +37,7 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &'static str {
-        "Ask only when only the user can decide and the answer changes the approach. \
+        "Ask about a consequential choice only the user can decide. \
          Do not ask what you can check in files or reasonably assume. \
          Provide 1-4 questions (question <= 500 chars, header <= 32 chars) with 2-4 concise options each; \
          put any recommended option first with '(Recommended)', and the UI automatically adds a free-text Other option. \

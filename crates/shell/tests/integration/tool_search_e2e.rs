@@ -1083,7 +1083,7 @@ async fn deferred_spawn_keeps_policy_and_exposes_only_configured_grades() {
     assert!(deferred.contains("- \"list_dir\":"));
     let result = &tool_result_for(&reqs[1].items, "search-spawn").content;
     assert!(
-        result.contains("Do the work yourself by default."),
+        !result.contains("Do the work yourself by default."),
         "{result}"
     );
     assert!(!result.contains("gpt-5"), "{result}");
@@ -1097,10 +1097,12 @@ async fn deferred_spawn_keeps_policy_and_exposes_only_configured_grades() {
             .0,
     )
     .unwrap();
-    assert!(declaration["description"]
-        .as_str()
-        .unwrap()
-        .contains(policy));
+    assert_eq!(
+        declaration["description"],
+        tools::SpawnAgentTool::DESCRIPTION
+    );
+    assert_eq!(sys.matches(policy).count(), 1);
+    assert_eq!(sys.matches("select:<name>").count(), 1);
     assert_eq!(
         declaration["parameters"]["properties"]["model"]["enum"],
         json!(["small", "default"])

@@ -6,7 +6,7 @@ use tempfile::tempdir;
 
 use agent::{
     render_skill_catalog, render_system_prompt, PromptCompiler, PromptEnvironment, PromptProfile,
-    SKILL_CATALOG_BEGIN, SKILL_CATALOG_DISABLED, SKILL_CATALOG_END,
+    SKILL_CATALOG_BEGIN, SKILL_CATALOG_END,
 };
 use skills::{discover, DiscoveryRoots, SkillError, SkillsConfig, MAX_SKILL_DESCRIPTION_CHARS};
 
@@ -80,6 +80,11 @@ fn builder_system_prompt_does_not_embed_skill_catalog() {
 }
 
 #[test]
+fn empty_skill_catalog_omits_the_invocation_hint() {
+    assert!(render_skill_catalog(&skills::SkillCatalog::default()).is_empty());
+}
+
+#[test]
 fn render_skill_catalog_lists_model_skills_without_bodies() {
     let tmp = tempdir().unwrap();
     write_skill(
@@ -122,17 +127,13 @@ fn render_skill_catalog_lists_model_skills_without_bodies() {
     assert!(!listing.contains("silent"));
     assert!(!listing.contains("Disabled skill."));
 
-    let rendered = render_skill_catalog(&catalog);
-    assert!(rendered.contains(SKILL_CATALOG_BEGIN));
-    assert!(rendered.contains(SKILL_CATALOG_END));
-    assert!(rendered.contains("load_skill"));
-    assert!(rendered.contains("review"));
-    assert!(rendered.contains("Review the current diff."));
-    assert!(!rendered.contains("SECRET_BODY"));
-    let begin = rendered.find(SKILL_CATALOG_BEGIN).unwrap();
-    let instructions = &rendered[..begin];
-    assert!(instructions.contains("load_skill"));
-    assert!(!instructions.contains("review"));
+    assert_eq!(
+        render_skill_catalog(&catalog),
+        format!(
+            "Use `load_skill` to invoke a skill by its exact name below.\n\n\
+             {SKILL_CATALOG_BEGIN}\n{listing}{SKILL_CATALOG_END}"
+        )
+    );
 }
 
 #[test]
@@ -173,12 +174,8 @@ fn oversized_model_listing_disables_catalog_and_reports() {
     }
     let rendered = render_skill_catalog(&catalog);
     assert!(
-        rendered.contains(SKILL_CATALOG_DISABLED),
-        "limit must report disable, got {rendered}"
-    );
-    assert!(
-        !rendered.contains(SKILL_CATALOG_BEGIN),
-        "limit must not publish a partial listing: {rendered}"
+        rendered.is_empty(),
+        "disabled catalog must not suggest tools or slash commands: {rendered}"
     );
     assert!(
         !catalog.expose_load_skill(),

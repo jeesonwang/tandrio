@@ -16,7 +16,7 @@ pub const INTERJECTION_NOTE: &str = "The user sent a message while you were work
 pub const SUBAGENT_FOLLOWUP_NOTE: &str =
     "The parent agent sent a follow-up while you were working:";
 pub const UNFINISHED_TASKS_REMINDER: &str =
-    "Make sure to complete any unfinished tasks from previous turns.";
+    "Continue unfinished work only if it is still requested. Follow the latest change of scope or cancellation.";
 
 pub fn interjection_reminder() -> String {
     steer_reminder(INTERJECTION_NOTE)

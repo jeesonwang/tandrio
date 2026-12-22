@@ -13,8 +13,8 @@ pub use prompt::{
     render_environment_context, render_fork_boundary_message,
     render_fork_boundary_message_with_restrictions, render_skill_catalog, render_system_prompt,
     render_system_prompt_with_capabilities_and_agents_and_git, BUILTIN_SYSTEM_PROMPT,
-    MAX_AVAILABLE_ROLES_PROMPT_BYTES, SKILL_CATALOG_BEGIN, SKILL_CATALOG_DISABLED,
-    SKILL_CATALOG_END, SUBAGENT_SYSTEM_PROMPT,
+    MAX_AVAILABLE_ROLES_PROMPT_BYTES, SKILL_CATALOG_BEGIN, SKILL_CATALOG_END,
+    SUBAGENT_SYSTEM_PROMPT,
 };
 pub use roles::{
     sanitize_role_description, schema_decimal, validate_role_model, validate_role_name,

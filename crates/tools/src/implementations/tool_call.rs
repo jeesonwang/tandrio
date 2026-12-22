@@ -118,15 +118,10 @@ pub fn resolve_deferred_tool_call(
                     ),
                 ));
             }
-            let remedy = if snapshot.contains("tool_search") {
-                " Run tool_search again to inspect the available tools."
-            } else {
-                " No deferred-tool discovery is available in this session."
-            };
             return Err(bridge_refusal(
                 InvocationOutcome::Failed,
                 format!(
-                    "Deferred tool \"{}\" is not registered in this session.{remedy}",
+                    "Deferred tool \"{}\" is not registered in this session.",
                     parsed.name
                 ),
             ));
@@ -141,15 +136,10 @@ pub fn resolve_deferred_tool_call(
     }
 
     let Some(target) = snapshot.get(&target_name) else {
-        let remedy = if snapshot.contains("tool_search") {
-            " Run tool_search again to inspect the available tools."
-        } else {
-            " No deferred-tool discovery is available in this session."
-        };
         return Err(bridge_refusal(
             InvocationOutcome::Failed,
             format!(
-                "Deferred tool \"{}\" is not registered in this session.{remedy}",
+                "Deferred tool \"{}\" is not registered in this session.",
                 parsed.name
             ),
         ));
@@ -210,7 +200,7 @@ impl Tool for ToolCallTool {
     }
 
     fn description(&self) -> &'static str {
-        "Invokes a deferred tool after its schema has been reviewed with tool_search. \
+        "Invoke a deferred tool with a reviewed schema. \
          Pass the exact deferred tool name and arguments matching the reviewed schema. \
          Permissions and approvals apply to the underlying tool."
     }

@@ -2087,7 +2087,7 @@ fn format_content_notices(
     }
     if lines_truncated {
         notices.push(format!(
-            "Some lines exceeded {MAX_CHARS_PER_LINE} chars and were truncated; use read_file to inspect full lines"
+            "Some lines exceeded {MAX_CHARS_PER_LINE} chars and were truncated. Inspect the source if file access is available"
         ));
     }
     if notices.is_empty() {
@@ -2888,7 +2888,7 @@ mod tests {
         assert!(!long_cap_trunc);
         assert!(
             long_out.contains(
-                "[Some lines exceeded 1000 chars and were truncated; use read_file to inspect full lines.]"
+                "[Some lines exceeded 1000 chars and were truncated. Inspect the source if file access is available.]"
             ),
             "{long_out}"
         );

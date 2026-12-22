@@ -3446,7 +3446,7 @@ mod tests {
         );
         assert!(!built.bridge.can_background_bash());
         let sys = &built.bundle.system_prompt;
-        assert!(sys.contains("# Agent Capabilities"));
+        assert!(!sys.contains("# Agent Capabilities"));
         assert!(sys.contains("foreground only"));
         assert!(!sys.contains("write_file"));
         assert!(!sys.contains("get_task_output"));

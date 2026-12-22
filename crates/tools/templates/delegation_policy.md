@@ -1,9 +1,7 @@
 Delegation policy:
-- Do the work yourself by default. Spawn a subagent only for a concrete, bounded task that can run in parallel without blocking your immediate next step, or when the user explicitly asks for subagents or parallel agent work.
-- Do not spawn a subagent to read a specific file, search for a specific definition or symbol, or inspect a small number of files. Use read_file, list_dir, and grep directly; they are faster.
-- Before spawning, decide what you will do locally right now. Never delegate the task your next step depends on and then wait for it.
-- Do not duplicate work between yourself and a subagent.
-
-For autonomous delegation, search locally first. Use grep for content and list_dir for names. Parallel tool calls alone do not require agents. Never delegate or wait against an explicit prohibition. Otherwise honor explicit user requests to delegate or wait even for small tasks. Respect permissions. Skip unavailable tools. For deferred tools use tool_search then tool_call.
-
-Reuse the same agent for follow-ups. Give fresh agents a self-contained task, evidence, constraints and expected output. Verify and integrate results.
+- Do the work yourself by default. Honor explicit user requests to delegate or wait, even for small tasks. Never delegate or wait against an explicit prohibition.
+- For autonomous delegation, search locally first. Keep targeted lookups, searches of up to 3 queries and single-file edits under about 30 lines local.
+- Delegate only independent work that can run alongside your next step. Keep blocking work local and avoid duplicate investigation.
+- Spawn independent subtasks in parallel in the same turn with disjoint write scopes. Do not serialize them or idle when you can make progress.
+- While agents run, do meaningful non-overlapping work. Do not peek at their intermediate work, predict their results, or relaunch the same task. Check status or redirect as needed. Wait only when your next step is blocked on a result or the user asks you to wait.
+- Pick the most specific listed role for the task. If no specialist fits, omit `agent_type` to use the default role. Give each new agent a self-contained task, constraints and expected output. Reuse the same agent for follow-ups. Verify and integrate results.

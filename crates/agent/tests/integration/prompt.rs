@@ -134,8 +134,11 @@ fn ordinary_tool_guidance_limits_questions_reloads_and_task_lists() {
     assert!(ask.contains("do not retry ask_user"));
     assert!(ask.contains("other secrets"));
     let skill = description("load_skill");
+    assert!(skill.contains("requested or clearly applicable skill"));
     assert!(skill.contains("exact catalog name"));
     assert!(skill.contains("same arguments"));
+    assert!(skill.contains("base_directory"));
+    assert!(skill.contains("before starting"));
     assert!(skill.contains("grant extra tool permissions"));
     assert!(description("todo_write").contains("routine lookups"));
 }
@@ -168,7 +171,7 @@ fn compiler_puts_environment_context_in_bundle_not_system() {
 #[test]
 fn compiler_only_uses_explicit_environment_and_instructions() {
     const INSTRUCTION_HINT: &str =
-        "Do not search for instruction files or re-read those inlined above.";
+        "Do not search for instruction files or re-read inlined files for guidance.";
 
     let tmp = tempdir().unwrap();
     let cwd = tmp.path();
@@ -240,6 +243,34 @@ fn compiler_honors_an_empty_tool_surface() {
     .with_tool_surface(PromptToolSurface::default())
     .compile();
     assert!(!bundle.system_prompt.contains("read_file"));
+}
+
+#[test]
+fn compiler_omits_hidden_questions_when_the_role_cannot_use_the_bridge() {
+    let bridge = ToolBridge::mvp()
+        .with_tools_config(tools::ToolsConfig::default().with_eager(["read_file"]))
+        .with_tool_scope(tools::ToolScope::AllowSet(
+            ["read_file".into(), "ask_user".into()].into(),
+        ));
+    let surface = prompt_tool_surface(&bridge);
+    assert!(surface.hidden_deferred_names.contains("ask_user"));
+    assert!(!surface.callable_names.contains("ask_user"));
+    let prompt = PromptCompiler::new(
+        &PromptProfile::default(),
+        PromptEnvironment {
+            cwd: Path::new("/workspace"),
+            date: NaiveDate::from_ymd_opt(2026, 12, 9).unwrap(),
+            shell: &tools::BackendShell::Unknown,
+            os: "unknown",
+            git_branch: None,
+            is_git_repo: false,
+        },
+    )
+    .with_tool_surface(surface)
+    .compile()
+    .system_prompt;
+    assert!(!prompt.contains("ask_user"));
+    assert!(prompt.contains("Ask in chat."));
 }
 
 #[test]
@@ -463,6 +494,95 @@ fn builtin_prompt_stays_under_size_budget() {
 }
 
 #[test]
+fn runtime_guidance_follows_mode_and_callable_tools_even_for_custom_roles() {
+    use agent::{AgentCapabilities, InteractionMode};
+    let mut caps = AgentCapabilities {
+        self_path: "/root".into(),
+        registered_tools: [
+            "tool_search",
+            "tool_call",
+            "ask_user",
+            "read_file",
+            "write_file",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        deferred_tools: ["ask_user".to_string()].into(),
+        ..Default::default()
+    };
+    let render = |mode, caps: &AgentCapabilities| {
+        let profile = PromptProfile::default()
+            .with_base(SystemPromptBase::Custom("My own role".into()))
+            .with_interaction_mode(mode);
+        agent::render_system_prompt_with_capabilities_and_agents_and_git(
+            &profile,
+            Some(caps),
+            "",
+            true,
+        )
+    };
+    let interactive = render(InteractionMode::Interactive, &caps);
+    assert!(interactive.contains("ask_user"));
+    assert!(interactive.contains("only the user can decide"));
+    assert!(interactive.contains("externally visible"));
+    assert!(interactive.contains("request confirmation in chat"));
+    assert!(interactive.contains("never for permissions or secrets"));
+    assert!(interactive.contains("Diagnose errors before retrying"));
+    assert!(interactive.contains("Batch independent reads"));
+    assert!(interactive.contains("briefly report meaningful progress"));
+    assert!(interactive.contains("Before overwriting"));
+    assert!(interactive.contains("Never revert"));
+    assert!(!interactive.contains("# Agent Capabilities"));
+    let headless = render(InteractionMode::Headless, &caps);
+    assert!(headless.contains("Never ask questions"));
+    assert!(!headless.contains("ask_user"));
+    assert!(!headless.contains("request confirmation in chat"));
+    assert!(!headless.contains("briefly report meaningful progress"));
+    caps.registered_tools.remove("ask_user");
+    assert!(!render(InteractionMode::Interactive, &caps).contains("ask_user"));
+    caps.self_path = "/root/check".into();
+    let child = render(InteractionMode::Interactive, &caps);
+    assert!(child.contains("parent agent"));
+    assert!(!child.contains("ask_user"));
+}
+
+#[test]
+fn deferred_coordination_is_discoverable_without_inventing_roles() {
+    let caps = agent::AgentCapabilities {
+        self_path: "/root".into(),
+        max_resident_subagents: 2,
+        registered_tools: [
+            "tool_search",
+            "tool_call",
+            "list_agents",
+            "interrupt_agent",
+            "spawn_agent",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        deferred_tools: ["list_agents", "interrupt_agent", "spawn_agent"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        ..Default::default()
+    };
+    let prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
+        &PromptProfile::default(),
+        Some(&caps),
+        "",
+        false,
+    );
+    assert!(prompt.contains("list_agents` (deferred)"));
+    assert!(prompt.contains("interrupt_agent` (deferred)"));
+    assert!(prompt.contains("path_prefix"));
+    assert!(!prompt.contains("Available roles:"));
+    assert!(!prompt.contains("`tool_search`"));
+    assert_eq!(prompt.matches("Delegation policy:").count(), 1);
+}
+
+#[test]
 fn prompt_shows_delegation_policy_and_roles_without_model_catalog() {
     use std::collections::BTreeSet;
 
@@ -513,7 +633,8 @@ fn prompt_shows_delegation_policy_and_roles_without_model_catalog() {
     assert!(!explorer_prompt.contains("write_file"));
     assert!(!explorer_prompt.contains("Use `bash`"));
     assert!(!explorer_prompt.contains("block_until_ms"));
-    assert!(explorer_prompt.contains("explorer"));
+    assert!(!explorer_prompt.contains("# Agent Capabilities"));
+    assert!(explorer_prompt.contains("Search only."));
     assert!(!explorer_prompt.contains("reviewer"));
     assert!(!explorer_prompt.contains("- Available roles:"));
     assert!(!explorer_prompt.contains("- Available models:"));
@@ -584,7 +705,10 @@ fn prompt_shows_delegation_policy_and_roles_without_model_catalog() {
         false,
     );
     assert!(root_prompt.contains("/root/"));
-    assert!(root_prompt.contains("6"));
+    assert_eq!(root_prompt.matches("6 resident subagents").count(), 1);
+    assert_eq!(root_prompt.matches("Your canonical path").count(), 1);
+    assert!(!root_prompt.contains("Max active subagents"));
+    assert!(!root_prompt.contains("Agent path:"));
     assert!(root_prompt.contains("steer"));
     assert!(root_prompt.contains("queue"));
     assert!(root_prompt.contains("note"));
@@ -989,7 +1113,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
 fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplicate() {
     use std::collections::BTreeSet;
 
-    // Only when BOTH `tool_search` and `tool_call` are registered should the two-stage guidance render.
+    // The live catalog owns the workflow, even when both bridge tools are registered.
     let with_bridge = agent::AgentCapabilities {
         self_path: "/root".to_string(),
         role_name: "default".to_string(),
@@ -1013,9 +1137,9 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
         "",
         false,
     );
-    assert!(prompt_with_bridge.contains("`tool_search`"));
-    assert!(prompt_with_bridge.contains("`tool_call`"));
-    assert!(prompt_with_bridge.contains("`select:<name>`"));
+    assert!(!prompt_with_bridge.contains("`tool_search`"));
+    assert!(!prompt_with_bridge.contains("`tool_call`"));
+    assert!(!prompt_with_bridge.contains("`select:<name>`"));
 
     // Active resident tool descriptions must live only in the provider tool schema table, never duplicated into the prompt.
     let mvp_bridge = ToolBridge::mvp();
@@ -1123,7 +1247,7 @@ fn prompt_compiler_without_capabilities_honors_explicit_tool_surface() {
     )
     .with_tool_surface(prompt_tool_surface(&bridge))
     .compile();
-    assert!(built.system_prompt.contains("`select:<name>`"));
+    assert!(!built.system_prompt.contains("`select:<name>`"));
     assert!(!built.system_prompt.contains("Use `bash`"));
     assert!(!built.system_prompt.contains("block_until_ms"));
 }
@@ -1321,11 +1445,9 @@ fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
     assert!(!built.system_prompt.contains("`edit_file`"));
     assert!(!built.system_prompt.contains("`write_file`"));
     assert!(!built.system_prompt.contains("- Registered tools:"));
-    // Section order preserves KV-cache prefix: base -> # Instruction files -> # Agent Capabilities -> # Multi-Agent Coordination
-    let pos_base = built.system_prompt.find("You are Tandrio").unwrap();
-    let pos_agents = built.system_prompt.find("# Instruction files").unwrap();
-    let pos_caps = built.system_prompt.find("# Agent Capabilities").unwrap();
-    assert!(pos_base < pos_agents && pos_agents < pos_caps);
+    assert!(built.system_prompt.starts_with("You are Tandrio"));
+    assert!(built.system_prompt.contains("# Instruction files"));
+    assert!(!built.system_prompt.contains("# Agent Capabilities"));
 }
 
 #[test]
@@ -2090,10 +2212,9 @@ fn prompt_v1_render_matrix() {
         "Custom(\"\") must start directly with Host Security Invariants:\n{empty_custom}"
     );
     let pos_sec_empty = empty_custom.find("## Host Security Invariants").unwrap();
-    let pos_caps_empty = empty_custom.find("# Agent Capabilities").unwrap();
+    assert!(!empty_custom.contains("# Agent Capabilities"));
     let pos_role_empty = empty_custom.find("## Role Instructions").unwrap();
-    assert!(pos_sec_empty < pos_caps_empty);
-    assert!(pos_caps_empty < pos_role_empty);
+    assert!(pos_sec_empty < pos_role_empty);
 
     let matching_custom =
         &custom_variant_outputs["18_builder_subagent_full_matching_role_instructions"];
@@ -2107,8 +2228,8 @@ fn prompt_v1_render_matrix() {
         "matching custom body must omit duplicate Role Instructions:\n{matching_custom}"
     );
     let pos_sec_match = matching_custom.find("## Host Security Invariants").unwrap();
-    let pos_caps_match = matching_custom.find("# Agent Capabilities").unwrap();
-    assert!(pos_sec_match < pos_caps_match);
+    assert!(!matching_custom.contains("# Agent Capabilities"));
+    assert!(pos_sec_match < matching_custom.find("## Tools").unwrap());
 
     let diff_custom =
         &custom_variant_outputs["19_builder_subagent_full_different_role_instructions"];
@@ -2117,10 +2238,9 @@ fn prompt_v1_render_matrix() {
         "non-matching custom body must precede Host Security Invariants:\n{diff_custom}"
     );
     let pos_sec_diff = diff_custom.find("## Host Security Invariants").unwrap();
-    let pos_caps_diff = diff_custom.find("# Agent Capabilities").unwrap();
+    assert!(!diff_custom.contains("# Agent Capabilities"));
     let pos_role_diff = diff_custom.find("## Role Instructions").unwrap();
-    assert!(pos_sec_diff < pos_caps_diff);
-    assert!(pos_caps_diff < pos_role_diff);
+    assert!(pos_sec_diff < pos_role_diff);
 
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -2195,14 +2315,12 @@ fn prompt_compiler_capabilities_only_matches_mvp_bridge() {
         .with_capabilities(caps.clone())
         .compile();
     assert!(
-        caps_only
-            .system_prompt
-            .contains("- Can delegate subagents: no"),
+        !caps_only.system_prompt.contains("# Agent Capabilities"),
         "the default MVP bridge lacks spawn_agent"
     );
     assert!(caps_only.system_prompt.contains("Explore with `read_file`"));
     assert!(caps_only.system_prompt.contains("`block_until_ms`"));
-    assert!(caps_only.system_prompt.contains("`select:<name>`"));
+    assert!(!caps_only.system_prompt.contains("`select:<name>`"));
     assert_eq!(caps_only.initial_agents_text.as_deref(), Some(""));
 
     assert!(bridge.initial_agents_md_paths().is_none());

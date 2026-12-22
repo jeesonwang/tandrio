@@ -66,7 +66,7 @@ pub struct BashArgs {
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id; check output later with get_task_output — use tool_search + tool_call if deferred). Do not append '&' to the command."
+        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
 }
@@ -593,7 +593,7 @@ fn foreground_footer_multiline(
             path.display()
         ),
         ForegroundLogOutcome::Unavailable(reason) => format!(
-            "[Showing lines {start_line}-{end_line} of {end_line} (output truncated at 16KB). Full output unavailable ({reason}); re-run with a narrower command or pipe through head/tail/grep.]"
+            "[Showing lines {start_line}-{end_line} of {end_line} (output truncated at 16KB). Full output unavailable ({reason}). Only rerun with narrower output if safe to repeat.]"
         ),
     }
 }
@@ -616,7 +616,7 @@ fn foreground_footer_single_line(
             path.display()
         ),
         ForegroundLogOutcome::Unavailable(reason) => format!(
-            "[Showing last {shown} of line {line_no} (line is {line_size}, output truncated at 16KB). Full output unavailable ({reason}); re-run with a narrower command or pipe through head/tail/grep.]"
+            "[Showing last {shown} of line {line_no} (line is {line_size}, output truncated at 16KB). Full output unavailable ({reason}). Only rerun with narrower output if safe to repeat.]"
         ),
     }
 }
@@ -2195,8 +2195,8 @@ impl Tool for BashTool {
                  - {runs_line} (use non-interactive flags like -y / --no-pager; never launch interactive TUIs or prompts such as `git rebase -i`).\n\
                  - Timeout: optional ms up to 300000. Foreground defaults to 120000ms; commands using block_until_ms default to 10 hours total when timeout is omitted (explicit positive timeout caps total runtime end-to-end).\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
-                 - Model-visible foreground output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (read with read_file using offset/limit).\n\
-                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. Check status/output with get_task_output (via tool_search + tool_call if deferred); if truncated, read the reported output_file with read_file.\n\
+                 - Model-visible foreground output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit).\n\
+                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. If available, check status with get_task_output and inspect the reported output_file with read_file.\n\
                  - Concurrency: AST-verified read-only commands without unsafe startup env overrides (such as BASH_ENV/ENV) may run concurrently without mutating persisted shell state; background tasks release the execution lock."
             )
             .into()
@@ -2208,7 +2208,7 @@ impl Tool for BashTool {
                  - {runs_line} (avoid interactive prompts).\n\
                  - Optional timeout in milliseconds (max 300000, default 120000ms).\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
-                 - Model-visible output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (read with read_file using offset/limit)."
+                 - Model-visible output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit)."
             )
             .into()
         }

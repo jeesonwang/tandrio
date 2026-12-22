@@ -870,7 +870,7 @@ async fn prompt_v1_request_surface() {
         let root_reqs = root_probe.captured_requests();
         assert!(!root_reqs.is_empty());
         // Count the rendered prompt and tool schemas together. The same policy
-        // appears in both, and an 8K session must be able to start without compacting.
+        // belongs only in the system prompt. An 8K session must start without compacting.
         let estimate = sampler::estimate_request_token_budget(&root_reqs[0]);
         let tokens = estimate
             .input_tokens()
@@ -882,13 +882,18 @@ async fn prompt_v1_request_surface() {
         let root_extract = extract_request_surface(&root_reqs[0]);
         assert_eq!(root_extract.user_tasks, vec!["root task interactive"]);
         let policy = tools::SpawnAgentTool::DELEGATION_POLICY.trim_end();
-        assert!(root_extract.system.contains(policy));
+        assert_eq!(root_extract.system.matches(policy).count(), 1);
         let spawn = root_reqs[0]
             .tools
             .iter()
             .find(|tool| tool.name == "spawn_agent")
             .unwrap();
-        assert!(spawn.description.contains(policy));
+        assert!(!spawn.description.contains(policy));
+        let fork = spawn.parameters["properties"]["fork_turns"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(fork.contains("self-contained task"));
+        assert!(fork.contains("needs the conversation history"));
         assert!(!root_extract.system.contains("a-model"));
         assert!(spawn.parameters["properties"].get("model").is_none());
         assert!(!root_extract.system.contains("- Available models:"));

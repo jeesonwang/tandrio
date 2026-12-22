@@ -113,7 +113,10 @@ pub fn build_turn_extension_context(
     load_skill_allowed: bool,
     tools: &ToolSnapshot,
 ) -> String {
-    let skills = if load_skill_allowed {
+    let skills = if load_skill_allowed
+        && tools.contains("load_skill")
+        && (tools.is_bridge_available() || !tools.is_deferred_and_hidden("load_skill"))
+    {
         skill_extension_context(catalog)
     } else {
         String::new()

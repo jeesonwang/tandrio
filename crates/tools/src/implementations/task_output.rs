@@ -158,18 +158,18 @@ fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot, max_bytes:
             "[truncated - partial log saved ({reason}); use read_file on output_file to inspect captured content]"
         ),
         (Some(crate::tasks::LogAvailability::Incomplete(reason)), false) => format!(
-            "[truncated - full output unavailable ({reason}); re-run with a narrower command or pipe through head/tail/grep]"
+            "[truncated - full output unavailable ({reason}). Only rerun with narrower output if safe to repeat]"
         ),
         (Some(crate::tasks::LogAvailability::Evicted), _) => {
-            "[truncated - full output unavailable (log evicted); re-run with a narrower command or pipe through head/tail/grep]"
+            "[truncated - full output unavailable (log evicted). Only rerun with narrower output if safe to repeat]"
                 .to_string()
         }
         (Some(crate::tasks::LogAvailability::Unavailable), _) | (None, false) => {
-            "[truncated - full output unavailable (no persistent log); re-run with a narrower command or pipe through head/tail/grep]"
+            "[truncated - full output unavailable (no persistent log). Only rerun with narrower output if safe to repeat]"
                 .to_string()
         }
         (Some(crate::tasks::LogAvailability::Available), false) => {
-            "[truncated - full output unavailable (log file missing); re-run with a narrower command or pipe through head/tail/grep]"
+            "[truncated - full output unavailable (log file missing). Only rerun with narrower output if safe to repeat]"
                 .to_string()
         }
     };
@@ -653,7 +653,7 @@ mod tests {
         assert!(
             mem_out
                 .prompt_text
-                .contains("[truncated - full output unavailable (no persistent log); re-run with a narrower command or pipe through head/tail/grep]"),
+                .contains("[truncated - full output unavailable (no persistent log). Only rerun with narrower output if safe to repeat]"),
             "{}",
             mem_out.prompt_text
         );
@@ -704,7 +704,7 @@ mod tests {
             .await;
         assert!(
             evicted.prompt_text.contains(
-                "[truncated - full output unavailable (log evicted); re-run with a narrower command or pipe through head/tail/grep]"
+                "[truncated - full output unavailable (log evicted). Only rerun with narrower output if safe to repeat]"
             ),
             "{}",
             evicted.prompt_text
@@ -739,7 +739,7 @@ mod tests {
             .await;
         assert!(
             missing_out.prompt_text.contains(
-                "[truncated - full output unavailable (log file missing); re-run with a narrower command or pipe through head/tail/grep]"
+                "[truncated - full output unavailable (log file missing). Only rerun with narrower output if safe to repeat]"
             ),
             "{}",
             missing_out.prompt_text

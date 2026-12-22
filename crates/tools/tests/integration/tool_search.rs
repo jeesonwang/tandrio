@@ -195,6 +195,35 @@ fn ctx_for(bridge: &ToolBridge) -> ToolContext {
         .with_tool_snapshot(bridge.snapshot())
 }
 
+#[tokio::test]
+async fn empty_deferred_catalog_keeps_explicit_selection_without_pointless_retries() {
+    let bridge = ToolBridge::mvp()
+        .with_tools_config(ToolsConfig::default().with_mode(ToolsLoadMode::Inline));
+    assert!(bridge
+        .snapshot()
+        .render_deferred_tools_reminder()
+        .is_empty());
+    let search = bridge
+        .call(
+            ctx_for(&bridge),
+            "tool_search",
+            json!({"query":"file"}),
+            "c1",
+        )
+        .await;
+    assert!(search.ok && search.prompt_text.contains("No deferred tools"));
+    assert!(!search.prompt_text.contains("broader"));
+    let select = bridge
+        .call(
+            ctx_for(&bridge),
+            "tool_search",
+            json!({"query":"select:read_file"}),
+            "c2",
+        )
+        .await;
+    assert!(select.ok && select.prompt_text.contains("read_file"));
+}
+
 #[test]
 fn single_source_of_truth_classification_on_mvp_and_agent_tools() {
     let mut bridge = ToolBridge::mvp();

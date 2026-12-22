@@ -83,8 +83,9 @@ impl Tool for LoadSkillTool {
     }
 
     fn description(&self) -> &'static str {
-        "Load a requested or clearly applicable skill by exact catalog name.\n\
-         Reuse instructions for the same arguments. \
+        "Load a requested or clearly applicable skill by exact catalog name before starting its workflow. \
+         Reuse instructions already in context for the same arguments. \
+         Follow the returned workflow within scope. Resolve relative resource paths against base_directory. \
          Loading does not execute scripts, change models or grant extra tool permissions."
     }
 

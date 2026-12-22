@@ -786,7 +786,7 @@ pub struct SpawnAgentArgs {
     pub agent_type: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Omit for role defaults. 'none' starts fresh. 'all' shares history and forbids model."
+        description = "Omit for role defaults. Choose 'none' (no parent history) for a self-contained task or a different model. Choose 'all' when the child needs the conversation history. It inherits the model and forbids a model argument."
     )]
     pub fork_turns: Option<String>,
     #[serde(default)]
@@ -877,18 +877,14 @@ pub struct WaitAgentTool {
 }
 
 impl SpawnAgentTool {
-    /// Guidance shared by the system prompt and the tool declaration.
+    /// Rendered once in the system prompt whenever spawning is available.
     pub const DELEGATION_POLICY: &str = include_str!("../templates/delegation_policy.md");
 
     /// Guidance shared by current and inherited declarations.
-    pub const DESCRIPTION: &str = concat!(
-        "Spawn a child and return its path on acceptance.\n\n",
-        include_str!("../templates/delegation_policy.md"),
-        "\nUse the returned path. Active names are reserved and reused names get a suffix. \
-        Omit fork_turns and model to follow the role. 'none' gives no parent history. \
-        'all' inherits the parent model and forbids the model argument. If the user names a model, \
-        set fork_turns='none' and let the host resolve it. Never pass a real model name."
-    );
+    pub const DESCRIPTION: &str =
+        "Spawn a child and use its returned path. Active names are reserved and reused names get a suffix. \
+         Omit fork_turns and model to follow the role. If the user names a model, \
+         set fork_turns='none' and let the host resolve it. Never pass a real model name.";
 
     /// Apply the current session's model grades even to inherited tool declarations.
     pub fn set_model_grades(schema: &mut serde_json::Value, enabled: bool) {

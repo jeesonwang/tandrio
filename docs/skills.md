@@ -60,7 +60,7 @@ Use ${SKILL_DIR}/references/checklist.md if it exists.
 
 `$ARGUMENTS` is replaced once with the invoke args. `${SKILL_DIR}` is replaced with the canonical skill directory. There is no command substitution and no `$ARGUMENTS[n]` expansion. Loading reads only that `SKILL.md` through the existing Read policy (explicit Deny still wins; Ask still prompts). Scripts and reference files are not auto-run; later `read_file` / `bash` / MCP calls use the normal permission path.
 
-`load_skill` is registered only when the catalog has at least one model-invocable skill. The system prompt lists those names and descriptions (not bodies).
+Tandrio lists skill names and descriptions only when the agent can call `load_skill` and the listing fits within 64 KiB. If the listing exceeds that budget, Tandrio omits the catalog and loader. Users can still check diagnostics with `/skills`.
 
 In a session:
 

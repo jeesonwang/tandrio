@@ -16,6 +16,8 @@ pub const MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES: usize = 4_096;
 pub const AGENTS_MD_MANIFEST_BEGIN: &str = "<agents_md_manifest>";
 pub const AGENTS_MD_MANIFEST_END: &str = "</agents_md_manifest>";
 pub const AGENTS_MD_DISCOVERY_PREFIX: &str =
+    "Discovered instruction files. If you have access, read only relevant content you have not already seen:";
+const LEGACY_DISCOVERY_PREFIX: &str =
     "Discovered project instruction files (read them if they apply to the current task):";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -166,7 +168,7 @@ pub fn format_startup_agents_md_with_mode(
 
     if !overflow_display.is_empty() {
         let mut fallback = String::from(
-            "Additional project instruction files exceeded the startup inline budget (read them with `read_file` if relevant):",
+            "Additional instruction files exceeded the startup inline budget. If you have file access, read only relevant paths below:",
         );
         for p in overflow_display {
             fallback.push_str("\n- ");
@@ -275,7 +277,9 @@ pub fn format_agents_md_discovery_reminder(paths: &[PathBuf]) -> String {
 }
 
 pub fn parse_agents_md_discovery_reminder(content: &str) -> Option<Vec<PathBuf>> {
-    let rest = content.strip_prefix(AGENTS_MD_DISCOVERY_PREFIX)?;
+    let rest = content
+        .strip_prefix(AGENTS_MD_DISCOVERY_PREFIX)
+        .or_else(|| content.strip_prefix(LEGACY_DISCOVERY_PREFIX))?;
     let paths: Vec<PathBuf> = rest
         .lines()
         .filter_map(|line| line.strip_prefix("- ").map(PathBuf::from))
@@ -613,9 +617,7 @@ mod startup_format_tests {
             "{rendered:?}"
         );
         assert!(
-            rendered
-                .rendered
-                .contains("Additional project instruction files"),
+            rendered.rendered.contains("Additional instruction files"),
             "{rendered:?}"
         );
         assert!(rendered.rendered.contains("- AGENTS.md"), "{rendered:?}");
@@ -627,6 +629,19 @@ mod startup_format_tests {
             rendered.overflow_paths,
             vec![PathBuf::from("/repo/AGENTS.md")]
         );
+    }
+
+    #[test]
+    fn discovery_limits_reads_to_unseen_content_and_restores_legacy_reminders() {
+        let paths = vec![PathBuf::from("/repo/sub/AGENTS.md")];
+        let reminder = format_agents_md_discovery_reminder(&paths);
+        assert!(reminder.contains("not already seen"));
+        for text in [
+            reminder,
+            format!("{LEGACY_DISCOVERY_PREFIX}\n- /repo/sub/AGENTS.md\n"),
+        ] {
+            assert_eq!(parse_agents_md_discovery_reminder(&text).unwrap(), paths);
+        }
     }
 
     #[test]

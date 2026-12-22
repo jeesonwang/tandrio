@@ -61,6 +61,7 @@ pub(crate) const AGENTS_MD_COMPACTION_PREFIX: &str =
     "The following project instruction files still apply:";
 pub(crate) const RUNTIME_COMPACTION_PREFIX: &str = "Session state after compaction:";
 const MAX_RUNTIME_TASKS: usize = 20;
+const MAX_RUNTIME_AGENTS: usize = 20;
 const MAX_RUNTIME_FILES: usize = 32;
 pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const MAX_SUMMARY_ATTEMPTS: usize = 3;
@@ -2307,10 +2308,16 @@ fn render_compaction_agents_reminder(
     }
     if omitted > 0 {
         out.push_str(&format!(
-            "  <!-- omitted {omitted} additional AGENTS.md paths; read with read_file if needed -->\n"
+            "  <!-- omitted {omitted} additional AGENTS.md paths -->\n"
         ));
     }
     out.push_str(AGENTS_MD_MANIFEST_END);
+    if entries
+        .iter()
+        .any(|entry| !inline_bodies || entry.block.is_none())
+    {
+        out.push_str("\nIf you have file access, read only relevant listed path_only entries whose contents are missing.");
+    }
     if inline_bodies {
         for entry in entries {
             if let Some(block) = &entry.block {
@@ -2373,9 +2380,31 @@ fn startup_agents_md_paths(cwd: &Path, explicit_user_dir: Option<&Path>) -> Vec<
 }
 
 async fn runtime_compaction_reminder(ctx: &TurnCtx) -> Option<String> {
-    format_runtime_compaction_reminder(
+    let mut children = Vec::new();
+    if let Some(control) = ctx
+        .bridge
+        .agent_control()
+        .filter(|control| control.has_open_agents())
+    {
+        if let Ok(snapshots) = control.snapshots().await {
+            for agent in snapshots {
+                if agent.parent_session_id == ctx.executor_session_id
+                    && agent.session_id != ctx.executor_session_id
+                    && agent.resident
+                    && matches!(
+                        agent.status,
+                        tools::AgentStatus::PendingInit | tools::AgentStatus::Running
+                    )
+                {
+                    children.push(agent.canonical_path);
+                }
+            }
+        }
+    }
+    format_runtime_state(
         &ctx.bridge.tasks.record_snapshots(),
         &recent_file_labels(ctx).await,
+        &children,
     )
 }
 
@@ -2429,7 +2458,27 @@ pub fn format_runtime_compaction_reminder(
     tasks: &[TaskRecordSnapshot],
     files: &[String],
 ) -> Option<String> {
+    format_runtime_state(tasks, files, &[])
+}
+
+fn format_runtime_state(
+    tasks: &[TaskRecordSnapshot],
+    files: &[String],
+    children: &[String],
+) -> Option<String> {
     let mut lines = Vec::new();
+    if !children.is_empty() {
+        lines.push("Active child agents at compaction (avoid duplicating their work):".to_string());
+        for path in children.iter().take(MAX_RUNTIME_AGENTS) {
+            lines.push(format!("- `{path}`"));
+        }
+        if children.len() > MAX_RUNTIME_AGENTS {
+            lines.push(format!(
+                "- {} more active children",
+                children.len() - MAX_RUNTIME_AGENTS
+            ));
+        }
+    }
     if !tasks.is_empty() {
         lines.push("Background tasks:".to_string());
         let mut sorted = tasks.to_vec();
@@ -3632,6 +3681,24 @@ mod tests {
         assert!(items[1].is_environment_context());
         assert!(matches!(&items[2], ConversationItem::SessionMeta(_)));
         assert!(matches!(&items[3], ConversationItem::User(u) if u.content == "last"));
+    }
+
+    #[test]
+    fn omitted_paths_are_informational_and_only_listed_paths_can_need_reads() {
+        let entries = [CompactionAgentEntry {
+            escaped_path: "src/AGENTS.md".into(),
+            block: Some("INLINED".into()),
+        }];
+        let full = render_compaction_agents_reminder(&entries, true, 2);
+        assert!(full.contains("omitted 2 additional AGENTS.md paths -->"));
+        assert!(!full.contains("read "));
+        let degraded = render_compaction_agents_reminder(&entries, false, 2);
+        assert!(degraded.contains("listed path_only entries"));
+        assert!(!degraded.contains("INLINED"));
+        assert_eq!(
+            parse_agents_md_compaction_manifest(&degraded).unwrap(),
+            ["src/AGENTS.md"]
+        );
     }
 
     #[test]

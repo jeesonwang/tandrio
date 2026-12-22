@@ -879,15 +879,15 @@ fn truncate_tool_output_with_hint(
         return text.to_string();
     }
     let hint = if matches!(origin, ToolOrigin::SkillLoader) && name == "load_skill" {
-        "Read remaining sections of <base_directory>/SKILL.md in chunks with read_file(offset, limit)"
+        "If available, use read_file(offset, limit) for the remaining sections of <base_directory>/SKILL.md"
     } else if name == "get_task_output" {
         "Use read_file(offset, limit) on the reported output_file if available (check log_availability)"
     } else if name == "bash"
         && (args.get("block_until_ms").is_some_and(|v| !v.is_null()) || text.contains("task_id: "))
     {
-        "Inspect status and output_file with get_task_output, then use read_file(offset, limit) on output_file"
+        "If available, inspect status with get_task_output and use read_file(offset, limit) on the reported output_file"
     } else if name == "bash" {
-        "Read the reported Full output log file with read_file(offset, limit), or re-run with a narrower command or pipeline filter"
+        "If available, inspect the Full output log with read_file(offset, limit). Only rerun with narrower output if safe to repeat"
     } else if name == "grep" {
         "Re-run with a narrower path, glob, or pattern"
     } else {
@@ -4124,13 +4124,21 @@ fn classify_call(
         ))
     })?;
     if call.name != "tool_call" && tools.is_deferred_and_hidden(&call.name) {
+        let prefix = "[direct deferred tool call refused]";
         let mut executed = ExecutedCall::terminal(
             &call.name,
             InvocationOutcome::Denied,
-            format!(
-                "[direct deferred tool call refused] Tool \"{}\" is deferred and hidden from active declarations. First call tool_search with \"select:{}\" to load its schema, then invoke it via tool_call.",
-                call.name, call.name
-            ),
+            if tools.is_bridge_available() {
+                format!(
+                    "{prefix} Tool \"{}\" is deferred. First call tool_search with \"select:{}\" to load its schema, then invoke it via tool_call.",
+                    call.name, call.name
+                )
+            } else {
+                format!(
+                    "{prefix} Tool \"{}\" is unavailable in this session. The deferred-tool bridge is disabled.",
+                    call.name
+                )
+            },
         );
         if let Some(registered) = tools.get(&call.name) {
             executed = executed.with_mcp_identity(&registered.origin, &raw_args, false);
@@ -9511,6 +9519,35 @@ pub(super) mod tests {
     ) -> (TurnCtx, ChatStateHandle) {
         let (ctx, chat, _rx) = turn_ctx_with_events(cwd, permission, policy).await;
         (ctx, chat)
+    }
+
+    #[tokio::test]
+    async fn hidden_coordination_without_bridge_keeps_the_tui_refusal_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, _chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let mut bridge = ToolBridge::mvp()
+            .with_tools_config(tools::ToolsConfig::default().with_eager(["read_file"]))
+            .with_tool_scope(tools::ToolScope::AllowSet(["spawn_agent".into()].into()));
+        bridge.register_agents(
+            crate::subagents::AgentControlSlot::new(),
+            tools::WaitBounds::DEFAULT,
+        );
+        let Err(refusal) = super::classify_call(
+            &tool_call("spawn", "spawn_agent", "{}"),
+            &ctx,
+            &bridge.snapshot(),
+            bridge.reviewed_declarations(),
+            None,
+        ) else {
+            panic!("hidden spawn_agent must be refused");
+        };
+        assert_eq!(refusal.outcome, InvocationOutcome::Denied);
+        assert!(refusal
+            .preview
+            .starts_with("[direct deferred tool call refused]"));
+        assert!(!refusal.content.contains("tool_search"));
+        assert!(!refusal.content.contains("tool_call"));
     }
 
     #[tokio::test]

@@ -20,8 +20,8 @@ const TOP_K_EXTENSIONS: usize = 3;
 const MAX_GLOBAL_ITEMS: usize = 100_000;
 const MAX_SEED_ITEMS: usize = 100_000;
 const ROOT_TRUNCATION_NOTICE: &str = "    ...\n\n\
-    Note: this directory is too large to list fully. Try list_dir on a narrower subdirectory, \
-    pass limit (up to 2000), or use grep.";
+    Note: this directory is too large to list fully. Try list_dir on a narrower subdirectory \
+    or pass limit (up to 2000).";
 
 fn format_limit_label(raw_limit: usize, effective_limit: usize) -> String {
     if raw_limit != effective_limit {
@@ -50,7 +50,7 @@ fn format_root_limit_truncation_notice(
     if stopped_by_bytes {
         format!(
             "    ...\n\n    [Showing {shown} of {total} entries ({limit_label}; output size limit reached). \
-             Try list_dir on a narrower subdirectory or use grep.]"
+             Try list_dir on a narrower subdirectory.]"
         )
     } else if effective_limit < MAX_LIST_DIR_LIMIT {
         let next = (effective_limit.saturating_mul(2)).min(MAX_LIST_DIR_LIMIT);
@@ -61,7 +61,7 @@ fn format_root_limit_truncation_notice(
     } else {
         format!(
             "    ...\n\n    [Showing {shown} of {total} entries ({limit_label}; max limit reached). \
-             Try list_dir on a narrower subdirectory or use grep.]"
+             Try list_dir on a narrower subdirectory.]"
         )
     }
 }
@@ -910,7 +910,7 @@ fn expand_with_entry_limit_with_budget(
             };
             format!(
                 "\n    [Expanded {used_entries} entries ({limit_label}; {reason}). \
-                 List a narrower subdirectory or use grep for more.]"
+                 List a narrower subdirectory.]"
             )
         } else if effective_limit < MAX_LIST_DIR_LIMIT {
             let next = (effective_limit.saturating_mul(2)).min(MAX_LIST_DIR_LIMIT);
@@ -921,7 +921,7 @@ fn expand_with_entry_limit_with_budget(
         } else {
             format!(
                 "\n    [Expanded {used_entries} entries ({limit_label}; max limit reached). \
-                 List a narrower subdirectory or use grep for more.]"
+                 List a narrower subdirectory.]"
             )
         };
         push_notice(&mut out, &mut rows, &notice);

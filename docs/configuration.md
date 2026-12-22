@@ -195,6 +195,12 @@ Choosing **Stay restricted**, closing the card, or skipping it keeps this worksp
 
 Headless `-p` runs use the same trust settings without showing the card. A permission mode such as `--bypass` cannot grant workspace trust. ACP does not show this card.
 
+## Subagent prompts
+
+With `fork_turns: none` the child starts fresh. The default `prompt_mode: extend` adds role instructions to the built-in prompt. Use `prompt_mode: full` to replace the built-in prose. Tandrio still supplies safety and interaction rules, Git guidance in repositories, tool guidance, enabled instruction files, applicable coordination details and any output schema. A child reports decisions to its parent.
+
+Use `fork_turns: all` when the child needs the parent conversation. It inherits the parent's prompt and declarations. The host supplies the child's identity, task and restrictions in a fork reminder. The role body does not replace that inherited prompt.
+
 ## Subagent model selection
 
 The `small` grade uses the provider and model in `[small_model]`. The `default` grade inherits the parent's current model. When `[small_model]` is absent or unavailable, the tool omits the `model` parameter and roles using `@small` inherit the parent model (with a visible notice pointing to `/model --small <model>`).

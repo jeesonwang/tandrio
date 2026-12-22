@@ -532,7 +532,7 @@ async fn grep_supports_context_type_multiline_and_head_limit_cap() {
     assert!(long_out.ok, "{}", long_out.prompt_text);
     assert!(
         long_out.prompt_text.contains(
-            "[Some lines exceeded 1000 chars and were truncated; use read_file to inspect full lines.]"
+            "[Some lines exceeded 1000 chars and were truncated. Inspect the source if file access is available.]"
         ),
         "{}",
         long_out.prompt_text
