@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
-use crate::tui::render::subagent_activity_text;
+use crate::tui::render::{subagent_activity_text, subagent_status_word};
 use crate::ui::InputEvent;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -285,7 +285,7 @@ fn paint_row(
     } else {
         format!("  [{role}]")
     };
-    let status = status_word(snap.status);
+    let status = subagent_status_word(snap.status, snap.waiting_for_approval);
     let status_cols = UnicodeWidthStr::width(status);
     let status_style = Style::default().fg(rgb(status_color(theme, snap.status)));
     let fg_style = Style::default().fg(rgb(colors.fg));
@@ -383,19 +383,21 @@ fn row_rest(snap: &AgentSnapshot) -> String {
     if let Some(quote) = task_quote(snap.task_line.as_deref()) {
         parts.push(quote);
     }
-    if let Some(activity) = subagent_activity_text(
-        Some(&snap.canonical_path),
-        snap.activity_name.as_deref(),
-        snap.activity_summary.as_deref(),
-    ) {
-        parts.push(format!("· {activity}"));
+    let active = matches!(snap.status, AgentStatus::PendingInit | AgentStatus::Running);
+    if active && !snap.waiting_for_approval {
+        if let Some(activity) = subagent_activity_text(
+            Some(&snap.canonical_path),
+            snap.activity_name.as_deref(),
+            snap.activity_summary.as_deref(),
+        ) {
+            parts.push(format!("· {activity}"));
+        }
     }
     parts.push(if snap.resident {
         "resident".to_string()
     } else {
         "unloaded".to_string()
     });
-    let active = matches!(snap.status, AgentStatus::PendingInit | AgentStatus::Running);
     if let Some(failure) = snap
         .reload_failure
         .as_deref()
@@ -419,17 +421,6 @@ fn task_quote(task_line: Option<&str>) -> Option<String> {
         None
     } else {
         Some(format!("“{trimmed}”"))
-    }
-}
-
-pub(crate) fn status_word(status: AgentStatus) -> &'static str {
-    match status {
-        AgentStatus::PendingInit => "pending_init",
-        AgentStatus::Running => "running",
-        AgentStatus::Completed => "completed",
-        AgentStatus::Errored => "errored",
-        AgentStatus::Interrupted => "interrupted",
-        AgentStatus::Shutdown => "shutdown",
     }
 }
 

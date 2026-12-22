@@ -1142,7 +1142,17 @@ fn tool_header_spans(
         }
         return spans;
     }
-    let suffix = status_suffix_span(status);
+    // Generic prepared calls may use the tool id itself as their summary.
+    let header = if header == name && (tool_label(name) == name || name == "ask_user") {
+        ""
+    } else {
+        header
+    };
+    let suffix = if name == "ask_user" && status == ToolStatus::Running {
+        None
+    } else {
+        status_suffix_span(status)
+    };
     let suffix_cols = suffix
         .as_ref()
         .map(|span| display_cols(&span.text))
@@ -1377,6 +1387,7 @@ pub(super) fn painted_subagent_row(
     let TranscriptEntry::SubagentRow {
         agent_id,
         status,
+        waiting_for_approval,
         activity_name,
         activity_summary,
         segment_started_at,
@@ -1387,13 +1398,14 @@ pub(super) fn painted_subagent_row(
     else {
         return Vec::new();
     };
-    let (icon, state, tool_status) = match status {
-        PendingInit => ("◇", "starting", ToolStatus::Running),
-        Running => ("⠋", "running", ToolStatus::Running),
-        Completed => ("◈", "finished", ToolStatus::Ok),
-        Errored => ("◈", "failed", ToolStatus::Failed),
-        Interrupted => ("◇", "interrupted", ToolStatus::Ok),
-        Shutdown => ("◈", "shutdown", ToolStatus::Failed),
+    let state = subagent_status_word(*status, *waiting_for_approval);
+    let (icon, tool_status) = match status {
+        PendingInit | Running if *waiting_for_approval => ("◆", ToolStatus::Running),
+        PendingInit => ("◇", ToolStatus::Running),
+        Running => ("⠋", ToolStatus::Running),
+        Completed => ("◈", ToolStatus::Ok),
+        Errored | Shutdown => ("◈", ToolStatus::Failed),
+        Interrupted => ("◇", ToolStatus::Ok),
     };
     let title = subagent_task_name(agent_id).unwrap_or("task");
     let duration = if *status == Running {
@@ -1426,7 +1438,7 @@ pub(super) fn painted_subagent_row(
     if !time.is_empty() {
         spans.push(md_role(time, SpanRole::ToolAuxiliary));
     }
-    if !status_is_terminal(*status) {
+    if !status_is_terminal(*status) && !waiting_for_approval {
         let delivery = subagent_delivery_text(*status, *follow_up)
             .map(|mode| format!("  · {mode}"))
             .unwrap_or_default();
@@ -1556,17 +1568,48 @@ pub(super) fn subagent_activity_text(
     if let Some(action) = subagent_action_for(owner, name, summary.unwrap_or_default()) {
         return Some(action);
     }
-    let summary = sanitize_user_visible(first_summary_line(summary?));
-    if summary.is_empty() {
-        Some(tool_label(name).to_string())
-    } else {
-        Some(format!("{} {summary}", tool_label(name)))
+    Some(tool_activity_text(name, summary?))
+}
+
+pub(super) fn tool_activity_text(name: &str, summary: &str) -> String {
+    let summary = sanitize_user_visible(summary.lines().next().unwrap_or_default().trim());
+    let label = tool_label(name);
+    // Snapshots have no ExecuteDisplay to distinguish a description from a command.
+    // Keep the full first line when it already includes the action.
+    match name {
+        "todo_write" => "Updating todos…".into(),
+        "bash" if bash_description_detail(&summary).is_some() => summary,
+        "load_skill" if summary.starts_with("Skill ") => {
+            summary.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        "ask_user" if summary == name => label.into(),
+        _ if label == name && summary.starts_with("MCP · ") => summary,
+        _ if summary.is_empty() || (label == name && summary == name) => label.into(),
+        // A path or query can legitimately start with the verb. Preserve the argument.
+        _ if summary
+            .strip_prefix(label)
+            .is_some_and(|rest| rest.starts_with(' ')) =>
+        {
+            format!("{label} · {summary}")
+        }
+        _ => format!("{label} {summary}"),
     }
 }
 
-/// Paint only the first line. Bash summaries are `description\n$ command`.
-fn first_summary_line(summary: &str) -> &str {
-    summary.lines().next().unwrap_or("").trim()
+pub(super) fn subagent_status_word(
+    status: tools::AgentStatus,
+    waiting_for_approval: bool,
+) -> &'static str {
+    use tools::AgentStatus::*;
+    match status {
+        PendingInit | Running if waiting_for_approval => "waiting for approval",
+        PendingInit => "starting",
+        Running => "running",
+        Completed => "completed",
+        Errored => "failed",
+        Interrupted => "interrupted",
+        Shutdown => "shutdown",
+    }
 }
 
 fn subagent_delivery_text(
@@ -1845,6 +1888,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
         "todo_write" => "Todos",
+        "ask_user" => "Ask user",
         "load_skill" => "Skill",
         "tool_search" => "Tool Search",
         "tool_call" => "Tool Call",
@@ -2012,6 +2056,15 @@ fn painted_tool_status_header(
     }
 }
 
+// Match a whole verb only. The card supplies it, while an activity line keeps
+// the original wording because snapshots do not distinguish commands from titles.
+fn bash_description_detail(title: &str) -> Option<&str> {
+    let title = title.trim();
+    let (verb, rest) = title.split_at_checked(3)?;
+    (verb.eq_ignore_ascii_case("run") && (rest.is_empty() || rest.starts_with(char::is_whitespace)))
+        .then(|| rest.trim_start())
+}
+
 fn split_tool_header<'a>(
     name: &str,
     summary: &'a str,
@@ -2020,23 +2073,31 @@ fn split_tool_header<'a>(
     if name != "bash" {
         return (summary, None);
     }
-    let execute_owns_command =
-        matches!(display, Some(ToolDisplayData::Execute(exec)) if !exec.command.is_empty());
-    if let Some((title, command)) = summary.split_once("\n$ ") {
-        if !title.is_empty() && !command.is_empty() {
-            let title = title.lines().next().unwrap_or(title);
-            let command = if execute_owns_command {
-                None
+    let header = summary.lines().next().unwrap_or(summary);
+    if let Some(ToolDisplayData::Execute(exec)) = display {
+        if !exec.command.is_empty() {
+            // ExecuteDisplay stores a UTF-8-safe prefix for long commands.
+            let raw = exec.command == summary
+                || (summary.len() > tools::MAX_DISPLAY_BYTES
+                    && exec.command
+                        == tools::clamp_display_text(summary, tools::MAX_DISPLAY_BYTES));
+            let title = if raw {
+                header
             } else {
-                Some(command)
+                bash_description_detail(header).unwrap_or(header)
             };
-            return (title, command);
+            return (title, None);
         }
     }
-    let header = summary.lines().next().unwrap_or(summary);
-    if execute_owns_command {
-        (header, None)
-    } else if header.len() < summary.len() {
+    if let Some((title, command)) = summary.split_once("\n$ ") {
+        if !title.is_empty() && !command.is_empty() {
+            return (
+                bash_description_detail(header).unwrap_or(header),
+                Some(command),
+            );
+        }
+    }
+    if header.len() < summary.len() {
         (header, Some(summary))
     } else {
         (header, None)
@@ -4564,6 +4625,117 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("Run") && !lines[0].contains("running"));
         assert!(!lines.iter().any(|line| line.contains("line-0")));
+    }
+
+    #[test]
+    fn agent_activity_handles_live_and_preformatted_summaries() {
+        for (name, summary, expected) in [
+            ("bash", "Run the daemon.", "Run the daemon."),
+            ("bash", "cargo test", "Run cargo test"),
+            (
+                "load_skill",
+                "Skill review  loading",
+                "Skill review loading",
+            ),
+            ("load_skill", "review", "Skill review"),
+            ("todo_write", "todos", "Updating todos…"),
+            (
+                "docs__search",
+                "MCP · docs / search · running",
+                "MCP · docs / search · running",
+            ),
+            ("custom", "custom", "custom"),
+        ] {
+            assert_eq!(
+                subagent_activity_text(None, Some(name), Some(summary)).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn generic_header_does_not_echo_the_tool_id() {
+        for (name, label) in [("ask_user", "Ask user"), ("custom", "custom running")] {
+            let spans = tool_header_spans(name, name, ToolStatus::Running, 80, true);
+            let line: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(line, format!("◆ {label}"));
+        }
+    }
+
+    #[test]
+    fn bash_titles_match_a_whole_run_verb_without_changing_commands() {
+        for (description, detail) in [
+            ("Run", ""),
+            ("  rUn  ", ""),
+            ("run tests", "tests"),
+            ("RUN\tchecks", "checks"),
+            ("Runner status", "Runner status"),
+            ("运行测试", "运行测试"),
+        ] {
+            let summary = format!("{description}\n$ cargo test");
+            assert_eq!(
+                split_tool_header("bash", &summary, None),
+                (detail, Some("cargo test"))
+            );
+            let display =
+                tools::started_display("bash", &serde_json::json!({"command": "cargo test"}));
+            assert_eq!(
+                split_tool_header("bash", description, display.as_ref()),
+                (detail, None)
+            );
+        }
+        assert_eq!(tool_activity_text("bash", "run tests"), "run tests");
+        assert_eq!(tool_activity_text("bash", "RUN"), "RUN");
+        for prefix in ["Run ", "run "] {
+            let command = format!(
+                "{prefix}{}界",
+                "x".repeat(tools::MAX_DISPLAY_BYTES - prefix.len() - 1)
+            );
+            let display =
+                tools::started_display("bash", &serde_json::json!({"command": command})).unwrap();
+            assert_eq!(
+                split_tool_header("bash", &command, Some(&display)),
+                (command.as_str(), None)
+            );
+            assert_eq!(
+                split_tool_header("bash", "Run tests", Some(&display)),
+                ("tests", None)
+            );
+        }
+    }
+
+    #[test]
+    fn bash_description_does_not_repeat_the_run_label() {
+        let summary = "Run the daemon.\n$ daemon start";
+        let t = bash_entry(summary, "", true);
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        let header = painted_text(&painted[0]);
+        assert!(header.contains("Run  the daemon."), "{header}");
+        assert_eq!(
+            subagent_activity_text(None, Some("bash"), Some(summary)).as_deref(),
+            Some("Run the daemon.")
+        );
+        assert_eq!(
+            split_tool_header("bash", "Run script", None).0,
+            "Run script"
+        );
+        let display = ToolDisplayData::Execute(tools::ExecuteDisplay {
+            command: "Run script".into(),
+            task_id: None,
+            terminal_id: None,
+        });
+        assert_eq!(
+            split_tool_header("bash", "Run the daemon.", Some(&display)),
+            ("the daemon.", None)
+        );
+        assert_eq!(
+            split_tool_header("bash", "Run script", Some(&display)),
+            ("Run script", None)
+        );
+        assert_eq!(
+            subagent_activity_text(None, Some("read_file"), Some("Read me.txt")).as_deref(),
+            Some("Read · Read me.txt")
+        );
     }
 
     #[test]

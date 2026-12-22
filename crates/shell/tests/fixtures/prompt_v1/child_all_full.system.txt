@@ -81,7 +81,7 @@ Delegation policy:
 - While agents run, do meaningful non-overlapping work. Do not peek at their intermediate work, predict their results, or relaunch the same task. Check status or redirect as needed. Wait only when your next step is blocked on a result or the user asks you to wait.
 - Pick the most specific listed role for the task. If no specialist fits, omit `agent_type` to use the default role. Give each new agent a self-contained task, constraints and expected output. Reuse the same agent for follow-ups. Verify and integrate results.
 
-Limit of 4 resident subagents includes pending reservations.
+Limit of 6 resident subagents includes pending reservations.
 
 Your canonical path in this agent tree is `/root`. Canonical paths start at `/root` (e.g. `/root/build`). Relative targets resolve under your path.
 

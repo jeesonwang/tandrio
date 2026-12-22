@@ -258,6 +258,8 @@ impl TurnStatus {
                     }
                     None => {}
                 }
+                // The transcript settles unfinished calls at this same retry boundary.
+                self.running_tools.clear();
                 self.latest_retry_request = Some((request_id.clone(), *attempt));
                 self.set_activity(
                     ActivityKind::Retrying {
@@ -746,16 +748,21 @@ fn activity_style_and_label(
 }
 
 fn running_tool_label(name: &str, summary: &str) -> String {
+    if name == "todo_write" {
+        return writing_tool_label(Some(name));
+    }
+    if name == "ask_user" && matches!(summary.trim(), "" | "ask_user") {
+        return "Asking user…".into();
+    }
     if let Some(action) = subagent_action(name, summary) {
         return format!("{action}…");
     }
-    let subject = summary
+    summary
         .lines()
         .next()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .unwrap_or(name);
-    format!("Running {subject}…")
+        .map_or_else(|| format!("Running {name}…"), str::to_owned)
 }
 
 fn writing_tool_label(name: Option<&str>) -> String {
@@ -975,7 +982,7 @@ mod tests {
         status.start_running_tool("c", "bash", "检查当前工作区中等待提交的文件", now);
         let text = render(&status, 45);
         assert!(
-            text.starts_with("⠋ Running 检查") && text.ends_with("… · 3 subagents · 2 tasks"),
+            text.starts_with("⠋ 检查") && text.ends_with("… · 3 subagents · 2 tasks"),
             "{text}"
         );
         status.start_running_tool("emoji", "bash", "👩‍💻abcdefghij0123456789", now);
@@ -1320,6 +1327,48 @@ mod tests {
     }
 
     #[test]
+    fn retry_replaces_unfinished_tool_label() {
+        let now = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(now);
+        status.start_running_tool("c", "docs__search", "MCP · docs / search · running", now);
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: Duration::from_secs(1),
+                reason: sampler::RetryReasonKind::TransientError,
+            },
+            now,
+        );
+        let text = line_text(&status, now, 80, None);
+        assert!(
+            text.contains("retry 1/2") && !text.contains("running"),
+            "{text}"
+        );
+        assert_eq!(running_tool_label("todo_write", "todos"), "Updating todos…");
+        assert_eq!(running_tool_label("ask_user", "ask_user"), "Asking user…");
+    }
+
+    #[test]
+    fn running_label_uses_only_the_summary_first_line_or_a_fallback() {
+        assert_eq!(
+            running_tool_label("bash", " Run the daemon. \n$ daemon start"),
+            "Run the daemon."
+        );
+        assert_eq!(
+            running_tool_label("read_file", "Read README…"),
+            "Read README…"
+        );
+        assert_eq!(
+            running_tool_label("bash", "  \n$ daemon start"),
+            "Running bash…"
+        );
+        assert_eq!(running_tool_label("grep", ""), "Running grep…");
+    }
+
+    #[test]
     fn prepared_registers_running_tool_like_started() {
         let t0 = Instant::now();
         let mut status = TurnStatus::default();
@@ -1335,7 +1384,7 @@ mod tests {
         );
         let text = line_text(&status, t0, 80, None);
         assert!(
-            text.contains("Running cargo test…"),
+            text.starts_with("⠋ cargo test "),
             "Prepared must register a running tool: {text:?}"
         );
     }
@@ -1363,7 +1412,7 @@ mod tests {
         );
         let text = line_text(&status, t0, 80, None);
         assert!(
-            text.contains("Running cargo test…"),
+            text.starts_with("⠋ cargo test "),
             "PhaseChanged must not clear the running tool: {text:?}"
         );
 

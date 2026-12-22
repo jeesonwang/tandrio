@@ -51,9 +51,11 @@ impl Toast {
         is_error_notice(&self.text, self.kind)
     }
     pub(super) fn line(&self, theme: ThemePreference, width: usize) -> Line<'static> {
-        let first = self.text.lines().next().unwrap_or("");
-        let hidden_lines = first.len() < self.text.len();
-        let summary = if hidden_lines {
+        let mut lines = self.text.lines();
+        let first = lines.next().unwrap_or("").trim_end();
+        let hidden_lines = lines.any(|line| !line.trim().is_empty());
+        let summary = if hidden_lines && !first.ends_with(['.', '!', '?', '…', '。', '！', '？'])
+        {
             format!("{first}…")
         } else {
             first.into()
