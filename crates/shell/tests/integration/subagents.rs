@@ -2121,6 +2121,9 @@ struct ParentFixture {
 }
 
 impl ParentFixture {
+    // Admission and eviction scripts fill four slots before the fifth spawn.
+    const RESIDENT_LIMIT: usize = 4;
+
     async fn boot() -> Self {
         Self::boot_with(1, vec![completed("child-ok")]).await
     }
@@ -2178,6 +2181,7 @@ impl ParentFixture {
         .with_policy(marker_policy(cwd.clone()))
         .with_mcp_servers(mcp_servers)
         .with_file_op_lock(lock.clone())
+        .with_max_resident_subagents(Self::RESIDENT_LIMIT)
         .with_wait_bounds(fast_wait_bounds())
         .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>)
         .with_subagents(true);
@@ -2318,6 +2322,7 @@ impl ParentFixture {
             boot,
             resolver,
             AgentTreeManagerConfig {
+                max_resident_subagents: Self::RESIDENT_LIMIT,
                 wait_bounds: fast_wait_bounds(),
                 ..AgentTreeManagerConfig::default()
             },

@@ -80,7 +80,7 @@ fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
         output: None,
         fork_surface_path: None,
         wait_bounds: tools::WaitBounds::default(),
-        max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+        max_resident_subagents: wiring.subagents().max_resident_subagents,
     };
     let path = cwd.join("creation-config.json");
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -376,6 +376,7 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
     for http in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
         let (wiring, _) = mcp_fixture(tmp.path(), http, true);
+        let resident_limit = wiring.subagents().max_resident_subagents;
         let saved = disk_snapshot(&wiring, tmp.path());
         let (parent_path, meta_path, agent_path) = seed_completed_record(tmp.path(), saved);
         // Only the saved child has the failing MCP dependency; the real parent
@@ -396,7 +397,7 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
             .unwrap();
         let control = handle.agent_control().unwrap();
         let mut resident_paths = Vec::new();
-        for idx in 0..4 {
+        for idx in 0..resident_limit {
             let created = control
                 .spawn_agent(
                     &format!("healthy_{idx}"),
@@ -429,7 +430,7 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
             }
         })
         .await
-        .expect("four healthy children must complete while resident");
+        .expect("all healthy children must complete while resident");
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         handle.send(SessionCommand::Cancel {
             drop_queue: true,
@@ -512,7 +513,7 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
             resident_paths.iter().all(|path| after_snapshots
                 .iter()
                 .any(|s| &s.canonical_path == path && s.resident)),
-            "credential preflight must not unload any of the four resident children"
+            "credential preflight must not unload any of the resident children"
         );
         assert!(
             !before_snapshots
@@ -543,6 +544,7 @@ fn mcp_reload_environment_probe() {
         .unwrap();
     runtime.block_on(async {
         let wiring = load_wiring(&path, cwd);
+        let resident_limit = wiring.subagents().max_resident_subagents;
         let saved = disk_snapshot(&wiring, cwd);
         let (parent_path, meta_path, agent_path) = seed_completed_record(cwd, saved);
         let (handle, probe) =
@@ -586,7 +588,7 @@ fn mcp_reload_environment_probe() {
             .expect("target must complete its first actual reload");
         }
         let mut resident_paths = Vec::new();
-        for idx in 0..4 {
+        for idx in 0..resident_limit {
             let child = control
                 .spawn_agent(
                     &format!("healthy_{idx}"),

@@ -130,6 +130,8 @@ async fn subagent_e2e_spawn_send_wait_unload() {
         .with_active_route(route)
         .with_file_op_lock(FileOpLock::new())
         .with_policy(super::marker_policy(cwd.clone()))
+        // Alpha, beta and both fillers must occupy all slots before eviction.
+        .with_max_resident_subagents(4)
         .with_wait_bounds(super::fast_wait_bounds())
         .with_child_config_resolver(Arc::new(RebuildResolver))
         .with_subagent_origins(origins)
