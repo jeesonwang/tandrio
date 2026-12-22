@@ -218,6 +218,9 @@ footer asks you to resize or page, review the request first. Deny (`n` or
 applies (typing, `Backspace`, `Delete`, `←`, `→`, `Home`, `End`). Press
 `Enter` to submit non-empty guidance and `Esc` to leave the guidance editor.
 
+For how Tandrio remembers trusted and restricted directories, see
+[Workspace trust](configuration.md#workspace-trust).
+
 ## Common overlays
 
 Most list overlays show their own footer. The common pattern uses `↑` and `↓`
@@ -257,6 +260,9 @@ Confirmation cards use `y` to confirm and `n` or `Esc` to cancel unless the
 footer shows a different choice. Cards with a choice list also accept `↑`/`↓`
 plus `Enter`, and default to Cancel.
 
+To choose the startup model and set its default thinking level, see
+[Model selection and reasoning](configuration.md#model-selection-and-reasoning).
+
 ## Subagent transcript view
 
 When a child session is open, `Tab` moves between the child composer and its
@@ -272,6 +278,10 @@ open delete or rewind card, then targets the active child turn. `Ctrl+B`
 backgrounds an active Bash command in the child when available. Root-session
 actions such as `Ctrl+Q`, `Shift+Tab`, and `Ctrl+R` are unavailable while
 viewing a child transcript.
+
+See [Subagents](subagents.md) for how to delegate work and collect results.
+You can also [adjust capacity and wait times](configuration.md#subagent-limits)
+or [define custom roles](configuration.md#custom-subagent-roles).
 
 ## Terminal and layout notes
 
@@ -289,6 +299,12 @@ viewing a child transcript.
   pointer, dragging selects text and copies it on release, and transcript
   entries and the prompt can be clicked.
 
-For the broader interactive workflow, see [Interactive usage](usage.md). For
-permission modes, trust, and follow-up configuration, see
-[Configuration](configuration.md).
+## Related documentation
+
+| Guide | What you'll find |
+| --- | --- |
+| [Interactive usage](usage.md) | Interactive workflows and slash commands |
+| [Configuration](configuration.md) | Settings, defaults and TOML examples for permissions, workspace trust and follow-ups |
+| [Subagents](subagents.md) | Delegating tasks, sending messages and managing child sessions |
+| [Skills](skills.md) | Installing, discovering and reloading skills |
+| [MCP](mcp.md) | Configuring MCP servers and using their tools |

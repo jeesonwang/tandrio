@@ -2,7 +2,7 @@
 
 General configuration priority is **CLI flags > `TANDRIO_*` env > `~/.tandrio/config.toml` > built-in defaults**. For `context_window` and `max_completion_tokens`, when none of the first three layers sets a value, Tandrio first attempts discovery from `{base_url}/models` and then falls back to the built-in default.
 
-`/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, `run_edit_cards`, and `show_timestamps`. CLI flags and `TANDRIO_*` still win on the next launch.
+`/settings` can save the startup provider and model, `follow_up_behavior`, `auto_compact_threshold_percent`, `theme`, `run_edit_cards`, `show_timestamps`, `worktree.mode` and `worktree.clone_deps`. CLI flags and `TANDRIO_*` still win on the next launch.
 
 In `/settings`, open **Appearance → Theme** and use ↑/↓ to preview
 `oscura` (default dark), `terminal` (terminal background and body text),
@@ -23,6 +23,13 @@ model = "gpt-5"
 context_window = 256000
 max_completion_tokens = 8192
 auto_compact_threshold_percent = 85
+# provider = "openai"              # requires a matching [[providers]] entry
+# default_thinking_level = "medium"
+# prompt_cache = true
+# background_task_auto_wake = true
+# task_log_limit_mib = 64
+# task_log_session_limit_mib = 256
+
 # follow_up_behavior = "steer"  # default. Use "queue" to defer Enter until the turn ends.
 
 # theme = "oscura"                 # oscura | terminal | paper | neon-pink | kitty-pink
@@ -59,6 +66,9 @@ auto_compact_threshold_percent = 85
 # name = "GPT-5"                    # optional; defaults to id
 # input = ["text", "image"]
 # reasoning = true                  # thinking_level_map applies only when true
+# thinking_level = "medium"
+# parallel_tool_calls = true       # optional model override
+
 # [providers.models.thinking_level_map]
 # low = "low"
 # medium = "medium"
@@ -107,6 +117,16 @@ auto_compact_threshold_percent = 85
 # [tools]
 # mode = "auto"                    # "auto" (default) | "inline" | "catalog"
 # eager = ["read_file", "bash"]    # optional explicit allowlist; non-listed tools stay deferred behind tool_search + tool_call
+
+# [worktree]
+# mode = "ask"
+# clone_deps = true
+
+# [subagents]
+# max_resident = 6
+# wait_min_ms = 10000
+# wait_default_ms = 30000
+# wait_max_ms = 3600000
 
 # [small_model]
 # provider = "ollama"              # provider id from [[providers]] (e.g. local Ollama with auth = "none"), or "default" for top-level provider
@@ -169,6 +189,72 @@ Configured query params override same-name keys already present in `base_url`.
 
 A file without `[[providers]]` is still the implicit provider: the top-level connection keys and `[[models]]` belong to that one provider. `[[providers]]` adds named providers; each repeats those connection fields and lists models under `[[providers.models]]`. A named provider's key is its own `api_key`, or `api_key_env` when `api_key` is omitted. `TANDRIO_API_KEY` still applies only to the implicit provider. The `/model` picker is that file, not filled from `{base_url}/models`. Missing `[[models]]` on the implicit provider leaves a one-row list of the current session model. `/model` changes this session only and does not write the file. `/effort` changes this session and writes the chosen level to that model's `thinking_level`, so the next launch starts there. Optional per-entry `context_window` / `max_completion_tokens` apply on switch as user overrides; otherwise `model_discovery` may still fill the **selected** model.
 
+## Model selection and reasoning
+
+To start with a named provider, put `provider` and `model` at the top of the file, before any table headers. Match the provider ID and the model ID within that provider. The `provider` inside `[small_model]` selects a separate auxiliary route.
+
+```toml
+provider = "local"
+model = "example"
+default_thinking_level = "medium"
+auto_compact_threshold_percent = 85
+
+[[providers]]
+id = "local"
+api = "chat_completions"
+base_url = "http://localhost:8000/v1"
+auth = "none"
+
+[[providers.models]]
+id = "example"
+parallel_tool_calls = false
+reasoning = true
+thinking_level = "high"
+
+[providers.models.thinking_level_map]
+low = "low"
+medium = "medium"
+high = "high"
+```
+
+The same model fields work in `[[models]]` for the implicit provider. Use `[models.thinking_level_map]` there.
+
+- `parallel_tool_calls` overrides the model's discovered parallel tool calling capability. Omit it to allow discovery.
+- `reasoning` defaults to `false`, which ignores the map. With `reasoning = true`, provide at least one valid mapping or Tandrio skips the model. Keys are Tandrio levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Values are the nonempty strings the provider expects. Include only supported levels.
+- A model's `thinking_level` selects a key in its map. If missing or invalid, Tandrio uses the top-level `default_thinking_level` (default `medium`) adjusted to the model's supported levels. The example starts at `high`.
+- `auto_compact_threshold_percent` sets the percentage of the context window that triggers automatic compaction. It defaults to `85`. Use an integer from `1` to `100`. Tandrio warns and ignores values of `0` or `101`–`255`. Values outside `0`–`255` fail to parse.
+
+## Prompt cache
+
+The top-level `prompt_cache` switch defaults to `true`. Set it to `false` to disable Tandrio's cache controls for all providers. A model can override individual provider settings, including a provider's local switch, but cannot override the global switch. Other top-level cache options belong to the implicit provider. For named providers, set them in `[[providers]]` or `[[providers.models]]`.
+
+For an endpoint that supports explicit breakpoints, add these fields to the provider or model table before opening any nested tables.
+
+```toml
+supports_prompt_cache_breakpoints = true
+prompt_cache_mode = "explicit"
+prompt_cache_ttl = "30m"
+prompt_cache_breakpoint = "auto"
+```
+
+| Setting | Behavior |
+| --- | --- |
+| `prompt_cache` | Enables cache controls globally or for a specific provider or model. Cache hits depend on the server. |
+| `supports_prompt_cache_key` | Allows Chat Completions and Responses to send a cache key. The default depends on the API and host. |
+| `shared_prompt_cache` | When `true`, allows related sessions to use a shared task key when available. Defaults to `false`. |
+| `prompt_cache_key` | Pins a nonblank key in place of the generated session and model key. Requires cache key support. |
+| `prompt_cache_session_header` | Names a request header for the session identifier. An empty string disables it. The default for OpenAI-compatible requests to `api.x.ai` is `x-grok-conv-id`. |
+| `supports_prompt_cache_breakpoints` | Overrides automatic breakpoint support detection for the host and model. Enable only for compatible endpoints. |
+| `prompt_cache_mode` | `"implicit"` (default) lets the server identify prefixes. `"explicit"` requires breakpoint support. |
+| `prompt_cache_ttl` | Requests `"30m"` (default) or `"12h"` retention. Only Responses supports `"12h"` with breakpoint support. |
+| `prompt_cache_breakpoint` | In explicit mode, `"auto"` (default) adds automatically selected markers. `"none"` disables automatic markers. |
+
+On compatible endpoints, set at least one of `prompt_cache_mode` or `prompt_cache_ttl` to send these options. If you omit both, Tandrio sends no mode, TTL or breakpoint selection. The defaults in the table apply when you set just one of the two.
+
+Messages uses its own cache controls and warns when it ignores mode, TTL or breakpoint selection. Chat Completions and Responses omit these three options when breakpoint support is absent, except that explicit mode raises a configuration error. With breakpoint support, Chat Completions rejects `"12h"`.
+
+## Sessions
+
 Sessions are JSONL files:
 
 ```text
@@ -185,6 +271,28 @@ Provider opaque state (Messages thinking signatures, Responses raw output items)
 
 `/rewind` opens a picker of rewindable user prompts (including turns captured into a sidecar before compaction) and defaults to the latest. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
 
+## Background tasks
+
+Set these top-level options before the first TOML table. Log limits use MiB (1,048,576 bytes).
+
+| Setting | Default | Scope |
+| --- | ---: | --- |
+| `background_task_auto_wake` | `true` | Allows background task completion to wake the agent. Set to `false` to disable automatic wake-up. |
+| `task_log_limit_mib` | `64` | Log budget for one background task. |
+| `task_log_session_limit_mib` | `256` | Combined task log budget for the session. |
+
+## Git worktrees
+
+```toml
+[worktree]
+mode = "ask"
+clone_deps = true
+```
+
+For interactive `/new` and `/fork` in a Git repository, `mode` applies when you leave the worktree choice unspecified. Use `"ask"` (default) to choose each time, `"always"` to create a worktree or `"never"` to stay in the current directory. Use `--worktree` to request a worktree at startup.
+
+`clone_deps` defaults to `true`. Tandrio attempts a copy-on-write clone of eligible dependency directories ignored by Git in both trees. Setting it to `false` skips this automatic step. Tandrio still processes explicit entries in `.worktreeinclude`.
+
 ## Workspace trust
 
 The interactive startup card records the canonical directory in `[workspace].trusted_roots` or `[workspace].restricted_roots` in the user configuration (`$TANDRIO_HOME/config.toml`, normally `~/.tandrio/config.toml`). The latter suppresses the question while keeping the usual restrictions for an untrusted workspace. Remove the directory from the saved list to be asked again. Changes apply to the exact directory. Verified Tandrio-managed worktrees can also inherit trust from the source repository.
@@ -200,9 +308,63 @@ Headless `-p` runs use the same trust settings without showing the card. A permi
 ```toml
 [subagents]
 max_resident = 6
+wait_min_ms = 10000
+wait_default_ms = 30000
+wait_max_ms = 3600000
 ```
 
 `max_resident` defaults to `6` and limits how many subagents can stay resident across the entire session tree. Idle subagents count toward the limit. The root session does not. Set `max_resident = 0` to disable subagent creation.
+
+The following settings control the timeout for each `wait_agent` call. All values are in milliseconds.
+
+| Setting | Default | Behavior |
+| --- | ---: | --- |
+| `wait_min_ms` | 10,000 (10 seconds) | Raises any smaller non-negative `timeout_ms`, including `0`, to this minimum. |
+| `wait_default_ms` | 30,000 (30 seconds) | Applies when the caller omits `timeout_ms`. |
+| `wait_max_ms` | 3,600,000 (1 hour) | Rejects any `timeout_ms` above this maximum. |
+
+`wait_agent` also rejects negative timeouts. If you override only some settings, the others keep their defaults. The resulting values must satisfy `0 < wait_min_ms <= wait_default_ms <= wait_max_ms`.
+
+## Custom subagent roles
+
+Define a role under `[subagents.roles.<name>]`. Use the table name as the `agent_type` when [spawning a subagent](subagents.md). This example gives a fresh-context reader a single tool and requires a structured result.
+
+```toml
+[subagents.roles.reader]
+description = "Summarize a file supplied by the parent."
+instructions = "Read the requested file and summarize its main points."
+allowed_tools = ["read_file"]
+can_delegate = false
+can_background_bash = false
+max_turns = 8
+default_model = "@default"
+fork_turns = "none"
+prompt_mode = "extend"
+
+[subagents.roles.reader.output]
+type = "object"
+required = ["summary"]
+properties = { summary = { type = "string" } }
+additionalProperties = false
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Optional. Must match the role's table name. |
+| `description` | Short description that helps the parent select a role. |
+| `instructions` | Role instructions for a fresh context. |
+| `allowed_tools` | Restricts the role to listed tools within the parent's permissions. Alias `tools`. Include `tool_search` and `tool_call` for deferred tools. |
+| `disallowed_tools` | Excludes named tools from the role's available set. |
+| `default_model` | A model ID, `@default` or `@small`. Omit or use `inherit` to leave the role unbound. Alias `model`. See [model selection](#subagent-model-selection). |
+| `default_reasoning_effort` | Preferred thinking level. Aliases are `reasoning_effort`, `thinking-level` and `thinking_level`. |
+| `can_delegate` | Allows further delegation when the parent and available tools permit it. Defaults to `false` for custom roles. |
+| `can_background_bash` | Allows background Bash when Bash is available. Defaults to whether the role's tool lists permit `bash`. |
+| `max_turns` | Caps model turns per segment. Defaults to the parent's limit. Tandrio raises zero to one and caps the result at the parent's limit. |
+| `prompt_mode` | `"extend"` (default) or `"full"` for a fresh context. |
+| `fork_turns` | `"none"` starts fresh. `"all"` inherits history and the parent model. A spawn request can override the role preference. |
+| `output` | JSON Schema expressed as a TOML table for the child's final result. |
+
+Use one spelling per field. Unknown role fields cause a configuration error.
 
 ## Subagent prompts
 
@@ -271,3 +433,20 @@ When using the implicit top-level provider (no `[[providers]]` array), set `prov
   - **Privacy:** The main-model review sends the redacted approval context to the configured main provider. If the small model is local and the main provider is remote, a fallback sends that context off-machine.
   - `--auto`, `--bypass`, and `--accept-edits` are mutually exclusive CLI flags (combining any two exits with code 2); in the TUI, `Shift+Tab` and `/settings` cycle `default` → `accept-edits` → `auto` → `always-approve`.
 - **`/effort auto`:** On reasoning-capable models, `/effort auto` classifies per-turn prompt difficulty (`simple` / `medium` / `complex`, clamped to the model's supported thinking levels) via `[small_model]` (or the active main model when `[small_model]` is unconfigured, 4s timeout) and falls back cleanly to the clamped `default_thinking_level` on timeout, error, or unavailability. `/effort auto` is persisted per session in `<session>.config.json` (never written to `config.toml`), displays `auto` in the model footer and `auto (base: <level>)` in `/status`, restores on `--resume`, `/resume`, and ACP `session/load` on reasoning-capable models, and resets on `/new`, `/clear`, switching to a non-reasoning model, or `/rewind` to a non-reasoning model.
+
+## ACP configuration
+
+For ACP deployments, see the [ACP setup guide](acp/usage.md) for local and remote examples. These tables belong in `config.toml`.
+
+| Table | Settings |
+| --- | --- |
+| `[acp]` | `active_profile` selects a named workspace profile. `secure_entry_url` optionally sets the HTTPS login entry point. |
+| `[[acp.workspace_profiles]]` | Define `name`, `namespace`, `trusted_roots` and `writable_roots`. Remote namespaces also require a workspace `service` with optional `service_args`. |
+| `[acp.helper]` | Configure the helper `program`, optional `args` and `shared_root`. |
+| `[acp.limits]` | Override individual server limits. Omitted values retain server defaults. Zero is invalid. |
+
+The available limits are grouped by unit below.
+
+- **Bytes** — `frame_bytes`, `text_bytes`, `metadata_bytes`, `image_raw_bytes`, `attachment_raw_bytes`, `outbound_bytes`.
+- **Counts** — `max_blocks`, `max_images`, `resident_sessions`, `parallel_foreground_turns`, `outbound_items`, `permissions_per_session`, `reverse_rpcs_per_connection`.
+- **Milliseconds** — `short_rpc_ms`, `output_idle_ms`, `cleanup_soft_ms`, `cleanup_hard_ms`.
