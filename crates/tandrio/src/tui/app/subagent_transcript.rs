@@ -31,12 +31,9 @@ pub(super) struct ChildMirror {
     // The manager can reject a successful model response. Keep its reason
     // alongside the original TurnEnded so disk matching still sees final_text.
     validation_failures: HashMap<usize, String>,
-    latest_tool: Option<ChildTool>,
-}
-
-struct ChildTool {
-    started: usize,
-    finished: bool,
+    // Index the existing event buffer. Concurrent calls can have identical summaries.
+    running_tools: Vec<usize>,
+    last_finished_tool: Option<usize>,
 }
 
 impl ChildMirror {
@@ -50,22 +47,21 @@ impl ChildMirror {
         let index = self.events.len();
         match event {
             SessionEvent::PromptStarted { .. } | SessionEvent::TurnEnded { .. } => {
-                self.latest_tool = None;
+                self.running_tools.clear();
+                self.last_finished_tool = None;
             }
-            SessionEvent::ToolStarted { .. } => {
-                self.latest_tool = Some(ChildTool {
-                    started: index,
-                    finished: false,
-                });
+            SessionEvent::ToolStarted { call_id, .. } => {
+                self.running_tools.retain(|&i| !matches!(
+                    &self.events[i], SessionEvent::ToolStarted { call_id: id, .. } if id == call_id
+                ));
+                self.running_tools.push(index);
+                self.last_finished_tool = None;
             }
             SessionEvent::ToolFinished { call_id, .. } => {
-                if let Some(tool) = &mut self.latest_tool {
-                    if matches!(
-                        &self.events[tool.started],
-                        SessionEvent::ToolStarted { call_id: id, .. } if id == call_id
-                    ) {
-                        tool.finished = true;
-                    }
+                if let Some(pos) = self.running_tools.iter().position(|&i| matches!(
+                    &self.events[i], SessionEvent::ToolStarted { call_id: id, .. } if id == call_id
+                )) {
+                    self.last_finished_tool = Some(self.running_tools.remove(pos));
                 }
             }
             _ => {}
@@ -93,15 +89,16 @@ impl ChildMirror {
     }
 
     fn activity_finished(&self, row: &tools::AgentSnapshot) -> bool {
-        let Some(tool) = self.latest_tool.as_ref().filter(|tool| tool.finished) else {
-            return false;
+        let matches_row = |index: usize| {
+            matches!(
+                &self.events[index],
+                SessionEvent::ToolStarted { name, summary, .. }
+                    if row.activity_name.as_ref() == Some(name)
+                        && row.activity_summary.as_ref().is_none_or(|text| text == summary)
+            )
         };
-        matches!(
-            &self.events[tool.started],
-            SessionEvent::ToolStarted { name, summary, .. }
-                if row.activity_name.as_ref() == Some(name)
-                    && row.activity_summary.as_ref().is_none_or(|text| text == summary)
-        )
+        self.last_finished_tool.is_some_and(matches_row)
+            && !self.running_tools.iter().copied().any(matches_row)
     }
 
     fn only_restored_failures(&self) -> bool {
@@ -319,18 +316,16 @@ fn child_failure_reason(message: &str) -> String {
 }
 
 fn child_activity(row: &tools::AgentSnapshot, width: usize) -> Option<String> {
-    if row.status != tools::AgentStatus::Running || width == 0 {
+    if row.status != tools::AgentStatus::Running || row.waiting_for_approval || width == 0 {
         return None;
     }
     let name = row.activity_name.as_deref().filter(|s| !s.is_empty())?;
     let summary = row.activity_summary.as_deref().unwrap_or_default();
+    // Coordination actions sanitize the target before adding presentation quotes.
     let activity =
         crate::tui::transcript::subagent_action_for(Some(&row.canonical_path), name, summary)
             .unwrap_or_else(|| {
-                // A bash summary can include the full command after the first line.
-                let summary = summary.lines().next().unwrap_or_default();
-                let label = crate::tui::tool_label(name);
-                child_diagnostic(&format!("{label} {summary}"))
+                child_diagnostic(&crate::tui::render::tool_activity_text(name, summary))
             });
     (!activity.is_empty()).then(|| truncate_ellipsis(&activity, width))
 }
@@ -2086,12 +2081,10 @@ impl TuiView {
             .agent_path
             .strip_prefix("/root/")
             .unwrap_or(&view.agent_path);
-        let status = snap.map(|row| row.status);
-        let state = match status {
-            Some(tools::AgentStatus::PendingInit) => "starting",
-            Some(tools::AgentStatus::Completed) => "finished",
-            Some(tools::AgentStatus::Errored) => "failed",
-            Some(status) => subagents_overlay::status_word(status),
+        let state = match snap {
+            Some(row) => {
+                crate::tui::render::subagent_status_word(row.status, row.waiting_for_approval)
+            }
             None if view.missing => "unavailable",
             None => "unknown",
         };

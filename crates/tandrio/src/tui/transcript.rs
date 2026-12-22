@@ -109,6 +109,7 @@ pub enum TranscriptEntry {
         agent_id: String,
         submission_id: Option<String>,
         status: tools::AgentStatus,
+        waiting_for_approval: bool,
         task_line: Option<String>,
         activity_name: Option<String>,
         activity_summary: Option<String>,
@@ -279,17 +280,24 @@ impl TranscriptModel {
     }
 
     #[cfg(test)]
-    pub(crate) fn subagent_status(&self, agent_path: &str) -> Option<tools::AgentStatus> {
+    pub(crate) fn subagent_status(&self, agent_path: &str) -> Option<(tools::AgentStatus, bool)> {
         self.entries
             .iter()
             .rev()
             .find_map(|entry| match entry {
                 TranscriptEntry::SubagentRow {
-                    agent_id, status, ..
-                } if agent_id == agent_path => Some(*status),
+                    agent_id,
+                    status,
+                    waiting_for_approval,
+                    ..
+                } if agent_id == agent_path => Some((*status, *waiting_for_approval)),
                 _ => None,
             })
-            .or_else(|| self.subagent_snapshots.get(agent_path).map(|s| s.status))
+            .or_else(|| {
+                self.subagent_snapshots
+                    .get(agent_path)
+                    .map(|s| (s.status, s.waiting_for_approval))
+            })
     }
 
     pub fn set_run_edit_cards(&mut self, cards: RunEditCards) {
@@ -645,7 +653,7 @@ impl TranscriptModel {
                 self.finish_assistant();
             }
             SessionEvent::Retrying { .. } => {
-                self.settle_unfinished_tools();
+                self.settle_unfinished_tools(InvocationOutcome::Failed);
                 self.live_tool_start = EntryId(self.next_entry_id);
             }
             SessionEvent::ToolCallWriting { .. } => {
@@ -701,7 +709,10 @@ impl TranscriptModel {
             SessionEvent::TurnEnded { outcome, .. } => {
                 self.finish_thought(tick);
                 self.finish_assistant();
-                self.settle_unfinished_tools();
+                self.settle_unfinished_tools(match outcome {
+                    TurnOutcome::Cancelled => InvocationOutcome::Cancelled,
+                    _ => InvocationOutcome::Failed,
+                });
                 self.apply_turn_ended(outcome, tick);
                 self.turn_started = None;
                 self.live_tool_start = EntryId(self.next_entry_id);
@@ -833,17 +844,8 @@ impl TranscriptModel {
             if is_edit_tool(name, display) {
                 record_failed_edit(summary, output, display, "");
             }
-            if let Some(ToolDisplayData::Mcp(mcp)) = display {
-                *summary = mcp_header_summary(
-                    &mcp.server,
-                    &mcp.tool,
-                    mcp_status_label(InvocationOutcome::Denied),
-                );
-            } else if let Some(ToolDisplayData::Skill(skill)) = display {
-                *summary = skill_header_summary(
-                    &skill.name,
-                    skill_status_label(InvocationOutcome::Denied),
-                );
+            if let Some(header) = tool_outcome_header(display.as_ref(), InvocationOutcome::Denied) {
+                *summary = header;
             }
             failed = true;
         }
@@ -1788,6 +1790,7 @@ impl TranscriptModel {
         if let TranscriptEntry::SubagentRow {
             task_line: quote,
             status: row_status,
+            waiting_for_approval,
             follow_up: row_follow,
             submission_id: row_submission,
             activity_name,
@@ -1802,6 +1805,7 @@ impl TranscriptModel {
             *row_follow = follow_up;
             *row_submission = stored_submission;
             if !merged {
+                *waiting_for_approval = false;
                 *activity_name = None;
                 *activity_summary = None;
                 *segment_started_at = None;
@@ -2336,17 +2340,22 @@ impl TranscriptModel {
         self.entries.get_mut(index)
     }
 
-    fn settle_unfinished_tools(&mut self) {
+    fn settle_unfinished_tools(&mut self, outcome: InvocationOutcome) {
         let mut changed = false;
         for entry in &mut self.entries {
             if let TranscriptEntry::Tool {
                 id,
                 status: status @ ToolStatus::Running,
+                summary,
+                display,
                 ..
             } = entry
             {
                 if *id >= self.live_tool_start {
                     *status = ToolStatus::Failed;
+                    if let Some(header) = tool_outcome_header(display.as_ref(), outcome) {
+                        *summary = header;
+                    }
                     changed = true;
                 }
             }
@@ -2401,10 +2410,8 @@ impl TranscriptModel {
             {
                 *stored_display = display;
             }
-            if let Some(ToolDisplayData::Mcp(mcp)) = stored_display {
-                *summary = mcp_header_summary(&mcp.server, &mcp.tool, mcp_status_label(outcome));
-            } else if let Some(ToolDisplayData::Skill(skill)) = stored_display {
-                *summary = skill_header_summary(&skill.name, skill_status_label(outcome));
+            if let Some(header) = tool_outcome_header(stored_display.as_ref(), outcome) {
+                *summary = header;
             } else if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
                 if succeeded || summary.is_empty() || looks_like_path_failure_summary(final_summary)
                 {
@@ -3137,6 +3144,7 @@ fn subagent_row_entry(
         submission_id,
         status,
         task_line,
+        waiting_for_approval: false,
         activity_name: None,
         activity_summary: None,
         segment_started_at,
@@ -3181,6 +3189,7 @@ fn apply_snapshot_to_entry(
 ) {
     let TranscriptEntry::SubagentRow {
         status,
+        waiting_for_approval,
         task_line,
         activity_name,
         activity_summary,
@@ -3226,6 +3235,7 @@ fn apply_snapshot_to_entry(
         }
     }
     *status = snapshot.status;
+    *waiting_for_approval = snapshot.waiting_for_approval;
     *task_line = snapshot
         .task_line
         .as_deref()
@@ -3285,6 +3295,25 @@ fn todo_write_failure(detail: &str) -> String {
         "Todo list not updated".to_string()
     } else {
         format!("Todo list not updated · {reason}")
+    }
+}
+
+// These tools carry a status in the summary itself, even when no ToolFinished arrives.
+fn tool_outcome_header(
+    display: Option<&ToolDisplayData>,
+    outcome: InvocationOutcome,
+) -> Option<String> {
+    match display? {
+        ToolDisplayData::Mcp(mcp) => Some(mcp_header_summary(
+            &mcp.server,
+            &mcp.tool,
+            mcp_status_label(outcome),
+        )),
+        ToolDisplayData::Skill(skill) => Some(skill_header_summary(
+            &skill.name,
+            skill_status_label(outcome),
+        )),
+        _ => None,
     }
 }
 
@@ -6942,6 +6971,71 @@ mod tests {
             result_truncated: false,
             result_unknown: unknown,
         })
+    }
+
+    #[test]
+    fn unfinished_mcp_and_skill_summaries_follow_retry_and_turn_end() {
+        for (event, expected) in [
+            (
+                SessionEvent::Retrying {
+                    request_id: "req".into(),
+                    attempt: 1,
+                    max_retries: 2,
+                    delay: Duration::from_secs(1),
+                    reason: sampler::RetryReasonKind::TransientError,
+                },
+                "failed",
+            ),
+            (
+                SessionEvent::TurnEnded {
+                    prompt_id: "p".into(),
+                    outcome: TurnOutcome::Cancelled,
+                },
+                "cancelled",
+            ),
+            (
+                SessionEvent::TurnEnded {
+                    prompt_id: "p".into(),
+                    outcome: TurnOutcome::Empty,
+                },
+                "failed",
+            ),
+        ] {
+            let mut t = TranscriptModel::default();
+            t.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "c".into(),
+                    name: "docs__search".into(),
+                    summary: "MCP · docs / search · running".into(),
+                    display: Some(mcp_display("docs", "search", "{}", "", false)),
+                },
+                now(),
+                tick(),
+            );
+            t.apply_event(
+                &SessionEvent::ToolStarted {
+                    call_id: "s".into(),
+                    name: "load_skill".into(),
+                    summary: "Skill review  loading".into(),
+                    display: Some(empty_skill_display("review")),
+                },
+                now(),
+                tick(),
+            );
+            t.apply_event(&event, now(), tick());
+            let TranscriptEntry::Tool {
+                status, summary, ..
+            } = &t.entries()[0]
+            else {
+                panic!("missing tool")
+            };
+            assert_eq!(*status, ToolStatus::Failed);
+            assert_eq!(summary, &format!("MCP · docs / search · {expected}"));
+            let TranscriptEntry::Tool { summary, .. } = &t.entries()[1] else {
+                panic!("missing skill")
+            };
+            assert_eq!(summary, &format!("Skill review  {expected}"));
+        }
     }
 
     #[test]

@@ -628,12 +628,16 @@ fn writing_and_running_tools_have_specific_status_labels_and_colors() {
     v.apply_event(&SessionEvent::ToolStarted {
         call_id: "c1".into(),
         name: "bash".into(),
-        summary: "cargo test".into(),
+        summary: "Run tests.\n$ cargo test".into(),
         display: None,
     });
     v.tick(started);
     let (running_y, running) = row_above_input(&v);
-    assert!(running.contains("Running cargo test…"), "{running:?}");
+    assert!(running.contains(" Run tests. "), "{running:?}");
+    assert!(
+        !running.contains("Running") && !running.contains("cargo test"),
+        "{running:?}"
+    );
     assert_eq!(
         v.test_backend().buffer()[(content_x(&v), running_y)].fg,
         rgb(OK)
@@ -677,7 +681,7 @@ fn concurrent_tools_keep_running_status_until_all_finish() {
         .iter()
         .map(|span| span.content.as_ref())
         .collect::<String>();
-    assert!(text.contains("Running slow command…"), "{text:?}");
+    assert!(text.contains(" slow command "), "{text:?}");
 
     v.apply_event(&SessionEvent::ToolFinished {
         call_id: "slow".into(),
@@ -957,6 +961,22 @@ fn narrow_status_drops_right_metadata_in_order() {
         !tiny.spans.is_empty() && !tiny.spans[0].content.is_empty(),
         "left spinner must remain at width 1"
     );
+}
+
+#[test]
+fn multiline_toast_avoids_repeated_punctuation_and_keeps_history_hint() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    for (input, expected) in [
+        ("Failed.\ndetail", "Failed. · /status"),
+        ("Loading…\ndetail", "Loading… · /status"),
+        ("失败！\ndetail", "失败！ · /status"),
+        ("Incomplete\ndetail", "Incomplete… · /status"),
+        ("Done\n", "Done"),
+    ] {
+        v.toast(input, Duration::from_secs(2), ToastKind::Danger);
+        let line = v.prepare_toast_line(80).unwrap().to_string();
+        assert_eq!(line.trim(), expected);
+    }
 }
 
 #[test]

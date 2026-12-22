@@ -429,15 +429,14 @@ impl ScrollbackCache {
             .iter_mut()
             .take_while(|e| e.start_line < offset.saturating_add(height))
         {
-            if !matches!(
-                entry.snapshot,
-                TranscriptEntry::SubagentRow {
-                    status: tools::AgentStatus::Running,
-                    ..
-                }
-            ) {
+            let TranscriptEntry::SubagentRow {
+                status: tools::AgentStatus::Running,
+                waiting_for_approval,
+                ..
+            } = entry.snapshot
+            else {
                 continue;
-            }
+            };
             let Some(line) = entry.lines.first_mut() else {
                 continue;
             };
@@ -447,7 +446,7 @@ impl ScrollbackCache {
             else {
                 continue;
             };
-            if let Some(icon) = fresh.spans.first_mut() {
+            if let Some(icon) = fresh.spans.first_mut().filter(|_| !waiting_for_approval) {
                 let frames = super::turn_status::STATUS_SPINNER_FRAMES;
                 icon.text = frames
                     [(frame as usize).wrapping_add(entry.id.spinner_phase()) % frames.len()]

@@ -46,6 +46,13 @@ pub enum AdmissionMode {
     Closed,
 }
 
+#[derive(Debug)]
+struct ActiveTool {
+    call_id: String,
+    name: String,
+    summary: String,
+}
+
 /// Logical identity and persistent in-memory state of one node in the agent tree.
 #[derive(Debug)]
 pub struct TreeNode {
@@ -82,8 +89,7 @@ pub struct TreeNode {
     pub drain_lock: Arc<tokio::sync::Mutex<()>>,
     pub undelivered_result_reason: Option<String>,
     pub task_line: Option<String>,
-    pub activity_name: Option<String>,
-    pub activity_summary: Option<String>,
+    active_tools: Vec<ActiveTool>,
     pub segment_started_at: Option<String>,
     segment_timer: Option<(String, std::time::Instant)>,
     segment_elapsed_ms: Option<u64>,
@@ -126,8 +132,7 @@ impl TreeNode {
             drain_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
             task_line: None,
-            activity_name: None,
-            activity_summary: None,
+            active_tools: Vec::new(),
             segment_started_at: None,
             segment_timer: None,
             segment_elapsed_ms: None,
@@ -178,8 +183,7 @@ impl TreeNode {
             drain_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
             task_line: None,
-            activity_name: None,
-            activity_summary: None,
+            active_tools: Vec::new(),
             segment_started_at: None,
             segment_timer: None,
             segment_elapsed_ms: None,
@@ -221,12 +225,36 @@ impl TreeNode {
             drain_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: record.undelivered_result_reason.clone(),
             task_line: record.snapshot.task_line.clone(),
-            activity_name: None,
-            activity_summary: None,
+            active_tools: Vec::new(),
             segment_started_at: record.snapshot.segment_started_at.clone(),
             segment_timer: None,
             segment_elapsed_ms: record.snapshot.segment_elapsed_ms,
         }
+    }
+
+    pub(super) fn start_tool(&mut self, call_id: &str, name: &str, summary: &str) {
+        self.active_tools.retain(|tool| tool.call_id != call_id);
+        self.active_tools.push(ActiveTool {
+            call_id: call_id.into(),
+            name: name.into(),
+            summary: summary.into(),
+        });
+    }
+
+    // Only the most recently started outstanding call is visible in the snapshot.
+    pub(super) fn finish_tool(&mut self, call_id: &str) -> bool {
+        let visible = self
+            .active_tools
+            .last()
+            .is_some_and(|tool| tool.call_id == call_id);
+        self.active_tools.retain(|tool| tool.call_id != call_id);
+        visible
+    }
+
+    pub(super) fn clear_tool_activity(&mut self) -> bool {
+        let changed = !self.active_tools.is_empty();
+        self.active_tools.clear();
+        changed
     }
 
     // AgentWake turns do not emit PromptStarted. Start the clock on admission
@@ -241,8 +269,7 @@ impl TreeNode {
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             std::time::Instant::now(),
         ));
-        self.activity_name = None;
-        self.activity_summary = None;
+        self.clear_tool_activity();
     }
 
     pub(super) fn finish_segment(&mut self) {
@@ -288,8 +315,8 @@ impl TreeNode {
             session_path: self.session_path.clone(),
             reload_failure: self.reload_failure.map(|err| err.as_str().to_string()),
             task_line: self.task_line.clone(),
-            activity_name: self.activity_name.clone(),
-            activity_summary: self.activity_summary.clone(),
+            activity_name: self.active_tools.last().map(|tool| tool.name.clone()),
+            activity_summary: self.active_tools.last().map(|tool| tool.summary.clone()),
             segment_started_at: self
                 .segment_timer
                 .as_ref()
@@ -2079,8 +2106,6 @@ impl TreeState {
             node.last_turn_full_message = None;
             node.last_turn_full_truncated = false;
             node.last_turn_id = Some(finished_turn_id.to_string());
-            node.activity_name = None;
-            node.activity_summary = None;
         }
         self.touch_lru(session_id);
         self.admitted_turns.insert(
@@ -2721,6 +2746,37 @@ mod tests {
 
         seed_resident_child(&mut tree, "p", "p", AgentStatus::PendingInit, 0);
         assert_eq!(tree.pick_eviction_victim(&excluded, &has_active_bash), None);
+    }
+
+    #[test]
+    fn subagent_tool_activity_tracks_overlapping_calls_and_clears_on_wake() {
+        let mut tree = TreeState::new("root-1", 2);
+        seed_resident_child(&mut tree, "child", "worker", AgentStatus::Running, 0);
+        let node = tree.nodes_by_session.get_mut("child").unwrap();
+        node.start_tool("a", "read_file", "a.rs");
+        node.start_tool("b", "bash", "Run tests");
+        node.start_tool("c", "bash", "Run tests");
+        assert!(!node.finish_tool("b"));
+        assert!(!node.finish_tool("unknown"));
+        assert_eq!(
+            node.to_snapshot(true, None, false)
+                .activity_summary
+                .as_deref(),
+            Some("Run tests")
+        );
+        assert!(node.finish_tool("c"));
+        assert_eq!(
+            node.to_snapshot(true, None, false)
+                .activity_summary
+                .as_deref(),
+            Some("a.rs")
+        );
+        assert!(node.finish_tool("a"));
+        let idle = node.to_snapshot(true, None, false);
+        assert!(idle.activity_name.is_none() && idle.activity_summary.is_none());
+        node.start_tool("a", "bash", "Run tests");
+        node.start_segment();
+        assert!(node.to_snapshot(true, None, false).activity_name.is_none());
     }
 
     #[test]

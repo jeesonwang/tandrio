@@ -9241,8 +9241,7 @@ async fn route_turn_terminal_shared(
         let sender_resident = state.runtimes_by_session.contains_key(session_id);
         let Some(sender_path) = state.nodes_by_session.get_mut(session_id).map(|node| {
             if !superseded_or_retired {
-                node.activity_name = None;
-                node.activity_summary = None;
+                node.clear_tool_activity();
             }
             node.canonical_path.clone()
         }) else {
@@ -10275,6 +10274,39 @@ async fn emit_child_transcript(
     }
 }
 
+fn update_child_activity(
+    state: &mut TreeState,
+    session_id: &str,
+    runtime_gen: u64,
+    event: &SessionEvent,
+) -> bool {
+    // A stopped event task may still drain packets after the child was reloaded.
+    if state
+        .runtimes_by_session
+        .get(session_id)
+        .is_none_or(|rt| rt.runtime_gen != runtime_gen)
+    {
+        return false;
+    }
+    let Some(node) = state.nodes_by_session.get_mut(session_id) else {
+        return false;
+    };
+    match event {
+        SessionEvent::ToolStarted {
+            call_id,
+            name,
+            summary,
+            ..
+        } => {
+            node.start_tool(call_id, name, summary);
+            true
+        }
+        SessionEvent::ToolFinished { call_id, .. } => node.finish_tool(call_id),
+        SessionEvent::Retrying { .. } => node.clear_tool_activity(),
+        _ => false,
+    }
+}
+
 async fn handle_child_event(
     shared: &Arc<SharedTree>,
     session_id: &str,
@@ -10345,19 +10377,16 @@ async fn handle_child_event(
             )
             .await
         }
-        SessionEvent::ToolStarted {
-            ref name,
-            ref summary,
-            ..
-        } => {
-            {
+        SessionEvent::ToolStarted { .. }
+        | SessionEvent::ToolFinished { .. }
+        | SessionEvent::Retrying { .. } => {
+            let changed = {
                 let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(node) = state.nodes_by_session.get_mut(session_id) {
-                    node.activity_name = Some(name.clone());
-                    node.activity_summary = Some(summary.clone());
-                }
+                update_child_activity(&mut state, session_id, runtime_gen, &event)
+            };
+            if changed {
+                emit_subagent_updated(shared, session_id);
             }
-            emit_subagent_updated(shared, session_id);
             emit_child_transcript(
                 shared,
                 stop,

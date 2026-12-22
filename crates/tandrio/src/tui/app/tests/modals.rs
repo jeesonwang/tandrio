@@ -5365,9 +5365,7 @@ fn rewind_confirmation_and_status_are_both_visible_and_y_only_confirms_rewind() 
     assert!(buffer_has(&v, "Rewind conversation to"));
     assert!(buffer_has(&v, "(○) Rewind"));
     let conf_y = find_row(&v, "Rewind conversation to").expect("confirmation row");
-    let status_y = find_row(&v, "Running")
-        .or_else(|| find_row(&v, "Waiting for response"))
-        .expect("status row beside confirmation");
+    let status_y = find_row(&v, "Ctrl+C stop").expect("status row beside confirmation");
     assert_ne!(
         conf_y,
         status_y,

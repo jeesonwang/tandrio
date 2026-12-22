@@ -263,7 +263,7 @@ impl TuiView {
     pub(crate) fn subagent_row_status_label(&self, agent_path: &str) -> Option<&'static str> {
         self.transcript
             .subagent_status(agent_path)
-            .map(subagents_overlay::status_word)
+            .map(|(status, waiting)| crate::tui::render::subagent_status_word(status, waiting))
     }
 
     pub(super) fn record_selected_subagent_open(&mut self) {
