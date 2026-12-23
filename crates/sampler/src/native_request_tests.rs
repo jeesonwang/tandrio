@@ -539,7 +539,7 @@ fn native_request_encoded_value_keeps_copy_guards_until_both_are_dropped() {
             _ => unreachable!(),
         };
         let original = budget.snapshot();
-        let (body, charges) =
+        let (body, charges, _) =
             encode_body(backend, &request, 32, false, true, Some(budget.clone())).unwrap();
         assert!(!charges.is_empty());
         assert!(charges.iter().all(|charge| charge.belongs_to(&budget)));
@@ -596,7 +596,7 @@ fn native_request_encoding_budget_rejection_preserves_request_and_allows_retry()
 
         drop(pressure);
         assert_eq!(budget.snapshot(), original);
-        let (body, charges) =
+        let (body, charges, _) =
             encode_body(backend, &request, 32, false, true, Some(budget.clone())).unwrap();
         assert!(!charges.is_empty());
         drop(body);
@@ -617,13 +617,14 @@ fn pc_fallback_disabled_fits_budget_before_markers_are_charged() {
         vec![],
     )
     .into();
-    let (plain, _) = encode_body(backend, &request, 32, false, false, None).unwrap();
+    let (plain, _, _) = encode_body(backend, &request, 32, false, false, None).unwrap();
     let budget = ContentBudget::new(32, serde_json::to_vec(&plain).unwrap().len());
     assert!(matches!(
         encode_body(backend, &request, 32, false, true, Some(budget.clone())),
         Err(SamplingError::BudgetExceeded { .. })
     ));
-    let (body, _charges) = encode_body(backend, &request, 32, false, false, Some(budget)).unwrap();
+    let (body, _charges, _) =
+        encode_body(backend, &request, 32, false, false, Some(budget)).unwrap();
     assert_eq!(body, plain);
 }
 
@@ -656,18 +657,22 @@ async fn pc_fallback_options_then_basic() {
         let mut config = configuration();
         config.api_backend = ApiBackend::Messages;
         config.auth_scheme = protocol::AuthScheme::None;
-        let mut format = Full;
+        let mut format = RequestCacheFormat::new(Full);
         let empty_headers = ResolvedRequestHeaders {
             pairs: Vec::new(),
             dynamic_pairs: Vec::new(),
             command_keys: Vec::new(),
             has_dynamic_values: false,
         };
+        let payload =
+            ConversationRequest::new(config.provider_scope.clone(), vec![], vec![]).into();
+        let mut trace = RequestTrace::streaming(&config, &payload, "cache-fallback");
         let result = send_encoded(
             &config,
             &crate::client::sampling_client(),
             &server.uri(),
-            None,
+            &payload,
+            &mut trace,
             &empty_headers,
             &CancellationToken::new(),
             &mut format,

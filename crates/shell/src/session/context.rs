@@ -54,6 +54,7 @@ pub(super) struct Projection {
 
 #[derive(Default)]
 pub struct ContextState {
+    prefix_guard: protocol::PrefixEpochGuard,
     anchor: std::sync::Mutex<Option<Projection>>,
     // Usage can be confirmed or withdrawn without changing the model or history revision.
     anchor_epoch: std::sync::atomic::AtomicU64,
@@ -87,15 +88,42 @@ fn valid_system_spans(text: &str, spans: &[agent::PromptSpan]) -> bool {
     cursor == text.len()
 }
 
+const UNSPLIT_SYSTEM: &str = "System prompt (unsplit)";
+
 fn unsplit_system_span(text: &str) -> agent::PromptSpan {
     agent::PromptSpan {
         bytes: 0..text.len(),
         kind: agent::PartKind::System,
-        label: "System prompt (unsplit)".to_owned(),
+        label: UNSPLIT_SYSTEM.to_owned(),
     }
 }
 
 impl ContextState {
+    /// Forks may share a routing key, but never a session's diagnostic state.
+    pub(super) fn guard_main_request(
+        &self,
+        request: protocol::RequestPayload,
+        history_epoch: u64,
+        is_fork: bool,
+        system_spans: &[agent::PromptSpan],
+    ) -> protocol::RequestPayload {
+        if is_fork && request.tools.is_empty() {
+            return request;
+        }
+        // Labels can contain arbitrary paths and skill names. The synthetic
+        // fallback span is not evidence that a change came from the base prompt.
+        let sections = system_spans.iter().map(|span| {
+            let kind = match span.kind {
+                agent::PartKind::System if span.label == UNSPLIT_SYSTEM => "unknown",
+                agent::PartKind::System => "system",
+                agent::PartKind::Project => "project",
+                agent::PartKind::Extension => "extension",
+            };
+            (kind, span.bytes.clone())
+        });
+        request.with_prefix_guard_and_sections(&self.prefix_guard, history_epoch, sections)
+    }
+
     pub(crate) fn set_system(&self, text: &str, spans: Vec<agent::PromptSpan>) {
         let mut system = self.system.lock().unwrap_or_else(|e| e.into_inner());
         *system = Some(SystemParts {
@@ -307,6 +335,73 @@ fn projected_used_from_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_diagnostics_use_part_kinds_without_exposing_labels() {
+        use protocol::{ApiBackend, ConversationItem, ConversationRequest, ProviderScope};
+        let state = ContextState::default();
+        let backend = ApiBackend::Responses;
+        let observe = |text: &str, kind| {
+            let request = ConversationRequest::new(
+                ProviderScope::new(backend, "provider", "model"),
+                vec![
+                    ConversationItem::system(text),
+                    ConversationItem::user("hello"),
+                ],
+                vec![],
+            );
+            let body = protocol::conversation::responses::encode_responses(&request).unwrap();
+            let span = match kind {
+                Some(kind) => agent::PromptSpan {
+                    kind,
+                    bytes: 0..text.len(),
+                    label: "private file or skill name".to_owned(),
+                },
+                None => unsplit_system_span(text),
+            };
+            state
+                .guard_main_request(request.into(), 0, false, &[span])
+                .prefix_diagnostic(backend, &body, 0)
+        };
+        for (kind, expected) in [
+            (Some(agent::PartKind::Project), "project"),
+            (Some(agent::PartKind::Extension), "extension"),
+            (Some(agent::PartKind::System), "system"),
+            (None, "unknown"),
+        ] {
+            let _ = observe("first", kind);
+            let event = observe("second", kind).unwrap();
+            assert_eq!(event.changed_sections, expected);
+            assert!(!format!("{event:?}").contains("private"));
+        }
+    }
+
+    #[test]
+    fn empty_fork_requests_do_not_seed_or_replace_the_session_prefix() {
+        use protocol::{ApiBackend, ConversationItem, ConversationRequest, ProviderScope};
+        let state = ContextState::default();
+        let backend = ApiBackend::Responses;
+        let observe = |text: &str, fork, epoch| {
+            let request = ConversationRequest::new(
+                ProviderScope::new(backend, "provider", "model"),
+                vec![
+                    ConversationItem::system(text),
+                    ConversationItem::user("hello"),
+                ],
+                vec![],
+            );
+            let body = protocol::conversation::responses::encode_responses(&request).unwrap();
+            state
+                .guard_main_request(request.into(), epoch, fork, &[])
+                .prefix_drift(backend, &body, 0)
+        };
+        assert_eq!(observe("fork", true, 0), None);
+        assert_eq!(observe("main", false, 0), None);
+        assert_eq!(observe("fork", true, 0), None);
+        assert_eq!(observe("main", false, 0), None);
+        assert_eq!(observe("changed", false, 0), Some("system"));
+        assert_eq!(observe("compacted", false, 1), None);
+    }
 
     #[test]
     fn projection_rejects_old_anchor() {

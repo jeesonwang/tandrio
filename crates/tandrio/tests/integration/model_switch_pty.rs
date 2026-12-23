@@ -345,6 +345,8 @@ impl PtySession {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env_remove("NO_COLOR")
+            .env_remove("TANDRIO_HOME")
+            .env_remove("RUST_LOG")
             .env_remove("TANDRIO_MODEL")
             .env_remove("OPENAI_API_KEY")
             .stdin(Stdio::null())
@@ -820,6 +822,39 @@ async fn pty_interactive_model_switch_compacts_cancels_and_completes() {
     pty.send_line("/exit");
     let status = pty.wait_exit(Duration::from_secs(8)).await;
     assert!(status.success(), "expected clean exit status, got {status}");
+    let mut rows = Vec::new();
+    for file in fs::read_dir(home.path().join(".tandrio/logs")).unwrap() {
+        let text = fs::read_to_string(file.unwrap().path()).unwrap();
+        for private in [
+            "RAW-FIRST-TURN-PAYLOAD",
+            "COMPACT-SUMMARY-MARKER",
+            "turn one question",
+            "test-key",
+        ] {
+            assert!(!text.contains(private));
+        }
+        rows.extend(
+            text.lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()),
+        );
+    }
+    assert!(!rows.iter().any(|r| r["event"] == "prefix_drift"));
+    let event = |name: &str| {
+        rows.iter()
+            .find(|r| r["event"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    assert_eq!(event("model_switched")["model_changed"], true);
+    let compact = event("compaction_request");
+    assert!(compact["compaction_id"].is_string());
+    assert_eq!(
+        compact["compaction_id"],
+        event("compaction_completed")["compaction_id"]
+    );
+    assert!(rows.iter().any(|r| r["event"] == "request_completed"
+        && r["request_kind"] == "compaction"
+        && r["request_id"] == compact["request_id"]
+        && r["session_id"] == compact["session_id"]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1076,9 +1111,23 @@ async fn pty_exit_resume_command_restores_the_session_and_skips_empty_sessions()
     })
     .await;
     let output = pty.exit_output().await;
-    assert!(!fs::read_to_string(stderr)
+    let diagnostics = fs::read_to_string(stderr).unwrap();
+    assert!(!diagnostics.contains("Resume this session with:"));
+    assert!(!diagnostics.contains("tandrio_trace"));
+    assert!(!output.contains("tandrio_trace"));
+    assert!(!diagnostics.contains("tandrio::prompt_cache"));
+    assert!(!output.contains("tandrio::prompt_cache"));
+    assert!(fs::read_dir(home.path().join(".tandrio/logs"))
         .unwrap()
-        .contains("Resume this session with:"));
+        .any(|file| {
+            let text = fs::read_to_string(file.unwrap().path()).unwrap();
+            assert!(!text.contains("Keep this turn"));
+            assert!(!text.contains("Default assistant reply"));
+            text.lines().any(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                row["target"] == "tandrio::prompt_cache" && row["event"] == "request_policy"
+            })
+        }));
     let (_, restored) = output
         .rsplit_once("\x1b[?1049l")
         .expect("left alternate screen");

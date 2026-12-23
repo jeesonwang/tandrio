@@ -88,14 +88,22 @@ impl<'a> SampleBinding<'a> {
         request: RequestPayload,
         estimate: Option<RequestTokenEstimate>,
     ) -> Result<(), SamplingAccessError> {
-        match self {
+        let trace = request.trace_context().cloned();
+        let result = match self {
             Self::Native(binding) => {
-                sampler.submit_bound_turn(binding.clone(), id, request, estimate)
+                sampler.submit_bound_turn(binding.clone(), id.clone(), request, estimate)
             }
             Self::Guarded(permit, attempt) => {
-                sampler.submit_guarded_attempt(permit, attempt, id, request, estimate)
+                sampler.submit_guarded_attempt(permit, attempt, id.clone(), request, estimate)
             }
+        };
+        if let (Err(error), Some(trace)) = (&result, trace) {
+            tracing::warn!(target: "sampler::request", kind = "request_failed",
+                request_id = id.as_str(), session_id = trace.session_id.as_str(),
+                request_kind = trace.request_kind, turn_id = trace.turn_id.as_deref(),
+                epoch = trace.history_epoch, stage = "submit", attempt = 0, error_kind = ?error);
         }
+        result
     }
 }
 
@@ -195,6 +203,22 @@ pub(super) async fn stamp_prompt_cache(
             p.cache_trace_fields(&ctx.executor_session_id, raw.as_deref(), wire)
         }
     })
+}
+
+pub(super) fn trace_context(
+    ctx: &TurnCtx,
+    cache: &sampler::CacheTraceFields,
+    request_kind: &'static str,
+) -> protocol::RequestTraceContext {
+    let correlation = ctx.event_correlation.as_ref();
+    protocol::RequestTraceContext {
+        session_id: cache.session_id.clone(),
+        turn_id: ctx.trace_turn_id(),
+        parent_session_id: correlation.and_then(|c| c.parent_session_id.clone()),
+        tool_call_id: correlation.and_then(|c| c.tool_call_id.clone()),
+        history_epoch: Some(ctx.events.history_epoch()),
+        request_kind,
+    }
 }
 
 /// Record this response's own usage, including a completion with no readings.

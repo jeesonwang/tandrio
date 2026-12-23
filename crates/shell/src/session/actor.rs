@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+#[cfg(any(test, feature = "test-support"))]
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,8 @@ use super::commands::{
     TurnKey,
 };
 use super::compact::{
-    compact_chat, format_unconfirmed, CompactFailKind, CompactOutcome, SessionOperationGuard,
+    compact_chat, format_unconfirmed, CompactFailKind, CompactOutcome, CompactReason,
+    SessionOperationGuard,
 };
 use super::events::{PreparedSessionEvent, SessionSendError, StopCause};
 use super::rewind_cmd::run_rewind;
@@ -6166,6 +6168,7 @@ impl SessionActor {
                     .apply_prompt_cache_switch(global);
             }
         }
+        let previous_count = self.turn_ctx.routes.len();
         self.turn_ctx.routes = routes;
         self.turn_ctx.default_thinking_level = default_thinking_level;
         self.turn_ctx
@@ -6186,6 +6189,10 @@ impl SessionActor {
         // Opening a refreshed picker does not apply its endpoint. Keep the
         // published active source paired with the sampler until a successful bind.
         self.publish_live_config();
+        tracing::debug!(target: "tandrio::catalog", kind = "model_catalog_refreshed",
+            session_id = self.turn_ctx.executor_session_id.as_str(),
+            history_epoch = self.turn_ctx.events.history_epoch(),
+            previous_count, count = self.turn_ctx.routes.len());
         Ok(())
     }
 
@@ -6302,6 +6309,7 @@ impl SessionActor {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::Compact { respond_to, .. } => {
+                self.trace_compaction_skipped("shutdown");
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::Rewind { respond_to, .. } => {
@@ -6749,15 +6757,28 @@ impl SessionActor {
         }
         let op = self.extension_op.take().expect("matched in-flight op");
         let before_mcp_generation = self.turn_ctx.bridge.snapshot().generation;
-        self.turn_ctx
-            .extensions
-            .apply_mcp_tools(&self.turn_ctx.bridge);
+        let trigger = match kind {
+            ExtensionOperationKind::Initialize => "initialize",
+            ExtensionOperationKind::Reconnect => "reconnect",
+            ExtensionOperationKind::Reload => "reload",
+        };
+        self.turn_ctx.extensions.apply_mcp_tools_for(
+            &self.turn_ctx.bridge,
+            Some(&self.turn_ctx.executor_session_id),
+            trigger,
+        );
         if self.turn_ctx.bridge.snapshot().generation != before_mcp_generation {
             self.turn_ctx.context_state.invalidate();
         }
         self.turn_ctx
             .extensions
             .commit_completion(status, next_generation);
+        if result.is_err() && !op.cancel.is_cancelled() {
+            tracing::warn!(target: "tandrio::catalog", kind = "mcp_refresh_failed",
+                session_id = self.turn_ctx.executor_session_id.as_str(),
+                history_epoch = self.turn_ctx.events.history_epoch(), trigger,
+                previous_generation = before_mcp_generation, generation = next_generation);
+        }
         let result = result.map_err(|error| mcp::redact_status_error(&error));
         let error = result.as_ref().err().cloned();
         if let Some(tx) = op.respond_to {
@@ -7577,6 +7598,29 @@ impl SessionActor {
             .try_update_prepared_route(endpoint, route_name, preview)
     }
 
+    fn trace_route_change(
+        &self,
+        old: &protocol::ProviderScope,
+        route_changed: bool,
+        trigger: &'static str,
+    ) {
+        let ctx = &self.turn_ctx;
+        let current = &ctx.provider_scope;
+        if ctx.sampling_blocked {
+            tracing::warn!(target: "tandrio::session", kind = "model_switch_blocked",
+                session_id = ctx.executor_session_id.as_str(), trigger,
+                history_epoch = ctx.events.history_epoch());
+        } else if old != current || route_changed {
+            tracing::info!(target: "tandrio::session", kind = "model_switched",
+                session_id = ctx.executor_session_id.as_str(), trigger,
+                history_epoch = ctx.events.history_epoch(),
+                previous_backend = old.backend.as_str(), backend = current.backend.as_str(),
+                model_changed = old.model != current.model, route_changed,
+                provider_changed = old.provider_id != current.provider_id,
+                context_window = ctx.sampler.known_context_window());
+        }
+    }
+
     pub(super) async fn publish_committed_route(
         &mut self,
         snapshot: RouteSnapshot,
@@ -7601,6 +7645,7 @@ impl SessionActor {
         let old_images = self.turn_ctx.accepts_images;
         self.turn_ctx.accepts_images = accepts_images;
         self.store_thinking(thinking);
+        let route_changed = self.turn_ctx.route_name != snapshot.route_name;
         self.turn_ctx.route_name = snapshot.route_name;
         self.turn_ctx.provider_scope = scope;
         if self.turn_ctx.provider_scope != old_scope || self.turn_ctx.accepts_images != old_images {
@@ -7615,6 +7660,7 @@ impl SessionActor {
             if refresh.publish().is_err() {
                 self.route_publication_unconfirmed = true;
                 self.turn_ctx.sampling_blocked = true;
+                self.trace_route_change(&old_scope, route_changed, "selection");
                 return Err(());
             }
             self.windows_announced = true;
@@ -7626,9 +7672,11 @@ impl SessionActor {
         {
             self.route_publication_unconfirmed = true;
             self.turn_ctx.sampling_blocked = true;
+            self.trace_route_change(&old_scope, route_changed, "selection");
             return Err(());
         }
         self.route_publication_unconfirmed = false;
+        self.trace_route_change(&old_scope, route_changed, "selection");
         Ok(())
     }
 
@@ -8247,6 +8295,9 @@ impl SessionActor {
         if self.turn_ctx.extensions.skills_dirty()
             && op.scanned_epoch != self.turn_ctx.extensions.skills_dirty_epoch()
         {
+            tracing::debug!(target: "tandrio::catalog", kind = "skills_refresh_skipped",
+                session_id = self.turn_ctx.executor_session_id.as_str(),
+                reason = "stale_scan", scanned_epoch = op.scanned_epoch);
             let _ = op.respond_to.send(Err(
                 "skills changed while reload was in flight; retry".into()
             ));
@@ -8254,20 +8305,21 @@ impl SessionActor {
         }
         match result {
             Ok(catalog) => {
-                let res = super::reload::publish_skills_catalog_and_commands(
-                    &self.turn_ctx,
-                    catalog,
-                    None,
-                )
-                .map(|_| {
-                    let _ = self
-                        .turn_ctx
-                        .extensions
-                        .clear_skills_dirty_if_epoch(op.scanned_epoch);
-                });
+                let res =
+                    super::reload::publish_skills_for(&self.turn_ctx, catalog, None, "reload").map(
+                        |_| {
+                            let _ = self
+                                .turn_ctx
+                                .extensions
+                                .clear_skills_dirty_if_epoch(op.scanned_epoch);
+                        },
+                    );
                 let _ = op.respond_to.send(res);
             }
             Err(error) => {
+                tracing::warn!(target: "tandrio::catalog", kind = "skills_refresh_failed",
+                    session_id = self.turn_ctx.executor_session_id.as_str(),
+                    generation = self.turn_ctx.extensions.skills_published(), trigger = "reload");
                 let _ = op.respond_to.send(Err(error));
             }
         }
@@ -8422,10 +8474,11 @@ impl SessionActor {
                         .errors
                         .push("skills changed while reload was in flight; retry".into());
                 } else {
-                    match super::reload::publish_skills_catalog_and_commands(
+                    match super::reload::publish_skills_for(
                         &self.turn_ctx,
                         catalog,
                         None,
+                        "resources",
                     ) {
                         Ok((changed, count)) => {
                             report.skills_changed = changed;
@@ -8444,6 +8497,11 @@ impl SessionActor {
 
         if report.errors.is_empty() {
             sampler::invalidate_header_commands();
+        } else {
+            tracing::warn!(target: "tandrio::catalog", kind = "resources_reload_failed",
+                session_id = self.turn_ctx.executor_session_id.as_str(),
+                error_count = report.errors.len(), agents_changed = report.agents_changed,
+                roles_changed = report.roles_changed, skills_changed = report.skills_changed);
         }
         let _ = op.respond_to.send(report.format_outcome());
         for fork_tx in op.deferred_fork_snapshots {
@@ -8527,6 +8585,7 @@ impl SessionActor {
     async fn apply_route_bind(&mut self, bind: RouteBind, origin: Option<ProviderOrigin>) {
         let old_scope = self.turn_ctx.provider_scope.clone();
         let old_images = self.turn_ctx.accepts_images;
+        let route_changed = self.turn_ctx.route_name != bind.state.route_name;
         self.turn_ctx.route_name = bind.state.route_name;
         self.turn_ctx.provider_scope = bind.state.provider_scope;
         self.turn_ctx.accepts_images = bind.state.accepts_images;
@@ -8546,6 +8605,7 @@ impl SessionActor {
         self.store_thinking(bind.state.thinking);
         self.turn_ctx.sampling_blocked =
             bind.sampling_blocked || self.route_publication_unconfirmed;
+        self.trace_route_change(&old_scope, route_changed, "rewind");
         if !bind.sampling_blocked {
             self.bind_provider_origin(origin);
             self.publish_bound_live();
@@ -9546,6 +9606,7 @@ impl SessionActor {
                         .await;
                     }
                     Some(SessionCommand::Compact { respond_to, .. }) => {
+                        self.trace_compaction_skipped("rewind");
                         let _ = respond_to.send(Err("rewind is already running".into()));
                     }
                     Some(SessionCommand::Rewind { respond_to, .. }) => {
@@ -9691,12 +9752,8 @@ impl SessionActor {
             }
             if report.message == "rewound" {
                 if let Some((scanned_epoch, catalog)) = rewound_skills {
-                    if super::reload::publish_skills_catalog_and_commands(
-                        &self.turn_ctx,
-                        catalog,
-                        None,
-                    )
-                    .is_ok()
+                    if super::reload::publish_skills_for(&self.turn_ctx, catalog, None, "rewind")
+                        .is_ok()
                     {
                         let _ = self
                             .turn_ctx
@@ -9756,6 +9813,12 @@ impl SessionActor {
         (false, report)
     }
 
+    fn trace_compaction_skipped(&self, reason: &'static str) {
+        tracing::info!(target: "tandrio::compaction", kind = "compaction_skipped",
+            session_id = self.turn_ctx.executor_session_id.as_str(), trigger = "manual",
+            history_epoch = self.turn_ctx.events.history_epoch(), reason);
+    }
+
     async fn run_manual_compact(
         &mut self,
         focus: Option<String>,
@@ -9767,6 +9830,9 @@ impl SessionActor {
             Ok(sampler::TurnSampling::Native) => None,
             Ok(sampler::TurnSampling::Guarded(permit)) => Some(permit),
             Err(_) => {
+                tracing::warn!(target: "tandrio::compaction", kind = "compaction_failed",
+                    session_id = ctx.executor_session_id.as_str(), trigger = "manual",
+                    history_epoch = ctx.events.history_epoch(), reason = "authentication");
                 let _ = respond_to.send(Err("authentication required".into()));
                 return false;
             }
@@ -9786,6 +9852,7 @@ impl SessionActor {
             extension_context,
             &images_omitted_emitted,
             sampling.as_ref(),
+            CompactReason::Manual,
         );
         tokio::pin!(work);
         let mut nested = NestedLoopState::new(cancel.clone(), true);
@@ -9807,6 +9874,7 @@ impl SessionActor {
                     {
                         match remaining {
                             SessionCommand::Compact { focus: _, respond_to } => {
+                                self.trace_compaction_skipped("already_running");
                                 let _ = respond_to.send(Err("compact is already running".into()));
                             }
                             SessionCommand::Rewind { respond_to, .. } => {
@@ -10176,6 +10244,7 @@ impl SessionActor {
                 }
                 Some(SessionCommand::Compact { focus, respond_to }) => {
                     if self.extension_op.is_some() || self.has_reload_in_flight() {
+                        self.trace_compaction_skipped("extensions_busy");
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                         continue;
                     }
@@ -10183,6 +10252,7 @@ impl SessionActor {
                         || self.holding_release.is_some()
                         || !self.queued.is_empty()
                     {
+                        self.trace_compaction_skipped("turn_pending");
                         let _ = respond_to
                             .send(Err("a turn or queued prompt is already pending".into()));
                         continue;
@@ -10401,12 +10471,19 @@ impl SessionActor {
                         .turn_ctx
                         .extensions
                         .turn_snapshot(&self.turn_ctx.bridge);
-                    if before_surface.extension_context != after_surface.extension_context
+                    let changed = before_surface.extension_context
+                        != after_surface.extension_context
                         || before_surface.tools.generation != after_surface.tools.generation
-                        || before_surface.tools.definitions() != after_surface.tools.definitions()
-                    {
+                        || before_surface.tools.definitions() != after_surface.tools.definitions();
+                    if changed {
                         self.turn_ctx.context_state.invalidate();
                     }
+                    tracing::info!(target: "tandrio::catalog", kind = "skills_catalog_refreshed",
+                        session_id = self.turn_ctx.executor_session_id.as_str(),
+                        history_epoch = self.turn_ctx.events.history_epoch(),
+                        trigger = "toggle", generation = self.turn_ctx.extensions.skills_published(),
+                        changed, enabled, count = after_surface.skills.len(),
+                        enabled_count = after_surface.skills.skills().filter(|s| s.enabled).count());
                     let mut failure = None;
                     let result = notification
                         .send(&mut failure)
@@ -12868,6 +12945,209 @@ mod tests {
             ..Default::default()
         });
         (actor, cmd_tx, rewind, probe, event_rx)
+    }
+
+    type DiagnosticRow = BTreeMap<String, String>;
+
+    #[derive(Default, Clone)]
+    struct DiagnosticCapture(Arc<Mutex<Vec<DiagnosticRow>>>);
+
+    impl tracing::Subscriber for DiagnosticCapture {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            matches!(
+                meta.target(),
+                "tandrio::compaction" | "tandrio::catalog" | "tandrio::session"
+            )
+        }
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut row = BTreeMap::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    row.insert(
+                        field.name().to_owned(),
+                        format!("{value:?}").trim_matches('"').to_owned(),
+                    );
+                },
+            );
+            self.0.lock().unwrap().push(row);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_diagnostics_link_requests_and_terminal_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = "private-summary ".repeat(50);
+        let (mut actor, _tx, _, probe, _events) = build_actor_for_test(
+            dir.path().join("compact.jsonl"),
+            dir.path().to_owned(),
+            vec![],
+            "test",
+            SubagentOrigins::default(),
+            Default::default(),
+            Default::default(),
+            vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(summary, vec![]),
+                },
+            ])],
+        );
+        actor.turn_ctx.executor_session_id = "compact-diagnostic-test".into();
+        let capture = DiagnosticCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let ctx = &actor.turn_ctx;
+        *ctx.change_turn.lock().unwrap() = "expired-index".into();
+        let tools = ctx.bridge.snapshot();
+        let omitted = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
+        let run = |trigger| {
+            compact_chat(
+                ctx,
+                &cancel,
+                Some("private-focus"),
+                &tools,
+                "",
+                &omitted,
+                None,
+                trigger,
+            )
+        };
+        assert!(matches!(
+            run(CompactReason::Manual).await,
+            Ok(CompactOutcome::NothingToCompact)
+        ));
+        ctx.chat
+            .push_user_message("private-history".into())
+            .await
+            .unwrap();
+        ctx.chat
+            .push_assistant(protocol::AssistantItem {
+                content: "private-answer".into(),
+                tool_calls: vec![],
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        super::super::compact::script_compaction_notify_faults(
+            &ctx.executor_session_id,
+            vec![Some(super::super::compact::CompactionNotifyFault::Closed)],
+        );
+        assert!(matches!(
+            run(CompactReason::Manual).await,
+            Ok(CompactOutcome::Failed { .. })
+        ));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            compact_chat(
+                ctx,
+                &cancelled,
+                None,
+                &tools,
+                "",
+                &omitted,
+                None,
+                CompactReason::Auto
+            )
+            .await,
+            Ok(CompactOutcome::Cancelled)
+        ));
+        let initial = ctx.events.history_epoch();
+        assert!(matches!(
+            run(CompactReason::Hard).await,
+            Ok(CompactOutcome::Compacted { .. })
+        ));
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 1);
+        let trace = requests[0].trace_context().unwrap();
+        assert_eq!(trace.request_kind, "compaction");
+        assert_eq!(trace.session_id, ctx.executor_session_id);
+        assert_eq!(trace.history_epoch, Some(initial));
+        let rows = capture.0.lock().unwrap();
+        assert!(!format!("{rows:?}").contains("private-"));
+        let find = |kind: &str| rows.iter().find(|r| r["kind"] == kind).unwrap();
+        assert_eq!(find("compaction_skipped")["trigger"], "manual");
+        assert!(!find("compaction_skipped").contains_key("turn_id"));
+        assert!(!find("compaction_failed").contains_key("turn_id"));
+        assert_eq!(find("compaction_failed")["stage"], "start_notification");
+        assert_eq!(find("compaction_cancelled")["trigger"], "auto");
+        let request = find("compaction_request");
+        let completed = find("compaction_completed");
+        assert_eq!(completed["trigger"], "hard");
+        assert_eq!(completed["compaction_id"], request["compaction_id"]);
+        assert_ne!(completed["previous_epoch"], completed["current_epoch"]);
+        assert!(completed.contains_key("elapsed_ms"));
+        assert!(completed.contains_key("before_tokens") && completed.contains_key("after_tokens"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalog_diagnostics_exclude_names_errors_and_stale_publications() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, _tx, _, _, _events) = build_actor_for_test(
+            dir.path().join("catalog.jsonl"),
+            dir.path().to_owned(),
+            vec![],
+            "test",
+            SubagentOrigins::default(),
+            Default::default(),
+            Default::default(),
+            vec![],
+        );
+        let capture = DiagnosticCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let previous = actor.turn_ctx.provider_scope.clone();
+        actor.trace_route_change(&previous, false, "selection");
+        actor.turn_ctx.provider_scope.model = "private-model".into();
+        actor.trace_route_change(&previous, false, "selection");
+        let ctx = &actor.turn_ctx;
+        let catalog = SkillCatalog::from_error(skills::SkillError::Io("private-skill".into()));
+        super::super::reload::publish_skills_catalog_and_commands(ctx, Arc::new(catalog), None)
+            .unwrap();
+        let snapshot = mcp::McpRuntimeSnapshot {
+            generation: 3,
+            registrations: vec![],
+            statuses: BTreeMap::from([("private-server".into(), mcp::McpServerStatus::Failed)]),
+            last_errors: BTreeMap::from([("private-server".into(), "private-error".into())]),
+        };
+        for snap in [snapshot.clone(), snapshot] {
+            ctx.extensions
+                .publish_mcp_snapshot(&ctx.bridge, snap, Some("sess-test"), "reload");
+        }
+        let rows = capture.0.lock().unwrap();
+        assert!(!format!("{rows:?}").contains("private-"));
+        let kinds: Vec<_> = rows.iter().map(|row| row["kind"].as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "model_switched",
+                "skills_catalog_refreshed",
+                "mcp_catalog_refreshed"
+            ]
+        );
+        assert_eq!(rows[0]["model_changed"], "true");
+        assert_eq!(
+            rows[1]["generation"],
+            ctx.extensions.skills_published().to_string()
+        );
+        assert_eq!(rows[2]["generation"], "3");
+        assert_eq!(rows[2]["server_count"], "1");
+        assert_eq!(rows[2]["tool_count"], "0");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

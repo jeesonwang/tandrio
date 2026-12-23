@@ -1139,7 +1139,7 @@ fn build_aux_model_router(
     content_budget: Option<Arc<protocol::ContentBudget>>,
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     client_override: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
-) -> Arc<crate::aux_model::AuxModelRouter> {
+) -> crate::aux_model::AuxModelRouter {
     let slot_reader = Arc::clone(&live_slot);
     let main_route: crate::aux_model::MainRouteReader = Arc::new(move || {
         slot_reader
@@ -1165,7 +1165,7 @@ fn build_aux_model_router(
         router = router.with_disabled_providers(disabled);
     }
     router.root_cache_switch = root_cache_switch;
-    Arc::new(router)
+    router
 }
 
 enum ExtensionOpsSpec {
@@ -1323,7 +1323,7 @@ impl SessionRuntimeAssembler {
         );
         let repo_root =
             Self::resolve_repo_root(&spec.cwd, spec.workspace_for_remote.as_ref(), &spec.policy);
-        let aux_model = build_aux_model_router(
+        let mut aux_model = build_aux_model_router(
             spec.aux_model.root_cache_switch,
             spec.aux_model.small_model,
             spec.aux_model.live_slot,
@@ -1339,6 +1339,12 @@ impl SessionRuntimeAssembler {
             spec.correlation,
             &pipeline.executor_session_id,
             &spec.policy,
+        );
+        let current_turn_id = TurnCtx::idle_current_turn_id();
+        aux_model.bind_session(
+            &pipeline.executor_session_id,
+            correlation.event_correlation.as_ref(),
+            Arc::clone(&current_turn_id),
         );
         if correlation
             .caller_taint
@@ -1393,7 +1399,7 @@ impl SessionRuntimeAssembler {
             background_task_auto_wake: spec.background_task_auto_wake,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: spec.inbox_drainer,
-            current_turn_id: TurnCtx::idle_current_turn_id(),
+            current_turn_id,
             live_root_policy: correlation.live_root_policy,
             caller_taint: correlation.caller_taint,
             event_correlation: correlation.event_correlation,
@@ -1401,7 +1407,7 @@ impl SessionRuntimeAssembler {
             protected_skill_roots: assembled_ext.protected_skill_roots,
             repo_root,
             auto_title_enabled: spec.auto_title_enabled,
-            aux_model,
+            aux_model: Arc::new(aux_model),
             effort_auto: TurnCtx::idle_effort_auto(),
             agents_md_enabled,
             discovery_files: assembled_ext.discovery_files,

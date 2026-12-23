@@ -139,7 +139,7 @@ impl SamplerConfig {
             }
         };
         CacheTraceFields {
-            session_id: identifier(session_id),
+            session_id: redactor.trace_id(session_id),
             model: identifier(&self.model),
             backend: self.api_backend,
             prompt_cache_key: wire.map(|key| {

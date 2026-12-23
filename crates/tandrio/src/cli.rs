@@ -94,7 +94,7 @@ pub struct Cli {
     /// Home used for ACP config and session storage. Does not change process `HOME`.
     #[arg(long = "acp-state-dir", value_name = "PATH")]
     pub acp_state_dir: Option<PathBuf>,
-    /// Write redacted diagnostic logs to this file instead of stderr.
+    /// Write redacted diagnostics to this file instead of the default rolling logs and stderr.
     #[arg(long = "log-file", value_name = "PATH")]
     pub log_file: Option<PathBuf>,
 }

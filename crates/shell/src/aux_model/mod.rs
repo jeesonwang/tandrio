@@ -3,13 +3,14 @@ mod approval_response;
 pub mod difficulty;
 pub mod title;
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use protocol::{
     clamp_thinking_level, ApiBackend, ContentBudget, ConversationRequest, ProviderScope,
-    ReasoningRequest, RequestBuilder, Temperature, ThinkingLevel, UserItem,
+    ReasoningRequest, RequestBuilder, RequestTraceContext, Temperature, ThinkingLevel, UserItem,
 };
 use sampler::{
     shared_sampling_client, ContextHeadroomEvidence, OneShotCompletion, OneShotFailure,
@@ -36,6 +37,28 @@ pub enum AuxModelRole {
     SessionTitle,
     DifficultyClassify,
     ApprovalClassify,
+}
+
+impl AuxModelRole {
+    fn request_kind(self, contract: AuxResponseContract) -> &'static str {
+        match (self, contract) {
+            (Self::SessionTitle, _) => "title",
+            (Self::DifficultyClassify, _) => "difficulty",
+            (Self::ApprovalClassify, AuxResponseContract::Approval(ApprovalStage::Review)) => {
+                "approval_review"
+            }
+            (Self::ApprovalClassify, AuxResponseContract::Approval(ApprovalStage::Main)) => {
+                "approval_main"
+            }
+            (Self::ApprovalClassify, _) => "approval",
+        }
+    }
+}
+
+// Only the built-in client knows when it hands off to the sampler. Keep this
+// flag scoped to the future, including concurrent calls on the same router.
+tokio::task_local! {
+    static IN_PREFLIGHT: Cell<bool>;
 }
 
 // Keep the owned public route payload for configuration and existing callers.
@@ -278,6 +301,7 @@ impl AuxLlmClient for SamplerAuxClient {
         options: &AuxCallOptions,
         cancel: &CancellationToken,
     ) -> Result<OneShotCompletion, AuxLlmFailure> {
+        let _ = IN_PREFLIGHT.try_with(|flag| flag.set(true));
         if cancel.is_cancelled() {
             return Err(AuxLlmError::Cancelled.into());
         }
@@ -373,6 +397,7 @@ impl AuxLlmClient for SamplerAuxClient {
                 return Err(local_failure(AuxLlmError::Timeout));
             }
 
+            let _ = IN_PREFLIGHT.try_with(|flag| flag.set(false));
             self.sampler
                 .complete_once_with_permit(
                     &permit,
@@ -411,6 +436,7 @@ impl AuxLlmClient for SamplerAuxClient {
                 return Err(failure);
             }
 
+            let _ = IN_PREFLIGHT.try_with(|flag| flag.set(false));
             sampler::complete_once(
                 self.sampler.client(),
                 &config,
@@ -463,6 +489,8 @@ impl RootPromptCacheSwitch {
 
 #[derive(Clone)]
 pub struct AuxModelRouter {
+    trace: RequestTraceContext,
+    current_turn_id: Option<Arc<Mutex<Option<String>>>>,
     pub(crate) root_cache_switch: RootPromptCacheSwitch,
     small_model: SmallModelSlot,
     main_route: MainRouteReader,
@@ -484,6 +512,8 @@ impl AuxModelRouter {
         client: Arc<dyn AuxLlmClient>,
     ) -> Self {
         Self {
+            trace: RequestTraceContext::default(),
+            current_turn_id: None,
             root_cache_switch: RootPromptCacheSwitch::default(),
             small_model: SmallModelSlot::new(small_model),
             main_route,
@@ -493,6 +523,80 @@ impl AuxModelRouter {
             disabled_providers: None,
             client,
         }
+    }
+
+    pub(crate) fn bind_session(
+        &mut self,
+        session_id: &str,
+        correlation: Option<&crate::session::AgentEventCorrelation>,
+        current_turn_id: Arc<Mutex<Option<String>>>,
+    ) {
+        self.trace.session_id = session_id.to_owned();
+        self.trace.parent_session_id = correlation.and_then(|c| c.parent_session_id.clone());
+        self.trace.tool_call_id = correlation.and_then(|c| c.tool_call_id.clone());
+        self.current_turn_id = Some(current_turn_id);
+    }
+
+    // Snapshot before spawning a title task or starting a multi-stage approval.
+    // The shared router must never acquire an individual tool's call ID.
+    pub(crate) fn for_turn(
+        &self,
+        ctx: &crate::session::TurnCtx,
+        tool_call_id: Option<&str>,
+    ) -> Self {
+        let mut router = self.clone();
+        router.current_turn_id = None;
+        router.trace.session_id = ctx.executor_session_id.clone();
+        router.trace.turn_id = ctx.trace_turn_id();
+        router.trace.history_epoch = Some(ctx.events.history_epoch());
+        if let Some(correlation) = &ctx.event_correlation {
+            router
+                .trace
+                .parent_session_id
+                .clone_from(&correlation.parent_session_id);
+            router
+                .trace
+                .tool_call_id
+                .clone_from(&correlation.tool_call_id);
+        }
+        if let Some(id) = tool_call_id {
+            router.trace.tool_call_id = Some(id.to_owned());
+        }
+        router
+    }
+
+    fn request_trace(&self, request_kind: &'static str) -> RequestTraceContext {
+        let mut trace = self.trace.clone();
+        if let Some(slot) = &self.current_turn_id {
+            trace.turn_id = slot.lock().ok().and_then(|id| id.clone());
+        }
+        trace.request_kind = request_kind;
+        trace
+    }
+
+    fn warn_preflight(&self, options: &AuxCallOptions, error: &AuxLlmError) {
+        // The approval classifier already reports stage failures with endpoint evidence.
+        if matches!(options.response_contract, AuxResponseContract::Approval(_)) {
+            return;
+        }
+        let error_kind = match error {
+            AuxLlmError::Cancelled => return,
+            AuxLlmError::Timeout => "timeout",
+            AuxLlmError::UnauthorizedOrDisabled(_) => "auth",
+            AuxLlmError::ContentBudget { .. } => "content_budget",
+            AuxLlmError::ReviewEndpointChanged => "review_endpoint_changed",
+            _ => "request",
+        };
+        let trace = self.request_trace(options.role.request_kind(options.response_contract));
+        tracing::warn!(
+            target: "tandrio::aux_model",
+            kind = "aux_preflight_failed", request_kind = trace.request_kind, error_kind,
+            session_id = diagnostic_id(&trace.session_id),
+            parent_session_id = trace.parent_session_id.as_deref().and_then(diagnostic_id),
+            turn_id = trace.turn_id.as_deref().and_then(diagnostic_id),
+            tool_call_id = trace.tool_call_id.as_deref().and_then(diagnostic_id),
+            epoch = trace.history_epoch,
+        );
     }
 
     pub fn with_live_slot(mut self, slot: Arc<std::sync::Mutex<RouteSnapshot>>) -> Self {
@@ -671,7 +775,9 @@ impl AuxModelRouter {
         options: &AuxCallOptions,
         cancel: &CancellationToken,
     ) -> Result<(OneShotCompletion, bool), AuxLlmFailure> {
-        let (route, distinct) = self.resolve_route(role)?;
+        let (route, distinct) = self
+            .resolve_route(role)
+            .inspect_err(|error| self.warn_preflight(options, error))?;
         let resp = self
             .complete_on_route(&route, items, options, cancel)
             .await?;
@@ -693,11 +799,12 @@ impl AuxModelRouter {
             return Err(AuxLlmError::Cancelled.into());
         }
         if self.is_provider_disabled(&route.route_name) {
-            return Err(AuxLlmError::UnauthorizedOrDisabled(format!(
+            let error = AuxLlmError::UnauthorizedOrDisabled(format!(
                 "provider {} is disabled in current connection",
                 route.route_name
-            ))
-            .into());
+            ));
+            self.warn_preflight(options, &error);
+            return Err(error.into());
         }
         // Bind the gate when this call starts. A classifier may have selected
         // its route earlier. Guarded calls take their policy from their permit.
@@ -739,10 +846,26 @@ impl AuxModelRouter {
             };
             effective_options.max_output_tokens = effective_options.max_output_tokens.max(raised);
         }
-        self.client
-            .complete(route, request, &effective_options, cancel)
+        let trace = self.request_trace(options.role.request_kind(options.response_contract));
+        let complete = self
+            .client
+            .complete(route, request, &effective_options, cancel);
+        IN_PREFLIGHT
+            .scope(Cell::new(false), async {
+                sampler::with_request_trace(trace, complete)
+                    .await
+                    .inspect_err(|failure| {
+                        if IN_PREFLIGHT.try_with(Cell::get).unwrap_or(false) {
+                            self.warn_preflight(options, &failure.error);
+                        }
+                    })
+            })
             .await
     }
+}
+
+fn diagnostic_id(id: &str) -> Option<&str> {
+    (!id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)).then_some(id)
 }
 
 fn routes_match(a: &RouteSnapshot, b: &RouteSnapshot) -> bool {
@@ -1079,4 +1202,50 @@ pub(crate) fn strip_system_reminder_blocks(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn child_request_keeps_its_session_and_snapshots_the_active_turn() {
+        let mut router = AuxModelRouter::unavailable_stub();
+        let turn = Arc::new(Mutex::new(Some("turn-1".to_owned())));
+        let child = crate::session::AgentEventCorrelation {
+            session_id: "child".into(),
+            parent_session_id: Some("parent".into()),
+            root_session_id: "root".into(),
+            tool_call_id: Some("spawn".into()),
+            ..Default::default()
+        };
+        router.bind_session("child", Some(&child), Arc::clone(&turn));
+        let title = router
+            .request_trace(AuxModelRole::SessionTitle.request_kind(AuxResponseContract::Text));
+        *turn.lock().unwrap() = Some("turn-2".to_owned());
+        let difficulty = router.request_trace(
+            AuxModelRole::DifficultyClassify.request_kind(AuxResponseContract::Text),
+        );
+        assert_eq!(title.session_id, "child");
+        assert_eq!(title.parent_session_id.as_deref(), Some("parent"));
+        assert_eq!(title.tool_call_id.as_deref(), Some("spawn"));
+        assert_eq!(title.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(title.request_kind, "title");
+        assert_eq!(difficulty.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(difficulty.request_kind, "difficulty");
+    }
+
+    #[test]
+    fn approval_traces_distinguish_review_and_main_fallback() {
+        for (stage, kind) in [
+            (ApprovalStage::First, "approval"),
+            (ApprovalStage::Review, "approval_review"),
+            (ApprovalStage::Main, "approval_main"),
+        ] {
+            assert_eq!(
+                AuxModelRole::ApprovalClassify.request_kind(AuxResponseContract::Approval(stage)),
+                kind
+            );
+        }
+    }
 }

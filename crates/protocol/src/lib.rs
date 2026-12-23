@@ -12,6 +12,8 @@ pub mod file_mention;
 pub mod image;
 mod model_token;
 pub use model_token::{resolve_model_identity, ModelTokenError};
+mod prefix_guard;
+pub use prefix_guard::{PrefixDiagnostic, PrefixEpochGuard};
 mod prompt_cache;
 pub mod thinking;
 pub mod types;
@@ -60,4 +62,4 @@ pub use fork::{ForkChild, ForkInterrupted, ForkMetadata, ForkTree, FrozenHistory
 mod storage;
 pub use storage::item_heap_bytes;
 mod request_payload;
-pub use request_payload::{RequestBuilder, RequestPayload};
+pub use request_payload::{RequestBuilder, RequestPayload, RequestTraceContext};

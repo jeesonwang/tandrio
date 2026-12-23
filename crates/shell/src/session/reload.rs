@@ -437,6 +437,12 @@ pub(crate) async fn commit_agents_and_roles(
         system_changed && (old_had_agents || candidate.agents_count > 0)
     };
 
+    tracing::info!(target: "tandrio::catalog", kind = "agents_roles_refreshed",
+        session_id = ctx.executor_session_id.as_str(),
+        turn_id = ctx.trace_turn_id().as_deref(),
+        history_epoch = ctx.events.history_epoch(),
+        scanned_epoch = candidate.scanned_agents_epoch, system_changed, agents_changed, roles_changed,
+        agents_count = candidate.agents_count, roles_count = candidate.roles_count);
     Ok((
         agents_changed,
         roles_changed,
@@ -479,21 +485,45 @@ pub(crate) fn publish_skills_catalog_and_commands(
     catalog: Arc<SkillCatalog>,
     change: Option<(&str, bool)>,
 ) -> Result<(bool, usize), String> {
+    publish_skills_for(ctx, catalog, change, "dirty")
+}
+
+pub(super) fn publish_skills_for(
+    ctx: &TurnCtx,
+    catalog: Arc<SkillCatalog>,
+    change: Option<(&str, bool)>,
+    trigger: &'static str,
+) -> Result<(bool, usize), String> {
     let applied = ctx.extensions.apply_disabled_config(&catalog);
     let old = ctx.extensions.skills();
     let old_list: Vec<_> = old.skills().cloned().collect();
     let new_list: Vec<_> = applied.skills().cloned().collect();
     let changed = old_list != new_list || old.diagnostics() != applied.diagnostics();
     let count = new_list.len();
-    let notification = prepare_commands_change_event(ctx, &applied, change)?;
+    let diagnostic_count = applied.diagnostics().len();
+    let notification = prepare_commands_change_event(ctx, &applied, change).inspect_err(|_| {
+        tracing::warn!(target: "tandrio::catalog", kind = "skills_refresh_failed",
+            session_id = ctx.executor_session_id.as_str(), trigger, stage = "reserve");
+    })?;
     ctx.extensions.replace_skills(applied);
     ctx.extensions.publish_skills(&ctx.bridge);
     if changed {
         ctx.context_state.invalidate();
     }
+    tracing::info!(target: "tandrio::catalog", kind = "skills_catalog_refreshed",
+        session_id = ctx.executor_session_id.as_str(),
+        turn_id = ctx.trace_turn_id().as_deref(),
+        history_epoch = ctx.events.history_epoch(),
+        trigger, diagnostic_count,
+        generation = ctx.extensions.skills_published(), changed,
+        previous_count = old_list.len(), count,
+        enabled_count = new_list.iter().filter(|s| s.enabled).count());
     let mut failure = None;
-    notification
-        .send(&mut failure)
-        .map_err(|_| "command catalog delivery failed".to_owned())?;
+    notification.send(&mut failure).map_err(|_| {
+        tracing::warn!(target: "tandrio::catalog", kind = "skills_refresh_failed",
+                session_id = ctx.executor_session_id.as_str(), trigger, stage = "notification",
+                generation = ctx.extensions.skills_published());
+        "command catalog delivery failed".to_owned()
+    })?;
     Ok((changed, count))
 }

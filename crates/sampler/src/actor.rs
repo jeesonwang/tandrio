@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::messages_cache::{next_cache_format, CacheLimit, MessagesCacheFormat};
+use crate::request_trace::{request_event, RequestTrace};
 use futures::StreamExt;
 use protocol::conversation::chat_completions::encode_chat_completions_with_options;
 use protocol::conversation::messages::encode_messages_with_cache_control;
@@ -381,12 +382,11 @@ pub async fn run(
             } => {
                 if let Some(access) = &access {
                     let Some(permit) = permit else {
-                        let _ = event_tx.send(SamplingEvent::Error {
-                            request_id,
-                            error: SamplingError::Config {
-                                message: "authentication required".into(),
-                            },
-                        });
+                        let error = SamplingError::Config {
+                            message: "authentication required".into(),
+                        };
+                        RequestTrace::streaming(&config, &request, &request_id).fail(&error);
+                        let _ = event_tx.send(SamplingEvent::Error { request_id, error });
                         continue;
                     };
                     let bound = match attempt {
@@ -504,6 +504,8 @@ pub async fn run(
                     continue;
                 };
                 if cancel.is_cancelled() {
+                    RequestTrace::streaming(&resolved, &request, &request_id)
+                        .fail(&SamplingError::Cancelled);
                     emit_cancelled(&event_tx, request_id);
                     continue;
                 }
@@ -2027,14 +2029,13 @@ fn spawn_request(
         ) {
             Ok(output_tokens) => config.max_completion_tokens = output_tokens,
             Err(short) => {
-                let _ = event_tx.send(SamplingEvent::Error {
-                    request_id,
-                    error: SamplingError::OutputBudget {
-                        available: short.available,
-                        minimum: short.minimum,
-                        backend: config.api_backend,
-                    },
-                });
+                let error = SamplingError::OutputBudget {
+                    available: short.available,
+                    minimum: short.minimum,
+                    backend: config.api_backend,
+                };
+                RequestTrace::streaming(&config, &request, &request_id).fail(&error);
+                let _ = event_tx.send(SamplingEvent::Error { request_id, error });
                 return;
             }
         }
@@ -2062,6 +2063,7 @@ fn spawn_request(
 }
 
 struct Terminal {
+    trace: RequestTrace,
     request_id: String,
     event_tx: crate::delivery::SamplingSink,
     sent: bool,
@@ -2073,6 +2075,7 @@ impl Terminal {
             return;
         }
         self.sent = true;
+        self.trace.complete(&response);
         let _ = self.event_tx.send(SamplingEvent::Completed {
             request_id: self.request_id.clone(),
             response,
@@ -2084,6 +2087,7 @@ impl Terminal {
             return;
         }
         self.sent = true;
+        self.trace.fail(&error);
         let _ = self.event_tx.send(SamplingEvent::Error {
             request_id: self.request_id.clone(),
             error,
@@ -2207,6 +2211,8 @@ pub(crate) fn parse_sse_data(data: &str) -> Result<serde_json::Value, SamplingEr
     })
 }
 
+pub(crate) type EncodedBody = (serde_json::Value, Vec<ContentReservation>, Duration);
+
 pub(crate) fn encode_body(
     backend: ApiBackend,
     request: &RequestPayload,
@@ -2214,9 +2220,11 @@ pub(crate) fn encode_body(
     include_stream_options: bool,
     allow_messages_cache: bool,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
-) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), SamplingError> {
+) -> Result<EncodedBody, SamplingError> {
     protocol::enter_encode_budget(budget);
+    let mut images = Duration::ZERO;
     let encoded = (|| {
+        let start = std::time::Instant::now();
         let prepared = crate::image_prepare::prepare_images_owned(request).map_err(|message| {
             if message == "content budget exceeded" {
                 SamplingError::BudgetExceeded { bytes: 0 }
@@ -2224,6 +2232,7 @@ pub(crate) fn encode_body(
                 SamplingError::Image { message }
             }
         })?;
+        images = start.elapsed();
         encode_prepared_body(
             backend,
             &prepared,
@@ -2234,7 +2243,7 @@ pub(crate) fn encode_body(
     })();
     let charges = protocol::take_encode_charges().unwrap_or_default();
     match encoded {
-        Ok(body) => Ok((body, charges)),
+        Ok(body) => Ok((body, charges, images)),
         Err(error) => {
             drop(charges);
             Err(error)
@@ -2252,7 +2261,7 @@ pub(crate) async fn encode_body_off_runtime(
     include_stream_options: bool,
     allow_messages_cache: bool,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
-) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), Box<AttemptOutcome>> {
+) -> Result<EncodedBody, Box<AttemptOutcome>> {
     select_blocking(cancel, move || {
         encode_body(
             backend,
@@ -2367,6 +2376,12 @@ async fn run_request(
     cancel: CancellationToken,
     event_tx: crate::delivery::SamplingSink,
 ) {
+    let mut terminal = Terminal {
+        trace: RequestTrace::streaming(&config, &request, &request_id),
+        request_id: request_id.clone(),
+        event_tx: event_tx.clone(),
+        sent: false,
+    };
     if request.provider_scope.provider_id.trim().is_empty() || request.model.is_empty() {
         let scope = if request.provider_scope.provider_id.trim().is_empty() {
             &config.provider_scope
@@ -2381,33 +2396,18 @@ async fn run_request(
         match routed {
             Ok(routed) => request = routed,
             Err(_) => {
-                let _ = event_tx.send(SamplingEvent::Error {
-                    request_id,
-                    error: SamplingError::BudgetExceeded { bytes: 0 },
-                });
+                terminal.error(SamplingError::BudgetExceeded { bytes: 0 });
                 return;
             }
         }
     }
-    tracing::debug!(
-        request_id = %request_id,
-        model = %config.model,
-        backend = config.api_backend.as_str(),
-        "sample start"
-    );
-
-    let mut terminal = Terminal {
-        request_id: request_id.clone(),
-        event_tx: event_tx.clone(),
-        sent: false,
-    };
-
     if cancel.is_cancelled() {
         terminal.error(SamplingError::Cancelled);
         return;
     }
 
     let mut redactor = ErrorRedactor::from_config_for_request(&config);
+    terminal.trace.stage("auth");
     let mut headers = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
@@ -2420,14 +2420,9 @@ async fn run_request(
             config.command_cwd.as_deref(),
         ) => resolved,
     };
+    terminal.trace.authenticated();
     redactor.add_resolved_headers(&headers);
-    let initial = cache_limit.format();
-    let mut format = RequestCacheFormat {
-        initial,
-        current: initial,
-        sent: MessagesCacheFormat::Disabled,
-        accepted_directly: false,
-    };
+    let mut format = RequestCacheFormat::new(cache_limit.format());
     let mut retry_wait: Option<RetryWaitState> = None;
     let mut refreshed_commands_on_401 = false;
     let mut emit_retry_started = false;
@@ -2455,6 +2450,7 @@ async fn run_request(
             &cancel,
             &event_tx,
             &mut format,
+            &mut terminal.trace,
         )
         .await;
         match outcome {
@@ -2477,7 +2473,7 @@ async fn run_request(
                         }
                     };
                     tracing::info!(target: "tandrio::prompt_cache", kind = "request_policy",
-                        request_id = request_id.as_str(), cache_mode,
+                        request_id = terminal.trace.id.as_str(), session_id = terminal.trace.session(), turn_id = terminal.trace.context.turn_id.as_deref(), cache_mode,
                         cache_key_expected = wire.enabled && wire.send_prompt_cache_key);
                 }
                 terminal.complete(response);
@@ -2496,6 +2492,8 @@ async fn run_request(
                 },
             ) if !refreshed_commands_on_401 && !headers.command_keys.is_empty() => {
                 refreshed_commands_on_401 = true;
+                terminal.trace.retry("refresh_auth");
+                terminal.trace.stage("auth");
                 crate::headers::invalidate_header_command_keys(&headers.command_keys);
                 headers = tokio::select! {
                     biased;
@@ -2509,6 +2507,7 @@ async fn run_request(
                         config.command_cwd.as_deref(),
                     ) => resolved,
                 };
+                terminal.trace.authenticated();
                 redactor.add_resolved_headers(&headers);
                 continue;
             }
@@ -2522,6 +2521,9 @@ async fn run_request(
                 final_error,
             } => {
                 let final_error = redactor.error(final_error);
+                if reason == RetryReasonKind::StreamInterrupted && attempt < MAX_RETRIES {
+                    terminal.trace.interrupted(true);
+                }
                 if attempt == MAX_RETRIES {
                     terminal.error(final_error);
                     return;
@@ -2532,9 +2534,9 @@ async fn run_request(
                     started_at: tokio::time::Instant::now(),
                 });
                 let scheduled_attempt = attempt + 1;
-                tracing::info!(
-                    request_id = %request_id,
-                    attempt = scheduled_attempt,
+                terminal.trace.stage("backoff");
+                request_event!(terminal.trace, INFO, "request_retry",
+                    retry_number = scheduled_attempt, status = terminal.trace.status,
                     max_retries = MAX_RETRIES,
                     delay_ms = state.delay.as_millis() as u64,
                     reason = ?reason,
@@ -2571,6 +2573,19 @@ struct RequestCacheFormat {
     current: MessagesCacheFormat,
     sent: MessagesCacheFormat,
     accepted_directly: bool,
+    prefix_checked: bool,
+}
+
+impl RequestCacheFormat {
+    fn new(initial: MessagesCacheFormat) -> Self {
+        Self {
+            initial,
+            current: initial,
+            sent: MessagesCacheFormat::Disabled,
+            accepted_directly: false,
+            prefix_checked: false,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2583,6 +2598,7 @@ async fn do_attempt(
     cancel: &CancellationToken,
     event_tx: &crate::delivery::SamplingSink,
     format: &mut RequestCacheFormat,
+    trace: &mut RequestTrace,
 ) -> AttemptOutcome {
     let url = match endpoint_url(
         &config.base_url,
@@ -2595,7 +2611,8 @@ async fn do_attempt(
     let budget = event_tx.budget();
     let allow_messages_cache =
         config.prompt_cache.enabled && format.initial != MessagesCacheFormat::Disabled;
-    let (body, encode_charges) = if crate::image_prepare::request_has_images(request) {
+    trace.stage("encode");
+    let (body, encode_charges, images) = if crate::image_prepare::request_has_images(request) {
         match encode_body_off_runtime(
             cancel,
             config.api_backend,
@@ -2623,15 +2640,9 @@ async fn do_attempt(
             Err(error) => return AttemptOutcome::Fatal(error),
         }
     };
+    trace.encoded(images);
     let (response, redirected, sent) = match send_encoded(
-        config,
-        client,
-        &url,
-        request.prompt_cache_session_id.as_deref(),
-        headers,
-        cancel,
-        &mut format.current,
-        body,
+        config, client, &url, request, trace, headers, cancel, format, body,
     )
     .await
     {
@@ -2705,7 +2716,7 @@ async fn do_attempt(
                     return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes });
                 }
                 for ev in events {
-                    if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx) {
+                    if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx, trace) {
                         return AttemptOutcome::Fatal(error);
                     }
                     if let Err(bytes) = crate::one_shot::charge_retained_session_raw(
@@ -2736,7 +2747,7 @@ async fn do_attempt(
                 }
             };
             drop(parser_budget.take());
-            if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx) {
+            if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx, trace) {
                 return AttemptOutcome::Fatal(error);
             }
             if let Err(bytes) = crate::one_shot::charge_retained_session_raw(
@@ -2774,15 +2785,16 @@ async fn send_encoded(
     config: &SamplerConfig,
     client: &SamplingHttpClient,
     url: &str,
-    session_id: Option<&str>,
+    request: &RequestPayload,
+    trace: &mut RequestTrace,
     headers: &ResolvedRequestHeaders,
     cancel: &CancellationToken,
-    format: &mut MessagesCacheFormat,
+    format: &mut RequestCacheFormat,
     mut body: serde_json::Value,
 ) -> Result<(reqwest::Response, bool, MessagesCacheFormat), Box<AttemptOutcome>> {
     loop {
         let sent = if config.api_backend == ApiBackend::Messages {
-            format.apply(&mut body)
+            format.current.apply(&mut body)
         } else {
             MessagesCacheFormat::Disabled
         };
@@ -2816,7 +2828,10 @@ async fn send_encoded(
         if config.prompt_cache.enabled {
             if let (Some(name), Some(id)) = (
                 config.prompt_cache.session_header.as_deref(),
-                session_id.and_then(protocol::normalize_prompt_cache_key),
+                request
+                    .prompt_cache_session_id
+                    .as_deref()
+                    .and_then(protocol::normalize_prompt_cache_key),
             ) {
                 let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
                     return Err(Box::new(AttemptOutcome::Fatal(SamplingError::Config {
@@ -2865,9 +2880,39 @@ async fn send_encoded(
                 .into(),
             })));
         }
+        // Compatibility retries rewrite cache markers on the same logical request.
+        if !format.prefix_checked && !cancel.is_cancelled() {
+            format.prefix_checked = true;
+            let backend = config.api_backend;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(event) = request.prefix_diagnostic(backend, &body, sent as u8) {
+                    macro_rules! prefix_event {
+                        ($level:ident, $kind:literal) => {
+                            tracing::$level!(target: "tandrio::prompt_cache", kind = $kind,
+                                request_id = trace.id.as_str(), session_id = trace.session(),
+                                turn_id = trace.context.turn_id.as_deref(), model = trace.model.as_str(),
+                                provider = trace.provider.as_str(), backend = backend.as_str(),
+                                request_kind = trace.context.request_kind, epoch = event.epoch,
+                                previous_epoch = event.previous_epoch, reason = event.reset_reason,
+                                changed = event.changed, changed_sections = event.changed_sections,
+                                previous_bytes = event.previous_bytes, current_bytes = event.current_bytes,
+                                previous_tool_count = event.previous_tool_count, current_tool_count = event.current_tool_count)
+                        };
+                    }
+                    if event.reset_reason.is_some() {
+                        prefix_event!(debug, "prefix_epoch_reset");
+                    } else {
+                        prefix_event!(warn, "prefix_drift");
+                    }
+                }
+            }));
+        }
         let (response, redirect) = tokio::select! {
             _ = cancel.cancelled() => return Err(Box::new(AttemptOutcome::Cancelled)),
-            res = execute_tracked(client, http, RedirectScope::for_request(same_origin_only)) => match res {
+            res = async {
+                trace.sending();
+                execute_tracked(client, http, RedirectScope::for_request(same_origin_only)).await
+            } => match res {
                 Ok(r) => r,
                 Err(e) => {
                     let message = e.to_string();
@@ -2881,6 +2926,7 @@ async fn send_encoded(
         };
 
         let status = response.status().as_u16();
+        trace.headers(status);
         if redirect == RedirectOutcome::Blocked {
             return Err(Box::new(AttemptOutcome::Fatal(blocked_redirect_error(
                 status,
@@ -2914,8 +2960,17 @@ async fn send_encoded(
         };
         if !redirected {
             if let Some(next) = next_cache_format(sent, status, &body) {
-                tracing::warn!(?sent, ?next, "provider rejected Messages cache controls");
-                *format = next;
+                request_event!(
+                    trace,
+                    WARN,
+                    "provider_fallback",
+                    status,
+                    reason = "cache_control",
+                    ?sent,
+                    ?next,
+                    "provider rejected Messages cache controls"
+                );
+                format.current = next;
                 continue;
             }
         }
@@ -3074,13 +3129,16 @@ fn apply_sse(
     ev: &ParsedSseEvent,
     request_id: &str,
     event_tx: &crate::delivery::SamplingSink,
+    trace: &mut RequestTrace,
 ) -> Result<(), SamplingError> {
     let _parsed = match event_tx.reserve_copy(ev.raw_data.len()) {
         Ok(held) => held,
         Err(bytes) => return Err(SamplingError::BudgetExceeded { bytes }),
     };
     let deltas = session.apply(ev)?;
+    trace.saw_output = session.saw_output();
     for delta in deltas {
+        trace.delta(&delta);
         match delta {
             Delta::Text(text) => {
                 let _ = event_tx.send(SamplingEvent::TextDelta {

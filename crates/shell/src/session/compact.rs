@@ -209,7 +209,105 @@ pub(crate) enum CompactOutcome {
 /// Present in the command or turn error when the terminal notification never left.
 pub const COMPACTION_TERMINAL_UNDELIVERED: &str = "compaction terminal undelivered";
 
-pub async fn compact_chat(
+#[derive(Clone, Copy)]
+pub(super) enum CompactReason {
+    Manual,
+    Auto,
+    Hard,
+}
+
+impl CompactReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+            Self::Hard => "hard",
+        }
+    }
+}
+
+// Keep diagnostics separate from the receipt protocol. A skipped operation
+// must not allocate a display id or reserve any client event capacity.
+struct CompactTrace {
+    trigger: CompactReason,
+    started: Instant,
+    previous_epoch: u64,
+    id: Option<String>,
+    before_tokens: Option<u64>,
+    after_tokens: Option<u64>,
+    stage: &'static str,
+    committed: bool,
+}
+
+impl CompactTrace {
+    fn finish(&self, ctx: &TurnCtx, result: &Result<CompactOutcome, ChatError>) {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        let saved_tokens = self
+            .before_tokens
+            .zip(self.after_tokens)
+            .map(|(before, after)| before.saturating_sub(after));
+        macro_rules! terminal {
+            ($level:ident, $kind:literal, $($fields:tt)*) => {
+                tracing::$level!(target: "tandrio::compaction",
+                    kind = $kind, trigger = self.trigger.as_str(),
+                    session_id = ctx.executor_session_id.as_str(),
+                    turn_id = ctx.trace_turn_id().as_deref(),
+                    compaction_id = self.id.as_deref(),
+                    previous_epoch = self.previous_epoch, current_epoch = ctx.events.history_epoch(),
+                    stage = self.stage, committed = self.committed,
+                    before_tokens = self.before_tokens, after_tokens = self.after_tokens,
+                    saved_tokens, elapsed_ms, $($fields)*)
+            };
+        }
+        match result {
+            Ok(CompactOutcome::Compacted {
+                request_tokens,
+                bound_window,
+                ..
+            }) => {
+                terminal!(
+                    info,
+                    "compaction_completed",
+                    context_window = *bound_window,
+                    request_tokens = *request_tokens
+                )
+            }
+            Ok(CompactOutcome::NothingToCompact) => {
+                terminal!(info, "compaction_skipped", reason = "nothing_to_compact")
+            }
+            Ok(CompactOutcome::Cancelled) => terminal!(info, "compaction_cancelled",),
+            Ok(CompactOutcome::Failed {
+                kind, bound_window, ..
+            }) => {
+                let reason = match kind {
+                    CompactFailKind::Size => "size",
+                    CompactFailKind::Transient => "transient",
+                };
+                terminal!(
+                    warn,
+                    "compaction_failed",
+                    reason,
+                    context_window = *bound_window
+                )
+            }
+            Ok(CompactOutcome::Unconfirmed {
+                terminal_undelivered,
+                ..
+            }) => {
+                terminal!(
+                    warn,
+                    "compaction_unconfirmed",
+                    terminal_undelivered = *terminal_undelivered
+                )
+            }
+            Err(_) => terminal!(warn, "compaction_failed", reason = "chat"),
+        }
+    }
+}
+
+// Keep the decision at the call site, where the threshold and hard limit are known.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn compact_chat(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     focus: Option<&str>,
@@ -217,8 +315,19 @@ pub async fn compact_chat(
     extension_context: &str,
     images_omitted_emitted: &AtomicBool,
     permit: Option<&SamplingPermit>,
+    trigger: CompactReason,
 ) -> Result<CompactOutcome, ChatError> {
-    compact_chat_inner(
+    let mut trace = CompactTrace {
+        trigger,
+        started: Instant::now(),
+        previous_epoch: ctx.events.history_epoch(),
+        id: None,
+        before_tokens: None,
+        after_tokens: None,
+        stage: "snapshot",
+        committed: false,
+    };
+    let result = compact_chat_inner(
         ctx,
         cancel,
         focus,
@@ -226,8 +335,11 @@ pub async fn compact_chat(
         extension_context,
         images_omitted_emitted,
         permit,
+        &mut trace,
     )
-    .await
+    .await;
+    trace.finish(ctx, &result);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -239,6 +351,7 @@ async fn compact_chat_inner(
     extension_context: &str,
     images_omitted_emitted: &AtomicBool,
     permit: Option<&SamplingPermit>,
+    trace: &mut CompactTrace,
 ) -> Result<CompactOutcome, ChatError> {
     let snapshot = ctx.chat.snapshot_for_compact().await?;
     let items = snapshot.items.clone();
@@ -253,6 +366,7 @@ async fn compact_chat_inner(
         });
     }
     let started_at = Instant::now();
+    trace.stage = "identity";
     if consume_identity_fault() {
         return Ok(CompactOutcome::Failed {
             message: "compaction identity failed".into(),
@@ -270,8 +384,11 @@ async fn compact_chat_inner(
         .as_ref()
         .map(|surface| surface.tool_specs.clone())
         .unwrap_or_else(|| tools.definitions());
+    trace.stage = "estimate";
     let before_tokens =
         estimated_context_tokens(ctx, &tool_defs, effective_extension_context).await?;
+    trace.before_tokens = Some(before_tokens);
+    trace.stage = "identity";
     let super::events::DisplayAllocation {
         id,
         source,
@@ -288,6 +405,9 @@ async fn compact_chat_inner(
         }
     };
     let epoch = source.history_epoch;
+    trace.id = Some(id.clone());
+    trace.previous_epoch = epoch;
+    trace.stage = "start_notification";
     if let Err(fault) = deliver_compaction_reserved(
         ctx,
         &sender,
@@ -305,6 +425,12 @@ async fn compact_chat_inner(
             bound_window: None,
         });
     }
+    tracing::info!(target: "tandrio::compaction", kind = "compaction_started",
+        session_id = ctx.executor_session_id.as_str(),
+        turn_id = ctx.trace_turn_id().as_deref(),
+        compaction_id = id.as_str(), trigger = trace.trigger.as_str(),
+        history_epoch = epoch, before_tokens, context_window = ctx.sampler.known_context_window());
+    trace.stage = "prepare";
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
     let result = compact_full_replace(
         ctx,
@@ -322,6 +448,7 @@ async fn compact_chat_inner(
             focus,
             images_omitted_emitted,
             permit,
+            trace,
         },
     )
     .await;
@@ -335,6 +462,8 @@ async fn compact_chat_inner(
             retained_summary,
             bound_window,
         }) => {
+            trace.stage = "receipt";
+            trace.after_tokens = Some(after_tokens);
             if let Some(summary) = retained_summary.as_ref() {
                 if let Err(fault) = deliver_compaction(
                     ctx,
@@ -1062,6 +1191,7 @@ struct CompactionParams<'a> {
     focus: Option<&'a str>,
     images_omitted_emitted: &'a AtomicBool,
     permit: Option<&'a SamplingPermit>,
+    trace: &'a mut CompactTrace,
 }
 
 #[derive(Clone, Copy)]
@@ -1103,6 +1233,7 @@ async fn compact_full_replace(
         focus,
         images_omitted_emitted,
         permit,
+        trace,
     } = params;
     let CompactHistory {
         snapshot,
@@ -1168,6 +1299,7 @@ async fn compact_full_replace(
         let mut shorter_prompt = None;
         let mut stage = Some(CompactInputStage::Verbatim);
 
+        trace.stage = "summary";
         'stages: while let Some(current) = stage {
             if cancel.is_cancelled() {
                 return Ok(CompactOutcome::Cancelled);
@@ -1282,7 +1414,9 @@ async fn compact_full_replace(
                         )
                         .await?;
                         (
-                            request.freeze(),
+                            request.freeze().with_trace_context(
+                                super::prompt_cache::trace_context(ctx, &cache_trace, "compaction"),
+                            ),
                             cache_trace,
                             stage_dropped_images,
                             request_input_tokens,
@@ -1292,6 +1426,18 @@ async fn compact_full_replace(
                     return Ok(CompactOutcome::Cancelled);
                 }
                 let request_id = uuid::Uuid::now_v7().to_string();
+                let input_stage = match current {
+                    CompactInputStage::Verbatim => "verbatim",
+                    CompactInputStage::Fitted => "fitted",
+                    CompactInputStage::Lossy => "lossy",
+                };
+                tracing::info!(target: "tandrio::compaction", kind = "compaction_request",
+                    session_id = cache_trace.session_id.as_str(),
+                    turn_id = request.trace_context().and_then(|t| t.turn_id.as_deref()),
+                    compaction_id = trace.id.as_deref(), request_id = request_id.as_str(),
+                    history_epoch = trace.previous_epoch, trigger = trace.trigger.as_str(),
+                    context_window = stage_bound_window, request_input_tokens,
+                    shorter_prompt = shorter_prompt.is_some(), input_stage);
                 let current_guard =
                     CurrentRequestGuard::set(ctx.compact.active_request_id(), request_id.clone());
                 if summary_omitted || stage_dropped_images {
@@ -1436,6 +1582,7 @@ async fn compact_full_replace(
             });
         };
 
+        trace.stage = "assemble";
         if cached_agents_plan.is_none() {
             cached_agents_plan =
                 Some(build_compaction_agents_plan(ctx, visible_items, cancel).await);
@@ -1524,7 +1671,6 @@ async fn compact_full_replace(
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
-    let fitted = fitted;
     let candidate_tokens = eval_ctx.estimate_tokens(&fitted);
     let commit_cap = match bound_window {
         Some(w) => w.max(candidate_tokens),
@@ -1564,6 +1710,7 @@ async fn compact_full_replace(
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
+    trace.stage = "commit";
     let committed = ctx
         .chat
         .commit_compact(snapshot.clone(), fitted, budget)
@@ -1575,6 +1722,8 @@ async fn compact_full_replace(
             bound_window,
         });
     }
+    trace.committed = true;
+    trace.stage = "restore";
     ctx.context_state.invalidate();
     super::file_read_history::compact_file_reads(ctx, &committed, &mut reads_ready, cancel).await?;
     drop(reads_ready);

@@ -14,6 +14,7 @@ mod input;
 mod permission_headless;
 mod permission_ui;
 mod question_ui;
+mod rolling_log;
 mod session_ui;
 #[cfg(test)]
 mod session_ui_tests;
@@ -447,9 +448,12 @@ async fn run_with_tracing(
         }
     };
     if standalone || cli.log_file.is_some() {
-        if let Err(err) =
-            acp_factory::install_standalone_tracing(&cfg, cli.log_file.as_deref(), cli.print)
-        {
+        if let Err(err) = acp_factory::install_standalone_tracing(
+            &cfg,
+            cli.log_file.as_deref(),
+            cli.print,
+            tandrio_dir.as_deref(),
+        ) {
             eprintln!("{err}");
             return ProcessExit::Code(2);
         }
