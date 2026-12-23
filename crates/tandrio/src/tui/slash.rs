@@ -198,6 +198,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
+        command: "/context",
+        help: "Show context usage by source and prompt",
+        tab: "/context ",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/model",
         help: "Switch model or small model for this session",
         tab: "/model ",
@@ -573,12 +579,12 @@ mod tests {
 
     #[test]
     fn slash_prefix_exits_only() {
-        let names: Vec<_> = slash_matches("/ex").iter().map(|e| e.command).collect();
+        let names: Vec<_> = slash_matches("/exi").iter().map(|e| e.command).collect();
         assert_eq!(names, vec!["/exit"]);
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 25);
+        assert_eq!(slash_matches("/").len(), 26);
     }
 
     #[test]
@@ -633,7 +639,7 @@ mod tests {
                 && changes < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
     }
 
     #[test]
@@ -848,6 +854,12 @@ mod tests {
                     "/status",
                     "Show session status and recent notifications",
                     "/status ",
+                    ""
+                ),
+                (
+                    "/context",
+                    "Show context usage by source and prompt",
+                    "/context ",
                     ""
                 ),
                 (

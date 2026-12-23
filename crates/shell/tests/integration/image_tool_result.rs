@@ -114,6 +114,7 @@ async fn turn_ctx(cwd: PathBuf, bridge: Arc<ToolBridge>) -> (TurnCtx, ChatStateH
         inherited_fork_surface: None,
         workspace_trust_source: None,
         pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+        context_state: Default::default(),
     };
     (ctx, chat)
 }

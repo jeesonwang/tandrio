@@ -271,8 +271,9 @@ pub(crate) fn publish_effort_level(
 
 pub(crate) fn in_effect_endpoint(sampler: &SamplerHandle, accepts_images: bool) -> EndpointUpdate {
     let mut endpoint = sampler.current_endpoint();
-    endpoint.context_window = sampler.context_window();
-    endpoint.max_completion_tokens = sampler.max_completion_tokens();
+    let windows = sampler.active_windows();
+    endpoint.context_window = windows.context_window;
+    endpoint.max_completion_tokens = windows.max_completion_tokens;
     endpoint.accepts_images = accepts_images;
     endpoint
 }

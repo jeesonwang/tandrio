@@ -115,7 +115,7 @@ impl SessionView for NullView {
 
     fn set_header(&mut self, _branch: Option<&str>, _cwd: &Path) {}
 
-    fn set_context_window(&mut self, _window: u64) {}
+    fn set_context_window(&mut self, _window: Option<u64>) {}
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
         self.transcript.replace_items(items);

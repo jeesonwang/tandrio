@@ -1017,7 +1017,7 @@ mod tests {
             self.inner.set_header(branch, cwd);
         }
 
-        fn set_context_window(&mut self, window: u64) {
+        fn set_context_window(&mut self, window: Option<u64>) {
             self.inner.set_context_window(window);
         }
 
@@ -1115,7 +1115,7 @@ mod tests {
         let events = handle.subscribe().unwrap();
         let (permission, asks_rx) = crate::permission_ui::InteractivePermission::pair();
         permission.set_bypass(true);
-        let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (input_tx, input_rx) = crate::session_ui::input_event_channel();
         let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let poll_checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let poll_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

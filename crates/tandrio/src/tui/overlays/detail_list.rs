@@ -3,6 +3,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use super::context::ContextPanel;
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
@@ -15,6 +16,7 @@ use crate::ui::{InputEvent, OverlayKind, StatusLine, WorktreeRow, WorktreeStatus
 pub(crate) enum DetailListKind {
     Status(Vec<StatusLine>),
     Worktrees(Vec<WorktreeRow>),
+    Context(ContextPanel),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +44,7 @@ impl DetailListState {
         match &self.kind {
             DetailListKind::Status(_) => OverlayKind::Status,
             DetailListKind::Worktrees(_) => OverlayKind::Worktrees,
+            DetailListKind::Context(_) => OverlayKind::Context,
         }
     }
 
@@ -53,6 +56,7 @@ impl DetailListState {
         match &self.kind {
             DetailListKind::Status(rows) => rows.len(),
             DetailListKind::Worktrees(rows) => rows.len(),
+            DetailListKind::Context(panel) => panel.visible_focuses().len(),
         }
     }
 
@@ -64,6 +68,7 @@ impl DetailListState {
             DetailListKind::Worktrees(rows) => rows
                 .get(index)
                 .map(|row| (row.name.as_str(), row.details.as_str())),
+            DetailListKind::Context(_) => None,
         }
     }
 
@@ -88,6 +93,9 @@ pub(crate) fn handle_key(
 ) -> Option<InputEvent> {
     if overlay_blocks_modified_char(&key) {
         return None;
+    }
+    if let DetailListKind::Context(panel) = &mut state.kind {
+        return super::context::handle_key(panel, key, ctx);
     }
     match key.code {
         KeyCode::Right | KeyCode::Char(' ') if !state.is_empty() => {
@@ -180,6 +188,10 @@ pub(crate) fn draw(
     hits: &mut Vec<(usize, ratatui::layout::Rect, Option<String>)>,
     state: &mut DetailListState,
 ) {
+    if let DetailListKind::Context(panel) = &mut state.kind {
+        super::context::draw(theme, frame, chrome, panel);
+        return;
+    }
     use crate::tui::modal_window::{
         modal_regions, paint_details, paint_picker_rows, render_modal_window, ModalSizing,
         ModalWindowConfig,
@@ -221,6 +233,7 @@ pub(crate) fn draw(
                 }
             }
             DetailListKind::Worktrees(_) => indices.extend(0..count),
+            DetailListKind::Context(_) => {}
         }
     }
     // Compact chrome uses a narrower gutter and one footer row. Measure
@@ -310,6 +323,7 @@ pub(crate) fn draw(
                     DetailListKind::Worktrees(rows) => {
                         worktree_line(theme, &rows[i], label_width, width, color)
                     }
+                    DetailListKind::Context(_) => unreachable!("context is drawn by context::draw"),
                 };
                 line.spans
                     .insert(0, Span::raw(if selected { "› " } else { "  " }));

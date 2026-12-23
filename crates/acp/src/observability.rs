@@ -406,8 +406,15 @@ impl SessionObservability {
     pub(crate) fn observe_event(&mut self, event: &shell::SessionEvent) -> Option<UsageRecord> {
         // Ordinary wire pairing advances at translation. Cache observers advance
         // only after the packet's output and pending journal have been admitted.
-        if let shell::SessionEvent::Usage { used_tokens, .. } = event {
-            self.observe_used(*used_tokens, None)
+        if let shell::SessionEvent::Usage {
+            used_tokens,
+            used_known,
+            ..
+        } = event
+        {
+            used_known
+                .then(|| self.observe_used(*used_tokens, None))
+                .flatten()
         } else if let shell::SessionEvent::ModelWindows { context_window, .. } = event {
             self.observe_window(*context_window)
         } else {
@@ -424,7 +431,7 @@ impl SessionObservability {
             self.observe_route(event, origin)
                 .expect("validated route usage origin");
         } else {
-            self.cache = event.usage().expect("prepared ordinary usage").1;
+            self.cache = event.cache_usage().expect("prepared ordinary usage")
         }
     }
 
@@ -443,10 +450,24 @@ impl SessionObservability {
                 Ok(None)
             }
             (_, RouteUsageOrigin::Usage { context_window }) => {
-                let (used, cache) = event
-                    .usage()
+                let cache = event
+                    .cache_usage()
                     .ok_or_else(|| crate::ProtocolError::internal("route usage origin mismatch"))?;
                 self.cache = cache;
+                let shell::SessionEvent::Usage {
+                    used_tokens,
+                    used_known,
+                    ..
+                } = event
+                else {
+                    return Err(crate::ProtocolError::internal(
+                        "route usage origin mismatch",
+                    ));
+                };
+                if !used_known {
+                    return Ok(None);
+                }
+                let used = *used_tokens;
                 let (used, size) = self.usage.observe_route_used(used, context_window);
                 Ok(Some(self.update_usage(used, size, None)))
             }
@@ -735,5 +756,38 @@ mod tests {
         assert_eq!(pair.observe_used(40), Some((40, 100)));
         assert!(pair.observe_window(200).is_none());
         assert_eq!(pair.observe_used(41), Some((41, 200)));
+    }
+
+    #[test]
+    fn unknown_used_does_not_enter_acp_observability() {
+        let mut observability = SessionObservability::new();
+        let window = shell::SessionEvent::ModelWindows {
+            context_window: 100,
+            context_window_known: true,
+            max_completion_tokens: 16,
+        };
+        observability.observe_event(&window);
+        let event = shell::CacheUsageSnapshot {
+            total_input_tokens: 10,
+            total_cached_input_tokens: 4,
+            cache_counts_incomplete: true,
+            reported_zero: true,
+            ..Default::default()
+        }
+        .event_for_display(None);
+        assert_eq!(observability.observe_event(&event), None);
+        observability.commit_usage(&event, None);
+        assert_eq!(observability.cache_usage().total_input_tokens, 10);
+        assert_eq!(observability.cache_usage().total_cached_input_tokens, 4);
+        assert!(observability.cache_usage().cache_counts_incomplete);
+        assert!(observability.cache_usage().reported_zero);
+        assert_eq!(
+            observability.usage,
+            UsagePair {
+                used: None,
+                window: Some(100),
+                stale: false,
+            }
+        );
     }
 }

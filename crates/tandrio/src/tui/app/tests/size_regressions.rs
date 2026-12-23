@@ -299,13 +299,12 @@ fn size_rename_cursor_matches_text_in_borderless_cards() {
             v.draw().unwrap();
             let body = v.geometry.card_layout.as_ref().unwrap().body;
             let end = (body.x..body.right())
-                .filter(|&x| {
+                .rfind(|&x| {
                     !v.test_backend().buffer()[(x, body.y)]
                         .symbol()
                         .trim()
                         .is_empty()
                 })
-                .next_back()
                 .unwrap();
             v.test_backend_mut()
                 .assert_cursor_position(Position::new(end + 1, body.y));

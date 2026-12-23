@@ -619,6 +619,7 @@ pub(crate) struct ChildBridgeOverrides {
     pub commands: Option<Arc<dyn tools::CommandBackend>>,
     pub remote_workspace: bool,
     pub agents_text: Option<String>,
+    pub agents_ranges: Option<Vec<(String, std::ops::Range<usize>)>>,
     pub agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
     pub interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
 }
@@ -663,6 +664,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
         commands,
         remote_workspace,
         agents_text,
+        agents_ranges,
         agent_paths,
         interaction,
     } = overrides.unwrap_or_else(|| ChildBridgeOverrides {
@@ -671,6 +673,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
         commands: None,
         remote_workspace: config.policy.policy.uses_remote_paths(),
         agents_text: None,
+        agents_ranges: None,
         agent_paths: None,
         interaction: None,
     });
@@ -713,7 +716,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
             "dropped over-budget tools in subagent because tool_search/tool_call bridge is unavailable"
         );
     }
-    let prepared_agents = crate::host::prepare_startup_agents_on_bridge(
+    let mut prepared_agents = crate::host::prepare_startup_agents_on_bridge(
         bridge.as_ref(),
         crate::host::StartupAgentsInit {
             cwd: &config.cwd,
@@ -726,6 +729,9 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
             remote_workspace,
         },
     );
+    if let Some(ranges) = agents_ranges {
+        prepared_agents.agents_ranges = ranges;
+    }
     let mut caps = build_child_capabilities(config, agent_path, &bridge, role_catalog);
     caps.can_background_bash = caps.can_background_bash && effective_can_bg;
     let bundle = crate::host::compile_prompt_with_prepared_bridge(
@@ -733,8 +739,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
         &config.prompt_profile,
         bridge.as_ref(),
         caps,
-        prepared_agents.effective_agents_text,
-        prepared_agents.is_git_repo,
+        prepared_agents,
         remote_workspace,
     );
     (bundle, bridge)

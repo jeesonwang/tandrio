@@ -1114,6 +1114,33 @@ mod concurrent_admission_tests {
     }
 
     #[test]
+    fn prompt_start_preflight_counts_queued_bytes_and_occupied_slots() {
+        let rpc = RpcToken::fresh();
+        let reply = OutboundAction::Reply(rpc).estimated_bytes();
+        let outbox = OrderedOutbox::new(ServerLimits {
+            outbound_items: 5,
+            outbound_reserved_items: 1,
+            outbound_bytes: 1024,
+            outbound_reserved_bytes: 128,
+            ..ServerLimits::default()
+        });
+        let held = outbox
+            .enqueue(OutboundAction::Reply(RpcToken::fresh()))
+            .unwrap();
+        let remaining = 1024 - 128 - reply - outbox.queued_bytes();
+        outbox.preflight_prompt_start(rpc, 2, remaining).unwrap();
+        assert!(outbox
+            .preflight_prompt_start(rpc, 2, remaining + 1)
+            .is_err());
+        assert!(outbox.preflight_prompt_start(rpc, 3, 1).is_err());
+        assert_eq!(outbox.queued_bytes(), reply);
+        outbox.release_unsent(held);
+        outbox
+            .preflight_prompt_start(rpc, 3, remaining + 1)
+            .unwrap();
+    }
+
+    #[test]
     fn exact_reservations_protect_normal_and_control_bytes() {
         use agent_client_protocol::accounted_notification_bytes;
         let params = serde_json::json!({"message":"short"});
@@ -1889,6 +1916,27 @@ impl OrderedOutbox {
 
     pub fn enqueue(&self, action: OutboundAction) -> AcpResult<WriteTicket> {
         self.enqueue_reserved(action, None, None)
+    }
+
+    /// Check the complete prompt start against one snapshot of the data lane.
+    /// The acceptance reply may still be queued when the pump admits the updates.
+    pub(crate) fn preflight_prompt_start(
+        &self,
+        rpc: RpcToken,
+        updates: usize,
+        bytes: usize,
+    ) -> AcpResult<()> {
+        let items = self.state.items.lock().expect("outbox items");
+        if !items.fits(
+            false,
+            updates.saturating_add(1),
+            bytes.saturating_add(OutboundAction::Reply(rpc).estimated_bytes()),
+            &self.state.limits,
+            self.state.control.internal_queued_bytes(),
+        ) {
+            return Err(ProtocolError::internal("outbound budget exceeded"));
+        }
+        Ok(())
     }
 
     pub(crate) fn reserve_business_notification(

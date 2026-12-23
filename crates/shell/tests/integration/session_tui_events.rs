@@ -263,27 +263,39 @@ async fn pc_observe_resume_emits_usage_from_sidecar_without_a_new_turn() {
     chat.shutdown_history().await.unwrap();
     drop(chat);
 
+    let meta = chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+        .unwrap()
+        .expect("saved session usage");
+    assert_eq!(meta.usage.authoritative_total, Some(4_200));
     let handle = spawn_resumed_session(path).await;
     let mut ev = handle.subscribe().unwrap();
     let mut saw = None;
     while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
-        if let Some(usage) = event.usage() {
-            saw = Some(usage);
+        if matches!(event, SessionEvent::Usage { .. }) {
+            saw = event.usage();
             break;
         }
     }
+    // Resume restores cache counters without a matching request projection.
+    let report = handle.context_snapshot().await.unwrap();
+    let estimate = report.estimate.expect("visible resumed request");
+    assert!(estimate > 0);
+    assert_ne!(estimate, 4_200);
+    assert!(!report.provider);
+    assert_eq!(report.used, Some(estimate));
     assert_eq!(
         saw,
         Some((
-            4_200,
+            estimate,
             shell::CacheUsageSnapshot {
                 last_input_tokens: Some(100),
                 last_cached_input_tokens: Some(25),
                 total_input_tokens: 400,
-                total_cached_input_tokens: 100
+                total_cached_input_tokens: 100,
+                ..Default::default()
             }
         )),
-        "resume must emit restored sidecar usage before any new turn"
+        "resume must emit projected usage and restored cache counters before any new turn"
     );
 }
 

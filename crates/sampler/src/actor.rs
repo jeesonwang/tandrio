@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{GuardedAccess, PermitSnapshot};
-use crate::budget::{minimum_output_tokens, resolve_output_budget, RequestTokenEstimate};
+use crate::budget::{bound_output, minimum_output_tokens, RequestTokenEstimate};
 use crate::client::{
     apply_auth, apply_headers, blocked_redirect_error, endpoint_url, execute_tracked,
     untracked_redirect_client_message, RedirectOutcome, RedirectScope, SamplingHttpClient,
@@ -23,7 +23,8 @@ use crate::client::{
 use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{is_context_overflow_hint, SamplingError, SamplingEvent};
 use crate::handle::{
-    lock_endpoint, lock_runtime, publish_model_windows, spawn_model_discovery, EndpointUpdate,
+    build_model_update, lock_endpoint, lock_runtime, publish_model_windows, spawn_model_discovery,
+    spawn_model_recheck, AttemptWindow, EndpointUpdate, PendingDiscovery, ProbeKey, RegularQueue,
     SamplerCommand, SamplerRuntimeConfig,
 };
 use crate::headers::ResolvedRequestHeaders;
@@ -37,6 +38,8 @@ use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator}
 use crate::stream::messages::MessagesAccumulator;
 use crate::stream::responses::ResponsesAccumulator;
 use crate::stream::{Delta, ParsedSseEvent, SseParseError, SseParser, StreamFault, StreamKind};
+use crate::windows::{source_fingerprint, AuthOrigin, SourceId, SourceKeyInput};
+use crate::{ModelWindows, WindowKind, WindowValue};
 
 const MAX_PENDING_CANCELS: usize = 4096;
 const STREAM_ERROR_BODY_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
@@ -85,30 +88,149 @@ impl PendingCancels {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: crate::delivery::SamplingSink,
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
-    windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
+    windows_tx: tokio::sync::watch::Sender<ModelWindows>,
     client: SamplingHttpClient,
-    guarded: Option<(Arc<GuardedAccess>, SamplerConfig)>,
+    initial: SamplerConfig,
+    initial_route: Option<String>,
+    access: Option<Arc<GuardedAccess>>,
 ) {
-    let (access, mut config) = match guarded {
-        Some((access, config)) => (Some(access), Some(config)),
-        None => (None, None),
+    let mut config = initial;
+    let mut current_route = initial_route.filter(|route| !route.is_empty());
+    let mut current_auth: Option<u64> = lock_runtime(&runtime).active_auth_gen;
+    let initial_auth = match access.as_ref() {
+        Some(access) => AuthOrigin::Guarded {
+            owner_id: access.owner_id(),
+            generation: current_auth.unwrap_or(0),
+            api_key: config.api_key.as_deref(),
+        },
+        None => AuthOrigin::Native {
+            api_key: config.api_key.as_deref(),
+        },
     };
+    let initial_route_label = current_route.as_deref().unwrap_or("");
+    let mut current_fingerprint = source_fingerprint(&SourceKeyInput::from_config(
+        initial_route_label,
+        &config,
+        initial_auth,
+    ));
+    let (mut current_source, first, first_deadline) = {
+        let now = tokio::time::Instant::now();
+        let mut rt = lock_runtime(&runtime);
+        let Some(source) = rt
+            .active_source
+            .or_else(|| rt.sources.intern(initial_route_label, current_fingerprint))
+        else {
+            return;
+        };
+        let explicit = config
+            .context_window_overridden
+            .then_some(config.context_window);
+        let selected = rt.book.get(source, &config.model, explicit, now);
+        let first = ModelWindows::new(selected, config.max_completion_tokens);
+        config.context_window = first.context_window;
+        let (cat_exp, run_exp) = rt.book.expiry_times(source, &config.model);
+        sync_runtime_fields(&mut rt, &config);
+        rt.active_window = selected;
+        rt.active_source = Some(source);
+        rt.active_generation = config.generation;
+        rt.active_model = config.model.clone();
+        rt.active_catalog_expires_at = cat_exp;
+        rt.active_runtime_expires_at = run_exp;
+        (
+            source,
+            first,
+            next_ttl_deadline(selected, cat_exp, run_exp, now),
+        )
+    };
+    publish_model_windows(&windows_tx, first);
+
     let mut cache_limit = CacheLimit::default();
-    let mut startup_cache_switch = None;
-    let mut pending_requests = VecDeque::new();
-    let mut pending_bindings = Vec::new();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels = PendingCancels::new(MAX_PENDING_CANCELS);
+    let mut queues: HashMap<SourceId, RegularQueue> = HashMap::new();
+    let mut ttl_task: Option<tokio::task::AbortHandle> = None;
+    let mut ttl_deadline: Option<tokio::time::Instant> = None;
+    let mut expired_refresh_pending = false;
+    let mut primary_recheck_enabled = false;
+    let mut pending_recheck: Option<(ProbeKey, Option<u64>)> = None;
+    let stop = CancellationToken::new();
+    let mut recheck_tasks: Vec<(ProbeKey, tokio::task::AbortHandle)> = Vec::new();
+
+    reschedule_ttl(
+        &mut ttl_task,
+        &mut ttl_deadline,
+        first_deadline,
+        current_source,
+        config.generation,
+        &config.model,
+        &cmd_tx,
+    );
+    maybe_enqueue_rediscovery(
+        &mut queues,
+        current_source,
+        &config,
+        current_auth,
+        &client,
+        &cmd_tx,
+        access.clone(),
+        None,
+    );
 
     while let Some(cmd) = cmd_rx.recv().await {
-        match cmd.resolve_model_update() {
+        let (cmd, keep_current_route, prepared_preview) = match cmd {
+            SamplerCommand::UpdateModel {
+                model,
+                context_window,
+                max_completion_tokens,
+                endpoint,
+                ack,
+            } => {
+                let update =
+                    build_model_update(&endpoint, model, context_window, max_completion_tokens);
+                (
+                    SamplerCommand::UpdateEndpoint {
+                        update,
+                        scope: None,
+                        route_name: None,
+                        endpoint,
+                        ack,
+                    },
+                    true,
+                    None,
+                )
+            }
+            SamplerCommand::UpdatePreparedEndpoint {
+                update,
+                scope,
+                route_name,
+                endpoint,
+                preview,
+                ack,
+            } => (
+                SamplerCommand::UpdateEndpoint {
+                    update,
+                    scope,
+                    route_name,
+                    endpoint,
+                    ack,
+                },
+                false,
+                Some(preview),
+            ),
+            other => (other, false, None),
+        };
+        match cmd {
             SamplerCommand::UpdateModel { .. } => {
                 unreachable!("model update is resolved before dispatch")
+            }
+            SamplerCommand::UpdatePreparedEndpoint { .. } => {
+                unreachable!("prepared endpoint is normalized before dispatch")
             }
             SamplerCommand::PromptCacheSwitch {
                 global,
@@ -117,35 +239,120 @@ pub async fn run(
             } => {
                 let mut update = lock_endpoint(&endpoint).as_ref().clone();
                 if update.apply_prompt_cache_switch(global) {
-                    if let Some(current) = config.as_mut() {
-                        let Some(generation) = current.generation.checked_add(1) else {
-                            let _ = ack.send(Err("sampler endpoint generation exhausted".into()));
-                            continue;
-                        };
-                        current.generation = generation;
-                        cache_limit = CacheLimit::default();
-                        current.prompt_cache.enabled = update.prompt_cache.enabled;
-                        maybe_spawn_rediscovery(current, &client, &cmd_tx, access.clone());
-                    } else {
-                        // Native startup still owns its first discovery and its original scope.
-                        // Apply the latest gate when that configuration arrives.
-                        startup_cache_switch = Some(global);
-                    }
+                    let Some(generation) = config.generation.checked_add(1) else {
+                        let _ = ack.send(Err("sampler endpoint generation exhausted".into()));
+                        continue;
+                    };
+                    config.generation = generation;
+                    cache_limit = CacheLimit::default();
+                    config.prompt_cache.enabled = update.prompt_cache.enabled;
+                    let next_deadline = {
+                        let mut rt = lock_runtime(&runtime);
+                        rt.active_generation = generation;
+                        next_ttl_deadline(
+                            rt.active_window,
+                            rt.active_catalog_expires_at,
+                            rt.active_runtime_expires_at,
+                            tokio::time::Instant::now(),
+                        )
+                    };
+                    reschedule_ttl(
+                        &mut ttl_task,
+                        &mut ttl_deadline,
+                        next_deadline,
+                        current_source,
+                        config.generation,
+                        &config.model,
+                        &cmd_tx,
+                    );
                     *lock_endpoint(&endpoint) = Arc::new(update);
+                    if let Some(access) = &access {
+                        access.reset_resolution();
+                    }
+                    maybe_enqueue_rediscovery(
+                        &mut queues,
+                        current_source,
+                        &config,
+                        current_auth,
+                        &client,
+                        &cmd_tx,
+                        access.clone(),
+                        None,
+                    );
                 }
                 let _ = ack.send(Ok(()));
             }
             SamplerCommand::BindNative(reply) => {
                 if access.is_none() {
-                    if let Some(config) = &config {
-                        reply.send(config, cache_limit.clone(), false);
-                    } else {
-                        pending_bindings.push(reply);
+                    let now = tokio::time::Instant::now();
+                    let (next_deadline, just_expired, selected) = refresh_runtime_window(
+                        &runtime,
+                        &windows_tx,
+                        current_source,
+                        &mut config,
+                        now,
+                    );
+                    if just_expired {
+                        reschedule_ttl(
+                            &mut ttl_task,
+                            &mut ttl_deadline,
+                            next_deadline,
+                            current_source,
+                            config.generation,
+                            &config.model,
+                            &cmd_tx,
+                        );
                     }
+                    if just_expired || expired_refresh_pending {
+                        expired_refresh_pending = false;
+                        maybe_enqueue_rediscovery(
+                            &mut queues,
+                            current_source,
+                            &config,
+                            current_auth,
+                            &client,
+                            &cmd_tx,
+                            None,
+                            None,
+                        );
+                    }
+                    let attempt = AttemptWindow {
+                        generation: config.generation,
+                        scope: config.provider_scope.clone(),
+                        value: selected,
+                        max_output: config.max_completion_tokens,
+                        auth: current_auth,
+                        source: current_source,
+                    };
+                    reply.send(&config, cache_limit.clone(), attempt, false);
+                }
+            }
+            SamplerCommand::BindGuarded { permit, reply } => {
+                if let Some(access) = &access {
+                    let attempt = compute_guarded_attempt(
+                        access,
+                        &permit,
+                        &runtime,
+                        &windows_tx,
+                        &mut config,
+                        &mut current_source,
+                        current_route.as_deref(),
+                        &mut current_auth,
+                        &mut current_fingerprint,
+                        &mut pending_recheck,
+                        &mut queues,
+                        &mut ttl_task,
+                        &mut ttl_deadline,
+                        &mut expired_refresh_pending,
+                        &client,
+                        &cmd_tx,
+                    );
+                    let _ = reply.send(attempt);
                 }
             }
             SamplerCommand::SubmitBound {
                 cache_limit,
+                attempt,
                 config,
                 request_id,
                 request,
@@ -153,6 +360,7 @@ pub async fn run(
             } => {
                 spawn_request(
                     &config,
+                    &attempt,
                     cache_limit.clone(),
                     &client,
                     request_id,
@@ -169,8 +377,9 @@ pub async fn run(
                 request,
                 token_estimate,
                 permit,
+                attempt,
             } => {
-                if access.is_some() {
+                if let Some(access) = &access {
                     let Some(permit) = permit else {
                         let _ = event_tx.send(SamplingEvent::Error {
                             request_id,
@@ -180,10 +389,35 @@ pub async fn run(
                         });
                         continue;
                     };
-                    spawn_guarded_resolution(
-                        access.as_ref().expect("guarded branch").clone(),
-                        permit,
-                        config.as_ref().expect("guarded initial config").generation,
+                    let bound = match attempt {
+                        Some(bound) => bound,
+                        None => compute_guarded_attempt(
+                            access,
+                            &permit,
+                            &runtime,
+                            &windows_tx,
+                            &mut config,
+                            &mut current_source,
+                            current_route.as_deref(),
+                            &mut current_auth,
+                            &mut current_fingerprint,
+                            &mut pending_recheck,
+                            &mut queues,
+                            &mut ttl_task,
+                            &mut ttl_deadline,
+                            &mut expired_refresh_pending,
+                            &client,
+                            &cmd_tx,
+                        ),
+                    };
+                    let cache_limit = permit.cache_limit(bound.generation);
+                    let mut execution_config = permit.config.clone();
+                    execution_config.provider_scope = permit.replay_scope.clone();
+                    execution_config.max_completion_tokens = bound.max_output;
+                    spawn_request(
+                        &execution_config,
+                        &bound,
+                        cache_limit,
                         &client,
                         request_id,
                         request,
@@ -195,31 +429,73 @@ pub async fn run(
                     );
                     continue;
                 }
-                if let Some(config) = config.as_ref() {
-                    spawn_request(
-                        config,
-                        cache_limit.clone(),
-                        &client,
-                        request_id,
-                        request,
-                        token_estimate,
-                        &mut tokens,
-                        &mut pending_cancels,
-                        &cmd_tx,
-                        &event_tx,
-                    );
-                } else if pending_cancels.remove(&request_id) {
-                    emit_cancelled(&event_tx, request_id);
-                } else {
-                    pending_requests.push_back((request_id, request, token_estimate));
-                }
+                let bound = match attempt {
+                    Some(bound) => bound,
+                    None => {
+                        let now = tokio::time::Instant::now();
+                        let (next_deadline, just_expired, selected) = refresh_runtime_window(
+                            &runtime,
+                            &windows_tx,
+                            current_source,
+                            &mut config,
+                            now,
+                        );
+                        if just_expired {
+                            reschedule_ttl(
+                                &mut ttl_task,
+                                &mut ttl_deadline,
+                                next_deadline,
+                                current_source,
+                                config.generation,
+                                &config.model,
+                                &cmd_tx,
+                            );
+                        }
+                        if just_expired || expired_refresh_pending {
+                            expired_refresh_pending = false;
+                            maybe_enqueue_rediscovery(
+                                &mut queues,
+                                current_source,
+                                &config,
+                                current_auth,
+                                &client,
+                                &cmd_tx,
+                                None,
+                                None,
+                            );
+                        }
+                        AttemptWindow {
+                            generation: config.generation,
+                            scope: config.provider_scope.clone(),
+                            value: selected,
+                            max_output: config.max_completion_tokens,
+                            auth: current_auth,
+                            source: current_source,
+                        }
+                    }
+                };
+                spawn_request(
+                    &config,
+                    &bound,
+                    cache_limit.clone(),
+                    &client,
+                    request_id,
+                    request,
+                    token_estimate,
+                    &mut tokens,
+                    &mut pending_cancels,
+                    &cmd_tx,
+                    &event_tx,
+                );
             }
             SamplerCommand::GuardedReady {
                 cache_limit,
+                attempt,
                 request_id,
                 request,
                 token_estimate,
                 config: resolved,
+                batch,
                 discovered_windows,
                 permit,
                 endpoint_generation,
@@ -232,27 +508,97 @@ pub async fn run(
                     continue;
                 }
                 if let Some(access) = &access {
-                    if access.current_snapshot(&permit) {
-                        if let Some(current) = config.as_mut() {
-                            if current.generation == endpoint_generation
-                                && current.provider_scope == resolved.provider_scope
+                    if access.current_snapshot(&permit)
+                        && config.generation == endpoint_generation
+                        && config.provider_scope == resolved.provider_scope
+                    {
+                        let now = tokio::time::Instant::now();
+                        let route = current_route
+                            .as_deref()
+                            .unwrap_or(&resolved.provider_scope.provider_id);
+                        let mut key_input = SourceKeyInput::from_config(
+                            route,
+                            &resolved,
+                            AuthOrigin::Guarded {
+                                owner_id: access.owner_id(),
+                                generation: permit.auth_generation,
+                                api_key: resolved.api_key.as_deref(),
+                            },
+                        );
+                        key_input.endpoint_generation = endpoint_generation;
+                        let fp = source_fingerprint(&key_input);
+                        let target_source = lock_runtime(&runtime).sources.intern(route, fp);
+                        if let Some(target_source) = target_source {
+                            let prev_source = current_source;
+                            let prev_overridden = config.context_window_overridden;
+                            let (active_adopted, active_unloaded) =
+                                if let Some((batch, fetched_at)) = batch.as_ref() {
+                                    merge_batch(
+                                        &runtime,
+                                        target_source,
+                                        batch,
+                                        &config.model,
+                                        *fetched_at,
+                                        now,
+                                    )
+                                } else {
+                                    (false, false)
+                                };
+                            install_guarded_windows(&mut config, &resolved);
+                            if let Some((batch, fetched_at)) = batch.as_ref() {
+                                if now.saturating_duration_since(*fetched_at) < crate::windows::TTL
+                                {
+                                    crate::models::apply_model_capabilities(
+                                        &mut config,
+                                        batch.active,
+                                    );
+                                }
+                            }
+                            current_source = target_source;
+                            current_auth = Some(permit.auth_generation);
+                            current_fingerprint = fp;
                             {
-                                install_guarded_windows(current, &resolved);
-                                sync_runtime_discovery(
-                                    &runtime,
-                                    &windows_tx,
-                                    current,
-                                    discovered_windows,
+                                let mut rt = lock_runtime(&runtime);
+                                rt.active_seed_source = None;
+                                rt.active_auth_gen = current_auth;
+                            }
+                            let next_deadline = apply_runtime_after_discovery(
+                                &runtime,
+                                &windows_tx,
+                                target_source,
+                                &mut config,
+                                discovered_windows,
+                                now,
+                            );
+                            if active_adopted
+                                || active_unloaded
+                                || target_source != prev_source
+                                || config.context_window_overridden != prev_overridden
+                            {
+                                if active_adopted {
+                                    expired_refresh_pending = false;
+                                }
+                                reschedule_ttl(
+                                    &mut ttl_task,
+                                    &mut ttl_deadline,
+                                    next_deadline,
+                                    target_source,
+                                    config.generation,
+                                    &config.model,
+                                    &cmd_tx,
                                 );
                             }
                         }
                     }
                     // Authentication keeps the configured provider name, while
                     // streamed opaque state belongs to the endpoint actually used.
+                    // The current request keeps its pre-preflight AttemptWindow.
                     let mut execution_config = resolved;
                     execution_config.provider_scope = permit.replay_scope.clone();
+                    execution_config.max_completion_tokens = attempt.max_output;
                     spawn_request(
                         &execution_config,
+                        &attempt,
                         cache_limit.clone(),
                         &client,
                         request_id,
@@ -268,12 +614,6 @@ pub async fn run(
             SamplerCommand::Cancel { request_id } => {
                 if let Some(token) = tokens.get(&request_id) {
                     token.cancel();
-                } else if let Some(index) = pending_requests
-                    .iter()
-                    .position(|(pending_id, ..)| pending_id == &request_id)
-                {
-                    pending_requests.remove(index);
-                    emit_cancelled(&event_tx, request_id);
                 } else {
                     pending_cancels.insert(request_id);
                 }
@@ -285,64 +625,207 @@ pub async fn run(
             SamplerCommand::UpdateEndpoint {
                 update,
                 scope,
+                route_name,
                 endpoint,
                 ack,
             } => {
-                let auto_compact = match config.as_ref() {
-                    Some(current) => current.auto_compact_threshold_percent,
-                    None => lock_runtime(&runtime).auto_compact_threshold_percent,
-                };
-                let generation = match config.as_ref() {
-                    Some(current) => current.generation,
-                    None => 0,
-                };
-                let Some(next_generation) = generation.checked_add(1) else {
+                let Some(next_generation) = config.generation.checked_add(1) else {
                     let _ = ack.send(Err("sampler endpoint generation exhausted".to_string()));
                     continue;
                 };
-                let mut built =
-                    match config_from_endpoint_update(&update, auto_compact, next_generation) {
-                        Ok(built) => built,
-                        Err(error) => {
-                            let _ = ack.send(Err(error));
-                            continue;
-                        }
-                    };
+                let mut built = match config_from_endpoint_update(
+                    &update,
+                    config.auto_compact_threshold_percent,
+                    next_generation,
+                ) {
+                    Ok(built) => built,
+                    Err(error) => {
+                        let _ = ack.send(Err(error));
+                        continue;
+                    }
+                };
                 let explicit_scope = scope.is_some();
-                if let Some(scope) = scope {
+                if let Some(scope) = scope.clone() {
                     built.provider_scope = scope;
                 }
+                let target_scope = access.as_ref().map(|access| {
+                    let guard_scope = access.scope.lock().unwrap_or_else(|p| p.into_inner());
+                    let provider_id = if explicit_scope {
+                        built.provider_scope.provider_id.clone()
+                    } else {
+                        guard_scope.provider_id.clone()
+                    };
+                    ProviderScope::new(built.api_backend, provider_id, built.model.clone())
+                });
+                let seed = access
+                    .as_ref()
+                    .zip(target_scope.as_ref())
+                    .and_then(|(access, scope)| access.source.directory_seed(scope));
+                let next_auth = seed.as_ref().map(|s| s.auth_generation).or_else(|| {
+                    if target_scope.as_ref() == Some(&config.provider_scope)
+                        && config.api_key == built.api_key
+                    {
+                        current_auth
+                    } else {
+                        None
+                    }
+                });
+                let auth_origin = match access.as_ref() {
+                    Some(access) => AuthOrigin::Guarded {
+                        owner_id: access.owner_id(),
+                        generation: next_auth.unwrap_or(0),
+                        api_key: built.api_key.as_deref(),
+                    },
+                    None => AuthOrigin::Native {
+                        api_key: built.api_key.as_deref(),
+                    },
+                };
+                let named_route = route_name.filter(|route| !route.is_empty());
+                let (next_route, next_fp, next_source) = {
+                    let mut rt = lock_runtime(&runtime);
+                    let resolved = if keep_current_route {
+                        let route_label = current_route.as_deref().unwrap_or("");
+                        let fp = source_fingerprint(&SourceKeyInput::from_endpoint(
+                            route_label,
+                            &update,
+                            built.generation,
+                            auth_origin,
+                        ));
+                        let source = if current_route.is_some() {
+                            rt.sources.intern(route_label, fp)
+                        } else if fp == current_fingerprint {
+                            Some(current_source)
+                        } else {
+                            rt.sources.fresh()
+                        };
+                        (current_route.clone(), fp, source)
+                    } else if let Some(route) = named_route {
+                        let fp = source_fingerprint(&SourceKeyInput::from_endpoint(
+                            &route,
+                            &update,
+                            built.generation,
+                            auth_origin,
+                        ));
+                        let source = rt.sources.intern(&route, fp);
+                        (Some(route), fp, source)
+                    } else if let Some(provider) = scope.as_ref().or(target_scope.as_ref()) {
+                        // An unnamed guarded update keeps the configured provider,
+                        // the same route key used to preview its windows.
+                        let route = provider.provider_id.clone();
+                        let fp = source_fingerprint(&SourceKeyInput::from_endpoint(
+                            &route,
+                            &update,
+                            built.generation,
+                            auth_origin,
+                        ));
+                        let source = rt.sources.intern(&route, fp);
+                        (Some(route), fp, source)
+                    } else {
+                        let fp = source_fingerprint(&SourceKeyInput::from_endpoint(
+                            "",
+                            &update,
+                            built.generation,
+                            auth_origin,
+                        ));
+                        (None, fp, rt.sources.fresh())
+                    };
+                    resolved
+                };
+                let Some(next_source) = next_source else {
+                    let _ = ack.send(Err("sampler source id exhausted".to_string()));
+                    continue;
+                };
+                let now = tokio::time::Instant::now();
+                if let Some(preview) = prepared_preview.as_ref() {
+                    if preview.endpoint_generation != next_generation
+                        || preview.auth_generation != next_auth
+                        || preview.source.is_some_and(|source| source != next_source)
+                        || preview.valid_until.is_some_and(|deadline| deadline <= now)
+                    {
+                        let _ = ack.send(Err("sampler route preview is stale".into()));
+                        continue;
+                    }
+                }
                 if let Some(access) = &access {
-                    let mut scope = access.scope.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut guard_scope = access.scope.lock().unwrap_or_else(|p| p.into_inner());
                     // Legacy endpoint replacement changes the same configured provider.
                     if !explicit_scope {
-                        built.provider_scope.provider_id = scope.provider_id.clone();
+                        built.provider_scope.provider_id = guard_scope.provider_id.clone();
                     }
-                    scope.provider_id = built.provider_scope.provider_id.clone();
-                    scope.backend = built.api_backend;
-                    scope.model = built.model.clone();
-                    built.provider_scope = scope.clone();
+                    guard_scope.provider_id = built.provider_scope.provider_id.clone();
+                    guard_scope.backend = built.api_backend;
+                    guard_scope.model = built.model.clone();
+                    built.provider_scope = guard_scope.clone();
                 }
                 cache_limit = CacheLimit::default();
-                let installing_first = config.is_none();
-                sync_runtime_endpoint(&runtime, &windows_tx, &built);
-                if installing_first {
-                    for reply in pending_bindings.drain(..) {
-                        reply.send(&built, cache_limit.clone(), false);
+                expired_refresh_pending = false;
+                pending_recheck = None;
+                let next_deadline = if let Some(preview) = prepared_preview {
+                    let selected = preview
+                        .windows
+                        .known()
+                        .zip(preview.window_kind)
+                        .map(|(tokens, kind)| WindowValue { tokens, kind });
+                    let deadline = preview.valid_until;
+                    {
+                        let mut rt = lock_runtime(&runtime);
+                        rt.set_active_auth(next_source, next_auth, seed.as_ref());
+                        built.context_window = preview.windows.context_window;
+                        sync_runtime_fields(&mut rt, &built);
+                        rt.discovered_context_window = (!built.context_window_overridden)
+                            .then_some(preview.windows.known())
+                            .flatten();
+                        rt.discovered_max_completion_tokens = None;
+                        rt.active_window = selected;
+                        rt.active_source = Some(next_source);
+                        rt.active_generation = built.generation;
+                        rt.active_model = built.model.clone();
+                        rt.active_catalog_expires_at = (preview.window_kind
+                            == Some(WindowKind::Catalog))
+                        .then_some(deadline)
+                        .flatten();
+                        rt.active_runtime_expires_at = (preview.window_kind
+                            == Some(WindowKind::Runtime))
+                        .then_some(deadline)
+                        .flatten();
                     }
-                    flush_pending(
-                        &built,
-                        &cache_limit,
-                        &client,
-                        &mut pending_requests,
-                        &mut tokens,
-                        &mut pending_cancels,
-                        &cmd_tx,
-                        &event_tx,
-                    );
-                }
-                maybe_spawn_rediscovery(&built, &client, &cmd_tx, access.clone());
-                config = Some(built);
+                    publish_model_windows(&windows_tx, preview.windows);
+                    deadline
+                } else {
+                    sync_runtime_endpoint(
+                        &runtime,
+                        &windows_tx,
+                        next_source,
+                        &mut built,
+                        next_auth,
+                        seed.as_ref(),
+                        now,
+                    )
+                };
+                reschedule_ttl(
+                    &mut ttl_task,
+                    &mut ttl_deadline,
+                    next_deadline,
+                    next_source,
+                    built.generation,
+                    &built.model,
+                    &cmd_tx,
+                );
+                current_route = next_route;
+                current_source = next_source;
+                current_fingerprint = next_fp;
+                current_auth = next_auth;
+                maybe_enqueue_rediscovery(
+                    &mut queues,
+                    current_source,
+                    &built,
+                    current_auth,
+                    &client,
+                    &cmd_tx,
+                    access.clone(),
+                    None,
+                );
+                config = built;
                 // Publish in actor order before acknowledging; concurrent callers
                 // must not overwrite a later accepted endpoint after an earlier ack.
                 #[cfg(test)]
@@ -357,75 +840,478 @@ pub async fn run(
                 }
                 let _ = ack.send(Ok(()));
             }
+            SamplerCommand::EnablePrimaryRecheck => {
+                primary_recheck_enabled = true;
+            }
+            SamplerCommand::PrimarySuccess { attempt } => {
+                if !primary_recheck_enabled {
+                    continue;
+                }
+                let matches_route = attempt.generation == config.generation
+                    && attempt.source == current_source
+                    && attempt.auth == current_auth
+                    && if access.is_some() {
+                        attempt.scope.backend == config.api_backend
+                            && attempt.scope.model == config.model
+                    } else {
+                        attempt.scope == config.provider_scope
+                    };
+                if !matches_route {
+                    continue;
+                }
+                let current_key = ProbeKey {
+                    source: current_source,
+                    generation: config.generation,
+                    model: config.model.clone(),
+                    auth: current_auth,
+                };
+                if queues
+                    .get(&current_source)
+                    .is_some_and(|q| q.running.is_some())
+                {
+                    if !lock_runtime(&runtime)
+                        .book
+                        .first_consumed(current_source, &config.model)
+                        && pending_recheck
+                            .as_ref()
+                            .is_none_or(|(k, _)| k != &current_key)
+                    {
+                        pending_recheck = Some((current_key, attempt.auth));
+                    }
+                    continue;
+                }
+                maybe_try_recheck(
+                    primary_recheck_enabled,
+                    &mut queues,
+                    &runtime,
+                    current_source,
+                    current_route.as_deref(),
+                    &config,
+                    current_auth,
+                    attempt.auth,
+                    &client,
+                    &cmd_tx,
+                    access.as_ref(),
+                    &stop,
+                    &mut recheck_tasks,
+                );
+            }
             SamplerCommand::DiscoveryFinished {
-                generation,
+                key,
                 backend,
                 provider_id,
-                model,
                 discovered,
+                batch,
                 discovered_windows,
                 permit,
             } => {
+                let next_to_spawn = queues.get_mut(&key.source).and_then(|q| q.finish(&key));
+                if queues
+                    .get(&key.source)
+                    .is_some_and(|q| q.running.is_none() && q.pending.is_none())
+                {
+                    queues.remove(&key.source);
+                }
+
+                let mut guarded_auth_gen = None;
                 if let Some(access) = &access {
                     let Some(permit) = permit.as_ref() else {
+                        if pending_recheck.as_ref().is_some_and(|(k, _)| k == &key) {
+                            pending_recheck = None;
+                        }
+                        schedule_pending(
+                            &mut queues,
+                            next_to_spawn,
+                            current_source,
+                            &config,
+                            current_auth,
+                            &client,
+                            &cmd_tx,
+                            Some(access.clone()),
+                        );
                         continue;
                     };
                     if access.validate(permit, &discovered.provider_scope).is_err()
                         || !access.source.is_current(permit)
                     {
+                        if pending_recheck.as_ref().is_some_and(|(k, _)| k == &key) {
+                            pending_recheck = None;
+                        }
+                        schedule_pending(
+                            &mut queues,
+                            next_to_spawn,
+                            current_source,
+                            &config,
+                            current_auth,
+                            &client,
+                            &cmd_tx,
+                            Some(access.clone()),
+                        );
                         continue;
                     }
+                    guarded_auth_gen = Some(permit.auth_generation());
                 }
-                if let Some(current) = config.as_mut() {
-                    if access.is_some()
-                        && current.generation == generation
-                        && current.provider_scope == discovered.provider_scope
+
+                let matches_current = key.source == current_source
+                    && key.generation == config.generation
+                    && key.model == config.model
+                    && key.auth == current_auth
+                    && config.api_backend == backend
+                    && config.provider_scope.provider_id == provider_id
+                    && (access.is_none() || config.provider_scope == discovered.provider_scope);
+
+                if matches_current {
+                    let now = tokio::time::Instant::now();
+                    let target_source = if let Some(access) = &access {
+                        let auth_gen = guarded_auth_gen.expect("guarded validated above");
+                        let route = current_route
+                            .as_deref()
+                            .unwrap_or(&discovered.provider_scope.provider_id);
+                        let mut key_input = SourceKeyInput::from_config(
+                            route,
+                            &discovered,
+                            AuthOrigin::Guarded {
+                                owner_id: access.owner_id(),
+                                generation: auth_gen,
+                                api_key: discovered.api_key.as_deref(),
+                            },
+                        );
+                        key_input.endpoint_generation = key.generation;
+                        let fp = source_fingerprint(&key_input);
+                        lock_runtime(&runtime)
+                            .sources
+                            .intern(route, fp)
+                            .map(|source| (source, fp))
+                    } else {
+                        Some((current_source, current_fingerprint))
+                    };
+
+                    if let Some((target_source, target_fp)) = target_source {
+                        let prev_source = current_source;
+                        let prev_overridden = config.context_window_overridden;
+                        let (active_adopted, active_unloaded) =
+                            if let Some((batch, fetched_at)) = batch.as_ref() {
+                                merge_batch(
+                                    &runtime,
+                                    target_source,
+                                    batch,
+                                    &config.model,
+                                    *fetched_at,
+                                    now,
+                                )
+                            } else {
+                                (false, false)
+                            };
+                        if access.is_some() {
+                            install_guarded_windows(&mut config, &discovered);
+                            current_source = target_source;
+                            current_auth = guarded_auth_gen;
+                            current_fingerprint = target_fp;
+                            let mut rt = lock_runtime(&runtime);
+                            rt.active_seed_source = None;
+                            rt.active_auth_gen = guarded_auth_gen;
+                        }
+                        if let Some((batch, fetched_at)) = batch.as_ref() {
+                            if now.saturating_duration_since(*fetched_at) < crate::windows::TTL {
+                                crate::models::apply_model_capabilities(&mut config, batch.active);
+                            }
+                        }
+                        let next_deadline = apply_runtime_after_discovery(
+                            &runtime,
+                            &windows_tx,
+                            target_source,
+                            &mut config,
+                            discovered_windows,
+                            now,
+                        );
+                        if active_adopted
+                            || active_unloaded
+                            || target_source != prev_source
+                            || config.context_window_overridden != prev_overridden
+                        {
+                            if active_adopted {
+                                expired_refresh_pending = false;
+                            }
+                            reschedule_ttl(
+                                &mut ttl_task,
+                                &mut ttl_deadline,
+                                next_deadline,
+                                target_source,
+                                config.generation,
+                                &config.model,
+                                &cmd_tx,
+                            );
+                        }
+                    }
+                }
+
+                schedule_pending(
+                    &mut queues,
+                    next_to_spawn,
+                    current_source,
+                    &config,
+                    current_auth,
+                    &client,
+                    &cmd_tx,
+                    access.clone(),
+                );
+                let current_key_after = ProbeKey {
+                    source: current_source,
+                    generation: config.generation,
+                    model: config.model.clone(),
+                    auth: current_auth,
+                };
+                // A regular probe may reveal a different private source. A success
+                // belongs only to the source that actually served that request.
+                if key != current_key_after
+                    && pending_recheck.as_ref().is_some_and(|(k, _)| k == &key)
+                {
+                    pending_recheck = None;
+                }
+                if queues
+                    .get(&current_source)
+                    .is_none_or(|q| q.running.is_none())
+                    && pending_recheck
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == &current_key_after)
+                {
+                    if let Some((_, expected_auth)) = pending_recheck.take() {
+                        maybe_try_recheck(
+                            primary_recheck_enabled,
+                            &mut queues,
+                            &runtime,
+                            current_source,
+                            current_route.as_deref(),
+                            &config,
+                            current_auth,
+                            expected_auth,
+                            &client,
+                            &cmd_tx,
+                            access.as_ref(),
+                            &stop,
+                            &mut recheck_tasks,
+                        );
+                    }
+                }
+            }
+            SamplerCommand::RecheckFinished {
+                key,
+                backend,
+                provider_id,
+                discovered,
+                batch,
+                discovered_context,
+                permit,
+            } => {
+                recheck_tasks.retain(|(k, _)| k != &key);
+                let next_to_spawn = queues.get_mut(&key.source).and_then(|q| q.finish(&key));
+                if queues
+                    .get(&key.source)
+                    .is_some_and(|q| q.running.is_none() && q.pending.is_none())
+                {
+                    queues.remove(&key.source);
+                }
+
+                let mut guarded_auth_gen = None;
+                if let Some(access) = &access {
+                    let Some(permit) = permit.as_ref() else {
+                        schedule_pending(
+                            &mut queues,
+                            next_to_spawn,
+                            current_source,
+                            &config,
+                            current_auth,
+                            &client,
+                            &cmd_tx,
+                            Some(access.clone()),
+                        );
+                        continue;
+                    };
+                    if access.validate(permit, &discovered.provider_scope).is_err()
+                        || !access.source.is_current(permit)
                     {
-                        install_guarded_windows(current, &discovered);
+                        schedule_pending(
+                            &mut queues,
+                            next_to_spawn,
+                            current_source,
+                            &config,
+                            current_auth,
+                            &client,
+                            &cmd_tx,
+                            Some(access.clone()),
+                        );
+                        continue;
                     }
-                    if merge_discovered_windows(
-                        current,
-                        generation,
-                        backend,
-                        &provider_id,
-                        &model,
-                        discovered.context_window,
-                        discovered.max_completion_tokens,
-                        discovered.parallel_tool_calls,
-                    ) {
-                        sync_runtime_discovery(&runtime, &windows_tx, current, discovered_windows);
+                    guarded_auth_gen = Some(permit.auth_generation());
+                }
+
+                let matches_current = key.source == current_source
+                    && key.generation == config.generation
+                    && key.model == config.model
+                    && key.auth == current_auth
+                    && config.api_backend == backend
+                    && config.provider_scope.provider_id == provider_id
+                    && (access.is_none() || config.provider_scope == discovered.provider_scope);
+
+                if matches_current {
+                    if let Some((batch, fetched_at)) = batch.as_ref() {
+                        let now = tokio::time::Instant::now();
+                        let target_source = if let Some(access) = &access {
+                            let auth_gen = guarded_auth_gen.expect("guarded validated above");
+                            let route = current_route
+                                .as_deref()
+                                .unwrap_or(&discovered.provider_scope.provider_id);
+                            let mut key_input = SourceKeyInput::from_config(
+                                route,
+                                &discovered,
+                                AuthOrigin::Guarded {
+                                    owner_id: access.owner_id(),
+                                    generation: auth_gen,
+                                    api_key: discovered.api_key.as_deref(),
+                                },
+                            );
+                            key_input.endpoint_generation = key.generation;
+                            let fp = source_fingerprint(&key_input);
+                            lock_runtime(&runtime)
+                                .sources
+                                .intern(route, fp)
+                                .map(|source| (source, fp))
+                        } else {
+                            Some((current_source, current_fingerprint))
+                        };
+
+                        if let Some((target_source, target_fp)) = target_source {
+                            let prev_source = current_source;
+                            let prev_overridden = config.context_window_overridden;
+                            let (active_adopted, active_unloaded) = merge_batch(
+                                &runtime,
+                                target_source,
+                                batch,
+                                &config.model,
+                                *fetched_at,
+                                now,
+                            );
+                            if access.is_some() {
+                                // Recheck updates only window metadata; keep output cap and parallel flags untouched.
+                                current_source = target_source;
+                                current_auth = guarded_auth_gen;
+                                current_fingerprint = target_fp;
+                                let mut rt = lock_runtime(&runtime);
+                                rt.active_seed_source = None;
+                                rt.active_auth_gen = guarded_auth_gen;
+                            }
+                            let next_deadline = apply_runtime_after_discovery(
+                                &runtime,
+                                &windows_tx,
+                                target_source,
+                                &mut config,
+                                (discovered_context, None),
+                                now,
+                            );
+                            if active_adopted
+                                || active_unloaded
+                                || target_source != prev_source
+                                || config.context_window_overridden != prev_overridden
+                            {
+                                if active_adopted {
+                                    expired_refresh_pending = false;
+                                }
+                                reschedule_ttl(
+                                    &mut ttl_task,
+                                    &mut ttl_deadline,
+                                    next_deadline,
+                                    target_source,
+                                    config.generation,
+                                    &config.model,
+                                    &cmd_tx,
+                                );
+                            }
+                        }
                     }
+                }
+
+                schedule_pending(
+                    &mut queues,
+                    next_to_spawn,
+                    current_source,
+                    &config,
+                    current_auth,
+                    &client,
+                    &cmd_tx,
+                    access.clone(),
+                );
+                let current_key_after = ProbeKey {
+                    source: current_source,
+                    generation: config.generation,
+                    model: config.model.clone(),
+                    auth: current_auth,
+                };
+                if queues
+                    .get(&current_source)
+                    .is_none_or(|q| q.running.is_none())
+                    && pending_recheck
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == &current_key_after)
+                {
+                    if let Some((_, expected_auth)) = pending_recheck.take() {
+                        maybe_try_recheck(
+                            primary_recheck_enabled,
+                            &mut queues,
+                            &runtime,
+                            current_source,
+                            current_route.as_deref(),
+                            &config,
+                            current_auth,
+                            expected_auth,
+                            &client,
+                            &cmd_tx,
+                            access.as_ref(),
+                            &stop,
+                            &mut recheck_tasks,
+                        );
+                    }
+                }
+            }
+            SamplerCommand::TtlExpired {
+                source,
+                generation,
+                model,
+                deadline,
+            } => {
+                if source != current_source
+                    || generation != config.generation
+                    || model != config.model
+                    || ttl_deadline != Some(deadline)
+                {
                     continue;
                 }
-                let mut discovered = discovered;
-                if let Some(global) = startup_cache_switch.take() {
-                    discovered.prompt_cache.enabled = global
-                        && discovered
-                            .prompt_cache_overrides
-                            .prompt_cache
-                            .unwrap_or(true);
+                let now = tokio::time::Instant::now();
+                let (next_deadline, expired_any, _selected) =
+                    refresh_runtime_window(&runtime, &windows_tx, current_source, &mut config, now);
+                if expired_any {
+                    expired_refresh_pending = true;
                 }
-                sync_runtime_discovery(&runtime, &windows_tx, &discovered, discovered_windows);
-                flush_pending(
-                    &discovered,
-                    &cache_limit,
-                    &client,
-                    &mut pending_requests,
-                    &mut tokens,
-                    &mut pending_cancels,
+                reschedule_ttl(
+                    &mut ttl_task,
+                    &mut ttl_deadline,
+                    next_deadline,
+                    current_source,
+                    config.generation,
+                    &config.model,
                     &cmd_tx,
-                    &event_tx,
                 );
-                for reply in pending_bindings.drain(..) {
-                    reply.send(&discovered, cache_limit.clone(), false);
-                }
-                config = Some(discovered);
             }
             SamplerCommand::Stop => {
+                stop.cancel();
+                for (_, handle) in recheck_tasks.drain(..) {
+                    handle.abort();
+                }
+                if let Some(handle) = ttl_task.take() {
+                    handle.abort();
+                }
                 for token in tokens.values() {
                     token.cancel();
                 }
-                pending_requests.clear();
                 break;
             }
         }
@@ -440,51 +1326,153 @@ fn install_guarded_windows(current: &mut SamplerConfig, resolved: &SamplerConfig
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_guarded_resolution(
-    access: Arc<GuardedAccess>,
-    permit: Arc<PermitSnapshot>,
-    endpoint_generation: u64,
+fn compute_guarded_attempt(
+    access: &Arc<GuardedAccess>,
+    permit: &Arc<PermitSnapshot>,
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    windows_tx: &tokio::sync::watch::Sender<ModelWindows>,
+    config: &mut SamplerConfig,
+    current_source: &mut SourceId,
+    current_route: Option<&str>,
+    current_auth: &mut Option<u64>,
+    current_fingerprint: &mut [u8; 32],
+    pending_recheck: &mut Option<(ProbeKey, Option<u64>)>,
+    queues: &mut HashMap<SourceId, RegularQueue>,
+    ttl_task: &mut Option<tokio::task::AbortHandle>,
+    ttl_deadline: &mut Option<tokio::time::Instant>,
+    expired_refresh_pending: &mut bool,
     client: &SamplingHttpClient,
-    request_id: String,
-    request: RequestPayload,
-    token_estimate: RequestTokenEstimate,
-    tokens: &mut HashMap<String, CancellationToken>,
-    pending_cancels: &mut PendingCancels,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
-    event_tx: &crate::delivery::SamplingSink,
-) {
-    let cancel = CancellationToken::new();
-    if pending_cancels.remove(&request_id) {
-        cancel.cancel();
-    }
-    tokens.insert(request_id.clone(), cancel.clone());
-    let client = client.clone();
-    let cmd_tx = cmd_tx.clone();
-    let event_tx = event_tx.clone();
-    let cache_limit = permit.cache_limit(endpoint_generation);
-    tokio::spawn(async move {
-        let resolved = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            _ = access.stop.cancelled() => None,
-            resolved = access.resolve_config(permit.clone(), &client) => Some(resolved),
-        };
-        if let Some((config, discovered_windows)) = resolved {
-            let _ = cmd_tx.send(SamplerCommand::GuardedReady {
-                cache_limit,
-                request_id,
-                request,
-                token_estimate,
+) -> AttemptWindow {
+    let route = current_route.unwrap_or(&permit.config.provider_scope.provider_id);
+    let permit_fp = permit.source_fingerprint(route, config.generation);
+    let now = tokio::time::Instant::now();
+    let same_route = config.provider_scope == permit.config.provider_scope
+        && config.model == permit.config.model;
+    let current_permit = same_route && access.current_snapshot(permit);
+    let mut matches_active_source = same_route
+        && permit_fp == *current_fingerprint
+        && *current_auth == Some(permit.auth_generation);
+
+    // Bind a current permit before queuing discovery. The public endpoint may
+    // omit private headers, and a rotated permit must never wait on the old
+    // source's queue or spend its first-success allowance.
+    if current_permit && !matches_active_source {
+        let seed = access
+            .source
+            .directory_seed(&permit.config.provider_scope)
+            .filter(|seed| seed.auth_generation == permit.auth_generation);
+        let source = lock_runtime(runtime).sources.intern(route, permit_fp);
+        if let Some(source) = source {
+            matches_active_source = true;
+            *current_source = source;
+            *current_fingerprint = permit_fp;
+            *current_auth = Some(permit.auth_generation);
+            *pending_recheck = None;
+            *expired_refresh_pending = false;
+            install_guarded_windows(config, &permit.config);
+            let deadline = sync_runtime_endpoint(
+                runtime,
+                windows_tx,
+                source,
                 config,
-                discovered_windows,
-                permit,
-                endpoint_generation,
-            });
-        } else {
-            emit_cancelled(&event_tx, request_id.clone());
-            let _ = cmd_tx.send(SamplerCommand::RequestFinished { request_id });
+                *current_auth,
+                seed.as_ref(),
+                now,
+            );
+            reschedule_ttl(
+                ttl_task,
+                ttl_deadline,
+                deadline,
+                source,
+                config.generation,
+                &config.model,
+                cmd_tx,
+            );
+            if permit.config.model_discovery || seed.is_some() {
+                maybe_enqueue_rediscovery(
+                    queues,
+                    source,
+                    config,
+                    *current_auth,
+                    client,
+                    cmd_tx,
+                    Some(access.clone()),
+                    Some(permit.clone()),
+                );
+            }
         }
-    });
+    } else if current_permit {
+        let current_source = *current_source;
+        let (next_deadline, just_expired, _selected) =
+            refresh_runtime_window(runtime, windows_tx, current_source, config, now);
+        if just_expired {
+            reschedule_ttl(
+                ttl_task,
+                ttl_deadline,
+                next_deadline,
+                current_source,
+                config.generation,
+                &config.model,
+                cmd_tx,
+            );
+        }
+        if just_expired || *expired_refresh_pending {
+            *expired_refresh_pending = false;
+            access.reset_resolution();
+            maybe_enqueue_rediscovery(
+                queues,
+                current_source,
+                config,
+                *current_auth,
+                client,
+                cmd_tx,
+                Some(access.clone()),
+                Some(permit.clone()),
+            );
+        }
+    }
+
+    let current_source = *current_source;
+    let (source, value, max_output) = {
+        let rt = lock_runtime(runtime);
+        let explicit = permit
+            .config
+            .context_window_overridden
+            .then_some(permit.config.context_window);
+        let (source, value) = if matches_active_source {
+            let val = rt
+                .book
+                .get(current_source, &permit.config.model, explicit, now);
+            (current_source, val)
+        } else if let Some(found) = rt.sources.lookup(route, permit_fp) {
+            let val = rt.book.get(found, &permit.config.model, explicit, now);
+            (found, val)
+        } else {
+            let val = explicit.filter(|&w| w > 0).map(|tokens| WindowValue {
+                tokens,
+                kind: WindowKind::Explicit,
+            });
+            (SourceId(0), val)
+        };
+        let max_output = if permit.config.max_completion_tokens_overridden {
+            permit.config.max_completion_tokens
+        } else if matches_active_source {
+            rt.discovered_max_completion_tokens
+                .unwrap_or(permit.config.max_completion_tokens)
+        } else {
+            permit.config.max_completion_tokens
+        };
+        (source, value, max_output)
+    };
+    AttemptWindow {
+        generation: config.generation,
+        scope: permit.replay_scope.clone(),
+        value,
+        max_output,
+        auth: Some(permit.auth_generation),
+        source,
+    }
 }
 
 pub(crate) fn config_from_endpoint_update(
@@ -528,45 +1516,199 @@ pub(crate) fn config_from_endpoint_update(
     })
 }
 
-fn sync_runtime_endpoint(
-    runtime: &Mutex<SamplerRuntimeConfig>,
-    windows_tx: &tokio::sync::watch::Sender<(u64, u32)>,
-    config: &SamplerConfig,
-) {
-    let mut runtime = lock_runtime(runtime);
-    sync_runtime_fields(&mut runtime, config);
-    runtime.discovered_context_window = None;
-    runtime.discovered_max_completion_tokens = None;
-    publish_model_windows(
-        windows_tx,
-        config.context_window,
-        config.max_completion_tokens,
-    );
+fn next_ttl_deadline(
+    selected: Option<WindowValue>,
+    cat_exp: Option<tokio::time::Instant>,
+    run_exp: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let exp = match selected?.kind {
+        WindowKind::Explicit => return None,
+        WindowKind::Runtime => run_exp,
+        WindowKind::Catalog => cat_exp,
+    }?;
+    (exp > now).then_some(exp)
 }
 
-fn sync_runtime_discovery(
-    runtime: &Mutex<SamplerRuntimeConfig>,
-    windows_tx: &tokio::sync::watch::Sender<(u64, u32)>,
-    config: &SamplerConfig,
-    discovered_windows: (Option<u64>, Option<u32>),
+fn reschedule_ttl(
+    ttl_task: &mut Option<tokio::task::AbortHandle>,
+    ttl_deadline: &mut Option<tokio::time::Instant>,
+    deadline: Option<tokio::time::Instant>,
+    source: SourceId,
+    generation: u64,
+    model: &str,
+    cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
 ) {
-    let mut runtime = lock_runtime(runtime);
-    sync_runtime_fields(&mut runtime, config);
-    if !config.context_window_overridden {
-        if let Some(window) = discovered_windows.0.filter(|&w| w > 0) {
-            runtime.discovered_context_window = Some(window);
+    if let Some(handle) = ttl_task.take() {
+        handle.abort();
+    }
+    *ttl_deadline = deadline;
+    let Some(deadline) = deadline else {
+        return;
+    };
+    let cmd_tx = cmd_tx.clone();
+    let model = model.to_owned();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        let _ = cmd_tx.send(SamplerCommand::TtlExpired {
+            source,
+            generation,
+            model,
+            deadline,
+        });
+    })
+    .abort_handle();
+    *ttl_task = Some(handle);
+}
+
+fn merge_batch(
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    source: SourceId,
+    batch: &crate::models::DiscoveryBatch,
+    active_model: &str,
+    fetched_at: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> (bool, bool) {
+    let mut rt = lock_runtime(runtime);
+    let mut active_adopted = false;
+    let mut active_unloaded = false;
+    let is_fresh = now.saturating_duration_since(fetched_at) < crate::windows::TTL;
+    for (id, card) in &batch.cards {
+        rt.book.merge_at(source, id, *card, fetched_at);
+        if id == active_model {
+            if is_fresh
+                && (card.catalog.is_some_and(|n| n > 0)
+                    || (card.runtime.is_some_and(|n| n > 0) && !card.unloaded))
+            {
+                active_adopted = true;
+            }
+            if card.unloaded {
+                active_unloaded = true;
+            }
         }
     }
-    if !config.max_completion_tokens_overridden {
-        if let Some(max_out) = discovered_windows.1.filter(|&m| m > 0) {
-            runtime.discovered_max_completion_tokens = Some(max_out);
+    (active_adopted, active_unloaded)
+}
+
+fn sync_runtime_endpoint(
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    windows_tx: &tokio::sync::watch::Sender<ModelWindows>,
+    source: SourceId,
+    config: &mut SamplerConfig,
+    auth: Option<u64>,
+    seed: Option<&crate::DirectorySeed>,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let explicit = config
+        .context_window_overridden
+        .then_some(config.context_window);
+    let (model_windows, next_deadline) = {
+        let mut rt = lock_runtime(runtime);
+        rt.set_active_auth(source, auth, seed);
+        let selected = rt.book.get(source, &config.model, explicit, now);
+        let (cat_exp, run_exp) = rt.book.expiry_times(source, &config.model);
+        let model_windows = ModelWindows::new(selected, config.max_completion_tokens);
+        config.context_window = model_windows.context_window;
+        sync_runtime_fields(&mut rt, config);
+        rt.discovered_context_window = (!config.context_window_overridden)
+            .then_some(selected.map(|v| v.tokens))
+            .flatten();
+        rt.discovered_max_completion_tokens = None;
+        rt.active_window = selected;
+        rt.active_source = Some(source);
+        rt.active_generation = config.generation;
+        rt.active_model = config.model.clone();
+        rt.active_catalog_expires_at = cat_exp;
+        rt.active_runtime_expires_at = run_exp;
+        (
+            model_windows,
+            next_ttl_deadline(selected, cat_exp, run_exp, now),
+        )
+    };
+    publish_model_windows(windows_tx, model_windows);
+    next_deadline
+}
+
+fn apply_runtime_after_discovery(
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    windows_tx: &tokio::sync::watch::Sender<ModelWindows>,
+    source: SourceId,
+    config: &mut SamplerConfig,
+    discovered_windows: (Option<u64>, Option<u32>),
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let explicit = config
+        .context_window_overridden
+        .then_some(config.context_window);
+    let (model_windows, next_deadline) = {
+        let mut rt = lock_runtime(runtime);
+        let selected = rt.book.get(source, &config.model, explicit, now);
+        let (cat_exp, run_exp) = rt.book.expiry_times(source, &config.model);
+        let model_windows = ModelWindows::new(selected, config.max_completion_tokens);
+        config.context_window = model_windows.context_window;
+        sync_runtime_fields(&mut rt, config);
+        if !config.context_window_overridden {
+            rt.discovered_context_window = selected.map(|v| v.tokens).filter(|&w| w > 0);
         }
-    }
-    publish_model_windows(
-        windows_tx,
-        config.context_window,
-        config.max_completion_tokens,
-    );
+        if !config.max_completion_tokens_overridden {
+            if let Some(max_out) = discovered_windows.1.filter(|&m| m > 0) {
+                rt.discovered_max_completion_tokens = Some(max_out);
+            }
+        }
+        rt.active_window = selected;
+        rt.active_source = Some(source);
+        rt.active_generation = config.generation;
+        rt.active_model = config.model.clone();
+        rt.active_catalog_expires_at = cat_exp;
+        rt.active_runtime_expires_at = run_exp;
+        (
+            model_windows,
+            next_ttl_deadline(selected, cat_exp, run_exp, now),
+        )
+    };
+    publish_model_windows(windows_tx, model_windows);
+    next_deadline
+}
+
+fn refresh_runtime_window(
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    windows_tx: &tokio::sync::watch::Sender<ModelWindows>,
+    source: SourceId,
+    config: &mut SamplerConfig,
+    now: tokio::time::Instant,
+) -> (Option<tokio::time::Instant>, bool, Option<WindowValue>) {
+    let explicit = config
+        .context_window_overridden
+        .then_some(config.context_window);
+    let (model_windows, next_deadline, expired_any, selected) = {
+        let mut rt = lock_runtime(runtime);
+        let prev = rt.active_window;
+        let selected = rt.book.get(source, &config.model, explicit, now);
+        let (cat_exp, run_exp) = rt.book.expiry_times(source, &config.model);
+        let expired_any = !config.context_window_overridden
+            && prev.is_some_and(|old| selected != Some(old))
+            && rt.book.has_expired_slot(source, &config.model, now);
+        let model_windows = ModelWindows::new(selected, config.max_completion_tokens);
+        config.context_window = model_windows.context_window;
+        sync_runtime_fields(&mut rt, config);
+        rt.discovered_context_window = (!config.context_window_overridden)
+            .then_some(selected.map(|v| v.tokens))
+            .flatten();
+        rt.active_window = selected;
+        rt.active_source = Some(source);
+        rt.active_generation = config.generation;
+        rt.active_model = config.model.clone();
+        rt.active_catalog_expires_at = cat_exp;
+        rt.active_runtime_expires_at = run_exp;
+        (
+            model_windows,
+            next_ttl_deadline(selected, cat_exp, run_exp, now),
+            expired_any,
+            selected,
+        )
+    };
+    publish_model_windows(windows_tx, model_windows);
+    (next_deadline, expired_any, selected)
 }
 
 fn sync_runtime_fields(runtime: &mut SamplerRuntimeConfig, config: &SamplerConfig) {
@@ -577,6 +1719,7 @@ fn sync_runtime_fields(runtime: &mut SamplerRuntimeConfig, config: &SamplerConfi
     runtime.parallel_tool_calls = config.parallel_tool_calls;
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn merge_discovered_windows(
     current: &mut SamplerConfig,
@@ -607,49 +1750,242 @@ fn merge_discovered_windows(
     true
 }
 
-fn maybe_spawn_rediscovery(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecheckEligibility {
+    Eligible,
+    IneligibleConsumeFirst,
+    SkipWithoutConsume,
+}
+
+fn can_recheck_discovery(
     config: &SamplerConfig,
+    access: Option<&Arc<GuardedAccess>>,
+    permit: Option<&crate::SamplingPermit>,
+) -> RecheckEligibility {
+    if let Some(access) = access {
+        let Some(permit) = permit else {
+            return RecheckEligibility::SkipWithoutConsume;
+        };
+        if access.stop.is_cancelled() || !access.source.is_current(permit) {
+            return RecheckEligibility::SkipWithoutConsume;
+        }
+        let permit_cfg = &permit.snapshot.config;
+        if permit_cfg.context_window_overridden {
+            return RecheckEligibility::IneligibleConsumeFirst;
+        }
+        if let Some(seed) = access.source.directory_seed(&permit_cfg.provider_scope) {
+            if seed.auth_generation != permit.auth_generation() {
+                RecheckEligibility::SkipWithoutConsume
+            } else if seed.refresh_allowed {
+                RecheckEligibility::Eligible
+            } else {
+                RecheckEligibility::IneligibleConsumeFirst
+            }
+        } else if crate::models::can_discover(permit_cfg) {
+            RecheckEligibility::Eligible
+        } else {
+            RecheckEligibility::IneligibleConsumeFirst
+        }
+    } else if !config.context_window_overridden && crate::models::can_discover(config) {
+        RecheckEligibility::Eligible
+    } else {
+        RecheckEligibility::IneligibleConsumeFirst
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_try_recheck(
+    recheck_enabled: bool,
+    queues: &mut HashMap<SourceId, RegularQueue>,
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    current_source: SourceId,
+    current_route: Option<&str>,
+    config: &SamplerConfig,
+    current_auth: Option<u64>,
+    expected_attempt_auth: Option<u64>,
+    client: &SamplingHttpClient,
+    cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
+    access: Option<&Arc<GuardedAccess>>,
+    stop: &CancellationToken,
+    recheck_tasks: &mut Vec<(ProbeKey, tokio::task::AbortHandle)>,
+) {
+    if !recheck_enabled
+        || stop.is_cancelled()
+        || queues
+            .get(&current_source)
+            .is_some_and(|q| q.running.is_some())
+    {
+        return;
+    }
+    if lock_runtime(runtime)
+        .book
+        .first_consumed(current_source, &config.model)
+    {
+        return;
+    }
+    // Wait for regular discovery to bind the source first. With an explicit
+    // window on that same generation there is nothing to probe, and acquiring
+    // another guarded permit could re-enter a revoked turn's authority.
+    if config.context_window_overridden && current_auth == expected_attempt_auth {
+        lock_runtime(runtime)
+            .book
+            .consume_first(current_source, &config.model);
+        return;
+    }
+    let permit = match access {
+        Some(access) => {
+            if access.stop.is_cancelled() {
+                return;
+            }
+            let Ok(permit) = access.begin_at(&config.provider_scope, config.generation, None)
+            else {
+                return;
+            };
+            if !access.source.is_current(&permit) {
+                return;
+            }
+            if expected_attempt_auth.is_some_and(|expected| expected != permit.auth_generation()) {
+                return;
+            }
+            if current_auth.is_some_and(|auth| auth != permit.auth_generation()) {
+                return;
+            }
+            // A new permit may carry different private headers even under the
+            // same auth generation. Its success must earn its own recheck.
+            let route = current_route.unwrap_or(&config.provider_scope.provider_id);
+            let fp = permit.snapshot.source_fingerprint(route, config.generation);
+            if lock_runtime(runtime).sources.lookup(route, fp) != Some(current_source) {
+                return;
+            }
+            Some(permit)
+        }
+        None => None,
+    };
+    match can_recheck_discovery(config, access, permit.as_ref()) {
+        RecheckEligibility::Eligible => {}
+        RecheckEligibility::IneligibleConsumeFirst => {
+            lock_runtime(runtime)
+                .book
+                .consume_first(current_source, &config.model);
+            return;
+        }
+        RecheckEligibility::SkipWithoutConsume => return,
+    }
+    let now = tokio::time::Instant::now();
+    let key = ProbeKey {
+        source: current_source,
+        generation: config.generation,
+        model: config.model.clone(),
+        auth: current_auth,
+    };
+    let claimed =
+        lock_runtime(runtime)
+            .book
+            .claim_recheck(current_source, &config.model, true, false, now);
+    if !claimed {
+        return;
+    }
+    if let Some(dispatch) = queues.entry(current_source).or_default().enqueue(key, None) {
+        let abort = spawn_model_recheck(
+            dispatch.clone(),
+            config.clone(),
+            client.clone(),
+            cmd_tx.clone(),
+            access.cloned(),
+            permit,
+            stop.clone(),
+        );
+        recheck_tasks.push((dispatch, abort));
+    }
+}
+
+fn should_enqueue_discovery(config: &SamplerConfig, access: Option<&Arc<GuardedAccess>>) -> bool {
+    if let Some(access) = access {
+        if let Some(seed) = access.source.directory_seed(&config.provider_scope) {
+            let now = tokio::time::Instant::now();
+            let active_fresh = crate::access::card_window_fresh(
+                seed.cards.get(&config.model),
+                seed.observed_at,
+                now,
+            );
+            if !seed.refresh_allowed || active_fresh || config.context_window_overridden {
+                return false;
+            }
+        }
+        true
+    } else {
+        crate::models::can_discover(config)
+    }
+}
+
+// A bind can supply its own immutable permit. Other callers resolve access at dispatch.
+#[allow(clippy::too_many_arguments)]
+fn maybe_enqueue_rediscovery(
+    queues: &mut HashMap<SourceId, RegularQueue>,
+    source: SourceId,
+    config: &SamplerConfig,
+    auth: Option<u64>,
+    client: &SamplingHttpClient,
+    cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
+    access: Option<Arc<GuardedAccess>>,
+    bound: Option<Arc<PermitSnapshot>>,
+) {
+    if !should_enqueue_discovery(config, access.as_ref()) {
+        return;
+    }
+    let key = ProbeKey {
+        source,
+        generation: config.generation,
+        model: config.model.clone(),
+        auth,
+    };
+    if let Some(dispatch) = queues
+        .entry(source)
+        .or_default()
+        .enqueue(key, bound.as_ref())
+    {
+        spawn_model_discovery(
+            dispatch,
+            config.clone(),
+            client.clone(),
+            cmd_tx.clone(),
+            access,
+            bound,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_pending(
+    queues: &mut HashMap<SourceId, RegularQueue>,
+    pending: Option<PendingDiscovery>,
+    current_source: SourceId,
+    config: &SamplerConfig,
+    current_auth: Option<u64>,
     client: &SamplingHttpClient,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
     access: Option<Arc<GuardedAccess>>,
 ) {
-    if !config.model_discovery {
+    let Some(PendingDiscovery { key, bound }) = pending else {
         return;
-    }
-    if config.context_window_overridden
-        && config.max_completion_tokens_overridden
-        && config.parallel_tool_calls_overridden
+    };
+    if key.source != current_source
+        || key.generation != config.generation
+        || key.model != config.model
+        || key.auth != current_auth
     {
         return;
     }
-    spawn_model_discovery(config.clone(), client.clone(), cmd_tx.clone(), access);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn flush_pending(
-    config: &SamplerConfig,
-    cache_limit: &CacheLimit,
-    client: &SamplingHttpClient,
-    pending_requests: &mut VecDeque<(String, RequestPayload, RequestTokenEstimate)>,
-    tokens: &mut HashMap<String, CancellationToken>,
-    pending_cancels: &mut PendingCancels,
-    cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
-    event_tx: &crate::delivery::SamplingSink,
-) {
-    while let Some((request_id, request, token_estimate)) = pending_requests.pop_front() {
-        spawn_request(
-            config,
-            cache_limit.clone(),
-            client,
-            request_id,
-            request,
-            token_estimate,
-            tokens,
-            pending_cancels,
-            cmd_tx,
-            event_tx,
-        );
-    }
+    maybe_enqueue_rediscovery(
+        queues,
+        current_source,
+        config,
+        current_auth,
+        client,
+        cmd_tx,
+        access,
+        bound,
+    );
 }
 
 fn emit_cancelled(event_tx: &crate::delivery::SamplingSink, request_id: String) {
@@ -662,6 +1998,7 @@ fn emit_cancelled(event_tx: &crate::delivery::SamplingSink, request_id: String) 
 #[allow(clippy::too_many_arguments)]
 fn spawn_request(
     config: &SamplerConfig,
+    attempt: &AttemptWindow,
     cache_limit: CacheLimit,
     client: &SamplingHttpClient,
     request_id: String,
@@ -678,13 +2015,14 @@ fn spawn_request(
     }
     let mut config = config.clone();
     if !cancel.is_cancelled() {
-        if let Some(cap) = request.max_output_tokens().filter(|&cap| cap > 0) {
-            config.max_completion_tokens = config.max_completion_tokens.min(cap);
+        let mut cap = attempt.max_output;
+        if let Some(req_cap) = request.max_output_tokens().filter(|&cap| cap > 0) {
+            cap = cap.min(req_cap);
         }
-        match resolve_output_budget(
+        match bound_output(
             token_estimate,
-            config.context_window,
-            config.max_completion_tokens,
+            attempt.known(),
+            cap,
             minimum_output_tokens(config.api_backend),
         ) {
             Ok(output_tokens) => config.max_completion_tokens = output_tokens,
@@ -914,7 +2252,7 @@ pub(crate) async fn encode_body_off_runtime(
     include_stream_options: bool,
     allow_messages_cache: bool,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
-) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), AttemptOutcome> {
+) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), Box<AttemptOutcome>> {
     select_blocking(cancel, move || {
         encode_body(
             backend,
@@ -928,7 +2266,10 @@ pub(crate) async fn encode_body_off_runtime(
     .await
 }
 
-async fn select_blocking<T, F>(cancel: &CancellationToken, work: F) -> Result<T, AttemptOutcome>
+async fn select_blocking<T, F>(
+    cancel: &CancellationToken,
+    work: F,
+) -> Result<T, Box<AttemptOutcome>>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, SamplingError> + Send + 'static,
@@ -936,13 +2277,13 @@ where
     let task = tokio::task::spawn_blocking(work);
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(AttemptOutcome::Cancelled),
+        _ = cancel.cancelled() => Err(Box::new(AttemptOutcome::Cancelled)),
         joined = task => match joined {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(AttemptOutcome::Fatal(error)),
-            Err(_) => Err(AttemptOutcome::Fatal(SamplingError::Transport {
+            Ok(Err(error)) => Err(Box::new(AttemptOutcome::Fatal(error))),
+            Err(_) => Err(Box::new(AttemptOutcome::Fatal(SamplingError::Transport {
                 message: "image prepare failed".into(),
-            })),
+            }))),
         },
     }
 }
@@ -1267,7 +2608,7 @@ async fn do_attempt(
         .await
         {
             Ok(body) => body,
-            Err(outcome) => return outcome,
+            Err(outcome) => return *outcome,
         }
     } else {
         match encode_body(
@@ -1295,7 +2636,7 @@ async fn do_attempt(
     .await
     {
         Ok(response) => response,
-        Err(outcome) => return outcome,
+        Err(outcome) => return *outcome,
     };
     drop(encode_charges);
 
@@ -1438,7 +2779,7 @@ async fn send_encoded(
     cancel: &CancellationToken,
     format: &mut MessagesCacheFormat,
     mut body: serde_json::Value,
-) -> Result<(reqwest::Response, bool, MessagesCacheFormat), AttemptOutcome> {
+) -> Result<(reqwest::Response, bool, MessagesCacheFormat), Box<AttemptOutcome>> {
     loop {
         let sent = if config.api_backend == ApiBackend::Messages {
             format.apply(&mut body)
@@ -1448,19 +2789,27 @@ async fn send_encoded(
         let builder = client.post(url).json(&body);
         let builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
             Ok(builder) => builder,
-            Err(message) => return Err(AttemptOutcome::Fatal(SamplingError::Config { message })),
+            Err(message) => {
+                return Err(Box::new(AttemptOutcome::Fatal(SamplingError::Config {
+                    message,
+                })))
+            }
         };
         let builder = match apply_headers(builder, &headers.pairs) {
             Ok(builder) => builder,
-            Err(message) => return Err(AttemptOutcome::Fatal(SamplingError::Config { message })),
+            Err(message) => {
+                return Err(Box::new(AttemptOutcome::Fatal(SamplingError::Config {
+                    message,
+                })))
+            }
         };
 
         let mut http = match builder.build() {
             Ok(http) => http,
             Err(error) => {
-                return Err(AttemptOutcome::Fatal(SamplingError::Config {
+                return Err(Box::new(AttemptOutcome::Fatal(SamplingError::Config {
                     message: error.to_string(),
-                }))
+                })))
             }
         };
         let mut cache_identified = body.get("prompt_cache_key").is_some();
@@ -1470,9 +2819,9 @@ async fn send_encoded(
                 session_id.and_then(protocol::normalize_prompt_cache_key),
             ) {
                 let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
-                    return Err(AttemptOutcome::Fatal(SamplingError::Config {
+                    return Err(Box::new(AttemptOutcome::Fatal(SamplingError::Config {
                         message: "invalid prompt cache session header".into(),
-                    }));
+                    })));
                 };
                 // HTTP can add its routing and framing headers after this map is built.
                 if !matches!(
@@ -1507,38 +2856,38 @@ async fn send_encoded(
         let same_origin_only =
             cache_identified || headers.requires_same_origin_redirect() || auth_same_origin;
         if same_origin_only && !client.tracks_redirects() {
-            return Err(AttemptOutcome::Fatal(SamplingError::Config {
+            return Err(Box::new(AttemptOutcome::Fatal(SamplingError::Config {
                 message: untracked_redirect_client_message(
                     cache_identified,
                     headers.has_dynamic_values,
                     has_sensitive_headers,
                 )
                 .into(),
-            }));
+            })));
         }
         let (response, redirect) = tokio::select! {
-            _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
+            _ = cancel.cancelled() => return Err(Box::new(AttemptOutcome::Cancelled)),
             res = execute_tracked(client, http, RedirectScope::for_request(same_origin_only)) => match res {
                 Ok(r) => r,
                 Err(e) => {
                     let message = e.to_string();
-                    return Err(AttemptOutcome::Retry {
+                    return Err(Box::new(AttemptOutcome::Retry {
                         reason: RetryReasonKind::NetworkError,
                         retry_after_ms: None,
                         final_error: SamplingError::Transport { message },
-                    });
+                    }));
                 }
             },
         };
 
         let status = response.status().as_u16();
         if redirect == RedirectOutcome::Blocked {
-            return Err(AttemptOutcome::Fatal(blocked_redirect_error(
+            return Err(Box::new(AttemptOutcome::Fatal(blocked_redirect_error(
                 status,
                 cache_identified,
                 headers.has_dynamic_values,
                 has_sensitive_headers,
-            )));
+            ))));
         }
         let redirected = redirect == RedirectOutcome::Followed;
         if status == 200 {
@@ -1559,7 +2908,7 @@ async fn send_encoded(
         {
             Ok(body) => body,
             Err(crate::one_shot::ErrorBodyAbort::Cancelled) => {
-                return Err(AttemptOutcome::Cancelled);
+                return Err(Box::new(AttemptOutcome::Cancelled));
             }
             Err(crate::one_shot::ErrorBodyAbort::Timeout) => String::new(),
         };
@@ -1598,7 +2947,7 @@ async fn send_encoded(
             }
         };
         let reason = classify_http_retry_reason(status, &hint_message, error_code.as_deref());
-        return Err(match class {
+        return Err(Box::new(match class {
             RetryClass::FatalAuth
             | RetryClass::FatalHttp
             | RetryClass::RetryDelayRejected { .. } => AttemptOutcome::Fatal(error()),
@@ -1612,7 +2961,7 @@ async fn send_encoded(
                 retry_after_ms: None,
                 final_error: error(),
             },
-        });
+        }));
     }
 }
 
@@ -1982,8 +3331,540 @@ mod tests {
         }
     }
 
+    struct GuardedDirectory {
+        authority: crate::SamplingAuthority,
+        state: std::sync::Mutex<(SamplerConfig, crate::DirectorySeed)>,
+        begins: std::sync::atomic::AtomicUsize,
+        refreshes: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl crate::SamplingAccess for GuardedDirectory {
+        fn owner(&self) -> crate::SamplingOwner {
+            self.authority.owner()
+        }
+
+        fn begin_turn(
+            &self,
+            scope: &protocol::ProviderScope,
+        ) -> Result<crate::SamplingPermit, crate::SamplingAccessError> {
+            self.begins.fetch_add(1, Ordering::SeqCst);
+            let (config, seed) = &*self.state.lock().unwrap();
+            let mut config = config.clone();
+            config.model = scope.model.clone();
+            config.provider_scope = scope.clone();
+            self.authority
+                .issue_for_endpoint(seed.auth_generation, config)
+        }
+
+        fn is_current(&self, permit: &crate::SamplingPermit) -> bool {
+            let (config, seed) = &*self.state.lock().unwrap();
+            permit.auth_generation() == seed.auth_generation
+                && permit.snapshot.config.headers == config.headers
+        }
+
+        fn directory_seed(&self, _: &protocol::ProviderScope) -> Option<crate::DirectorySeed> {
+            Some(self.state.lock().unwrap().1.clone())
+        }
+
+        fn refresh_directory<'a>(
+            &'a self,
+            permit: &'a crate::SamplingPermit,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<crate::DiscoveredModel>, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if self.refreshes.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    return Ok(Vec::new());
+                }
+                Ok(vec![crate::DiscoveredModel {
+                    id: permit.scope().model.clone(),
+                    context_window: Some(16_000),
+                    max_completion_tokens: None,
+                    card: crate::WindowCard {
+                        runtime: Some(16_000),
+                        ..Default::default()
+                    },
+                }])
+            })
+        }
+    }
+
+    fn guarded_directory() -> (crate::SamplerHandle, Arc<GuardedDirectory>) {
+        let mut public = scoped(
+            "https://example.invalid/v1",
+            0,
+            crate::DEFAULT_CONTEXT_WINDOW,
+        );
+        public.provider_scope.provider_id = "configured-provider".into();
+        public.auth_scheme = AuthScheme::None;
+        public.header_values = crate::HeaderValues::Literal;
+        public.model_discovery = false;
+        let seed = crate::DirectorySeed {
+            auth_generation: 1,
+            observed_at: tokio::time::Instant::now(),
+            cards: [(
+                public.model.clone(),
+                crate::WindowCard {
+                    catalog: Some(32_000),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            refresh_allowed: true,
+        };
+        let source = Arc::new(GuardedDirectory {
+            authority: crate::SamplingAuthority::new(),
+            state: std::sync::Mutex::new((public.clone(), seed)),
+            begins: Default::default(),
+            refreshes: Default::default(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        (
+            crate::SamplerHandle::spawn_with_access(public, source.clone()),
+            source,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_explicit_preview_tracks_target_auth_and_rejects_rotation() {
+        let (handle, source) = guarded_directory();
+        let route = "configured-provider";
+        let mut target = handle.current_endpoint();
+        target.model = "other".into();
+        target.context_window_overridden = true;
+        target.context_window = 64_000;
+        let preview = handle.preview_windows(route, &target);
+        assert_eq!(preview.auth_generation, Some(1));
+        assert_eq!(preview.windows.known(), Some(64_000));
+        source.state.lock().unwrap().1.auth_generation = 2;
+        assert!(matches!(
+            handle.try_update_prepared_route(target.clone(), route, preview),
+            Err(crate::EndpointUpdateFailure::StalePreview)
+        ));
+        assert_ne!(handle.current_endpoint().model, target.model);
+        let fresh = handle.preview_windows(route, &target);
+        handle
+            .try_update_prepared_route(target, route, fresh)
+            .unwrap();
+        assert_eq!(handle.current_endpoint().model, "other");
+        assert_eq!(handle.active_windows().known(), Some(64_000));
+        assert_eq!(handle.active_auth_generation(), Some(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_empty_route_commits_explicit_preview_with_existing_provider_source() {
+        let (handle, _) = guarded_directory();
+        let original = handle.current_endpoint();
+        let source = super::lock_runtime(&handle.runtime).active_source.unwrap();
+        let mut target = original.clone();
+        target.model = "other".into();
+        target.context_window_overridden = true;
+        target.context_window = 64_000;
+
+        for (endpoint, expected) in [(target, 64_000), (original, 32_000)] {
+            let preview = handle.preview_windows("", &endpoint);
+            assert_eq!(preview.source, Some(source));
+            assert_eq!(preview.windows.known(), Some(expected));
+            handle
+                .try_update_prepared_route(endpoint, "", preview)
+                .unwrap();
+            assert_eq!(
+                super::lock_runtime(&handle.runtime).active_source,
+                Some(source)
+            );
+            assert_eq!(handle.active_windows().known(), Some(expected));
+            assert_eq!(
+                handle.begin_turn().unwrap().scope().provider_id,
+                "configured-provider"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_recheck_preserves_quota_when_private_headers_change_before_success() {
+        let (handle, source) = guarded_directory();
+        handle.enable_primary_recheck();
+        let permit = handle.begin_turn().unwrap();
+        let attempt = handle.bind_guarded_attempt(&permit).await.unwrap();
+        super::lock_runtime(&handle.runtime).book.merge(
+            attempt.source,
+            &attempt.scope.model,
+            crate::WindowCard {
+                lazy: true,
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+        );
+
+        source
+            .state
+            .lock()
+            .unwrap()
+            .0
+            .headers
+            .push(("x-example".into(), "rotated".into()));
+        handle.note_primary_success(&attempt);
+        // Drain the success command without switching the actor to the new permit.
+        handle.bind_guarded_attempt(&permit).await.unwrap();
+        assert_eq!(
+            super::lock_runtime(&handle.runtime)
+                .book
+                .recheck_state(attempt.source, &attempt.scope.model),
+            (false, false)
+        );
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 0);
+
+        source.state.lock().unwrap().0.headers.clear();
+        handle.note_primary_success(&attempt);
+        tokio::time::timeout(Duration::from_secs(2), source.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
+        source.release.notify_one();
+    }
+
+    #[tokio::test]
+    async fn guarded_private_headers_bind_directory_seed_without_sharing_runtime_windows() {
+        let (handle, source) = guarded_directory();
+        let public_source = super::lock_runtime(&handle.runtime).active_source.unwrap();
+        source
+            .state
+            .lock()
+            .unwrap()
+            .0
+            .headers
+            .push(("x-example".into(), "one".into()));
+        let permit = handle.begin_turn().unwrap();
+        let attempt = handle.bind_guarded_attempt(&permit).await.unwrap();
+        assert_eq!(handle.active_windows().known(), Some(32_000));
+        assert_eq!(attempt.known(), Some(32_000));
+        assert_ne!(attempt.source, public_source);
+        assert!(handle.current_endpoint().headers.is_empty());
+        {
+            let mut rt = super::lock_runtime(&handle.runtime);
+            assert_eq!(rt.active_source, Some(attempt.source));
+            rt.book.merge(
+                attempt.source,
+                &attempt.scope.model,
+                crate::WindowCard {
+                    runtime: Some(16_000),
+                    ..Default::default()
+                },
+                tokio::time::Instant::now(),
+            );
+        }
+        assert_eq!(
+            handle.bind_guarded_attempt(&permit).await.unwrap().known(),
+            Some(16_000)
+        );
+        source.state.lock().unwrap().0.headers[0].1 = "two".into();
+        let next = handle.begin_turn().unwrap();
+        let rebound = handle.bind_guarded_attempt(&next).await.unwrap();
+        assert_ne!(rebound.source, attempt.source);
+        assert_eq!(rebound.known(), Some(32_000));
+        // Old turns retain their own snapshot but cannot republish it.
+        let old = handle.bind_guarded_attempt(&permit).await.unwrap();
+        assert_eq!(old.known(), Some(16_000));
+        assert_eq!(handle.active_windows().known(), Some(32_000));
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn guarded_resolution_does_not_reuse_a_batch_after_private_headers_change() {
+        let (handle, source) = guarded_directory();
+        let access = handle.access.as_ref().unwrap();
+        let client = crate::client::sampling_client();
+        let first = handle.begin_turn().unwrap();
+        let (_, _, first_windows) = access.resolve_config(first.snapshot.clone(), &client).await;
+        assert_eq!(first_windows.0, Some(32_000));
+
+        {
+            let mut state = source.state.lock().unwrap();
+            state.0.headers.push(("x-example".into(), "new".into()));
+            state.1.cards.get_mut(&first.scope().model).unwrap().catalog = Some(48_000);
+        }
+        let second = handle.begin_turn().unwrap();
+        assert_eq!(first.auth_generation(), second.auth_generation());
+        let (_, _, second_windows) = access
+            .resolve_config(second.snapshot.clone(), &client)
+            .await;
+        assert_eq!(second_windows.0, Some(48_000));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_dynamic_headers_resolve_once_per_actor_endpoint_generation() {
+        let (handle, source) = guarded_directory();
+        let mut public = source.state.lock().unwrap().0.clone();
+        {
+            let mut state = source.state.lock().unwrap();
+            state.0.header_values = crate::HeaderValues::Config;
+            state
+                .0
+                .headers
+                .push(("X-Dyn".into(), "$TEST_HEADER".into()));
+        }
+        let set_catalog = |model: &str, tokens| {
+            let mut state = source.state.lock().unwrap();
+            state.1.cards.get_mut(model).unwrap().catalog = Some(tokens);
+        };
+        let first = handle.begin_turn().unwrap();
+        let access = handle.access.as_ref().unwrap();
+        let client = crate::client::sampling_client();
+        let (_, _, windows) = access.resolve_config(first.snapshot.clone(), &client).await;
+        assert_eq!(windows.0, Some(32_000));
+
+        // The authority always issues generation zero. Exercise both the regular
+        // acquisition and a discovery using the original turn's bound snapshot.
+        for (generation, bound, expected) in
+            [(1, None, 48_000), (2, Some(first.snapshot.clone()), 64_000)]
+        {
+            set_catalog(&public.model, expected);
+            handle
+                .update_endpoint_for_route(
+                    handle.current_endpoint(),
+                    &public.provider_scope.provider_id,
+                )
+                .unwrap();
+            let attempt = handle.bind_guarded_attempt(&first).await.unwrap();
+            assert_eq!(attempt.generation, generation);
+            public.generation = generation;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            super::spawn_model_discovery(
+                super::ProbeKey {
+                    source: attempt.source,
+                    generation,
+                    model: public.model.clone(),
+                    auth: attempt.auth,
+                },
+                public.clone(),
+                client.clone(),
+                tx,
+                Some(access.clone()),
+                bound,
+            );
+            let Some(super::SamplerCommand::DiscoveryFinished {
+                discovered_windows, ..
+            }) = rx.recv().await
+            else {
+                panic!("expected a regular discovery result");
+            };
+            assert_eq!(discovered_windows.0, Some(expected));
+
+            // A new turn in this actor generation must share that exact batch.
+            set_catalog(&public.model, 96_000);
+            let next = handle.begin_turn().unwrap();
+            assert_eq!(next.snapshot.config.generation, 0);
+            assert_eq!(next.auth_generation(), first.auth_generation());
+            let (_, _, cached) = access.resolve_config(next.snapshot.clone(), &client).await;
+            assert_eq!(cached.0, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_rotation_keeps_first_success_while_regular_discovery_is_pending() {
+        let (handle, source) = guarded_directory();
+        handle.enable_primary_recheck();
+        let old = handle.begin_turn().unwrap();
+        let first = handle.bind_guarded_attempt(&old).await.unwrap();
+        handle.note_primary_success(&first);
+        // A second bind is an actor barrier. Generation one already used its opportunity.
+        handle.bind_guarded_attempt(&old).await.unwrap();
+        assert_eq!(
+            super::lock_runtime(&handle.runtime)
+                .book
+                .recheck_state(first.source, &first.scope.model),
+            (true, false)
+        );
+
+        {
+            let mut state = source.state.lock().unwrap();
+            state.1.auth_generation = 2;
+            state.1.cards.clear();
+        }
+        let mut windows = handle.model_windows();
+        let new = handle.begin_turn().unwrap();
+        let second = handle.bind_guarded_attempt(&new).await.unwrap();
+        assert_eq!(second.known(), None);
+        assert_ne!(first.source, second.source);
+        tokio::time::timeout(Duration::from_secs(2), source.entered.notified())
+            .await
+            .unwrap();
+        handle.note_primary_success(&second);
+        handle.note_primary_success(&first);
+        handle.bind_guarded_attempt(&new).await.unwrap();
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
+        source.release.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            windows.wait_for(|w| w.known() == Some(16_000)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 2);
+        assert_eq!(handle.active_auth_generation(), Some(2));
+        assert_eq!(second.known(), None);
+        assert_eq!(
+            handle.bind_guarded_attempt(&new).await.unwrap().known(),
+            Some(16_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_ttl_refresh_binds_permit_and_keeps_success_on_original_source() {
+        let (handle, source) = guarded_directory();
+        handle.enable_primary_recheck();
+        let old = handle.begin_turn().unwrap();
+        let first = handle.bind_guarded_attempt(&old).await.unwrap();
+        assert_eq!(first.known(), Some(32_000));
+
+        // Expire the card between binds, leaving the actor's last selection intact.
+        let expired = tokio::time::Instant::now() - crate::windows::TTL;
+        {
+            let mut state = source.state.lock().unwrap();
+            state.1.observed_at = expired;
+            let mut rt = super::lock_runtime(&handle.runtime);
+            rt.book = Default::default();
+            rt.book.merge_seed(first.source, &state.1.cards, expired);
+        }
+        let attempt = handle.bind_guarded_attempt(&old).await.unwrap();
+        assert_eq!(attempt.known(), None);
+        tokio::time::timeout(Duration::from_secs(2), source.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(source.begins.load(Ordering::SeqCst), 1);
+        handle.note_primary_success(&attempt);
+        handle.bind_guarded_attempt(&old).await.unwrap();
+
+        // Model a regular completion that found a different private source
+        // while the success was pending, without changing the auth generation.
+        source
+            .state
+            .lock()
+            .unwrap()
+            .0
+            .headers
+            .push(("x-example".into(), "new".into()));
+        let new = handle.begin_turn().unwrap();
+        assert_eq!(old.auth_generation(), new.auth_generation());
+        handle
+            .cmd_tx
+            .send(super::SamplerCommand::DiscoveryFinished {
+                key: super::ProbeKey {
+                    source: attempt.source,
+                    generation: attempt.generation,
+                    model: attempt.scope.model.clone(),
+                    auth: attempt.auth,
+                },
+                backend: new.scope().backend,
+                provider_id: new.scope().provider_id.clone(),
+                discovered: new.snapshot.config.clone(),
+                batch: None,
+                discovered_windows: (None, None),
+                permit: Some(new.clone_for_revalidation()),
+            })
+            .unwrap();
+        let next = handle.bind_guarded_attempt(&new).await.unwrap();
+        assert_ne!(next.source, attempt.source);
+        assert_eq!(
+            super::lock_runtime(&handle.runtime)
+                .book
+                .recheck_state(next.source, &next.scope.model),
+            (false, false)
+        );
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
+        source.release.notify_one();
+
+        let mut windows = handle.model_windows();
+        handle.note_primary_success(&next);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            windows.wait_for(|w| w.known() == Some(16_000)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn deferred_guarded_refresh_does_not_reacquire_rotated_headers() {
+        let (handle, source) = guarded_directory();
+        let permit = handle.begin_turn().unwrap();
+        let attempt = handle.bind_guarded_attempt(&permit).await.unwrap();
+        let running = super::ProbeKey {
+            source: attempt.source,
+            generation: attempt.generation,
+            model: attempt.scope.model.clone(),
+            auth: attempt.auth,
+        };
+        let mut config = permit.snapshot.config.clone();
+        config.generation += 1;
+        let next = super::ProbeKey {
+            generation: config.generation,
+            ..running.clone()
+        };
+        let mut queue = super::RegularQueue::default();
+        queue.enqueue(running.clone(), None).unwrap();
+        assert!(queue
+            .enqueue(next.clone(), Some(&permit.snapshot))
+            .is_none());
+        assert!(queue.enqueue(next, None).is_none());
+
+        {
+            let mut state = source.state.lock().unwrap();
+            state.0.headers.push(("x-example".into(), "new".into()));
+            state.1.cards.clear();
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        super::schedule_pending(
+            &mut Default::default(),
+            queue.finish(&running),
+            running.source,
+            &config,
+            running.auth,
+            &crate::client::sampling_client(),
+            &tx,
+            handle.access.clone(),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Some(super::SamplerCommand::DiscoveryFinished { permit: None, .. })
+        ));
+        assert_eq!(source.begins.load(Ordering::SeqCst), 1);
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
-    fn discovery_generation_mismatch_drops_windows() {
+    fn latest_regular_target_wins() {
+        let k = |generation| super::ProbeKey {
+            source: super::SourceId(1),
+            generation,
+            model: "B".into(),
+            auth: None,
+        };
+        let mut q = super::RegularQueue::default();
+        assert!(q.enqueue(k(1), None).is_some());
+        for g in [1, 2, 3, 3] {
+            assert!(q.enqueue(k(g), None).is_none());
+        }
+        assert_eq!(q.finish(&k(1)).unwrap().key, k(3));
+    }
+
+    #[tokio::test]
+    async fn discovery_generation_mismatch_drops_windows() {
         let mut current = scoped("https://b.example/v1", 2, 50_000);
         current.accepts_images = true;
         let stale = scoped("https://b.example/v1", 1, 111_000);
@@ -2029,6 +3910,110 @@ mod tests {
         let merged = merge(&mut current, &other_backend);
         assert_eq!(current.context_window, 50_000);
         assert!(!merged);
+
+        // Stale DiscoveryFinished batch carrying sibling B=32000 must drop the entire batch.
+        use crate::delivery::SamplingSink;
+        use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
+        use std::sync::Mutex;
+        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+        let mut initial = scoped("https://b.example/v1", 2, crate::DEFAULT_CONTEXT_WINDOW);
+        initial.model_discovery = false;
+        let endpoint = Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&initial))));
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
+        let (windows, _) = watch::channel(super::ModelWindows::new(
+            None,
+            initial.max_completion_tokens,
+        ));
+        let (events, _) = broadcast::channel(8);
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mut task = tokio::spawn(super::run(
+            rx,
+            commands.clone(),
+            SamplingSink::new(events),
+            runtime.clone(),
+            windows,
+            crate::client::sampling_client(),
+            initial.clone(),
+            None,
+            None,
+        ));
+        let (ack, rx_ack) = oneshot::channel();
+        commands
+            .send(SamplerCommand::UpdateModel {
+                model: "A".into(),
+                context_window: None,
+                max_completion_tokens: None,
+                endpoint: endpoint.clone(),
+                ack,
+            })
+            .unwrap();
+        rx_ack.await.unwrap().unwrap();
+        let source = super::lock_runtime(&runtime)
+            .active_source
+            .expect("active source");
+        let mut cards = std::collections::BTreeMap::new();
+        cards.insert(
+            "A".into(),
+            crate::WindowCard {
+                catalog: Some(64_000),
+                ..Default::default()
+            },
+        );
+        cards.insert(
+            "B".into(),
+            crate::WindowCard {
+                catalog: Some(32_000),
+                ..Default::default()
+            },
+        );
+        let mut stale_cfg = initial.clone();
+        stale_cfg.generation = 2; // current generation is 3 after UpdateModel("A")
+        stale_cfg.model = "A".into();
+        commands
+            .send(SamplerCommand::DiscoveryFinished {
+                key: super::ProbeKey {
+                    source,
+                    generation: 2,
+                    model: "A".into(),
+                    auth: None,
+                },
+                backend: stale_cfg.api_backend,
+                provider_id: stale_cfg.provider_scope.provider_id.clone(),
+                discovered: stale_cfg,
+                batch: Some((
+                    Arc::new(crate::models::DiscoveryBatch {
+                        cards,
+                        active: crate::models::ModelCapabilities {
+                            context_window: Some(64_000),
+                            ..Default::default()
+                        },
+                    }),
+                    tokio::time::Instant::now(),
+                )),
+                discovered_windows: (Some(64_000), None),
+                permit: None,
+            })
+            .unwrap();
+        let (ack, rx_ack) = oneshot::channel();
+        commands
+            .send(SamplerCommand::UpdateModel {
+                model: "B".into(),
+                context_window: None,
+                max_completion_tokens: None,
+                endpoint: endpoint.clone(),
+                ack,
+            })
+            .unwrap();
+        rx_ack.await.unwrap().unwrap();
+        assert_eq!(
+            super::lock_runtime(&runtime)
+                .active_windows(tokio::time::Instant::now())
+                .known(),
+            None
+        );
+        let _ = commands.send(SamplerCommand::Stop);
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
     }
 
     #[tokio::test]
@@ -2038,8 +4023,6 @@ mod tests {
         use std::sync::Mutex;
         use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-        // Inject the old completion to initialise a real unguarded actor at
-        // the otherwise unreachable generation boundary. No network is used.
         let mut old = scoped("https://example.invalid/v1", u64::MAX, 50_000);
         old.model_discovery = false;
         let endpoint = Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&old))));
@@ -2050,7 +4033,8 @@ mod tests {
             parallel_tool_calls: old.parallel_tool_calls,
             ..SamplerRuntimeConfig::default()
         }));
-        let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
+        let (windows, _) =
+            watch::channel(super::ModelWindows::new(None, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);
         let (commands, rx) = mpsc::unbounded_channel();
         let mut task = tokio::spawn(super::run(
@@ -2060,19 +4044,11 @@ mod tests {
             runtime.clone(),
             windows,
             crate::client::sampling_client(),
+            old.clone(),
+            None,
             None,
         ));
-        let completion = |config: SamplerConfig| SamplerCommand::DiscoveryFinished {
-            generation: config.generation,
-            backend: config.api_backend,
-            provider_id: config.provider_scope.provider_id.clone(),
-            model: config.model.clone(),
-            discovered: config,
-            discovered_windows: (None, None),
-            permit: None,
-        };
         let observation = tokio::time::timeout(Duration::from_secs(3), async {
-            commands.send(completion(old.clone())).ok()?;
             let mut replacement = EndpointUpdate::from_config(&old);
             replacement.context_window = 60_000;
             let (ack, rx) = oneshot::channel();
@@ -2080,6 +4056,7 @@ mod tests {
                 .send(SamplerCommand::UpdateEndpoint {
                     update: replacement,
                     scope: None,
+                    route_name: None,
                     endpoint: endpoint.clone(),
                     ack,
                 })
@@ -2088,25 +4065,6 @@ mod tests {
             let after_update = runtime.lock().unwrap().context_window;
             let endpoint_unchanged =
                 *endpoint.lock().unwrap().as_ref() == EndpointUpdate::from_config(&old);
-            if result.is_ok() {
-                // A completion from the old update has the same saturated
-                // generation, model and provider as the new one.
-                let mut stale = old.clone();
-                stale.context_window = 42_000;
-                commands.send(completion(stale)).ok()?;
-                let mut invalid = EndpointUpdate::from_config(&old);
-                invalid.base_url = "invalid URL".into();
-                let (ack, rx) = oneshot::channel();
-                commands
-                    .send(SamplerCommand::UpdateEndpoint {
-                        update: invalid,
-                        scope: None,
-                        endpoint: endpoint.clone(),
-                        ack,
-                    })
-                    .ok()?;
-                let _ = rx.await.ok()?;
-            }
             Some((
                 result,
                 after_update,
@@ -2138,7 +4096,11 @@ mod tests {
             matches!(result, Err(ref error) if error == "sampler endpoint generation exhausted"),
             "generation exhaustion was not rejected"
         );
-        assert_eq!(after_update, 50_000, "rejected update changed the runtime");
+        assert_eq!(
+            after_update,
+            crate::DEFAULT_CONTEXT_WINDOW,
+            "rejected update changed the runtime"
+        );
         assert!(endpoint_unchanged, "rejected update changed the endpoint");
     }
 
@@ -2159,7 +4121,8 @@ mod tests {
             parallel_tool_calls: old.parallel_tool_calls,
             ..SamplerRuntimeConfig::default()
         }));
-        let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
+        let (windows, _) =
+            watch::channel(super::ModelWindows::new(None, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);
         let (commands, rx) = mpsc::unbounded_channel();
         let mut task = tokio::spawn(super::run(
@@ -2169,34 +4132,70 @@ mod tests {
             runtime.clone(),
             windows,
             crate::client::sampling_client(),
+            old.clone(),
+            None,
             None,
         ));
-        let completion = |config: SamplerConfig| SamplerCommand::DiscoveryFinished {
-            generation: config.generation,
-            backend: config.api_backend,
-            provider_id: config.provider_scope.provider_id.clone(),
-            model: config.model.clone(),
-            discovered: config,
-            discovered_windows: (None, None),
-            permit: None,
+        let source = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(src) = super::lock_runtime(&runtime).active_source {
+                    break src;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::task::yield_now().await;
+            }
+        };
+        let completion = |config: SamplerConfig, window: u64| {
+            let mut cards = std::collections::BTreeMap::new();
+            cards.insert(
+                config.model.clone(),
+                crate::WindowCard {
+                    catalog: Some(window),
+                    ..Default::default()
+                },
+            );
+            SamplerCommand::DiscoveryFinished {
+                key: super::ProbeKey {
+                    source,
+                    generation: config.generation,
+                    model: config.model.clone(),
+                    auth: None,
+                },
+                backend: config.api_backend,
+                provider_id: config.provider_scope.provider_id.clone(),
+                discovered: config,
+                batch: Some((
+                    Arc::new(crate::models::DiscoveryBatch {
+                        cards,
+                        active: crate::models::ModelCapabilities {
+                            context_window: Some(window),
+                            ..Default::default()
+                        },
+                    }),
+                    tokio::time::Instant::now(),
+                )),
+                discovered_windows: (Some(window), None),
+                permit: None,
+            }
         };
         let observation = tokio::time::timeout(Duration::from_secs(3), async {
-            commands.send(completion(old.clone())).ok()?;
             let mut replacement = EndpointUpdate::from_config(&old);
             replacement.context_window = 60_000;
+            replacement.context_window_overridden = true;
             let (ack, rx) = oneshot::channel();
             commands
                 .send(SamplerCommand::UpdateEndpoint {
                     update: replacement.clone(),
                     scope: None,
+                    route_name: None,
                     endpoint: endpoint.clone(),
                     ack,
                 })
                 .ok()?;
             let first = rx.await.ok()?;
-            let mut stale = old.clone();
-            stale.context_window = 42_000;
-            commands.send(completion(stale)).ok()?;
+            let stale = old.clone();
+            commands.send(completion(stale, 42_000)).ok()?;
             let mut another = replacement.clone();
             another.context_window = 70_000;
             let (ack, rx) = oneshot::channel();
@@ -2204,6 +4203,7 @@ mod tests {
                 .send(SamplerCommand::UpdateEndpoint {
                     update: another,
                     scope: None,
+                    route_name: None,
                     endpoint: endpoint.clone(),
                     ack,
                 })
@@ -2277,7 +4277,8 @@ mod tests {
             parallel_tool_calls: old.parallel_tool_calls,
             ..SamplerRuntimeConfig::default()
         }));
-        let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
+        let (windows, _) =
+            watch::channel(super::ModelWindows::new(None, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);
         let (commands, rx) = mpsc::unbounded_channel();
         let mut task = tokio::spawn(super::run(
@@ -2287,7 +4288,9 @@ mod tests {
             runtime.clone(),
             windows,
             crate::client::sampling_client(),
-            Some((access.clone(), old.clone())),
+            old.clone(),
+            Some(old.provider_scope.provider_id.clone()),
+            Some(access.clone()),
         ));
         let mut replacement = EndpointUpdate::from_config(&old);
         replacement.model = "another-model".into();
@@ -2304,6 +4307,7 @@ mod tests {
             .send(SamplerCommand::UpdateEndpoint {
                 update: replacement,
                 scope: Some(replacement_scope),
+                route_name: None,
                 endpoint: endpoint.clone(),
                 ack,
             })
@@ -2330,7 +4334,586 @@ mod tests {
         );
         assert!(scope_unchanged, "rejected update changed the guarded scope");
         assert!(endpoint_unchanged, "rejected update changed the endpoint");
-        assert_eq!(window, 50_000, "rejected update changed the runtime");
+        assert_eq!(
+            window,
+            crate::DEFAULT_CONTEXT_WINDOW,
+            "rejected update changed the runtime"
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_ready_uses_endpoint_generation_for_dynamic_header_source_fingerprint() {
+        use crate::access::{
+            GuardedAccess, SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner,
+            SamplingPermit,
+        };
+        use crate::delivery::SamplingSink;
+        use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
+        use protocol::{ConversationItem, ConversationRequest, ProviderScope, RequestBuilder};
+        use std::sync::Mutex;
+        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+        struct DynamicSource {
+            authority: SamplingAuthority,
+            cfg: SamplerConfig,
+        }
+        impl SamplingAccess for DynamicSource {
+            fn owner(&self) -> SamplingOwner {
+                self.authority.owner()
+            }
+            fn begin_turn(&self, _: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+                self.authority.issue(1, self.cfg.clone())
+            }
+            fn is_current(&self, _: &SamplingPermit) -> bool {
+                true
+            }
+        }
+
+        let mut initial = scoped("http://127.0.0.1:9", 1, crate::DEFAULT_CONTEXT_WINDOW);
+        initial.model_discovery = false;
+        initial.header_values = crate::headers::HeaderValues::Config;
+        initial.headers = vec![("X-Dyn".into(), "$MISSING_TEST_ENV".into())];
+        initial.provider_scope.provider_id = "dyn-provider".into();
+
+        // Simulate a permit whose issued config.generation (0) differs from endpoint_generation (1).
+        let mut permit_cfg = initial.clone();
+        permit_cfg.generation = 0;
+
+        let source = Arc::new(DynamicSource {
+            authority: SamplingAuthority::new(),
+            cfg: permit_cfg.clone(),
+        });
+        let access = Arc::new(GuardedAccess::new(source, initial.provider_scope.clone()));
+        let permit = access.begin(&initial.provider_scope).unwrap();
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
+        let (windows, _) = watch::channel(super::ModelWindows::new(
+            None,
+            initial.max_completion_tokens,
+        ));
+        let (events, _) = broadcast::channel(8);
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mut task = tokio::spawn(super::run(
+            rx,
+            commands.clone(),
+            SamplingSink::new(events),
+            runtime.clone(),
+            windows,
+            crate::client::sampling_client(),
+            initial.clone(),
+            Some("dyn-provider".into()),
+            Some(access.clone()),
+        ));
+
+        let mut discovered_cfg = initial.clone();
+        discovered_cfg.generation = 1; // endpoint_generation
+        let mut expected_input = super::SourceKeyInput::from_config(
+            "dyn-provider",
+            &discovered_cfg,
+            super::AuthOrigin::Guarded {
+                owner_id: access.owner_id(),
+                generation: 1,
+                api_key: discovered_cfg.api_key.as_deref(),
+            },
+        );
+        expected_input.endpoint_generation = 1;
+        let expected_fp = super::source_fingerprint(&expected_input);
+
+        let mut wrong_input = expected_input;
+        wrong_input.endpoint_generation = 0;
+        let wrong_fp = super::source_fingerprint(&wrong_input);
+        assert_ne!(expected_fp, wrong_fp);
+
+        // Pre-submit a cancelled request token so GuardedReady processes runtime update without HTTP.
+        let (cancel_ack_tx, cancel_ack_rx) = oneshot::channel();
+        let mut cards = std::collections::BTreeMap::new();
+        cards.insert(
+            initial.model.clone(),
+            crate::WindowCard {
+                catalog: Some(64_000),
+                ..Default::default()
+            },
+        );
+        let batch = Arc::new(crate::models::DiscoveryBatch {
+            cards,
+            active: crate::models::ModelCapabilities {
+                context_window: Some(64_000),
+                ..Default::default()
+            },
+        });
+        let req = RequestBuilder::adopt(
+            ConversationRequest::new(
+                initial.provider_scope.clone(),
+                vec![ConversationItem::user("hi")],
+                vec![],
+            ),
+            None,
+        )
+        .unwrap()
+        .freeze();
+        let est = crate::estimate_request_token_budget(&req);
+        // Startup background discovery uses endpoint_generation=1 for dynamic header fingerprint.
+        commands
+            .send(SamplerCommand::Submit {
+                request_id: "r1".into(),
+                request: req.clone(),
+                token_estimate: est,
+                permit: Some(permit.snapshot.clone()),
+                attempt: None,
+            })
+            .unwrap();
+        let mut invalid = EndpointUpdate::from_config(&initial);
+        invalid.base_url = "invalid URL".into();
+        commands
+            .send(SamplerCommand::UpdateEndpoint {
+                update: invalid,
+                scope: None,
+                route_name: None,
+                endpoint: Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&initial)))),
+                ack: cancel_ack_tx,
+            })
+            .unwrap();
+        let _ = cancel_ack_rx.await;
+        // Wait for r1's GuardedReady to run and set active_source via endpoint_generation=1.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let source_after_guarded = loop {
+            let expected_id = super::lock_runtime(&runtime)
+                .sources
+                .intern("dyn-provider", expected_fp);
+            let active = super::lock_runtime(&runtime).active_source;
+            if let Some(active) = active {
+                if Some(active) == expected_id {
+                    break active;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "GuardedReady did not use endpoint_generation=1 for dynamic header fingerprint"
+            );
+            tokio::task::yield_now().await;
+        };
+        // Confirm DiscoveryFinished with endpoint_generation=1 hits the exact same SourceId.
+        commands
+            .send(SamplerCommand::DiscoveryFinished {
+                key: super::ProbeKey {
+                    source: source_after_guarded,
+                    generation: 1,
+                    model: initial.model.clone(),
+                    auth: Some(1),
+                },
+                backend: initial.api_backend,
+                provider_id: initial.provider_scope.provider_id.clone(),
+                discovered: discovered_cfg,
+                batch: Some((batch, tokio::time::Instant::now())),
+                discovered_windows: (Some(64_000), None),
+                permit: Some(permit),
+            })
+            .unwrap();
+        let (ack, rx_ack) = oneshot::channel();
+        let mut invalid = EndpointUpdate::from_config(&initial);
+        invalid.base_url = "invalid URL".into();
+        commands
+            .send(SamplerCommand::UpdateEndpoint {
+                update: invalid,
+                scope: None,
+                route_name: None,
+                endpoint: Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&initial)))),
+                ack,
+            })
+            .unwrap();
+        let _ = rx_ack.await;
+        assert_eq!(
+            super::lock_runtime(&runtime).active_source,
+            Some(source_after_guarded)
+        );
+        assert_eq!(
+            super::lock_runtime(&runtime)
+                .active_windows(tokio::time::Instant::now())
+                .known(),
+            Some(64_000)
+        );
+        let _ = commands.send(SamplerCommand::Stop);
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+    }
+
+    #[tokio::test]
+    async fn guarded_ready_uses_fetch_timestamp_without_extending_ttl() {
+        use crate::access::{
+            GuardedAccess, SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner,
+            SamplingPermit,
+        };
+        use crate::delivery::SamplingSink;
+        use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
+        use protocol::{ConversationItem, ConversationRequest, ProviderScope, RequestBuilder};
+        use std::sync::Mutex;
+        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+        struct StaticSource {
+            authority: SamplingAuthority,
+            cfg: SamplerConfig,
+            allow: std::sync::atomic::AtomicBool,
+        }
+        impl SamplingAccess for StaticSource {
+            fn owner(&self) -> SamplingOwner {
+                self.authority.owner()
+            }
+            fn begin_turn(&self, _: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+                if !self.allow.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(SamplingAccessError::AuthRequired);
+                }
+                self.authority.issue(1, self.cfg.clone())
+            }
+            fn is_current(&self, _: &SamplingPermit) -> bool {
+                self.allow.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        let mut initial = scoped("http://127.0.0.1:9", 0, crate::DEFAULT_CONTEXT_WINDOW);
+        initial.model_discovery = false;
+        initial.provider_scope.provider_id = "ttl-provider".into();
+        let source = Arc::new(StaticSource {
+            authority: SamplingAuthority::new(),
+            cfg: initial.clone(),
+            allow: std::sync::atomic::AtomicBool::new(false),
+        });
+        let access = Arc::new(GuardedAccess::new(
+            source.clone(),
+            initial.provider_scope.clone(),
+        ));
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
+        let (windows, rx_windows) = watch::channel(super::ModelWindows::new(
+            None,
+            initial.max_completion_tokens,
+        ));
+        let (events, _) = broadcast::channel(8);
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mut task = tokio::spawn(super::run(
+            rx,
+            commands.clone(),
+            SamplingSink::new(events),
+            runtime.clone(),
+            windows,
+            crate::client::sampling_client(),
+            initial.clone(),
+            Some("ttl-provider".into()),
+            Some(access.clone()),
+        ));
+        let barrier = |commands: &mpsc::UnboundedSender<SamplerCommand>| {
+            let (ack, rx_ack) = oneshot::channel();
+            let mut invalid = EndpointUpdate::from_config(&initial);
+            invalid.base_url = "invalid URL".into();
+            commands
+                .send(SamplerCommand::UpdateEndpoint {
+                    update: invalid,
+                    scope: None,
+                    route_name: None,
+                    endpoint: Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&initial)))),
+                    ack,
+                })
+                .unwrap();
+            rx_ack
+        };
+        let _ = barrier(&commands).await;
+        let active_src = super::lock_runtime(&runtime).active_source.unwrap();
+        source
+            .allow
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let permit = access.begin(&initial.provider_scope).unwrap();
+        let fetched_at = tokio::time::Instant::now();
+        let mut cards = std::collections::BTreeMap::new();
+        cards.insert(
+            initial.model.clone(),
+            crate::WindowCard {
+                catalog: Some(64_000),
+                ..Default::default()
+            },
+        );
+        let batch = Arc::new(crate::models::DiscoveryBatch {
+            cards,
+            active: crate::models::ModelCapabilities {
+                context_window: Some(64_000),
+                ..Default::default()
+            },
+        });
+        // First delivery at fetched_at establishes expiry at fetched_at + TTL.
+        commands
+            .send(SamplerCommand::DiscoveryFinished {
+                key: super::ProbeKey {
+                    source: active_src,
+                    generation: 0,
+                    model: initial.model.clone(),
+                    auth: None,
+                },
+                backend: initial.api_backend,
+                provider_id: initial.provider_scope.provider_id.clone(),
+                discovered: initial.clone(),
+                batch: Some((batch.clone(), fetched_at)),
+                discovered_windows: (Some(64_000), None),
+                permit: Some(permit.clone_for_revalidation()),
+            })
+            .unwrap();
+        let _ = barrier(&commands).await;
+        assert_eq!(rx_windows.borrow().known(), Some(64_000));
+        let expected_expiry = fetched_at + crate::windows::TTL;
+        assert_eq!(
+            super::lock_runtime(&runtime).active_catalog_expires_at,
+            Some(expected_expiry)
+        );
+
+        // Ensure current clock strictly exceeds fetched_at before delivering again via GuardedReady.
+        while tokio::time::Instant::now() <= fetched_at {
+            tokio::task::yield_now().await;
+        }
+        let current_src = super::lock_runtime(&runtime).active_source.unwrap();
+        let req = RequestBuilder::adopt(
+            ConversationRequest::new(
+                initial.provider_scope.clone(),
+                vec![ConversationItem::user("hi")],
+                vec![],
+            ),
+            None,
+        )
+        .unwrap()
+        .freeze();
+        let est = crate::estimate_request_token_budget(&req);
+        commands
+            .send(SamplerCommand::GuardedReady {
+                cache_limit: Default::default(),
+                attempt: super::AttemptWindow {
+                    generation: 0,
+                    scope: initial.provider_scope.clone(),
+                    value: None,
+                    max_output: initial.max_completion_tokens,
+                    auth: Some(permit.auth_generation()),
+                    source: current_src,
+                },
+                request_id: "g2".into(),
+                request: req,
+                token_estimate: est,
+                config: initial.clone(),
+                batch: Some((batch, fetched_at)),
+                discovered_windows: (Some(64_000), None),
+                permit: permit.snapshot.clone(),
+                endpoint_generation: 0,
+            })
+            .unwrap();
+        let _ = barrier(&commands).await;
+        {
+            let rt = super::lock_runtime(&runtime);
+            assert_eq!(rt.active_source, Some(current_src));
+            assert_eq!(rt.active_catalog_expires_at, Some(expected_expiry));
+            assert_eq!(
+                rt.active_windows(expected_expiry - Duration::from_nanos(1))
+                    .known(),
+                Some(64_000)
+            );
+            assert_eq!(rt.active_windows(expected_expiry).known(), None);
+        }
+
+        let _ = commands.send(SamplerCommand::Stop);
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+    }
+
+    #[tokio::test]
+    async fn guarded_discovery_reschedules_ttl_when_source_or_override_changes_without_active_card()
+    {
+        use crate::access::{
+            GuardedAccess, SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner,
+            SamplingPermit,
+        };
+        use crate::delivery::SamplingSink;
+        use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
+        use protocol::ProviderScope;
+        use std::sync::Mutex;
+        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+        struct GatedSource {
+            authority: SamplingAuthority,
+            cfg: SamplerConfig,
+            allow: std::sync::atomic::AtomicBool,
+        }
+        impl SamplingAccess for GatedSource {
+            fn owner(&self) -> SamplingOwner {
+                self.authority.owner()
+            }
+            fn begin_turn(&self, _: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+                if !self.allow.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(SamplingAccessError::AuthRequired);
+                }
+                self.authority.issue(1, self.cfg.clone())
+            }
+            fn is_current(&self, _: &SamplingPermit) -> bool {
+                self.allow.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        // Initial cached config has context_window_overridden=true (no TTL timer scheduled).
+        let mut cached = scoped("http://127.0.0.1:9", 0, 128_000);
+        cached.model_discovery = false;
+        cached.context_window_overridden = true;
+        cached.provider_scope.provider_id = "resched-provider".into();
+
+        // Real permit config flips context_window_overridden=false.
+        let mut actual = cached.clone();
+        actual.context_window = crate::DEFAULT_CONTEXT_WINDOW;
+        actual.context_window_overridden = false;
+
+        let source = Arc::new(GatedSource {
+            authority: SamplingAuthority::new(),
+            cfg: actual.clone(),
+            allow: std::sync::atomic::AtomicBool::new(false),
+        });
+        let access = Arc::new(GuardedAccess::new(
+            source.clone(),
+            cached.provider_scope.clone(),
+        ));
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
+        let now = tokio::time::Instant::now();
+        let t0 = now
+            .checked_sub(crate::windows::TTL - Duration::from_millis(80))
+            .expect("monotonic clock supports TTL-80ms backdate");
+        // Pre-populate target_source (auth_generation=1) in WindowBook with a cached card expiring in ~80ms.
+        let target_fp = super::source_fingerprint(&super::SourceKeyInput::from_config(
+            "resched-provider",
+            &actual,
+            super::AuthOrigin::Guarded {
+                owner_id: access.owner_id(),
+                generation: 1,
+                api_key: actual.api_key.as_deref(),
+            },
+        ));
+        let target_src = {
+            let mut rt = super::lock_runtime(&runtime);
+            let id = rt.sources.intern("resched-provider", target_fp).unwrap();
+            rt.book.merge_at(
+                id,
+                &actual.model,
+                crate::WindowCard {
+                    catalog: Some(64_000),
+                    ..Default::default()
+                },
+                t0,
+            );
+            id
+        };
+        let (windows, mut rx_windows) =
+            watch::channel(super::ModelWindows::new(None, cached.max_completion_tokens));
+        let (events, _) = broadcast::channel(8);
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mut task = tokio::spawn(super::run(
+            rx,
+            commands.clone(),
+            SamplingSink::new(events),
+            runtime.clone(),
+            windows,
+            crate::client::sampling_client(),
+            cached.clone(),
+            Some("resched-provider".into()),
+            Some(access.clone()),
+        ));
+        let barrier = |commands: &mpsc::UnboundedSender<SamplerCommand>| {
+            let (ack, rx_ack) = oneshot::channel();
+            let mut invalid = EndpointUpdate::from_config(&cached);
+            invalid.base_url = "invalid URL".into();
+            commands
+                .send(SamplerCommand::UpdateEndpoint {
+                    update: invalid,
+                    scope: None,
+                    route_name: None,
+                    endpoint: Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&cached)))),
+                    ack,
+                })
+                .unwrap();
+            rx_ack
+        };
+        let _ = barrier(&commands).await;
+        let initial_src = super::lock_runtime(&runtime).active_source.unwrap();
+        assert_ne!(initial_src, target_src);
+        assert_eq!(rx_windows.borrow().known(), Some(128_000));
+        source
+            .allow
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let permit = access.begin(&cached.provider_scope).unwrap();
+
+        // DiscoveryFinished carries batch=None, but switches source and clears context_window_overridden.
+        commands
+            .send(SamplerCommand::DiscoveryFinished {
+                key: super::ProbeKey {
+                    source: initial_src,
+                    generation: 0,
+                    model: cached.model.clone(),
+                    auth: None,
+                },
+                backend: actual.api_backend,
+                provider_id: actual.provider_scope.provider_id.clone(),
+                discovered: actual,
+                batch: None,
+                discovered_windows: (None, None),
+                permit: Some(permit),
+            })
+            .unwrap();
+        let _ = barrier(&commands).await;
+        assert_eq!(rx_windows.borrow().known(), Some(64_000));
+        assert_eq!(
+            super::lock_runtime(&runtime).active_catalog_expires_at,
+            Some(t0 + crate::windows::TTL)
+        );
+
+        // Rescheduled TTL timer must fire on its own and clear windows watch without any GET.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            rx_windows.wait_for(|w| w.known().is_none()),
+        )
+        .await
+        .expect("rescheduled TTL timer did not expire windows watch")
+        .unwrap();
+
+        let _ = commands.send(SamplerCommand::Stop);
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+    }
+
+    #[test]
+    fn apply_runtime_after_discovery_does_not_leak_unloaded_runtime_fallback() {
+        use crate::handle::SamplerRuntimeConfig;
+        use std::sync::Mutex;
+        use tokio::sync::watch;
+
+        let mut cfg = scoped(
+            "https://example.invalid/v1",
+            0,
+            crate::DEFAULT_CONTEXT_WINDOW,
+        );
+        let source = super::SourceId(1);
+        let now = tokio::time::Instant::now();
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
+        let (windows_tx, windows_rx) =
+            watch::channel(super::ModelWindows::new(None, cfg.max_completion_tokens));
+
+        super::lock_runtime(&runtime).book.merge_at(
+            source,
+            &cfg.model,
+            crate::WindowCard {
+                catalog: None,
+                runtime: Some(16_384),
+                lazy: true,
+                unloaded: true,
+            },
+            now,
+        );
+
+        let deadline = super::apply_runtime_after_discovery(
+            &runtime,
+            &windows_tx,
+            source,
+            &mut cfg,
+            (Some(16_384), None),
+            now,
+        );
+        assert_eq!(deadline, None);
+        assert_eq!(windows_rx.borrow().known(), None);
+        assert_eq!(
+            super::lock_runtime(&runtime).discovered_context_window,
+            None
+        );
     }
 
     #[tokio::test]
@@ -2377,7 +4960,10 @@ mod tests {
             .expect("cancel must not wait for image prepare")
             .expect("task");
         assert!(started_at.elapsed() < Duration::from_millis(500));
-        assert!(matches!(outcome, Err(AttemptOutcome::Cancelled)));
+        assert!(matches!(
+            outcome,
+            Err(outcome) if matches!(*outcome, AttemptOutcome::Cancelled)
+        ));
         drop(release);
         done_rx
             .recv_timeout(Duration::from_secs(2))
@@ -3098,6 +5684,203 @@ mod tests {
             fifo.insert(format!("other-{i}"));
         }
         assert!(fifo.order.len() <= 4);
+    }
+
+    #[test]
+    fn recheck_eligibility_distinguishes_skip_from_ineligible_and_preserves_quota() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use protocol::ProviderScope;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        use super::{
+            can_recheck_discovery, lock_runtime, maybe_try_recheck, GuardedAccess,
+            RecheckEligibility, SamplerConfig, SamplerRuntimeConfig,
+        };
+        use crate::access::{
+            DirectorySeed, SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner,
+            SamplingPermit,
+        };
+
+        struct StubAccess {
+            authority: SamplingAuthority,
+            current: Mutex<bool>,
+            seed: Mutex<Option<DirectorySeed>>,
+            cfg: Mutex<SamplerConfig>,
+        }
+        impl SamplingAccess for StubAccess {
+            fn owner(&self) -> SamplingOwner {
+                self.authority.owner()
+            }
+            fn begin_turn(
+                &self,
+                _scope: &ProviderScope,
+            ) -> Result<SamplingPermit, SamplingAccessError> {
+                if !*self.current.lock().unwrap() {
+                    return Err(SamplingAccessError::AuthRequired);
+                }
+                self.authority.issue(2, self.cfg.lock().unwrap().clone())
+            }
+            fn is_current(&self, _permit: &SamplingPermit) -> bool {
+                *self.current.lock().unwrap()
+            }
+            fn directory_seed(&self, _scope: &ProviderScope) -> Option<DirectorySeed> {
+                self.seed.lock().unwrap().clone()
+            }
+        }
+
+        let mut cfg = scoped("http://127.0.0.1:9", 0, 8_192);
+        cfg.model_discovery = true;
+        cfg.context_window_overridden = false;
+
+        // Native cases.
+        assert_eq!(
+            can_recheck_discovery(&cfg, None, None),
+            RecheckEligibility::Eligible
+        );
+        let mut no_discovery = cfg.clone();
+        no_discovery.model_discovery = false;
+        assert_eq!(
+            can_recheck_discovery(&no_discovery, None, None),
+            RecheckEligibility::IneligibleConsumeFirst
+        );
+        let mut explicit = cfg.clone();
+        explicit.context_window_overridden = true;
+        assert_eq!(
+            can_recheck_discovery(&explicit, None, None),
+            RecheckEligibility::IneligibleConsumeFirst
+        );
+
+        // Guarded cases: stale seed, revoked auth, stopped handle, and missing permit skip without consuming.
+        let stub = Arc::new(StubAccess {
+            authority: SamplingAuthority::new(),
+            current: Mutex::new(true),
+            seed: Mutex::new(Some(DirectorySeed {
+                auth_generation: 1,
+                observed_at: tokio::time::Instant::now(),
+                cards: Default::default(),
+                refresh_allowed: false,
+            })),
+            cfg: Mutex::new(cfg.clone()),
+        });
+        let access = Arc::new(GuardedAccess::new(stub.clone(), cfg.provider_scope.clone()));
+        let permit = access.begin(&cfg.provider_scope).unwrap();
+
+        assert_eq!(
+            can_recheck_discovery(&cfg, Some(&access), None),
+            RecheckEligibility::SkipWithoutConsume
+        );
+        assert_eq!(
+            can_recheck_discovery(&cfg, Some(&access), Some(&permit)),
+            RecheckEligibility::SkipWithoutConsume
+        );
+
+        // Same seed generation with refresh_allowed == false consumes first; true is eligible.
+        *stub.seed.lock().unwrap() = Some(DirectorySeed {
+            auth_generation: 2,
+            observed_at: tokio::time::Instant::now(),
+            cards: Default::default(),
+            refresh_allowed: false,
+        });
+        assert_eq!(
+            can_recheck_discovery(&cfg, Some(&access), Some(&permit)),
+            RecheckEligibility::IneligibleConsumeFirst
+        );
+        *stub.seed.lock().unwrap() = Some(DirectorySeed {
+            auth_generation: 2,
+            observed_at: tokio::time::Instant::now(),
+            cards: Default::default(),
+            refresh_allowed: true,
+        });
+        assert_eq!(
+            can_recheck_discovery(&cfg, Some(&access), Some(&permit)),
+            RecheckEligibility::Eligible
+        );
+
+        // Verify maybe_try_recheck preserves first_consumed on SkipWithoutConsume (stale seed gen),
+        // and sets first_consumed on IneligibleConsumeFirst (refresh_allowed == false).
+        let runtime = Mutex::new(SamplerRuntimeConfig::default());
+        let mut queues = HashMap::new();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let client = crate::client::sampling_client();
+        let stop = CancellationToken::new();
+        let mut tasks = Vec::new();
+        let route = &cfg.provider_scope.provider_id;
+        let fp = permit.snapshot.source_fingerprint(route, cfg.generation);
+        let src = lock_runtime(&runtime).sources.intern(route, fp).unwrap();
+
+        // 1. Stale seed generation => SkipWithoutConsume, quota untouched.
+        *stub.seed.lock().unwrap() = Some(DirectorySeed {
+            auth_generation: 1,
+            observed_at: tokio::time::Instant::now(),
+            cards: Default::default(),
+            refresh_allowed: false,
+        });
+        maybe_try_recheck(
+            true,
+            &mut queues,
+            &runtime,
+            src,
+            None,
+            &cfg,
+            Some(2),
+            Some(2),
+            &client,
+            &cmd_tx,
+            Some(&access),
+            &stop,
+            &mut tasks,
+        );
+        assert_eq!(
+            lock_runtime(&runtime).book.recheck_state(src, &cfg.model),
+            (false, false)
+        );
+
+        // 2. Revoked auth => SkipWithoutConsume, quota untouched.
+        *stub.current.lock().unwrap() = false;
+        assert_eq!(
+            can_recheck_discovery(&cfg, Some(&access), Some(&permit)),
+            RecheckEligibility::SkipWithoutConsume
+        );
+        *stub.current.lock().unwrap() = true;
+
+        // 3. Stopped handle => SkipWithoutConsume, quota untouched.
+        access.stop.cancel();
+        assert_eq!(
+            can_recheck_discovery(&cfg, Some(&access), Some(&permit)),
+            RecheckEligibility::SkipWithoutConsume
+        );
+
+        // 4. Fresh handle + valid auth + matching seed with refresh_allowed == false => consumes first_consumed only.
+        let access2 = Arc::new(GuardedAccess::new(stub.clone(), cfg.provider_scope.clone()));
+        *stub.seed.lock().unwrap() = Some(DirectorySeed {
+            auth_generation: 2,
+            observed_at: tokio::time::Instant::now(),
+            cards: Default::default(),
+            refresh_allowed: false,
+        });
+        maybe_try_recheck(
+            true,
+            &mut queues,
+            &runtime,
+            src,
+            None,
+            &cfg,
+            Some(2),
+            Some(2),
+            &client,
+            &cmd_tx,
+            Some(&access2),
+            &stop,
+            &mut tasks,
+        );
+        assert_eq!(
+            lock_runtime(&runtime).book.recheck_state(src, &cfg.model),
+            (true, false)
+        );
+        assert!(tasks.is_empty());
     }
 }
 

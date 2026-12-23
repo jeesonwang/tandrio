@@ -223,7 +223,7 @@ fn shared_startup_helpers_order_candidates_and_include_overflow_in_initial_paths
     let repo = Path::new("/repo");
     let cwd = repo.join("pkg");
     let user = Path::new("/user");
-    assert_eq!(ancestor_dirs(&cwd, repo, 1), [cwd.clone()]);
+    assert_eq!(ancestor_dirs(&cwd, repo, 1), std::slice::from_ref(&cwd));
     assert!(ancestor_dirs(&cwd, repo, 0).is_empty());
     assert!(ancestor_dirs(&cwd, user, usize::MAX).is_empty());
     let mut dirs = ancestor_dirs(&cwd, repo, usize::MAX);

@@ -2231,12 +2231,8 @@ fn content_lines_with_flags(
                     break;
                 }
             }
-            Some((line_no, '-', _)) => {
-                if trailing_end_line.is_some_and(|end| line_no <= end) {
-                    kept.push(trim_line(raw_line));
-                } else {
-                    trailing_end_line = None;
-                }
+            Some((line_no, '-', _)) if trailing_end_line.is_some_and(|end| line_no <= end) => {
+                kept.push(trim_line(raw_line));
             }
             _ => {
                 trailing_end_line = None;

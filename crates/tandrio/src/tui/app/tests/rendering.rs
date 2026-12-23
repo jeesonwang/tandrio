@@ -855,7 +855,7 @@ fn diff_change_rows_paint_semantic_backgrounds() {
 fn compacting_status_keeps_context_and_stop_hint() {
     let mut v = TuiView::headless_for_test(80, 12);
     v.set_header(Some("tandrio-mvp"), Path::new("/tmp"));
-    v.set_context_window(256_000);
+    v.set_context_window(Some(256_000));
     v.apply_event(&shell::CacheUsageSnapshot::default().event(12_000));
     v.begin_turn();
     v.apply_event(&SessionEvent::OperationStarted {

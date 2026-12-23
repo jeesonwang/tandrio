@@ -395,6 +395,7 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         effort_auto: true,
         mode: PermissionMode::Auto,
         context_window: 32000,
+        context_window_known: true,
         max_output: 4000,
         compact_threshold: 85,
         unavailable_providers: std::collections::BTreeSet::new(),

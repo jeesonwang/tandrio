@@ -551,6 +551,15 @@ fn redact_route(mut route: RouteSnapshot) -> RouteSnapshot {
     route
 }
 
+fn dynamic_window(discovered: Option<u64>) -> (u64, bool) {
+    (
+        discovered
+            .filter(|&n| n > 0)
+            .unwrap_or(sampler::DEFAULT_CONTEXT_WINDOW),
+        false,
+    )
+}
+
 fn restrict_models(
     routes: Vec<RouteSnapshot>,
     context: &FactoryContext,
@@ -587,6 +596,15 @@ fn restrict_models(
                         .find(|p| p.route_name == name)
                         .map(|p| p.prompt_cache_overrides.clone())
                         .unwrap_or_default();
+                    let (context_window, context_window_overridden) = dynamic_window(
+                        context
+                            .providers
+                            .catalog_window(&name, model, context.auth_generation),
+                    );
+                    route.endpoint.context_window = context_window;
+                    route.endpoint.context_window_overridden = context_window_overridden;
+                    route.endpoint.max_completion_tokens = sampler::DEFAULT_MAX_COMPLETION_TOKENS;
+                    route.endpoint.max_completion_tokens_overridden = false;
                     route.model_id = model.clone();
                     route.endpoint.model = model.clone();
                     selected.push(route);
@@ -2945,6 +2963,7 @@ headers = {{ "X-Local-Prov" = "{LOCAL_PROV_ENV}", "X-Shared" = "from-provider" }
 
 [[providers.models]]
 id = "m1"
+context_window = 128000
 headers = {{ "x-shared" = "from-model", "X-Local-Model" = "LOCAL_MODEL_CANARY" }}
 "#
         );
@@ -3068,6 +3087,39 @@ headers = {{ "x-shared" = "from-model", "X-Local-Model" = "LOCAL_MODEL_CANARY" }
             sampler::HeaderValues::Literal
         );
 
+        let mut ctx = overlay_ctx.clone();
+        ctx.providers.models.insert("main".into(), vec!["B".into()]);
+        let empty = factory.projected_routes(&ctx);
+        let b = empty.iter().find(|r| r.model_id == "B").unwrap();
+        assert_eq!(
+            (
+                b.endpoint.context_window,
+                b.endpoint.context_window_overridden
+            ),
+            (sampler::DEFAULT_CONTEXT_WINDOW, false)
+        );
+        ctx.providers
+            .windows
+            .entry("main".into())
+            .or_default()
+            .insert(
+                "B".into(),
+                sampler::WindowCard {
+                    catalog: Some(32000),
+                    ..Default::default()
+                },
+            );
+        ctx.providers.observed.insert(
+            "main".into(),
+            (ctx.auth_generation, tokio::time::Instant::now()),
+        );
+        let routes = factory.projected_routes(&ctx);
+        let b = routes.iter().find(|r| r.model_id == "B").unwrap();
+        assert!(!b.endpoint.context_window_overridden);
+        assert_eq!(b.endpoint.context_window, 32_000);
+        assert!(b.endpoint.api_key.is_none());
+        assert!(!b.endpoint.model_discovery);
+
         // Direct apply_overlay on a Config route carrying model headers must reset both headers and mode.
         let mut route_with_model_headers = local_routes[0].clone();
         route_with_model_headers.endpoint.headers = local_sampler.headers.clone();
@@ -3164,6 +3216,14 @@ headers = {{ "x-shared" = "from-model", "X-Local-Model" = "LOCAL_MODEL_CANARY" }
             !count_file.exists(),
             "literal ACP overlay must never execute header commands"
         );
+    }
+
+    #[test]
+    fn dynamic_window_never_inherits_template() {
+        let reset = dynamic_window(None);
+        assert_eq!(reset, (sampler::DEFAULT_CONTEXT_WINDOW, false));
+        assert_eq!(dynamic_window(Some(32000)), (32000, false));
+        assert_eq!(dynamic_window(Some(0)), reset);
     }
 }
 

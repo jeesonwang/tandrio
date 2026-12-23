@@ -5,7 +5,7 @@ use skills::{
 use std::{
     future::Future,
     os::unix::fs::symlink,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll, Waker},
 };
@@ -138,7 +138,7 @@ impl DiscoverySource for CancelledSource {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SkillSourceError>> + Send>> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
-            if path == PathBuf::from("/remote/project/.tandrio/skills/SKILL.md") {
+            if path == Path::new("/remote/project/.tandrio/skills/SKILL.md") {
                 Ok(b"---\nname: first\ndescription: First skill\n---\nContent.\n".to_vec())
             } else {
                 Err(SkillSourceError::cancelled())

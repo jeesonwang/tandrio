@@ -125,7 +125,7 @@ mod tests {
             let inherited = wiring.clone();
             assert_eq!(
                 guard.pending_roots(&workspace, &config).await.unwrap(),
-                [root.clone()]
+                std::slice::from_ref(&root)
             );
             write_workspace_choice(&config, &root, true).unwrap();
             let granted = std::fs::read_to_string(&config).unwrap();
@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(guard.resolve(&workspace).await, WorkspaceTrust::Untrusted);
         assert_eq!(
             guard.pending_roots(&workspace, &config).await.unwrap(),
-            [other.clone()]
+            std::slice::from_ref(&other)
         );
         guard
             .record(&workspace, &config, &other, None)
@@ -179,7 +179,7 @@ mod tests {
         let (restarted, _) = install(&config);
         assert_eq!(
             restarted.pending_roots(&workspace, &config).await.unwrap(),
-            [other.clone()]
+            std::slice::from_ref(&other)
         );
         restarted
             .record(&workspace, &config, &other, Some(true))

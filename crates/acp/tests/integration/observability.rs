@@ -232,11 +232,13 @@ async fn v2_manual_and_replay() {
     assert!(usage.get("cost").is_none(), "{usage}");
     let cell = rig.gateway().lifecycle().session(&id).expect("session");
     let items = cell.handle().items().await.expect("items");
-    let root_context_tokens = chat::estimate_items_tokens(&items);
-    assert_eq!(
-        usage["used"], root_context_tokens,
-        "{usage} items={items:?}"
-    );
+    // With no provider baseline, the post-compaction estimate includes tool
+    // definitions in the projected request as well as retained items.
+    let report = cell.handle().context_snapshot().await.expect("context");
+    assert!(!report.provider);
+    let projected = report.estimate.expect("post-compaction estimate");
+    assert!(projected > chat::estimate_items_tokens(&items));
+    assert_eq!(usage["used"], projected, "{usage}");
     assert!(usage["size"].as_u64().unwrap_or(0) > 0, "{usage}");
     let again = prompt_turn(&mut rig, &id, "continue").await;
     assert!(again.get("result").is_some(), "{again}");

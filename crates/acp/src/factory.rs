@@ -84,6 +84,39 @@ pub struct ProviderOverlaySnapshot {
     /// Real model ids discovered for an overlay. Empty means the placeholder
     /// catalog row is still used.
     pub models: BTreeMap<String, Vec<String>>,
+    /// Per-model window metadata captured from an overlay's standard `/models` discovery.
+    pub windows: BTreeMap<String, BTreeMap<String, sampler::WindowCard>>,
+    /// `(auth_generation, observed_at)` for each provider's `windows` entry.
+    pub observed: BTreeMap<String, (u64, tokio::time::Instant)>,
+}
+
+impl ProviderOverlaySnapshot {
+    /// Return a non-expired, same-generation window for an authorized overlay model.
+    pub fn catalog_window(&self, provider: &str, model: &str, auth_generation: u64) -> Option<u64> {
+        if self.disabled.contains(provider) || !self.overrides.contains_key(provider) {
+            return None;
+        }
+        let &(observed_gen, observed_at) = self.observed.get(provider)?;
+        if observed_gen != auth_generation
+            || tokio::time::Instant::now().saturating_duration_since(observed_at)
+                >= std::time::Duration::from_secs(300)
+        {
+            return None;
+        }
+        if !self
+            .models
+            .get(provider)
+            .is_some_and(|models| models.iter().any(|id| id == model))
+        {
+            return None;
+        }
+        let card = self.windows.get(provider)?.get(model)?;
+        (!card.unloaded)
+            .then_some(card.runtime)
+            .flatten()
+            .or(card.catalog)
+            .filter(|&n| n > 0)
+    }
 }
 
 /// Mutable directory policy belonging to one ACP connection. Credential authority
@@ -111,6 +144,8 @@ impl CatalogAccess {
         let mut state = self.providers.write().expect("connection catalog");
         if disabled {
             state.disabled.insert(provider.into());
+            state.windows.remove(provider);
+            state.observed.remove(provider);
         } else {
             state.disabled.remove(provider);
         }
@@ -408,8 +443,21 @@ impl SessionFactory for ShellSessionFactory {
             scope.header_values = endpoint.header_values;
             scope.command_cwd = endpoint.command_cwd.clone();
             scope.query_params = endpoint.query_params.clone();
-            scope.context_window = endpoint.context_window;
-            scope.context_window_overridden = endpoint.context_window_overridden;
+            if endpoint.context_window_overridden {
+                scope.context_window = endpoint.context_window;
+                scope.context_window_overridden = true;
+            } else {
+                scope.context_window = start
+                    .context
+                    .providers
+                    .catalog_window(
+                        &route.route_name,
+                        &route.model_id,
+                        start.context.auth_generation,
+                    )
+                    .unwrap_or(endpoint.context_window);
+                scope.context_window_overridden = false;
+            }
             scope.max_completion_tokens = endpoint.max_completion_tokens;
             scope.max_completion_tokens_overridden = endpoint.max_completion_tokens_overridden;
             scope.model_discovery = endpoint.model_discovery;
@@ -566,7 +614,16 @@ impl SessionFactory for ShellSessionFactory {
             }
             if let Some(models) = context.providers.models.get(name) {
                 for model in models {
-                    routes.push(route_snapshot_for(name, overlay, model)?);
+                    let mut route = route_snapshot_for(name, overlay, model)?;
+                    if let Some(window) =
+                        context
+                            .providers
+                            .catalog_window(name, model, context.auth_generation)
+                    {
+                        route.endpoint.context_window = window;
+                        route.endpoint.context_window_overridden = false;
+                    }
+                    routes.push(route);
                 }
             } else {
                 routes.push(route_snapshot(name, overlay)?);

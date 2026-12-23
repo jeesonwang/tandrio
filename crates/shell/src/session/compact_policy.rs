@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const SUPPRESS_NONE: u8 = 0;
@@ -13,15 +12,23 @@ pub enum CompactTrigger {
     Hard,
 }
 
+struct CompactSuppressState {
+    mode: u8,
+    sticky_window: Option<u64>,
+}
+
 pub struct CompactPolicy {
-    suppressed: AtomicU8,
+    state: Mutex<CompactSuppressState>,
     active_request_id: Arc<Mutex<Option<String>>>,
 }
 
 impl CompactPolicy {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            suppressed: AtomicU8::new(SUPPRESS_NONE),
+            state: Mutex::new(CompactSuppressState {
+                mode: SUPPRESS_NONE,
+                sticky_window: None,
+            }),
             active_request_id: Arc::new(Mutex::new(None)),
         })
     }
@@ -32,33 +39,71 @@ impl CompactPolicy {
 
     /// Clear TURN suppress for a new user prompt; Sticky is unchanged.
     pub fn begin_prompt(&self) {
-        let _ = self.suppressed.compare_exchange(
-            SUPPRESS_TURN,
-            SUPPRESS_NONE,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.mode == SUPPRESS_TURN {
+            state.mode = SUPPRESS_NONE;
+        }
     }
 
     pub fn load(&self) -> u8 {
-        self.suppressed.load(Ordering::Relaxed)
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).mode
+    }
+
+    pub(crate) fn load_for(&self, current_window: Option<u64>) -> u8 {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        invalidate_stale_sticky(&mut state, current_window);
+        state.mode
+    }
+
+    pub(crate) fn sync_window(&self, current_window: Option<u64>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        invalidate_stale_sticky(&mut state, current_window);
     }
 
     pub fn suppress_turn(&self) {
-        let _ = self.suppressed.compare_exchange(
-            SUPPRESS_NONE,
-            SUPPRESS_TURN,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.mode == SUPPRESS_NONE {
+            state.mode = SUPPRESS_TURN;
+        }
     }
 
     pub fn suppress_sticky(&self) {
-        self.suppressed.store(SUPPRESS_STICKY, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.mode = SUPPRESS_STICKY;
+        state.sticky_window = None;
+    }
+
+    pub(crate) fn suppress_sticky_for(&self, window: Option<u64>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        invalidate_stale_sticky(&mut state, window);
+        match window {
+            Some(w) if w > 0 => {
+                state.mode = SUPPRESS_STICKY;
+                state.sticky_window = Some(w);
+            }
+            _ => {
+                if state.mode == SUPPRESS_NONE {
+                    state.mode = SUPPRESS_TURN;
+                }
+            }
+        }
     }
 
     pub fn clear_sticky(&self) {
-        self.suppressed.store(SUPPRESS_NONE, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.mode = SUPPRESS_NONE;
+        state.sticky_window = None;
+    }
+}
+
+fn invalidate_stale_sticky(state: &mut CompactSuppressState, current_window: Option<u64>) {
+    if state.mode == SUPPRESS_STICKY
+        && state
+            .sticky_window
+            .is_some_and(|w| Some(w) != current_window)
+    {
+        state.mode = SUPPRESS_NONE;
+        state.sticky_window = None;
     }
 }
 
@@ -164,6 +209,37 @@ mod tests {
 
         policy.clear_sticky();
         assert_eq!(policy.load(), SUPPRESS_NONE);
+    }
+
+    #[test]
+    fn sticky_is_gated_on_known_window_and_invalidates_on_expiry() {
+        let policy = CompactPolicy::new();
+
+        // Unknown window only suppresses the current turn.
+        policy.suppress_sticky_for(None);
+        assert_eq!(policy.load_for(None), SUPPRESS_TURN);
+        policy.begin_prompt();
+        assert_eq!(policy.load_for(None), SUPPRESS_NONE);
+
+        // Known window scopes sticky to that window.
+        policy.suppress_sticky_for(Some(3_600));
+        assert_eq!(policy.load_for(Some(3_600)), SUPPRESS_STICKY);
+        policy.begin_prompt();
+        assert_eq!(policy.load_for(Some(3_600)), SUPPRESS_STICKY);
+
+        // Changing or expiring the window invalidates sticky, even if the same value returns later.
+        policy.sync_window(None);
+        assert_eq!(policy.load_for(Some(3_600)), SUPPRESS_NONE);
+
+        policy.suppress_sticky_for(Some(3_600));
+        assert_eq!(policy.load_for(Some(7_200)), SUPPRESS_NONE);
+
+        // Unknown failure after an expired known sticky clears the stale sticky and only suppresses the turn.
+        policy.suppress_sticky_for(Some(3_600));
+        policy.suppress_sticky_for(None);
+        assert_eq!(policy.load_for(None), SUPPRESS_TURN);
+        policy.begin_prompt();
+        assert_eq!(policy.load_for(Some(3_600)), SUPPRESS_NONE);
     }
 
     #[test]

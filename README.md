@@ -129,7 +129,7 @@ Run `tandrio --help` for the full list.
 
 ## Configuration
 
-Priority: **CLI flags > `TANDRIO_*` env > `~/.tandrio/config.toml` > built-in defaults.** The API key is never a CLI flag; it comes from `TANDRIO_API_KEY` or `api_key` in the toml.
+Priority: **CLI flags > `TANDRIO_*` env > `~/.tandrio/config.toml` > model discovery > built-in defaults.** The API key is never a CLI flag; it comes from `TANDRIO_API_KEY` or `api_key` in the toml.
 
 Minimal `~/.tandrio/config.toml`:
 
@@ -145,13 +145,15 @@ model = "gpt-5"
 | `TANDRIO_API_KEY` | (required unless `auth = "none"`) |
 | `TANDRIO_BASE_URL` | `https://api.openai.com/v1` |
 | `TANDRIO_MODEL` | `gpt-5` |
-| `TANDRIO_CONTEXT_WINDOW` | `256000` |
+| `TANDRIO_CONTEXT_WINDOW` | `discovered or unknown` |
 | `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
 | `TANDRIO_HOME` | `~/.tandrio` (overrides the directory used for `config.toml`, `sessions/`, `skills/`, and `agents/`) |
 | `RUST_LOG` | (unset; standard `tracing` filter directive used with `--log-file`) |
 
 Named providers, model lists, permission rules, MCP servers, and skills paths are all documented in [docs/configuration.md](docs/configuration.md).
+
+In the TUI, `/model <id>` switches directly for the current session, reports `model: <label>` on success, and does not call the old model. Discovery can update later requests, while models discovered from the same directory do not add picker rows. `/context` shows estimated usage, remaining capacity, reserved output, and an independent prompt-cache hit rate. `/status` keeps configuration rows and the effective prompt-cache switch. When a window is unknown, requests are still sent and you can use `/compact` manually or recover after an explicit context overflow.
 
 > [!WARNING]
 > There is no OS sandbox. `bash` can read paths that the file tools deny (including `.env`) and write outside the workspace. Review commands before approving, and set `[workspace] bash_requires_sandbox = true` if you want bash denied when no sandbox exists. See [docs/configuration.md](docs/configuration.md).

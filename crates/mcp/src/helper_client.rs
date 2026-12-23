@@ -25,6 +25,9 @@ pub struct HelperClient {
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
+// TerminalHelper exposes BackendResult at this adapter boundary. The private
+// helper calls below keep their errors boxed until they cross that boundary.
+#[allow(clippy::result_large_err)]
 impl HelperClient {
     pub fn from_connected(client: Arc<McpClient>, namespace: impl Into<String>) -> Self {
         let heartbeat_on = Arc::new(AtomicBool::new(true));
@@ -102,7 +105,10 @@ impl HelperClient {
     }
 
     pub async fn start(&self, job: &HelperJobId) -> BackendResult<()> {
-        self.job_call(TOOL_START, job).await.map(|_| ())
+        self.job_call(TOOL_START, job)
+            .await
+            .map(|_| ())
+            .map_err(BackendError::from)
     }
 
     /// Start the job only after the caller confirms admission at queue commit.
@@ -160,11 +166,17 @@ impl HelperClient {
     }
 
     pub async fn kill(&self, job: &HelperJobId) -> BackendResult<()> {
-        self.job_call(TOOL_KILL, job).await.map(|_| ())
+        self.job_call(TOOL_KILL, job)
+            .await
+            .map(|_| ())
+            .map_err(BackendError::from)
     }
 
     pub async fn release(&self, job: &HelperJobId) -> BackendResult<()> {
-        self.job_call(TOOL_RELEASE, job).await.map(|_| ())
+        self.job_call(TOOL_RELEASE, job)
+            .await
+            .map(|_| ())
+            .map_err(BackendError::from)
     }
 
     pub async fn heartbeat(&self) -> BackendResult<HeartbeatReport> {
@@ -172,17 +184,17 @@ impl HelperClient {
         decode(&text).map_err(BackendError::from)
     }
 
-    async fn job_call(&self, tool: &str, job: &HelperJobId) -> BackendResult<String> {
+    async fn job_call(&self, tool: &str, job: &HelperJobId) -> Result<String, Box<BackendError>> {
         self.call(tool, job_args(job).map_err(|err| *err)?).await
     }
 
-    async fn call(&self, tool: &str, args: serde_json::Value) -> BackendResult<String> {
+    async fn call(&self, tool: &str, args: serde_json::Value) -> Result<String, Box<BackendError>> {
         let result = self
             .client
             .call(tool, args, CancellationToken::new())
             .await
-            .map_err(map_mcp)?;
-        helper_result_text(result).map_err(|err| *err)
+            .map_err(|err| Box::new(map_mcp(err)))?;
+        helper_result_text(result)
     }
 }
 
@@ -246,17 +258,9 @@ fn decode_output(
     };
     if (stdout.is_empty() && wire.stdout_cursor > cursor.stdout)
         || (stderr.is_empty() && wire.stderr_cursor > cursor.stderr)
-        || wire.stdout_cursor
-            != cursor
-                .stdout
-                .checked_add(stdout.len() as u64)
-                .unwrap_or(u64::MAX)
+        || wire.stdout_cursor != cursor.stdout.saturating_add(stdout.len() as u64)
             && !stdout.is_empty()
-        || wire.stderr_cursor
-            != cursor
-                .stderr
-                .checked_add(stderr.len() as u64)
-                .unwrap_or(u64::MAX)
+        || wire.stderr_cursor != cursor.stderr.saturating_add(stderr.len() as u64)
             && !stderr.is_empty()
     {
         return Err(BackendError::io("invalid helper output cursor").into());

@@ -4,7 +4,9 @@ mod prompt;
 mod roles;
 mod roles_md;
 
-pub use builder::{PromptBundle, PromptCompiler, PromptEnvironment, PromptToolSurface};
+pub use builder::{
+    PartKind, PromptBundle, PromptCompiler, PromptEnvironment, PromptSpan, PromptToolSurface,
+};
 pub use config::{
     InteractionMode, PromptAudience, PromptMode, PromptProfile, SystemPromptBase,
     DEFAULT_MVP_PROMPT_TOOLS,
@@ -12,9 +14,10 @@ pub use config::{
 pub use prompt::{
     render_environment_context, render_fork_boundary_message,
     render_fork_boundary_message_with_restrictions, render_skill_catalog, render_system_prompt,
-    render_system_prompt_with_capabilities_and_agents_and_git, BUILTIN_SYSTEM_PROMPT,
+    render_system_prompt_with_capabilities_and_agents_and_git,
+    render_system_prompt_with_capabilities_and_agents_and_git_with_ranges, BUILTIN_SYSTEM_PROMPT,
     MAX_AVAILABLE_ROLES_PROMPT_BYTES, SKILL_CATALOG_BEGIN, SKILL_CATALOG_END,
-    SUBAGENT_SYSTEM_PROMPT,
+    SKILL_CATALOG_INSTRUCTIONS, SUBAGENT_SYSTEM_PROMPT,
 };
 pub use roles::{
     sanitize_role_description, schema_decimal, validate_role_model, validate_role_name,

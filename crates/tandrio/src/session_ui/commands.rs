@@ -30,9 +30,9 @@ use super::overlay_build::{
     is_removed_skill_slash, mcp_tools_map, model_notice, open_agents_overlay_or_text,
     open_changes_overlay_or_text, open_mcps_overlay, open_session_picker, open_skills_overlay,
     open_subagents_overlay_or_text, open_tasks_overlay, rewind_picks_from_items,
-    session_operation_error, show_help, start_mcp_reconnect, start_model_switch,
-    start_resources_reload, start_skills_reload, sync_skills_cache_and_view, try_invoke_skill,
-    unknown_skill_parts,
+    session_operation_error, show_context_report, show_help, start_mcp_reconnect,
+    start_model_switch, start_resources_reload, start_skills_reload, sync_skills_cache_and_view,
+    try_invoke_skill, unknown_skill_parts,
 };
 use super::runtime::{publish_model_footer, SessionRuntime, WorktreeOutput};
 use super::session_ops::{
@@ -363,7 +363,7 @@ impl SessionRuntime {
             &self.queue,
             &self.compact_rx,
             &self.rewind_rx,
-            &self.pending_model_switch,
+            &self.route_receipt,
         ) || tasks_busy
         {
             session_operation_error(
@@ -371,7 +371,7 @@ impl SessionRuntime {
                 reject_fork_message(
                     self.compact_rx.is_some(),
                     self.rewind_rx.is_some(),
-                    self.pending_model_switch.is_some(),
+                    self.route_receipt.is_some(),
                     tasks_busy,
                 ),
             );
@@ -418,7 +418,7 @@ impl SessionRuntime {
         view: &mut dyn SessionView,
     ) {
         let current_empty = session_is_empty(&self.handle).await;
-        if !worktree && current_empty && self.pending_model_switch.is_none() {
+        if !worktree && current_empty && self.route_receipt.is_none() {
             if self.status.effort_auto {
                 let _ = self.handle.set_effort_auto(false).await;
                 self.status.effort_auto = self.handle.effort_auto();
@@ -475,7 +475,7 @@ impl SessionRuntime {
             &self.queue,
             &self.compact_rx,
             &self.rewind_rx,
-            &self.pending_model_switch,
+            &self.route_receipt,
             &mut self.cancel_wait,
             &mut self.replace_phase,
             &self.factory,
@@ -976,7 +976,7 @@ impl SessionRuntime {
             if self.rewind_rx.is_some()
                 || self.queue.busy()
                 || self.compact_rx.is_some()
-                || self.pending_model_switch.is_some()
+                || self.route_receipt.is_some()
                 || self.reload_rx.is_some()
             {
                 session_operation_error(
@@ -1016,7 +1016,7 @@ impl SessionRuntime {
                 let busy = self.queue.busy()
                     || self.compact_rx.is_some()
                     || self.reload_rx.is_some()
-                    || self.pending_model_switch.is_some();
+                    || self.route_receipt.is_some();
                 if !busy {
                     view.echo_user(&text);
                     view.begin_turn();
@@ -1179,7 +1179,7 @@ impl SessionRuntime {
                     session_operation_error(view, "cannot compact while reload is running");
                     return None;
                 }
-                if self.pending_model_switch.is_some() {
+                if self.route_receipt.is_some() {
                     session_operation_error(
                         view,
                         "cannot compact while model switch is in progress",
@@ -1190,7 +1190,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                 ) {
                     session_operation_error(
                         view,
@@ -1210,7 +1210,7 @@ impl SessionRuntime {
                     session_operation_error(view, "cannot rewind while reload is running");
                     return None;
                 }
-                if self.pending_model_switch.is_some() {
+                if self.route_receipt.is_some() {
                     session_operation_error(
                         view,
                         "cannot rewind while model switch is in progress",
@@ -1221,7 +1221,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                 ) {
                     session_operation_error(view, reject_rewind_message(self.rewind_rx.is_some()));
                     return None;
@@ -1378,13 +1378,9 @@ impl SessionRuntime {
                 self.cancel_resume_scan();
                 if self.rewind_rx.is_some() {
                     remember_exit_after_cancel(&mut self.after_cancel, 0);
-                } else if cancellable_busy(
-                    &self.queue,
-                    &self.compact_rx,
-                    &self.pending_model_switch,
-                ) {
+                } else if cancellable_busy(&self.queue, &self.compact_rx, &self.route_receipt) {
                     request_cancel(&self.handle, &mut self.cancel_wait);
-                    if self.queue.busy() || self.pending_model_switch.is_some() {
+                    if self.queue.busy() || self.route_receipt.is_some() {
                         view.set_cancelling();
                     }
                     remember_exit_after_cancel(&mut self.after_cancel, 0);
@@ -1403,7 +1399,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.reload_rx,
                     &mut self.mcp_rx,
                     view,
@@ -1433,7 +1429,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.mcp_rx,
                     &self.skills_rx,
                     &self.skill_toggle_rx,
@@ -1447,7 +1443,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.reload_rx,
                     &mut self.skills_rx,
                     view,
@@ -1471,7 +1467,7 @@ impl SessionRuntime {
                     &mut self.echoed,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.skills_cache,
                     view,
                     name,
@@ -1494,11 +1490,14 @@ impl SessionRuntime {
                     view,
                 );
             }
+            ParsedInput::Slash(SlashCommand::Context) => {
+                show_context_report(self.handle.context_snapshot().await, view);
+            }
             ParsedInput::Slash(SlashCommand::Model { id }) => {
                 if let Some(pending) = start_model_switch(
                     &self.handle,
                     id,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
@@ -1509,18 +1508,20 @@ impl SessionRuntime {
                     &mut self.shown_config_warnings,
                     &mut self.route_memory,
                     &mut self.status,
+                    &mut self.route_request_sequence,
                     view,
                 )
                 .await
                 {
-                    self.pending_model_switch = Some(pending);
+                    self.route_input_replay_cancelled = false;
+                    self.route_receipt = Some(pending);
                 }
             }
             ParsedInput::Slash(SlashCommand::SmallModel { id }) => {
                 handle_small_model_command(
                     &self.handle,
                     id,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
@@ -1536,7 +1537,7 @@ impl SessionRuntime {
                 .await;
             }
             ParsedInput::Slash(SlashCommand::Effort { level }) => {
-                if self.pending_model_switch.is_some() {
+                if self.route_receipt.is_some() {
                     model_notice(view, "Model switch already in progress");
                     return None;
                 }
@@ -1551,7 +1552,7 @@ impl SessionRuntime {
                 )
                 .await
                 {
-                    self.sync_status_from_live();
+                    self.sync_status_from_committed().await;
                     publish_model_footer(view, &self.status, &self.catalog);
                     view.set_context_window(self.status.context_window);
                 }
@@ -1623,7 +1624,7 @@ impl SessionRuntime {
                             &mut self.echoed,
                             &self.compact_rx,
                             &self.rewind_rx,
-                            &self.pending_model_switch,
+                            &self.route_receipt,
                             &self.skills_cache,
                             view,
                             name,
@@ -1715,7 +1716,7 @@ impl SessionRuntime {
                     &mut self.echoed,
                     &self.compact_rx,
                     &self.rewind_rx,
-                    &self.pending_model_switch,
+                    &self.route_receipt,
                     &self.skills_cache,
                     view,
                     name,
@@ -1745,7 +1746,7 @@ impl SessionRuntime {
                                 &mut self.echoed,
                                 &self.compact_rx,
                                 &self.rewind_rx,
-                                &self.pending_model_switch,
+                                &self.route_receipt,
                                 &self.skills_cache,
                                 view,
                                 name,
@@ -1780,7 +1781,7 @@ impl SessionRuntime {
         let busy = self.queue.busy()
             || self.compact_rx.is_some()
             || self.reload_rx.is_some()
-            || self.pending_model_switch.is_some();
+            || self.route_receipt.is_some();
         if !busy {
             view.echo_user(&text);
             view.begin_turn();

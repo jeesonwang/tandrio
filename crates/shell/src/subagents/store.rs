@@ -1347,6 +1347,7 @@ mod tests {
 
         let make_surface = |prompt: String| super::super::config::ForkRequestSurface {
             effective_system_prompt: prompt,
+            system_spans: Vec::new(),
             tool_specs: Vec::new(),
             inherited_environment_context: None,
             effective_route: super::super::config::PersistedRouteSettings {

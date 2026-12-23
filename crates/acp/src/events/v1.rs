@@ -67,6 +67,10 @@ pub(crate) struct V1Events {
 }
 
 impl V1Events {
+    pub(crate) fn assistant_chunk(text: &str, message_id: &str) -> v1::SessionUpdate {
+        v1::SessionUpdate::AgentMessageChunk(chunk(text, message_id))
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(self.compaction.retained_bytes())
@@ -191,7 +195,7 @@ impl V1Events {
                 )]
             }
             SessionEvent::TextDelta { text } => {
-                vec![v1::SessionUpdate::AgentMessageChunk(chunk(text, "agent"))]
+                vec![Self::assistant_chunk(text, "agent")]
             }
             SessionEvent::ReasoningDelta { text } => {
                 vec![v1::SessionUpdate::AgentThoughtChunk(chunk(text, "thought"))]
@@ -903,6 +907,7 @@ mod child_usage_tests {
                 Path::new("/workspace"),
                 &SessionEvent::ModelWindows {
                     context_window: 100,
+                    context_window_known: true,
                     max_completion_tokens: 8,
                 },
             )
@@ -1195,6 +1200,7 @@ fn pc_observe_acp() {
         last_cached_input_tokens: Some(25),
         total_input_tokens: 100,
         total_cached_input_tokens: 25,
+        ..Default::default()
     };
     let next = CacheUsageSnapshot {
         total_input_tokens: 400,
@@ -1203,6 +1209,7 @@ fn pc_observe_acp() {
     };
     let window = SessionEvent::ModelWindows {
         context_window: 128000,
+        context_window_known: true,
         max_completion_tokens: 128,
     };
     let translate = |translator: &mut V1Events, event: &SessionEvent| {

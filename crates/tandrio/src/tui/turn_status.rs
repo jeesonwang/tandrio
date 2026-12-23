@@ -604,24 +604,17 @@ impl TurnStatus {
             });
         }
         if let Some(op) = self.ui_operation.as_ref() {
-            let yield_to_compacting = matches!(op.kind, UiOperation::SwitchingModel { .. })
-                && matches!(
-                    self.shell_operation.as_ref().map(|shell| shell.kind),
-                    Some(SessionOperation::Compacting)
-                );
-            if !yield_to_compacting {
-                let (color, label, show_stop) = ui_operation_style(&op.kind, colors);
-                return Some(VisibleLine {
-                    spinner,
-                    color: rgb(color),
-                    accent: color,
-                    label,
-                    can_shorten: false,
-                    started_at: op.started_at,
-                    show_stop,
-                    operation: true,
-                });
-            }
+            let (color, label, show_stop) = ui_operation_style(&op.kind, colors);
+            return Some(VisibleLine {
+                spinner,
+                color: rgb(color),
+                accent: color,
+                label,
+                can_shorten: false,
+                started_at: op.started_at,
+                show_stop,
+                operation: true,
+            });
         }
         if let Some(op) = self
             .shell_operation
@@ -793,11 +786,6 @@ fn ui_operation_style(kind: &UiOperation, colors: &Palette) -> ((u8, u8, u8), St
         UiOperation::Loading => (colors.accent_primary, "Loading session…".to_string(), false),
         UiOperation::Clearing => (colors.writing, "Clearing session…".to_string(), false),
         UiOperation::Forking => (colors.accent_primary, "Forking session…".to_string(), false),
-        UiOperation::SwitchingModel { target } => (
-            colors.accent_primary,
-            format!("Preparing context for {target}…"),
-            true,
-        ),
     }
 }
 
@@ -1689,76 +1677,6 @@ mod tests {
     #[test]
     fn todo_write_arguments_say_updating_todos() {
         assert_eq!(writing_tool_label(Some("todo_write")), "Updating todos…");
-    }
-
-    #[test]
-    fn turn_status_prefers_compacting_over_switching_model_and_restores_preparing_after() {
-        let t0 = Instant::now();
-        let mut status = TurnStatus::default();
-        status.set_ui_operation(
-            Some(UiOperation::SwitchingModel {
-                target: "small-model".into(),
-            }),
-            t0,
-        );
-
-        let before = line_text(&status, t0, 80, None);
-        assert!(
-            before.contains("Preparing context for small-model…"),
-            "expected Preparing progress while switching model: {before:?}"
-        );
-        assert!(
-            before.contains("Ctrl+C stop"),
-            "model switch progress must show stop hint: {before:?}"
-        );
-        let before_line = status.line(t0, 80, None).expect("switching line");
-        for span in label_spans(&before_line) {
-            let rgb = span_rgb(span);
-            assert!(
-                on_accent_segment(rgb, ACCENT_PRIMARY),
-                "SwitchingModel label must use ACCENT_PRIMARY pulse, got {rgb:?}"
-            );
-        }
-
-        status.apply_event(
-            &SessionEvent::OperationStarted {
-                operation: SessionOperation::Compacting,
-            },
-            t0,
-        );
-        let during = line_text(&status, t0, 80, None);
-        assert!(
-            during.contains("Compacting…"),
-            "Compacting shell operation must take priority over SwitchingModel: {during:?}"
-        );
-        assert!(
-            !during.contains("Preparing context for small-model…"),
-            "Preparing label must yield while Compacting is active: {during:?}"
-        );
-        assert!(
-            during.contains("Ctrl+C stop"),
-            "Compacting must keep stop hint: {during:?}"
-        );
-
-        status.apply_event(
-            &SessionEvent::OperationFinished {
-                operation: SessionOperation::Compacting,
-            },
-            t0,
-        );
-        let after = line_text(&status, t0, 80, None);
-        assert!(
-            after.contains("Preparing context for small-model…"),
-            "SwitchingModel progress must restore after Compacting finishes: {after:?}"
-        );
-        assert!(
-            !after.contains("Compacting…"),
-            "Compacting label must clear when operation finishes: {after:?}"
-        );
-        assert!(
-            after.contains("Ctrl+C stop"),
-            "restored SwitchingModel progress must keep stop hint: {after:?}"
-        );
     }
 
     #[test]

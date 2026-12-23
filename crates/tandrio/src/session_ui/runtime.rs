@@ -37,6 +37,9 @@ use super::restore::RestoreCapture;
 use super::session_ops::{SessionFactory, SessionReplacePhase};
 
 pub(crate) const RESUME_SCAN_BATCH_SIZE: usize = 32;
+// Stop receiving ordinary input at this boundary. The bounded source lanes
+// retain later events while controls remain reachable.
+pub(crate) const ROUTE_INPUT_QUEUE_CAPACITY: usize = crate::ui::SESSION_INPUT_CHANNEL_CAPACITY;
 
 #[cfg(test)]
 pub(crate) trait ResumeScanTestHooks: Send + Sync {
@@ -443,8 +446,9 @@ pub(crate) struct StatusSnapshot {
     pub(crate) max_completion_tokens: u32,
     pub(crate) used_tokens: Option<u64>,
     pub(crate) cache_usage: shell::CacheUsageSnapshot,
+    /// The effective switch shown by `/status`. Hit details belong to `/context`.
     pub(crate) prompt_cache_enabled: bool,
-    pub(crate) context_window: u64,
+    pub(crate) context_window: Option<u64>,
     pub(crate) auto_compact_threshold_percent: u8,
     pub(crate) base_url: String,
     pub(crate) small_model: SmallModelRoute,
@@ -730,13 +734,22 @@ impl RouteMemory {
     }
 }
 
-pub(crate) struct PendingModelSwitch {
+pub(super) struct RouteHealthCheck {
+    pub failure: String,
+    pub rx: oneshot::Receiver<bool>,
+}
+
+pub(crate) struct RouteReceipt {
     pub(crate) resolved: crate::config::ResolvedModel,
     pub(crate) same: bool,
     pub(crate) endpoint_changed: bool,
     pub(crate) matched_route: Option<shell::RouteSnapshot>,
     pub(crate) reload_summary: Option<String>,
-    pub(crate) rx: oneshot::Receiver<Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>>,
+    pub(crate) rx: oneshot::Receiver<Result<shell::RouteChange, String>>,
+    // Retain the failed receipt and the in-flight query across select! polls.
+    pub(super) health: Option<RouteHealthCheck>,
+    pub(crate) session_id: String,
+    pub(crate) request_sequence: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -856,7 +869,11 @@ pub(crate) struct SessionRuntime {
     pub deferred_worktrees: Option<DeferredWorktrees>,
     pub worktree_rx: Option<oneshot::Receiver<Result<WorktreeOutput, String>>>,
     pub delete_rx: Option<oneshot::Receiver<Result<(), shell::DeleteError>>>,
-    pub pending_model_switch: Option<PendingModelSwitch>,
+    pub route_receipt: Option<RouteReceipt>,
+    pub route_input_queue: VecDeque<crate::ui::InputEvent>,
+    pub route_request_sequence: u64,
+    pub replaying_route_inputs: bool,
+    pub route_input_replay_cancelled: bool,
     pub pending_delete: bool,
     pub pending_rewind: Option<u64>,
     pub after_cancel: AfterCancel,
@@ -1125,14 +1142,16 @@ impl SessionRuntime {
     }
 
     #[cfg(test)]
-    pub(crate) async fn finish_pending_model_switch_for_test(
-        &mut self,
-        view: &mut dyn SessionView,
-    ) {
-        if let Some(mut pending) = self.pending_model_switch.take() {
+    pub(crate) async fn finish_route_receipt_for_test(&mut self, view: &mut dyn SessionView) {
+        if let Some(mut pending) = self.route_receipt.take() {
             let res = (&mut pending.rx).await;
             view.set_ui_operation(None);
-            super::overlay_build::finish_model_switch(
+            let committed = if matches!(res, Ok(Ok(shell::RouteChange::Changed))) {
+                self.handle.config_snapshot().await.ok()
+            } else {
+                None
+            };
+            super::overlay_build::finish_route_receipt(
                 pending,
                 res,
                 &self.catalog,
@@ -1140,6 +1159,8 @@ impl SessionRuntime {
                 &mut self.status,
                 &mut self.images_omitted_noted,
                 view,
+                committed.as_ref(),
+                None,
             );
         }
     }
@@ -1352,11 +1373,20 @@ impl SessionRuntime {
         self.status.accepts_images = live.endpoint.accepts_images;
         self.status.prompt_cache_enabled = live.endpoint.prompt_cache.enabled;
         self.status.max_completion_tokens = live.endpoint.max_completion_tokens;
-        if live.endpoint.context_window > 0 {
-            self.status.context_window = live.endpoint.context_window;
-        }
         if !live.endpoint.base_url.is_empty() {
             self.status.base_url = live.endpoint.base_url;
+        }
+    }
+
+    pub(crate) fn apply_committed_windows(&mut self, snapshot: &shell::CommittedConfig) {
+        self.status.context_window = snapshot.known_context_window();
+        self.status.max_completion_tokens = snapshot.max_output;
+    }
+
+    pub(crate) async fn sync_status_from_committed(&mut self) {
+        self.sync_status_from_live();
+        if let Ok(snapshot) = self.handle.config_snapshot().await {
+            self.apply_committed_windows(&snapshot);
         }
     }
 

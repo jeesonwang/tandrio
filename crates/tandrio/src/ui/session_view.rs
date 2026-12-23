@@ -132,7 +132,7 @@ pub trait SessionView: Send {
         self.set_model(model_id);
     }
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path);
-    fn set_context_window(&mut self, window: u64);
+    fn set_context_window(&mut self, window: Option<u64>);
     fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
         let _ = percent;
     }

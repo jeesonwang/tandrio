@@ -364,7 +364,7 @@ impl UserCheckpointLedger {
         if self.inflight_unassigned > 0 || self.deferred_clears.is_empty() {
             return CheckpointRollback::No;
         }
-        let pending_clears: Vec<(u64, u64)> = self.deferred_clears.drain(..).collect();
+        let pending_clears = std::mem::take(&mut self.deferred_clears);
         let target_clear = pending_clears
             .iter()
             .filter(|(c, _)| !self.checkpoints.contains_key(c))
@@ -385,7 +385,7 @@ impl UserCheckpointLedger {
         if self.inflight_unassigned > 0 || self.deferred_clears.is_empty() {
             return CheckpointRollback::No;
         }
-        let pending_clears: Vec<(u64, u64)> = self.deferred_clears.drain(..).collect();
+        let pending_clears = std::mem::take(&mut self.deferred_clears);
         let target_clear = pending_clears
             .iter()
             .filter(|(id, _)| !self.checkpoints.contains_key(id))

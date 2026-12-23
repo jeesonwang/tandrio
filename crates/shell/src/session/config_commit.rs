@@ -97,9 +97,16 @@ pub struct CommittedConfig {
     pub effort_auto: bool,
     pub mode: PermissionMode,
     pub context_window: u64,
+    pub context_window_known: bool,
     pub max_output: u32,
     pub compact_threshold: u8,
     pub unavailable_providers: std::collections::BTreeSet<String>,
+}
+
+impl CommittedConfig {
+    pub fn known_context_window(&self) -> Option<u64> {
+        (self.context_window_known && self.context_window > 0).then_some(self.context_window)
+    }
 }
 pub(crate) struct PendingConfig {
     pub change: SessionConfigChange,

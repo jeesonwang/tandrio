@@ -1,6 +1,7 @@
 //! Runtime discovery of directory-level `AGENTS.md` files.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -27,6 +28,7 @@ pub struct FormattedStartupAgentsMd {
     pub rendered: String,
     pub inlined_paths: Vec<PathBuf>,
     pub overflow_paths: Vec<PathBuf>,
+    pub provenance_ranges: Vec<(String, Range<usize>)>,
 }
 
 impl FormattedStartupAgentsMd {
@@ -37,6 +39,17 @@ impl FormattedStartupAgentsMd {
             .chain(&self.overflow_paths)
             .cloned()
             .collect()
+    }
+}
+
+fn provenance_label(display_path: &str, index: usize) -> String {
+    if !display_path.is_empty()
+        && !display_path.starts_with('$')
+        && !Path::new(display_path).is_absolute()
+    {
+        display_path.to_owned()
+    } else {
+        format!("Instruction #{}", index + 1)
     }
 }
 
@@ -138,6 +151,7 @@ pub fn format_startup_agents_md_with_mode(
     }
     let mut inlined = Vec::new();
     let mut inlined_paths = Vec::new();
+    let mut provenance_ranges = Vec::new();
     let mut overflow_display = Vec::new();
     let mut overflow_paths = Vec::new();
     let mut used_bytes = 0usize;
@@ -159,9 +173,14 @@ pub fn format_startup_agents_md_with_mode(
         if overflow_display.is_empty()
             && used_bytes.saturating_add(sep).saturating_add(block.len()) <= max_inline_bytes
         {
+            let range_start = used_bytes;
             used_bytes = used_bytes.saturating_add(sep).saturating_add(block.len());
             inlined.push(block);
             inlined_paths.push(path.clone());
+            provenance_ranges.push((
+                provenance_label(&display_path, provenance_ranges.len()),
+                range_start..used_bytes,
+            ));
         } else {
             overflow_display.push(display_path);
             overflow_paths.push(path.clone());
@@ -184,6 +203,7 @@ pub fn format_startup_agents_md_with_mode(
         rendered: inlined.join("\n\n"),
         inlined_paths,
         overflow_paths,
+        provenance_ranges,
     }
 }
 
@@ -619,14 +639,14 @@ mod startup_format_tests {
             rendered.rendered.contains("&lt;/AGENTS_MD_MANIFEST>"),
             "{rendered:?}"
         );
-        assert!(
-            rendered.rendered.ends_with(
-                "Additional instruction files exceeded the startup inline budget. \
+        let inline = rendered
+            .rendered
+            .strip_suffix(
+                "\n\nAdditional instruction files exceeded the startup inline budget. \
                  If you have file access, read the relevant files below before working within their scope:\n\
-                 - AGENTS.md"
-            ),
-            "{rendered:?}"
-        );
+                 - AGENTS.md",
+            )
+            .unwrap_or_else(|| panic!("{rendered:?}"));
         assert_eq!(
             rendered.inlined_paths,
             vec![PathBuf::from("/Users/alice/.tandrio/AGENTS.md")]
@@ -635,6 +655,34 @@ mod startup_format_tests {
             rendered.overflow_paths,
             vec![PathBuf::from("/repo/AGENTS.md")]
         );
+        let ranges = &rendered.provenance_ranges;
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].0, "Instruction #1");
+        assert_eq!(ranges[0].1.start, 0);
+        assert_eq!(&rendered.rendered[ranges[0].1.clone()], inline);
+    }
+
+    #[test]
+    fn provenance_ranges_include_join_separator_and_exclude_overflow_body() {
+        let cwd = Path::new("/repo/sub");
+        let entries = vec![
+            (PathBuf::from("/repo/AGENTS.md"), "root".to_owned()),
+            (PathBuf::from("/repo/sub/AGENTS.md"), "child".to_owned()),
+            (
+                PathBuf::from("/repo/sub/deep/AGENTS.md"),
+                "overflow".repeat(100),
+            ),
+        ];
+        let formatted = format_startup_agents_md(cwd, None, &entries, 150);
+        let ranges = &formatted.provenance_ranges;
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].0, "Instruction #1");
+        assert_eq!(ranges[1].0, "AGENTS.md");
+        assert_eq!(ranges[1].1.start, ranges[0].1.end);
+        assert!(formatted.rendered.contains("deep/AGENTS.md"));
+        assert!(!ranges
+            .iter()
+            .any(|(_, range)| formatted.rendered[range.clone()].contains("overflow")));
     }
 
     #[test]
@@ -693,15 +741,15 @@ unvisited/AGENTS.md\n\
             None,
         );
         let target = root.join("sub").join("deep");
-        let pending = tracker.pending_unchecked_logical_dirs(&target, &[root.clone()]);
+        let pending = tracker.pending_unchecked_logical_dirs(&target, std::slice::from_ref(&root));
         assert_eq!(pending, vec![root.join("sub"), root.join("sub/deep")]);
         // Concurrent probe skips in-flight dirs.
         assert!(tracker
-            .pending_unchecked_logical_dirs(&target, &[root.clone()])
+            .pending_unchecked_logical_dirs(&target, std::slice::from_ref(&root))
             .is_empty());
         // Release transient timeout on `sub/deep` without marking checked.
         tracker.release_in_flight_logical_dirs(&[root.join("sub/deep")]);
-        let retry = tracker.pending_unchecked_logical_dirs(&target, &[root.clone()]);
+        let retry = tracker.pending_unchecked_logical_dirs(&target, std::slice::from_ref(&root));
         assert_eq!(retry, vec![root.join("sub/deep")]);
         // Confirm `sub/deep` missing and `sub` present.
         assert_eq!(

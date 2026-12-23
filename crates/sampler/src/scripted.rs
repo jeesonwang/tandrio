@@ -135,14 +135,22 @@ fn scripted_handle_inner(
         requests: requests.clone(),
         reject_endpoint_updates: reject_endpoint_updates.clone(),
     };
+    let active_window = (context_window > 0).then_some(crate::WindowValue {
+        tokens: context_window,
+        kind: crate::WindowKind::Explicit,
+    });
     let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
         context_window,
         max_completion_tokens,
         context_window_overridden: true,
         max_completion_tokens_overridden: true,
+        active_window,
         ..SamplerRuntimeConfig::default()
     }));
-    let (windows_tx, _) = tokio::sync::watch::channel((context_window, max_completion_tokens));
+    let (windows_tx, _) = tokio::sync::watch::channel(crate::ModelWindows::new(
+        active_window,
+        max_completion_tokens,
+    ));
     let handle = SamplerHandle {
         access: None,
         cmd_tx: cmd_tx.clone(),
@@ -199,7 +207,7 @@ async fn scripted_actor(
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: crate::delivery::SamplingSink,
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
-    windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
+    windows_tx: tokio::sync::watch::Sender<crate::ModelWindows>,
     scripts: Vec<ScriptedResponse>,
     probe: ScriptedProbe,
     yield_between_events: bool,
@@ -220,13 +228,46 @@ async fn scripted_actor(
     let mut pending_cancels: HashSet<String> = HashSet::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
+        let cmd = match cmd {
+            SamplerCommand::UpdatePreparedEndpoint {
+                update,
+                scope,
+                route_name,
+                endpoint,
+                ack,
+                preview: _,
+            } => SamplerCommand::UpdateEndpoint {
+                update,
+                scope,
+                route_name,
+                endpoint,
+                ack,
+            },
+            other => other,
+        };
         match cmd.resolve_model_update() {
             SamplerCommand::UpdateModel { .. } => {
                 unreachable!("model update is resolved before dispatch")
             }
-            SamplerCommand::BindNative(reply) => {
-                reply.send(&config, Default::default(), unconfigured)
+            SamplerCommand::UpdatePreparedEndpoint { .. } => {
+                unreachable!("prepared endpoint is normalized before dispatch")
             }
+            SamplerCommand::BindNative(reply) => {
+                let now = tokio::time::Instant::now();
+                let attempt = {
+                    let rt = lock_runtime(&runtime);
+                    crate::AttemptWindow {
+                        generation: config.generation,
+                        scope: config.provider_scope.clone(),
+                        value: rt.active_window_value(now),
+                        max_output: rt.max_completion_tokens,
+                        auth: None,
+                        source: rt.active_source.unwrap_or(crate::windows::SourceId(0)),
+                    }
+                };
+                reply.send(&config, Default::default(), attempt, unconfigured)
+            }
+            SamplerCommand::BindGuarded { .. } => {}
             SamplerCommand::SubmitBound {
                 request_id,
                 request,
@@ -237,6 +278,7 @@ async fn scripted_actor(
                 request,
                 token_estimate: _,
                 permit: _,
+                attempt: _,
             } => {
                 submits.fetch_add(1, Ordering::SeqCst);
                 active_requests.fetch_add(1, Ordering::SeqCst);
@@ -283,7 +325,12 @@ async fn scripted_actor(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::DiscoveryFinished { .. } | SamplerCommand::GuardedReady { .. } => {}
+            SamplerCommand::DiscoveryFinished { .. }
+            | SamplerCommand::RecheckFinished { .. }
+            | SamplerCommand::EnablePrimaryRecheck
+            | SamplerCommand::PrimarySuccess { .. }
+            | SamplerCommand::GuardedReady { .. }
+            | SamplerCommand::TtlExpired { .. } => {}
             SamplerCommand::PromptCacheSwitch {
                 global,
                 endpoint,
@@ -301,14 +348,22 @@ async fn scripted_actor(
                 endpoint,
                 ack,
                 scope,
+                route_name: _,
             } => {
                 if reject_endpoint_updates.load(Ordering::SeqCst) {
                     let _ = ack.send(Err("sampler channel closed".to_string()));
                     continue;
                 }
+                let active_window = (update.context_window_overridden && update.context_window > 0)
+                    .then_some(crate::WindowValue {
+                        tokens: update.context_window,
+                        kind: crate::WindowKind::Explicit,
+                    });
+                let model_windows =
+                    crate::ModelWindows::new(active_window, update.max_completion_tokens);
                 {
                     let mut runtime = lock_runtime(&runtime);
-                    runtime.context_window = update.context_window;
+                    runtime.context_window = model_windows.context_window;
                     runtime.max_completion_tokens = update.max_completion_tokens;
                     runtime.context_window_overridden = update.context_window_overridden;
                     runtime.max_completion_tokens_overridden =
@@ -316,12 +371,13 @@ async fn scripted_actor(
                     runtime.discovered_context_window = None;
                     runtime.discovered_max_completion_tokens = None;
                     runtime.parallel_tool_calls = update.parallel_tool_calls;
+                    runtime.active_window = active_window;
+                    runtime.active_model = update.model.clone();
+                    runtime.active_generation = config.generation + 1;
+                    runtime.active_catalog_expires_at = None;
+                    runtime.active_runtime_expires_at = None;
                 }
-                publish_model_windows(
-                    &windows_tx,
-                    update.context_window,
-                    update.max_completion_tokens,
-                );
+                publish_model_windows(&windows_tx, model_windows);
                 config =
                     crate::actor::config_from_endpoint_update(&update, 85, config.generation + 1)
                         .expect("validated scripted endpoint");

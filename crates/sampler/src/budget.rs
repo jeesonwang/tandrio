@@ -32,17 +32,42 @@ impl RequestTokenEstimate {
 }
 
 pub fn estimate_request_token_budget(request: &ConversationRequest) -> RequestTokenEstimate {
+    estimate_with_parts(request, |_, _| {})
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenPart {
+    Body(usize),
+    Image(usize, usize),
+    Call(usize, usize),
+    Definition(usize),
+    Choice,
+}
+
+pub fn estimate_with_parts(
+    request: &ConversationRequest,
+    mut visit: impl FnMut(TokenPart, std::ops::Range<usize>),
+) -> RequestTokenEstimate {
     let mut estimate = TokenEstimateBuilder::default();
-    for item in &request.items {
-        estimate.add_item(item, &request.provider_scope);
+    for (index, item) in request.items.iter().enumerate() {
+        estimate.add_item(index, item, &request.provider_scope, &mut visit);
     }
-    for tool in &request.tools {
-        estimate.add_text(&tool.name);
-        estimate.add_text(&tool.description);
-        estimate.add_json(&tool.parameters);
+    for (index, tool) in request.tools.iter().enumerate() {
+        measured_part(
+            &mut estimate,
+            TokenPart::Definition(index),
+            &mut visit,
+            |estimate| {
+                estimate.add_text(&tool.name);
+                estimate.add_text(&tool.description);
+                estimate.add_json(&tool.parameters);
+            },
+        );
     }
     if let protocol::ToolChoice::Named(name) = &request.tool_choice {
-        estimate.add_text(name);
+        measured_part(&mut estimate, TokenPart::Choice, &mut visit, |estimate| {
+            estimate.add_text(name);
+        });
     }
     estimate.finish()
 }
@@ -105,6 +130,18 @@ pub fn resolve_output_budget(
     }
 }
 
+pub(crate) fn bound_output(
+    e: RequestTokenEstimate,
+    w: Option<u64>,
+    cap: u32,
+    min: u32,
+) -> Result<u32, OutputBudgetShortfall> {
+    match w {
+        Some(n) => resolve_output_budget(e, n, cap, min),
+        None => Ok(cap),
+    }
+}
+
 #[derive(Default)]
 struct TokenEstimateBuilder {
     bytes: usize,
@@ -112,6 +149,19 @@ struct TokenEstimateBuilder {
 }
 
 const IMAGE_ESTIMATE_CHARS: usize = 24_000;
+
+fn measured_part(
+    builder: &mut TokenEstimateBuilder,
+    part: TokenPart,
+    visit: &mut impl FnMut(TokenPart, std::ops::Range<usize>),
+    apply: impl FnOnce(&mut TokenEstimateBuilder),
+) {
+    let start = builder.bytes;
+    apply(builder);
+    if builder.bytes > start {
+        visit(part, start..builder.bytes);
+    }
+}
 
 // This sink is only used with serde_json, whose complete output is valid UTF-8.
 // A non-ASCII scalar starts at a non-continuation byte, even when a write ends
@@ -157,29 +207,60 @@ impl TokenEstimateBuilder {
             .saturating_add(count.non_ascii_chars.saturating_mul(2));
     }
 
-    fn add_item(&mut self, item: &ConversationItem, request_scope: &ProviderScope) {
+    fn add_item(
+        &mut self,
+        index: usize,
+        item: &ConversationItem,
+        request_scope: &ProviderScope,
+        visit: &mut impl FnMut(TokenPart, std::ops::Range<usize>),
+    ) {
         match item {
-            ConversationItem::System(item) => self.add_text(&item.content),
+            ConversationItem::System(item) => {
+                measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                    estimate.add_text(&item.content)
+                });
+            }
             ConversationItem::User(item) => {
-                self.add_text(&item.content);
-                for _ in &item.images {
-                    self.add_text(&"i".repeat(IMAGE_ESTIMATE_CHARS));
+                measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                    estimate.add_text(&item.content)
+                });
+                for (image, _) in item.images.iter().enumerate() {
+                    measured_part(self, TokenPart::Image(index, image), visit, |estimate| {
+                        estimate.add_text(&"i".repeat(IMAGE_ESTIMATE_CHARS));
+                    });
                 }
             }
             ConversationItem::Assistant(item) => {
-                self.add_text(&item.content);
-                for call in &item.tool_calls {
-                    self.add_text(&call.name);
-                    self.add_text(&call.arguments);
+                measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                    estimate.add_text(&item.content)
+                });
+                for (call_index, call) in item.tool_calls.iter().enumerate() {
+                    measured_part(
+                        self,
+                        TokenPart::Call(index, call_index),
+                        visit,
+                        |estimate| {
+                            estimate.add_text(&call.name);
+                            estimate.add_text(&call.arguments);
+                        },
+                    );
                 }
             }
             ConversationItem::ToolResult(item) => {
-                self.add_text(&item.content);
-                for _ in &item.images {
-                    self.add_text(&"i".repeat(IMAGE_ESTIMATE_CHARS));
+                measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                    estimate.add_text(&item.content)
+                });
+                for (image, _) in item.images.iter().enumerate() {
+                    measured_part(self, TokenPart::Image(index, image), visit, |estimate| {
+                        estimate.add_text(&"i".repeat(IMAGE_ESTIMATE_CHARS));
+                    });
                 }
             }
-            ConversationItem::SystemReminder(item) => self.add_text(&item.content),
+            ConversationItem::SystemReminder(item) => {
+                measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                    estimate.add_text(&item.content)
+                });
+            }
             ConversationItem::Reasoning(item) => {
                 if &item.scope != request_scope {
                     return;
@@ -187,35 +268,51 @@ impl TokenEstimateBuilder {
                 if request_scope.backend == ApiBackend::ChatCompletions {
                     if let Some(text) = item.text.as_deref().filter(|text| !text.trim().is_empty())
                     {
-                        self.add_text(text);
+                        measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                            estimate.add_text(text)
+                        });
                     }
                     return;
                 }
                 if let Some(raw) = &item.raw {
-                    self.add_text(raw.as_json_str());
+                    measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                        estimate.add_text(raw.as_json_str())
+                    });
                 } else {
                     if let Some(text) = &item.text {
-                        self.add_text(text);
+                        measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                            estimate.add_text(text)
+                        });
                     }
                     if let Some(encrypted) = &item.encrypted {
-                        self.add_text(encrypted);
+                        measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                            estimate.add_text(encrypted)
+                        });
                     }
                 }
             }
             ConversationItem::BackendToolCall(item) => {
                 if request_scope.backend == ApiBackend::Responses && &item.scope == request_scope {
-                    self.add_text(item.raw.as_json_str());
+                    measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                        estimate.add_text(item.raw.as_json_str())
+                    });
                 }
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
             ConversationItem::BackgroundTaskNotice(item) => {
-                self.add_text(&protocol::background_task_notice_fragment(item));
+                measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                    estimate.add_text(&protocol::background_task_notice_fragment(item))
+                });
             }
             ConversationItem::AgentMessage(item) => {
-                self.add_text(&protocol::agent_message_fragment(item));
+                measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                    estimate.add_text(&protocol::agent_message_fragment(item))
+                });
             }
             ConversationItem::TurnAborted(item) => {
-                self.add_text(&protocol::turn_aborted_fragment(item));
+                measured_part(self, TokenPart::Body(index), visit, |estimate| {
+                    estimate.add_text(&protocol::turn_aborted_fragment(item))
+                });
             }
         }
     }
@@ -261,6 +358,25 @@ mod tests {
             vec![ConversationItem::user(content)],
             vec![],
         )
+    }
+
+    #[test]
+    fn attribution_preserves_rounding() {
+        let mut req = request("a".into());
+        req.items.push(ConversationItem::user("中"));
+        let mut rows = vec![];
+        let measured = estimate_with_parts(&req, |_, range| {
+            rows.push(range.end.div_ceil(4) - range.start.div_ceil(4));
+        });
+        assert_eq!(rows, [1, 0]);
+        assert_eq!(measured, estimate_request_token_budget(&req));
+        assert_eq!(
+            (
+                measured.input_tokens(),
+                measured.conservative_input_tokens()
+            ),
+            (1, 3)
+        );
     }
 
     #[test]
@@ -839,5 +955,13 @@ mod tests {
             chat_expected.input_tokens(),
             "matching ChatCompletions scope must count only non-empty Reasoning.text and ignore encrypted_content and BackendToolCall"
         );
+    }
+
+    #[test]
+    fn unknown_window_preserves_output_cap() {
+        let e = RequestTokenEstimate::from_raw_for_test(300_000, 300_000);
+        assert_eq!(bound_output(e, None, 777, 16), Ok(777));
+        assert!(bound_output(e, Some(256000), 777, 16).is_err());
+        assert_eq!(bound_output(e, Some(301100), 777, 16), Ok(76));
     }
 }

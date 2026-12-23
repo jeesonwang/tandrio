@@ -75,10 +75,10 @@ pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use question_ui::{InteractiveQuestion, QuestionAsk};
 pub use session_ui::{
-    handle_clear, handle_exit, run_session_loop, run_session_ui_with_input,
+    handle_clear, handle_exit, input_event_channel, run_session_loop, run_session_ui_with_input,
     run_session_ui_with_input_options, run_session_ui_with_options, ComposerDraft, InputEvent,
-    PromptQueueView, QueuedKind, QueuedPromptView, SessionPickerEntry, SessionUiOptions,
-    Submission,
+    InputEventReceiver, InputEventSender, PromptQueueView, QueuedKind, QueuedPromptView,
+    SessionPickerEntry, SessionUiOptions, Submission,
 };
 pub use skills::SkillsConfig;
 pub use subagent_resolve::{resolve_child_config_with_live_policy, tighten_session_policy};
@@ -925,7 +925,11 @@ mod header_route_tests {
             used_tokens: None,
             cache_usage: Default::default(),
             prompt_cache_enabled: route.endpoint.prompt_cache.enabled,
-            context_window: route.endpoint.context_window,
+            context_window: route
+                .endpoint
+                .context_window_overridden
+                .then_some(route.endpoint.context_window)
+                .filter(|&w| w > 0),
             auto_compact_threshold_percent: 85,
             base_url: route.endpoint.base_url.clone(),
             small_model,

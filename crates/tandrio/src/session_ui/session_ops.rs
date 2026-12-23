@@ -18,11 +18,13 @@ use tools::{AgentSnapshot, AgentStatus};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::question_ui::QuestionAsk;
 use crate::tui::skill_slash_entries;
-use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, QuestionCardSnapshot, SessionView};
+use crate::ui::{
+    InputEvent, OverlayCommand, OverlayKind, PromptQueueView, QuestionCardSnapshot, SessionView,
+};
 
 use super::overlay_build::session_operation_error;
 use super::restore::{plan_restore, RestoreApply, RestoreCapture};
-use super::runtime::{AfterCancel, CancelWait, PendingModelSwitch, RouteMemory, SessionRuntime};
+use super::runtime::{AfterCancel, CancelWait, RouteMemory, RouteReceipt, SessionRuntime};
 use super::UiOperation;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,13 +177,13 @@ impl ReplaceBusy {
         queue: &PromptQueueView,
         compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
         rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
-        pending_model_switch: &Option<PendingModelSwitch>,
+        route_receipt: &Option<RouteReceipt>,
     ) -> Self {
         Self {
             queue: queue.busy(),
             compact: compact_rx.is_some(),
             rewind: rewind_rx.is_some(),
-            model_switch: pending_model_switch.is_some(),
+            model_switch: route_receipt.is_some(),
         }
     }
 }
@@ -266,21 +268,21 @@ pub(crate) fn clear_replace_ui(view: &mut dyn SessionView) {
 pub(crate) fn cancellable_busy(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
 ) -> bool {
-    queue.busy() || compact_rx.is_some() || pending_model_switch.is_some()
+    queue.busy() || compact_rx.is_some() || route_receipt.is_some()
 }
 
 pub(crate) fn ctrl_c_work_outstanding(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
     has_ask: bool,
     extension_busy: bool,
 ) -> bool {
     queue.running_prompt_id.is_some()
         || compact_rx.is_some()
-        || pending_model_switch.is_some()
+        || route_receipt.is_some()
         || has_ask
         || extension_busy
 }
@@ -438,7 +440,7 @@ pub(crate) fn request_session_replace(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
     cancel_wait: &mut Option<CancelWait>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
@@ -446,7 +448,7 @@ pub(crate) fn request_session_replace(
 ) {
     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
-    let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx, pending_model_switch);
+    let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx, route_receipt);
     if (busy.queue || busy.compact || busy.model_switch) && !busy.rewind {
         request_cancel(handle, cancel_wait);
     }
@@ -472,7 +474,10 @@ pub(crate) async fn install_prepared_session(
     skills_cache: &mut Vec<SkillInfo>,
     reload_rx: &mut Option<oneshot::Receiver<Result<String, String>>>,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), DeleteError>>>,
-    pending_model_switch: &mut Option<PendingModelSwitch>,
+    route_receipt: &mut Option<RouteReceipt>,
+    route_input_queue: &mut VecDeque<InputEvent>,
+    replaying_route_inputs: &mut bool,
+    route_input_replay_cancelled: &mut bool,
     pending_line: &mut Option<String>,
     pending_rewind: &mut Option<u64>,
     after_cancel: &mut AfterCancel,
@@ -500,7 +505,10 @@ pub(crate) async fn install_prepared_session(
     *skills_cache = handle.skills_status();
     *reload_rx = None;
     *delete_rx = None;
-    *pending_model_switch = None;
+    *route_receipt = None;
+    route_input_queue.clear();
+    *replaying_route_inputs = false;
+    *route_input_replay_cancelled = false;
     *pending_line = None;
     *pending_rewind = None;
     *after_cancel = AfterCancel::None;
@@ -643,9 +651,9 @@ pub(crate) fn session_busy(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
-    pending_model_switch: &Option<PendingModelSwitch>,
+    route_receipt: &Option<RouteReceipt>,
 ) -> bool {
-    queue.busy() || compact_rx.is_some() || rewind_rx.is_some() || pending_model_switch.is_some()
+    queue.busy() || compact_rx.is_some() || rewind_rx.is_some() || route_receipt.is_some()
 }
 
 pub(crate) fn reject_compact_message(compact_running: bool) -> &'static str {

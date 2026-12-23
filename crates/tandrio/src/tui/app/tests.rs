@@ -16,7 +16,9 @@ use crate::extensions_ui::SkillModalGroup;
 use crate::input::{parse_input, ParsedInput, SlashCommand};
 use crate::settings_menu::SettingId;
 use crate::tui::overlays::settings::sample_snapshot;
-use crate::tui::{can_start_interactive_tui, fmt_tokens, token_usage_style, AnchorPoint};
+use crate::tui::{
+    can_start_interactive_tui, fmt_tokens, footer_tokens, token_usage_style, AnchorPoint,
+};
 use crate::ui::ModelPickerEntry;
 use crate::ui::{
     McpsOverlayRow, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
@@ -608,10 +610,7 @@ fn sample_status_lines() -> Vec<crate::ui::StatusLine> {
     vec![
         (crate::ui::StatusKey::Model, "gpt-5".into()),
         (crate::ui::StatusKey::Permission, "default".into()),
-        (
-            crate::ui::StatusKey::Tokens,
-            format!("— / {} (compact 85%)", fmt_tokens(256_000)),
-        ),
+        (crate::ui::StatusKey::PromptCache, "on".into()),
         (crate::ui::StatusKey::Session, "sess-uuid".into()),
         (crate::ui::StatusKey::Cwd, "~/work".into()),
         (crate::ui::StatusKey::Endpoint, "api.example.com".into()),
@@ -1465,6 +1464,16 @@ fn image_dir_entries(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
         names.push(entry.file_name());
     }
     names
+}
+
+#[test]
+fn footer_hides_compatibility_limit() {
+    assert_eq!(footer_tokens(Some(31250), None), fmt_tokens(31250));
+    assert_eq!(footer_tokens(None, Some(64000)), "");
+    assert_eq!(
+        footer_tokens(Some(1), Some(256000)),
+        format!("{} / {}", fmt_tokens(1), fmt_tokens(256000))
+    );
 }
 
 mod activity;

@@ -39,6 +39,7 @@ pub enum SlashCommand {
     },
     Copy,
     Status,
+    Context,
     Model {
         id: Option<String>,
     },
@@ -143,6 +144,11 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/status",
                 usage: "/status",
             },
+            "/context" if parts.next().is_none() => SlashCommand::Context,
+            "/context" => SlashCommand::InvalidUsage {
+                command: "/context",
+                usage: "/context",
+            },
             "/model" => parse_model_command(parts),
             "/effort" => match (parts.next(), parts.next()) {
                 (None, _) => SlashCommand::Effort { level: None },
@@ -224,6 +230,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "skill",
     "copy",
     "status",
+    "context",
     "model",
     "effort",
     "rename",
@@ -531,6 +538,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("copy", "Show the latest assistant text", Some("[last]")),
     ("status", "Show session status", None),
+    ("context", "Show context usage by source and prompt", None),
     (
         "model",
         "Show or set the model route",
@@ -661,6 +669,7 @@ mod tests {
                 "skill",
                 "copy",
                 "status",
+                "context",
                 "model",
                 "effort",
                 "rename",
@@ -883,6 +892,27 @@ mod tests {
         assert!(!is_subagent_allowed_command(&SlashCommand::SmallModel {
             id: None
         }));
+    }
+
+    #[test]
+    fn context_command_is_bare_and_public() {
+        assert!(matches!(
+            parse_input("/context"),
+            ParsedInput::Slash(SlashCommand::Context)
+        ));
+        assert!(matches!(
+            parse_input("/context all"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/context",
+                usage: "/context"
+            })
+        ));
+        assert!(BUILTIN_SLASH_NAMES.contains(&"context"));
+        assert!(BUILTIN_COMMANDS.contains(&(
+            "context",
+            "Show context usage by source and prompt",
+            None
+        )));
     }
 
     #[test]

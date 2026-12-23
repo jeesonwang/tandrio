@@ -586,7 +586,7 @@ impl ToolContext {
         Ok(())
     }
 
-    pub(crate) async fn is_absent_for_write(&self, path: &Path) -> Result<bool, BackendError> {
+    pub(crate) async fn is_absent_for_write(&self, path: &Path) -> Result<bool, Box<BackendError>> {
         self.check_write_intent(&self.policy_path(path), true)?;
         let backend = self.file_backend();
         let op = self.backend_operation();
@@ -596,6 +596,10 @@ impl ToolContext {
         select_backend(&self.cancel, backend.is_absent_for_write(&identity, &op)).await
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Keep the public ToolContext error type consistent with FileBackend."
+    )]
     pub async fn read_text_snapshot(&self, path: &Path) -> Result<TextSnapshot, BackendError> {
         self.check_read_path(&self.policy_path(path))?;
         let backend = self.file_backend();
@@ -606,9 +610,15 @@ impl ToolContext {
             select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
         self.check_resolved_path(path, &identity, &authority)?;
         self.check_read_path(&identity.logical_path)?;
-        select_backend(&self.cancel, backend.read_text(&identity, &op)).await
+        select_backend(&self.cancel, backend.read_text(&identity, &op))
+            .await
+            .map_err(BackendError::from)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Keep the public ToolContext error type consistent with FileBackend."
+    )]
     pub async fn read_binary_snapshot(&self, path: &Path) -> Result<Vec<u8>, BackendError> {
         self.check_read_path(&self.policy_path(path))?;
         let backend = self.file_backend();
@@ -619,9 +629,15 @@ impl ToolContext {
             select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
         self.check_resolved_path(path, &identity, &authority)?;
         self.check_read_path(&identity.logical_path)?;
-        select_backend(&self.cancel, backend.read_binary(&identity, &op)).await
+        select_backend(&self.cancel, backend.read_binary(&identity, &op))
+            .await
+            .map_err(BackendError::from)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Keep the public ToolContext error type consistent with FileBackend."
+    )]
     pub async fn list_backend_dir(
         &self,
         path: &Path,
@@ -635,10 +651,16 @@ impl ToolContext {
             select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
         self.check_resolved_path(path, &identity, &authority)?;
         self.check_read_path(&identity.logical_path)?;
-        select_backend(&self.cancel, backend.list_dir(&identity, &op)).await
+        select_backend(&self.cancel, backend.list_dir(&identity, &op))
+            .await
+            .map_err(BackendError::from)
     }
 
     /// Write through the file authority. Unconfirmed commits stay quarantined until a receipt or a proved stop.
+    #[allow(
+        clippy::result_large_err,
+        reason = "Keep the public ToolContext error type consistent with FileBackend."
+    )]
     pub async fn commit_text(
         &self,
         path: &Path,
@@ -671,7 +693,7 @@ impl ToolContext {
                 if error.kind() == BackendErrorKind::Cancelled {
                     BackendError::cancelled_before_start()
                 } else {
-                    error
+                    BackendError::from(error)
                 }
             })?;
         self.check_resolved_path(path, &identity, &authority)?;
@@ -745,11 +767,11 @@ impl ToolContext {
 async fn select_backend<T>(
     cancel: &tokio_util::sync::CancellationToken,
     fut: impl std::future::Future<Output = Result<T, BackendError>>,
-) -> Result<T, BackendError> {
+) -> Result<T, Box<BackendError>> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(BackendError::cancelled()),
-        result = fut => result,
+        _ = cancel.cancelled() => Err(Box::new(BackendError::cancelled())),
+        result = fut => result.map_err(Box::new),
     }
 }
 
@@ -1045,14 +1067,15 @@ impl FileBackend for LocalToolFiles {
         let this = self.clone();
         let logical = path.logical_path.clone();
         let cancel = op.cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<_, Box<BackendError>> {
             if cancel.is_cancelled() {
-                return Err(BackendError::cancelled());
+                return Err(BackendError::cancelled().into());
             }
-            this.snapshot(&logical).map_err(BackendError::from)
+            this.snapshot(&logical)
         })
         .await
         .map_err(|err| BackendError::io(format!("blocking read task failed: {err}")))?
+        .map_err(BackendError::from)
     }
 
     async fn read_binary(
@@ -1066,14 +1089,15 @@ impl FileBackend for LocalToolFiles {
         let this = self.clone();
         let logical = path.logical_path.clone();
         let cancel = op.cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<_, Box<BackendError>> {
             if cancel.is_cancelled() {
-                return Err(BackendError::cancelled());
+                return Err(BackendError::cancelled().into());
             }
-            this.read_bytes(&logical).map_err(BackendError::from)
+            this.read_bytes(&logical)
         })
         .await
         .map_err(|err| BackendError::io(format!("blocking read task failed: {err}")))?
+        .map_err(BackendError::from)
     }
 
     async fn list_dir(
@@ -1088,15 +1112,15 @@ impl FileBackend for LocalToolFiles {
         let logical = path.logical_path.clone();
         let phase = op.phase.clone();
         let cancel = op.cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<_, Box<BackendError>> {
             if cancel.is_cancelled() {
-                return Err(BackendError::cancelled());
+                return Err(BackendError::cancelled().into());
             }
             let entries = std::fs::read_dir(&logical).map_err(map_local_io)?;
             let mut listed = Vec::new();
             for entry in entries {
                 if cancel.is_cancelled() {
-                    return Err(BackendError::cancelled());
+                    return Err(BackendError::cancelled().into());
                 }
                 let entry = entry.map_err(map_local_io)?;
                 let child = entry.path();
@@ -1119,6 +1143,7 @@ impl FileBackend for LocalToolFiles {
         })
         .await
         .map_err(|err| BackendError::io(format!("blocking list_dir task failed: {err}")))?
+        .map_err(BackendError::from)
     }
 
     async fn write_text(

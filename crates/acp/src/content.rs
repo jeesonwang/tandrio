@@ -65,17 +65,15 @@ impl ContentNormalizer {
             message_id,
         }
     }
-    pub async fn prepare(
+    fn checked_blocks(
         &self,
         blocks: Vec<WireContent>,
-        route: &InputCapabilities,
-        store: &ClientContentStore,
-        cancel: CancellationToken,
-    ) -> AcpResult<PreparedPrompt> {
+        cancel: &CancellationToken,
+    ) -> AcpResult<(Vec<Value>, ContentReservation)> {
         if blocks.is_empty() || blocks.len() > self.limits.max_blocks {
             return Err(invalid("prompt block count is invalid"));
         }
-        check_cancel(&cancel)?;
+        check_cancel(cancel)?;
         // Count serialization without allocating, then reserve the Value, encoded sidecar,
         // hash verification copy and text buffers before materializing them.
         let mut size = Counter(0);
@@ -100,6 +98,37 @@ impl ContentNormalizer {
             })
             .collect::<Result<_, _>>()
             .map_err(|_| invalid("invalid content"))?;
+        Ok((raw, guard))
+    }
+
+    /// A pure text query needs the usual input checks but no published sidecar.
+    pub(crate) fn transient_text(
+        &self,
+        blocks: Vec<Value>,
+        cancel: &CancellationToken,
+    ) -> AcpResult<(String, ContentReservation)> {
+        let (raw, guard) = self.checked_blocks(
+            blocks.into_iter().map(WireContent::Unknown).collect(),
+            cancel,
+        )?;
+        let text = crate::commands::pure_text(&raw).ok_or_else(|| invalid("expected text"))?;
+        if metadata_bytes(&raw[0])? > self.limits.metadata_bytes {
+            return Err(invalid("content metadata is too large"));
+        }
+        if text.len() > self.limits.text_bytes {
+            return Err(invalid("prompt text is too large"));
+        }
+        Ok((text, guard))
+    }
+
+    pub async fn prepare(
+        &self,
+        blocks: Vec<WireContent>,
+        route: &InputCapabilities,
+        store: &ClientContentStore,
+        cancel: CancellationToken,
+    ) -> AcpResult<PreparedPrompt> {
+        let (raw, guard) = self.checked_blocks(blocks, &cancel)?;
         // Reject content that no current encoder can handle before an earlier
         // image is persisted. Image cleanup can itself fail, so known-invalid
         // input should not create an avoidable cleanup obligation.
@@ -160,25 +189,7 @@ impl ContentNormalizer {
         let mut attachment_bytes = 0usize;
         for block in &raw {
             check_cancel(cancel)?;
-            // Fields other than payload text/data are descriptions, annotations and meta.
-            let mut count = Counter(0);
-            if let Some(object) = block.as_object() {
-                for (key, value) in object {
-                    if key != "text" && key != "data" && key != "resource" {
-                        serde_json::to_writer(&mut count, &(key, value))
-                            .map_err(|_| invalid("invalid metadata"))?;
-                    }
-                }
-            }
-            if let Some(resource) = block.get("resource").and_then(Value::as_object) {
-                for (key, value) in resource {
-                    if key != "text" && key != "blob" {
-                        serde_json::to_writer(&mut count, &(key, value))
-                            .map_err(|_| invalid("invalid resource metadata"))?;
-                    }
-                }
-            }
-            metadata = metadata.saturating_add(count.0);
+            metadata = metadata.saturating_add(metadata_bytes(block)?);
             if metadata > self.limits.metadata_bytes {
                 return Err(invalid("content metadata is too large"));
             }
@@ -368,6 +379,28 @@ impl ContentNormalizer {
         });
         Ok(())
     }
+}
+
+fn metadata_bytes(block: &Value) -> AcpResult<usize> {
+    // Fields other than payload text/data are descriptions, annotations and meta.
+    let mut count = Counter(0);
+    if let Some(object) = block.as_object() {
+        for (key, value) in object {
+            if key != "text" && key != "data" && key != "resource" {
+                serde_json::to_writer(&mut count, &(key, value))
+                    .map_err(|_| invalid("invalid metadata"))?;
+            }
+        }
+    }
+    if let Some(resource) = block.get("resource").and_then(Value::as_object) {
+        for (key, value) in resource {
+            if key != "text" && key != "blob" {
+                serde_json::to_writer(&mut count, &(key, value))
+                    .map_err(|_| invalid("invalid resource metadata"))?;
+            }
+        }
+    }
+    Ok(count.0)
 }
 
 fn reject_excess_images(

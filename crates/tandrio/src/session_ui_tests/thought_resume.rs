@@ -39,7 +39,7 @@ async fn resume_and_expand_thought(path: PathBuf) -> String {
     .await
     .unwrap();
     let events = handle.subscribe().unwrap();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = input_event_channel();
     let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
     view.hosted = true;
     let pickers = view.session_pickers.clone();

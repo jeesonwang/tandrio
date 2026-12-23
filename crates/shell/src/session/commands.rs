@@ -555,6 +555,12 @@ pub enum SessionCommand {
     ReadConfig {
         respond_to: oneshot::Sender<super::CommittedConfig>,
     },
+    SamplingBlocked {
+        respond_to: oneshot::Sender<bool>,
+    },
+    ContextSnapshot {
+        respond_to: oneshot::Sender<Result<super::ContextReport, String>>,
+    },
     SetModel {
         model: String,
         context_window: Option<u64>,
@@ -564,12 +570,7 @@ pub enum SessionCommand {
     SetRoute {
         route_name: String,
         model_id: String,
-        respond_to: oneshot::Sender<Result<(), String>>,
-    },
-    SwitchModelWithRecovery {
-        route_name: String,
-        model_id: String,
-        respond_to: oneshot::Sender<Result<super::ModelSwitchSuccess, super::ModelSwitchError>>,
+        respond_to: oneshot::Sender<Result<super::RouteChange, String>>,
     },
     SetEffort {
         level: ThinkingLevel,
@@ -706,6 +707,13 @@ pub enum SessionCommand {
     /// Reliable sessions hold the next queued turn until the adapter finishes its barrier.
     ReleaseTurn {
         prompt_id: String,
+    },
+    /// Reserve a local turn and publish its echo without storing a user item.
+    StartLocalQuery {
+        prompt_id: String,
+        text: String,
+        cancel: tokio_util::sync::CancellationToken,
+        respond_to: oneshot::Sender<Result<(), String>>,
     },
     /// Insert a client user and echo it without starting a sampler turn.
     InsertLocal {

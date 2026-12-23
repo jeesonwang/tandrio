@@ -65,8 +65,9 @@ impl ForegroundBashEntry {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub enum ActiveBashCallState {
+    #[default]
     Idle,
     Spawned {
         call_id: String,
@@ -82,12 +83,6 @@ pub enum ActiveBashCallState {
     Finishing {
         call_id: String,
     },
-}
-
-impl Default for ActiveBashCallState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

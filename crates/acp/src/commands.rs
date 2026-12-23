@@ -233,6 +233,14 @@ impl CommandExecutor {
             }
             SlashCommand::Copy => Ok(done(copy_text(cell).await?)),
             SlashCommand::Status => Ok(done(status_text(cell).await?)),
+            SlashCommand::Context => {
+                let report = cell
+                    .handle()
+                    .context_snapshot()
+                    .await
+                    .map_err(ProtocolError::internal)?;
+                Ok(done(cell.context_text(&report)?))
+            }
             SlashCommand::Model { id } => self.model(cell, id).await,
             SlashCommand::SmallModel { .. } => Ok(done(
                 "configure [small_model] in config.toml or from the TUI via /model --small <model>"
@@ -250,7 +258,11 @@ impl CommandExecutor {
             SlashCommand::Agents => Ok(done(roles_text(cell))),
             SlashCommand::Tasks => Ok(done(tasks_text(cell).await)),
             SlashCommand::InvalidUsage { command, usage } => {
-                Ok(done(format!("invalid usage for {command}; usage: {usage}")))
+                let text = format!("invalid usage for {command}; usage: {usage}");
+                if command == "/context" {
+                    cell.check_context_text(&text)?;
+                }
+                Ok(done(text))
             }
             SlashCommand::Unknown(raw) => Ok(done(unknown_text(&raw))),
         }
@@ -728,13 +740,15 @@ async fn settings_text(cell: &SessionCell) -> AcpResult<String> {
         .config_snapshot()
         .await
         .map_err(ProtocolError::internal)?;
+    let window = snapshot
+        .known_context_window()
+        .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
     Ok(format!(
-        "model {}/{}\nmode {:?}\ncompact {}%\nwindow {}\nmax output {}",
+        "model {}/{}\nmode {:?}\ncompact {}%\nwindow {window}\nmax output {}",
         snapshot.route.route_name,
         snapshot.route.model_id,
         snapshot.mode,
         snapshot.compact_threshold,
-        snapshot.context_window,
         snapshot.max_output
     ))
 }

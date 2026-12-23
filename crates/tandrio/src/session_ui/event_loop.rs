@@ -9,7 +9,7 @@ use crossterm::event::{
 };
 use sampler::SamplerConfig;
 use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{
     read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards, ShowTimestamps,
@@ -18,19 +18,22 @@ use crate::config::{
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::ToastKind;
 use crate::tui::{skill_slash_entries, NullView, SessionView, SystemKind};
-use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
+use crate::ui::{
+    InputEvent, InputEventReceiver, OverlayCommand, OverlayKind, PromptQueueView,
+    SESSION_INPUT_CHANNEL_CAPACITY,
+};
 
 use super::commands::send_prompt;
 use super::overlay_build::{
-    current_only_catalog, ephemeral_info, finish_model_switch, finish_skills_reload, mcp_tools_map,
-    model_notice, notify_user, refresh_mcps_overlay, session_operation_error, show_rewind_report,
-    sync_changes_parent_name, sync_changes_parent_name_for_prompt_started,
+    current_only_catalog, ephemeral_info, finish_route_receipt, finish_skills_reload,
+    mcp_tools_map, model_notice, notify_user, refresh_mcps_overlay, session_operation_error,
+    show_rewind_report, sync_changes_parent_name, sync_changes_parent_name_for_prompt_started,
     sync_changes_parent_name_from_items, sync_skills_cache_and_view, SkillReloadContext,
 };
 use super::rail_tasks::RailTaskRefresh;
 use super::runtime::{
-    publish_model_footer, AfterCancel, ResumeScanWorker, RouteMemory, SessionRuntime,
-    StatusSnapshot,
+    publish_model_footer, AfterCancel, ResumeScanWorker, RouteHealthCheck, RouteMemory,
+    RouteReceipt, SessionRuntime, StatusSnapshot, ROUTE_INPUT_QUEUE_CAPACITY,
 };
 use super::runtime::{RewindOperation, RewindUpdate};
 use super::session_ops::{
@@ -46,8 +49,8 @@ use super::session_ops::{
 };
 use super::TerminalEvents;
 
-fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
-    rt.sync_status_from_live();
+async fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    rt.sync_status_from_committed().await;
     rt.status.effort_auto = rt.handle.effort_auto();
     publish_model_footer(view, &rt.status, &rt.catalog);
     view.set_context_window(rt.status.context_window);
@@ -61,6 +64,118 @@ fn publish_running_tasks(
     let tasks = handle.running_tasks();
     rail_tasks.observe_running(&tasks);
     view.set_running_tasks(&tasks);
+}
+
+fn route_input_receiver_ready(rt: &SessionRuntime) -> bool {
+    rt.route_receipt.is_none() || rt.route_input_queue.len() < ROUTE_INPUT_QUEUE_CAPACITY
+}
+
+enum RouteUpdate {
+    Receipt(Result<Result<shell::RouteChange, String>, tokio::sync::oneshot::error::RecvError>),
+    Health(Option<bool>),
+}
+
+async fn finish_route_switch(
+    rt: &mut SessionRuntime,
+    update: RouteUpdate,
+    view: &mut dyn SessionView,
+) -> Option<i32> {
+    let mut pending = rt.route_receipt.take()?;
+    let current = pending.session_id == rt.handle.session_id()
+        && pending.request_sequence == rt.route_request_sequence;
+    if !current || rt.replace_phase.is_some() {
+        rt.reject_route_inputs(view, "Queued input rejected because the session changed");
+        rt.replaying_route_inputs = false;
+        rt.route_input_replay_cancelled = false;
+        if !matches!(rt.replace_phase, Some(SessionReplacePhase::Creating { .. })) {
+            view.set_ui_operation(None);
+        }
+        return None;
+    }
+
+    let (res, blocked) = match update {
+        RouteUpdate::Receipt(Ok(Err(failure)))
+            if failure != "cancelled"
+                && !rt.route_input_replay_cancelled
+                && !rt.route_input_queue.is_empty() =>
+        {
+            // The failure alone cannot distinguish rollback from blocked sampling.
+            // Keep the route busy while the event loop services controls.
+            let rx = rt.handle.sampling_blocked();
+            pending.health = Some(RouteHealthCheck { failure, rx });
+            rt.route_receipt = Some(pending);
+            return None;
+        }
+        RouteUpdate::Receipt(res) => (res, None),
+        RouteUpdate::Health(blocked) => {
+            let health = pending
+                .health
+                .take()
+                .expect("health update requires a pending check");
+            (Ok(Err(health.failure)), blocked)
+        }
+    };
+    let changed = matches!(res, Ok(Ok(shell::RouteChange::Changed)));
+    let (committed, config_error) = if changed {
+        match rt.handle.config_snapshot().await {
+            Ok(snapshot) => (Some(snapshot), None),
+            Err(err) => (None, Some(err)),
+        }
+    } else {
+        (None, None)
+    };
+    // Unchanged already certifies an unblocked route.
+    let rejection = match &res {
+        _ if rt.route_input_queue.is_empty() => None,
+        _ if rt.route_input_replay_cancelled => Some("Queued input cancelled during model switch"),
+        Ok(Ok(_)) if config_error.is_none() => None,
+        Ok(Err(error)) if error == "cancelled" => {
+            Some("Queued input cancelled during model switch")
+        }
+        Ok(Err(_)) => match blocked {
+            Some(false) => None,
+            Some(true) => Some("Queued input rejected because sampling is blocked"),
+            None => Some("Queued input rejected because the model route is unconfirmed"),
+        },
+        Err(_) | Ok(Ok(_)) => Some("Queued input rejected because the model route is unconfirmed"),
+    };
+    finish_route_receipt(
+        pending,
+        res,
+        &rt.catalog,
+        &rt.route_memory,
+        &mut rt.status,
+        &mut rt.images_omitted_noted,
+        view,
+        committed.as_ref(),
+        config_error.as_deref(),
+    );
+    if changed {
+        let effort_auto = rt.handle.effort_auto();
+        if rt.status.effort_auto != effort_auto {
+            rt.status.effort_auto = effort_auto;
+            publish_model_footer(view, &rt.status, &rt.catalog);
+        }
+    }
+    rt.route_input_replay_cancelled = false;
+    if let Some(reason) = rejection {
+        rt.reject_route_inputs(view, reason);
+        return None;
+    }
+
+    // Stop at the next switch. Its receipt owns the untouched FIFO suffix.
+    rt.replaying_route_inputs = true;
+    while rt.route_receipt.is_none() {
+        let Some(input) = rt.route_input_queue.pop_front() else {
+            break;
+        };
+        if let Some(code) = rt.dispatch_input(input, view).await {
+            rt.replaying_route_inputs = false;
+            return Some(code);
+        }
+    }
+    rt.replaying_route_inputs = false;
+    None
 }
 
 fn publish_bound_changes(
@@ -85,7 +200,7 @@ fn maybe_clear_idle_cancelling(rt: &SessionRuntime, view: &mut dyn SessionView) 
         && rt.replace_phase.is_none()
         && rt.queue.running_prompt_id.is_none()
         && rt.compact_rx.is_none()
-        && rt.pending_model_switch.is_none()
+        && rt.route_receipt.is_none()
         && rt.mcp_rx.is_none()
         && rt.skills_rx.is_none()
         && rt.reload_rx.is_none()
@@ -102,7 +217,7 @@ pub async fn run_session_loop(
     events: SessionEventReceiver,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
-    input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    input_rx: InputEventReceiver,
     first_prompt: Option<String>,
     sampler: SamplerConfig,
     wiring: SessionWiring,
@@ -157,8 +272,8 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     events: SessionEventReceiver,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
-    input_rx: mpsc::UnboundedReceiver<InputEvent>,
-    term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
+    input_rx: InputEventReceiver,
+    term_rx: Option<TerminalEventReceiver>,
     first_prompt: Option<String>,
     sampler: SamplerConfig,
     wiring: SessionWiring,
@@ -203,11 +318,142 @@ struct BoundPermissionKey {
     last_seen: Instant,
 }
 
+#[derive(Debug)]
 pub(crate) struct CapturedTerminalEvent {
     pub(crate) event: Event,
     pub(crate) prompt_id: Option<uuid::Uuid>,
     blocked_prompt: Option<uuid::Uuid>,
     captured_at: Instant,
+}
+
+// One bounded FIFO covers the session lane and one extra burst from the
+// physical reader. Paste buffers also have a shared allocation budget.
+const TERMINAL_EVENT_CAPACITY: usize = 2 * SESSION_INPUT_CHANNEL_CAPACITY;
+const TERMINAL_PASTE_BYTES: usize = 4 * 1024 * 1024;
+const TERMINAL_EVENT_CONTROL_CAPACITY: usize = 8;
+const TERMINAL_OVERLOAD: &str =
+    "Terminal input limit exceeded. Some input was rejected. Check your draft before submitting.";
+
+const TERMINAL_SUBMIT_HELD: &str =
+    "Input lost. Review your draft, then press Right Arrow to unlock submission.";
+
+struct NormalTerminalEvent {
+    captured: CapturedTerminalEvent,
+    _paste_bytes: Option<OwnedSemaphorePermit>,
+    hold_submission: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct TerminalEventSender {
+    normal: mpsc::Sender<NormalTerminalEvent>,
+    paste_bytes: Arc<Semaphore>,
+    control: mpsc::Sender<CapturedTerminalEvent>,
+    overload: mpsc::Sender<()>,
+}
+
+pub(crate) struct TerminalEventReceiver {
+    normal: mpsc::Receiver<NormalTerminalEvent>,
+    control: mpsc::Receiver<CapturedTerminalEvent>,
+    overload: mpsc::Receiver<()>,
+}
+
+fn terminal_event_is_control(event: &Event) -> bool {
+    match event {
+        Event::Resize(..) => true,
+        Event::Key(key) => {
+            key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn terminal_event_channel() -> (TerminalEventSender, TerminalEventReceiver) {
+    let (normal, normal_rx) = mpsc::channel(TERMINAL_EVENT_CAPACITY);
+    let (control, control_rx) = mpsc::channel(TERMINAL_EVENT_CONTROL_CAPACITY);
+    let (overload, overload_rx) = mpsc::channel(1);
+    (
+        TerminalEventSender {
+            normal,
+            paste_bytes: Arc::new(Semaphore::new(TERMINAL_PASTE_BYTES)),
+            control,
+            overload,
+        },
+        TerminalEventReceiver {
+            normal: normal_rx,
+            control: control_rx,
+            overload: overload_rx,
+        },
+    )
+}
+
+impl TerminalEventSender {
+    fn try_send_normal(
+        &self,
+        captured: CapturedTerminalEvent,
+        hold_submission: bool,
+    ) -> Result<(), CapturedTerminalEvent> {
+        let permit = if let Event::Paste(text) = &captured.event {
+            let Ok(bytes) = u32::try_from(text.capacity()) else {
+                return Err(captured);
+            };
+            let Ok(permit) = Arc::clone(&self.paste_bytes).try_acquire_many_owned(bytes) else {
+                return Err(captured);
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        self.normal
+            .try_send(NormalTerminalEvent {
+                captured,
+                _paste_bytes: permit,
+                hold_submission,
+            })
+            .map_err(|error| error.into_inner().captured)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send(&self, event: CapturedTerminalEvent) -> Result<(), CapturedTerminalEvent> {
+        if terminal_event_is_control(&event.event) {
+            self.control
+                .try_send(event)
+                .map_err(|error| error.into_inner())
+        } else {
+            self.try_send_normal(event, false)
+        }
+    }
+}
+
+impl TerminalEventReceiver {
+    async fn recv(
+        &mut self,
+        normal_ready: bool,
+    ) -> Option<Result<CapturedTerminalEvent, &'static str>> {
+        tokio::select! {
+            biased;
+            Some(event) = self.control.recv() => Some(Ok(event)),
+            // Drain accepted input first when possible. A pending overload
+            // pauses normal admission, so this cannot starve the warning.
+            Some(event) = self.normal.recv(), if normal_ready => {
+                // Intercept before the composer can consume the draft.
+                if event.hold_submission {
+                    Some(Err(TERMINAL_SUBMIT_HELD))
+                } else {
+                    Some(Ok(event.captured))
+                }
+            },
+            Some(()) = self.overload.recv() => Some(Err(TERMINAL_OVERLOAD)),
+            else => {
+                if !normal_ready && !self.normal.is_empty() {
+                    // The reader closed with accepted input still awaiting a route receipt.
+                    std::future::pending().await
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -422,41 +668,479 @@ impl CapturedTerminalEvent {
     }
 }
 
-pub(crate) fn spawn_crossterm_events(
-    host: Arc<InteractivePermission>,
-) -> mpsc::UnboundedReceiver<CapturedTerminalEvent> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        let mut capture = TerminalEventCapture::default();
-        let mut prompt_id = None;
-        while !tx.is_closed() {
-            let presented = host.presented_prompt();
-            let timeout = if presented == prompt_id {
-                Duration::from_millis(25)
-            } else {
-                Duration::ZERO
-            };
-            match event::poll(timeout) {
-                Ok(true) => match event::read() {
-                    Ok(event) => {
-                        let guidance_active =
-                            prompt_id.is_some() && host.guidance_prompt() == prompt_id;
-                        if tx
-                            .send(capture.capture_with_guidance(event, prompt_id, guidance_active))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                },
-                // Drain already-ready input under its previous ID before arming a frame.
-                Ok(false) => prompt_id = presented,
-                Err(_) => break,
-            }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmitGuard {
+    Ready,
+    NeedAcknowledgement,
+    AwaitingRightArrow,
+}
+
+// Keep this in sync with TuiView::handle_input_key. Shift/Alt+Enter edits
+// the draft, while Ctrl+Enter, Ctrl+Q and Ctrl+O submit it.
+fn terminal_submit_key(event: &Event) -> Option<KeyEventKind> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+    let submits = match key.code {
+        KeyCode::Enter => !key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT),
+        KeyCode::Char('q' | 'Q' | 'o' | 'O') => key.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
+    };
+    submits.then_some(key.kind)
+}
+
+/// Routes raw terminal events into the bounded lanes without letting a normal
+/// send prevent immediately classifiable control events from being read.
+struct TerminalEventProducer {
+    tx: TerminalEventSender,
+    capture: TerminalEventCapture,
+    submit_guard: SubmitGuard,
+}
+
+impl TerminalEventProducer {
+    fn new(tx: TerminalEventSender) -> Self {
+        Self {
+            tx,
+            capture: TerminalEventCapture::default(),
+            submit_guard: SubmitGuard::Ready,
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.normal.is_closed()
+    }
+
+    fn push_event(
+        &mut self,
+        event: Event,
+        prompt_id: Option<uuid::Uuid>,
+        guidance_active: bool,
+    ) -> Result<(), ()> {
+        let control = terminal_event_is_control(&event);
+        let captured = self
+            .capture
+            .capture_with_guidance(event, prompt_id, guidance_active);
+        if control {
+            return self.tx.control.blocking_send(captured).map_err(|_| ());
+        }
+        // The physical reader cannot wait for normal capacity: the next key
+        // may be Ctrl-C. Reject the rest of the burst (including Enter) until
+        // the UI sees the warning. Repeated overloads share one pending notice.
+        if self.tx.overload.capacity() == 0 {
+            return Ok(());
+        }
+        // A legacy terminal may send an unlimited stream of Press events
+        // while Enter is held. Require a distinct acknowledgement key after
+        // the first blocked submit. Never rebind older queued input to it.
+        if self.submit_guard == SubmitGuard::AwaitingRightArrow
+            && matches!(&captured.event, Event::Key(key)
+                if key.kind == KeyEventKind::Press && key.code == KeyCode::Right
+                    && key.modifiers.is_empty())
+        {
+            self.submit_guard = SubmitGuard::Ready;
+            return Ok(());
+        }
+        let submit = terminal_submit_key(&captured.event);
+        if submit == Some(KeyEventKind::Repeat) && self.submit_guard != SubmitGuard::Ready {
+            return Ok(());
+        }
+        let hold = submit == Some(KeyEventKind::Press) && self.submit_guard != SubmitGuard::Ready;
+        if self.tx.try_send_normal(captured, hold).is_err() {
+            self.submit_guard = SubmitGuard::NeedAcknowledgement;
+            match self.tx.overload.try_send(()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Closed(())) => return Err(()),
+            }
+        } else if hold {
+            self.submit_guard = SubmitGuard::AwaitingRightArrow;
+        }
+        Ok(())
+    }
+}
+
+trait TerminalEventSource {
+    fn poll(&mut self, timeout: Duration) -> Result<bool, ()>;
+    fn read(&mut self) -> Result<Event, ()>;
+}
+
+struct CrosstermEventSource;
+
+impl TerminalEventSource for CrosstermEventSource {
+    fn poll(&mut self, timeout: Duration) -> Result<bool, ()> {
+        event::poll(timeout).map_err(|_| ())
+    }
+
+    fn read(&mut self) -> Result<Event, ()> {
+        event::read().map_err(|_| ())
+    }
+}
+
+fn run_crossterm_event_reader<S: TerminalEventSource>(
+    host: Arc<InteractivePermission>,
+    mut producer: TerminalEventProducer,
+    mut source: S,
+) {
+    let mut prompt_id = None;
+    while !producer.is_closed() {
+        let presented = host.presented_prompt();
+        let timeout = if presented == prompt_id {
+            Duration::from_millis(25)
+        } else {
+            Duration::ZERO
+        };
+        match source.poll(timeout) {
+            Ok(true) => match source.read() {
+                Ok(event) => {
+                    let guidance_active =
+                        prompt_id.is_some() && host.guidance_prompt() == prompt_id;
+                    if producer
+                        .push_event(event, prompt_id, guidance_active)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            },
+            // Drain already-ready input under its previous ID before arming a frame.
+            Ok(false) => prompt_id = presented,
+            Err(_) => break,
+        }
+    }
+}
+
+pub(crate) fn spawn_crossterm_events(host: Arc<InteractivePermission>) -> TerminalEventReceiver {
+    let (tx, rx) = terminal_event_channel();
+    std::thread::spawn(move || {
+        run_crossterm_event_reader(host, TerminalEventProducer::new(tx), CrosstermEventSource);
     });
     rx
+}
+
+#[cfg(test)]
+#[test]
+fn crossterm_producer_keeps_control_events_reachable_during_normal_backpressure() {
+    use crossterm::event::KeyEvent;
+
+    let (tx, mut rx) = terminal_event_channel();
+    let mut producer = TerminalEventProducer::new(tx);
+
+    for index in 0..=SESSION_INPUT_CHANNEL_CAPACITY {
+        producer
+            .push_event(Event::Paste(format!("ordinary event {index}")), None, false)
+            .expect("producer accepts ordinary events without dropping them");
+    }
+
+    for event in [
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        Event::Resize(120, 40),
+    ] {
+        producer
+            .push_event(event, None, false)
+            .expect("control event must use the independent lane");
+    }
+
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    for _ in 0..3 {
+        let captured = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), rx.recv(false)).await })
+            .expect("control event should not wait on normal lane")
+            .expect("control lane remains open")
+            .expect("within input budget");
+        assert!(terminal_event_is_control(&captured.event));
+    }
+
+    for index in 0..=SESSION_INPUT_CHANNEL_CAPACITY {
+        let captured = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), rx.recv(true)).await })
+            .expect("ordinary event should remain queued")
+            .expect("normal lane remains open")
+            .expect("within input budget");
+        assert_eq!(
+            captured.event,
+            Event::Paste(format!("ordinary event {index}"))
+        );
+    }
+    drop(producer);
+    drop(rx);
+}
+
+#[cfg(test)]
+#[test]
+fn crossterm_producer_keeps_control_events_reachable_while_normal_send_blocks() {
+    use crossterm::event::KeyEvent;
+    use std::collections::VecDeque;
+
+    let (tx, mut rx) = terminal_event_channel();
+
+    for index in 0..SESSION_INPUT_CHANNEL_CAPACITY {
+        tx.send(
+            TerminalEventCapture::default()
+                .capture(Event::Paste(format!("already queued event {index}")), None),
+        )
+        .expect("normal lane should accept its capacity");
+    }
+
+    let (permission, _asks) = InteractivePermission::pair();
+    let events = VecDeque::from([
+        Event::Paste("ordinary event 1 behind the full lane".to_string()),
+        Event::Paste("ordinary event 2 behind the full lane".to_string()),
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        Event::Resize(120, 40),
+    ]);
+    let reader = std::thread::spawn(move || {
+        run_crossterm_event_reader(
+            permission,
+            TerminalEventProducer::new(tx),
+            ScriptedTerminalEventSource { events },
+        );
+    });
+
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let controls = runtime.block_on(async {
+        let mut controls = Vec::new();
+        for _ in 0..3 {
+            controls.push(
+                tokio::time::timeout(Duration::from_secs(1), rx.recv(false))
+                    .await
+                    .expect("control event should not wait on normal lane")
+                    .expect("control lane remains open")
+                    .expect("within input budget")
+                    .event,
+            );
+        }
+        controls
+    });
+    assert_eq!(
+        controls,
+        vec![
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Event::Resize(120, 40),
+        ]
+    );
+
+    for index in 0..SESSION_INPUT_CHANNEL_CAPACITY {
+        let captured = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), rx.recv(true)).await })
+            .expect("ordinary event should remain queued")
+            .expect("normal lane remains open")
+            .expect("within input budget");
+        assert_eq!(
+            captured.event,
+            Event::Paste(format!("already queued event {index}"))
+        );
+    }
+    for index in 1..=2 {
+        let captured = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), rx.recv(true)).await })
+            .expect("ordinary event should be released after normal capacity drains")
+            .expect("normal lane remains open")
+            .expect("within input budget");
+        assert_eq!(
+            captured.event,
+            Event::Paste(format!("ordinary event {index} behind the full lane"))
+        );
+    }
+
+    reader.join().expect("physical reader should exit cleanly");
+    drop(rx);
+}
+
+#[cfg(test)]
+#[test]
+fn crossterm_full_fifo_reports_overload_and_still_reads_controls() {
+    use crossterm::event::KeyEvent;
+
+    let (tx, mut rx) = terminal_event_channel();
+    let (permission, _asks) = InteractivePermission::pair();
+    let controls = [
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        Event::Resize(120, 40),
+    ];
+    let events = (0..TERMINAL_EVENT_CAPACITY * 3)
+        .map(|index| Event::Paste(index.to_string()))
+        .chain(controls.iter().cloned())
+        .collect();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    let reader = std::thread::spawn(move || {
+        run_crossterm_event_reader(
+            permission,
+            TerminalEventProducer::new(tx),
+            ScriptedTerminalEventSource { events },
+        );
+        let _ = finished.send(());
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(1), done)
+            .await
+            .expect("full FIFO must not stop the reader before the controls")
+            .unwrap();
+        assert_eq!(rx.normal.len(), TERMINAL_EVENT_CAPACITY);
+        assert_eq!(rx.control.len(), controls.len());
+        assert_eq!(rx.overload.len(), 1);
+        for expected in controls {
+            assert_eq!(rx.recv(false).await.unwrap().unwrap().event, expected);
+        }
+        assert_eq!(
+            rx.recv(false).await.unwrap().unwrap_err(),
+            TERMINAL_OVERLOAD
+        );
+        for index in 0..TERMINAL_EVENT_CAPACITY {
+            let event = rx.recv(true).await.unwrap().unwrap();
+            assert_eq!(event.event, Event::Paste(index.to_string()));
+        }
+        assert!(rx.recv(true).await.is_none());
+    });
+    reader.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn crossterm_paste_budget_bounds_retained_bytes_and_recovers_after_drain() {
+    use crossterm::event::KeyEvent;
+
+    let (tx, mut rx) = terminal_event_channel();
+    let mut producer = TerminalEventProducer::new(tx);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let receive = |rx: &mut TerminalEventReceiver, normal_ready| {
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), rx.recv(normal_ready))
+                .await
+                .expect("terminal delivery timed out")
+                .expect("terminal lane closed")
+        })
+    };
+    let half = TERMINAL_PASTE_BYTES / 2;
+    for _ in 0..2 {
+        producer
+            .push_event(Event::Paste("x".repeat(half)), None, false)
+            .unwrap();
+    }
+    producer
+        .push_event(Event::Paste("overflow".into()), None, false)
+        .unwrap();
+    producer
+        .push_event(Event::Key(KeyCode::Enter.into()), None, false)
+        .unwrap();
+    let interrupt = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    producer.push_event(interrupt.clone(), None, false).unwrap();
+    assert_eq!(receive(&mut rx, false).unwrap().event, interrupt);
+    assert_eq!(receive(&mut rx, false).unwrap_err(), TERMINAL_OVERLOAD);
+    assert_eq!(rx.normal.len(), 2);
+    for _ in 0..2 {
+        assert!(matches!(receive(&mut rx, true).unwrap().event,
+            Event::Paste(text) if text.len() == half));
+    }
+
+    // Charge spare capacity as well as the visible UTF-8 bytes.
+    let oversized = String::with_capacity(TERMINAL_PASTE_BYTES + 1);
+    producer
+        .push_event(Event::Paste(oversized), None, false)
+        .unwrap();
+    assert_eq!(receive(&mut rx, false).unwrap_err(), TERMINAL_OVERLOAD);
+    producer
+        .push_event(Event::Paste("retry".into()), None, false)
+        .unwrap();
+    drop(producer);
+    assert_eq!(
+        receive(&mut rx, true).unwrap().event,
+        Event::Paste("retry".into())
+    );
+    assert!(runtime.block_on(rx.recv(true)).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn crossterm_late_submit_after_overload_requires_a_fresh_confirmation() {
+    use crossterm::event::KeyEvent;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for key in [
+        KeyEvent::from(KeyCode::Enter),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+    ] {
+        let (tx, mut rx) = terminal_event_channel();
+        let mut producer = TerminalEventProducer::new(tx);
+        let receive = |rx: &mut TerminalEventReceiver, normal_ready| {
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), rx.recv(normal_ready))
+                    .await
+                    .expect("terminal delivery timed out")
+                    .expect("terminal lane closed")
+            })
+        };
+        // Deliver the warning before draining older accepted events. An Enter
+        // captured before the lost paste cannot acknowledge that loss.
+        let enter = Event::Key(KeyCode::Enter.into());
+        producer.push_event(enter.clone(), None, false).unwrap();
+        producer
+            .push_event(Event::Paste("prefix".into()), None, false)
+            .unwrap();
+        let oversized = String::with_capacity(TERMINAL_PASTE_BYTES + 1);
+        producer
+            .push_event(Event::Paste(oversized), None, false)
+            .unwrap();
+        assert_eq!(receive(&mut rx, false).unwrap_err(), TERMINAL_OVERLOAD);
+        let interrupt = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        producer.push_event(interrupt.clone(), None, false).unwrap();
+        assert_eq!(receive(&mut rx, false).unwrap().event, interrupt);
+        producer
+            .push_event(Event::Paste("suffix".into()), None, false)
+            .unwrap();
+        producer.push_event(Event::Key(key), None, false).unwrap();
+        let mut repeated = key;
+        repeated.kind = KeyEventKind::Repeat;
+        producer
+            .push_event(Event::Key(repeated), None, false)
+            .unwrap();
+        assert_eq!(receive(&mut rx, true).unwrap().event, enter);
+        for text in ["prefix", "suffix"] {
+            assert_eq!(
+                receive(&mut rx, true).unwrap().event,
+                Event::Paste(text.into())
+            );
+        }
+        assert_eq!(receive(&mut rx, true).unwrap_err(), TERMINAL_SUBMIT_HELD);
+        assert!(rx.normal.is_empty());
+        // A held key on a legacy terminal reports Press rather than Repeat.
+        for _ in 0..3 {
+            producer.push_event(Event::Key(key), None, false).unwrap();
+            assert_eq!(receive(&mut rx, true).unwrap_err(), TERMINAL_SUBMIT_HELD);
+        }
+        producer
+            .push_event(Event::Key(KeyCode::Right.into()), None, false)
+            .unwrap();
+        producer.push_event(Event::Key(key), None, false).unwrap();
+        assert_eq!(receive(&mut rx, true).unwrap().event, Event::Key(key));
+    }
+}
+
+#[cfg(test)]
+struct ScriptedTerminalEventSource {
+    events: std::collections::VecDeque<Event>,
+}
+
+#[cfg(test)]
+impl TerminalEventSource for ScriptedTerminalEventSource {
+    fn poll(&mut self, _timeout: Duration) -> Result<bool, ()> {
+        if self.events.is_empty() {
+            Err(())
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn read(&mut self) -> Result<Event, ()> {
+        self.events.pop_front().ok_or(())
+    }
 }
 
 /// Only the interactive terminal waits here. No initial prompt has been dispatched yet.
@@ -465,7 +1149,7 @@ pub(super) async fn confirm_workspace_trust(
     trust: &super::startup_trust::StartupTrust,
     path: &std::path::Path,
     permission: &InteractivePermission,
-    input: &mut mpsc::UnboundedReceiver<CapturedTerminalEvent>,
+    input: &mut TerminalEventReceiver,
     view: &mut crate::tui::TuiView,
 ) -> Result<(), i32> {
     let Some(workspace) = handle.trust_workspace() else {
@@ -525,7 +1209,7 @@ pub(super) async fn confirm_workspace_trust(
 #[tokio::test]
 async fn trust_paging_rejects_a_queued_choice_until_the_decision_frame() {
     let (permission, _asks) = InteractivePermission::pair();
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = terminal_event_channel();
     let mut card = crate::tui::startup_trust::TrustCard::new(
         std::path::Path::new(&format!("/work/{}", "folder/".repeat(30))),
         shell::PermissionMode::Default,
@@ -551,7 +1235,7 @@ async fn trust_paging_rejects_a_queued_choice_until_the_decision_frame() {
 async fn prompt_workspace_root(
     card: &mut crate::tui::startup_trust::TrustCard,
     permission: &InteractivePermission,
-    input: &mut mpsc::UnboundedReceiver<CapturedTerminalEvent>,
+    input: &mut TerminalEventReceiver,
     view: &mut crate::tui::TuiView,
 ) -> Result<Option<bool>, i32> {
     use crate::tui::startup_trust::Action;
@@ -564,15 +1248,19 @@ async fn prompt_workspace_root(
     let result = loop {
         let event = tokio::select! {
             code = signals.recv() => break Err(code),
-            event = input.recv() => match event {
-                Some(captured) if captured.blocked_prompt == Some(id) => {
+            event = input.recv(true) => match event {
+                Some(Err(message)) => {
+                    view.system(message, SystemKind::Error);
+                    break Err(2);
+                }
+                Some(Ok(captured)) if captured.blocked_prompt == Some(id) => {
                     card.blocked = true;
                     if view.draw_with_startup_card(Instant::now(), Some(card)).is_err() {
                         break Err(2);
                     }
                     continue;
                 }
-                Some(captured) if captured.prompt_id == Some(id) || matches!(captured.event, Event::Resize(..)) => captured.event,
+                Some(Ok(captured)) if captured.prompt_id == Some(id) || matches!(captured.event, Event::Resize(..)) => captured.event,
                 Some(_) => continue,
                 None => break Err(2),
             }
@@ -609,8 +1297,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     events: SessionEventReceiver,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
-    input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
-    term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
+    input_rx: Option<InputEventReceiver>,
+    term_rx: Option<TerminalEventReceiver>,
     first_prompt: Option<String>,
     sampler: SamplerConfig,
     branch: Option<String>,
@@ -668,8 +1356,8 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
     permission: Arc<InteractivePermission>,
     mut asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     mut question_rx: Option<mpsc::UnboundedReceiver<crate::question_ui::QuestionAsk>>,
-    mut input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
-    mut term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
+    mut input_rx: Option<InputEventReceiver>,
+    mut term_rx: Option<TerminalEventReceiver>,
     first_prompt: Option<String>,
     sampler: SamplerConfig,
     branch: Option<String>,
@@ -728,7 +1416,11 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
         deferred_worktrees: None,
         worktree_rx: None,
         delete_rx: None,
-        pending_model_switch: None,
+        route_receipt: None,
+        route_input_queue: std::collections::VecDeque::new(),
+        route_request_sequence: 0,
+        replaying_route_inputs: false,
+        route_input_replay_cancelled: false,
         pending_delete: false,
         pending_rewind: None,
         after_cancel: AfterCancel::None,
@@ -747,7 +1439,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             used_tokens: None,
             cache_usage: Default::default(),
             prompt_cache_enabled: sampler.prompt_cache.enabled,
-            context_window: sampler.context_window,
+            context_window: None,
             auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
             base_url: sampler.base_url.clone(),
             small_model: route_memory.small_model(),
@@ -792,7 +1484,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
     if let Some(items) = initial_items.as_deref() {
         rt.seed_completed_tasks(items);
     }
-    rt.sync_status_from_live();
+    rt.sync_status_from_committed().await;
     let mut rail_tasks = RailTaskRefresh::default();
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
@@ -880,6 +1572,15 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
         rail_tasks.request(&rt.handle);
         rail_tasks.publish_loading(view);
         let rail_retry_deadline = rail_tasks.retry_deadline();
+        let route_input_ready = route_input_receiver_ready(&rt);
+        let (switch_rx, health_rx) = match rt.route_receipt.as_mut() {
+            Some(RouteReceipt {
+                health: Some(check),
+                ..
+            }) => (None, Some(&mut check.rx)),
+            Some(pending) => (Some(&mut pending.rx), None),
+            None => (None, None),
+        };
         tokio::select! {
             biased;
             code = term_signals.recv() => {
@@ -891,7 +1592,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     }
                     warnings = handle_exit_with_warnings(
                         &rt.handle,
-                        cancellable_busy(&rt.queue, &rt.compact_rx, &rt.pending_model_switch),
+                        cancellable_busy(&rt.queue, &rt.compact_rx, &rt.route_receipt),
                     ) => {
                         view.add_exit_warnings(warnings);
                         break 'session code;
@@ -977,21 +1678,44 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                         rt.images_omitted_noted = true;
                         ephemeral_info(view, "images omitted for this model", ToastKind::Info);
                     }
-                    if let Some((used, cache)) = event.usage() {
-                        rt.status.used_tokens = Some(used);
-                        rt.status.cache_usage = cache;
-                    }
-                    if let SessionEvent::ModelWindows {
-                        context_window,
-                        max_completion_tokens,
+                    if let SessionEvent::Usage {
+                        used_tokens,
+                        used_known,
+                        last_input_tokens,
+                        last_cached_input_tokens,
+                        total_input_tokens,
+                        total_cached_input_tokens,
+                        cache_counts_incomplete,
+                        reported_zero,
                     } = &event
                     {
-                        if rt.pending_model_switch.is_some() {
-                            rt.images_omitted_noted = false;
+                        rt.status.used_tokens = used_known.then_some(*used_tokens);
+                        rt.status.cache_usage = shell::CacheUsageSnapshot {
+                            last_input_tokens: *last_input_tokens,
+                            last_cached_input_tokens: *last_cached_input_tokens,
+                            total_input_tokens: *total_input_tokens,
+                            total_cached_input_tokens: *total_cached_input_tokens,
+                            cache_counts_incomplete: *cache_counts_incomplete,
+                            reported_zero: *reported_zero,
+                        };
+                    }
+                    if rt.route_receipt.is_none() {
+                        if let SessionEvent::ModelWindows {
+                            context_window,
+                            context_window_known,
+                            max_completion_tokens,
+                        } = &event
+                        {
+                            let known = sampler::ModelWindows {
+                                context_window: *context_window,
+                                context_window_known: *context_window_known,
+                                max_completion_tokens: *max_completion_tokens,
+                            }
+                            .known();
+                            rt.status.context_window = known;
+                            rt.status.max_completion_tokens = *max_completion_tokens;
+                            view.set_context_window(known);
                         }
-                        rt.status.context_window = *context_window;
-                        rt.status.max_completion_tokens = *max_completion_tokens;
-                        view.set_context_window(*context_window);
                     }
                     if let SessionEvent::McpServersUpdated {
                         epoch,
@@ -1151,39 +1875,9 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },
-            switch_res = async {
-                match rt.pending_model_switch.as_mut() {
-                    Some(pending) => Some((&mut pending.rx).await),
-                    None => None,
-                }
-            }, if rt.pending_model_switch.is_some() => {
-                let Some(pending) = rt.pending_model_switch.take() else { continue };
-                if rt.replace_phase.is_some() {
-                    if !matches!(rt.replace_phase, Some(SessionReplacePhase::Creating { .. })) {
-                        view.set_ui_operation(None);
-                    }
-                    maybe_clear_idle_cancelling(&rt, view);
-                    continue;
-                }
-                view.set_ui_operation(None);
-                if let Some(res) = switch_res {
-                    let confirmed = matches!(res, Ok(Ok(_)));
-                    finish_model_switch(
-                        pending,
-                        res,
-                        &rt.catalog,
-                        &rt.route_memory,
-                        &mut rt.status,
-                        &mut rt.images_omitted_noted,
-                        view,
-                    );
-                    if confirmed {
-                        let effort_auto = rt.handle.effort_auto();
-                        if rt.status.effort_auto != effort_auto {
-                            rt.status.effort_auto = effort_auto;
-                            publish_model_footer(view, &rt.status, &rt.catalog);
-                        }
-                    }
+            result = async { switch_rx.expect("guarded switch receipt").await }, if switch_rx.is_some() => {
+                if let Some(code) = finish_route_switch(&mut rt, RouteUpdate::Receipt(result), view).await {
+                    break 'session code;
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },
@@ -1375,7 +2069,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                                     cancellable_busy(
                                         &rt.queue,
                                         &rt.compact_rx,
-                                        &rt.pending_model_switch,
+                                        &rt.route_receipt,
                                     ),
                                 )
                                 .await,
@@ -1395,7 +2089,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             update = async {
                 rt.rewind_rx.as_mut().expect("guarded rewind").recv().await
             }, if rt.rewind_rx.is_some() => {
-                if !finish_rewind_step(&mut rt, view, update) {
+                if !finish_rewind_step(&mut rt, view, update).await {
                     continue;
                 }
                 publish_running_tasks(view, &rt.handle, &mut rail_tasks);
@@ -1491,7 +2185,10 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                             &mut rt.skills_cache,
                             &mut rt.reload_rx,
                             &mut rt.delete_rx,
-                            &mut rt.pending_model_switch,
+                            &mut rt.route_receipt,
+                            &mut rt.route_input_queue,
+                            &mut rt.replaying_route_inputs,
+                            &mut rt.route_input_replay_cancelled,
                             &mut rt.pending_line,
                             &mut rt.pending_rewind,
                             &mut rt.after_cancel,
@@ -1519,11 +2216,12 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                         }
                         rt.running_key = None;
                         rt.status.used_tokens = None;
+                        rt.status.context_window = None;
                         rt.status.cache_usage = Default::default();
                         rt.status.effort_auto = rt.handle.effort_auto();
                         rt.status.small_model = rt.route_memory.small_model();
                         rt.bind_and_sync_effective_permission(view).await;
-                        refresh_route_chrome(&mut rt, view);
+                        refresh_route_chrome(&mut rt, view).await;
                         view.bind_subagent_reader(rt.handle.agent_control());
                         changes_rx = rt.handle.subscribe_turn_diff();
                         changes_open = true;
@@ -1668,7 +2366,8 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             },
             input = async {
                 match input_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
+                    Some(rx) if route_input_ready => rx.recv().await,
+                    Some(rx) => rx.recv_control().await,
                     None => None,
                 }
             }, if input_rx.is_some() => match input {
@@ -1685,7 +2384,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     } else if !delete_pending(&rt.delete_rx, &rt.after_cancel) {
                         let warnings = handle_exit_with_warnings(
                             &rt.handle,
-                            cancellable_busy(&rt.queue, &rt.compact_rx, &rt.pending_model_switch),
+                            cancellable_busy(&rt.queue, &rt.compact_rx, &rt.route_receipt),
                         )
                         .await;
                         view.add_exit_warnings(warnings);
@@ -1695,11 +2394,12 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             },
             term = async {
                 match term_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
+                    Some(rx) => rx.recv(route_input_ready).await,
                     None => None,
                 }
             }, if term_rx.is_some() => match term {
-                Some(ev) => {
+                Some(Err(message)) => view.system(message, SystemKind::Error),
+                Some(Ok(ev)) => {
                     publish_running_tasks(view, &rt.handle, &mut rail_tasks);
                     let routed = ev.route(&rt, view);
                     rt.sync_resume_overlay_open(view);
@@ -1717,13 +2417,27 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     } else if !delete_pending(&rt.delete_rx, &rt.after_cancel) {
                         let warnings = handle_exit_with_warnings(
                             &rt.handle,
-                            cancellable_busy(&rt.queue, &rt.compact_rx, &rt.pending_model_switch),
+                            cancellable_busy(&rt.queue, &rt.compact_rx, &rt.route_receipt),
                         )
                         .await;
                         view.add_exit_warnings(warnings);
                         break 'session 0;
                     }
                 }
+            },
+            // Prefer a queued interrupt to a simultaneously ready health reply.
+            // A cancelled check no longer needs an actor reply to release the UI.
+            blocked = async {
+                if rt.route_input_replay_cancelled {
+                    None
+                } else {
+                    health_rx.expect("guarded route health check").await.ok()
+                }
+            }, if health_rx.is_some() => {
+                if let Some(code) = finish_route_switch(&mut rt, RouteUpdate::Health(blocked), view).await {
+                    break 'session code;
+                }
+                maybe_clear_idle_cancelling(&rt, view);
             },
             receipt = rail_tasks.recv(), if rail_tasks.in_flight() => {
                 if let Some(snapshot) = receipt.and_then(|receipt| rail_tasks.accept(receipt)) {
@@ -1883,7 +2597,7 @@ impl TerminationSignals {
 }
 
 /// Return true only after the whole operation settles, including any refresh.
-fn finish_rewind_step(
+async fn finish_rewind_step(
     rt: &mut SessionRuntime,
     view: &mut dyn SessionView,
     update: RewindUpdate,
@@ -1893,7 +2607,7 @@ fn finish_rewind_step(
         RewindUpdate::Applied(Some(report)) if report.message == "rewound" => {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
-            refresh_route_chrome(rt, view);
+            refresh_route_chrome(rt, view).await;
             if let Some(prompt) = report.prompt_text.as_deref() {
                 view.set_input(prompt);
             }
@@ -1942,6 +2656,164 @@ fn finish_rewind_step(
 }
 
 #[cfg(test)]
+mod route_input_tests {
+    use super::*;
+    use crate::session_ui_tests::runtime_with_mailbox;
+    use crate::tui::TuiView;
+    use shell::{RouteChange, SessionCommand};
+
+    async fn pending_switch() -> (
+        SessionRuntime,
+        TuiView,
+        mpsc::UnboundedReceiver<SessionCommand>,
+        tokio::sync::oneshot::Sender<Result<RouteChange, String>>,
+    ) {
+        let (mut rt, mut commands) = runtime_with_mailbox();
+        let mut view = TuiView::headless_for_test(90, 24);
+        rt.catalog = current_only_catalog("gpt-5");
+        let mut other = rt.catalog.providers[0].models[0].clone();
+        other.id = "other".into();
+        other.name = "other".into();
+        rt.catalog.providers[0].models.push(other);
+        rt.dispatch_input(InputEvent::Line("/model gpt-5".into()), &mut view)
+            .await;
+        let SessionCommand::SetRoute { respond_to, .. } = commands.try_recv().unwrap() else {
+            panic!("expected route request")
+        };
+        (rt, view, commands, respond_to)
+    }
+
+    async fn finish_pending(rt: &mut SessionRuntime, view: &mut TuiView) {
+        let pending = rt.route_receipt.as_mut().unwrap();
+        let result = (&mut pending.rx).await;
+        assert!(finish_route_switch(rt, RouteUpdate::Receipt(result), view)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn route_fifo_replays_noop_then_healthy_failure_with_attachments_once() {
+        let (mut rt, mut view, mut commands, first) = pending_switch().await;
+        let span = protocol::ImageSpan {
+            id: "attachment".into(),
+            start: 0,
+            end: "[Image #1]".len(),
+            placeholder: "[Image #1]".into(),
+            image: protocol::ImageRef::path("/tmp/attachment.png"),
+        };
+        for input in [
+            InputEvent::Line("/model other".into()),
+            InputEvent::Line("first".into()),
+            InputEvent::ComposerSubmit(crate::ui::Submission {
+                text: "[Image #1] second".into(),
+                command_text: "second".into(),
+                image_spans: vec![span.clone()],
+            }),
+            InputEvent::Line("third".into()),
+        ] {
+            rt.dispatch_input(input, &mut view).await;
+        }
+        assert_eq!(rt.route_input_queue.len(), 4);
+        first.send(Ok(RouteChange::Unchanged)).unwrap();
+        finish_pending(&mut rt, &mut view).await;
+        let SessionCommand::SetRoute {
+            model_id,
+            respond_to,
+            ..
+        } = commands.try_recv().unwrap()
+        else {
+            panic!("no-op must release the next switch")
+        };
+        assert_eq!(model_id, "other");
+        assert_eq!(rt.route_input_queue.len(), 3);
+        assert!(commands.try_recv().is_err());
+        respond_to.send(Err("model switch failed".into())).unwrap();
+        finish_failed_switch(&mut rt, &mut view, &mut commands, Some(false)).await;
+        for (expected, spans) in [
+            ("first", vec![]),
+            ("[Image #1] second", vec![span]),
+            ("third", vec![]),
+        ] {
+            let SessionCommand::Prompt {
+                text, image_spans, ..
+            } = commands.try_recv().unwrap()
+            else {
+                panic!("expected replayed prompt")
+            };
+            assert_eq!(text, expected);
+            assert_eq!(image_spans, spans);
+        }
+        assert_eq!(rt.status.model_id, "gpt-5");
+        assert!(rt.route_input_queue.is_empty());
+        assert!(commands.try_recv().is_err());
+    }
+
+    async fn finish_failed_switch(
+        rt: &mut SessionRuntime,
+        view: &mut TuiView,
+        commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
+        blocked: Option<bool>,
+    ) {
+        finish_pending(rt, view).await;
+        let SessionCommand::SamplingBlocked { respond_to } = commands.try_recv().unwrap() else {
+            panic!("expected a sampling state check before replay")
+        };
+        if let Some(blocked) = blocked {
+            respond_to.send(blocked).unwrap();
+        } else {
+            drop(respond_to);
+        }
+        let check = rt.route_receipt.as_mut().unwrap().health.as_mut().unwrap();
+        let result = (&mut check.rx).await.ok();
+        assert!(finish_route_switch(rt, RouteUpdate::Health(result), view)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn route_fifo_rejects_blocked_or_unknown_sampling_without_retry() {
+        for blocked in [Some(true), None] {
+            let (mut rt, mut view, mut commands, receipt) = pending_switch().await;
+            for text in ["first", "second"] {
+                rt.dispatch_input(InputEvent::Line(text.into()), &mut view)
+                    .await;
+            }
+            receipt.send(Err("route save failed".into())).unwrap();
+            finish_failed_switch(&mut rt, &mut view, &mut commands, blocked).await;
+            let reason = if blocked.is_some() {
+                "sampling is blocked"
+            } else {
+                "route is unconfirmed"
+            };
+            let notice = &view.toast.as_ref().unwrap().text;
+            assert!(notice.contains(reason));
+            assert!(notice.ends_with("(2 of 2)"));
+            assert!(rt.route_input_queue.is_empty());
+            assert!(commands.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn route_fifo_rejects_cancelled_and_missing_receipts() {
+        for cancelled in [true, false] {
+            let (mut rt, mut view, mut commands, receipt) = pending_switch().await;
+            rt.dispatch_input(InputEvent::Line("held".into()), &mut view)
+                .await;
+            if cancelled {
+                receipt.send(Err("cancelled".into())).unwrap();
+            } else {
+                drop(receipt);
+            }
+            tokio::time::timeout(Duration::from_secs(1), finish_pending(&mut rt, &mut view))
+                .await
+                .expect("no health query for an unconfirmed or cancelled request");
+            assert!(rt.route_input_queue.is_empty());
+            assert!(commands.try_recv().is_err());
+        }
+    }
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn rewind_refresh_failure_preserves_history_and_retry_only_reads() {
     use shell::SessionCommand;
@@ -1952,11 +2824,21 @@ async fn rewind_refresh_failure_preserves_history_and_retry_only_reads() {
         message: "rewound".into(),
         ..Default::default()
     };
-    assert!(!finish_rewind_step(
-        &mut rt,
-        &mut view,
-        RewindUpdate::Applied(Some(Box::new(report)))
-    ));
+    let (done, ()) = tokio::join!(
+        finish_rewind_step(
+            &mut rt,
+            &mut view,
+            RewindUpdate::Applied(Some(Box::new(report))),
+        ),
+        async {
+            if let Some(SessionCommand::ReadConfig { respond_to }) = commands.recv().await {
+                drop(respond_to);
+            } else {
+                panic!("expected config snapshot before history refresh");
+            }
+        }
+    );
+    assert!(!done);
     for done in [false, true] {
         let SessionCommand::GetItems { respond_to } = commands.try_recv().unwrap() else {
             panic!("expected history read")
@@ -1969,7 +2851,7 @@ async fn rewind_refresh_failure_preserves_history_and_retry_only_reads() {
         .is_err());
         let _ = respond_to.send(Err("unavailable".to_owned()));
         let update = rt.rewind_rx.as_mut().unwrap().recv().await;
-        assert_eq!(finish_rewind_step(&mut rt, &mut view, update), done);
+        assert_eq!(finish_rewind_step(&mut rt, &mut view, update).await, done);
     }
     assert!(rt.stale_history);
     view.draw().unwrap();
@@ -1991,7 +2873,7 @@ async fn rewind_refresh_failure_preserves_history_and_retry_only_reads() {
     }
     let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
     let update = rt.rewind_rx.as_mut().unwrap().recv().await;
-    assert!(finish_rewind_step(&mut rt, &mut view, update));
+    assert!(finish_rewind_step(&mut rt, &mut view, update).await);
     assert!(!rt.stale_history);
     assert!(rt.rewind_rx.is_none());
     assert_eq!(view.input_text(), "unsent draft");

@@ -1599,7 +1599,7 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
     assert_eq!(reserved_ids, vec![t1_id.clone()]);
 
     coordinator.commit_batch_delivered(
-        &[t1_id.clone()],
+        std::slice::from_ref(&t1_id),
         &draft.delivery_id,
         20,
         Some(2),

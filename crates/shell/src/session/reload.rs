@@ -14,6 +14,7 @@ use crate::role_discovery::{discover_custom_roles_with, discover_roles_with_prec
 #[derive(Debug, Clone)]
 pub struct AgentsAndRolesCandidate {
     pub(crate) new_system: Option<String>,
+    pub(crate) new_system_spans: Option<Vec<agent::PromptSpan>>,
     pub(crate) new_roles: RoleCatalog,
     pub(crate) new_seed: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
     pub(crate) git_root: Option<PathBuf>,
@@ -328,17 +329,18 @@ pub(crate) async fn scan_agents_and_roles_candidate(
     } else {
         Vec::new()
     };
-    let new_system = if spec.freeze_inherited_prompt {
-        None
+    let (new_system, new_system_spans) = if spec.freeze_inherited_prompt {
+        (None, None)
     } else {
-        Some(
-            agent::render_system_prompt_with_capabilities_and_agents_and_git(
+        let (system, spans) =
+            agent::render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
                 &spec.profile,
                 Some(&caps),
                 &formatted.rendered,
                 git_root.is_some(),
-            ),
-        )
+                &formatted.provenance_ranges,
+            );
+        (Some(system), Some(spans))
     };
     let initial_paths = formatted.initial_paths();
     let agents_count = initial_paths.len();
@@ -348,6 +350,7 @@ pub(crate) async fn scan_agents_and_roles_candidate(
         .then(|| (initial_paths, git_root.clone(), dirs));
     Ok(Some(AgentsAndRolesCandidate {
         new_system,
+        new_system_spans,
         new_roles,
         new_seed,
         git_root,
@@ -366,6 +369,11 @@ pub(crate) async fn commit_agents_and_roles(
         .bridge
         .initial_agents_md_paths()
         .is_some_and(|paths| !paths.is_empty());
+    let system_parts = candidate
+        .new_system
+        .as_ref()
+        .zip(candidate.new_system_spans.as_ref())
+        .map(|(text, spans)| (text.clone(), spans.clone()));
     let system_changed = if let Some(new_system) = candidate.new_system {
         ctx.chat
             .update_system_prompt(new_system)
@@ -374,6 +382,12 @@ pub(crate) async fn commit_agents_and_roles(
     } else {
         false
     };
+    if let Some((text, spans)) = system_parts {
+        ctx.context_state.set_system(&text, spans);
+    }
+    if system_changed {
+        ctx.context_state.invalidate();
+    }
 
     let roles_changed = {
         let mut guard = ctx.role_catalog.write().unwrap_or_else(|p| p.into_inner());
@@ -474,6 +488,9 @@ pub(crate) fn publish_skills_catalog_and_commands(
     let notification = prepare_commands_change_event(ctx, &applied, change)?;
     ctx.extensions.replace_skills(applied);
     ctx.extensions.publish_skills(&ctx.bridge);
+    if changed {
+        ctx.context_state.invalidate();
+    }
     let mut failure = None;
     notification
         .send(&mut failure)

@@ -252,15 +252,9 @@ impl TuiView {
         {
             self.cancel_esc_arm();
             self.sync_subagents_overlay();
-            if self.overlays.changes.is_some() {
-                let (visible_rows, total_rows) = self.changes_viewport_metrics();
+            if let Some((state, visible_rows, total_rows)) = self.changes_viewport() {
                 let page_step = visible_rows.max(1) as i32;
-                let action = changes_overlay::handle_key(
-                    self.overlays.changes.as_mut().unwrap(),
-                    key,
-                    page_step,
-                    total_rows,
-                );
+                let action = changes_overlay::handle_key(state, key, page_step, total_rows);
                 if action == changes_overlay::ChangesKeyAction::Close {
                     self.close_modal();
                 }

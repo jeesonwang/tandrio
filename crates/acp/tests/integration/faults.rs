@@ -1135,6 +1135,7 @@ fn committed() -> shell::CommittedConfig {
         effort_auto: false,
         mode: PermissionMode::Default,
         context_window: 32000,
+        context_window_known: true,
         max_output: 4000,
         compact_threshold: 85,
         unavailable_providers: std::collections::BTreeSet::new(),

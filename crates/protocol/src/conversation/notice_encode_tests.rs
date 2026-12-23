@@ -369,7 +369,7 @@ fn background_task_notice_is_not_encoded_as_bare_user_and_preserves_batch_fields
         ApiBackend::ChatCompletions,
         ApiBackend::Responses,
     ] {
-        for encoded in encode_all(backend, &[item.clone()]) {
+        for encoded in encode_all(backend, std::slice::from_ref(&item)) {
             let body = blob(&encoded.expect("encode"));
 
             // Must NOT leak internal Rust struct names

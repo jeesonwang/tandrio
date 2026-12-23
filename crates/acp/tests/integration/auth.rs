@@ -685,3 +685,99 @@ async fn terminal_handoff_cannot_restore_a_concurrent_logout() {
         assert_eq!(listed["error"]["code"], -32000, "{listed}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_directory_filters_unauthorized_ids_and_rejects_revoked_inflight_get() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let calls_srv = calls.clone();
+    let entered_srv = entered.clone();
+    let release_srv = release.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_srv = calls_srv.clone();
+            let entered_srv = entered_srv.clone();
+            let release_srv = release_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 4096];
+                let _ = socket.read(&mut buf).await;
+                let call = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let body = if call == 0 {
+                    r#"{"data":[{"id":"allowed-model","context_window":32000}]}"#
+                } else if call == 1 {
+                    r#"{"data":[{"id":"allowed-model","context_window":48000},{"id":"unauthorized-model","context_window":999999}]}"#
+                } else {
+                    entered_srv.notify_one();
+                    release_srv.notified().await;
+                    r#"{"data":[{"id":"allowed-model","context_window":64000}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/v1");
+    let catalog = Arc::new(CatalogAccess::default());
+    let source = Arc::new(FileShapedSource {
+        keyed: Mutex::new(BTreeMap::new()),
+        missing_key: Mutex::new(std::collections::BTreeSet::new()),
+    });
+    let auth = Arc::new(ConnectionAuth::new(source, "startup", catalog.clone()).unwrap());
+    let ids = auth
+        .install_endpoint("fresh", "chat_completions", &url, vec![])
+        .await
+        .unwrap();
+    assert_eq!(ids, vec!["allowed-model"]);
+    auth.prepare_login(CONFIGURED_CREDENTIALS).await.unwrap();
+    auth.commit_login("fresh").unwrap();
+
+    let scope = ProviderScope::new(ApiBackend::ChatCompletions, "fresh", "allowed-model");
+    let before_observed = catalog.snapshot().observed["fresh"];
+    let permit = auth.begin_turn(&scope).unwrap();
+    let refreshed = auth.refresh_directory(&permit).await.unwrap();
+    assert_eq!(
+        refreshed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["allowed-model"]
+    );
+    assert_eq!(refreshed[0].context_window, Some(48_000));
+    // Must not rewrite shared connection catalog metadata.
+    let after_snapshot = catalog.snapshot();
+    assert_eq!(after_snapshot.models["fresh"], vec!["allowed-model"]);
+    assert_eq!(
+        after_snapshot.windows["fresh"]["allowed-model"].catalog,
+        Some(32_000)
+    );
+    assert_eq!(after_snapshot.observed["fresh"], before_observed);
+
+    // Revoke while refresh_directory GET is in flight.
+    let auth_task = auth.clone();
+    let handle = tokio::spawn(async move {
+        let permit = auth_task.begin_turn(&scope).unwrap();
+        auth_task.refresh_directory(&permit).await
+    });
+    entered.notified().await;
+    auth.logout().unwrap();
+    release.notify_one();
+    let res = handle.await.unwrap();
+    assert_eq!(res, Err("authentication required".to_string()));
+    assert!(catalog.snapshot().windows.is_empty());
+    assert!(catalog.snapshot().observed.is_empty());
+    assert!(matches!(
+        auth.begin_turn(&ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "fresh",
+            "allowed-model"
+        )),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+}

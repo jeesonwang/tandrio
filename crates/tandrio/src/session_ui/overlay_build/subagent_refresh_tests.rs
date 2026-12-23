@@ -39,7 +39,11 @@ fn status_for(route: &shell::RouteSnapshot) -> StatusSnapshot {
         used_tokens: None,
         cache_usage: Default::default(),
         prompt_cache_enabled: true,
-        context_window: route.endpoint.context_window,
+        context_window: route
+            .endpoint
+            .context_window_overridden
+            .then_some(route.endpoint.context_window)
+            .filter(|&w| w > 0),
         auto_compact_threshold_percent: 60,
         base_url: route.endpoint.base_url.clone(),
         small_model: shell::SmallModelRoute::Unconfigured,

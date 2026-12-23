@@ -516,9 +516,11 @@ async fn run_stage(
     review_endpoint: Option<SamplingEndpointIdentity>,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<(ApprovalDecision, SamplingEndpointIdentity), AuxLlmFailure> {
+) -> Result<(ApprovalDecision, SamplingEndpointIdentity), Box<AuxLlmFailure>> {
     if !stage_route_available(router, stage, route) {
-        return Err(AuxLlmError::UnauthorizedOrDisabled(String::new()).into());
+        return Err(Box::new(
+            AuxLlmError::UnauthorizedOrDisabled(String::new()).into(),
+        ));
     }
     let prompt = match stage {
         ApprovalStage::First => APPROVAL_SYSTEM_PROMPT.to_owned(),
@@ -544,10 +546,12 @@ async fn run_stage(
     let result = router
         .complete_on_route(route, items, &options, cancel)
         .await?;
-    let error = |error| AuxLlmFailure {
-        error,
-        endpoint: result.endpoint.clone(),
-        context_headroom: ContextHeadroomEvidence::Unknown,
+    let error = |error| {
+        Box::new(AuxLlmFailure {
+            error,
+            endpoint: result.endpoint.clone(),
+            context_headroom: ContextHeadroomEvidence::Unknown,
+        })
     };
     if cancel.is_cancelled() {
         return Err(error(AuxLlmError::Cancelled));
@@ -561,11 +565,13 @@ async fn run_stage(
         })
     };
     if let Some(failure) = options.review_endpoint_failure(|| result.endpoint.clone()) {
-        return Err(failure);
+        return Err(Box::new(failure));
     }
     let decision = parse_approval_response(&result.response, stage).map_err(|_| invalid())?;
-    let endpoint = result.endpoint.ok_or(AuxLlmError::StructuredResponse {
-        failure: StructuredResponseFailure::ContractViolation,
+    let endpoint = result.endpoint.ok_or_else(|| {
+        AuxLlmFailure::from(AuxLlmError::StructuredResponse {
+            failure: StructuredResponseFailure::ContractViolation,
+        })
     })?;
     decision.record_audit(stage, &endpoint);
     Ok((decision, endpoint))

@@ -1,14 +1,12 @@
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
 
 use chrono::NaiveDate;
 use tools::BackendShell;
 
 use crate::config::{PromptAudience, PromptProfile, DEFAULT_MVP_PROMPT_TOOLS};
-use crate::prompt::{
-    render_environment_context, render_system_prompt_with_capabilities_and_agents_and_git,
-    render_system_prompt_with_tools_and_agents_and_git,
-};
+use crate::prompt::render_environment_context;
 use crate::roles::AgentCapabilities;
 
 /// Resolved environment inputs for a prompt. The caller supplies the path and platform details.
@@ -27,6 +25,21 @@ pub struct PromptBundle {
     pub system_prompt: String,
     pub environment_context: String,
     pub initial_agents_text: Option<String>,
+    pub spans: Vec<PromptSpan>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum PartKind {
+    System,
+    Project,
+    Extension,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct PromptSpan {
+    pub bytes: Range<usize>,
+    pub kind: PartKind,
+    pub label: String,
 }
 
 /// Tool names and background-shell capability resolved by the caller for a prompt.
@@ -45,6 +58,7 @@ pub struct PromptCompiler<'a> {
     tool_surface: Option<PromptToolSurface>,
     capabilities: Option<AgentCapabilities>,
     agents_text: Option<String>,
+    agents_ranges: Vec<(String, Range<usize>)>,
 }
 
 impl<'a> PromptCompiler<'a> {
@@ -55,6 +69,7 @@ impl<'a> PromptCompiler<'a> {
             tool_surface: None,
             capabilities: None,
             agents_text: None,
+            agents_ranges: Vec::new(),
         }
     }
 
@@ -70,6 +85,11 @@ impl<'a> PromptCompiler<'a> {
 
     pub fn with_agents_text(mut self, text: String) -> Self {
         self.agents_text = Some(text);
+        self
+    }
+
+    pub fn with_agents_ranges(mut self, ranges: Vec<(String, Range<usize>)>) -> Self {
+        self.agents_ranges = ranges;
         self
     }
 
@@ -108,35 +128,34 @@ impl<'a> PromptCompiler<'a> {
             caps
         });
 
-        let system_prompt = if let Some(caps) = effective_caps.as_ref() {
-            render_system_prompt_with_capabilities_and_agents_and_git(
+        let (system_prompt, spans) = if let Some(caps) = effective_caps.as_ref() {
+            crate::prompt::render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
                 self.profile,
                 Some(caps),
                 agents,
                 self.environment.is_git_repo,
+                &self.agents_ranges,
             )
         } else if let Some(mut surface) = self.tool_surface {
             // A restricted role can hide tools without exposing the deferred-tool bridge.
             surface
                 .hidden_deferred_names
                 .retain(|name| surface.callable_names.contains(name));
-            let can_background_bash =
-                surface.can_background_bash && surface.callable_names.contains("bash");
-            render_system_prompt_with_tools_and_agents_and_git(
+            crate::prompt::render_system_prompt_with_tools_and_agents_and_git_with_ranges(
                 self.profile,
                 PromptAudience::Primary,
-                &surface.active_names,
-                &surface.hidden_deferred_names,
-                can_background_bash,
+                &surface,
                 self.environment.is_git_repo,
                 agents,
+                &self.agents_ranges,
             )
         } else {
-            render_system_prompt_with_capabilities_and_agents_and_git(
+            crate::prompt::render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
                 self.profile,
                 None,
                 agents,
                 self.environment.is_git_repo,
+                &self.agents_ranges,
             )
         };
 
@@ -144,6 +163,7 @@ impl<'a> PromptCompiler<'a> {
             system_prompt,
             environment_context: render_environment_context(&self.environment),
             initial_agents_text: effective_agents_text,
+            spans,
         }
     }
 }

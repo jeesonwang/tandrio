@@ -811,7 +811,7 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             },
         });
         coord.on_terminal_tool_result_persisted(
-            &[id_a.clone()],
+            std::slice::from_ref(&id_a),
             "proof-call-turn-2",
             Some(2),
             &tasks,
@@ -961,7 +961,7 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             snapshot: tasks.record_snapshot(&id_compact).unwrap(),
         });
         coord.on_terminal_tool_result_persisted(
-            &[id_compact.clone()],
+            std::slice::from_ref(&id_compact),
             "surviving-compacted-proof",
             Some(1),
             &tasks,

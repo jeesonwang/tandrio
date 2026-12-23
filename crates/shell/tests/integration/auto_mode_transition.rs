@@ -540,6 +540,7 @@ async fn make_turn_ctx(
         inherited_fork_surface: None,
         workspace_trust_source: None,
         pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
+        context_state: Default::default(),
     };
     (ctx, chat, rx)
 }

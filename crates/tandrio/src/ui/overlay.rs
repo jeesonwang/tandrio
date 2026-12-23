@@ -1,4 +1,5 @@
 use crate::settings_menu::SettingsSnapshot;
+use std::sync::Arc;
 
 use super::snapshots::{
     McpsServerSnapshot, RewindPick, RoleCatalogItem, SessionPickerEntry, SkillsOverlayItem,
@@ -21,6 +22,7 @@ pub enum OverlayKind {
     Copy,
     Status,
     Worktrees,
+    Context,
     Subagents,
     Agents,
     Model,
@@ -61,12 +63,11 @@ pub enum StatusKey {
     Thinking,
     Input,
     MaxOutput,
-    Tokens,
     SmallModel,
     Cwd,
     Trust,
     Endpoint,
-    Cache,
+    PromptCache,
     Notification(String),
 }
 
@@ -76,14 +77,13 @@ impl StatusKey {
             Self::Session | Self::Permission | Self::Requested | Self::FollowUp => {
                 StatusSection::Session
             }
-            Self::Model
-            | Self::Thinking
-            | Self::Input
-            | Self::MaxOutput
-            | Self::Tokens
-            | Self::SmallModel => StatusSection::Model,
+            Self::Model | Self::Thinking | Self::Input | Self::MaxOutput | Self::SmallModel => {
+                StatusSection::Model
+            }
             Self::Cwd | Self::Trust => StatusSection::Workspace,
-            Self::Endpoint | Self::Cache | Self::Notification(_) => StatusSection::Diagnostics,
+            Self::Endpoint | Self::PromptCache | Self::Notification(_) => {
+                StatusSection::Diagnostics
+            }
         }
     }
 
@@ -97,12 +97,11 @@ impl StatusKey {
             Self::Thinking => "thinking",
             Self::Input => "input",
             Self::MaxOutput => "max output",
-            Self::Tokens => "tokens",
             Self::SmallModel => "small model",
             Self::Cwd => "cwd",
             Self::Trust => "workspace trust",
             Self::Endpoint => "endpoint",
-            Self::Cache => "cache",
+            Self::PromptCache => "prompt cache",
             Self::Notification(label) => label,
         }
     }
@@ -205,6 +204,9 @@ pub enum OverlayOpen {
     },
     Worktrees {
         lines: Vec<WorktreeRow>,
+    },
+    Context {
+        report: Arc<shell::ContextReport>,
     },
     Status {
         lines: Vec<StatusLine>,
