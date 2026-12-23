@@ -796,7 +796,8 @@ extra_headers = {{ "x-anon-old" = "1" }}
         .catalog
         .warnings
         .iter()
-        .any(|warning| warning == "invalid provider: broken"));
+        .any(|warning| warning.starts_with("invalid provider: broken.")
+            && warning.contains("base_url")));
 
     let provider_catalog =
         tandrio::load_provider_catalog(Some(&with_broken_provider), "gpt-5").unwrap();
@@ -931,7 +932,10 @@ name = "GPT-5 last"
     );
     assert_eq!(
         loaded.warnings,
-        vec!["duplicate model id: gpt-5".to_string()]
+        vec![
+            "duplicate model id: gpt-5. Give each model a unique id within its provider."
+                .to_string()
+        ]
     );
 
     let cfg = load_config(
@@ -967,7 +971,10 @@ fn load_model_catalog_invalid_toml_is_error() {
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "[[[ not toml").unwrap();
     let err = load_model_catalog(&path, "gpt-5").unwrap_err();
-    assert_eq!(err, "invalid TOML");
+    assert!(
+        err.contains("invalid TOML") && err.contains("config.toml:1:"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -975,9 +982,10 @@ fn strict_toml_model_catalog_requires_string_id() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "[[models]]\nid = 2026-12-09\n").unwrap();
-    assert_eq!(
-        load_model_catalog(&path, "gpt-5").unwrap_err(),
-        "invalid TOML"
+    let err = load_model_catalog(&path, "gpt-5").unwrap_err();
+    assert!(
+        err.contains("invalid TOML") && err.contains("config.toml:2:"),
+        "{err}"
     );
 
     std::fs::write(&path, "[[models]]\nid = '2026-12-09'\n").unwrap();
@@ -1020,7 +1028,10 @@ id = ""
     )
     .unwrap();
     let err = load_model_catalog(&path, "gpt-5").unwrap_err();
-    assert_eq!(err, "no valid model ids");
+    assert_eq!(
+        err,
+        "no valid model ids. Set a non-empty string id in each [[models]] entry in config.toml."
+    );
 }
 
 #[test]
@@ -4227,6 +4238,249 @@ fn corrupt_toml_returns_invalid_data_preserves_file_and_redacts_secret_sentinel(
     }
 }
 
+fn startup_stderr(home: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tandrio"))
+        .env_clear()
+        .env("HOME", home)
+        .env("TANDRIO_HOME", home.join(".tandrio"))
+        .env("TANDRIO_API_KEY", "unrelated-default-key")
+        .current_dir(home)
+        .arg("-p")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let diagnostic = String::from_utf8(out.stderr).unwrap();
+    assert!(!diagnostic.contains("unrelated-default-key"));
+    diagnostic
+}
+
+#[test]
+fn invalid_api_never_echoes_the_rejected_value() {
+    let home = tempfile::tempdir().unwrap();
+    for prefix in ["", "[[providers]]\nid='relay'\n"] {
+        write_startup_file(home.path(), &format!(
+            "{prefix}api='private-canary'\napi_key='private-canary'\nbase_url='https://example.invalid'\n"
+        ));
+        let error = load_startup_config(&empty_cli(), &key_env(), Some(home.path())).unwrap_err();
+        assert!(matches!(error.root(), ConfigError::BadApi(_)));
+        for message in [error.to_string(), startup_stderr(home.path(), &[])] {
+            assert!(message.contains("Set api to chat_completions"), "{message}");
+            assert!(!message.contains("private-canary"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn selected_model_failure_never_points_to_a_rejected_sibling() {
+    let home = tempfile::tempdir().unwrap();
+    for (target, sibling, expected) in [
+        (
+            "reasoning=true",
+            "context_window='oops'",
+            "thinking_level_map",
+        ),
+        (
+            "reasoning=true",
+            "context_window=4096",
+            "thinking_level_map",
+        ),
+        (
+            "headers={'bad name'='private-canary'}",
+            "headers={Authorization=42}",
+            "Check header names",
+        ),
+    ] {
+        write_startup_file(home.path(), &format!(
+            "provider='relay'\nmodel='target'\n[[providers]]\nid='relay'\nbase_url='https://example.invalid'\nauth='none'\n[[providers.models]]\nid='target'\n{target}\n[[providers.models]]\nid='other'\n{sibling}\n"
+        ));
+        let message = startup_stderr(home.path(), &[]);
+        assert!(
+            message.contains("config.toml:7:")
+                && message.contains("relay/target")
+                && message.contains(expected)
+                && !message.contains("private-canary")
+                && !message.contains("other"),
+            "{message}"
+        );
+        if sibling == "context_window='oops'" {
+            let other = startup_stderr(home.path(), &["--model", "relay/other"]);
+            assert!(
+                other.contains("config.toml:10:")
+                    && other.contains("relay/other")
+                    && other.contains("context_window")
+                    && !other.contains("thinking_level_map"),
+                "{other}"
+            );
+        }
+    }
+}
+
+#[test]
+fn selected_provider_diagnostic_does_not_change_public_error_or_priority() {
+    let home = tempfile::tempdir().unwrap();
+    let path = write_startup_file(home.path(), "");
+    for (first, second, hint) in [
+        ("", "", "api_key_env"),
+        ("api_key=123", "api_key=456", "api_key to a string"),
+        ("auth='bad'", "", "api_key_env"),
+    ] {
+        std::fs::write(&path, format!("provider='relay'\n[[providers]]\nid='other'\nbase_url='https://example.invalid'\n{first}\n[[providers]]\nid='relay'\nbase_url='https://example.invalid'\n{second}\n")).unwrap();
+        let err = load_startup_config(&empty_cli(), &key_env(), Some(home.path())).unwrap_err();
+        // Exhaustive destructuring is part of the pre-existing public API.
+        let ConfigError::Located { error, origin } = err else {
+            panic!("expected location")
+        };
+        assert!(matches!(origin, tandrio::ConfigValueOrigin::File(_)));
+        match first {
+            "" => assert!(matches!(*error, ConfigError::MissingApiKey)),
+            "auth='bad'" => assert!(matches!(*error, ConfigError::BadAuth)),
+            _ => assert!(matches!(*error, ConfigError::StartupFailed(_))),
+        }
+        let message = startup_stderr(home.path(), &[]);
+        assert!(
+            message.contains("relay") && message.contains(hint) && !message.contains("other"),
+            "{message}"
+        );
+        let override_message = startup_stderr(home.path(), &["--model", "other/m"]);
+        assert!(
+            override_message.contains("other") && !override_message.contains("relay"),
+            "{override_message}"
+        );
+    }
+}
+
+#[test]
+fn rejected_provider_identifiers_are_safe_in_config_diagnostics() {
+    let home = tempfile::tempdir().unwrap();
+    for setting in [
+        "api_key='private-canary'",
+        "headers={Authorization='Bearer private-canary'}",
+    ] {
+        write_startup_file(home.path(), &format!("[[providers]]\nid='private-canary'\nbase_url='https://example.invalid'\nauth='bad'\n{setting}\n"));
+        let message = startup_stderr(home.path(), &[]);
+        assert!(
+            message.contains("invalid auth") && !message.contains("private-canary"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn invalid_model_and_cache_fields_explain_the_actual_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let path = write_startup_file(home.path(), "");
+    for (config, expected) in [
+        (
+            "prompt_cache = 'private-sentinel'",
+            "prompt_cache to true or false",
+        ),
+        (
+            "prompt_cache_ttl = true",
+            "prompt_cache_ttl to a string (30m or 12h)",
+        ),
+        (
+            "[[providers.models]]\nid='m'\ncontext_window='private-sentinel'",
+            "context_window to a positive integer",
+        ),
+        (
+            "[[providers.models]]\nid='m'\nreasoning=true",
+            "thinking_level_map",
+        ),
+        (
+            "[[providers.models]]\nid='m'\nheaders={Authorization=123456}",
+            "headers to a table of string values",
+        ),
+    ] {
+        std::fs::write(&path, format!("[[providers]]\nid='relay'\nbase_url='https://example.invalid'\nauth='none'\n{config}\n")).unwrap();
+        let text = startup_stderr(home.path(), &[]);
+        assert!(text.contains(expected) && text.contains("relay"), "{text}");
+        for value in [
+            "private-sentinel",
+            "123456",
+            "Authorization",
+            "non-empty string id",
+        ] {
+            assert!(!text.contains(value), "{text}");
+        }
+    }
+    std::fs::write(&path, "auth='none'\n[[models]]\nid='m'\nreasoning=true\n").unwrap();
+    let text = startup_stderr(home.path(), &[]);
+    assert!(
+        text.contains("[[models]]")
+            && text.contains("thinking_level_map")
+            && !text.contains("providers.models"),
+        "{text}"
+    );
+    std::fs::write(&path, "api_key = 'private-sentinel' garbage\n").unwrap();
+    let text = startup_stderr(home.path(), &[]);
+    assert!(
+        text.contains("trailing text") && !text.contains("private-sentinel"),
+        "{text}"
+    );
+}
+
+#[test]
+fn rejected_selected_provider_keeps_unknown_model_and_explains_the_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let path = config_path(home.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for (setting, hint) in [
+        ("", "api_key_env"),
+        ("api_key = 123456", "api_key to a string"),
+    ] {
+        std::fs::write(&path, format!("provider = 'relay'\nmodel = 'm'\n[[providers]]\nid = 'relay'\nbase_url = 'https://example.invalid'\n{setting}\n[[providers]]\nid = 'other'\nbase_url = 'https://example.invalid'\nauth = 'none'\n[[providers.models]]\nid = 'm'\n")).unwrap();
+        let err = load_startup_config(&empty_cli(), &EnvSnapshot::default(), Some(home.path()))
+            .unwrap_err();
+        assert!(matches!(err.root(), ConfigError::UnknownModel(_)));
+        let text = startup_stderr(home.path(), &[]);
+        assert!(
+            text.contains("relay") && text.contains(hint) && !text.contains("123456"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn provider_startup_diagnostics_point_to_fields_without_values() {
+    let home = tempfile::tempdir().unwrap();
+    let path = config_path(home.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for (entry, expected) in [
+        ("api_kye = 'private-sentinel'", "api_key_env"),
+        ("api_key = 123456789", "api_key to a string"),
+        (
+            "headers = { Authorization = 123456789 }",
+            "headers to a table of string values",
+        ),
+        ("auth = 'private-sentinel'", "Set auth to api_key or none"),
+    ] {
+        std::fs::write(
+            &path,
+            format!("[[providers]]\nid = 'relay'\nbase_url = 'https://example.invalid'\n{entry}\n"),
+        )
+        .unwrap();
+        let err = load_startup_config(&empty_cli(), &key_env(), Some(home.path())).unwrap_err();
+        assert!(matches!(
+            err.root(),
+            ConfigError::MissingApiKey | ConfigError::StartupFailed(_) | ConfigError::BadAuth
+        ));
+        let text = startup_stderr(home.path(), &[]);
+        for part in ["config.toml:", "relay", expected] {
+            assert!(text.contains(part), "{text}");
+        }
+        for secret in [
+            "private-sentinel",
+            "123456789",
+            "Authorization",
+            "TANDRIO_API_KEY",
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
 #[test]
 fn startup_diagnostic_works_with_and_without_tracing_subscriber() {
     use std::sync::{Arc, Mutex};
@@ -4245,6 +4499,7 @@ fn startup_diagnostic_works_with_and_without_tracing_subscriber() {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1, "acp={acp}: {text}");
         assert!(lines[0].starts_with(&format!("{}:1:", cfg_path.display())));
+        assert!(text.contains("Use a quoted string for api_key"), "{text}");
         assert!(!text.contains("sk-secret-sentinel-987654"));
         assert!(!text.contains("Example ~/.tandrio/config.toml:"));
     }

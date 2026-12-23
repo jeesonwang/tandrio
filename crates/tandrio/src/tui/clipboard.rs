@@ -28,13 +28,13 @@ fn image_read_timeout() -> Duration {
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipboardError {
-    #[error("clipboard unavailable")]
+    #[error("clipboard unavailable. Check clipboard access in your terminal.")]
     Unavailable,
-    #[error("clipboard timeout")]
+    #[error("clipboard timeout. Copy the content again and retry.")]
     Timeout,
-    #[error("clipboard has no image")]
+    #[error("clipboard has no image. Copy an image before pasting.")]
     NoImage,
-    #[error("clipboard image paste is unsupported")]
+    #[error("clipboard image paste is unsupported. Provide the image file path instead.")]
     #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
     Unsupported,
     #[error("image is too large")]
@@ -867,7 +867,10 @@ mod tests {
             .await
             .expect_err("missing command");
         assert_eq!(err, ClipboardError::Unavailable);
-        assert_eq!(err.to_string(), "clipboard unavailable");
+        assert_eq!(
+            err.to_string(),
+            "clipboard unavailable. Check clipboard access in your terminal."
+        );
         assert!(!err.to_string().contains("secret"));
         assert!(!err.to_string().contains("No such file"));
     }
@@ -998,16 +1001,19 @@ mod tests {
     fn clipboard_error_display_is_spec_text() {
         assert_eq!(
             ClipboardError::NoImage.to_string(),
-            "clipboard has no image"
+            "clipboard has no image. Copy an image before pasting."
         );
         assert_eq!(
             ClipboardError::Unavailable.to_string(),
-            "clipboard unavailable"
+            "clipboard unavailable. Check clipboard access in your terminal."
         );
-        assert_eq!(ClipboardError::Timeout.to_string(), "clipboard timeout");
+        assert_eq!(
+            ClipboardError::Timeout.to_string(),
+            "clipboard timeout. Copy the content again and retry."
+        );
         assert_eq!(
             ClipboardError::Unsupported.to_string(),
-            "clipboard image paste is unsupported"
+            "clipboard image paste is unsupported. Provide the image file path instead."
         );
     }
 

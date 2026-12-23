@@ -95,7 +95,9 @@ pub(crate) fn resolve_prompt_cache_detailed(
     let url = Url::parse(base_url).map_err(|_| {
         (
             PromptCacheFailureKind::InvalidEndpoint,
-            ConfigError::StartupFailed("invalid prompt cache endpoint".into()),
+            ConfigError::StartupFailed(
+                "invalid prompt cache endpoint. Check base_url and api in config.toml.".into(),
+            ),
         )
     })?;
     let host = url
@@ -163,7 +165,7 @@ pub(crate) fn resolve_prompt_cache_detailed(
         };
         (
             kind,
-            ConfigError::StartupFailed(format!("unsupported {field} for this endpoint")),
+            ConfigError::StartupFailed(format!("unsupported {field} for this endpoint. Remove {field} from this route in config.toml.")),
         )
     })?;
     Ok(PromptCachePolicy {

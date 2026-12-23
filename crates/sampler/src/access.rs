@@ -219,6 +219,11 @@ pub struct SamplingPermit {
     pub(crate) handle: Option<Arc<()>>,
 }
 impl SamplingPermit {
+    /// Project a display name against this attempt's immutable credentials.
+    pub fn diagnostic_provider<'a>(&self, id: &'a str) -> &'a str {
+        self.snapshot.config.diagnostic_provider(id)
+    }
+
     /// Project only the public identifiers of this immutable execution endpoint.
     pub fn cache_trace_fields(
         &self,

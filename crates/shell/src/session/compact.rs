@@ -1488,7 +1488,10 @@ async fn compact_full_replace(
                         return Ok(CompactOutcome::Cancelled);
                     }
                     SampleOut::Error(error) if error.is_context_overflow_hint() => {
-                        last_error = Some(error.to_string());
+                        last_error = Some(super::turn::sampling_error_message(
+                            &error,
+                            binding.diagnostic_provider(&ctx.route_name),
+                        ));
                         last_failure_was_overflow = true;
                         last_overflow_input_tokens = Some(request_input_tokens);
                         break;
@@ -1541,7 +1544,10 @@ async fn compact_full_replace(
                         break 'stages;
                     }
                     SampleOut::Error(error) => {
-                        last_error = Some(error.to_string());
+                        last_error = Some(super::turn::sampling_error_message(
+                            &error,
+                            binding.diagnostic_provider(&ctx.route_name),
+                        ));
                         last_failure_was_overflow = false;
                         if !wait_compact_retry(cancel).await {
                             return Ok(CompactOutcome::Cancelled);

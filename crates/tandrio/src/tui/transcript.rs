@@ -2502,21 +2502,21 @@ impl TranscriptModel {
                 }
             }
             TurnOutcome::Cancelled => self.system("cancelled", SystemKind::Info),
-            TurnOutcome::PermissionDenied => self.system("permission denied", SystemKind::Info),
+            TurnOutcome::PermissionDenied => self.system("permission denied. Review the requested action and your permission rules before retrying.", SystemKind::Info),
             // Same copy as session_ui::print_turn_outcome.
             TurnOutcome::StationarityEnded => {
                 self.system(
-                    "stopped after repeated identical tool calls",
+                    "stopped after repeated identical tool calls. Try a narrower prompt or specify a different approach.",
                     SystemKind::Info,
                 );
             }
             TurnOutcome::MaxTurnsReached { limit } => {
-                self.system(&format!("max turns reached ({limit})"), SystemKind::Info);
+                self.system(&format!("max turns reached ({limit}). Split the task or increase --max-turns."), SystemKind::Info);
             }
             TurnOutcome::Error { .. } => {}
             TurnOutcome::Steered { .. } => {
                 self.system(
-                    "internal protocol error: steered outcome on turn end",
+                    "internal protocol error: steered outcome on turn end. Restart the session and check the last response.",
                     SystemKind::Error,
                 );
             }
@@ -5633,7 +5633,7 @@ mod tests {
         assert!(t.entries().iter().any(|e| matches!(
             e,
             TranscriptEntry::System { text, kind: SystemKind::Info, .. }
-                if text == "stopped after repeated identical tool calls"
+                if text == "stopped after repeated identical tool calls. Try a narrower prompt or specify a different approach."
         )));
 
         let mut t = TranscriptModel::default();
@@ -5646,7 +5646,7 @@ mod tests {
             tick(),
         );
         assert!(t.entries().iter().any(
-            |e| matches!(e, TranscriptEntry::System { text, .. } if text == "max turns reached (3)")
+            |e| matches!(e, TranscriptEntry::System { text, .. } if text == "max turns reached (3). Split the task or increase --max-turns.")
         ));
 
         let mut t = TranscriptModel::default();

@@ -102,7 +102,7 @@ pub struct Cli {
 /// Reject `--config` outside `--acp-login`.
 pub fn config_flag_conflict(cli: &Cli) -> Option<&'static str> {
     if cli.config.is_some() && !cli.acp_login {
-        Some("`--config` requires --acp-login")
+        Some("`--config` requires --acp-login. Remove this flag for a normal session.")
     } else {
         None
     }
@@ -111,7 +111,7 @@ pub fn config_flag_conflict(cli: &Cli) -> Option<&'static str> {
 /// Reject `--provider` outside `--acp-login`.
 pub fn provider_flag_conflict(cli: &Cli) -> Option<&'static str> {
     if cli.provider.is_some() && !cli.acp_login {
-        Some("`--provider` requires --acp-login")
+        Some("`--provider` requires --acp-login. Remove this flag for a normal session.")
     } else {
         None
     }
@@ -120,13 +120,15 @@ pub fn provider_flag_conflict(cli: &Cli) -> Option<&'static str> {
 /// `--acp` is a third entry. It cannot take a prompt, print mode, or resume.
 pub fn acp_conflict(cli: &Cli) -> Option<&'static str> {
     if cli.acp_state_dir.is_some() && !cli.acp {
-        return Some("`--acp-state-dir` requires --acp");
+        return Some(
+            "`--acp-state-dir` requires --acp. Remove --acp-state-dir or start with --acp.",
+        );
     }
     if !cli.acp {
         return None;
     }
     if cli.acp_login || cli.print || cli.prompt.is_some() || cli.resume.is_some() || cli.worktree {
-        Some("`--acp` cannot be combined with --acp-login, --print, a prompt, --resume, or --worktree")
+        Some("`--acp` cannot be combined with --acp-login, --print, a prompt, --resume, or --worktree. Run this mode separately.")
     } else {
         None
     }
@@ -137,9 +139,9 @@ pub fn login_conflict(cli: &Cli) -> Option<&'static str> {
         return None;
     }
     if cli.acp || cli.print || cli.prompt.is_some() || cli.resume.is_some() || cli.worktree {
-        Some("`--acp-login` cannot be combined with --acp, --print, a prompt, --resume, or --worktree")
+        Some("`--acp-login` cannot be combined with --acp, --print, a prompt, --resume, or --worktree. Run this mode separately.")
     } else if cli.acp_state_dir.is_some() {
-        Some("`--acp-state-dir` requires --acp")
+        Some("`--acp-state-dir` requires --acp. Remove --acp-state-dir or start with --acp.")
     } else {
         None
     }
@@ -148,7 +150,9 @@ pub fn login_conflict(cli: &Cli) -> Option<&'static str> {
 /// Reject combining `--worktree` with `--resume`.
 pub fn worktree_conflict(cli: &Cli) -> Option<&'static str> {
     if cli.worktree && cli.resume.is_some() {
-        Some("`--worktree` cannot be combined with --resume")
+        Some(
+            "`--worktree` cannot be combined with --resume. Omit --resume to start a new worktree.",
+        )
     } else {
         None
     }
@@ -158,7 +162,7 @@ pub fn worktree_conflict(cli: &Cli) -> Option<&'static str> {
 pub fn permission_conflict(cli: &Cli) -> Option<&'static str> {
     let count = usize::from(cli.auto) + usize::from(cli.bypass) + usize::from(cli.accept_edits);
     if count > 1 {
-        Some("`--auto`, `--bypass`, and `--accept-edits` are mutually exclusive")
+        Some("`--auto`, `--bypass`, and `--accept-edits` are mutually exclusive. Choose only one permission mode.")
     } else {
         None
     }
@@ -179,7 +183,7 @@ pub fn permission_mode_from_cli(cli: &Cli) -> shell::PermissionMode {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ResumeError {
-    #[error("no session to resume in this directory")]
+    #[error("no session to resume in this directory. Run without --resume or return to the original directory.")]
     NotFound,
     #[error("{0}")]
     Lookup(String),
@@ -201,7 +205,10 @@ pub fn resolve_resume_path(
 pub fn resolve_session_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
     let id = id.strip_suffix(".jsonl").unwrap_or(id);
     if id.is_empty() {
-        return Err("missing session id".into());
+        return Err(
+            "missing session id. Pass a session ID or use --resume alone for the latest session."
+                .into(),
+        );
     }
     // The exit hint supplies a complete UUID. Only construct a path after
     // validating it, and leave partial IDs to the ambiguity checks below.
@@ -226,7 +233,9 @@ pub fn resolve_session_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
         .filter(|path| stem_of(path).starts_with(id))
         .collect();
     match matches.as_slice() {
-        [] => Err(format!("no session to resume: {id}")),
+        [] => Err(format!(
+            "no session to resume: {id}. Check the ID and the original working directory."
+        )),
         [one] => Ok(one.clone()),
         many => {
             let ids = many
@@ -234,7 +243,9 @@ pub fn resolve_session_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
                 .map(|path| stem_of(path))
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(format!("ambiguous session id {id}: {ids}"))
+            Err(format!(
+                "ambiguous session id {id}: {ids}. Pass a longer prefix or a full ID to --resume."
+            ))
         }
     }
 }
@@ -358,7 +369,7 @@ mod tests {
             let cli = Cli::try_parse_from(&argv).unwrap();
             assert_eq!(
                 config_flag_conflict(&cli),
-                Some("`--config` requires --acp-login"),
+                Some("`--config` requires --acp-login. Remove this flag for a normal session."),
                 "{argv:?}"
             );
         }
@@ -388,7 +399,7 @@ mod tests {
             let cli = Cli::try_parse_from(&argv).unwrap();
             assert_eq!(
                 provider_flag_conflict(&cli),
-                Some("`--provider` requires --acp-login"),
+                Some("`--provider` requires --acp-login. Remove this flag for a normal session."),
                 "{argv:?}"
             );
         }
@@ -417,7 +428,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             login_conflict(&login_with_state),
-            Some("`--acp-state-dir` requires --acp")
+            Some("`--acp-state-dir` requires --acp. Remove --acp-state-dir or start with --acp.")
         );
 
         let version_err = Cli::try_parse_from(["tandrio", "--version"]).unwrap_err();
@@ -440,7 +451,7 @@ mod tests {
         let wt_resume = Cli::try_parse_from(["tandrio", "--worktree", "--resume"]).unwrap();
         assert_eq!(
             worktree_conflict(&wt_resume),
-            Some("`--worktree` cannot be combined with --resume")
+            Some("`--worktree` cannot be combined with --resume. Omit --resume to start a new worktree.")
         );
 
         let wt_acp = Cli::try_parse_from(["tandrio", "--acp", "--worktree"]).unwrap();

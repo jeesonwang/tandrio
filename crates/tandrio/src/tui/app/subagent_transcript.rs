@@ -2380,7 +2380,7 @@ impl TuiView {
         }
         if self.replace_pending {
             self.toast(
-                "session operation in progress",
+                "session operation in progress. Wait for it to finish and try again.",
                 Duration::from_secs(2),
                 ToastKind::Danger,
             );

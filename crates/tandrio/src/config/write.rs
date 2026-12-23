@@ -127,11 +127,13 @@ pub enum ConfigWriteError {
     Session(String),
     #[error("{0}")]
     Io(String),
-    #[error("config is not valid TOML")]
+    #[error("config is not valid TOML. Fix the syntax in config.toml before saving.")]
     InvalidToml,
-    #[error("skills.disabled is not an array")]
+    #[error("skills.disabled is not an array. Set skills.disabled to an array of skill names in config.toml.")]
     DisabledNotArray,
-    #[error("model not in config")]
+    #[error(
+        "model not in config. Add its id under [[models]] or [[providers.models]] in config.toml."
+    )]
     ModelNotInConfig,
 }
 

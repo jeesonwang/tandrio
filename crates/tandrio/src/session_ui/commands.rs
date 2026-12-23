@@ -5,7 +5,7 @@ use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    load_config_with_dir, load_process_catalog_document, write_follow_up_behavior,
+    load_app_for_display, load_catalog_for_display, write_follow_up_behavior,
     write_startup_selection, write_top_level_string, write_top_level_u8, write_worktree_clone_deps,
     write_worktree_mode, ConfigDocument, ConfigWriteError, CredentialPolicy, FollowUpBehavior,
     ProcessEndpointInputs, ProviderCatalog, WorktreePreference, DEFAULT_MODEL,
@@ -109,7 +109,11 @@ pub(crate) fn write_or_toast(
     write: impl FnOnce(&Path) -> Result<(), ConfigWriteError>,
 ) -> bool {
     let Some(path) = path else {
-        toast_config(view, setting, "config.toml: missing config path");
+        toast_config(
+            view,
+            setting,
+            "config.toml: missing config path. Set TANDRIO_HOME and restart Tandrio.",
+        );
         return false;
     };
     match write(path) {
@@ -146,13 +150,18 @@ fn read_startup_settings(
             return Ok(StartupSettingsSource {
                 model: DEFAULT_MODEL.to_owned(),
                 provider: None,
-                catalog: Err(err.to_string()),
+                catalog: Err("config.toml is missing. Create it in TANDRIO_HOME or ~/.tandrio before selecting a startup model.".into()),
             });
         }
-        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+        Err(err) => {
+            return Err(ConfigWriteError::Io(format!(
+                "{err}. Check the read permissions on config.toml."
+            )))
+        }
     };
-    let doc = ConfigDocument::parse(Some(&text)).map_err(|_| ConfigWriteError::InvalidToml)?;
-    let catalog = load_process_catalog_document(
+    let doc = ConfigDocument::parse_with_path(Some(&text), Some(path))
+        .map_err(|_| ConfigWriteError::InvalidToml)?;
+    let catalog = load_catalog_for_display(
         &doc,
         &inputs.cli(),
         &inputs.env(),
@@ -187,17 +196,18 @@ fn validate_startup_write(
     inputs: &ProcessEndpointInputs,
     write: &StartupWrite,
 ) -> Result<(), ConfigWriteError> {
-    let doc = ConfigDocument::parse(text).map_err(|_| ConfigWriteError::InvalidToml)?;
+    let doc = ConfigDocument::parse_with_path(text, Some(path))
+        .map_err(|_| ConfigWriteError::InvalidToml)?;
     let mut cli = inputs.cli();
     let mut env = inputs.env();
     let catalog =
-        load_process_catalog_document(&doc, &cli, &env, CredentialPolicy::RequireCredentials, None)
+        load_catalog_for_display(&doc, &cli, &env, CredentialPolicy::RequireCredentials, None)
             .map_err(|err| ConfigWriteError::Session(err.to_string()))?;
     // Check before editing. An implicit provider can synthesize an absent model
     // from the new top-level value, which would make a removed choice look valid.
     if !write.listed_in(&catalog) {
         return Err(ConfigWriteError::Session(
-            "Model no longer available".into(),
+            "Model no longer available. Reopen /model and choose a configured model.".into(),
         ));
     }
 
@@ -212,13 +222,21 @@ fn validate_startup_write(
     }
     cli.model = None;
     env.model = None;
-    let launch = load_config_with_dir(&cli, &env, Some(&candidate.to_string()), path.parent())
-        .map_err(|err| ConfigWriteError::Session(err.to_string()))?;
+    let doc = ConfigDocument::parse_with_path(Some(&candidate.to_string()), Some(path))
+        .map_err(|err| ConfigWriteError::Session(err.startup_diagnostic().format_single_line()))?;
+    let launch = load_app_for_display(
+        &cli,
+        &env,
+        &doc,
+        path.parent(),
+        CredentialPolicy::RequireCredentials,
+    )
+    .map_err(|err| ConfigWriteError::Session(err.to_string()))?;
     if launch.route_name != write.provider.as_deref().unwrap_or("default")
         || launch.model != write.model_id
     {
         return Err(ConfigWriteError::Session(
-            "Model no longer available".into(),
+            "Model no longer available. Reopen /model and choose a configured model.".into(),
         ));
     }
     Ok(())
@@ -238,7 +256,7 @@ fn reload_startup_choices(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
                     Ok(catalog) => {
                         for warning in &catalog.warnings {
                             if rt.shown_config_warnings.insert(warning.clone()) {
-                                model_notice(view, warning);
+                                model_notice(view, &crate::config::catalog_warning(warning));
                             }
                         }
                         (rt.startup_model, rt.startup_choices) =
@@ -246,7 +264,7 @@ fn reload_startup_choices(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
                         rt.startup_catalog_loaded = true;
                     }
                     Err(err) => {
-                        model_notice(view, &format!("config.toml: {err}"));
+                        model_notice(view, &err);
                         // Keep the last resolved catalog intact for a retry. The
                         // writer still validates the pair against the locked file.
                         if !rt.startup_catalog_loaded {
@@ -347,15 +365,21 @@ impl SessionRuntime {
 
     pub(super) async fn check_fork_preconditions(&mut self, view: &mut dyn SessionView) -> bool {
         if self.active_ask.is_some() || !self.queued_asks.is_empty() {
-            session_operation_error(view, "cannot fork while a permission prompt is pending");
+            session_operation_error(view, "cannot fork while a permission prompt is pending. Wait for it to finish and try again.");
             return false;
         }
         if self.replace_phase.is_some() || delete_pending(&self.delete_rx, &self.after_cancel) {
-            session_operation_error(view, "session operation in progress");
+            session_operation_error(
+                view,
+                "session operation in progress. Wait for it to finish and try again.",
+            );
             return false;
         }
         if self.reload_rx.is_some() {
-            session_operation_error(view, "cannot fork while reload is running");
+            session_operation_error(
+                view,
+                "cannot fork while reload is running. Wait for it to finish and try again.",
+            );
             return false;
         }
         let tasks_busy = has_active_background_tasks(&self.handle);
@@ -378,7 +402,10 @@ impl SessionRuntime {
             return false;
         }
         if session_is_empty(&self.handle).await {
-            session_operation_error(view, "cannot fork an empty session");
+            session_operation_error(
+                view,
+                "cannot fork an empty session. Send a prompt before forking.",
+            );
             return false;
         }
         true
@@ -569,7 +596,11 @@ pub(super) async fn select_setting(
         return;
     }
     if id == SettingId::StartupModel && !next.startup_choices.contains(&next.startup_model) {
-        toast_config(view, Some(id), "Model no longer available");
+        toast_config(
+            view,
+            Some(id),
+            "Model no longer available. Reopen /model and choose a configured model.",
+        );
         refresh_settings_if_open(rt, view);
         return;
     }
@@ -636,7 +667,11 @@ fn apply_setting(
         }
         SettingId::StartupModel => match rt.config_path.clone() {
             None => {
-                toast_config(view, Some(id), "config.toml: missing config path");
+                toast_config(
+                    view,
+                    Some(id),
+                    "config.toml: missing config path. Set TANDRIO_HOME and restart Tandrio.",
+                );
                 false
             }
             Some(path) => {
@@ -1095,7 +1130,7 @@ impl SessionRuntime {
                     Some(true) if !in_git => {
                         session_operation_error(
                             view,
-                            "cannot create worktree: not in a git repository",
+                            "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.",
                         );
                     }
                     Some(wt) => {
@@ -1176,13 +1211,13 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Compact { focus }) => {
                 if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot compact while reload is running");
+                    session_operation_error(view, "cannot compact while reload is running. Wait for it to finish and try again.");
                     return None;
                 }
                 if self.route_receipt.is_some() {
                     session_operation_error(
                         view,
-                        "cannot compact while model switch is in progress",
+                        "cannot compact while model switch is in progress. Wait for it to finish and try again.",
                     );
                     return None;
                 }
@@ -1207,13 +1242,13 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Rewind) => {
                 if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot rewind while reload is running");
+                    session_operation_error(view, "cannot rewind while reload is running. Wait for it to finish and try again.");
                     return None;
                 }
                 if self.route_receipt.is_some() {
                     session_operation_error(
                         view,
-                        "cannot rewind while model switch is in progress",
+                        "cannot rewind while model switch is in progress. Wait for it to finish and try again.",
                     );
                     return None;
                 }
@@ -1231,7 +1266,7 @@ impl SessionRuntime {
                     Err(err) => {
                         session_operation_error(
                             view,
-                            &format!("rewind history is unavailable: {err}"),
+                            &format!("rewind history is unavailable: {err}. Reopen the session and retry /rewind."),
                         );
                         return None;
                     }
@@ -1249,7 +1284,7 @@ impl SessionRuntime {
                         self.pending_rewind = None;
                         session_operation_error(
                             view,
-                            &format!("rewind history is unavailable: {err}"),
+                            &format!("rewind history is unavailable: {err}. Reopen the session and retry /rewind."),
                         );
                         return None;
                     }
@@ -1263,13 +1298,16 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    session_operation_error(view, "session operation in progress");
+                    session_operation_error(
+                        view,
+                        "session operation in progress. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 if self.reload_rx.is_some() {
                     session_operation_error(
                         view,
-                        "cannot start a new session while reload is running",
+                        "cannot start a new session while reload is running. Wait for it to finish and try again.",
                     );
                     return None;
                 }
@@ -1286,7 +1324,7 @@ impl SessionRuntime {
                     Some(true) if !in_git => {
                         session_operation_error(
                             view,
-                            "cannot create worktree: not in a git repository",
+                            "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.",
                         );
                     }
                     Some(true) => {
@@ -1320,14 +1358,14 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Clear) => {
                 if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot clear while reload is running");
+                    session_operation_error(view, "cannot clear while reload is running. Wait for it to finish and try again.");
                     return None;
                 }
                 self.start_new_session(false, false, view).await;
             }
             ParsedInput::Slash(SlashCommand::Worktree(action)) => {
                 if self.worktree_rx.is_some() {
-                    session_operation_error(view, "worktree command already in progress");
+                    session_operation_error(view, "worktree command already in progress. Wait for it to finish and try again.");
                     return None;
                 }
                 let tandrio_dir = match super::session_ops::tandrio_dir_for_session_path(
@@ -1366,9 +1404,9 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Delete) => {
                 if self.rewind_rx.is_some() {
-                    session_operation_error(view, "cannot delete while rewind is running");
+                    session_operation_error(view, "cannot delete while rewind is running. Wait for it to finish and try again.");
                 } else if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot delete while reload is running");
+                    session_operation_error(view, "cannot delete while reload is running. Wait for it to finish and try again.");
                 } else {
                     self.pending_delete = true;
                     let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Delete));
@@ -1451,7 +1489,10 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
                 if self.reload_rx.is_some() {
-                    session_operation_error(view, "reload is already running");
+                    session_operation_error(
+                        view,
+                        "reload is already running. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 if self
@@ -1538,7 +1579,10 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Effort { level }) => {
                 if self.route_receipt.is_some() {
-                    model_notice(view, "Model switch already in progress");
+                    model_notice(
+                        view,
+                        "Model switch already in progress. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 if handle_effort_command(
@@ -1615,7 +1659,10 @@ impl SessionRuntime {
                     }
                     if cached_skill(&self.skills_cache, &name).is_some() {
                         if self.reload_rx.is_some() {
-                            session_operation_error(view, "reload is already running");
+                            session_operation_error(
+                                view,
+                                "reload is already running. Wait for it to finish and try again.",
+                            );
                             return None;
                         }
                         try_invoke_skill(
@@ -1635,7 +1682,11 @@ impl SessionRuntime {
                         return None;
                     }
                 }
-                ephemeral_info(view, &format!("unknown command: {cmd}"), ToastKind::Info);
+                ephemeral_info(
+                    view,
+                    &format!("unknown command: {cmd}. Run /help to see available commands."),
+                    ToastKind::Info,
+                );
             }
         }
         None
@@ -1700,7 +1751,10 @@ impl SessionRuntime {
         match parse_input(&command_text) {
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
                 if self.reload_rx.is_some() {
-                    session_operation_error(view, "reload is already running");
+                    session_operation_error(
+                        view,
+                        "reload is already running. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 if self
@@ -1737,7 +1791,7 @@ impl SessionRuntime {
                         }
                         if cached_skill(&self.skills_cache, &name).is_some() {
                             if self.reload_rx.is_some() {
-                                session_operation_error(view, "reload is already running");
+                                session_operation_error(view, "reload is already running. Wait for it to finish and try again.");
                                 return None;
                             }
                             try_invoke_skill(
@@ -1804,6 +1858,33 @@ impl SessionRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_syntax_failure_keeps_invalid_toml_classification() {
+        let result = read_startup_settings(
+            Path::new("config.toml"),
+            &ProcessEndpointInputs::default(),
+            |_| Ok("[[[".into()),
+        );
+        assert!(matches!(result, Err(ConfigWriteError::InvalidToml)));
+    }
+
+    #[test]
+    fn settings_reload_names_the_rejected_provider() {
+        let inputs = ProcessEndpointInputs::default();
+        let path = Path::new("/example/config.toml");
+        let source = read_startup_settings(path, &inputs, |_| {
+            Ok("[[providers]]\nid='relay'\nbase_url='https://example.invalid'\n".into())
+        })
+        .unwrap();
+        let message = source.catalog.unwrap_err();
+        assert!(
+            message.contains("provider 'relay'")
+                && message.contains("api_key_env")
+                && !message.contains("TANDRIO_API_KEY"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn settings_selection_uses_one_config_snapshot() {

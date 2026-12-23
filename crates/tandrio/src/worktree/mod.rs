@@ -29,7 +29,9 @@ pub(super) fn git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .map_err(|err| format!("failed to run git: {err}"))?;
+        .map_err(|err| {
+            format!("failed to run git: {err}. Check that Git is installed and on PATH.")
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -81,7 +83,10 @@ fn allocate_bucket(worktree_base: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    Err("could not allocate unique worktree directory".to_string())
+    Err(
+        "could not allocate unique worktree directory. Check the worktree directory and retry."
+            .to_string(),
+    )
 }
 
 fn remove_empty_bucket(worktree_root: &Path) {
@@ -106,7 +111,7 @@ pub(crate) fn create_detached_worktree_with_options(
     let source_cwd = fs::canonicalize(source_cwd)
         .map_err(|err| format!("cannot resolve {}: {err}", source_cwd.display()))?;
     let toplevel = git_stdout(&source_cwd, &["rev-parse", "--show-toplevel"])
-        .map_err(|err| format!("cannot create worktree: not in a git repository ({err})"))?;
+        .map_err(|err| format!("cannot create worktree: not in a git repository ({err}). Open a Git repository or omit --worktree."))?;
     let source_root = fs::canonicalize(&toplevel)
         .map_err(|err| format!("cannot resolve repository root {toplevel}: {err}"))?;
     let relative_cwd = source_cwd
@@ -131,13 +136,15 @@ pub(crate) fn create_detached_worktree_with_options(
         &source_root,
         &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
     )
-    .map_err(|err| format!("cannot create worktree: repository has no commits ({err})"))?;
+    .map_err(|err| format!("cannot create worktree: repository has no commits ({err}). Create an initial commit or omit --worktree."))?;
 
     let bucket = allocate_bucket(worktree_base)?;
     let root = bucket.join(repo_name);
     let Some(root_arg) = root.to_str() else {
         let _ = fs::remove_dir(&bucket);
-        return Err("worktree path is not valid UTF-8".to_string());
+        return Err(
+            "worktree path is not valid UTF-8. Use a directory with a UTF-8 path.".to_string(),
+        );
     };
     // Keep the checkout locked while dependencies are cloned so a concurrent
     // `worktree prune` cannot mistake a half-initialized, still-unowned
@@ -357,7 +364,9 @@ pub(crate) fn remove_worktree(source_root: &Path, worktree_root: &Path) -> Resul
         Some(root_arg) => {
             git_stdout(source_root, &["worktree", "remove", "--force", root_arg]).map(|_| ())
         }
-        None => Err("worktree path is not valid UTF-8".to_string()),
+        None => {
+            Err("worktree path is not valid UTF-8. Use a directory with a UTF-8 path.".to_string())
+        }
     };
 
     if git_remove_result.is_ok() {

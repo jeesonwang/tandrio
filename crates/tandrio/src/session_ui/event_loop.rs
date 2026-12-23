@@ -1499,7 +1499,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
 
     for warning in &rt.catalog.warnings {
         if rt.shown_config_warnings.insert(warning.clone()) {
-            model_notice(view, warning);
+            model_notice(view, &crate::config::catalog_warning(warning));
         }
     }
     if let Some(notice) = endpoint_override_notice {
@@ -1525,7 +1525,10 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             rows.retain(|row| row.canonical_path != "/root");
             view.set_subagents(&rows);
         }
-        Err(_) => session_operation_error(view, "subagent list unavailable"),
+        Err(_) => session_operation_error(
+            view,
+            "subagent list unavailable. Retry after the current turn.",
+        ),
     }
     let effort_auto = rt.handle.effort_auto();
     if rt.status.effort_auto != effort_auto {
@@ -1643,7 +1646,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                                     drop
                                 }
                                 Err(_) => {
-                                    session_operation_error(view, "subagent list unavailable");
+                                    session_operation_error(view, "subagent list unavailable. Retry after the current turn.");
                                     false
                                 }
                             };
@@ -1871,7 +1874,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     Some(Ok(Ok(true))) => {}
                     Some(Ok(Ok(false))) => ephemeral_info(view, "nothing to compact", ToastKind::Info),
                     Some(Ok(Err(err))) => session_operation_error(view, &err),
-                    Some(Err(_)) | None => session_operation_error(view, "compact failed"),
+                    Some(Err(_)) | None => session_operation_error(view, "compact failed. Shorten your prompt or start a new session."),
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },
@@ -1964,7 +1967,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     }
                     Some(Ok(Ok(summary))) => rt.finish_resources_reload(summary, view).await,
                     Some(Ok(Err(err))) => session_operation_error(view, &err),
-                    Some(Err(_)) | None => session_operation_error(view, "reload failed"),
+                    Some(Err(_)) | None => session_operation_error(view, "reload failed. Check config.toml and retry /reload."),
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },
@@ -1986,7 +1989,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     Some(Ok(Ok(WorktreeOutput::Report(output)))) => view.system(&output, SystemKind::Info),
                     Some(Ok(Err(err))) => session_operation_error(view, &err),
                     Some(Err(_)) | None => {
-                        session_operation_error(view, "worktree task ended unexpectedly");
+                        session_operation_error(view, "worktree task ended unexpectedly. Check git worktree list before retrying.");
                     }
                 }
             },
@@ -2054,7 +2057,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                         break 'session 0;
                     }
                     Some(Ok(Err(err))) => {
-                        let msg = format!("delete failed: {}", err.message);
+                        let msg = format!("delete failed: {}. Check session storage permissions before retrying.", err.message);
                         session_operation_error(view, &msg);
                         if err.actor_exited {
                             view.add_exit_warnings(vec![msg]);
@@ -2616,7 +2619,10 @@ async fn finish_rewind_step(
             return false;
         }
         RewindUpdate::Applied(Some(report)) => show_rewind_report(view, &report),
-        RewindUpdate::Applied(None) => session_operation_error(view, "rewind failed"),
+        RewindUpdate::Applied(None) => session_operation_error(
+            view,
+            "rewind failed. Reopen the session and check its history before retrying.",
+        ),
         RewindUpdate::Refreshed(result) => {
             let Some(RewindOperation::Refreshing { report, retry, .. }) = operation else {
                 unreachable!()

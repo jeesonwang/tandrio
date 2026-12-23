@@ -1159,7 +1159,7 @@ async fn context_command_paths_use_expected_output_channels_and_redact_output() 
     let hosted_error = run_context_command(Err("query failed".into()), true).await;
     assert_eq!(
         *hosted_error.toasts.lock().unwrap(),
-        ["context usage query failed: query failed"]
+        ["context usage query failed: query failed. Retry /context after the current turn."]
     );
     assert_eq!(
         *hosted_error.toast_kinds.lock().unwrap(),
@@ -3749,7 +3749,7 @@ async fn ctrl_c_keep_queue_rewind_intercept_aborts_edit() {
         .lock()
         .unwrap()
         .iter()
-        .any(|t| t == "rewind cannot be stopped"));
+        .any(|t| t == "rewind cannot be stopped. Wait for it to finish before continuing."));
     assert!(matches!(
         cmd_rx.try_recv(),
         Ok(SessionCommand::QueueAbortEdit { drain: false })
@@ -3865,9 +3865,9 @@ async fn rewind_suffix_stays_busy_like_bare_rewind() {
     assert_eq!(
         systems.lock().expect("systems").as_slice(),
         [
-            "a turn or queued prompt is already pending",
-            "a turn or queued prompt is already pending",
-            "a turn or queued prompt is already pending",
+            "a turn or queued prompt is already pending. Wait for it to finish and try again.",
+            "a turn or queued prompt is already pending. Wait for it to finish and try again.",
+            "a turn or queued prompt is already pending. Wait for it to finish and try again.",
         ]
     );
     assert!(rt.pending_rewind.is_none());
@@ -4862,7 +4862,11 @@ async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands(
 
     for removed in ["/auto", "/accept-edits", "/always-approve"] {
         input_tx.send(InputEvent::Line(removed.into())).unwrap();
-        wait_for_recorded(&systems, &format!("unknown command: {removed}")).await;
+        wait_for_recorded(
+            &systems,
+            &format!("unknown command: {removed}. Run /help to see available commands."),
+        )
+        .await;
     }
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
@@ -5229,7 +5233,7 @@ async fn session_operation_failures_use_toasts_in_the_tui() {
         .any(|toast| toast.contains("reload is running")));
     assert!(toasts
         .iter()
-        .any(|toast| toast == "cannot fork an empty session"));
+        .any(|toast| toast == "cannot fork an empty session. Send a prompt before forking."));
 }
 
 #[tokio::test]
@@ -6019,7 +6023,9 @@ fn spawn_latched_compact_handle(
                     compact_respond = Some(respond_to);
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
-                    let _ = respond_to.send(RewindReport::error("compact is already running"));
+                    let _ = respond_to.send(RewindReport::error(
+                        "compact is already running. Wait for it to finish and try again.",
+                    ));
                 }
                 SessionCommand::Cancel {
                     drop_queue,
@@ -6427,7 +6433,9 @@ fn spawn_latched_rewind_handle_at(
                     focus: _,
                     respond_to,
                 } => {
-                    let _ = respond_to.send(Err("rewind is already running".into()));
+                    let _ = respond_to.send(Err(
+                        "rewind is already running. Wait for it to finish and try again.".into(),
+                    ));
                 }
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(test_history_snapshot(vec![
@@ -6852,7 +6860,9 @@ async fn cancelling_rewind_confirmation_does_not_restore_prompt() {
 #[tokio::test]
 async fn failed_rewind_does_not_restore_prompt() {
     let (open_tx, open_rx) = oneshot::channel::<()>();
-    let mut report = RewindReport::error("rewind failed");
+    let mut report = RewindReport::error(
+        "rewind failed. Reopen the session and check its history before retrying.",
+    );
     report.prompt_text = Some("should not restore".into());
     let (ui, input_tx, latch, input_text, systems) =
         start_recording_rewind_ui(open_rx, report).await;
@@ -6861,12 +6871,9 @@ async fn failed_rewind_does_not_restore_prompt() {
     let _ = open_tx.send(());
     timeout(Duration::from_secs(2), async {
         loop {
-            if systems
-                .lock()
-                .expect("systems")
-                .iter()
-                .any(|text| text == "rewind failed")
-            {
+            if systems.lock().expect("systems").iter().any(|text| {
+                text == "rewind failed. Reopen the session and check its history before retrying."
+            }) {
                 break;
             }
             sleep(Duration::from_millis(5)).await;
@@ -6920,9 +6927,8 @@ async fn failed_delete_exits_tui_without_unexpected_actor_exit() {
     assert_eq!(code, 1);
     let systems = systems.lock().expect("systems").clone();
     assert!(
-        systems
-            .iter()
-            .any(|text| text == "delete failed: disk error"),
+        systems.iter().any(|text| text
+            == "delete failed: disk error. Check session storage permissions before retrying."),
         "failed delete must surface the actor error: {systems:?}"
     );
     assert!(
@@ -6954,7 +6960,8 @@ async fn busy_delete_then_exit_still_deletes() {
             .lock()
             .expect("systems")
             .iter()
-            .any(|text| text == "session operation in progress"),
+            .any(|text| text
+                == "session operation in progress. Wait for it to finish and try again."),
         "/exit after delete confirm must be rejected"
     );
     assert_eq!(delete_count.load(Ordering::SeqCst), 0);
@@ -6998,7 +7005,8 @@ async fn delete_in_progress_rejects_new() {
             .lock()
             .expect("systems")
             .iter()
-            .any(|text| text == "session operation in progress"),
+            .any(|text| text
+                == "session operation in progress. Wait for it to finish and try again."),
         "/new during delete must be rejected"
     );
 
@@ -8316,7 +8324,7 @@ async fn ctrl_c_during_rewind_toasts_and_does_not_cancel() {
             .lock()
             .expect("toasts")
             .iter()
-            .any(|t| t == "rewind cannot be stopped"),
+            .any(|t| t == "rewind cannot be stopped. Wait for it to finish before continuing."),
         "ctrl-c during rewind must toast"
     );
     assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 0);
@@ -9504,7 +9512,7 @@ async fn resources_reload_notifications_follow_the_view_output_channel() {
                 "Reload partially failed: Reloaded: AGENTS.md (1) (partial errors: SKILL.md permission denied)",
                 ToastKind::Danger,
             ),
-            (None, "reload failed", ToastKind::Danger),
+            (None, "reload failed. Check config.toml and retry /reload.", ToastKind::Danger),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let handle =
@@ -9675,7 +9683,11 @@ models = [
         (updated.as_str(), "providers and models", false),
         (reasoning_only.as_str(), "providers and models", true),
         ("[[broken", "config.toml", true),
-        (removed.as_str(), "current model missing", true),
+        (
+            removed.as_str(),
+            "current model missing. Use /model to select another model.",
+            true,
+        ),
     ] {
         std::fs::write(&path, text).unwrap();
         toasts.lock().unwrap().clear();
@@ -9744,10 +9756,16 @@ async fn resources_reload_busy_preserves_the_pending_receiver_and_output_channel
         ));
         if hosted {
             assert!(view.systems.lock().unwrap().is_empty());
-            assert_eq!(*view.toasts.lock().unwrap(), ["busy"]);
+            assert_eq!(
+                *view.toasts.lock().unwrap(),
+                ["Session busy. Wait for the current operation to finish and retry."]
+            );
             assert_eq!(*view.toast_kinds.lock().unwrap(), [ToastKind::Danger]);
         } else {
-            assert_eq!(*view.systems.lock().unwrap(), ["busy"]);
+            assert_eq!(
+                *view.systems.lock().unwrap(),
+                ["Session busy. Wait for the current operation to finish and retry."]
+            );
             assert!(view.toasts.lock().unwrap().is_empty());
         }
     }
@@ -10874,7 +10892,7 @@ fn settings_startup_model_toasts_duplicate_id() {
     assert!(
         texts
             .iter()
-            .any(|text| text == "duplicate model id: default/gpt-5"),
+            .any(|text| text == "duplicate model id: default/gpt-5. Give each model a unique id within its provider."),
         "{texts:?}"
     );
 }
@@ -11236,7 +11254,8 @@ fn settings_missing_config_path_keeps_persisted_rows() {
     assert_eq!(
         texts
             .iter()
-            .filter(|text| text.as_str() == "config.toml: missing config path")
+            .filter(|text| text.as_str()
+                == "config.toml: missing config path. Set TANDRIO_HOME and restart Tandrio.")
             .count(),
         6
     );
@@ -14278,7 +14297,7 @@ async fn fork_rejects_empty_session() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s == "cannot fork an empty session")
+                .any(|s| s == "cannot fork an empty session. Send a prompt before forking.")
         },
         "empty session rejection message",
     )
@@ -14324,7 +14343,7 @@ async fn fork_rejects_busy_turn_without_cancelling() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s == "cannot fork while a turn or queued prompt is pending")
+                .any(|s| s == "cannot fork while a turn or queued prompt is pending. Wait for it to finish and try again.")
         },
         "busy turn fork rejection",
     )
@@ -14418,7 +14437,7 @@ async fn fork_rejects_running_background_task() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s == "cannot fork while background tasks are running")
+                .any(|s| s == "cannot fork while background tasks are running. Wait for it to finish and try again.")
         },
         "background task fork rejection",
     )
@@ -14452,7 +14471,7 @@ async fn fork_worktree_flag_outside_git_repo_errors() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s == "cannot create worktree: not in a git repository")
+                .any(|s| s == "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.")
         },
         "non-git worktree error",
     )
@@ -15425,7 +15444,7 @@ async fn new_and_worktree_commands_respect_busy_guards() {
             .lock()
             .unwrap()
             .iter()
-            .any(|s| s.contains("cannot start a new session while reload is running")),
+            .any(|s| s.contains("cannot start a new session while reload is running. Wait for it to finish and try again.")),
         "{:?}",
         view.toasts.lock().unwrap()
     );
@@ -15435,11 +15454,9 @@ async fn new_and_worktree_commands_respect_busy_guards() {
     rt.worktree_rx = Some(wt_rx);
     rt.handle_line("/worktree list".into(), &mut view).await;
     assert!(
-        view.toasts
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|s| s.contains("worktree command already in progress")),
+        view.toasts.lock().unwrap().iter().any(|s| s.contains(
+            "worktree command already in progress. Wait for it to finish and try again."
+        )),
         "{:?}",
         view.toasts.lock().unwrap()
     );
@@ -16833,7 +16850,7 @@ async fn manual_compact_ctrl_c_clears_cancelling_status_when_idle() {
                 .lock()
                 .expect("systems")
                 .iter()
-                .any(|msg| msg == "compact failed")
+                .any(|msg| msg == "compact failed. Shorten your prompt or start a new session.")
         {
             sleep(Duration::from_millis(5)).await;
         }
@@ -24085,7 +24102,7 @@ async fn picker_closes_only_after_confirmed_switch_and_stays_open_on_error() {
     let _ = first_req.respond_to.send(Err("upstream timeout".into()));
 
     wait_until(
-        || fx.has_notice("model route change failed: upstream timeout"),
+        || fx.has_notice("model route change failed: upstream timeout. Use /model to check available routes."),
         "error notice and cleared UI op",
     )
     .await;
@@ -24173,7 +24190,11 @@ async fn ctrl_c_cancels_pending_switch_and_prompts_queue_while_switching() {
     let _ = req.respond_to.send(Err("cancelled".into()));
 
     wait_until(
-        || fx.has_notice("model route change failed: cancelled"),
+        || {
+            fx.has_notice(
+                "model route change failed: cancelled. Use /model to check available routes.",
+            )
+        },
         "cancelled route notice",
     )
     .await;
@@ -24244,7 +24265,7 @@ async fn ctrl_c_during_route_health_check_prevents_replay_even_if_reply_is_ready
                 .expect("cancellation must release the pending health query");
         }
         wait_until(
-            || fx.has_notice("model route change failed: model switch failed"),
+            || fx.has_notice("model route change failed: model switch failed. Use /model to check available routes."),
             "failed switch settled after cancellation",
         )
         .await;
@@ -24341,7 +24362,7 @@ async fn ctrl_c_stays_reachable_when_route_fifo_is_full() {
 
     let _ = req.respond_to.send(Err("cancelled while full".into()));
     wait_until(
-        || fx.has_notice("model route change failed: cancelled while full"),
+        || fx.has_notice("model route change failed: cancelled while full. Use /model to check available routes."),
         "full FIFO cancellation notice",
     )
     .await;
@@ -24596,7 +24617,7 @@ async fn error_notices_preserve_model_and_surface_exact_compacted_and_unconfirme
     let req = fx.next_switch().await;
     let _ = req.respond_to.send(Err("post-compact overflow".into()));
     wait_until(
-        || fx.has_notice("model route change failed: post-compact overflow"),
+        || fx.has_notice("model route change failed: post-compact overflow. Use /model to check available routes."),
         "route change error notice",
     )
     .await;
@@ -24615,7 +24636,7 @@ async fn error_notices_preserve_model_and_surface_exact_compacted_and_unconfirme
     let req = fx.next_switch().await;
     let _ = req.respond_to.send(Err("route save unconfirmed".into()));
     wait_until(
-        || fx.has_notice("model route change failed: route save unconfirmed"),
+        || fx.has_notice("model route change failed: route save unconfirmed. Use /model to check available routes."),
         "route change error notice",
     )
     .await;

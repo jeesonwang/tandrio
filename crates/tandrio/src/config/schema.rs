@@ -430,6 +430,22 @@ impl StartupConfigDiagnostic {
     }
 }
 
+pub(super) fn key_hint(provider: &str) -> &'static str {
+    if provider == "default" {
+        "Set TANDRIO_API_KEY or add a top-level api_key string to config.toml. For unauthenticated endpoints, set auth to none."
+    } else {
+        "Set api_key in its [[providers]] entry in config.toml or export the variable named by api_key_env."
+    }
+}
+
+pub(super) fn missing_key_message(provider: &str) -> String {
+    format!(
+        "missing API key for provider '{}'. {}",
+        sanitize_config_diagnostic(provider),
+        key_hint(provider)
+    )
+}
+
 fn format_invalid_toml_detail(message: &str) -> String {
     if message == "invalid TOML" || message.starts_with("invalid TOML:") {
         message.to_string()
@@ -440,39 +456,44 @@ fn format_invalid_toml_detail(message: &str) -> String {
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
-    #[error("missing API key")]
+    #[error("missing API key. Check api_key in config.toml or the variable named by api_key_env. For the default provider, check TANDRIO_API_KEY.")]
     MissingApiKey,
-    #[error("invalid base_url: {}", sanitize_config_diagnostic(.0))]
+    #[error("invalid base_url. Use an absolute HTTP or HTTPS URL for base_url.")]
     BadBaseUrl(String),
-    #[error("invalid models_url: {}", sanitize_config_diagnostic(.0))]
+    #[error("invalid models_url. Use an absolute HTTP or HTTPS URL for models_url.")]
     BadModelsUrl(String),
-    #[error("unknown api: {0}")]
+    #[error("unknown api. Set api to chat_completions, responses or messages.")]
     BadApi(String),
-    #[error("invalid auth, expected api_key or none")]
+    #[error("invalid auth. Set auth to api_key or none.")]
     BadAuth,
     #[error("auth_scheme was removed. Set auth to api_key for the API default or none to disable automatic authentication.")]
     RemovedAuthScheme,
-    #[error("invalid header: {}", sanitize_config_diagnostic(.0))]
+    #[error("invalid header: {}. Check the headers table for valid header names and string values.", sanitize_config_diagnostic(.0))]
     BadHeader(String),
-    #[error("invalid permission rule: {0}")]
+    #[error("invalid permission rule: {0}. Correct or remove the rule in config.toml.")]
     BadPermissionRule(String),
-    #[error("invalid writable root: {0}")]
+    #[error("invalid writable root: {0}. Check the directory path in workspace.writable_roots.")]
     BadWritableRoot(String),
-    #[error("invalid subagent config: {0}")]
+    #[error(
+        "invalid subagent config: {0}. Correct the indicated subagent setting in config.toml."
+    )]
     BadSubagentConfig(String),
-    #[error("invalid tools config: {0}")]
+    #[error("invalid tools config: {0}. Correct the indicated tool setting in config.toml.")]
     BadToolsConfig(String),
-    #[error("invalid TOML")]
+    #[error("invalid TOML. Check the syntax and field types in config.toml.")]
     InvalidToml,
-    #[error("{}", format_invalid_toml_detail(message))]
+    #[error(
+        "{}. Correct the indicated entry in config.toml and retry.",
+        format_invalid_toml_detail(message)
+    )]
     InvalidTomlDetail { message: String },
-    #[error("unknown model: {0}")]
+    #[error("unknown model: {0}. Check the provider and model IDs in config.toml or pass --model provider/model.")]
     UnknownModel(String),
-    #[error("ambiguous model: {token} ({choices})")]
+    #[error("ambiguous model: {token} ({choices}). Pass --model with one of these provider/model pairs.")]
     AmbiguousModel { token: String, choices: String },
     #[error("{0}")]
     StartupFailed(String),
-    #[error("invalid ACP configuration: {}", sanitize_config_diagnostic(.0))]
+    #[error("invalid ACP configuration: {}. Check the indicated ACP setting in config.toml.", sanitize_config_diagnostic(.0))]
     BadAcp(String),
     #[error("{origin}: {error}")]
     Located {
@@ -575,7 +596,9 @@ impl ConfigError {
                     format!("invalid TOML configuration: {clean}")
                 }
             }
-            Self::MissingApiKey => "missing API key".to_string(),
+            Self::MissingApiKey if !matches!(self.origin(), Some(ConfigValueOrigin::File(_))) => {
+                missing_key_message("default")
+            }
             other => {
                 let clean = sanitize_config_diagnostic(&other.to_string());
                 if clean.is_empty() {
@@ -584,6 +607,11 @@ impl ConfigError {
                     clean
                 }
             }
+        };
+        let message = if self.is_invalid_toml() {
+            format!("{message}. Correct the indicated entry in config.toml and retry.")
+        } else {
+            message
         };
         StartupConfigDiagnostic {
             io_kind,
@@ -1233,7 +1261,16 @@ fn acp_safe_diagnostic(
         ConfigError::StartupFailed(_) => "configuration unavailable",
         ConfigError::Located { .. } => unreachable!("root() unwraps Located"),
     };
-    diag.message = format!("invalid ACP configuration: {category}");
+    let hint = match err.root() {
+        ConfigError::MissingApiKey => "Check api_key in config.toml or the environment variable named by api_key_env. For the default provider, check TANDRIO_API_KEY.",
+        ConfigError::BadBaseUrl(_) | ConfigError::BadModelsUrl(_) => "Use an absolute HTTP or HTTPS URL in config.toml.",
+        ConfigError::BadApi(_) => "Set api to chat_completions, responses or messages.",
+        ConfigError::BadAuth => "Set auth to api_key or none.",
+        ConfigError::BadHeader(_) => "Use a headers table with valid header names and string values.",
+        ConfigError::UnknownModel(_) | ConfigError::AmbiguousModel { .. } => "Select a configured provider/model pair.",
+        _ => "Check the indicated settings in config.toml and restart ACP.",
+    };
+    diag.message = format!("invalid ACP configuration: {category}. {hint}");
     diag
 }
 
@@ -1244,6 +1281,15 @@ pub fn emit_startup_config_diagnostic(err: &ConfigError, acp: bool, stderr: &mut
     } else {
         err.startup_diagnostic()
     };
+    emit_diagnostic(err, acp, diag, stderr);
+}
+
+pub(super) fn emit_diagnostic(
+    err: &ConfigError,
+    acp: bool,
+    diag: StartupConfigDiagnostic,
+    stderr: &mut impl io::Write,
+) {
     let single_line = diag.format_single_line();
     let origin_label = diag
         .origin
@@ -1260,18 +1306,21 @@ pub fn emit_startup_config_diagnostic(err: &ConfigError, acp: bool, stderr: &mut
 
     if !acp
         && !err.is_invalid_toml()
-        && err.origin().is_none()
+        && diag.origin.is_none()
         && matches!(err.root(), ConfigError::MissingApiKey)
     {
-        let _ = writeln!(stderr, "missing API key");
+        let _ = writeln!(stderr, "missing API key for provider 'default'.");
         let _ = writeln!(stderr);
         let _ = writeln!(
             stderr,
-            "Set TANDRIO_API_KEY, or add api_key to ~/.tandrio/config.toml."
+            "Set TANDRIO_API_KEY, or add a top-level api_key string to config.toml."
         );
         let _ = writeln!(stderr, "For unauthenticated endpoints set auth = \"none\".");
         let _ = writeln!(stderr);
-        let _ = writeln!(stderr, "Example ~/.tandrio/config.toml:");
+        let _ = writeln!(
+            stderr,
+            "Example config.toml (~/.tandrio/config.toml by default):"
+        );
         let _ = writeln!(stderr);
         let _ = writeln!(stderr, "    api = \"chat_completions\"");
         let _ = writeln!(stderr, "    base_url = \"https://api.openai.com/v1\"");

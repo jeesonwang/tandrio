@@ -2730,7 +2730,7 @@ async fn unsplittable_overflow_errors_without_retry() {
     match outcome {
         TurnOutcome::Error { message } => {
             assert!(
-                message.contains("too long"),
+                message.contains("context window") && message.contains("Shorten the prompt"),
                 "expected overflow error, got {message}"
             );
         }
@@ -5516,7 +5516,7 @@ async fn assert_terminal_error_downgrades_steer(
     started: Arc<Notify>,
     release: Arc<Notify>,
     a_rx: oneshot::Receiver<TurnOutcome>,
-    error_needle: &str,
+    check_error: impl FnOnce(&str),
 ) {
     let mut ev = h.subscribe().unwrap();
     timeout(Duration::from_secs(2), started.notified())
@@ -5546,12 +5546,7 @@ async fn assert_terminal_error_downgrades_steer(
         .expect("A oneshot timed out")
         .unwrap();
     match &a_outcome {
-        TurnOutcome::Error { message } => {
-            assert!(
-                message.contains(error_needle),
-                "expected {error_needle:?} in {a_outcome:?}"
-            );
-        }
+        TurnOutcome::Error { message } => check_error(message),
         other => panic!("{other:?}"),
     }
     let (running, queued) = wait_queue_state(&mut ev, |running, queued| {
@@ -6585,7 +6580,14 @@ async fn terminal_error_preserves_targeted_steer_as_waiting() {
     ])
     .await;
     let a_rx = send_prompt(&h, "A", "boom", FollowUpRoute::Queue);
-    assert_terminal_error_downgrades_steer(h, started, release, a_rx, "provider exploded").await;
+    assert_terminal_error_downgrades_steer(h, started, release, a_rx, |message| {
+        assert!(
+            message.contains("HTTP 500") && message.contains("Retry later"),
+            "{message}"
+        );
+        assert!(!message.contains("provider exploded"), "{message}");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -6602,8 +6604,10 @@ async fn terminal_error_provider_state_preserves_targeted_steer_as_waiting() {
     ])
     .await;
     let a_rx = send_prompt(&h, "A", "boom", FollowUpRoute::Queue);
-    assert_terminal_error_downgrades_steer(h, started, release, a_rx, "provider item too large")
-        .await;
+    assert_terminal_error_downgrades_steer(h, started, release, a_rx, |message| {
+        assert!(message.contains("provider item too large"), "{message}");
+    })
+    .await;
 }
 
 #[tokio::test]

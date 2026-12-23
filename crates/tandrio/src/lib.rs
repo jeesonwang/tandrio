@@ -357,7 +357,7 @@ fn startup_route_from_config(cfg: &AppConfig) -> RouteSnapshot {
 fn print_mcp_diagnostics(diagnostics: &[ConfigDiagnostic]) {
     for diagnostic in diagnostics {
         eprintln!(
-            "mcp server '{}': {} ({})",
+            "mcp server '{}': {} ({}). Check this server's entry under mcp_servers in config.toml.",
             diagnostic.server, diagnostic.error, diagnostic.field
         );
     }
@@ -440,10 +440,10 @@ async fn run_with_tracing(
     }
     let active_config_path = tandrio_dir.as_ref().map(|dir| dir.join("config.toml"));
     let config_dir = tandrio_dir.clone();
-    let cfg = match load_startup_config(&cli, &env, home.as_deref()) {
+    let cfg = match config::load_startup_for_display(&cli, &env, home.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            emit_startup_config_diagnostic(&err, false, &mut io::stderr().lock());
+            err.emit(&mut io::stderr().lock());
             return ProcessExit::Code(2);
         }
     };
@@ -463,7 +463,7 @@ async fn run_with_tracing(
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
-            eprintln!("{err}");
+            eprintln!("cannot open the current directory: {err}. Change to an accessible directory and retry.");
             return ProcessExit::Code(2);
         }
     };
@@ -472,7 +472,7 @@ async fn run_with_tracing(
         match cli::lookup_resume_path_in_tandrio_dir(tandrio_dir.as_deref(), &cwd, &cli.resume) {
             Ok(path) => path,
             Err(ResumeError::NotFound) => {
-                eprintln!("no session to resume in this directory");
+                eprintln!("{}", ResumeError::NotFound);
                 return ProcessExit::Code(2);
             }
             Err(err) => {
@@ -509,7 +509,7 @@ async fn run_with_tracing(
 
     let (effective_cwd, startup_worktree_rollback, startup_notices) = if cli.worktree {
         let Some(ref data_dir) = tandrio_dir else {
-            eprintln!("cannot create worktree: home directory unavailable");
+            eprintln!("cannot create worktree: home directory unavailable. Set HOME or run without --worktree.");
             return ProcessExit::Code(2);
         };
         let worktrees_base = data_dir.join("worktrees");
@@ -532,7 +532,7 @@ async fn run_with_tracing(
                 return ProcessExit::Code(2);
             }
             Err(err) => {
-                eprintln!("worktree task failed: {err}");
+                eprintln!("worktree task failed: {err}. Check git worktree list before retrying.");
                 return ProcessExit::Code(2);
             }
         };
@@ -671,7 +671,7 @@ async fn run_with_tracing(
 
     let prompt = headless_prompt.expect("headless prompt prepared when plan.print");
     for warning in &cfg.catalog.warnings {
-        eprintln!("warning: {warning}");
+        eprintln!("warning: {}", config::catalog_warning(warning));
     }
 
     let permission = Arc::new(HeadlessPermission::new(cli.bypass));

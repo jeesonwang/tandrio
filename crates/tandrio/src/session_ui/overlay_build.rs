@@ -14,8 +14,8 @@ use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    available_provider_count, catalog_is_implicit_only, load_process_catalog,
-    load_process_catalog_document, resolve_model_token, resolve_model_token_preferring_provider,
+    available_provider_count, catalog_is_implicit_only, load_catalog_for_display,
+    load_process_catalog, resolve_model_token, resolve_model_token_preferring_provider,
     write_model_thinking_level, write_skills_disabled, write_small_model, ConfigDocument,
     ConfigSources, ConfigWriteError, CredentialPolicy, FollowUpBehavior, ModelCapabilities,
     ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel,
@@ -541,7 +541,12 @@ pub(crate) fn show_context_report(
     let report = match result {
         Ok(report) => report,
         Err(error) => {
-            session_operation_error(view, &format!("context usage query failed: {error}"));
+            session_operation_error(
+                view,
+                &format!(
+                    "context usage query failed: {error}. Retry /context after the current turn."
+                ),
+            );
             return;
         }
     };
@@ -561,9 +566,12 @@ pub(crate) fn show_context_report(
     if ack == OverlayAck::Unhosted {
         match report.plain_text(None) {
             Ok(text) => view.system(&text, SystemKind::Info),
-            Err(error) => {
-                session_operation_error(view, &format!("context usage unavailable: {error}"))
-            }
+            Err(error) => session_operation_error(
+                view,
+                &format!(
+                    "context usage unavailable: {error}. Retry /context after the current turn."
+                ),
+            ),
         }
     }
 }
@@ -647,9 +655,9 @@ fn offered_effort(map: &BTreeMap<ThinkingLevel, String>) -> String {
 fn unknown_effort_message(raw: &str, map: &BTreeMap<ThinkingLevel, String>) -> String {
     let offered = offered_effort(map);
     if offered.is_empty() {
-        format!("unknown effort: {raw} (auto)")
+        format!("unknown effort: {raw} (auto). Use auto.")
     } else {
-        format!("unknown effort: {raw} ({offered}, auto)")
+        format!("unknown effort: {raw} ({offered}, auto). Choose one of the listed levels.")
     }
 }
 
@@ -842,10 +850,14 @@ pub(super) fn reload_model_catalog_with_origins(
         None => Ok(current_only()),
         Some(path) => match std::fs::read_to_string(path) {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(current_only()),
-            Err(err) => Err(err.to_string()),
-            Ok(text) => ConfigDocument::parse(Some(&text))
+            Err(err) => Err(format!(
+                "{}: {err}. Check the file path and read permissions.",
+                path.display()
+            )),
+            Ok(text) => ConfigDocument::parse_with_path(Some(&text), Some(path))
+                .map_err(crate::config::LoadError::from)
                 .and_then(|doc| {
-                    let catalog = load_process_catalog_document(
+                    let catalog = load_catalog_for_display(
                         &doc,
                         &cli,
                         &env,
@@ -863,7 +875,7 @@ pub(super) fn reload_model_catalog_with_origins(
         Ok((loaded, origins, preserved_endpoint)) => {
             for warning in &loaded.warnings {
                 if shown_warnings.insert(warning.clone()) {
-                    model_notice(view, warning);
+                    model_notice(view, &crate::config::catalog_warning(warning));
                 }
             }
             Some(ReloadedCatalog {
@@ -873,7 +885,7 @@ pub(super) fn reload_model_catalog_with_origins(
             })
         }
         Err(err) => {
-            model_notice(view, &format!("config.toml: {err}"));
+            model_notice(view, &err);
             if catalog.providers.is_empty() {
                 *catalog = current_only_catalog(current_model);
             }
@@ -1011,7 +1023,12 @@ async fn refresh_model_routes<'a>(
         )
         .await
     {
-        model_notice(view, &format!("failed to update routes: {err}"));
+        model_notice(
+            view,
+            &format!(
+                "failed to update routes: {err}. Check the providers in config.toml and retry."
+            ),
+        );
         return None;
     }
     *catalog = reloaded.catalog;
@@ -1041,7 +1058,10 @@ async fn refresh_model_routes<'a>(
                 .find(|model| model.id == status.model_id)
         });
     if current.is_none() {
-        model_notice(view, "current model missing");
+        model_notice(
+            view,
+            "current model missing. Use /model to select another model.",
+        );
     }
     current
 }
@@ -1125,7 +1145,10 @@ pub(crate) async fn start_model_switch(
     view: &mut dyn SessionView,
 ) -> Option<RouteReceipt> {
     if route_receipt.is_some() {
-        model_notice(view, "Model switch already in progress");
+        model_notice(
+            view,
+            "Model switch already in progress. Wait for it to finish and try again.",
+        );
         return None;
     }
     let Some(id) = id else {
@@ -1162,13 +1185,19 @@ pub(crate) async fn start_model_switch(
             return None;
         }
         Err(ModelTokenError::Unknown { .. }) => {
-            model_notice(view, "unknown model");
+            model_notice(
+                view,
+                "unknown model. Use /model to select a configured model.",
+            );
             return None;
         }
         Err(ModelTokenError::Ambiguous { token, choices }) => {
             model_notice(
                 view,
-                &format!("ambiguous model: {token} ({})", choices.join(", ")),
+                &format!(
+                    "ambiguous model: {token} ({}). Specify one of these provider/model pairs.",
+                    choices.join(", ")
+                ),
             );
             return None;
         }
@@ -1180,7 +1209,10 @@ pub(crate) async fn start_model_switch(
         if status.route_name == resolved.route_name && status.model_id == resolved.model.id {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
         } else {
-            model_notice(view, "busy");
+            model_notice(
+                view,
+                "Session busy. Wait for the current operation to finish and retry.",
+            );
         }
         return None;
     }
@@ -1214,18 +1246,21 @@ pub(crate) async fn handle_small_model_command(
     view: &mut dyn SessionView,
 ) {
     if route_receipt.is_some() {
-        model_notice(view, "Model switch already in progress");
+        model_notice(
+            view,
+            "Model switch already in progress. Wait for it to finish and try again.",
+        );
         return;
     }
     let Some(token) = target else {
         if let Some(path) = config_path {
             if let Err(err) = write_small_model(path, None) {
-                model_notice(view, &format!("failed to clear small model: {err}"));
+                model_notice(view, &format!("failed to clear small model: {err}. Check write access to config.toml and retry."));
                 return;
             }
         }
         if let Err(err) = handle.set_small_model(SmallModelRoute::Unconfigured).await {
-            model_notice(view, &format!("failed to clear small model: {err}"));
+            model_notice(view, &format!("failed to clear small model: {err}. Check write access to config.toml and retry."));
             return;
         }
         memory.set_small_model(SmallModelRoute::Unconfigured);
@@ -1268,13 +1303,19 @@ pub(crate) async fn handle_small_model_command(
         match resolve_model_token_preferring_provider(catalog, Some(parent_provider), &token) {
             Ok(resolved) => resolved,
             Err(ModelTokenError::Unknown { token }) => {
-                model_notice(view, &format!("unknown model: {token}"));
+                model_notice(
+                    view,
+                    &format!("unknown model: {token}. Use /model to select a configured model."),
+                );
                 return;
             }
             Err(ModelTokenError::Ambiguous { token, choices }) => {
                 model_notice(
                     view,
-                    &format!("ambiguous model: {token} ({})", choices.join(", ")),
+                    &format!(
+                        "ambiguous model: {token} ({}). Specify one of these provider/model pairs.",
+                        choices.join(", ")
+                    ),
                 );
                 return;
             }
@@ -1298,19 +1339,25 @@ pub(crate) async fn handle_small_model_command(
                 .map(|provider| crate::route_snapshot_for_model(catalog, provider, &resolved.model))
         });
     let Some(snapshot) = snapshot else {
-        model_notice(view, "unknown model");
+        model_notice(
+            view,
+            "unknown model. Use /model to select a configured model.",
+        );
         return;
     };
     if let Some(path) = config_path {
         if let Err(err) = write_small_model(path, Some((&resolved.route_name, &resolved.model.id)))
         {
-            model_notice(view, &format!("failed to save small model: {err}"));
+            model_notice(view, &format!("failed to save small model: {err}. Check write access to config.toml and retry."));
             return;
         }
     }
     let next_route = SmallModelRoute::Available(snapshot);
     if let Err(err) = handle.set_small_model(next_route.clone()).await {
-        model_notice(view, &format!("failed to update small model: {err}"));
+        model_notice(
+            view,
+            &format!("failed to update small model: {err}. Check the configured model and retry."),
+        );
         return;
     }
     memory.set_small_model(next_route.clone());
@@ -1420,16 +1467,19 @@ fn finish_route_receipt_with_routes(
         Ok(Ok(shell::RouteChange::Changed)) => true,
         Ok(Ok(shell::RouteChange::Unchanged)) => false,
         Ok(Err(err)) => {
-            session_operation_error(view, &format!("model route change failed: {err}"));
+            session_operation_error(
+                view,
+                &format!("model route change failed: {err}. Use /model to check available routes."),
+            );
             return;
         }
         Err(_) => {
-            session_operation_error(view, "model route change was not confirmed: session closed");
+            session_operation_error(view, "model route change was not confirmed: session closed. Reopen the session and check /model.");
             return;
         }
     };
     if let Some(err) = config_error {
-        session_operation_error(view, &format!("cannot read confirmed model route: {err}"));
+        session_operation_error(view, &format!("cannot read confirmed model route: {err}. Reopen /model to verify the active route."));
         return;
     }
     let RouteReceipt {
@@ -1657,7 +1707,10 @@ pub(crate) async fn handle_effort_command(
     view: &mut dyn SessionView,
 ) -> bool {
     if !status.reasoning {
-        model_notice(view, "does not support reasoning");
+        model_notice(
+            view,
+            "does not support reasoning. Select a reasoning model with /model.",
+        );
         return false;
     }
     let Some(raw) = level else {
@@ -1752,7 +1805,7 @@ pub(crate) async fn handle_effort_command(
             )
             .await
             {
-                model_notice(view, &format!("thinking level save failed: {err}"));
+                model_notice(view, &format!("thinking level save failed: {err}. Check write access to config.toml and retry."));
             }
             true
         }
@@ -1907,7 +1960,10 @@ async fn persist_session_meta(
     view: &mut dyn SessionView,
 ) {
     if let Err(err) = handle.push_item(ConversationItem::SessionMeta(meta)).await {
-        session_operation_error(view, &format!("rename failed: {err}"));
+        session_operation_error(
+            view,
+            &format!("rename failed: {err}. Check session storage permissions and retry."),
+        );
         return;
     }
     sync_changes_parent_name(handle, view).await;
@@ -2209,10 +2265,13 @@ pub(crate) fn report_skill_preview_error(
     name: &str,
     err: &'static str,
 ) {
-    let message = if err == "unknown skill" {
-        format!("unknown skill: {name}")
-    } else {
-        err.to_string()
+    let message = match err {
+        "unknown skill" => format!("unknown skill: {name}. Run /skills to see available skills."),
+        "skill is disabled" => format!("{err}. Enable it in /skills and retry."),
+        "skill is not user-invocable" => {
+            format!("{err}. Choose a user-invocable skill in /skills.")
+        }
+        _ => err.to_string(),
     };
     notify_user(view, overlay_open, &message, SystemKind::Error);
 }
@@ -2338,7 +2397,12 @@ pub(crate) async fn open_tasks_overlay(handle: &SessionHandle, view: &mut dyn Se
     let tasks = match handle.list_tree_tasks().await {
         Ok(tasks) => tasks,
         Err(err) => {
-            session_operation_error(view, &format!("failed to list background tasks: {err}"));
+            session_operation_error(
+                view,
+                &format!(
+                    "failed to list background tasks: {err}. Retry /tasks after the current turn."
+                ),
+            );
             return;
         }
     };
@@ -2445,7 +2509,12 @@ pub(crate) fn start_mcp_reconnect(
         || mcp_rx.is_some()
         || reload_rx.is_some()
     {
-        notify_user(view, overlay_open, "busy", SystemKind::Error);
+        notify_user(
+            view,
+            overlay_open,
+            "Session busy. Wait for the current operation to finish and retry.",
+            SystemKind::Error,
+        );
         return;
     }
     let submitted = handle.submit_mcp_reconnect(server.clone());
@@ -2519,7 +2588,10 @@ pub(crate) fn start_resources_reload(
         || skill_toggle_rx.is_some()
         || reload_rx.is_some()
     {
-        session_operation_error(view, "busy");
+        session_operation_error(
+            view,
+            "Session busy. Wait for the current operation to finish and retry.",
+        );
         return;
     }
     let submitted = handle.submit_reload_resources();
@@ -2544,7 +2616,12 @@ pub(crate) fn start_skills_reload(
         || skills_rx.is_some()
         || reload_rx.is_some()
     {
-        notify_user(view, overlay_open, "busy", SystemKind::Error);
+        notify_user(
+            view,
+            overlay_open,
+            "Session busy. Wait for the current operation to finish and retry.",
+            SystemKind::Error,
+        );
         return;
     }
     let submitted = handle.submit_skills_reload();
@@ -2640,11 +2717,21 @@ pub(crate) fn toggle_skill_enabled(
         || reload_rx.is_some()
         || skill_toggle_rx.is_some()
     {
-        notify_user(view, overlay_open, "busy", SystemKind::Error);
+        notify_user(
+            view,
+            overlay_open,
+            "Session busy. Wait for the current operation to finish and retry.",
+            SystemKind::Error,
+        );
         return;
     }
     let Some(path) = config_path else {
-        notify_user(view, overlay_open, "no user config path", SystemKind::Error);
+        notify_user(
+            view,
+            overlay_open,
+            "no user config path. Set TANDRIO_HOME and restart Tandrio.",
+            SystemKind::Error,
+        );
         return;
     };
     let canonical = {

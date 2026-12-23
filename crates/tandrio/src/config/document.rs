@@ -38,11 +38,36 @@ impl ConfigDocument {
         let raw = text.unwrap_or_default();
         let line_starts = compute_line_starts(raw);
         let source = raw.parse::<ImDocument<String>>().map_err(|err| {
-            let sanitized = sanitize_config_diagnostic(err.message());
+            let sanitized = if err.message().starts_with("invalid basic string") {
+                "unterminated or invalid string. Check the closing double quote and escape sequences".to_owned()
+            } else {
+                sanitize_config_diagnostic(err.message())
+            };
             let message = if sanitized.is_empty() {
                 "malformed TOML syntax".to_string()
             } else {
                 sanitized
+            };
+            // Syntax failures have no document yet. Only echo known field names.
+            let key = err.span().and_then(|span| {
+                let line = raw.get(..span.start)?.rsplit('\n').next()?;
+                let key = line.split_once('=')?.0.trim();
+                super::CONNECTION_KEYS.contains(&key).then_some(key)
+            });
+            let message = match key {
+                Some(key @ ("api_key" | "api" | "base_url" | "models_url" | "auth")) => {
+                    if err.span().is_some_and(|span| {
+                        raw.get(..span.start).and_then(|prefix| prefix.rsplit('\n').next())
+                            .and_then(|line| line.split_once('='))
+                            .is_some_and(|(_, value)| value.trim().parse::<Value>().is_ok())
+                    }) {
+                        format!("unexpected text after {key}. Remove trailing text or start a comment with #")
+                    } else {
+                        format!("invalid {key}. Use a quoted string for {key}")
+                    }
+                }
+                Some(key) => format!("{message} in field {key}"),
+                None => message,
             };
             let detail = ConfigError::InvalidTomlDetail { message };
             match path {
@@ -111,7 +136,26 @@ impl ConfigDocument {
             let Some(loc) = self.location_for_span(err.span()) else {
                 return ConfigError::InvalidToml;
             };
-            let sanitized = sanitize_config_diagnostic(&err.to_string());
+            let field = err
+                .span()
+                .and_then(|span| diagnostic_field(self.source.as_table(), span.start));
+            let sanitized = match (field, err.message().rsplit_once(", expected ")) {
+                (Some(path), Some((_, shape))) => {
+                    let expected = match path.rsplit('.').next().unwrap_or_default() {
+                        "headers" | "query_params" => "a table of string values",
+                        "context_window" | "max_completion_tokens" => "a positive integer",
+                        "auto_compact_threshold_percent" => "an integer from 1 to 100",
+                        "writable_roots" => "an array of directory paths",
+                        "models" => "an array of tables with a string id",
+                        _ => shape,
+                    };
+                    format!(
+                        "invalid {path}. Set {path} to {}",
+                        sanitize_config_diagnostic(expected)
+                    )
+                }
+                _ => sanitize_config_diagnostic(&err.to_string()),
+            };
             let message = if sanitized.is_empty() {
                 "malformed TOML value".to_string()
             } else {
@@ -185,6 +229,33 @@ impl ConfigDocument {
             .as_ref()
             .map_err(Clone::clone)
     }
+}
+
+// Restrict diagnostics to field names. Header and query maps have user-defined keys.
+fn diagnostic_field(table: &Table, offset: usize) -> Option<String> {
+    for (name, item) in table.iter() {
+        if !item.span().is_some_and(|span| span.contains(&offset)) {
+            continue;
+        }
+        if matches!(
+            name,
+            "headers" | "query_params" | "env" | "extra_headers" | "env_http_headers"
+        ) {
+            return Some(name.to_owned());
+        }
+        let nested = match item {
+            Item::Table(child) => diagnostic_field(child, offset),
+            Item::ArrayOfTables(entries) => entries
+                .iter()
+                .find_map(|child| diagnostic_field(child, offset)),
+            _ => None,
+        };
+        return Some(match nested {
+            Some(field) => format!("{name}.{field}"),
+            None => name.to_owned(),
+        });
+    }
+    None
 }
 
 fn compute_line_starts(raw: &str) -> Vec<usize> {

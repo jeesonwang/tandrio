@@ -230,7 +230,7 @@ impl SessionRuntime {
             || self.reload_rx.is_some()
             || self.route_receipt.is_some()
         {
-            Some("session operation in progress")
+            Some("session operation in progress. Wait for it to finish and try again.")
         } else {
             None
         }
@@ -300,7 +300,10 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    session_operation_error(view, "session operation in progress");
+                    session_operation_error(
+                        view,
+                        "session operation in progress. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 self.handle_line(line, view).await
@@ -309,7 +312,10 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    session_operation_error(view, "session operation in progress");
+                    session_operation_error(
+                        view,
+                        "session operation in progress. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 self.handle_submission(submission, view, self.follow_up)
@@ -501,13 +507,13 @@ impl SessionRuntime {
                 self.pending_rewind = None;
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                 if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot rewind while reload is running");
+                    session_operation_error(view, "cannot rewind while reload is running. Wait for it to finish and try again.");
                     return None;
                 }
                 if self.route_receipt.is_some() {
                     session_operation_error(
                         view,
-                        "cannot rewind while model switch is in progress",
+                        "cannot rewind while model switch is in progress. Wait for it to finish and try again.",
                     );
                     return None;
                 }
@@ -535,15 +541,18 @@ impl SessionRuntime {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
                 if self.rewind_rx.is_some() {
-                    session_operation_error(view, "cannot delete while rewind is running");
+                    session_operation_error(view, "cannot delete while rewind is running. Wait for it to finish and try again.");
                     return None;
                 }
                 if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot delete while reload is running");
+                    session_operation_error(view, "cannot delete while reload is running. Wait for it to finish and try again.");
                     return None;
                 }
                 if self.delete_rx.is_some() {
-                    session_operation_error(view, "delete already in progress");
+                    session_operation_error(
+                        view,
+                        "delete already in progress. Wait for deletion to finish.",
+                    );
                     return None;
                 }
                 if cancellable_busy(&self.queue, &self.compact_rx, &self.route_receipt) {
@@ -584,7 +593,7 @@ impl SessionRuntime {
                             if !in_git {
                                 session_operation_error(
                                     view,
-                                    "cannot create worktree: not in a git repository",
+                                    "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.",
                                 );
                                 return None;
                             }
@@ -612,13 +621,13 @@ impl SessionRuntime {
                         if self.replace_phase.is_some()
                             || delete_pending(&self.delete_rx, &self.after_cancel)
                         {
-                            session_operation_error(view, "session operation in progress");
+                            session_operation_error(view, "session operation in progress. Wait for it to finish and try again.");
                             return None;
                         }
                         if self.reload_rx.is_some() {
                             session_operation_error(
                                 view,
-                                "cannot start a new session while reload is running",
+                                "cannot start a new session while reload is running. Wait for it to finish and try again.",
                             );
                             return None;
                         }
@@ -628,7 +637,7 @@ impl SessionRuntime {
                             if !in_git {
                                 session_operation_error(
                                     view,
-                                    "cannot create worktree: not in a git repository",
+                                    "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.",
                                 );
                                 return None;
                             }
@@ -650,7 +659,10 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    session_operation_error(view, "session operation in progress");
+                    session_operation_error(
+                        view,
+                        "session operation in progress. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 let current = self.handle.session_path();
@@ -709,7 +721,10 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    session_operation_error(view, "session operation in progress");
+                    session_operation_error(
+                        view,
+                        "session operation in progress. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 if path == self.handle.session_path() {
@@ -717,7 +732,7 @@ impl SessionRuntime {
                     return None;
                 }
                 if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot switch session while reload is running");
+                    session_operation_error(view, "cannot switch session while reload is running. Wait for reload to finish and try again.");
                     return None;
                 }
                 let abandon_path = session_is_empty(&self.handle)
@@ -911,7 +926,10 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    session_operation_error(view, "session operation in progress");
+                    session_operation_error(
+                        view,
+                        "session operation in progress. Wait for it to finish and try again.",
+                    );
                     return None;
                 }
                 if matches!(self.rewind_rx, Some(RewindOperation::Refreshing { .. })) {
@@ -962,7 +980,7 @@ impl SessionRuntime {
                     }
                     Err(err) => session_operation_error(
                         view,
-                        &format!("failed to list background tasks: {err}"),
+                        &format!("failed to list background tasks: {err}. Retry /tasks after the current turn."),
                     ),
                 }
                 None
@@ -1080,7 +1098,10 @@ impl SessionRuntime {
                     return None;
                 }
                 if self.rewind_rx.is_some() {
-                    session_operation_error(view, "rewind cannot be stopped");
+                    session_operation_error(
+                        view,
+                        "rewind cannot be stopped. Wait for it to finish before continuing.",
+                    );
                     abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
                     return None;
                 }

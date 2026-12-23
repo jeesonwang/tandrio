@@ -55,6 +55,19 @@ impl<'a> SampleBinding<'a> {
             Self::Guarded(p, _) => p.replay_scope(),
         }
     }
+
+    pub(super) fn diagnostic_provider<'b>(&self, route: &'b str) -> &'b str {
+        // The implicit route is a reserved label, independent of any user
+        // identifier. Dynamic headers must not change its credential hints.
+        if route.is_empty() || route == "default" {
+            return "default";
+        }
+        match self {
+            Self::Native(binding) => binding.diagnostic_provider(route),
+            Self::Guarded(permit, _) => permit.diagnostic_provider(route),
+        }
+    }
+
     pub(super) fn policy(&self) -> &PromptCachePolicy {
         match self {
             Self::Native(b) => b.prompt_cache_policy(),

@@ -105,6 +105,9 @@ pub(crate) struct CatalogFile {
 }
 
 pub(crate) struct CatalogProjection {
+    // Decode errors remain warnings for catalog construction. Retain their
+    // structured location separately for diagnostics when selection fails.
+    pub(super) rejected: Vec<CatalogFailure>,
     pub(crate) file: CatalogFile,
     pub(super) warnings: Vec<String>,
 }
@@ -190,6 +193,17 @@ pub(crate) fn load_process_catalog_document(
     policy: CredentialPolicy,
     selected_provider: Option<&str>,
 ) -> Result<ProviderCatalog, ConfigError> {
+    load_catalog_for_display(doc, cli, env, policy, selected_provider)
+        .map_err(super::LoadError::into_error)
+}
+
+pub(crate) fn load_catalog_for_display(
+    doc: &ConfigDocument,
+    cli: &Cli,
+    env: &EnvSnapshot,
+    policy: CredentialPolicy,
+    selected_provider: Option<&str>,
+) -> Result<ProviderCatalog, super::LoadError> {
     let source = doc.source();
     let has_providers = source.get("providers").is_some();
     let configured_ids = configured_provider_ids(source);
@@ -219,14 +233,17 @@ pub(crate) fn load_process_catalog_document(
             .into_iter()
             .find(|((provider, _), _)| provider == selected)
         {
-            return Err(error);
+            return Err(error.into());
         }
     }
     if build.catalog.providers.is_empty() {
-        return Err(catalog_empty_error_with_origin(
+        let error = catalog_empty_error_with_origin(doc, &build.catalog.warnings, &build.failures);
+        return Err(super::diagnostic::catalog_error(
             doc,
-            &build.catalog.warnings,
+            cli,
+            env,
             &build.failures,
+            error,
         ));
     }
     Ok(build.catalog)
@@ -260,6 +277,7 @@ pub(super) fn load_provider_catalog_with_key_and_failures(
     let mut failures = Vec::new();
     let mut catalog = assemble_catalog(
         projection.file.clone(),
+        doc.values()?,
         synthesize_default,
         implicit_model_id,
         implicit_env_key,
@@ -273,11 +291,14 @@ pub(super) fn load_provider_catalog_with_key_and_failures(
 /// A bad typed field drops that provider or model.
 pub(super) fn catalog_source(values: &toml::Table) -> Result<CatalogProjection, ConfigError> {
     let mut warnings = Vec::new();
-    let mut table = values.clone();
+    let mut table = values
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "providers" | "models"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let (legacy_extra_headers, legacy_env_http_headers) =
         collect_legacy_header_warnings(&mut table, "default", &mut warnings);
-    let providers = table.remove("providers");
-    let models = table.remove("models");
+    let mut rejected = Vec::new();
     strip_bad_number(&mut table, "context_window", &mut warnings);
     strip_bad_number(&mut table, "max_completion_tokens", &mut warnings);
     strip_bad_number(&mut table, "auto_compact_threshold_percent", &mut warnings);
@@ -285,9 +306,13 @@ pub(super) fn catalog_source(values: &toml::Table) -> Result<CatalogProjection, 
         .map_err(|_| ConfigError::InvalidToml)?;
     file.legacy_extra_headers = legacy_extra_headers;
     file.legacy_env_http_headers = legacy_env_http_headers;
-    file.models = model_entries(models, "", &mut warnings);
-    file.providers = provider_entries(providers, &mut warnings);
-    Ok(CatalogProjection { file, warnings })
+    file.models = model_entries(values, "", None, &mut warnings, &mut rejected);
+    file.providers = provider_entries(values.get("providers"), &mut warnings, &mut rejected);
+    Ok(CatalogProjection {
+        file,
+        warnings,
+        rejected,
+    })
 }
 
 fn extract_legacy_string_map(value: toml::Value) -> BTreeMap<String, String> {
@@ -374,6 +399,7 @@ impl CatalogFile {
             implicit,
             implicit,
             implicit_model_id,
+            &str::to_owned,
             &mut warnings,
         );
         Some((provider, models, raw_models.len()))
@@ -406,21 +432,35 @@ fn strip_bad_number(
     }
 }
 
-fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> Vec<ProviderFile> {
+fn provider_entries(
+    value: Option<&toml::Value>,
+    warnings: &mut Vec<String>,
+    rejected: &mut Vec<CatalogFailure>,
+) -> Vec<ProviderFile> {
     let Some(value) = value else {
         return Vec::new();
     };
     let toml::Value::Array(entries) = value else {
-        warnings.push("invalid provider".to_string());
+        warnings.push(
+            "invalid provider. Use a [[providers]] table for each provider in config.toml."
+                .to_string(),
+        );
         return Vec::new();
     };
     let mut providers = Vec::new();
-    for (source_index, entry) in entries.into_iter().enumerate() {
-        let toml::Value::Table(mut table) = entry else {
-            warnings.push("invalid provider".to_string());
+    for (source_index, entry) in entries.iter().enumerate() {
+        let toml::Value::Table(source) = entry else {
+            warnings.push(
+                "invalid provider. Use a [[providers]] table for each provider in config.toml."
+                    .to_string(),
+            );
             continue;
         };
-        let models = table.remove("models");
+        let mut table: toml::Table = source
+            .iter()
+            .filter(|(key, _)| *key != "models")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let id = table
             .get("id")
             .and_then(toml::Value::as_str)
@@ -431,15 +471,31 @@ fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> V
         } else {
             id.as_str()
         };
+        let legacy_route =
+            if table.contains_key("extra_headers") || table.contains_key("env_http_headers") {
+                super::diagnostic::safe_id(source, route_name)
+            } else {
+                route_name
+            };
         let (legacy_extra_headers, legacy_env_http_headers) =
-            collect_legacy_header_warnings(&mut table, route_name, warnings);
+            collect_legacy_header_warnings(&mut table, legacy_route, warnings);
         let mut provider = match ProviderFile::deserialize(toml::Value::Table(table)) {
             Ok(provider) => provider,
             Err(_) => {
-                warnings.push(if id.is_empty() {
-                    "invalid provider".to_string()
-                } else {
-                    format!("invalid provider: {id}")
+                let (field, expected) = super::diagnostic::invalid_field::<ProviderFile>(source)
+                    .unwrap_or(("id", "a non-empty string"));
+                let display = super::sanitize_config_diagnostic(super::diagnostic::safe_id(
+                    source, route_name,
+                ));
+                let message = format!("invalid provider: {display}. In config.toml under [[providers]], set {field} to {expected}.");
+                warnings.push(message.clone());
+                rejected.push(CatalogFailure {
+                    error: ConfigError::StartupFailed(message),
+                    route_name: id,
+                    source_index: Some(source_index),
+                    field_key: Some(field.to_owned()),
+                    sub_key: None,
+                    priority: 6,
                 });
                 continue;
             }
@@ -447,7 +503,8 @@ fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> V
         provider.legacy_extra_headers = legacy_extra_headers;
         provider.legacy_env_http_headers = legacy_env_http_headers;
         provider.source_index = source_index;
-        provider.models = model_entries(models, &provider.id, warnings);
+        provider.models =
+            model_entries(source, &provider.id, Some(source_index), warnings, rejected);
         providers.push(provider);
     }
     providers
@@ -469,6 +526,7 @@ pub(super) struct CatalogFailure {
 
 fn assemble_catalog(
     file: CatalogFile,
+    values: &toml::Table,
     synthesize_default: bool,
     implicit_model_id: &str,
     implicit_env_key: Option<&str>,
@@ -506,6 +564,7 @@ fn assemble_catalog(
         };
         if let Some(provider) = assemble_provider(
             parts,
+            "default",
             implicit_model_id,
             implicit_env_key,
             &mut warnings,
@@ -518,8 +577,19 @@ fn assemble_catalog(
     let mut seen = BTreeSet::new();
     for provider in file.providers {
         let source_index = provider.source_index;
+        // Only the display label is redacted. Routing, duplicate detection
+        // and failure selection continue to use the configured identifier.
+        let display_id = values
+            .get("providers")
+            .and_then(|entries| entries.get(source_index))
+            .and_then(toml::Value::as_table)
+            .map_or("[redacted]", |table| {
+                super::diagnostic::safe_id(table, &provider.id)
+            });
+        let display_id = super::sanitize_config_diagnostic(display_id);
         if !accept_provider_id(
             &provider.id,
+            &display_id,
             source_index,
             &mut seen,
             &mut warnings,
@@ -550,6 +620,7 @@ fn assemble_catalog(
         };
         if let Some(built) = assemble_provider(
             parts,
+            &display_id,
             implicit_model_id,
             None,
             &mut warnings,
@@ -592,6 +663,7 @@ struct ProviderParts {
 
 fn accept_provider_id(
     id: &str,
+    display_id: &str,
     source_index: usize,
     seen: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
@@ -599,7 +671,7 @@ fn accept_provider_id(
 ) -> bool {
     let record = |failures: &mut Vec<CatalogFailure>| {
         failures.push(CatalogFailure {
-            error: ConfigError::StartupFailed("no usable model".to_string()),
+            error: ConfigError::StartupFailed(format!("no usable model for provider {display_id}. Set a unique [[providers]] id in config.toml without whitespace or slashes. The name default is reserved.")),
             route_name: id.to_string(),
             source_index: Some(source_index),
             field_key: Some("id".to_string()),
@@ -608,22 +680,32 @@ fn accept_provider_id(
         });
     };
     if id.is_empty() {
-        warnings.push("provider id is empty".to_string());
+        warnings.push(
+            "provider id is empty. Set a non-empty string id under [[providers]] in config.toml."
+                .to_string(),
+        );
         record(failures);
         return false;
     }
     if id.contains('/') || id.chars().any(char::is_whitespace) {
-        warnings.push(format!("invalid provider id: {id}"));
+        warnings.push(format!(
+            "invalid provider id: {display_id}. Use an id without whitespace or slashes."
+        ));
         record(failures);
         return false;
     }
     if id == "default" {
-        warnings.push("provider id default is reserved".to_string());
+        warnings.push(
+            "provider id default is reserved. Choose another id for this [[providers]] entry."
+                .to_string(),
+        );
         record(failures);
         return false;
     }
     if !seen.insert(id.to_string()) {
-        warnings.push(format!("duplicate provider id: {id}"));
+        warnings.push(format!(
+            "duplicate provider id: {display_id}. Give each [[providers]] entry a unique id."
+        ));
         record(failures);
         return false;
     }
@@ -641,6 +723,7 @@ fn resolve_auth(auth: Option<&str>, api: ApiBackend) -> Result<AuthScheme, Confi
 
 fn assemble_provider(
     parts: ProviderParts,
+    display_id: &str,
     implicit_model_id: &str,
     implicit_env_key: Option<&str>,
     warnings: &mut Vec<String>,
@@ -669,14 +752,9 @@ fn assemble_provider(
         Some(raw) => match raw.parse::<ApiBackend>() {
             Ok(api) => api,
             Err(_) => {
-                warnings.push(format!("unknown api: {raw}"));
-                push_failure(
-                    &mut failures,
-                    ConfigError::BadApi(raw),
-                    Some("api"),
-                    None,
-                    0,
-                );
+                let error = ConfigError::BadApi(raw);
+                warnings.push(format!("provider {display_id}: {error}"));
+                push_failure(&mut failures, error, Some("api"), None, 0);
                 return None;
             }
         },
@@ -685,7 +763,7 @@ fn assemble_provider(
     let auth = match resolve_auth(parts.auth.as_deref(), api) {
         Ok(auth) => auth,
         Err(error) => {
-            warnings.push(format!("provider {route_name}: {error}"));
+            warnings.push(format!("provider {display_id}: {error}"));
             push_failure(&mut failures, error, Some("auth"), None, 1);
             return None;
         }
@@ -707,7 +785,7 @@ fn assemble_provider(
         }
         None if parts.implicit => DEFAULT_BASE_URL.to_string(),
         None => {
-            let msg = format!("missing base_url for provider {route_name}");
+            let msg = format!("missing base_url for provider {display_id}. Set base_url to an HTTP or HTTPS URL in its [[providers]] entry in config.toml.");
             warnings.push(msg.clone());
             push_failure(
                 &mut failures,
@@ -746,7 +824,10 @@ fn assemble_provider(
         },
     );
     if policy.requires_credentials() && auth != AuthScheme::None && api_key.is_none() {
-        warnings.push(format!("missing api key for provider {route_name}"));
+        warnings.push(format!(
+            "missing api key for provider {display_id}. {}",
+            super::schema::key_hint(&route_name)
+        ));
         push_failure(
             &mut failures,
             ConfigError::MissingApiKey,
@@ -764,7 +845,7 @@ fn assemble_provider(
         Ok(headers) => headers,
         Err((field_key, bad_key, ConfigError::BadHeader(detail))) => {
             warnings.push(format!(
-                "invalid header for provider {route_name}: {detail}"
+                "invalid header for provider {display_id}: {detail}"
             ));
             push_failure(
                 &mut failures,
@@ -781,19 +862,48 @@ fn assemble_provider(
             return None;
         }
     };
-    collect_unsupported_command_warnings_for_platform(&headers, &route_name, cfg!(unix), warnings);
+    collect_unsupported_command_warnings_for_platform(&headers, display_id, cfg!(unix), warnings);
     let synthesize_when_empty = parts.implicit;
     let images_when_input_omitted = parts.implicit;
+    // Project only the user-supplied fragments of model warnings. Applying
+    // redaction to the entire sentence can erase hints for short credentials.
+    let query_params: Vec<_> = parts.query_params.into_iter().collect();
+    let redactor = std::cell::OnceCell::new();
+    let safe = |value: &str| {
+        let redactor = redactor.get_or_init(|| {
+            sampler::EndpointRedactor::from_endpoint_parts(
+                api_key.as_deref(),
+                &headers,
+                &query_params,
+                &base_url,
+                api,
+                models_url.as_deref(),
+            )
+        });
+        super::sanitize_config_diagnostic(redactor.safe_identifier(value))
+    };
+    let warning_start = warnings.len();
     let models = parse_provider_models(
         parts.models,
-        &route_name,
+        display_id,
         images_when_input_omitted,
         synthesize_when_empty,
         implicit_model_id,
+        &safe,
         warnings,
     );
     if models.is_empty() {
-        let msg = format!("provider {route_name} has no valid models");
+        let route_name = display_id;
+        let section = if parts.implicit {
+            "[[models]]"
+        } else {
+            "[[providers.models]]"
+        };
+        let msg = match warnings.get(warning_start) {
+            Some(reason) if reason.starts_with("invalid header") => format!("provider {route_name} has no valid models. Check header names and string values in {section} in config.toml."),
+            Some(_) if warnings[warning_start..].iter().any(|w| w.starts_with("missing thinking_level_map")) => format!("provider {route_name} has no valid models. Set thinking_level_map in {section} in config.toml to a table of supported levels and non-empty string values."),
+            _ => format!("provider {route_name} has no valid models. Add a {section} entry with a non-empty string id in config.toml."),
+        };
         warnings.push(msg.clone());
         push_failure(
             &mut failures,
@@ -812,7 +922,7 @@ fn assemble_provider(
         auth,
         api_key,
         headers,
-        query_params: parts.query_params.into_iter().collect(),
+        query_params,
         model_discovery: parts.model_discovery.unwrap_or(true),
         models_url,
         models_inherit_request_config: parts.models_inherit_request_config.unwrap_or(false),
@@ -900,6 +1010,26 @@ fn push_configured_provider_id(id: &str, ids: &mut Vec<String>, seen: &mut BTree
     }
 }
 
+// Keep the original warning prefixes and payloads used by empty_catalog_error.
+// Never print rejected URLs, which may contain credentials in the path or query.
+pub(crate) fn catalog_warning(warning: &str) -> std::borrow::Cow<'_, str> {
+    if warning.starts_with("invalid base_url: ") {
+        return "invalid base_url. Set base_url to an absolute HTTP or HTTPS URL in config.toml."
+            .into();
+    }
+    if warning.starts_with("invalid models_url: ") {
+        return "invalid models_url. Set models_url to an absolute HTTP or HTTPS URL in config.toml.".into();
+    }
+    if warning.starts_with("invalid header for ") {
+        return format!(
+            "{}. Check the headers table in config.toml for valid names and string values.",
+            super::sanitize_config_diagnostic(warning)
+        )
+        .into();
+    }
+    warning.into()
+}
+
 fn warning_suffix(warnings: &[String], prefix: &str) -> Option<String> {
     warnings
         .iter()
@@ -950,7 +1080,7 @@ pub(super) fn provider_location_origin(
     doc.file_origin(&["providers"])
 }
 
-fn origin_for_catalog_failure(
+pub(super) fn origin_for_catalog_failure(
     doc: &ConfigDocument,
     failure: &CatalogFailure,
 ) -> Option<ConfigValueOrigin> {
@@ -1019,7 +1149,8 @@ pub(super) fn empty_catalog_error(warnings: &[String]) -> ConfigError {
         .iter()
         .find(|warning| warning.contains("no valid models") || warning.contains("missing base_url"))
         .cloned()
-        .unwrap_or_else(|| "no usable model".to_string());
+        .or_else(|| warnings.iter().find(|warning| warning.starts_with("invalid provider")).cloned())
+        .unwrap_or_else(|| "no usable model. In config.toml, add a [[providers]] table and a [[providers.models]] entry with a string id.".to_string());
     ConfigError::StartupFailed(message)
 }
 
@@ -1224,6 +1355,7 @@ fn rebuild_legacy_default(
     let mut rebuild_failures = Vec::new();
     let built = assemble_provider(
         parts,
+        "default",
         implicit_model_id,
         legacy.api_key.as_deref(),
         &mut rebuild_warnings,
@@ -1302,9 +1434,10 @@ fn apply_provider_endpoint_overrides(
         };
         if unusable {
             catalog.providers.remove(index);
-            catalog
-                .warnings
-                .push("missing api key for provider default".to_string());
+            catalog.warnings.push(format!(
+                "missing api key for provider default. {}",
+                super::schema::key_hint("default")
+            ));
             failures.push(CatalogFailure {
                 error: ConfigError::MissingApiKey,
                 route_name: "default".to_string(),
@@ -1351,6 +1484,7 @@ fn apply_provider_endpoint_overrides(
     let mut warnings = std::mem::take(&mut catalog.warnings);
     let built = assemble_provider(
         parts,
+        "default",
         implicit_model_id,
         env_key.as_deref(),
         &mut warnings,
@@ -1642,7 +1776,10 @@ id = "hidden"
         assert!(catalog.providers.is_empty());
         assert_eq!(
             catalog.warnings,
-            vec!["provider id default is reserved".to_string()]
+            vec![
+                "provider id default is reserved. Choose another id for this [[providers]] entry."
+                    .to_string()
+            ]
         );
     }
 
@@ -1667,7 +1804,7 @@ reasoning = true
         assert!(catalog
             .warnings
             .iter()
-            .any(|warning| warning == "missing thinking_level_map"));
+            .any(|warning| warning == "missing thinking_level_map. Map at least one thinking level to a non-empty string for this reasoning model."));
     }
 
     #[test]
@@ -1812,7 +1949,10 @@ id = "other"
         assert_eq!(catalog.providers[0].base_url, "https://first.example/v1");
         assert_eq!(
             catalog.warnings,
-            vec!["duplicate provider id: openai".to_string()]
+            vec![
+                "duplicate provider id: openai. Give each [[providers]] entry a unique id."
+                    .to_string()
+            ]
         );
     }
 
@@ -1840,7 +1980,7 @@ name = "Second"
         assert!(catalog.providers[0].models[0].context_window.is_none());
         assert_eq!(
             catalog.warnings,
-            vec!["duplicate model id: openai/gpt-5".to_string()]
+            vec!["duplicate model id: openai/gpt-5. Give each model a unique id within its provider.".to_string()]
         );
     }
 
@@ -1879,14 +2019,13 @@ thinking_level_map = { low = "l", turbo = "t", high = "h" }
             Some("h")
         );
         assert_eq!(model.thinking_map.len(), 2);
+        assert!(catalog.warnings.iter().any(
+            |warning| warning == "unknown input: audio. Use text or image in the input array."
+        ));
         assert!(catalog
             .warnings
             .iter()
-            .any(|warning| warning == "unknown input: audio"));
-        assert!(catalog
-            .warnings
-            .iter()
-            .any(|warning| warning == "unknown thinking level: turbo"));
+            .any(|warning| warning == "unknown thinking level: turbo. Use a supported level such as low, medium or high."));
     }
 
     #[test]
@@ -1936,10 +2075,8 @@ thinking_level_map = { low = "l", high = "" }
         );
         let model = &catalog.providers[0].models[0];
         assert_eq!(model.thinking_map.len(), 1);
-        assert!(catalog
-            .warnings
-            .iter()
-            .any(|warning| warning == "empty thinking level: high"));
+        assert!(catalog.warnings.iter().any(|warning| warning
+            == "empty thinking level: high. Map this level to a non-empty string."));
     }
 
     #[test]
@@ -1962,10 +2099,8 @@ thinking_level_map = { low = "l", high = "h" }
         );
         assert!(catalog.providers[0].models[0].startup_thinking.is_none());
         assert_eq!(catalog.default_thinking_level, protocol::ThinkingLevel::Max);
-        assert!(catalog
-            .warnings
-            .iter()
-            .any(|warning| warning == "thinking_level not in map: max"));
+        assert!(catalog.warnings.iter().any(|warning| warning
+            == "thinking_level not in map: max. Choose a key from thinking_level_map."));
         assert!(!catalog
             .warnings
             .iter()
@@ -1987,7 +2122,7 @@ auth = "none"
         assert!(catalog
             .warnings
             .iter()
-            .any(|warning| warning == "unknown default_thinking_level: x-high"));
+            .any(|warning| warning == "unknown default_thinking_level: x-high. Choose a supported level such as low, medium or high."));
     }
 
     #[test]
@@ -2010,10 +2145,8 @@ thinking_level_map = { high = "h" }
         assert!(!model.reasoning);
         assert!(model.thinking_map.is_empty());
         assert!(model.startup_thinking.is_none());
-        assert!(catalog
-            .warnings
-            .iter()
-            .any(|warning| warning == "thinking_level_map ignored"));
+        assert!(catalog.warnings.iter().any(|warning| warning
+            == "thinking_level_map ignored. Remove the map or enable reasoning for this model."));
     }
 
     #[test]
@@ -2029,7 +2162,7 @@ thinking_level_map = { high = "h" }
 [[providers]]
 id = "bad"
 base_url = "https://bad.example/v1"
-api_key = "k"
+api_key = "fixture-credential"
 
 [[providers.models]]
 id = "broken"
@@ -2041,7 +2174,7 @@ id = "kept"
 [[providers]]
 id = "ok"
 base_url = "https://ok.example/v1"
-api_key = "k"
+api_key = "fixture-credential"
 
 [[providers.models]]
 id = "gpt-5"
@@ -2061,7 +2194,92 @@ id = "gpt-5"
         assert!(catalog
             .warnings
             .iter()
-            .any(|warning| warning == "invalid model: bad/broken"));
+            .any(|warning| warning == "invalid model: bad/broken. In config.toml under [[providers.models]], set context_window to a positive integer."));
+    }
+
+    #[test]
+    fn catalog_warnings_redact_environment_credentials_and_invalid_api_values() {
+        with_provider_catalog_env("TANDRIO_WARNING_TEST_KEY", "private-canary", || {
+            let models = expect_catalog(
+                r#"
+[[providers]]
+id = "relay"
+api_key_env = "TANDRIO_WARNING_TEST_KEY"
+base_url = "https://example.invalid"
+[[providers.models]]
+id = "private-canary"
+[[providers.models]]
+id = "private-canary"
+input = ["private-canary"]
+[[providers.models]]
+id = "other-private-canary"
+headers = { "bad name" = "value" }
+"#,
+            );
+            assert_eq!(models.providers[0].models[0].id, "private-canary");
+            for kind in [
+                "duplicate model id",
+                "invalid header for model",
+                "unknown input",
+            ] {
+                assert!(models
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(kind) && w.contains("[redacted]")));
+            }
+            assert!(models
+                .warnings
+                .iter()
+                .all(|w| !w.contains("private-canary")));
+            let legacy = expect_catalog("[[providers]]\nid='private-canary'\nenv_http_headers={Authorization='TANDRIO_WARNING_TEST_KEY'}\nauth='bad'\n");
+            assert!(legacy
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("private-canary")));
+            for setting in [
+                "auth='bad'",
+                "api_key='inline-key'",
+                "api='private-canary'",
+                "extra_headers={X='value'}",
+                "headers={'bad name'='value'}",
+                "[[providers.models]]\nid='broken'\ncontext_window='oops'",
+            ] {
+                let catalog = expect_catalog(&format!(
+                    "[[providers]]\nid='private-canary'\napi_key_env='TANDRIO_WARNING_TEST_KEY'\nbase_url='https://example.invalid'\n{setting}\n[[providers]]\nid='ok'\nbase_url='https://example.invalid'\nauth='none'\n[[providers.models]]\nid='m'\n"
+                ));
+                assert_eq!(catalog.providers.len(), 1);
+                assert_eq!(catalog.providers[0].route_name, "ok");
+                assert!(catalog.warnings.iter().any(|w| w.contains("[redacted]")));
+                for warning in &catalog.warnings {
+                    assert!(!warning.contains("private-canary"), "{warning}");
+                    assert!(!super::catalog_warning(warning).contains("private-canary"));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn invalid_model_diagnostic_hides_identifiers_matching_credentials() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "relay"
+base_url = "https://example.invalid"
+api_key = "private-canary"
+[[providers.models]]
+id = "prefix-private-canary"
+context_window = "huge"
+[[providers.models]]
+id = "kept"
+"#,
+        );
+        assert!(catalog
+            .warnings
+            .iter()
+            .all(|w| !w.contains("private-canary")));
+        assert!(catalog.warnings.iter().any(
+            |w| w.contains("[redacted]") && w.contains("context_window to a positive integer")
+        ));
     }
 
     #[test]
@@ -2154,19 +2372,15 @@ id = "gpt-5"
         assert!(catalog
             .warnings
             .iter()
-            .any(|warning| warning == "provider id is empty"));
+            .any(|warning| warning == "provider id is empty. Set a non-empty string id under [[providers]] in config.toml."));
+        assert!(catalog.warnings.iter().any(|warning| warning
+            == "invalid provider id: a/b. Use an id without whitespace or slashes."));
+        assert!(catalog.warnings.iter().any(|warning| warning
+            == "invalid provider id: has space. Use an id without whitespace or slashes."));
         assert!(catalog
             .warnings
             .iter()
-            .any(|warning| warning == "invalid provider id: a/b"));
-        assert!(catalog
-            .warnings
-            .iter()
-            .any(|warning| warning == "invalid provider id: has space"));
-        assert!(catalog
-            .warnings
-            .iter()
-            .any(|warning| warning == "unknown api: nope"));
+            .any(|warning| warning == "provider bad-api: unknown api. Set api to chat_completions, responses or messages."));
         assert!(catalog
             .warnings
             .iter()
@@ -2182,7 +2396,7 @@ id = "gpt-5"
         assert!(catalog
             .warnings
             .iter()
-            .any(|warning| warning == "empty model id"));
+            .any(|warning| warning == "empty model id. Set a non-empty string id for the model."));
     }
 
     #[test]
@@ -2203,7 +2417,7 @@ id = "m"
         assert!(catalog
             .warnings
             .iter()
-            .any(|warning| warning == "unknown api: nope"));
+            .any(|warning| warning == "provider openai: unknown api. Set api to chat_completions, responses or messages."));
     }
 
     #[test]

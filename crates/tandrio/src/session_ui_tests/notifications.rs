@@ -325,7 +325,11 @@ async fn transient_compact_completions_use_the_view_channel() {
                 "compact rejected",
                 ToastKind::Danger,
             ),
-            (None, "compact failed", ToastKind::Danger),
+            (
+                None,
+                "compact failed. Shorten your prompt or start a new session.",
+                ToastKind::Danger,
+            ),
         ] {
             assert_loop_notices(
                 InputEvent::Line("/compact".into()),
@@ -366,7 +370,11 @@ async fn transient_rewind_completions_use_the_view_channel() {
                 "rewound · reattach images",
                 ToastKind::Info,
             ),
-            (None, "rewind failed", ToastKind::Danger),
+            (
+                None,
+                "rewind failed. Reopen the session and check its history before retrying.",
+                ToastKind::Danger,
+            ),
         ] {
             assert_loop_notices(
                 InputEvent::RewindConfirm { target: 1 },

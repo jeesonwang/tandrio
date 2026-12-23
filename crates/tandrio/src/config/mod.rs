@@ -5,7 +5,9 @@ use sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
 use crate::cli::Cli;
 
 mod acp;
+mod diagnostic;
 mod document;
+pub(crate) use diagnostic::LoadError;
 mod env;
 mod mcp_servers;
 mod models;
@@ -58,9 +60,9 @@ pub(crate) use prompt_cache::{
     resolve_prompt_cache_detailed, route_cache_diagnostic, PromptCacheFailureKind,
 };
 pub(crate) use providers::{
-    available_provider_count, catalog_is_implicit_only, headers_from_map,
-    load_process_catalog_document, merge_headers, CredentialPolicy, CONNECTION_KEYS,
-    DEFAULT_BASE_URL,
+    available_provider_count, catalog_is_implicit_only, catalog_warning, headers_from_map,
+    load_catalog_for_display, load_process_catalog_document, merge_headers, CredentialPolicy,
+    CONNECTION_KEYS, DEFAULT_BASE_URL,
 };
 
 #[cfg(test)]
@@ -119,6 +121,14 @@ pub fn load_startup_config(
     env: &EnvSnapshot,
     home: Option<&Path>,
 ) -> Result<AppConfig, ConfigError> {
+    load_startup_for_display(cli, env, home).map_err(LoadError::into_error)
+}
+
+pub(crate) fn load_startup_for_display(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    home: Option<&Path>,
+) -> Result<AppConfig, LoadError> {
     let Some(path) = resolve_config_path(env, home) else {
         let doc = ConfigDocument::parse(None)?;
         return load_with_source(cli, env, &doc, None);
@@ -145,7 +155,7 @@ fn load_startup_config_with_acp_using(
     let path = config_path(state_dir);
     let config_dir = path.parent();
     let doc = read_startup_document(&path, read)?;
-    let app = load_with_source(cli, env, &doc, config_dir)?;
+    let app = load_with_source(cli, env, &doc, config_dir).map_err(LoadError::into_error)?;
     let acp = load_acp_document(&doc, state_dir, config_dir)?;
     Ok((app, acp))
 }
@@ -157,15 +167,14 @@ fn read_startup_document(
     match read(path) {
         Ok(text) => ConfigDocument::parse_with_path(Some(&text), Some(path)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => ConfigDocument::parse(None),
-        Err(_) => Err(
-            ConfigError::StartupFailed("configuration file is unavailable".into()).with_origin(
-                ConfigValueOrigin::File(ConfigLocation {
-                    path: path.to_path_buf(),
-                    line: 1,
-                    column: 1,
-                }),
-            ),
-        ),
+        Err(_) => Err(ConfigError::StartupFailed(
+            "configuration file is unavailable. Check the file path and read permissions.".into(),
+        )
+        .with_origin(ConfigValueOrigin::File(ConfigLocation {
+            path: path.to_path_buf(),
+            line: 1,
+            column: 1,
+        }))),
     }
 }
 
@@ -176,16 +185,18 @@ pub fn load_config_from_path(
     path: &Path,
 ) -> Result<AppConfig, ConfigError> {
     let text = std::fs::read_to_string(path).map_err(|err| {
-        ConfigError::StartupFailed(sanitize_config_diagnostic(&err.to_string())).with_origin(
-            ConfigValueOrigin::File(ConfigLocation {
-                path: path.to_path_buf(),
-                line: 1,
-                column: 1,
-            }),
-        )
+        ConfigError::StartupFailed(format!(
+            "{}. Check the configuration file path and read permissions.",
+            sanitize_config_diagnostic(&err.to_string())
+        ))
+        .with_origin(ConfigValueOrigin::File(ConfigLocation {
+            path: path.to_path_buf(),
+            line: 1,
+            column: 1,
+        }))
     })?;
     let doc = ConfigDocument::parse_with_path(Some(&text), Some(path))?;
-    load_with_source(cli, env, &doc, path.parent())
+    load_with_source(cli, env, &doc, path.parent()).map_err(LoadError::into_error)
 }
 
 fn load_with_source(
@@ -193,13 +204,13 @@ fn load_with_source(
     env: &EnvSnapshot,
     doc: &ConfigDocument,
     config_dir: Option<&Path>,
-) -> Result<AppConfig, ConfigError> {
+) -> Result<AppConfig, LoadError> {
     let policy = if cli.acp {
         CredentialPolicy::AllowMissingCredentials
     } else {
         CredentialPolicy::RequireCredentials
     };
-    let mut cfg = load_app_document(cli, env, doc, config_dir, policy)?;
+    let mut cfg = load_app_for_display(cli, env, doc, config_dir, policy)?;
     if let Some(path) = doc.source_path() {
         let sources = ConfigSources::new(doc);
         cfg.subagent_origins = shell::SubagentOrigins {
@@ -262,6 +273,16 @@ pub(crate) fn load_app_document(
     config_dir: Option<&Path>,
     policy: CredentialPolicy,
 ) -> Result<AppConfig, ConfigError> {
+    load_app_for_display(cli, env, doc, config_dir, policy).map_err(LoadError::into_error)
+}
+
+pub(crate) fn load_app_for_display(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    doc: &ConfigDocument,
+    config_dir: Option<&Path>,
+    policy: CredentialPolicy,
+) -> Result<AppConfig, LoadError> {
     let file = parse_file(doc)?;
     let source = doc.source();
     let has_providers = source.get("providers").is_some();
@@ -295,11 +316,8 @@ pub(crate) fn load_app_document(
     let mut catalog = build.catalog;
     let failures = build.failures;
     if catalog.providers.is_empty() {
-        return Err(catalog_empty_error_with_origin(
-            doc,
-            &catalog.warnings,
-            &failures,
-        ));
+        let error = catalog_empty_error_with_origin(doc, &catalog.warnings, &failures);
+        return Err(diagnostic::catalog_error(doc, cli, env, &failures, error));
     }
 
     // Preserve an explicitly selected invalid model's error. Otherwise the
@@ -332,17 +350,21 @@ pub(crate) fn load_app_document(
                 },
                 kind,
                 error,
-            ));
+            )
+            .into());
         }
     }
     if catalog.providers.is_empty() {
-        return Err(catalog_empty_error_with_origin(
-            doc,
-            &catalog.warnings,
-            &failures,
-        ));
+        let error = catalog_empty_error_with_origin(doc, &catalog.warnings, &failures);
+        return Err(diagnostic::catalog_error(doc, cli, env, &failures, error));
     }
-    let mut selection = selection(&catalog)?;
+    let mut selection = selection(&catalog).map_err(|err| {
+        if matches!(err.root(), ConfigError::UnknownModel(_)) {
+            diagnostic::catalog_error(doc, cli, env, &failures, err)
+        } else {
+            err.into()
+        }
+    })?;
     let provider = catalog
         .providers
         .iter()
@@ -926,11 +948,18 @@ mod tests {
             Some(home2.path()),
         )
         .unwrap_err();
-        assert!(matches!(err3.root(), ConfigError::BadApi(_)), "{err3:?}");
+        assert!(
+            matches!(err3.root(), ConfigError::BadApi(raw) if raw == "bogus"),
+            "{err3:?}"
+        );
         assert_eq!(err3.origin(), Some(&ConfigValueOrigin::Cli("--api")));
         let diag3 = err3.startup_diagnostic().format_single_line();
         assert!(diag3.starts_with("cli --api: "), "{diag3}");
-        assert!(diag3.contains("bogus"), "{diag3}");
+        assert!(
+            diag3.contains("Set api to chat_completions, responses or messages"),
+            "{diag3}"
+        );
+        assert!(!diag3.contains("bogus"), "{diag3}");
 
         // 4. Valid TOML `providers` + `--model nonexistent/foo` -> Merged([Cli("--model"), File(providers)]).
         let home4 = tempfile::tempdir().unwrap();

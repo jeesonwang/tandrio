@@ -520,7 +520,10 @@ pub(crate) async fn install_prepared_session(
             rows.retain(|row| row.canonical_path != "/root");
             view.set_subagents(&rows);
         }
-        Err(_) => session_operation_error(view, "subagent list unavailable"),
+        Err(_) => session_operation_error(
+            view,
+            "subagent list unavailable. Retry after the current turn.",
+        ),
     }
     for warning in shutdown_warnings {
         session_operation_error(view, &warning);
@@ -658,17 +661,17 @@ pub(crate) fn session_busy(
 
 pub(crate) fn reject_compact_message(compact_running: bool) -> &'static str {
     if compact_running {
-        "compact is already running"
+        "compact is already running. Wait for it to finish and try again."
     } else {
-        "a turn or queued prompt is already pending"
+        "a turn or queued prompt is already pending. Wait for it to finish and try again."
     }
 }
 
 pub(crate) fn reject_rewind_message(rewind_running: bool) -> &'static str {
     if rewind_running {
-        "rewind is already running"
+        "rewind is already running. Wait for it to finish and try again."
     } else {
-        "a turn or queued prompt is already pending"
+        "a turn or queued prompt is already pending. Wait for it to finish and try again."
     }
 }
 
@@ -683,31 +686,31 @@ pub(crate) fn reject_fork_message(
     tasks_busy: bool,
 ) -> &'static str {
     if rewind_running {
-        "cannot fork while rewind is running"
+        "cannot fork while rewind is running. Wait for it to finish and try again."
     } else if model_switch_running {
-        "cannot fork while model switch is in progress"
+        "cannot fork while model switch is in progress. Wait for it to finish and try again."
     } else if compact_running {
-        "cannot fork while compact is running"
+        "cannot fork while compact is running. Wait for it to finish and try again."
     } else if tasks_busy {
-        "cannot fork while background tasks are running"
+        "cannot fork while background tasks are running. Wait for it to finish and try again."
     } else {
-        "cannot fork while a turn or queued prompt is pending"
+        "cannot fork while a turn or queued prompt is pending. Wait for it to finish and try again."
     }
 }
 
 pub(crate) fn tandrio_dir_for_session_path(path: &Path) -> Result<PathBuf, String> {
     let hash_dir = path
         .parent()
-        .ok_or_else(|| "session storage layout unavailable".to_string())?;
+        .ok_or_else(|| "session storage layout unavailable. Open a saved session in the Tandrio sessions directory.".to_string())?;
     let sessions_dir = hash_dir
         .parent()
-        .ok_or_else(|| "session storage layout unavailable".to_string())?;
+        .ok_or_else(|| "session storage layout unavailable. Open a saved session in the Tandrio sessions directory.".to_string())?;
     let tandrio_dir = sessions_dir
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .ok_or_else(|| "session storage layout unavailable".to_string())?;
+        .ok_or_else(|| "session storage layout unavailable. Open a saved session in the Tandrio sessions directory.".to_string())?;
     if sessions_dir.file_name().and_then(|s| s.to_str()) != Some("sessions") {
-        return Err("session storage layout unavailable".to_string());
+        return Err("session storage layout unavailable. Open a saved session in the Tandrio sessions directory.".to_string());
     }
     Ok(tandrio_dir.to_path_buf())
 }
@@ -838,7 +841,7 @@ where
         Err(err) => {
             return Err(rollback_with_context(
                 &mut created_guard,
-                format!("cannot resolve target cwd: {err}"),
+                format!("cannot resolve target cwd: {err}. Check that the directory exists and is accessible."),
             )
             .await);
         }
@@ -951,7 +954,9 @@ async fn execute_new_worktree_replace(
             .map(|wt| WorktreeRollbackGuard(Some(wt)))
     })
     .await
-    .map_err(|err| format!("worktree task failed: {err}"))??;
+    .map_err(|err| {
+        format!("worktree task failed: {err}. Check git worktree list before retrying.")
+    })??;
 
     let target_cwd = created_guard
         .0
@@ -963,7 +968,7 @@ async fn execute_new_worktree_replace(
         Err(err) => {
             return Err(rollback_with_context(
                 &mut created_guard,
-                format!("cannot resolve target cwd: {err}"),
+                format!("cannot resolve target cwd: {err}. Check that the directory exists and is accessible."),
             )
             .await);
         }
@@ -1003,7 +1008,9 @@ async fn execute_fork_replace(
                 .map(|wt| WorktreeRollbackGuard(Some(wt)))
         })
         .await
-        .map_err(|err| format!("worktree task failed: {err}"))??
+        .map_err(|err| {
+            format!("worktree task failed: {err}. Check git worktree list before retrying.")
+        })??
     } else {
         WorktreeRollbackGuard(None)
     };
@@ -1208,7 +1215,7 @@ fn format_tree_cleanup_warnings(report: &tools::TreeCleanupReport) -> Vec<String
         warnings.push(format!("session shutdown failed: {detail}"));
     }
     if report.timed_out {
-        warnings.push("session shutdown timed out".to_string());
+        warnings.push("session shutdown timed out. Check for running background tasks before restarting Tandrio.".to_string());
     }
     warnings
 }
@@ -1653,7 +1660,7 @@ mod tests {
         );
         assert!(warnings.iter().any(|w| w.contains("boom")), "{warnings:?}");
         assert!(
-            warnings.iter().any(|w| w == "session shutdown timed out"),
+            warnings.iter().any(|w| w == "session shutdown timed out. Check for running background tasks before restarting Tandrio."),
             "{warnings:?}"
         );
     }

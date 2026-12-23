@@ -1872,11 +1872,11 @@ async fn process_conversation_turn_inner(
                             if cancel.is_cancelled() {
                                 return TurnOutcome::Cancelled;
                             }
-                            return sample_error(&ctx.events, error).into_outcome();
+                            return bound_sample_error(&ctx, &binding, error).into_outcome();
                         }
                     }
                 }
-                return sample_error(&ctx.events, error).into_outcome();
+                return bound_sample_error(&ctx, &binding, error).into_outcome();
             }
         };
         drop(_current);
@@ -2657,7 +2657,7 @@ pub(crate) async fn drain_sample(
                             d.abort_discard().await;
                         }
                     }
-                    return sample_error(events, SamplingError::Lagged);
+                    return sample_error(events, SamplingError::Lagged, "", true);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
@@ -2926,17 +2926,78 @@ fn reported_overflow_input(response: &ConversationResponse, window: u64) -> Opti
     }
 }
 
-fn sample_error(events: &SessionEventSender, error: SamplingError) -> SampleOut {
+// SessionEvent::Error is for display. A child outcome also becomes the body of
+// a TurnResult delivered to its parent model, so it must retain the sampler text.
+fn bound_sample_error(
+    ctx: &TurnCtx,
+    binding: &super::prompt_cache::SampleBinding<'_>,
+    error: SamplingError,
+) -> SampleOut {
+    let child = ctx
+        .event_correlation
+        .as_ref()
+        .is_some_and(|c| c.parent_session_id.is_some())
+        || ctx
+            .caller_taint
+            .as_ref()
+            .is_some_and(|caller| !caller.is_root());
+    let provider = binding.diagnostic_provider(&ctx.route_name);
+    sample_error(&ctx.events, error, provider, child)
+}
+
+pub(super) fn sampling_error_message(error: &SamplingError, route: &str) -> String {
+    let provider = if route.is_empty() { "default" } else { route };
+    match error {
+        SamplingError::OutputBudget { .. } => format!("{error}. Shorten the prompt or start a new session."),
+        _ if error.is_context_overflow_hint() => {
+            "Model context window exceeded. Shorten the prompt or start a new session.".into()
+        }
+        SamplingError::Auth { status, .. } => {
+            let hint = if provider == "default" {
+                "Check TANDRIO_API_KEY and the top-level api_key in config.toml, then restart Tandrio."
+            } else {
+                "Check api_key in its [[providers]] entry in config.toml or the environment variable named by api_key_env, then restart Tandrio."
+            };
+            format!("Authentication rejected by provider '{provider}' ({status}). {hint}")
+        }
+        SamplingError::Api { status, .. } => {
+            let hint = match status {
+                400 | 422 => "Check api, the model ID and request limits in config.toml, then retry.",
+                404 => "Check base_url, api and the model ID in config.toml.",
+                413 => "Shorten the prompt or reduce the size of attached files.",
+                429 => "Check your provider quota and retry after the rate limit resets.",
+                500..=599 => "Retry later or select another provider.",
+                _ => "Check the endpoint and model in config.toml before retrying.",
+            };
+            format!("Provider '{provider}' rejected the request (HTTP {status}). {hint}")
+        }
+        SamplingError::Transport { .. } => format!("Cannot reach provider '{provider}'. Check your connection and base_url in config.toml, then retry."),
+        SamplingError::Stream { .. } => format!("Provider '{provider}' rejected or interrupted the response stream. Check the last response before retrying."),
+        SamplingError::MaxTokensTruncation => format!("{error}. Ask for a shorter response or increase max_completion_tokens in config.toml."),
+        SamplingError::Lagged => "Missed response events. Check the last response before retrying the prompt.".into(),
+        _ => error.to_string(),
+    }
+}
+
+fn sample_error(
+    events: &SessionEventSender,
+    error: SamplingError,
+    route: &str,
+    child: bool,
+) -> SampleOut {
     if matches!(error, SamplingError::Cancelled) {
         if let Some(outcome) = budget_turn_outcome(events) {
             return SampleOut::Outcome(outcome);
         }
         return SampleOut::Outcome(TurnOutcome::Cancelled);
     }
-    let message = error.to_string();
-    let _ = events.send(SessionEvent::Error {
-        message: message.clone(),
-    });
+    let display = sampling_error_message(&error, route);
+    let message = if child {
+        error.to_string()
+    } else {
+        display.clone()
+    };
+    let _ = events.send(SessionEvent::Error { message: display });
     SampleOut::Outcome(TurnOutcome::Error { message })
 }
 
@@ -3307,6 +3368,86 @@ mod tests {
     use crate::{
         AgentHost, FollowUpRoute, SessionCommand, SessionEvent, SessionWiring, TurnOutcome,
     };
+
+    #[test]
+    fn overflow_diagnostics_preserve_the_cause_without_echoing_server_text() {
+        for error in [
+            sampler::SamplingError::Api {
+                status: 400,
+                message: "private-canary".into(),
+                error_code: Some("context_length_exceeded".into()),
+                should_retry: Some(false),
+            },
+            sampler::SamplingError::Stream {
+                message: "prompt is too long for this model: private-canary".into(),
+                error_code: None,
+                should_retry: None,
+            },
+        ] {
+            let message = super::sampling_error_message(&error, "relay");
+            assert!(message.contains("context window") && message.contains("Shorten the prompt"));
+            assert!(!message.contains("private-canary"));
+        }
+    }
+
+    #[test]
+    fn auth_message_uses_route_without_echoing_server_body() {
+        for status in [401, 403] {
+            let error = sampler::SamplingError::Auth {
+                status,
+                message: "Authorization: Bearer secret-sentinel".into(),
+            };
+            let named = super::sampling_error_message(&error, "relay");
+            assert!(named.contains("provider 'relay'") && named.contains("api_key_env"));
+            assert!(named.contains("[[providers]]") && named.contains("config.toml"));
+            assert!(!named.contains("TANDRIO_API_KEY"));
+            let default = super::sampling_error_message(&error, "default");
+            assert!(default.contains("TANDRIO_API_KEY") && default.contains("top-level api_key"));
+            for message in [named, default] {
+                assert!(message.contains(&status.to_string()));
+                assert!(!message.contains("Authorization") && !message.contains("sentinel"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn child_sampling_errors_preserve_model_text_and_hide_provider_bodies_from_events() {
+        for error in [
+            sampler::SamplingError::Auth {
+                status: 401,
+                message: "server detail".into(),
+            },
+            sampler::SamplingError::Stream {
+                message: "server detail".into(),
+                error_code: None,
+                should_retry: None,
+            },
+            sampler::SamplingError::Transport {
+                message: "server detail".into(),
+            },
+            sampler::SamplingError::ContextOverflow(Box::new(sampler::SamplingError::Stream {
+                message: "server detail".into(),
+                error_code: None,
+                should_retry: None,
+            })),
+            sampler::SamplingError::Api {
+                status: 400,
+                message: "server detail".into(),
+                error_code: None,
+                should_retry: Some(false),
+            },
+        ] {
+            let (tx, mut rx) = crate::session::session_event_channel();
+            let original = error.to_string();
+            let result = super::sample_error(&tx, error, "relay", true).into_outcome();
+            assert!(matches!(result, TurnOutcome::Error { message } if message == original));
+            let Some(SessionEvent::Error { message }) = rx.recv().await else {
+                panic!("missing diagnostic");
+            };
+            assert!(!message.contains("server detail"), "{message}");
+            assert!(message.contains(". "), "{message}");
+        }
+    }
 
     fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
         ProviderScope::new(backend, provider_id, model)

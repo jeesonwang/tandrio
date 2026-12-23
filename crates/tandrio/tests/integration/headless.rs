@@ -144,6 +144,85 @@ async fn empty_is_exit_0() {
 }
 
 #[tokio::test]
+async fn provider_failures_show_only_safe_user_guidance_without_extra_requests() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    for (status, provider, expected) in [
+        (401, "default", "TANDRIO_API_KEY"),
+        (403, "default", "TANDRIO_API_KEY"),
+        (401, "relay", "api_key_env"),
+        (401, "key-canary", "[redacted]"),
+        (403, "header-canary", "[redacted]"),
+        (400, "relay", "model ID"),
+        (404, "relay", "base_url"),
+    ] {
+        server.reset().await;
+        Mock::given(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "error": {"message":"Authorization: Bearer body-canary"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let config = if provider == "default" {
+            format!("api_key='key-canary'\nbase_url='{}'\nmodel_discovery=false\nheaders={{'X-Example'='$TEST_HEADER'}}\nmodel='m'\n", server.uri())
+        } else {
+            format!("[[providers]]\nid='{provider}'\napi_key='key-canary'\nbase_url='{}'\nmodel_discovery=false\nheaders={{'X-Api-Key'='header-canary'}}\n[[providers.models]]\nid='m'\n", server.uri())
+        };
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_tandrio"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TANDRIO_HOME", home.path())
+            .env("TEST_HEADER", "header-canary")
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .current_dir(home.path())
+            .args(["-p", "hi"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            message.contains(expected) && message.contains("config.toml"),
+            "{message}"
+        );
+        assert!(message.contains(&status.to_string()), "{message}");
+        if provider == "relay" {
+            assert!(message.contains("'relay'"), "{message}");
+        }
+        if provider == "default" {
+            assert!(
+                message.contains("'default'") && message.contains("top-level api_key"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("[[providers]]") && !message.contains("api_key_env"),
+                "{message}"
+            );
+        } else if matches!(status, 401 | 403) {
+            assert!(
+                message.contains("[[providers]]") && !message.contains("TANDRIO_API_KEY"),
+                "{message}"
+            );
+        }
+        for secret in [
+            "key-canary",
+            "header-canary",
+            "body-canary",
+            "Authorization",
+        ] {
+            assert!(!message.contains(secret), "{message}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn error_is_exit_1() {
     // SamplingError::Auth
     let (handle, _) = spawn_headless(
@@ -169,7 +248,12 @@ async fn error_is_exit_1() {
     .await;
     assert_eq!(code, 1);
     assert!(String::from_utf8_lossy(&stdout).is_empty());
-    assert!(String::from_utf8_lossy(&stderr).contains("auth failed"));
+    let diagnostic = String::from_utf8_lossy(&stderr);
+    assert!(
+        diagnostic.contains("Authentication rejected by provider") && diagnostic.contains("401")
+    );
+    assert!(diagnostic.contains("config.toml") && diagnostic.contains("api_key"));
+    assert!(!diagnostic.contains("bad key"));
 }
 
 #[tokio::test]

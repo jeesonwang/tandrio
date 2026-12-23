@@ -84,8 +84,9 @@ pub fn load_model_catalog(path: &Path, current_model: &str) -> Result<ModelCatal
         }
         Err(err) => return Err(err.to_string()),
     };
-    let doc = ConfigDocument::parse(Some(&raw)).map_err(|err| err.to_string())?;
-    let file = parse_file(&doc).map_err(|err| err.to_string())?;
+    let doc = ConfigDocument::parse_with_path(Some(&raw), Some(path))
+        .map_err(|err| err.startup_diagnostic().format_single_line())?;
+    let file = parse_file(&doc).map_err(|err| err.startup_diagnostic().format_single_line())?;
     model_catalog_from_file(file.models, current_model)
 }
 
@@ -131,7 +132,9 @@ fn model_catalog_from_file(
         };
         if let Some(existing) = entries.iter_mut().find(|item| item.id == id) {
             if warned.insert(id.clone()) {
-                warnings.push(format!("duplicate model id: {id}"));
+                warnings.push(format!(
+                    "duplicate model id: {id}. Give each model a unique id within its provider."
+                ));
             }
             *existing = entry;
         } else {
@@ -139,46 +142,73 @@ fn model_catalog_from_file(
         }
     }
     if entries.is_empty() {
-        return Err("no valid model ids".into());
+        return Err("no valid model ids. Set a non-empty string id in each [[models]] entry in config.toml.".into());
     }
     Ok(ModelCatalogLoad { entries, warnings })
 }
 
 pub(super) fn model_entries(
-    value: Option<toml::Value>,
+    source: &toml::Table,
     provider_id: &str,
+    source_index: Option<usize>,
     warnings: &mut Vec<String>,
+    rejected: &mut Vec<super::providers::CatalogFailure>,
 ) -> Vec<ModelFileEntry> {
-    let Some(value) = value else {
+    let Some(value) = source.get("models") else {
         return Vec::new();
     };
-    let toml::Value::Array(entries) = value else {
-        warnings.push(invalid_model_warning(provider_id, ""));
+    let section = if source_index.is_none() {
+        "[[models]]"
+    } else {
+        "[[providers.models]]"
+    };
+    let mut reject = |entry: Option<&toml::Value>, index: Option<usize>| {
+        let table = entry.and_then(toml::Value::as_table);
+        let id = table
+            .and_then(|t| t.get("id"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        let label = if provider_id.is_empty() {
+            id.to_owned()
+        } else {
+            format!("{provider_id}/{id}")
+        };
+        let label = super::diagnostic::safe_id(source, label.trim_end_matches('/'));
+        let label = table.map_or(label, |model| super::diagnostic::safe_id(model, label));
+        let label = super::sanitize_config_diagnostic(label);
+        let hint = match table.and_then(super::diagnostic::invalid_field::<ModelFileEntry>) {
+            Some((field, expected)) => {
+                format!("In config.toml under {section}, set {field} to {expected}.")
+            }
+            None => format!("Use a {section} table with a non-empty string id in config.toml."),
+        };
+        let message = format!("invalid model: {label}. {hint}");
+        warnings.push(message.clone());
+        rejected.push(super::providers::CatalogFailure {
+            error: ConfigError::StartupFailed(message),
+            route_name: if source_index.is_none() {
+                "default".into()
+            } else {
+                provider_id.to_owned()
+            },
+            source_index,
+            field_key: Some("models".into()),
+            sub_key: index.map(|i| i.to_string()),
+            priority: 6,
+        });
+    };
+    let Some(entries) = value.as_array() else {
+        reject(None, None);
         return Vec::new();
     };
     let mut models = Vec::new();
-    for entry in entries {
-        let id = entry
-            .get("id")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        match ModelFileEntry::deserialize(entry) {
+    for (index, entry) in entries.iter().enumerate() {
+        match ModelFileEntry::deserialize(entry.clone()) {
             Ok(model) => models.push(model),
-            Err(_) => warnings.push(invalid_model_warning(provider_id, &id)),
+            Err(_) => reject(Some(entry), Some(index)),
         }
     }
     models
-}
-
-fn invalid_model_warning(provider_id: &str, id: &str) -> String {
-    if id.is_empty() {
-        "invalid model".to_string()
-    } else if provider_id.is_empty() {
-        format!("invalid model: {id}")
-    } else {
-        format!("invalid model: {provider_id}/{id}")
-    }
 }
 
 /// Steps 3–4 for one model. A positive model field wins. An implicit model that
@@ -208,6 +238,7 @@ pub(crate) fn parse_provider_models(
     images_when_input_omitted: bool,
     synthesize_when_empty: bool,
     implicit_model_id: &str,
+    safe: &dyn Fn(&str) -> String,
     warnings: &mut Vec<String>,
 ) -> Vec<ModelCapabilities> {
     if models.is_empty() && synthesize_when_empty {
@@ -216,13 +247,18 @@ pub(crate) fn parse_provider_models(
     let mut entries: Vec<ModelCapabilities> = Vec::new();
     let mut warned = BTreeSet::new();
     for model in models {
-        let Some(built) = model_from_entry(provider_id, model, images_when_input_omitted, warnings)
-        else {
+        let Some(built) = model_from_entry(
+            provider_id,
+            model,
+            images_when_input_omitted,
+            safe,
+            warnings,
+        ) else {
             continue;
         };
         if let Some(existing) = entries.iter_mut().find(|item| item.id == built.id) {
             if warned.insert(built.id.clone()) {
-                warnings.push(format!("duplicate model id: {provider_id}/{}", built.id));
+                warnings.push(format!("duplicate model id: {provider_id}/{}. Give each model a unique id within its provider.", safe(&built.id)));
             }
             *existing = built;
         } else {
@@ -249,21 +285,23 @@ fn synthetic_model(implicit_model_id: &str) -> ModelCapabilities {
     }
 }
 
-fn model_from_entry(
+pub(super) fn model_from_entry(
     provider_id: &str,
     model: ModelFileEntry,
     images_when_input_omitted: bool,
+    safe: &dyn Fn(&str) -> String,
     warnings: &mut Vec<String>,
 ) -> Option<ModelCapabilities> {
     let Some(id) = nonempty(Some(&model.id)) else {
-        warnings.push("empty model id".to_string());
+        warnings.push("empty model id. Set a non-empty string id for the model.".to_string());
         return None;
     };
     let headers = match headers_from_map(&model.headers) {
         Ok(headers) => headers,
         Err(ConfigError::BadHeader(detail)) => {
             warnings.push(format!(
-                "invalid header for model {provider_id}/{id}: {detail}"
+                "invalid header for model {provider_id}/{}: {detail}",
+                safe(&id)
             ));
             return None;
         }
@@ -288,13 +326,20 @@ fn model_from_entry(
         .as_deref()
         .and_then(|name| nonempty(Some(name)))
         .unwrap_or_else(|| id.clone());
-    let accepts_images =
-        accepts_images(model.input.as_deref(), images_when_input_omitted, warnings);
+    let accepts_images = accepts_images(
+        model.input.as_deref(),
+        images_when_input_omitted,
+        safe,
+        warnings,
+    );
     let map_was_present = model.thinking_level_map.is_some();
-    let mut thinking_map = parse_thinking_map(model.thinking_level_map.as_ref(), warnings);
+    let mut thinking_map = parse_thinking_map(model.thinking_level_map.as_ref(), safe, warnings);
     if !model.reasoning {
         if map_was_present {
-            warnings.push("thinking_level_map ignored".to_string());
+            warnings.push(
+                "thinking_level_map ignored. Remove the map or enable reasoning for this model."
+                    .to_string(),
+            );
         }
         thinking_map.clear();
         return Some(ModelCapabilities {
@@ -313,11 +358,15 @@ fn model_from_entry(
         });
     }
     if thinking_map.is_empty() {
-        warnings.push("missing thinking_level_map".to_string());
+        warnings.push("missing thinking_level_map. Map at least one thinking level to a non-empty string for this reasoning model.".to_string());
         return None;
     }
-    let startup_thinking =
-        startup_thinking(model.thinking_level.as_deref(), &thinking_map, warnings);
+    let startup_thinking = startup_thinking(
+        model.thinking_level.as_deref(),
+        &thinking_map,
+        safe,
+        warnings,
+    );
     Some(ModelCapabilities {
         prompt_cache: Default::default(),
         prompt_cache_overrides: model.cache,
@@ -337,6 +386,7 @@ fn model_from_entry(
 fn accepts_images(
     input: Option<&[String]>,
     images_when_input_omitted: bool,
+    safe: &dyn Fn(&str) -> String,
     warnings: &mut Vec<String>,
 ) -> bool {
     let Some(input) = input else {
@@ -352,13 +402,17 @@ fn accepts_images(
             images = true;
             continue;
         }
-        warnings.push(format!("unknown input: {token}"));
+        warnings.push(format!(
+            "unknown input: {}. Use text or image in the input array.",
+            safe(token)
+        ));
     }
     images
 }
 
 fn parse_thinking_map(
     raw: Option<&BTreeMap<String, String>>,
+    safe: &dyn Fn(&str) -> String,
     warnings: &mut Vec<String>,
 ) -> BTreeMap<ThinkingLevel, String> {
     let mut map = BTreeMap::new();
@@ -367,11 +421,17 @@ fn parse_thinking_map(
     };
     for (key, value) in raw {
         let Some(level) = ThinkingLevel::parse(key) else {
-            warnings.push(format!("unknown thinking level: {key}"));
+            warnings.push(format!(
+                "unknown thinking level: {}. Use a supported level such as low, medium or high.",
+                safe(key)
+            ));
             continue;
         };
         if value.is_empty() {
-            warnings.push(format!("empty thinking level: {key}"));
+            warnings.push(format!(
+                "empty thinking level: {}. Map this level to a non-empty string.",
+                safe(key)
+            ));
             continue;
         }
         map.insert(level, value.clone());
@@ -382,13 +442,17 @@ fn parse_thinking_map(
 fn startup_thinking(
     raw: Option<&str>,
     map: &BTreeMap<ThinkingLevel, String>,
+    safe: &dyn Fn(&str) -> String,
     warnings: &mut Vec<String>,
 ) -> Option<ThinkingLevel> {
     let raw = raw.and_then(|value| nonempty(Some(value)))?;
     match ThinkingLevel::parse(&raw) {
         Some(level) if map.contains_key(&level) => Some(level),
         _ => {
-            warnings.push(format!("thinking_level not in map: {raw}"));
+            warnings.push(format!(
+                "thinking_level not in map: {}. Choose a key from thinking_level_map.",
+                safe(&raw)
+            ));
             None
         }
     }
@@ -412,7 +476,7 @@ pub(super) fn parse_default_thinking_level(
         toml::Value::String(text) => text.trim().to_string(),
         other => other.to_string(),
     };
-    warnings.push(format!("unknown default_thinking_level: {shown}"));
+    warnings.push(format!("unknown default_thinking_level: {shown}. Choose a supported level such as low, medium or high."));
     ThinkingLevel::Medium
 }
 
@@ -814,11 +878,23 @@ id = "qwen-default"
         assert_eq!(load.entries[2].parallel_tool_calls, None);
 
         let mut warnings = Vec::new();
-        let caps =
-            model_from_entry("default", file.models[0].clone(), true, &mut warnings).unwrap();
+        let caps = model_from_entry(
+            "default",
+            file.models[0].clone(),
+            true,
+            &str::to_owned,
+            &mut warnings,
+        )
+        .unwrap();
         assert_eq!(caps.parallel_tool_calls, Some(false));
-        let caps_default =
-            model_from_entry("default", file.models[2].clone(), true, &mut warnings).unwrap();
+        let caps_default = model_from_entry(
+            "default",
+            file.models[2].clone(),
+            true,
+            &str::to_owned,
+            &mut warnings,
+        )
+        .unwrap();
         assert_eq!(caps_default.parallel_tool_calls, None);
     }
 
@@ -1099,7 +1175,7 @@ id = "gone/m"
         let mut cli = settings_cli();
         cli.model = Some("gone/m".to_string());
         let err = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap_err();
-        assert_eq!(err.to_string(), "unknown model: gone/m");
+        assert_eq!(err.to_string(), "unknown model: gone/m. Check the provider and model IDs in config.toml or pass --model provider/model.");
 
         let mut cli = settings_cli();
         cli.model = None;
@@ -1122,7 +1198,7 @@ api_key = "named-key"
 id = "gpt-5"
 "#;
         let err = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap_err();
-        assert_eq!(err.to_string(), "unknown model: gone");
+        assert_eq!(err.to_string(), "unknown model: gone. Check the provider and model IDs in config.toml or pass --model provider/model.");
     }
 
     #[test]
@@ -1506,7 +1582,7 @@ id = "shared"
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "ambiguous model: shared (a/shared, b/shared)"
+            "ambiguous model: shared (a/shared, b/shared). Pass --model with one of these provider/model pairs."
         );
     }
 
@@ -1822,7 +1898,7 @@ id = "gpt-5"
             .catalog
             .warnings
             .iter()
-            .any(|warning| warning.contains("unknown api: nope")));
+            .any(|warning| warning.contains("provider default: unknown api. Set api to")));
     }
 
     #[test]

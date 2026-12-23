@@ -108,7 +108,7 @@ pub async fn run_headless_with_event_observer_exit(
             }
             reply = &mut reply_rx, if outcome.is_none() => {
                 outcome = Some(reply.unwrap_or_else(|_| TurnOutcome::Error {
-                    message: "session actor dropped prompt reply".into(),
+                    message: "session actor dropped prompt reply. Reopen the session and check the last response before retrying.".into(),
                 }));
             }
             event = events.recv(), if !saw_turn_end => match event {
@@ -136,7 +136,7 @@ pub async fn run_headless_with_event_observer_exit(
         TurnOutcome::Completed { final_text } => write_headless_stdout(stdout, stderr, &final_text),
         TurnOutcome::Empty => HeadlessExit::Code(0),
         TurnOutcome::PermissionDenied => {
-            let _ = writeln!(stderr, "permission denied");
+            let _ = writeln!(stderr, "permission denied. Review the requested action and your permission rules before retrying.");
             HeadlessExit::Code(1)
         }
         TurnOutcome::Cancelled => {
@@ -144,11 +144,14 @@ pub async fn run_headless_with_event_observer_exit(
             HeadlessExit::Code(1)
         }
         TurnOutcome::StationarityEnded => {
-            let _ = writeln!(stderr, "stopped after repeated identical tool calls");
+            let _ = writeln!(stderr, "stopped after repeated identical tool calls. Try a narrower prompt or specify a different approach.");
             HeadlessExit::Code(1)
         }
         TurnOutcome::MaxTurnsReached { limit } => {
-            let _ = writeln!(stderr, "max turns reached ({limit})");
+            let _ = writeln!(
+                stderr,
+                "max turns reached ({limit}). Split the task or increase --max-turns."
+            );
             HeadlessExit::Code(1)
         }
         TurnOutcome::Error { message } => {
@@ -158,7 +161,7 @@ pub async fn run_headless_with_event_observer_exit(
         TurnOutcome::Steered { .. } => {
             let _ = writeln!(
                 stderr,
-                "internal protocol error: steered outcome on turn end"
+                "internal protocol error: steered outcome on turn end. Restart the session and check the last response."
             );
             HeadlessExit::Code(1)
         }
@@ -212,7 +215,10 @@ pub async fn run_headless_with_event_observer_exit(
             }
         }
         Err(err) => {
-            let _ = writeln!(stderr, "session shutdown failed: {err}");
+            let _ = writeln!(
+                stderr,
+                "session shutdown failed: {err}. Check the saved session before resuming."
+            );
             if exit == HeadlessExit::Code(0) {
                 exit = HeadlessExit::Code(1);
             }
@@ -230,7 +236,10 @@ fn write_headless_stdout(
         if err.kind() == io::ErrorKind::BrokenPipe {
             return HeadlessExit::BrokenPipe;
         }
-        let _ = writeln!(stderr, "failed to write stdout: {err}");
+        let _ = writeln!(
+            stderr,
+            "failed to write stdout: {err}. Check the output destination and available space."
+        );
         return HeadlessExit::Code(1);
     }
     HeadlessExit::Code(0)
@@ -275,7 +284,10 @@ fn write_tree_cleanup_diagnostics(stderr: &mut impl Write, report: &TreeCleanupR
                 .map(|(path, err)| format!("{path}: {err}"))
                 .collect::<Vec<_>>()
                 .join("; ");
-            let _ = writeln!(stderr, "session shutdown failed: {detail}");
+            let _ = writeln!(
+                stderr,
+                "session shutdown failed: {detail}. Check the saved session before resuming."
+            );
         } else {
             for (path, err) in &report.errors {
                 let _ = writeln!(stderr, "subagent cleanup error ({path}): {err}");
@@ -283,7 +295,7 @@ fn write_tree_cleanup_diagnostics(stderr: &mut impl Write, report: &TreeCleanupR
         }
     }
     if report.timed_out {
-        let _ = writeln!(stderr, "session shutdown timed out");
+        let _ = writeln!(stderr, "session shutdown timed out. Check for running background tasks before restarting Tandrio.");
     }
 }
 
@@ -388,10 +400,12 @@ pub fn read_bounded_stdin(mut reader: impl Read, max_bytes: usize) -> Result<Str
         .map_err(|e| e.to_string())?;
     if buf.len() > max_bytes {
         return Err(format!(
-            "piped stdin exceeds maximum prompt size ({max_bytes} bytes)"
+            "piped stdin exceeds maximum prompt size ({max_bytes} bytes). Split the input into smaller prompts."
         ));
     }
-    String::from_utf8(buf).map_err(|_| "refusing to merge binary stdin".to_string())
+    String::from_utf8(buf).map_err(|_| {
+        "refusing to merge binary stdin. Pipe UTF-8 text without NUL bytes.".to_string()
+    })
 }
 
 pub fn merge_stdin_prompt(
@@ -403,7 +417,9 @@ pub fn merge_stdin_prompt(
         cli_prompt.unwrap_or_default()
     } else {
         if stdin.contains('\0') {
-            return Err("refusing to merge binary stdin".into());
+            return Err(
+                "refusing to merge binary stdin. Pipe UTF-8 text without NUL bytes.".into(),
+            );
         }
         let cli = cli_prompt.unwrap_or_default();
         if stdin.is_empty() {
@@ -415,7 +431,7 @@ pub fn merge_stdin_prompt(
         }
     };
     if merged.trim().is_empty() {
-        return Err("print mode (-p) requires a non-empty prompt or stdin".into());
+        return Err("print mode (-p) requires a non-empty prompt or stdin. Pass a prompt after -p or pipe in text.".into());
     }
     Ok(merged)
 }
@@ -629,7 +645,10 @@ mod tests {
         assert!(text.contains("/root"), "{text}");
         assert!(text.contains("bg-9"), "{text}");
         assert!(text.contains("stop failed"), "{text}");
-        assert!(text.contains("timed out"), "{text}");
+        assert!(
+            text.contains("timed out. Check for running background tasks"),
+            "{text}"
+        );
     }
 
     fn assert_no_rail(label: &str, text: &str) {

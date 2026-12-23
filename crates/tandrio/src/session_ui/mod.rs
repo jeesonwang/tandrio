@@ -1664,7 +1664,10 @@ name = "GPT-5 Mini"
             &mut view,
         )
         .await;
-        assert_eq!(view.toasts, vec!["unknown model".to_string()]);
+        assert_eq!(
+            view.toasts,
+            vec!["unknown model. Use /model to select a configured model.".to_string()]
+        );
         assert_eq!(status.model, "gpt-5");
         assert!(view.model.is_none());
     }
@@ -1699,7 +1702,10 @@ name = "GPT-5 Mini"
             &mut view,
         )
         .await;
-        assert_eq!(view.toasts, vec!["busy".to_string()]);
+        assert_eq!(
+            view.toasts,
+            vec!["Session busy. Wait for the current operation to finish and retry.".to_string()]
+        );
         assert_eq!(status.model, "gpt-5");
         assert!(view.model.is_none());
     }
@@ -1719,6 +1725,22 @@ name = "GPT-5 Mini"
         );
         assert_eq!(catalog_model_ids(&catalog), ["gpt-5"]);
         assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+    }
+
+    #[test]
+    fn skill_preview_errors_include_recovery_in_the_hosted_view() {
+        for (error, action) in [
+            ("unknown skill", "Run /skills"),
+            ("skill is disabled", "Enable it in /skills"),
+            (
+                "skill is not user-invocable",
+                "Choose a user-invocable skill",
+            ),
+        ] {
+            let mut view = ModelProbe::hosted();
+            super::overlay_build::report_skill_preview_error(&mut view, true, "review", error);
+            assert!(view.toasts[0].contains(error) && view.toasts[0].contains(action));
+        }
     }
 
     #[test]
@@ -1759,7 +1781,33 @@ id = "gpt-5-mini"
             2,
             "bad toml must keep last good catalog"
         );
-        assert_eq!(view.toasts, vec!["config.toml: invalid TOML".to_string()]);
+        assert_eq!(view.toasts.len(), 1);
+        assert!(
+            view.toasts[0].contains("config.toml:1:") && view.toasts[0].contains("invalid TOML")
+        );
+        std::fs::write(
+            &path,
+            "[[providers]]\nid='relay'\nbase_url='https://example.invalid'\n",
+        )
+        .unwrap();
+        view.toasts.clear();
+        reload_model_catalog(
+            Some(&path),
+            "gpt-5",
+            &mut catalog,
+            &crate::config::ProcessEndpointInputs::default(),
+            &mut view,
+        );
+        assert_eq!(catalog_model_ids(&catalog).len(), 2);
+        assert_eq!(view.toasts.len(), 1);
+        let message = &view.toasts[0];
+        assert!(
+            message
+                .starts_with("config.toml:1:1: missing API key for provider 'relay'. Set api_key")
+                && message.contains("api_key_env")
+                && !message.contains("TANDRIO_API_KEY"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1789,7 +1837,7 @@ name = "GPT-5 last"
         assert_eq!(catalog.providers[0].models[0].name, "GPT-5 last");
         assert_eq!(
             view.toasts,
-            vec!["duplicate model id: default/gpt-5".to_string()]
+            vec!["duplicate model id: default/gpt-5. Give each model a unique id within its provider.".to_string()]
         );
     }
 
@@ -3288,10 +3336,13 @@ id = "gpt-5-mini"
 
     #[test]
     fn reject_compact_message_matches_actor() {
-        assert_eq!(reject_compact_message(true), "compact is already running");
+        assert_eq!(
+            reject_compact_message(true),
+            "compact is already running. Wait for it to finish and try again."
+        );
         assert_eq!(
             reject_compact_message(false),
-            "a turn or queued prompt is already pending"
+            "a turn or queued prompt is already pending. Wait for it to finish and try again."
         );
     }
 

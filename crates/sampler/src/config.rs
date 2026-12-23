@@ -123,6 +123,20 @@ pub struct CacheTraceFields {
 }
 
 impl SamplerConfig {
+    /// Never evaluate header commands again while formatting an error.
+    pub(crate) fn diagnostic_provider<'a>(&self, id: &'a str) -> &'a str {
+        if id.chars().any(char::is_control)
+            || self.header_values.may_resolve_credentials(&self.headers)
+                && self
+                    .headers
+                    .iter()
+                    .any(|(_, value)| value.starts_with('!') || value.contains('$'))
+        {
+            return "[redacted]";
+        }
+        crate::EndpointRedactor::from_config(self).safe_identifier(id)
+    }
+
     pub(crate) fn cache_trace_fields(
         &self,
         session_id: &str,
@@ -209,6 +223,26 @@ mod tests {
         let mut literal = sampler.current_endpoint();
         literal.header_values = crate::HeaderValues::Literal;
         assert_eq!(literal.child_cache_pinned_seed().as_deref(), Some(pinned));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn diagnostic_provider_uses_bound_credentials() {
+        let (sampler, _) = crate::scripted_handle(vec![]);
+        let mut endpoint = sampler.current_endpoint();
+        endpoint.api_key = Some("key-canary".into());
+        endpoint.headers = vec![("Authorization".into(), "Bearer header-canary".into())];
+        endpoint.query_params = vec![("token".into(), "query-canary".into())];
+        sampler.update_endpoint(endpoint).unwrap();
+        let binding = sampler.bind_native_turn().await.unwrap();
+        for id in [
+            "key-canary",
+            "header-canary",
+            "query-canary",
+            "bad\x1broute",
+        ] {
+            assert_eq!(binding.diagnostic_provider(id), "[redacted]");
+        }
+        assert_eq!(binding.diagnostic_provider("relay"), "relay");
     }
 
     #[test]

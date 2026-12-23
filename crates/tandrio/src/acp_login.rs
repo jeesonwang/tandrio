@@ -15,15 +15,15 @@ pub struct LoginRequest {
 
 pub fn run_public_login(cli: &Cli) -> i32 {
     let Some(provider) = cli.provider.as_deref() else {
-        eprintln!("--acp-login requires --provider");
+        eprintln!("--acp-login requires --provider. Pass --provider with the provider id from config.toml.");
         return 2;
     };
     let Some(config) = cli.config.clone() else {
-        eprintln!("--acp-login requires --config");
+        eprintln!("--acp-login requires --config. Pass --config with the path to config.toml.");
         return 2;
     };
     if provider.trim().is_empty() || provider != provider.trim() {
-        eprintln!("invalid provider");
+        eprintln!("invalid provider. Pass a non-empty provider id without surrounding spaces.");
         return 2;
     }
     run_masked_login(&LoginRequest {
@@ -161,7 +161,7 @@ pub fn run_terminal_login(args: &[OsString]) -> i32 {
     match parse_terminal_args(args) {
         Ok((request, handoff)) => run_masked_login_with_handoff(&request, handoff.as_deref()),
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{error}. Restart login from the ACP client.");
             2
         }
     }
@@ -177,14 +177,14 @@ fn run_masked_login_with_handoff(request: &LoginRequest, handoff: Option<&str>) 
         if crate::acp_terminal_handoff::validate_pending(&request.config, &request.provider, token)
             .is_err()
         {
-            eprintln!("terminal login handoff is unavailable");
+            eprintln!("terminal login handoff is unavailable. Restart login from the ACP client.");
             return 2;
         }
     }
     let tty = match OpenOptions::new().read(true).write(true).open("/dev/tty") {
         Ok(tty) => tty,
         Err(_) => {
-            eprintln!("terminal login requires a TTY");
+            eprintln!("terminal login requires a TTY. Run --acp-login in an interactive terminal.");
             return 2;
         }
     };
@@ -192,7 +192,7 @@ fn run_masked_login_with_handoff(request: &LoginRequest, handoff: Option<&str>) 
         Ok(true) => 0,
         Ok(false) => 2,
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{error}. Check the provider id and read/write permissions on the file passed to --config.");
             2
         }
     }
