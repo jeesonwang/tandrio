@@ -4167,7 +4167,11 @@ fn classify_call(
                 tools::ToolLookupError::Unavailable { .. }
                 | tools::ToolLookupError::Unknown { .. } => InvocationOutcome::Failed,
             };
-            Box::new(ExecutedCall::terminal(&call.name, outcome, err.to_string()))
+            Box::new(ExecutedCall::terminal(
+                &call.name,
+                outcome,
+                tools.format_lookup_error(&err),
+            ))
         })?;
         (call.name.clone(), registered, raw_args, false)
     };

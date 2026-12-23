@@ -1721,3 +1721,82 @@ async fn inherited_declared_names_anchors_deferred_classification_across_narrow_
     assert_eq!(denied.outcome, InvocationOutcome::Denied);
     assert!(denied.message.contains("not allowed"), "{}", denied.message);
 }
+
+#[tokio::test]
+async fn unknown_tool_suggests_visible_names_without_dispatching() {
+    let bridge = ToolBridge::mvp();
+    for wrong in ["READ_FILE", "Read", "readfile", "readFile", "read_flie"] {
+        let result = bridge.call(ctx_for(&bridge), wrong, json!({}), "id").await;
+        assert!(!result.ok);
+        assert!(
+            result
+                .prompt_text
+                .starts_with(&format!("unknown tool: {wrong}. Did you mean: read_file")),
+            "{}",
+            result.prompt_text
+        );
+    }
+    for wrong in ["zzzzzzzzzzzz", &"read_file".repeat(200)] {
+        let result = bridge.call(ctx_for(&bridge), wrong, json!({}), "id").await;
+        assert_eq!(
+            result.prompt_text,
+            format!("unknown tool: {wrong}. Other tools can be discovered with tool_search.")
+        );
+    }
+}
+
+#[test]
+fn unknown_tool_respects_scope_and_inherited_declarations() {
+    let bridge = ToolBridge::mvp();
+    let snapshot = bridge
+        .snapshot()
+        .with_inherited_declared_names(Some(BTreeSet::from([
+            "write_file".into(),
+            "missing_file".into(),
+        ])));
+    let message = snapshot.format_lookup_error(&tools::ToolLookupError::Unknown {
+        name: "file".into(),
+    });
+    assert_eq!(message, "unknown tool: file. Did you mean: write_file?");
+    let restricted = bridge
+        .with_tool_scope(ToolScope::Exclude(BTreeSet::from([
+            "read_file".into(),
+            "tool_search".into(),
+        ])))
+        .snapshot();
+    let message = restricted.format_lookup_error(&tools::ToolLookupError::Unknown {
+        name: "readfile".into(),
+    });
+    assert!(
+        !message.contains("read_file") && !message.contains("tool_search"),
+        "{message}"
+    );
+}
+
+#[test]
+fn unknown_tool_limits_matches_and_excludes_deferred_names() {
+    let bridge = ToolBridge::mvp();
+    bridge
+        .replace_mcp_tools(
+            1,
+            ["abcd", "abce", "abcf", "abcg"]
+                .into_iter()
+                .map(|name| mcp_stub("docs", name, "test", json!({}), "fp", ""))
+                .collect(),
+        )
+        .unwrap();
+    let error = tools::ToolLookupError::Unknown {
+        name: "docs__abc".into(),
+    };
+    let snapshot = bridge.snapshot();
+    let inline =
+        snapshot.with_tools_config(ToolsConfig::default().with_mode(ToolsLoadMode::Inline));
+    assert_eq!(inline.format_lookup_error(&error), "unknown tool: docs__abc. Did you mean: docs__abcd, docs__abce, docs__abcf? Other tools can be discovered with tool_search.");
+    let catalog =
+        snapshot.with_tools_config(ToolsConfig::default().with_mode(ToolsLoadMode::Catalog));
+    assert!(catalog.is_deferred_and_hidden("docs__abcd"));
+    assert_eq!(
+        catalog.format_lookup_error(&error),
+        "unknown tool: docs__abc. Other tools can be discovered with tool_search."
+    );
+}

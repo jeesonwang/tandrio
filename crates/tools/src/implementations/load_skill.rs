@@ -8,6 +8,7 @@ use skills::{
     SkillCatalog, SkillError,
 };
 
+use crate::name_match::{whole_name_match, NameMatch, MAX_NAME_BYTES};
 use crate::tool::{permission_denied, ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{
     bounded_display_text, sanitize_display_text, skill_header_summary, SkillDisplay,
@@ -122,11 +123,9 @@ impl Tool for LoadSkillTool {
 }
 
 const MAX_CLOSEST_SKILLS: usize = 20;
-const WHOLE_NAME_MIN_SIMILARITY: f64 = 0.6;
 const SEGMENT_MIN_SIMILARITY: f64 = 0.75;
 const MAX_DISPLAY_SKILL_NAME_BYTES: usize = 128;
 const MAX_FUZZY_RAW_NAME_BYTES: usize = 1024;
-const MAX_FUZZY_SKILL_NAME_BYTES: usize = 256;
 const MAX_FUZZY_SEGMENTS: usize = 32;
 const MAX_FUZZY_SEG_BYTES: usize = 64;
 
@@ -188,10 +187,9 @@ fn closest_skill_matches<'a>(raw_name: &str, available: &[&'a str]) -> Vec<&'a s
         return Vec::new();
     }
     let norm_query = skills::normalize_skill_name(raw_name);
-    if norm_query.is_empty() || norm_query.len() > MAX_FUZZY_SKILL_NAME_BYTES {
+    if norm_query.is_empty() || norm_query.len() > MAX_NAME_BYTES {
         return Vec::new();
     }
-    let q_chars = norm_query.chars().count();
     let q_segs: Vec<&str> = norm_query
         .split('-')
         .filter(|s| !s.is_empty())
@@ -201,13 +199,11 @@ fn closest_skill_matches<'a>(raw_name: &str, available: &[&'a str]) -> Vec<&'a s
     let mut ranked: Vec<(u8, usize, usize, &'a str)> = Vec::new();
     for &cand in available {
         let norm_cand = skills::normalize_skill_name(cand);
-        if norm_cand.is_empty() || norm_cand.len() > MAX_FUZZY_SKILL_NAME_BYTES {
+        if norm_cand.is_empty() || norm_cand.len() > MAX_NAME_BYTES {
             continue;
         }
-        let dist = strsim::damerau_levenshtein(&norm_query, &norm_cand);
-        let max_chars = q_chars.max(norm_cand.chars().count()).max(1);
-        let norm_sim = 1.0 - (dist as f64) / (max_chars as f64);
-        if norm_sim >= WHOLE_NAME_MIN_SIMILARITY || is_kebab_containment(&norm_query, &norm_cand) {
+        let (tier, dist) = whole_name_match(&norm_query, &norm_cand);
+        if tier != NameMatch::Distant {
             ranked.push((0, 0, dist, cand));
             continue;
         }
@@ -242,11 +238,6 @@ fn closest_skill_matches<'a>(raw_name: &str, available: &[&'a str]) -> Vec<&'a s
     });
     ranked.truncate(MAX_CLOSEST_SKILLS);
     ranked.into_iter().map(|(_, _, _, name)| name).collect()
-}
-
-fn is_kebab_containment(q: &str, c: &str) -> bool {
-    (q.len() >= 3 && (c.starts_with(q) || c.ends_with(q) || (q.len() >= 4 && c.contains(q))))
-        || (c.len() >= 3 && (q.starts_with(c) || q.ends_with(c) || (c.len() >= 4 && q.contains(c))))
 }
 
 fn loaded_result(loaded: LoadedSkill, args: &str) -> ToolRunResult {

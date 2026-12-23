@@ -809,7 +809,7 @@ async fn unknown_tool_fails_without_asking() {
     )
     .await;
     run_tool_calls(
-        vec![tool_call("c1", "mystery_tool", r#"{"x":1}"#)],
+        vec![tool_call("c1", "readfile", r#"{"x":1}"#)],
         &ctx,
         &CancellationToken::new(),
     )
@@ -818,7 +818,13 @@ async fn unknown_tool_fails_without_asking() {
     let items = chat.items().await.unwrap();
     let results = result_ok_and_content(&items);
     assert_eq!(results[0].0, Some(false));
-    assert!(results[0].1.contains("unknown tool"), "{}", results[0].1);
+    assert!(
+        results[0]
+            .1
+            .starts_with("unknown tool: readfile. Did you mean: read_file"),
+        "{}",
+        results[0].1
+    );
     match &items.iter().find_map(|item| match item {
         ConversationItem::ToolResult(result) => Some(result),
         _ => None,
