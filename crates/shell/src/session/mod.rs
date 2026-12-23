@@ -945,6 +945,12 @@ pub struct RunningTurn {
 }
 
 impl TurnCtx {
+    // The persistent change index can outlive a turn, for instance during
+    // manual compaction or an idle catalog reload. Only use the active ID here.
+    pub(crate) fn trace_turn_id(&self) -> Option<String> {
+        self.current_turn_id.lock().ok().and_then(|id| id.clone())
+    }
+
     pub(crate) fn cancel_active_requests(&self, include_compact: bool) {
         if let Ok(guard) = self.current_request_id.lock() {
             if let Some(request_id) = guard.as_ref() {
@@ -1212,7 +1218,6 @@ struct ExtensionOpsInner {
     skills_reload_cv: Condvar,
     #[cfg(any(test, feature = "test-support"))]
     skills_reload_started: AtomicU64,
-    #[cfg(any(test, feature = "test-support"))]
     skills_published: AtomicU64,
     skills_dirty: AtomicBool,
     skills_dirty_state: Mutex<(bool, u64)>,
@@ -1320,7 +1325,6 @@ impl ExtensionOps {
                 skills_reload_cv: Condvar::new(),
                 #[cfg(any(test, feature = "test-support"))]
                 skills_reload_started: AtomicU64::new(0),
-                #[cfg(any(test, feature = "test-support"))]
                 skills_published: AtomicU64::new(0),
                 skills_dirty: AtomicBool::new(false),
                 skills_dirty_state: Mutex::new((false, 0)),
@@ -1358,7 +1362,7 @@ impl ExtensionOps {
         self.inner.skills_reload_started.load(Ordering::SeqCst)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Publication generation, independent of dirty flags and scan attempts.
     pub fn skills_published(&self) -> u64 {
         self.inner.skills_published.load(Ordering::SeqCst)
     }
@@ -1589,15 +1593,6 @@ impl ExtensionOps {
     fn note_skills_reload_started(&self) {}
 
     #[cfg(any(test, feature = "test-support"))]
-    fn note_skills_published(&self) {
-        self.inner.skills_published.fetch_add(1, Ordering::SeqCst);
-    }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    #[inline(always)]
-    fn note_skills_published(&self) {}
-
-    #[cfg(any(test, feature = "test-support"))]
     fn record_mcp_replace_generation(&self, generation: u64) {
         self.inner
             .replace_mcp_generations
@@ -1704,7 +1699,7 @@ impl ExtensionOps {
 
     pub fn replace_skills(&self, catalog: Arc<SkillCatalog>) {
         *self.inner.skills.lock().expect("skills") = catalog;
-        self.note_skills_published();
+        self.inner.skills_published.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn set_skill_enabled(&self, name: &str, enabled: bool) {
@@ -1921,6 +1916,11 @@ impl ExtensionOps {
         if let Some(bridge) = bridge {
             self.publish_skills(bridge);
         }
+        tracing::info!(target: "tandrio::catalog", kind = "skills_catalog_refreshed",
+            trigger = "dirty_bridge", generation = self.skills_published(),
+            session_id = bridge.and_then(|b| b.tasks.owner_session_id()).as_deref(),
+            count = applied.len(), enabled_count = applied.skills().filter(|s| s.enabled).count(),
+            diagnostic_count = applied.diagnostics().len());
         let _ = self.clear_skills_dirty_if_epoch(scanned_epoch);
         Ok(applied)
     }
@@ -2026,20 +2026,44 @@ impl ExtensionOps {
     }
 
     pub fn apply_mcp_tools(&self, bridge: &ToolBridge) {
+        self.apply_mcp_tools_for(bridge, bridge.tasks.owner_session_id().as_deref(), "dirty");
+    }
+
+    fn apply_mcp_tools_for(
+        &self,
+        bridge: &ToolBridge,
+        session_id: Option<&str>,
+        trigger: &'static str,
+    ) {
         let Some(runtime) = &self.inner.runtime else {
             return;
         };
-        let snap = runtime.snapshot();
+        self.publish_mcp_snapshot(bridge, runtime.snapshot(), session_id, trigger);
+    }
+
+    fn publish_mcp_snapshot(
+        &self,
+        bridge: &ToolBridge,
+        snap: mcp::McpRuntimeSnapshot,
+        session_id: Option<&str>,
+        trigger: &'static str,
+    ) {
         let current = bridge.snapshot().generation;
         if snap.generation <= current {
             return;
         }
+        let tool_count = snap.registrations.len();
         match bridge.replace_mcp_tools(snap.generation, snap.registrations) {
             Ok(()) => {
                 self.record_mcp_replace_generation(snap.generation);
+                tracing::info!(target: "tandrio::catalog", kind = "mcp_catalog_refreshed",
+                    session_id, trigger, previous_generation = current, generation = snap.generation,
+                    server_count = snap.statuses.len(), tool_count);
             }
             Err(tools::RegistrationError::StaleGeneration { .. }) => {}
-            Err(_) => {}
+            Err(_) => tracing::warn!(target: "tandrio::catalog", kind = "mcp_catalog_rejected",
+                session_id, trigger, previous_generation = current, generation = snap.generation,
+                server_count = snap.statuses.len(), tool_count),
         }
     }
 
@@ -2133,6 +2157,10 @@ impl ExtensionOps {
                 self.inner.dirty.store(true, Ordering::SeqCst);
             }
             self.inner.progress.notify_waiters();
+            if result.is_err() && !cancel.is_cancelled() {
+                tracing::warn!(target: "tandrio::catalog", kind = "mcp_refresh_failed",
+                    session_id = bridge.tasks.owner_session_id().as_deref(), trigger = "dirty");
+            }
             return result;
         }
         if let Some(result) = self.run_test_refresh_stub(cancel).await {

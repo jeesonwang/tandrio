@@ -5373,6 +5373,7 @@ async fn preflight_one_with_trust(
                     if cancel.is_cancelled() {
                         return Preflight::Cancelled;
                     }
+                    let aux = ctx.aux_model.for_turn(ctx, Some(&call.id));
                     match items {
                         Ok(items) => {
                             let pending = crate::aux_model::PendingApprovalContext {
@@ -5383,7 +5384,7 @@ async fn preflight_one_with_trust(
                                 fast_path_escalation: fast_path_escalation.as_ref(),
                             };
                             crate::aux_model::classify_approval_for_session(
-                                &ctx.aux_model,
+                                &aux,
                                 &items,
                                 tools,
                                 pending,
@@ -5394,6 +5395,8 @@ async fn preflight_one_with_trust(
                             .await
                         }
                         Err(_) => crate::aux_model::approval::local_approval_failure(
+                            &aux,
+                            "history_read",
                             "approval classifier could not read history",
                             crate::aux_model::ApprovalStage::First,
                         ),

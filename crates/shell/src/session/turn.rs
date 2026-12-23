@@ -253,6 +253,7 @@ async fn try_hard_compact(
         &exec.extension_context,
         images_omitted_emitted,
         permit,
+        super::compact::CompactReason::Hard,
     )
     .await
     {
@@ -349,11 +350,17 @@ async fn prepare_turn(
         }
     }
     if ctx.extensions.skills_dirty() {
+        let started = std::time::Instant::now();
+        let mut published = false;
         if let Ok((scanned_epoch, catalog)) = ctx.extensions.scan_skills_strict(cancel).await {
             if super::reload::publish_skills_catalog_and_commands(ctx, catalog, None).is_ok() {
+                published = true;
                 let _ = ctx.extensions.clear_skills_dirty_if_epoch(scanned_epoch);
             }
         }
+        tracing::debug!(target: "tandrio::request", kind = "skills_refresh",
+            session_id = ctx.executor_session_id.as_str(), turn_id = prompt_id,
+            skills_refresh_ms = started.elapsed().as_millis() as u64, published);
         if cancel.is_cancelled() {
             return PrepareOutcome::Cancelled;
         }
@@ -375,7 +382,11 @@ async fn prepare_turn(
             });
             let before_mcp_generation = ctx.bridge.snapshot().generation;
             let refresh_res = ctx.extensions.run_refresh(cancel, &ctx.bridge).await;
-            if ctx.bridge.snapshot().generation != before_mcp_generation {
+            let after_mcp_generation = ctx.bridge.snapshot().generation;
+            tracing::debug!(target: "tandrio::request", kind = "mcp_refresh",
+                session_id = ctx.executor_session_id.as_str(), turn_id = prompt_id,
+                before_mcp_generation, after_mcp_generation, success = refresh_res.is_ok());
+            if after_mcp_generation != before_mcp_generation {
                 ctx.context_state.invalidate();
             }
             if let Err(error) = refresh_res {
@@ -801,10 +812,11 @@ async fn resolve_turn_thinking_override(
     let Some(prompt_text) = difficulty_prompt else {
         return Ok(fallback);
     };
+    let aux = ctx.aux_model.for_turn(ctx, None);
     let classified = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(TurnOutcome::Cancelled),
-        res = crate::aux_model::classify_difficulty(&ctx.aux_model, &prompt_text, cancel) => res,
+        res = crate::aux_model::classify_difficulty(&aux, &prompt_text, cancel) => res,
     };
     if cancel.is_cancelled() {
         return Err(TurnOutcome::Cancelled);
@@ -896,7 +908,7 @@ async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
     let Some(excerpt) = excerpt else {
         return;
     };
-    let aux = Arc::clone(&ctx.aux_model);
+    let aux = ctx.aux_model.for_turn(ctx, None);
     let chat = ctx.chat.clone();
     let cancel = CancellationToken::new();
     tokio::spawn(async move {
@@ -1499,6 +1511,7 @@ async fn process_conversation_turn_inner(
         }
 
         use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
+        let prepare_start = std::time::Instant::now();
         let binding = tokio::select! {
             _ = cancel.cancelled() => return TurnOutcome::Cancelled,
             res = SampleBinding::select(&ctx, sampling.as_ref()) => match res {
@@ -1506,7 +1519,10 @@ async fn process_conversation_turn_inner(
                 Err(error) => return TurnOutcome::Error { message: error.to_string() },
             }
         };
+        let tools_start = std::time::Instant::now();
         let tools = exec.request_tools(&ctx);
+        let tools_prepare_ms = tools_start.elapsed().as_millis() as u64;
+        let context_start = std::time::Instant::now();
         let sample_revision = ctx.context_state.revision();
         let sample_projection = Projection {
             scope: binding.scope().clone(),
@@ -1544,6 +1560,7 @@ async fn process_conversation_turn_inner(
                 _ => None,
             })
             .collect();
+        let tool_search_rows = observed_search_results.len();
         ctx.bridge
             .reviewed_declarations()
             .sync_from_tool_search_results(observed_search_results);
@@ -1560,6 +1577,7 @@ async fn process_conversation_turn_inner(
             assert_eq!(estimate, token_estimate);
             super::context::breakdown::check_totals(&breakdown, estimate);
         }
+        let context_build_ms = context_start.elapsed().as_millis() as u64;
         let valid = turn_usage_matches(
             &ctx.context_state,
             &sample_projection,
@@ -1576,16 +1594,18 @@ async fn process_conversation_turn_inner(
         let has_compaction_continuation = request_has_compaction_continuation(&req.items);
         let window = binding.window();
         let suppressed = ctx.compact.load_for(window);
+        let threshold_percent = ctx.sampler.auto_compact_threshold_percent();
         let auto = turn.allow(CompactTrigger::Auto, suppressed, estimated_input_tokens)
             && window.is_some_and(|w| {
-                super::compact::should_auto_compact(
-                    estimated_input_tokens,
-                    w,
-                    ctx.sampler.auto_compact_threshold_percent(),
-                )
+                super::compact::should_auto_compact(estimated_input_tokens, w, threshold_percent)
             });
         let hard = turn.allow(CompactTrigger::Hard, suppressed, estimated_input_tokens)
             && window.is_some_and(|w| estimated_input_tokens > w);
+        tracing::debug!(target: "tandrio::compaction", kind = "compaction_decision",
+            session_id = ctx.executor_session_id.as_str(), turn_id = ctx.trace_turn_id().as_deref(),
+            history_epoch = ctx.events.history_epoch(), estimated_input_tokens, context_window = window,
+            threshold_percent, auto, hard, suppression_mode = suppressed,
+            previous_compactions = turn.successful);
         if auto || hard {
             if cancel.is_cancelled() {
                 return TurnOutcome::Cancelled;
@@ -1598,6 +1618,11 @@ async fn process_conversation_turn_inner(
                 &exec.extension_context,
                 &images_omitted_emitted,
                 sampling.as_ref(),
+                if hard {
+                    super::compact::CompactReason::Hard
+                } else {
+                    super::compact::CompactReason::Auto
+                },
             )
             .await
             {
@@ -1705,10 +1730,38 @@ async fn process_conversation_turn_inner(
             })
             .collect();
         let req = req.freeze();
+        let mut trace = super::prompt_cache::trace_context(&ctx, &cache_trace, "main");
+        trace
+            .turn_id
+            .get_or_insert_with(|| target.prompt_id.clone());
+        let outgoing = ctx.context_state.guard_main_request(
+            req.clone(),
+            ctx.events.history_epoch(),
+            ctx.inherited_fork_surface.is_some(),
+            &step_surface.system_spans,
+        );
+        let prepare_ms = prepare_start.elapsed().as_millis() as u64;
+        macro_rules! preparation {
+            ($level:ident) => {
+                tracing::$level!(target: "tandrio::request", kind = "request_prepared",
+                    request_id = request_id.as_str(), session_id = trace.session_id.as_str(),
+                    turn_id = trace.turn_id.as_deref(), model = cache_trace.model.as_str(),
+                    estimated_input_tokens, context_window = window, tool_count = req.tools.len(),
+                    tool_search_rows, skills_generation = ctx.extensions.skills_published(),
+                    mcp_generation = exec.tools.generation,
+                    tools_prepare_ms, context_build_ms, prepare_ms)
+            };
+        }
+        if prepare_ms >= 1000 {
+            preparation!(warn);
+        } else {
+            preparation!(debug);
+        }
+        let outgoing = outgoing.with_trace_context(trace);
         if let Err(error) = binding.submit(
             &ctx.sampler,
             request_id.clone(),
-            req.clone(),
+            outgoing,
             Some(token_estimate),
         ) {
             if error == sampler::SamplingAccessError::ContentBudgetExceeded {

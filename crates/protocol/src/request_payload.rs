@@ -11,8 +11,29 @@ struct RequestAllocation {
     claim: Option<ContentReservation>,
 }
 
+/// Local correlation metadata. Never serialized, persisted or included in token estimates.
+#[derive(Clone, Default)]
+pub struct RequestTraceContext {
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub request_kind: &'static str,
+    pub history_epoch: Option<u64>,
+}
+
+impl std::fmt::Debug for RequestTraceContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestTraceContext")
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct RequestPayload(Arc<RequestAllocation>);
+pub struct RequestPayload(
+    Arc<RequestAllocation>,
+    Option<Arc<crate::prefix_guard::PrefixBinding>>,
+    Option<Arc<RequestTraceContext>>,
+);
 impl Deref for RequestPayload {
     type Target = ConversationRequest;
     fn deref(&self) -> &Self::Target {
@@ -22,13 +43,71 @@ impl Deref for RequestPayload {
 impl From<ConversationRequest> for RequestPayload {
     /// Explicit legacy ingress. A budgeted sampler rejects this unbound carrier.
     fn from(request: ConversationRequest) -> Self {
-        Self(Arc::new(RequestAllocation {
-            request,
-            claim: None,
-        }))
+        Self(
+            Arc::new(RequestAllocation {
+                request,
+                claim: None,
+            }),
+            None,
+            None,
+        )
     }
 }
 impl RequestPayload {
+    pub fn with_trace_context(mut self, context: RequestTraceContext) -> Self {
+        self.2 = Some(Arc::new(context));
+        self
+    }
+
+    pub fn trace_context(&self) -> Option<&RequestTraceContext> {
+        self.2.as_deref()
+    }
+
+    /// Bind only the outgoing copy. This does not change the DTO, its content
+    /// reservation, serialization, or the requests rebuilt from its contents.
+    pub fn with_prefix_guard(self, guard: &crate::PrefixEpochGuard, history_epoch: u64) -> Self {
+        self.with_prefix_guard_and_sections(guard, history_epoch, std::iter::empty())
+    }
+
+    /// Section kinds are limited to system, project and extension. Invalid or
+    /// incomplete spans disable attribution only, never the wire comparison.
+    pub fn with_prefix_guard_and_sections(
+        mut self,
+        guard: &crate::PrefixEpochGuard,
+        history_epoch: u64,
+        sections: impl IntoIterator<Item = (&'static str, std::ops::Range<usize>)>,
+    ) -> Self {
+        self.1 = Some(Arc::new(crate::prefix_guard::PrefixBinding::new(
+            guard,
+            history_epoch,
+            &self,
+            sections,
+        )));
+        self
+    }
+
+    /// Observe the final JSON once, including the negotiated provider cache format.
+    pub fn prefix_diagnostic(
+        &self,
+        backend: crate::ApiBackend,
+        body: &serde_json::Value,
+        cache_variant: u8,
+    ) -> Option<crate::PrefixDiagnostic> {
+        self.1.as_ref()?.observe(self, backend, body, cache_variant)
+    }
+
+    /// Drift-only alternative to `prefix_diagnostic`. Both advance the same baseline.
+    pub fn prefix_drift(
+        &self,
+        backend: crate::ApiBackend,
+        body: &serde_json::Value,
+        cache_variant: u8,
+    ) -> Option<&'static str> {
+        self.prefix_diagnostic(backend, body, cache_variant)
+            .filter(|event| event.reset_reason.is_none())
+            .map(|event| event.changed)
+    }
+
     pub fn budget(&self) -> Option<&Arc<ContentBudget>> {
         self.0.claim.as_ref().map(ContentReservation::budget)
     }
@@ -56,7 +135,7 @@ impl RequestPayload {
     pub fn into_builder(self) -> Result<RequestBuilder, BudgetExceeded> {
         match Arc::try_unwrap(self.0) {
             Ok(allocation) => Ok(RequestBuilder { allocation }),
-            Err(shared) => Self(shared).try_to_builder(),
+            Err(shared) => Self(shared, None, None).try_to_builder(),
         }
     }
 }
@@ -188,7 +267,7 @@ impl RequestBuilder {
         })
     }
     pub fn freeze(self) -> RequestPayload {
-        RequestPayload(Arc::new(self.allocation))
+        RequestPayload(Arc::new(self.allocation), None, None)
     }
     /// Shorten a text result on this request only. Reuse the admitted allocation
     /// so the original capacity stays covered by the request's reservation.

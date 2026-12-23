@@ -780,8 +780,14 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
     .enumerate()
     {
         server.reset().await;
+        // Every UUIDv7 contains a 7. A short header must not erase the request ID.
+        let extra = if log {
+            ""
+        } else {
+            "[headers]\nX-Version='7'\n"
+        };
         std::fs::write(config_dir.join("config.toml"), format!(
-            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='{secret}'\nmodel_discovery=false\nsupports_prompt_cache_key={expect_key}\nprompt_cache_key='{pinned}'\nsupports_prompt_cache_breakpoints=true\nprompt_cache_mode='{mode}'\n", server.uri())).unwrap();
+            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='{secret}'\nmodel_discovery=false\nsupports_prompt_cache_key={expect_key}\nprompt_cache_key='{pinned}'\nsupports_prompt_cache_breakpoints=true\nprompt_cache_mode='{mode}'\n{extra}", server.uri())).unwrap();
         let mut chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":"final"},"finish_reason":"stop"}]});
         if let Some(cached) = reading {
             chunk["usage"] = serde_json::json!({"prompt_tokens":100,"completion_tokens":1,
@@ -843,10 +849,60 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
             .collect();
         assert_eq!(records.len(), 2 * usize::from(log), "{err}");
         if !log {
+            let mut logs = std::fs::read_dir(config_dir.join("logs")).unwrap();
+            let path = logs.next().unwrap().unwrap().path();
+            assert!(logs.next().is_none());
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(!text.contains(secret));
+            assert!(!text.contains(pinned));
+            let rows = text
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let policy = rows
+                .iter()
+                .find(|row| row["event"] == "request_policy")
+                .unwrap();
+            let usage = rows.iter().find(|row| row["event"] == "main").unwrap();
+            assert_eq!(policy["cache_key_expected"], expect_key);
+            assert_eq!(policy["cache_mode"], mode);
+            assert!(uuid::Uuid::parse_str(policy["request_id"].as_str().unwrap()).is_ok());
+            assert_eq!(policy["request_id"], usage["request_id"]);
+            let completed = rows
+                .iter()
+                .find(|row| {
+                    row["event"] == "request_completed" && row["request_id"] == policy["request_id"]
+                })
+                .expect("completion for the cache policy request");
+            assert_eq!(completed["target"], "sampler::request");
+            assert_eq!(completed["request_kind"], "main");
+            assert_eq!(completed["session_id"], usage["session_id"]);
+            assert!(completed["session_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()));
+            assert!(completed["turn_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()));
+            assert_eq!(completed["attempt"], 1);
+            assert_eq!(completed["status"], 200);
+            assert_eq!(completed["cached_input_tokens"], 25);
+            assert!(
+                completed["first_token_ms"].as_u64().unwrap()
+                    <= completed["first_text_ms"].as_u64().unwrap()
+            );
+            assert!(
+                completed["first_text_ms"].as_u64().unwrap()
+                    <= completed["total_ms"].as_u64().unwrap()
+            );
+            assert_eq!(usage["input_tokens"], 100);
+            assert_eq!(usage["cached_input_tokens"], 25);
+            assert_eq!(usage["cache_hit_percent"], 25.0);
             continue;
         }
         let policy = records[0];
         let record = records[1];
+        assert!(policy.starts_with("tandrio_trace INFO tandrio::prompt_cache "));
+        assert!(record.starts_with("tandrio_trace INFO tandrio::prompt_cache "));
         let id = record
             .split_whitespace()
             .find_map(|f| f.strip_prefix("request_id="))
@@ -1141,7 +1197,11 @@ async fn headless_log_file_writes_redacted_traces_with_debug_level() {
         let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+    assert!(!config_dir.join("logs").exists());
     let log_text = std::fs::read_to_string(&log_path).unwrap();
-    assert!(log_text.contains("tandrio::prompt_cache"), "{log_text}");
+    assert!(log_text.lines().any(|line| {
+        line.contains(" tandrio_trace INFO tandrio::prompt_cache ")
+            && line.contains("kind=request_policy")
+    }));
     assert!(!log_text.contains(secret), "{log_text}");
 }

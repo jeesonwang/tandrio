@@ -110,7 +110,7 @@ tandrio --resume                          # 恢复当前目录最近的会话
 | `--context-window TOKENS` | 用于自动压缩的本地上下文预算 |
 | `--max-completion-tokens TOKENS` | 每次响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口该比例时压缩(默认 85) |
-| `--log-file PATH` | 将脱敏后的诊断日志写入指定文件(取代 stderr) |
+| `--log-file PATH` | 将脱敏诊断日志写入指定文件，取代默认滚动日志和诊断 stderr 输出 |
 | `--acp` | 通过 stdio 使用 ACP,取代 TUI 或 `-p` |
 | `--acp-state-dir PATH` | ACP 配置与会话文件所在的绝对目录(需配合 `--acp`) |
 | `--acp-login` | 从控制终端交互读取并保存单个 provider 的凭证 |
@@ -146,7 +146,11 @@ model = "gpt-5"
 | `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
 | `TANDRIO_HOME` | `~/.tandrio`(同时覆盖 `config.toml`、`sessions/`、`skills/` 与 `agents/` 根目录) |
-| `RUST_LOG` | (未设置;标准 `tracing` 过滤表达式,搭配 `--log-file` 生效) |
+| `RUST_LOG` | 默认记录 INFO 及以上级别，设为 `off` 可关闭诊断日志 |
+
+诊断日志默认写入 `~/.tandrio/logs/tandrio.<日期>.<进程号>.log`，也可通过 `TANDRIO_HOME` 改变根目录。ACP 使用其状态目录下的 `.tandrio/logs/`。日志按本地日期和 10 MiB 大小轮转，每个进程最多保留 5 个文件，清理时保留最近 5 个自然日的日志。每行是一个 JSON 对象。搜索 `"event":"prefix_drift"` 可查缓存头部变化，TUI 不显示这类告警。显式指定 `--log-file` 时沿用原来的文本格式。
+
+用 `session_id` 和 `turn_id` 查一轮对话，用 `request_id` 关联重试、请求结果和缓存用量。运行 `RUST_LOG=tandrio::request=debug,tandrio::prompt_cache=debug,sampler::request=debug tandrio` 可查看准备耗时和缓存基准正常重置的原因。字段和计时口径见[诊断日志说明](docs/diagnostics.md)。
 
 命名 provider、模型列表、权限规则、MCP 服务器和 skills 路径等见 [docs/configuration.md](docs/configuration.md)(英文)。
 

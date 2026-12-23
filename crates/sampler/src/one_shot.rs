@@ -28,6 +28,7 @@ use crate::headers::{
 };
 use crate::provider_error::normalize_provider_error;
 use crate::redact::ErrorRedactor;
+use crate::request_trace::RequestTrace;
 use crate::retry::{classify_stream_payload, classify_with_retry_hint, to_error, RetryClass};
 use crate::stream::{ParsedSseEvent, SseParseError, SseParser, StreamKind};
 use crate::structured_response::{
@@ -339,57 +340,68 @@ impl OneShotSampler {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<OneShotCompletion, OneShotFailure> {
-        let guarded = self
-            .guarded
-            .as_ref()
-            .ok_or(SamplingAccessError::OwnerMismatch)?;
         let request = request.into();
-        guarded.validate_submission(permit, &request.provider_scope)?;
-        if request.model != permit.scope().model {
-            return Err(OneShotSamplingError::Access(SamplingAccessError::ScopeMismatch).into());
+        let mut trace = RequestTrace::auxiliary(&permit.snapshot.config, &request);
+        let result: Result<OneShotCompletion, OneShotFailure> = async {
+            let guarded = self
+                .guarded
+                .as_ref()
+                .ok_or(SamplingAccessError::OwnerMismatch)?;
+
+            guarded.validate_submission(permit, &request.provider_scope)?;
+            if request.model != permit.scope().model {
+                return Err(OneShotSamplingError::Access(SamplingAccessError::ScopeMismatch).into());
+            }
+            let endpoint = OneShotEndpoint::resolve(&permit.snapshot.config, &request.tool_choice)?;
+            let early = |error| endpoint.failure(error, ContextHeadroomEvidence::Unknown);
+            if self
+                .budget
+                .as_ref()
+                .is_some_and(|budget| !request.belongs_to(budget))
+            {
+                return Err(early(OneShotSamplingError::ContentBudget { bytes: 0 }));
+            }
+            if cancel.is_cancelled() {
+                return Err(early(OneShotSamplingError::Cancelled));
+            }
+            let deadline = tokio::time::Instant::now() + timeout;
+            let source = Arc::clone(&guarded.source);
+            let permit_probe = permit.clone_for_revalidation();
+            let recheck = tokio::task::spawn_blocking(move || source.is_current(&permit_probe));
+            let current = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(early(OneShotSamplingError::Cancelled)),
+                _ = tokio::time::sleep_until(deadline) => return Err(early(OneShotSamplingError::Timeout)),
+                res = recheck => match res {
+                    Ok(current) => current,
+                    Err(_) => return Err(early(SamplingAccessError::Unavailable.into())),
+                },
+            };
+            if !current {
+                return Err(early(SamplingAccessError::AuthRequired.into()));
+            }
+            let mut config = permit.snapshot.config.clone();
+            config.provider_scope = permit.snapshot.replay_scope.clone();
+            complete_once_inner_with_deadline(
+                &self.client,
+                endpoint,
+                &config,
+                &request,
+                max_output_tokens,
+                deadline,
+                cancel,
+                self.budget.clone(),
+                &mut trace,
+            )
+            .await
+            .map_err(|failure| *failure)
         }
-        let endpoint = OneShotEndpoint::resolve(&permit.snapshot.config, &request.tool_choice)?;
-        let early = |error| endpoint.failure(error, ContextHeadroomEvidence::Unknown);
-        if self
-            .budget
-            .as_ref()
-            .is_some_and(|budget| !request.belongs_to(budget))
-        {
-            return Err(early(OneShotSamplingError::ContentBudget { bytes: 0 }));
+        .await;
+        match &result {
+            Ok(completion) => trace.complete(&completion.response),
+            Err(failure) => trace.fail_once(&failure.error),
         }
-        if cancel.is_cancelled() {
-            return Err(early(OneShotSamplingError::Cancelled));
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
-        let source = Arc::clone(&guarded.source);
-        let permit_probe = permit.clone_for_revalidation();
-        let recheck = tokio::task::spawn_blocking(move || source.is_current(&permit_probe));
-        let current = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(early(OneShotSamplingError::Cancelled)),
-            _ = tokio::time::sleep_until(deadline) => return Err(early(OneShotSamplingError::Timeout)),
-            res = recheck => match res {
-                Ok(current) => current,
-                Err(_) => return Err(early(SamplingAccessError::Unavailable.into())),
-            },
-        };
-        if !current {
-            return Err(early(SamplingAccessError::AuthRequired.into()));
-        }
-        let mut config = permit.snapshot.config.clone();
-        config.provider_scope = permit.snapshot.replay_scope.clone();
-        complete_once_inner_with_deadline(
-            &self.client,
-            endpoint,
-            &config,
-            &request,
-            max_output_tokens,
-            deadline,
-            cancel,
-            self.budget.clone(),
-        )
-        .await
-        .map_err(|failure| *failure)
+        result
     }
 
     /// Execute a single bounded one-shot completion on a native sampler.
@@ -440,29 +452,39 @@ pub async fn complete_once(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<OneShotCompletion, OneShotFailure> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let endpoint = OneShotEndpoint::resolve(config, &request.tool_choice)?;
-    let payload = normalized_request_payload(config, request)
-        .map_err(|error| endpoint.failure(error, ContextHeadroomEvidence::Unknown))?;
-    if matches!(payload.tool_choice, ToolChoice::Named(_)) && payload.model != config.model {
-        return Err(endpoint.failure(
-            SamplingAccessError::ScopeMismatch.into(),
-            ContextHeadroomEvidence::Unknown,
-        ));
+    let mut trace = RequestTrace::auxiliary(config, request);
+    let result: Result<OneShotCompletion, OneShotFailure> = async {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let endpoint = OneShotEndpoint::resolve(config, &request.tool_choice)?;
+        let payload = normalized_request_payload(config, request)
+            .map_err(|error| endpoint.failure(error, ContextHeadroomEvidence::Unknown))?;
+        if matches!(payload.tool_choice, ToolChoice::Named(_)) && payload.model != config.model {
+            return Err(endpoint.failure(
+                SamplingAccessError::ScopeMismatch.into(),
+                ContextHeadroomEvidence::Unknown,
+            ));
+        }
+        let client = client.into();
+        complete_once_inner_with_deadline(
+            &client,
+            endpoint,
+            config,
+            &payload,
+            max_output_tokens,
+            deadline,
+            cancel,
+            None,
+            &mut trace,
+        )
+        .await
+        .map_err(|failure| *failure)
     }
-    let client = client.into();
-    complete_once_inner_with_deadline(
-        &client,
-        endpoint,
-        config,
-        &payload,
-        max_output_tokens,
-        deadline,
-        cancel,
-        None,
-    )
-    .await
-    .map_err(|failure| *failure)
+    .await;
+    match &result {
+        Ok(completion) => trace.complete(&completion.response),
+        Err(failure) => trace.fail_once(&failure.error),
+    }
+    result
 }
 
 fn normalized_request_payload(
@@ -541,6 +563,7 @@ async fn complete_once_inner_with_deadline(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     budget: Option<Arc<ContentBudget>>,
+    trace: &mut RequestTrace,
 ) -> Result<OneShotCompletion, Box<OneShotFailure>> {
     let mut headroom = ContextHeadroomEvidence::Unknown;
     let result = async {
@@ -564,7 +587,8 @@ async fn complete_once_inner_with_deadline(
             Err(error) => return Err(error.clone()),
         };
         let mut redactor = ErrorRedactor::from_config_for_request(config);
-        let (body, encode_charges) = encode_one_shot_body(
+        trace.stage("encode");
+        let (body, encode_charges, images) = encode_one_shot_body(
             config,
             request,
             output_tokens,
@@ -574,7 +598,9 @@ async fn complete_once_inner_with_deadline(
             &redactor,
         )
         .await?;
+        trace.encoded(images);
         tokens?;
+        trace.stage("auth");
         let headers = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
@@ -585,6 +611,7 @@ async fn complete_once_inner_with_deadline(
                 config.command_cwd.as_deref(),
             ) => resolved,
         };
+        trace.authenticated();
         redactor.add_resolved_headers(&headers);
         let retry_body = (!headers.command_keys.is_empty()).then(|| body.clone());
         let first_attempt = run_single_attempt(
@@ -599,6 +626,7 @@ async fn complete_once_inner_with_deadline(
             budget.clone(),
             &headers,
             &redactor,
+            trace,
         )
         .await;
         match first_attempt {
@@ -607,6 +635,8 @@ async fn complete_once_inner_with_deadline(
                 | SamplingError::Api { status: 401 | 403, .. },
             )) if retry_body.is_some() =>
             {
+                trace.retry("refresh_auth");
+                trace.stage("auth");
                 invalidate_header_command_keys(&headers.command_keys);
                 let retry_headers = tokio::select! {
                     biased;
@@ -618,6 +648,7 @@ async fn complete_once_inner_with_deadline(
                         config.command_cwd.as_deref(),
                     ) => resolved,
                 };
+                trace.authenticated();
                 redactor.add_resolved_headers(&retry_headers);
                 run_single_attempt(
                     client,
@@ -631,6 +662,7 @@ async fn complete_once_inner_with_deadline(
                     budget,
                     &retry_headers,
                     &redactor,
+                    trace,
                 )
                 .await
             }
@@ -655,7 +687,7 @@ async fn encode_one_shot_body(
     cancel: &CancellationToken,
     budget: Option<&Arc<ContentBudget>>,
     redactor: &ErrorRedactor,
-) -> Result<(serde_json::Value, Vec<ContentReservation>), OneShotSamplingError> {
+) -> Result<crate::actor::EncodedBody, OneShotSamplingError> {
     if crate::image_prepare::request_has_images(request) {
         let encoded = tokio::select! {
             biased;
@@ -698,7 +730,9 @@ async fn run_single_attempt(
     budget: Option<Arc<ContentBudget>>,
     headers: &ResolvedRequestHeaders,
     redactor: &ErrorRedactor,
+    trace: &mut RequestTrace,
 ) -> Result<ConversationResponse, OneShotSamplingError> {
+    trace.stage("build_http");
     let mut guard = match &request.tool_choice {
         ToolChoice::Named(name) => Some(StructuredResponseGuard::new(config.api_backend, name)),
         _ => None,
@@ -749,7 +783,10 @@ async fn run_single_attempt(
         biased;
         _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
         _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
-        res = execute_tracked(client, http, redirect_scope) => match res {
+        res = async {
+            trace.sending();
+            execute_tracked(client, http, redirect_scope).await
+        } => match res {
             Ok(response) => response,
             Err(err) => {
                 if err.is_timeout() {
@@ -766,6 +803,7 @@ async fn run_single_attempt(
     drop(encode_charges);
 
     let status = response.status().as_u16();
+    trace.headers(status);
     if redirect == RedirectOutcome::Blocked {
         if guard.is_some() {
             return Err(SamplingError::Api {
@@ -836,7 +874,14 @@ async fn run_single_attempt(
         let _batch_held = reserve_sse_copy(budget.as_ref(), batch_bytes)?;
         sync_parser_budget(budget.as_ref(), &mut parser_budget, parser.buffered_bytes())?;
         for ev in events {
-            apply_one_shot_event(&mut session, &mut guard, &ev, budget.as_ref(), redactor)?;
+            apply_one_shot_event(
+                &mut session,
+                &mut guard,
+                &ev,
+                budget.as_ref(),
+                redactor,
+                trace,
+            )?;
             charge_retained_session(
                 budget.as_ref(),
                 &mut retained_budget,
@@ -855,7 +900,14 @@ async fn run_single_attempt(
             ev.event.len().saturating_add(ev.raw_data.len()),
         )?;
         drop(parser_budget.take());
-        apply_one_shot_event(&mut session, &mut guard, &ev, budget.as_ref(), redactor)?;
+        apply_one_shot_event(
+            &mut session,
+            &mut guard,
+            &ev,
+            budget.as_ref(),
+            redactor,
+            trace,
+        )?;
         charge_retained_session(
             budget.as_ref(),
             &mut retained_budget,
@@ -871,6 +923,7 @@ async fn run_single_attempt(
     }
 
     if guard.is_some() {
+        trace.interrupted(false);
         return Err(StructuredResponseFailure::IncompleteTermination.into());
     }
     let message = session.incomplete_message().to_string();
@@ -1241,6 +1294,7 @@ fn apply_one_shot_event(
     event: &ParsedSseEvent,
     budget: Option<&Arc<ContentBudget>>,
     redactor: &ErrorRedactor,
+    trace: &mut RequestTrace,
 ) -> Result<(), OneShotSamplingError> {
     if let Some(guard) = guard {
         // A decoded tree is transient and bounded by the raw event size and serde's
@@ -1254,19 +1308,27 @@ fn apply_one_shot_event(
         )?;
         guard.observe(event)?;
         if let StreamSession::Messages(messages) = session {
-            messages
+            let deltas = messages
                 .apply_named(event)
                 .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
+            trace.saw_output = messages.saw_output;
+            for delta in &deltas {
+                trace.delta(delta);
+            }
             if messages.stop_reason == Some(protocol::StopReason::ModelContextWindowExceeded) {
                 return Err(SamplingError::ContextWindowExceeded.into());
             }
             return Ok(());
         }
     }
-    session
+    let deltas = session
         .apply(event)
-        .map(|_| ())
-        .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))
+        .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
+    trace.saw_output = session.saw_output();
+    for delta in &deltas {
+        trace.delta(delta);
+    }
+    Ok(())
 }
 
 fn finish_one_shot_session(

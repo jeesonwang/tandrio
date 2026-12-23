@@ -14,6 +14,8 @@ mod one_shot;
 mod provider_error;
 mod redact;
 pub use redact::ErrorRedactor as EndpointRedactor;
+mod request_trace;
+pub use request_trace::with_request_trace;
 mod retry;
 mod stream;
 mod structured_response;

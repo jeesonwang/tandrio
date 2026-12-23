@@ -898,6 +898,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         );
     }
     let secrets = secret_values(&cfg);
+    let rust_log = std::env::var("RUST_LOG").unwrap_or_default();
     let log_sink = if let Some(path) = cli.log_file.as_deref() {
         match open_log_file(path) {
             Ok(file) => LogSink::File(Mutex::new(file)),
@@ -907,10 +908,10 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
             }
         }
     } else {
-        LogSink::Stderr
+        let stderr = LogFilter::acp(&rust_log, false);
+        LogSink::rolling(&state_dir.join(".tandrio"), Some(stderr))
     };
-    let rust_log = std::env::var("RUST_LOG").unwrap_or_default();
-    let filter = LogFilter::parse(&rust_log, LevelFilter::INFO, LevelFilter::OFF);
+    let filter = LogFilter::acp(&rust_log, cli.log_file.is_none());
     let _tracing = install_tracing_subscriber(secrets.clone(), true, filter, log_sink);
     let permission_mode = permission_mode_from_cli(&cli);
     let skill_home = Some(state_dir.clone());
@@ -1270,6 +1271,17 @@ struct LogFilter {
 }
 
 impl LogFilter {
+    fn acp(rust_log: &str, rolling: bool) -> Self {
+        // The legacy text visitor can include the cache key. Keep that target
+        // opt-in on stderr and --log-file, unlike the allowlisted JSON sink.
+        let cache = if rolling {
+            LevelFilter::INFO
+        } else {
+            LevelFilter::OFF
+        };
+        Self::parse(rust_log, LevelFilter::INFO, cache)
+    }
+
     fn parse(
         rust_log: &str,
         mut default_level: LevelFilter,
@@ -1340,6 +1352,16 @@ impl LogFilter {
 enum LogSink {
     Stderr,
     File(Mutex<std::fs::File>),
+    Rolling(Mutex<crate::rolling_log::RollingLog>, Option<LogFilter>),
+}
+
+impl LogSink {
+    fn rolling(home: &Path, stderr: Option<LogFilter>) -> Self {
+        Self::Rolling(
+            Mutex::new(crate::rolling_log::RollingLog::new(home)),
+            stderr,
+        )
+    }
 }
 
 fn is_valid_trace_target(part: &str) -> bool {
@@ -1403,6 +1425,7 @@ pub(crate) fn install_standalone_tracing(
     cfg: &AppConfig,
     log_file: Option<&Path>,
     print_mode: bool,
+    home: Option<&Path>,
 ) -> Result<(), String> {
     let rust_log = std::env::var("RUST_LOG").unwrap_or_default();
     if let Some(path) = log_file {
@@ -1413,6 +1436,17 @@ pub(crate) fn install_standalone_tracing(
             false,
             filter,
             LogSink::File(Mutex::new(file)),
+        );
+    } else if let Some(home) = home {
+        let filter = LogFilter::parse(&rust_log, LevelFilter::INFO, LevelFilter::INFO);
+        // Keep explicitly requested headless stderr diagnostics. Never echo into the TUI.
+        let stderr =
+            print_mode.then(|| LogFilter::parse(&rust_log, LevelFilter::OFF, LevelFilter::OFF));
+        let _ = install_tracing_subscriber(
+            secret_values(cfg),
+            false,
+            filter,
+            LogSink::rolling(home, stderr),
         );
     } else if print_mode {
         let filter = LogFilter::parse(&rust_log, LevelFilter::OFF, LevelFilter::OFF);
@@ -1468,36 +1502,46 @@ impl Subscriber for StderrTracing {
         if !self.enabled(event.metadata()) {
             return;
         }
-        let mut visitor = RedactingVisit {
-            secrets: &self.secrets,
-            cache_target: event.metadata().target() == CACHE_TRACE_TARGET,
-            fields: String::new(),
-        };
-        event.record(&mut visitor);
-        let prefix = if self.acp {
-            "acp_trace"
-        } else {
-            "tandrio_trace"
+        let now = chrono::Utc::now();
+        let plain_text = || {
+            let mut visitor = RedactingVisit {
+                secrets: &self.secrets,
+                cache_target: event.metadata().target() == CACHE_TRACE_TARGET,
+                fields: String::new(),
+            };
+            event.record(&mut visitor);
+            let prefix = if self.acp {
+                "acp_trace"
+            } else {
+                "tandrio_trace"
+            };
+            format!(
+                "{prefix} {} {}{}",
+                event.metadata().level(),
+                event.metadata().target(),
+                visitor.fields
+            )
         };
         match &self.sink {
-            LogSink::Stderr => {
-                eprintln!(
-                    "{prefix} {} {}{}",
-                    event.metadata().level(),
-                    event.metadata().target(),
-                    visitor.fields
-                );
-            }
+            LogSink::Stderr => eprintln!("{}", plain_text()),
             LogSink::File(file) => {
-                let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let line = plain_text();
+                let ts = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 let mut guard = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = writeln!(
-                    *guard,
-                    "{ts} {prefix} {} {}{}",
-                    event.metadata().level(),
-                    event.metadata().target(),
-                    visitor.fields
-                );
+                let _ = writeln!(*guard, "{ts} {line}");
+            }
+            LogSink::Rolling(file, stderr) => {
+                if stderr
+                    .as_ref()
+                    .is_some_and(|filter| filter.enabled(event.metadata()))
+                {
+                    eprintln!("{}", plain_text());
+                }
+                let Some(line) = json_log_line(event, now, &self.secrets) else {
+                    return;
+                };
+                let mut guard = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = guard.write(now.with_timezone(&chrono::Local).date_naive(), &line);
             }
         }
     }
@@ -1505,6 +1549,202 @@ impl Subscriber for StderrTracing {
     fn enter(&self, _span: &Id) {}
 
     fn exit(&self, _span: &Id) {}
+}
+
+// Rolling logs are always on. Never derive an event name from a formatted
+// message, which may contain user content or an entire provider error.
+fn json_log_line(
+    event: &tracing::Event<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+    secrets: &[String],
+) -> Option<String> {
+    let metadata = event.metadata();
+    let mut visitor = JsonVisit {
+        secrets,
+        target: metadata.target(),
+        fields: serde_json::Map::new(),
+    };
+    event.record(&mut visitor);
+    let mut fields = visitor.fields;
+    let name = fields
+        .remove("kind")
+        .filter(|v| v.is_string())
+        .unwrap_or_else(|| metadata.name().into());
+    fields.insert("event".into(), name);
+    fields.insert(
+        "timestamp".into(),
+        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            .into(),
+    );
+    fields.insert("level".into(), metadata.level().as_str().into());
+    fields.insert("pid".into(), std::process::id().into());
+    fields.insert("target".into(), metadata.target().into());
+    let mut line = serde_json::to_string(&fields).ok()?;
+    line.push('\n');
+    Some(line)
+}
+
+struct JsonVisit<'a> {
+    secrets: &'a [String],
+    target: &'a str,
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl JsonVisit<'_> {
+    fn number(&mut self, field: &Field, value: impl Into<serde_json::Value>) {
+        let name = field.name();
+        // Only typed measurements get exceptions to the credential filter.
+        if !secret_field(name)
+            || matches!(
+                name,
+                "first_token_ms"
+                    | "response_headers_ms"
+                    | "input_tokens"
+                    | "output_tokens"
+                    | "cached_input_tokens"
+                    | "cache_creation_input_tokens"
+                    | "total_tokens"
+                    | "reasoning_tokens"
+                    | "before_tokens"
+                    | "after_tokens"
+                    | "saved_tokens"
+                    | "request_tokens"
+                    | "request_input_tokens"
+                    | "context_tokens"
+                    | "estimated_tokens"
+                    | "estimated_input_tokens"
+                    | "budget_tokens"
+                    | "max_output_tokens"
+            )
+        {
+            self.fields.insert(name.into(), value.into());
+        }
+    }
+
+    // Only identifiers and diagnostic labels may carry text. In particular,
+    // skip message, error, full URLs, paths, tool data, thinking and cache keys,
+    // even under RUST_LOG=trace. Do not format unknown Debug values.
+    fn text_field(&self, name: &str) -> bool {
+        match name {
+            // Approval audit reasons, unlike reset and retry codes, are free text.
+            "reason" => matches!(
+                self.target,
+                "sampler::request"
+                    | CACHE_TRACE_TARGET
+                    | "tandrio::compaction"
+                    | "tandrio::catalog"
+            ),
+            "sent" | "next" | "label" => self.target == "sampler::request",
+            "source" | "decision" | "action" | "outcome" => true,
+            "status" => self.target == CACHE_TRACE_TARGET,
+            "failure" | "endpoint_id" | "origin" => self.target == "tandrio::approval",
+            _ => matches!(
+                name,
+                "kind"
+                    | "session_id"
+                    | "parent_session_id"
+                    | "turn_id"
+                    | "request_id"
+                    | "tool_call_id"
+                    | "compaction_id"
+                    | "model"
+                    | "provider"
+                    | "provider_id"
+                    | "backend"
+                    | "previous_model"
+                    | "current_model"
+                    | "from_model"
+                    | "to_model"
+                    | "old_model"
+                    | "new_model"
+                    | "previous_backend"
+                    | "current_backend"
+                    | "input_stage"
+                    | "request_kind"
+                    | "request_type"
+                    | "stage"
+                    | "phase"
+                    | "trigger"
+                    | "stop_reason"
+                    | "error_kind"
+                    | "error_class"
+                    | "error_category"
+                    | "retry_reason"
+                    | "cache_mode"
+                    | "changed"
+                    | "changed_sections"
+                    | "previous_format"
+                    | "current_format"
+            ),
+        }
+    }
+}
+
+impl Visit for JsonVisit<'_> {
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if !secret_field(field.name()) || field.name() == "cache_key_expected" {
+            self.fields.insert(field.name().into(), value.into());
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.number(field, value);
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.number(field, value);
+    }
+
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        self.number(field, serde_json::Number::from_u128(value));
+    }
+
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        self.number(field, serde_json::Number::from_i128(value));
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.number(field, value);
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let name = field.name();
+        if !self.text_field(name) {
+            return;
+        }
+        let allowed = match name {
+            "status" => matches!(value, "completed" | "failed" | "empty"),
+            "reason" | "failure" | "sent" | "next" | "source" | "decision" | "action"
+            | "outcome" => {
+                !value.is_empty()
+                    && value.len() <= 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }
+            // Only the endpoint fingerprint and canonical HTTP(S) origin are
+            // diagnostic. Reject credentials, paths, query strings and fragments.
+            "endpoint_id" => {
+                value == "endpoint_unknown"
+                    || (value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            }
+            "origin" => url::Url::parse(value).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == value
+            }),
+            _ => true,
+        };
+        if allowed {
+            self.fields
+                .insert(name.into(), redact_secrets(value, self.secrets).into());
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if self.text_field(field.name()) {
+            self.record_str(field, &format!("{value:?}"));
+        }
+    }
 }
 
 struct RedactingVisit<'a> {
@@ -3305,7 +3545,15 @@ fn log_filter_honors_debug_trace_and_target_precedence() {
     assert_eq!(mixed.limit_for_target("acp::server"), LevelFilter::INFO);
     assert_eq!(mixed.max_level(), LevelFilter::DEBUG);
 
-    let acp_default = LogFilter::parse("", LevelFilter::INFO, LevelFilter::OFF);
+    assert_eq!(
+        LogFilter::acp("", true).limit_for_target(CACHE_TRACE_TARGET),
+        LevelFilter::INFO
+    );
+    assert_eq!(
+        LogFilter::acp("tandrio::prompt_cache=debug", false).limit_for_target(CACHE_TRACE_TARGET),
+        LevelFilter::DEBUG
+    );
+    let acp_default = LogFilter::acp("", false);
     assert_eq!(
         acp_default.limit_for_target("acp::server"),
         LevelFilter::INFO
@@ -3349,4 +3597,157 @@ fn open_log_file_creates_0600_and_rejects_symlink() {
         fifo_err.contains("failed to open log file") || fifo_err.contains("must be a regular file"),
         "{fifo_err}"
     );
+}
+
+#[cfg(test)]
+fn capture_rolling_log(emit: impl FnOnce()) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let subscriber = StderrTracing {
+        acp: false,
+        filter: LogFilter::parse("debug", LevelFilter::INFO, LevelFilter::INFO),
+        sink: LogSink::rolling(home.path(), None),
+        next: AtomicU64::new(1),
+        secrets: Arc::new(vec!["private-value".into()]),
+    };
+    tracing::subscriber::with_default(subscriber, emit);
+    let path = std::fs::read_dir(home.path().join("logs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn rolling_log_records_redacted_prefix_warning_without_console_sink() {
+    let text = capture_rolling_log(|| {
+        tracing::warn!(target: "tandrio::prompt_cache", kind = "prefix_drift",
+            request_id = %"req-private-value", changed = "system,tools",
+            model = "line 1\nline \"2\"", prompt_cache_key = "ordinary-private-key",
+            api_key = "hidden", error = %"raw provider detail", body = "user content",
+            thinking = "private thoughts", reason = %"approval explanation",
+            "unexpected response: {}", "provider payload");
+        tracing::info!(target: "sampler::request", kind = "request_completed",
+            session_id = "s", turn_id = "t", request_id = "r", attempt = 2,
+            cache_key_expected = true, cache_hit_percent = 25.5, first_token_ms = 25_u64,
+            response_headers_ms = 7_u128, input_tokens = 100, cached_input_tokens = 25,
+            output_tokens = 30, total_tokens = 130, before_tokens = 100, after_tokens = 50,
+            estimated_input_tokens = 98, request_input_tokens = 97, request_tokens = 96,
+            saved_tokens = -5, access_token = 123456, pid = 0);
+        tracing::warn!(name: "static_warning", target: "tandrio::request",
+            event = "spoofed", first_token_ms = "unsafe measurement", input_tokens = "sensitive",
+            "private error\n{}", "another line");
+    });
+    for private in [
+        "private-value",
+        "ordinary-private-key",
+        "hidden",
+        "raw provider detail",
+        "user content",
+        "private thoughts",
+        "approval explanation",
+        "provider payload",
+        "access_token",
+        "spoofed",
+        "unsafe measurement",
+        "sensitive",
+        "private error",
+        "another line",
+    ] {
+        assert!(!text.contains(private));
+    }
+    assert!(text.ends_with('\n'));
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert!(chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str().unwrap()).is_ok());
+        assert_eq!(row["pid"], std::process::id());
+    }
+    assert_eq!(rows[0]["level"], "WARN");
+    assert_eq!(rows[0]["target"], CACHE_TRACE_TARGET);
+    assert_eq!(rows[0]["event"], "prefix_drift");
+    assert_eq!(rows[0]["request_id"], "req-<redacted>");
+    assert_eq!(rows[0]["changed"], "system,tools");
+    assert_eq!(rows[0]["model"], "line 1\nline \"2\"");
+    assert_eq!(rows[1]["event"], "request_completed");
+    assert_eq!(rows[1]["session_id"], "s");
+    assert_eq!(rows[1]["turn_id"], "t");
+    assert_eq!(rows[1]["request_id"], "r");
+    assert_eq!(rows[1]["attempt"], 2);
+    assert_eq!(rows[1]["cache_key_expected"], true);
+    assert_eq!(rows[1]["cache_hit_percent"], 25.5);
+    assert_eq!(rows[1]["first_token_ms"], 25);
+    assert_eq!(rows[1]["response_headers_ms"], 7);
+    assert_eq!(rows[1]["input_tokens"], 100);
+    assert_eq!(rows[1]["cached_input_tokens"], 25);
+    assert_eq!(rows[1]["output_tokens"], 30);
+    assert_eq!(rows[1]["total_tokens"], 130);
+    assert_eq!(rows[1]["before_tokens"], 100);
+    assert_eq!(rows[1]["after_tokens"], 50);
+    assert_eq!(rows[1]["estimated_input_tokens"], 98);
+    assert_eq!(rows[1]["request_input_tokens"], 97);
+    assert_eq!(rows[1]["request_tokens"], 96);
+    assert_eq!(rows[1]["saved_tokens"], -5);
+    assert_eq!(rows[2]["event"], "static_warning");
+}
+
+#[cfg(test)]
+#[test]
+fn rolling_log_retains_diagnostic_codes_and_message_only_call_sites() {
+    let text = capture_rolling_log(|| {
+        tracing::debug!(target: "tandrio::prompt_cache", kind = "prefix_epoch_reset",
+            reason = Some("tool_roster"), changed_sections = "skills");
+        tracing::info!(target: "tandrio::compaction", kind = "compaction_skipped",
+            reason = %"turn_pending", trigger = "manual");
+        tracing::info!(target: "tandrio::prompt_cache", kind = "prompt_finished", status = "completed");
+        tracing::info!(target: "tandrio::prompt_cache", kind = "manual_compaction", status = "empty");
+        tracing::warn!(target: "sampler::request", kind = "request_failed", status = 503);
+        tracing::warn!(target: "tandrio::aux_model", kind = "aux_preflight_failed",
+            request_kind = "title", error_kind = "timeout", parent_session_id = Some("parent"));
+        tracing::warn!(target: "tandrio::approval", kind = "approval_failed",
+            request_kind = "approval_review", stage = "review", failure = "request_failed",
+            error_kind = "api", http_status = Some(503_u16), tool_call_id = Some("call"),
+            origin = Some("https://example.org"), endpoint_id = "a123456789abcdef");
+        tracing::warn!(target: "tandrio::approval", kind = "approval_failed",
+            origin = "https://example.org/path?key=private", endpoint_id = "private",
+            failure = "private details");
+        tracing::debug!(target: "tandrio::approval_audit", reason = "private", thinking = "private");
+        tracing::warn!("unexpected failure: {}", "private");
+        tracing::warn!("another private warning");
+    });
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 11);
+    assert_eq!(rows[0]["reason"], "tool_roster");
+    assert_eq!(rows[0]["changed_sections"], "skills");
+    assert_eq!(rows[1]["reason"], "turn_pending");
+    assert_eq!(rows[2]["status"], "completed");
+    assert_eq!(rows[3]["status"], "empty");
+    assert_eq!(rows[4]["status"], 503);
+    assert_eq!(rows[5]["request_kind"], "title");
+    assert_eq!(rows[5]["error_kind"], "timeout");
+    assert_eq!(rows[5]["parent_session_id"], "parent");
+    assert_eq!(rows[6]["failure"], "request_failed");
+    assert_eq!(rows[6]["stage"], "review");
+    assert_eq!(rows[6]["http_status"], 503);
+    assert_eq!(rows[6]["tool_call_id"], "call");
+    assert_eq!(rows[6]["origin"], "https://example.org");
+    assert_eq!(rows[6]["endpoint_id"], "a123456789abcdef");
+    for field in ["origin", "endpoint_id", "failure"] {
+        assert!(rows[7].get(field).is_none());
+    }
+    assert!(rows[8].get("reason").is_none());
+    assert!(rows[8].get("thinking").is_none());
+    assert!(rows.iter().all(|row| row.get("message").is_none()));
+    assert!(!text.contains("unexpected failure"));
+    assert!(!text.contains("another private warning"));
+    assert!(rows[9]["event"].as_str().unwrap().contains(file!()));
+    assert_ne!(rows[9]["event"], rows[10]["event"]);
 }

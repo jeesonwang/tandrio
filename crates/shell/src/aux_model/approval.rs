@@ -33,7 +33,12 @@ pub const MAX_HISTORICAL_ACTION_CHARS: usize = 4_000;
 pub const MAX_HISTORICAL_ACTIONS_TOTAL_CHARS: usize = 40_000;
 
 impl AuxLlmFailure {
-    fn warn_approval(&self, stage: ApprovalStage) {
+    fn warn_approval(
+        &self,
+        router: &AuxModelRouter,
+        stage: ApprovalStage,
+        local_kind: Option<&'static str>,
+    ) {
         let (failure, kind, status) = match &self.error {
             AuxLlmError::StructuredResponse { failure } => (
                 match failure {
@@ -63,10 +68,19 @@ impl AuxLlmFailure {
                 ("request_failed", "request", None)
             }
         };
+        let trace = router.request_trace(
+            AuxModelRole::ApprovalClassify.request_kind(AuxResponseContract::Approval(stage)),
+        );
         let endpoint = self.endpoint.as_ref();
         tracing::warn!(
             target: "tandrio::approval",
-            stage = stage.as_str(), failure, error_kind = kind, http_status = status,
+            kind = "approval_failed", request_kind = trace.request_kind,
+            session_id = super::diagnostic_id(&trace.session_id),
+            parent_session_id = trace.parent_session_id.as_deref().and_then(super::diagnostic_id),
+            turn_id = trace.turn_id.as_deref().and_then(super::diagnostic_id),
+            tool_call_id = trace.tool_call_id.as_deref().and_then(super::diagnostic_id),
+            epoch = trace.history_epoch,
+            stage = stage.as_str(), failure, error_kind = local_kind.unwrap_or(kind), http_status = status,
             provider = endpoint.map(|e| e.provider_id.as_str()),
             model = endpoint.map(|e| e.model.as_str()),
             backend = endpoint.map(|e| e.backend.as_str()),
@@ -304,22 +318,29 @@ async fn classify_approval_with_timeouts_and_session(
     cancel: &CancellationToken,
 ) -> ApprovalVerdict {
     if cancel.is_cancelled() {
-        return failed_stage(&AuxLlmError::Cancelled.into(), ApprovalStage::First);
+        return failed_stage(router, &AuxLlmError::Cancelled.into(), ApprovalStage::First);
     }
     if pending.truncated {
         return local_approval_failure(
+            router,
+            "arguments_truncated",
             "tool arguments truncated; manual review required",
             ApprovalStage::First,
         );
     }
 
     if !budget.try_start() {
-        return local_approval_failure("approval request limit reached", ApprovalStage::First);
+        return local_approval_failure(
+            router,
+            "request_limit",
+            "approval request limit reached",
+            ApprovalStage::First,
+        );
     }
     let (stage1_route, is_distinct_from_main) =
         match router.resolve_route(AuxModelRole::ApprovalClassify) {
             Ok(resolved) => resolved,
-            Err(error) => return failed_stage(&error.into(), ApprovalStage::First),
+            Err(error) => return failed_stage(router, &error.into(), ApprovalStage::First),
         };
 
     let transcript = if let Some(path) = session_path.filter(|_| {
@@ -356,12 +377,14 @@ async fn classify_approval_with_timeouts_and_session(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return failed_stage(&AuxLlmError::Cancelled.into(), ApprovalStage::First);
+                return failed_stage(router, &AuxLlmError::Cancelled.into(), ApprovalStage::First);
             }
             res = handle => match res {
                 Ok(built) => built,
                 Err(_) => {
                     return local_approval_failure(
+                        router,
+                        "transcript_preparation",
                         "approval classifier transcript preparation failed",
                         ApprovalStage::First,
                     );
@@ -392,7 +415,7 @@ async fn classify_approval_with_timeouts_and_session(
         }
         Ok((_, endpoint)) => (ApprovalStage::Review, stage1_route.clone(), Some(endpoint)),
         Err(failure) => {
-            let unavailable = failed_stage(&failure, ApprovalStage::First);
+            let unavailable = failed_stage(router, &failure, ApprovalStage::First);
             if cancel.is_cancelled()
                 || !may_fallback_to_main(ApprovalStage::First, &failure, is_distinct_from_main)
             {
@@ -406,13 +429,19 @@ async fn classify_approval_with_timeouts_and_session(
         }
     };
     if cancel.is_cancelled() {
-        return failed_stage(&AuxLlmError::Cancelled.into(), stage);
+        return failed_stage(router, &AuxLlmError::Cancelled.into(), stage);
     }
     if !budget.try_start() {
-        return local_approval_failure("approval request limit reached", stage);
+        return local_approval_failure(
+            router,
+            "request_limit",
+            "approval request limit reached",
+            stage,
+        );
     }
     if !stage_route_available(router, ApprovalStage::First, &stage1_route) {
         return failed_stage(
+            router,
             &AuxLlmError::UnauthorizedOrDisabled(String::new()).into(),
             stage,
         );
@@ -436,7 +465,7 @@ async fn classify_approval_with_timeouts_and_session(
                 stage,
             },
         },
-        Err(failure) => failed_stage(&failure, stage),
+        Err(failure) => failed_stage(router, &failure, stage),
     }
 }
 
@@ -455,15 +484,25 @@ fn may_fallback_to_main(
 }
 
 pub(crate) fn local_approval_failure(
+    router: &AuxModelRouter,
+    error_kind: &'static str,
     reason: &'static str,
     stage: ApprovalStage,
 ) -> ApprovalVerdict {
-    AuxLlmFailure::from(AuxLlmError::RequestFailed(String::new())).warn_approval(stage);
+    AuxLlmFailure::from(AuxLlmError::RequestFailed(String::new())).warn_approval(
+        router,
+        stage,
+        Some(error_kind),
+    );
     unavailable_block(reason, stage)
 }
 
-fn failed_stage(failure: &AuxLlmFailure, stage: ApprovalStage) -> ApprovalVerdict {
-    failure.warn_approval(stage);
+fn failed_stage(
+    router: &AuxModelRouter,
+    failure: &AuxLlmFailure,
+    stage: ApprovalStage,
+) -> ApprovalVerdict {
+    failure.warn_approval(router, stage, None);
     let reason = match failure.error {
         AuxLlmError::ReviewEndpointChanged => "approval review endpoint changed",
         AuxLlmError::Cancelled => "approval classifier cancelled",

@@ -113,7 +113,7 @@ Interactive mode needs a TTY on stdin and stdout; otherwise use `-p`. Type `/` f
 | `--context-window TOKENS` | Local context budget used for auto-compaction |
 | `--max-completion-tokens TOKENS` | Maximum output tokens per response |
 | `--auto-compact-threshold PERCENT` | Compact at this share of the context window (default 85) |
-| `--log-file PATH` | Write redacted diagnostic logs to this file instead of stderr |
+| `--log-file PATH` | Send redacted diagnostics to this file instead of the rolling logs and diagnostic stderr output |
 | `--acp` | Speak ACP on stdio instead of the TUI or `-p` |
 | `--acp-state-dir PATH` | Absolute directory for ACP config and session files (requires `--acp`) |
 | `--acp-login` | Read one provider credential from the controlling terminal |
@@ -149,7 +149,11 @@ model = "gpt-5"
 | `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
 | `TANDRIO_HOME` | `~/.tandrio` (overrides the directory used for `config.toml`, `sessions/`, `skills/`, and `agents/`) |
-| `RUST_LOG` | (unset; standard `tracing` filter directive used with `--log-file`) |
+| `RUST_LOG` | INFO and above by default. Use `off` to disable diagnostic logging. |
+
+Diagnostics go to `~/.tandrio/logs/tandrio.<date>.<pid>.log` by default. Set `TANDRIO_HOME` to change the root. ACP uses `.tandrio/logs/` under its state directory. Logs rotate at local midnight or 10 MiB, with up to five files per process and cleanup after five calendar days. Each line is a JSON object. Search for `"event":"prefix_drift"` to find prompt cache warnings. They stay out of the TUI. An explicit `--log-file` keeps the existing text format.
+
+Use `session_id` and `turn_id` to follow a turn. Match `request_id` across retries, completion, and cache usage. For preparation timing and normal cache resets, run `RUST_LOG=tandrio::request=debug,tandrio::prompt_cache=debug,sampler::request=debug tandrio`. See [diagnostics](docs/diagnostics.md) for timing definitions and log fields.
 
 Named providers, model lists, permission rules, MCP servers, and skills paths are all documented in [docs/configuration.md](docs/configuration.md).
 

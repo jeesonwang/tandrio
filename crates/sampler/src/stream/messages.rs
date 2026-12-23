@@ -186,14 +186,15 @@ impl MessagesAccumulator {
     pub(crate) fn apply_named(
         &mut self,
         ev: &super::ParsedSseEvent,
-    ) -> Result<(), crate::SamplingError> {
+    ) -> Result<Vec<Delta>, crate::SamplingError> {
         let data = crate::actor::parse_sse_data(&ev.raw_data)?;
         let event = if ev.event == "message" {
             data["type"].as_str().unwrap_or(&ev.event)
         } else {
             &ev.event
         };
-        self.apply(event, &data)
+        let deltas = self
+            .apply(event, &data)
             .map_err(crate::SamplingError::from_provider_state)?;
         if let Some(slot) = data["index"]
             .as_u64()
@@ -211,7 +212,7 @@ impl MessagesAccumulator {
                 args.push_str("{}");
             }
         }
-        Ok(())
+        Ok(deltas)
     }
 
     pub fn apply(

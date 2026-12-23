@@ -261,6 +261,28 @@ impl ErrorRedactor {
         true
     }
 
+    // A generated UUIDv7 always contains "7". Incidental matches with short
+    // header values must not collapse all request IDs to the same label.
+    // Retain full credential checks for arbitrary caller-provided IDs.
+    pub(crate) fn trace_id(&self, value: &str) -> String {
+        let generated = value.len() == 36
+            && uuid::Uuid::try_parse(value).is_ok_and(|id| id.get_version_num() == 7);
+        let sensitive = if generated {
+            self.needles
+                .iter()
+                .any(|n| n.len() >= 6 && value.contains(n))
+        } else {
+            value.len() > 256
+                || value.chars().any(char::is_control)
+                || self.contains_endpoint_value(value)
+        };
+        if sensitive {
+            "<redacted>".to_owned()
+        } else {
+            value.to_owned()
+        }
+    }
+
     /// Replace the complete identifier when it contains endpoint credentials.
     pub fn safe_identifier<'a>(&self, value: &'a str) -> &'a str {
         if self.text(value) == value {
@@ -508,6 +530,28 @@ fn encoded_starts_with(value: &str, secret: &str) -> bool {
 
 #[cfg(test)]
 mod child_cache_tests {
+    #[test]
+    fn trace_ids_preserve_uuid_correlation_without_exposing_credentials() {
+        let id = uuid::Uuid::now_v7().to_string();
+        let redactor = |key| {
+            super::ErrorRedactor::from_endpoint_parts(
+                key,
+                &[("X-Version".into(), "7".into())],
+                &[],
+                "https://test.invalid",
+                protocol::ApiBackend::Responses,
+                None,
+            )
+        };
+        assert_eq!(redactor(None).trace_id(&id), id);
+        assert_eq!(redactor(Some(&id)).trace_id(&id), "<redacted>");
+        assert_eq!(
+            redactor(Some("private")).trace_id("prefix-private"),
+            "<redacted>"
+        );
+        assert_eq!(redactor(None).trace_id("custom-7"), "<redacted>");
+    }
+
     #[test]
     fn pc_request_padded_auth_scheme_credentials_are_redacted() {
         for value in [" \tBearer only-token\t ", "\tbAsIc only-token "] {
