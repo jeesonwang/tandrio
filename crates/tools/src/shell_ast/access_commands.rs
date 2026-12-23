@@ -14,6 +14,7 @@ use super::access::{
     ShellPathExtent::{self, Entry, Tree},
     ShellTransferKind, Word,
 };
+use super::catastrophic::Effect;
 use super::dangerous::{classify_command, UNRESOLVED};
 
 #[derive(Clone, Copy)]
@@ -112,7 +113,9 @@ fn option_role(name: &str, flag: &str) -> Option<OptionRole> {
         ("mkdir", "-m" | "--mode") => IgnoreValue,
         ("touch", "-a" | "-m" | "-c" | "-h") => Flag,
         ("touch", "-d" | "-t" | "--date") => IgnoreValue,
-        ("touch", "-r" | "--reference") => ReadFile,
+        ("touch" | "truncate", "-r" | "--reference") => ReadFile,
+        ("truncate" | "shred", "-s" | "--size")
+        | ("shred", "-n" | "--iterations" | "--random-source") => IgnoreValue,
         ("tee", "-a" | "-i" | "--append" | "--ignore-interrupts") => Flag,
         ("sort", "-o" | "--output") => WriteFile,
         ("sort", "-r" | "-n" | "-u" | "-b" | "-f" | "-h") => Flag,
@@ -492,6 +495,17 @@ pub(super) fn leaf(
 ) {
     match name {
         "echo" | ":" | "true" | "false" | "pwd" => return,
+        "unlink" | "shred" | "truncate" if a.deny_only => {
+            let effect = if name == "unlink" {
+                Effect::Remove
+            } else {
+                Effect::Write
+            };
+            for w in parse(a, name, args, scope, false).positional {
+                a.add_effect(scope, &w, Edit, Entry, effect);
+            }
+            return;
+        }
         "ls" => {
             let mut flags = true;
             let mut explicit = false;
@@ -545,11 +559,52 @@ pub(super) fn leaf(
                 );
             }
             let mut rest = predicates.iter();
+            let mut descendants_only = false;
+            let mut names = Vec::new();
             while let Some(opt) = rest.next() {
                 match opt.text() {
-                    Some("-name" | "-iname" | "-type" | "-maxdepth" | "-mindepth")
-                        if rest.next().and_then(Word::text).is_some() => {}
+                    Some(flag @ ("-name" | "-iname" | "-type" | "-maxdepth" | "-mindepth")) => {
+                        let Some(value) = rest.next().and_then(Word::text) else {
+                            a.issue(UnsupportedOptions);
+                            break;
+                        };
+                        if a.deny_only {
+                            match flag {
+                                "-type" if value == "f" => descendants_only = true,
+                                "-mindepth" if value.parse::<usize>().is_ok_and(|n| n > 0) => {
+                                    descendants_only = true
+                                }
+                                "-name" | "-iname" if !value.contains(['\0', '[', '{', '\\']) => {
+                                    if let Ok(glob) = globset::GlobBuilder::new(value)
+                                        .case_insensitive(flag == "-iname")
+                                        .build()
+                                    {
+                                        names.push(glob.compile_matcher());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     Some("-print" | "-print0") => {}
+                    Some("-delete") => {
+                        a.issue(UnsupportedOptions);
+                        a.needs_expansion = true;
+                        if a.deny_only {
+                            for root in roots {
+                                let excluded = root
+                                    .text()
+                                    .and_then(|s| Path::new(s).file_name())
+                                    .is_some_and(|base| names.iter().any(|g| !g.is_match(base)));
+                                let effect = if descendants_only || excluded {
+                                    Effect::RemoveDescendants
+                                } else {
+                                    Effect::Remove
+                                };
+                                a.add_effect(scope, root, Edit, Tree, effect);
+                            }
+                        }
+                    }
                     _ => {
                         a.issue(UnsupportedOptions);
                         break;
@@ -731,7 +786,18 @@ pub(super) fn leaf(
                     mkdir_parents(a, scope, w, &mut changed);
                     continue;
                 }
-                if let Some(idx) = a.add(scope, w, Edit, if op.recursive { Tree } else { Entry }) {
+                let effect = match name {
+                    "rm" | "rmdir" => Effect::Remove,
+                    "tee" => Effect::Write,
+                    _ => Effect::Metadata,
+                };
+                if let Some(idx) = a.add_effect(
+                    scope,
+                    w,
+                    Edit,
+                    if op.recursive { Tree } else { Entry },
+                    effect,
+                ) {
                     changed.push(idx);
                 }
             }
@@ -796,7 +862,9 @@ fn mkdir_parents(a: &mut Analyzer, scope: &Scope, word: &Word, changes: &mut Vec
                 span: word.span.clone(),
             };
             let start = a.result.files.len();
-            let complete = a.add(scope, &prefix_word, Edit, Entry).is_some();
+            let complete = a
+                .add_effect(scope, &prefix_word, Edit, Entry, Effect::Metadata)
+                .is_some();
             for i in start..a.result.files.len() {
                 a.result.files[i].create_if_missing = true;
                 changes.push(i);
@@ -951,12 +1019,17 @@ fn transfer_in_cwd(
             }
         }
         if name == "mv" {
-            if let Some(idx) = a.add(scope, w, Edit, extent) {
+            if let Some(idx) = a.add_effect(scope, w, Edit, extent, Effect::Remove) {
                 changes.push(idx);
             }
         }
     }
-    if let Some(id) = a.add(scope, &target, Edit, Entry) {
+    let effect = if op.mode == Exact {
+        Effect::Write
+    } else {
+        Effect::Destination
+    };
+    if let Some(id) = a.add_effect(scope, &target, Edit, Entry, effect) {
         let dest = a.result.files[id].path.clone();
         if name == "ln" {
             if op.mode != Exact {

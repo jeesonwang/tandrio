@@ -873,3 +873,316 @@ fn auto_search_case_flags_leave_hidden_files_excluded() {
         );
     }
 }
+
+fn protected_analysis(cmd: &str, cwd: &Path, home: Option<&Path>, auto: bool) -> ShellAnalysis {
+    let exports = home.map(|p| ("HOME".into(), p.display().to_string()));
+    let context = ShellAnalysisContext {
+        cwd,
+        exports: exports.as_slice(),
+        shell: &BackendShell::Unknown,
+        environment: &ShellEnvironmentEvidence::for_analysis_test(
+            ReadonlyEnvPolicy::Untrusted,
+            None,
+        ),
+    };
+    if auto {
+        ShellAnalysis::for_auto(cmd, &context)
+    } else {
+        analyze_shell_command(cmd, &context)
+    }
+}
+
+#[test]
+fn catastrophic_targets_are_refused_with_or_without_remote_home() {
+    for cmd in [
+        "rm -rf ~",
+        "rm -rf ~/.ssh",
+        "rm -rf ~/.config",
+        "rmdir ~/Documents",
+        "rm -rf ~/*",
+        "rm -rf /*",
+        "rm -rf /",
+        "rm -rf /Users",
+        "rm -rf /home",
+        "rm -rf /var",
+        "rm -rf /etc",
+        "rm -f /etc/hosts",
+        "rm -rf /usr/bin",
+        "rm -rf /System/Library",
+        "rm -rf /var/lib/data",
+        "rm -rf ~/.s[s]h",
+        "rm ~/.s*/key",
+        "rm -rf ~/.??h",
+        "export TARGET=~/.ssh; rm -rf \"$TARGET\"",
+        "rm -rf /e?c/hosts",
+        "rm -rf ~/.gnupg/*",
+        "rm -f ~/.aws/credentials",
+        "rm -f ~/.kube/config",
+        "rm -rf ~/.docker/config.json",
+        "rm -rf \"$HOME\"",
+        "rm -rf \"${HOME}/.ssh/id_rsa\"",
+        "rm -rf $HOME/Documents/..",
+        "x=$HOME; y=.ssh; rm -rf -- \"$x/$y\"",
+        "x=~/.ssh; rm -rf \"$x/key\"",
+        "cd ~ && rm -rf .ssh",
+        "sh -c 'rm -rf ~/.ssh'",
+        "env command_placeholder=1 /bin/rm -rf ~",
+        "echo ok; command rm -rf ~/.ssh",
+        "echo test > ~/.ssh/id_ed25519",
+        "tee -a ~/.aws/key",
+        "mv ~/.gnupg backup",
+        "cp input ~/.ssh/config",
+        "dd if=input of=/dev/disk0",
+        "echo data >> /dev/sda",
+        "tee /dev/nvme0n1",
+        "rm /dev/null",
+        "sed -i 's/a/b/' ~/.kube/config",
+        "sudo -n rm -rf ~",
+        "bash -lc 'rm -rf ~'",
+        "unlink ~/.ssh/key",
+        "truncate -s 0 ~/.ssh/key",
+        "shred ~/.gnupg/key",
+        "find ~/.ssh -delete",
+    ] {
+        for home in [None, Some(Path::new("/home/alice"))] {
+            for auto in [false, true] {
+                let a = protected_analysis(cmd, Path::new("/repo"), home, auto);
+                let r = ShellPathResolution::default().catastrophic_refusal(&a);
+                assert!(r.is_some(), "{cmd}, {home:?}, auto={auto}: {a:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn catastrophic_check_preserves_ordinary_operands_and_dynamic_review() {
+    for cmd in [
+        "echo \"rm -rf ~\"",
+        "printf '%s' 'rm -rf ~/.ssh'",
+        "cat ~/.ssh/key",
+        "cat <<'EOF'\nrm -rf ~\nEOF",
+        "rm -rf '~'",
+        "rm -rf '$HOME/.ssh'",
+        "rm -rf ./target",
+        "rm -f ~/Documents/note.txt",
+        "rm ~/Documents/*",
+        "rm ~/.config/app/cache",
+        "rm -rf /home/alice/project",
+        "rm -rf /Users/bob/repo",
+        "rm -rf /var/tmp/work",
+        "rm -rf ~/.ssh-backup",
+        "rm -rf /usr-local",
+        "rm -rf \"$HOME/*\"",
+        "touch ~/.kube/config",
+        "mkdir -p ~/.ssh",
+        "dd if=/dev/sda of=copy",
+        "cat file > /dev/null",
+        "echo ok >&2",
+        "tee /dev/stdout",
+        "echo err > /dev/stderr",
+        "cp note ~/Documents/",
+        "cp ~/.ssh/key copy",
+        "find ~/.ssh -name -delete",
+        "rm -f \"$UNKNOWN\"",
+    ] {
+        for auto in [false, true] {
+            let a = protected_analysis(
+                cmd,
+                Path::new("/repo"),
+                Some(Path::new("/home/alice")),
+                auto,
+            );
+            assert_eq!(
+                ShellPathResolution::default().catastrophic_refusal(&a),
+                None,
+                "{cmd}"
+            );
+        }
+    }
+    let a = analyze("rm -rf ~/Documents/note.txt", Path::new("/repo"));
+    assert!(a.issues.contains(&ShellAnalysisIssue::DynamicPath));
+    assert!(a.files.is_empty());
+    let a = analyze("rm -rf ~/.ssh", Path::new("/repo"));
+    assert_eq!(ShellPathResolution::default().catastrophic_refusal(&a).unwrap(),
+        "Refused: this command targets a protected path (~/.ssh). Tandrio never runs it; run it yourself in a terminal if intended.");
+}
+
+#[cfg(unix)]
+#[test]
+fn catastrophic_aliases_depend_on_execution_authority_and_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".ssh")).unwrap();
+    std::fs::write(root.join(".ssh/key"), "fixture").unwrap();
+    std::os::unix::fs::symlink(".ssh/key", root.join("alias")).unwrap();
+    std::os::unix::fs::symlink(".ssh", root.join("folder")).unwrap();
+    let ctx = ToolContext::new(root.clone(), CancellationToken::new());
+    for (cmd, deny) in [
+        ("echo > alias", true),
+        ("rm alias", false),
+        ("rm folder/key", true),
+        ("rm -rf .ssh", true),
+        ("cp note .", false),
+    ] {
+        let a = protected_analysis(cmd, &root, Some(&root), false);
+        let r = ctx.resolve_shell_accesses(&a, &session(&[]), None, true);
+        assert_eq!(r.catastrophic_refusal(&a).is_some(), deny, "{cmd}");
+        let remote = ctx.resolve_shell_accesses(&a, &session(&[]), None, false);
+        assert_eq!(
+            remote.catastrophic_refusal(&a).is_some(),
+            cmd == "rm -rf .ssh",
+            "{cmd}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn native_refusal(cwd: &Path, cmd: &str, auto: bool) -> Option<String> {
+    let backend = NativeCommandBackend::new();
+    let state = ShellState::new(cwd.to_owned()).snapshot();
+    let context = ShellAnalysisContext {
+        cwd,
+        exports: &[],
+        shell: &backend.shell_capability(),
+        environment: &ShellEnvironmentEvidence::capture(&backend, &state, false),
+    };
+    let analysis = if auto {
+        ShellAnalysis::for_auto(cmd, &context)
+    } else {
+        analyze_shell_command(cmd, &context)
+    };
+    let resolution = ToolContext::new(cwd.into(), CancellationToken::new()).resolve_shell_accesses(
+        &analysis,
+        &session(&[]),
+        None,
+        true,
+    );
+    assert!(
+        !resolution.resolved.is_empty(),
+        "missing native operand for {cmd}"
+    );
+    assert_eq!(resolution.resolved.len(), analysis.files.len(), "{cmd}");
+    resolution.catastrophic_refusal(&analysis)
+}
+
+#[cfg(unix)]
+#[test]
+fn catastrophic_native_stream_aliases_preserve_output_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink("/dev/null", cwd.join("discard")).unwrap();
+    for (cmd, deny) in [
+        ("echo ok > discard", false),
+        ("echo ok > /dev/stdout", false),
+        ("echo err >> /dev/stderr", false),
+        ("tee /dev/stdout", false),
+        ("cat file > /dev/null", false),
+        ("rm /dev/stdout", true),
+        ("rm /dev/stderr", true),
+        ("echo data > /dev/disk0", true),
+    ] {
+        for auto in [false, true] {
+            assert_eq!(native_refusal(&cwd, cmd, auto).is_some(), deny, "{cmd}");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn catastrophic_native_data_volume_preserves_user_path_policy() {
+    let cwd = std::env::current_dir().unwrap();
+    let home = std::env::var_os("HOME").unwrap();
+    let home = Path::new(&home);
+    let data = Path::new("/System/Volumes/Data");
+    for auto in [false, true] {
+        for (cmd, deny) in [
+            (
+                "rm /System/Volumes/Data/Users/alice/project/target/old",
+                false,
+            ),
+            (
+                "rm /System/Volumes/Data/home/alice/Documents/old.tmp",
+                false,
+            ),
+            ("rm /home/alice/Documents/old.tmp", false),
+            ("rm -rf /System/Volumes/Data/Users", true),
+            ("rm -rf /System/Volumes/Data", true),
+            ("rm /System/Library/example", true),
+            ("rm /System/Volumes/Data/Library/example", true),
+        ] {
+            assert_eq!(native_refusal(&cwd, cmd, auto).is_some(), deny, "{cmd}");
+        }
+        if home.starts_with("/Users") {
+            let alias = data.join(home.strip_prefix("/").unwrap());
+            for root in [home, &alias] {
+                for (tail, deny) in [
+                    ("Documents/old.tmp", false),
+                    (".ssh/key", true),
+                    (".config", true),
+                ] {
+                    let cmd = format!("rm -rf '{}'", root.join(tail).display());
+                    assert_eq!(native_refusal(&cwd, &cmd, auto).is_some(), deny, "{cmd}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn catastrophic_find_distinguishes_root_from_filtered_contents() {
+    for (cmd, deny) in [
+        ("find ~/Documents -type f -name '*.tmp' -delete", false),
+        (
+            "find ~/.config -mindepth 1 -type f -name '*.bak' -delete",
+            false,
+        ),
+        ("find ~/Documents -mindepth 1 -delete", false),
+        ("find ~/.config -name '*.bak' -delete", false),
+        ("find ~/Documents -type d -delete", true),
+        ("find ~/Documents -mindepth 0 -delete", true),
+        ("find ~/.config -name .config -delete", true),
+        ("find ~/.ssh -type f -delete", true),
+        ("find /etc -mindepth 1 -delete", true),
+    ] {
+        for auto in [false, true] {
+            let a = protected_analysis(cmd, Path::new("/repo"), None, auto);
+            assert_eq!(
+                ShellPathResolution::default()
+                    .catastrophic_refusal(&a)
+                    .is_some(),
+                deny,
+                "{cmd}"
+            );
+            assert!(
+                a.issues.contains(&ShellAnalysisIssue::UnsupportedOptions),
+                "{cmd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn catastrophic_glob_in_assignment_depends_on_expansion_site() {
+    for (cmd, deny) in [
+        (r#"pattern=~/Docu*; rm -f -- "$pattern""#, false),
+        (r#"pattern=~/*; rm -f -- "$pattern""#, false),
+        (
+            r#"pattern=~/Docu*; other=$pattern; rm -f -- "$other""#,
+            false,
+        ),
+        (r#"pattern=~/Docu*; rm -rf -- $pattern"#, true),
+        (r#"pattern=~/Docu*; other=$pattern; rm -rf -- $other"#, true),
+        (r#"pattern=~/Documents; rm -rf -- "$pattern""#, true),
+    ] {
+        for auto in [false, true] {
+            let a = protected_analysis(cmd, Path::new("/repo"), None, auto);
+            assert_eq!(
+                ShellPathResolution::default()
+                    .catastrophic_refusal(&a)
+                    .is_some(),
+                deny,
+                "{cmd}"
+            );
+        }
+    }
+}

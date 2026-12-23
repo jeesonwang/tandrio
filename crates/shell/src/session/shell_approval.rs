@@ -246,6 +246,11 @@ pub(super) async fn prepare_shell_approval(
     {
         return Err(ShellApprovalFailure::Stale);
     }
+    // Both preflight and the locked recheck pass here, before any grant,
+    // bypass, classifier or human confirmation can authorize dispatch.
+    if let Some(reason) = resolution.catastrophic_refusal(&analysis) {
+        return Err(ShellApprovalFailure::Denied(reason));
+    }
     if let Some(PolicyVerdict::Deny(reason)) = &evaluated.evaluation.verdict {
         return Err(ShellApprovalFailure::Denied(format!(
             "permission denied: {reason}"

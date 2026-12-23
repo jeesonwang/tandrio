@@ -9,6 +9,7 @@ use std::rc::Rc;
 use sha2::{Digest, Sha256};
 use tree_sitter::Node;
 
+use super::catastrophic::{self, Effect, ProtectedPaths};
 use super::{
     access_commands, classify_parsed, node_text, parse_shell_tree, unquote_argument,
     GitConfigProbe, ShellCommandSafety,
@@ -264,6 +265,7 @@ pub enum ShellPathExtent {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellFileAccess {
+    pub(crate) effect: Effect,
     /// Conditional mkdir -p creation. Local metadata must establish whether this edit occurs.
     pub create_if_missing: bool,
     pub kind: ShellAccessKind,
@@ -296,6 +298,8 @@ pub struct ShellDeferredWrite {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellAnalysis {
+    pub(crate) protected_paths: ProtectedPaths,
+    pub(crate) expanded_denial: Option<String>,
     /// Budget already charged for accesses, deferred operations and control-flow candidates.
     pub candidate_count: usize,
     pub files: Vec<ShellFileAccess>,
@@ -343,7 +347,10 @@ pub(super) struct Scope {
     exported: Rc<BTreeSet<String>>,
 }
 
+#[derive(Clone)]
 pub(super) struct Analyzer {
+    pub(super) deny_only: bool,
+    pub(super) needs_expansion: bool,
     initial_cwd: PathBuf,
     auto: bool,
     model_gap: Option<ShellAnalysisIssue>,
@@ -390,6 +397,17 @@ impl Analyzer {
         kind: ShellAccessKind,
         extent: ShellPathExtent,
     ) -> Option<usize> {
+        self.add_effect(scope, w, kind, extent, Effect::Write)
+    }
+
+    pub(super) fn add_effect(
+        &mut self,
+        scope: &Scope,
+        w: &Word,
+        kind: ShellAccessKind,
+        extent: ShellPathExtent,
+        effect: Effect,
+    ) -> Option<usize> {
         let Some(v) = w.text().filter(|s| !s.is_empty()) else {
             self.issue(ShellAnalysisIssue::DynamicPath);
             return None;
@@ -401,6 +419,7 @@ impl Analyzer {
                 if candidate != scope.cwd.join(v) && self.reserve() {
                     self.result.mutation_prefixes.push(self.mutations.len());
                     self.result.files.push(ShellFileAccess {
+                        effect,
                         create_if_missing: false,
                         kind,
                         extent,
@@ -425,6 +444,7 @@ impl Analyzer {
         let idx = self.result.files.len();
         self.result.mutation_prefixes.push(self.mutations.len());
         self.result.files.push(ShellFileAccess {
+            effect,
             create_if_missing: false,
             kind,
             extent,
@@ -688,15 +708,30 @@ impl Analyzer {
                     }
                 }
             }
+            "declaration_command"
+                if self.deny_only && n.child(0).is_some_and(|c| c.kind() == "export") =>
+            {
+                let mut cursor = n.walk();
+                for child in n.named_children(&mut cursor) {
+                    if child.kind() == "variable_assignment" {
+                        self.walk(child, src, scope, depth + 1, outer, false);
+                        if let Some(key) = child.child_by_field_name("name") {
+                            Rc::make_mut(&mut scope.exported).insert(node_text(key, src).into());
+                        }
+                    }
+                }
+            }
             "variable_assignment" => {
                 self.substitutions(n, src, scope, depth, outer);
                 let key = n
                     .child_by_field_name("name")
                     .map(|c| node_text(c, src))
                     .unwrap_or("");
+                // Assignment values undergo tilde and parameter expansion, but
+                // pathname expansion only happens at an unquoted use site.
                 let val = n
                     .child_by_field_name("value")
-                    .and_then(|c| literal(c, src, &scope.vars, false, 0));
+                    .and_then(|c| literal(c, src, &scope.vars, self.deny_only, 0, self.deny_only));
                 if !ordinary_key(key)
                     || !node_text(n, src)
                         .strip_prefix(key)
@@ -809,7 +844,7 @@ impl Analyzer {
             self.issue(ShellAnalysisIssue::AnalysisLimit);
             None
         } else {
-            literal(n, src, &scope.vars, false, 0)
+            literal(n, src, &scope.vars, false, 0, self.deny_only)
         };
         self.decoded_bytes += value.as_ref().map_or(0, String::len);
         if value.is_none() {
@@ -854,6 +889,20 @@ impl Analyzer {
             self.issue(ShellAnalysisIssue::UnknownCommand);
             return;
         }
+        // Extra destructive-command models only feed the mandatory deny.
+        // Preserve the normal approval requirements of unfamiliar commands.
+        if matches!(
+            name,
+            "sudo" | "xargs" | "exec" | "truncate" | "unlink" | "shred"
+        ) {
+            self.needs_expansion = true;
+            if self.deny_only && matches!(name, "sudo" | "xargs" | "exec") {
+                if let Some(inner) = catastrophic::wrapped_args(name, args) {
+                    self.argv(inner, &mut scope.clone(), depth + 1, span, false);
+                }
+                return;
+            }
+        }
         match name {
             "cd" | "pushd" | "popd" => {
                 let args = args.strip_prefix_option("--");
@@ -884,7 +933,10 @@ impl Analyzer {
                 }
             }
             "sh" | "bash" | "/bin/sh" | "/bin/bash" => {
-                if args.first().and_then(Word::text) == Some("-c") {
+                let flag = args.first().and_then(Word::text);
+                let login = matches!(flag, Some("-lc" | "-cl"));
+                self.needs_expansion |= login;
+                if flag == Some("-c") || (login && self.deny_only) {
                     if let Some(body) = args.get(1).and_then(Word::text) {
                         if let Some(tree) = parse_shell_tree(body) {
                             if tree.root_node().has_error() {
@@ -1041,6 +1093,7 @@ fn literal(
     vars: &BTreeMap<String, String>,
     quoted: bool,
     level: usize,
+    deny_only: bool,
 ) -> Option<String> {
     if level > MAX_DEPTH {
         return None;
@@ -1048,6 +1101,12 @@ fn literal(
     let t = node_text(n, src);
     match n.kind() {
         "raw_string" => Some(unquote_argument(n, src)),
+        "word" if deny_only && n.named_child_count() == 0 => catastrophic::expand_word(
+            t,
+            vars.get("HOME"),
+            level == 0 || n.prev_sibling().is_none(),
+            !quoted,
+        ),
         "word" | "number"
             if n.named_child_count() == 0
                 && !t.starts_with('~')
@@ -1057,7 +1116,7 @@ fn literal(
         }
         "string_content" => Some(super::unquote_double_quoted(t)),
         "string" | "concatenation" => {
-            if n.kind() == "concatenation" {
+            if !deny_only && n.kind() == "concatenation" {
                 let mut raw = String::new();
                 super::collect_unquoted_pattern_text(n, src, &mut raw);
                 if super::safety_rules::has_shell_pattern_expansion(&raw) {
@@ -1070,7 +1129,14 @@ fn literal(
                 if n.kind() == "string" && child.kind() == "\"" {
                     continue;
                 }
-                let part = literal(child, src, vars, quoted || n.kind() == "string", level + 1)?;
+                let part = literal(
+                    child,
+                    src,
+                    vars,
+                    quoted || n.kind() == "string",
+                    level + 1,
+                    deny_only,
+                )?;
                 if out.len() + part.len() > MAX_BYTES {
                     return None;
                 }
@@ -1084,6 +1150,13 @@ fn literal(
                 .and_then(|s| s.strip_suffix('}'))
                 .or_else(|| t.strip_prefix('$'))?;
             let v = vars.get(k)?;
+            if deny_only
+                && !quoted
+                && !v.contains(char::is_whitespace)
+                && v.contains(['*', '?', '['])
+            {
+                return catastrophic::expand_word(v, None, false, true);
+            }
             (quoted
                 || !v.is_empty()
                     && !v.contains(char::is_whitespace)
@@ -1109,11 +1182,15 @@ impl ShellAnalysis {
 
 fn analyze(command: &str, context: &ShellAnalysisContext<'_>, auto: bool) -> ShellAnalysis {
     let mut a = Analyzer {
+        deny_only: false,
+        needs_expansion: false,
         initial_cwd: context.cwd.to_owned(),
         auto,
         model_gap: None,
         reviewable_leaf: None,
         result: ShellAnalysis {
+            protected_paths: ProtectedPaths::new(context),
+            expanded_denial: None,
             candidate_count: 0,
             files: vec![],
             possible_edits: BTreeSet::new(),
@@ -1176,7 +1253,22 @@ fn analyze(command: &str, context: &ShellAnalysisContext<'_>, auto: bool) -> She
         vars: Rc::new(vars),
         stack: vec![],
     };
+    // Replay unresolved words and extra command models against the same AST. This projection
+    // can refuse a command, never discharge DynamicPath or grant approval. Its
+    // symbolic paths must never reach filesystem probes or the ordinary policy.
+    let mut initial = a.clone();
+    let mut initial_scope = scope.clone();
     a.walk(root, command, &mut scope, 0, None, false);
+    if a.needs_expansion || a.result.issues.contains(&ShellAnalysisIssue::DynamicPath) {
+        initial.deny_only = true;
+        let home = a.result.protected_paths.expansion_home();
+        Rc::make_mut(&mut initial_scope.vars)
+            .entry("HOME".into())
+            .or_insert(home);
+        Rc::make_mut(&mut initial_scope.exported).insert("HOME".into());
+        initial.walk(root, command, &mut initial_scope, 0, None, false);
+        a.result.expanded_denial = initial.result.static_refusal();
+    }
     if !a.result.issues.contains(&ShellAnalysisIssue::AnalysisLimit) {
         a.result.safety = classify_parsed(root, command, GitConfigProbe::Skip, true);
     }

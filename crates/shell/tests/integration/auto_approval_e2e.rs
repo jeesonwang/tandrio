@@ -1299,6 +1299,112 @@ async fn auto_unavailable_shell_confirmation_denies_and_skips_later_calls() {
 }
 
 #[tokio::test]
+async fn catastrophic_shell_refuses_before_prompts_grants_classifier_and_backend() {
+    for (mode, cmd, grant, allow) in [
+        (PermissionMode::Default, "rm -rf ~", false, false),
+        (PermissionMode::Default, "rm -rf ~/.config", true, false),
+        (PermissionMode::Auto, "rm -rf ~/.ssh", true, true),
+        (
+            PermissionMode::Auto,
+            "dd if=file of=/dev/disk0",
+            false,
+            true,
+        ),
+        (PermissionMode::Bypass, "rm -rf /", true, true),
+        (PermissionMode::AcceptEdits, "rm -rf ~", false, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let commands = Arc::new(RecordingCommandBackend::default());
+        let perm = RecordingPermission::new([PermissionDecision::AllowSession])
+            .with_once_decisions([true]);
+        let aux = MockAuxClient::new();
+        let policy = if allow {
+            bash_allow_policy(None)
+        } else {
+            SessionPolicy::default()
+        };
+        let handle = remote_shell_session(
+            tmp.path(),
+            mode,
+            policy,
+            perm.clone(),
+            aux.clone(),
+            commands.clone(),
+            vec![bash_call("blocked", cmd), completed_text("handled denial")],
+        )
+        .await;
+        if grant {
+            let key = PermissionGrant::Command {
+                command: cmd.into(),
+            };
+            perm.grant(key.clone());
+            assert!(perm.is_granted(&key));
+        }
+        let mut events = handle.subscribe().unwrap();
+        let _ = prompt(&handle, "deny", cmd).await;
+        assert_eq!(
+            tool_outcome(&mut events, "blocked").await,
+            InvocationOutcome::Denied,
+            "{mode:?} {cmd}"
+        );
+        assert!(commands.commands().is_empty(), "{cmd}");
+        assert!(perm.once_requests().is_empty(), "{cmd}");
+        assert!(perm.previews().is_empty(), "{cmd}");
+        assert!(
+            aux.calls_for(AuxModelRole::ApprovalClassify).is_empty(),
+            "{cmd}"
+        );
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn catastrophic_shell_rechecks_changed_target_after_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = Arc::new(RecordingCommandBackend::default());
+    let perm = RecordingPermission::new([]).with_once_decisions([true]);
+    let aux = MockAuxClient::new();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    perm.set_once_gate(started.clone(), release.clone());
+    let handle = remote_shell_session(
+        tmp.path(),
+        PermissionMode::Auto,
+        bash_allow_policy(None),
+        perm.clone(),
+        aux.clone(),
+        commands.clone(),
+        vec![
+            bash_call("changed", "rm -rf \"$TARGET\""),
+            completed_text("handled denial"),
+        ],
+    )
+    .await;
+    let state = handle.tool_bridge().unwrap().shell_state();
+    state.lock().unwrap().exports = "export TARGET='scratch'\n".into();
+    let mut events = handle.subscribe().unwrap();
+    let outcome = submit_prompt(&handle, "changed", "remove scratch");
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    state.lock().unwrap().exports = "export TARGET='/etc'\n".into();
+    release.notify_one();
+    let _ = timeout(Duration::from_secs(5), outcome)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tool_outcome(&mut events, "changed").await,
+        InvocationOutcome::Denied
+    );
+    assert!(commands.commands().is_empty());
+    assert_eq!(perm.once_requests().len(), 1);
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn auto_remote_shell_known_path_deny_wins_over_static_allow_and_missing_proof() {
     for (cmd, tool) in [
         ("cat .env", RuleTool::Read),

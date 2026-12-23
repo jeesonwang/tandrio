@@ -2,6 +2,7 @@
 //! separately, at the actual file and command authority boundary.
 use super::*;
 use crate::shell_ast::access::CANDIDATE_LIMIT;
+use crate::shell_ast::catastrophic::Effect;
 use crate::{
     DirectoryEntryKind, NativeFileBackend, PathIdentity, ShellAccessKind, ShellAnalysis,
     ShellAnalysisIssue, ShellDestinationMode, ShellFileAccess, ShellPathExtent, ToolContext,
@@ -195,6 +196,7 @@ fn materialize(
                 }
                 result.destination_accesses.push(op.destination_access);
                 result.additional.push(ShellFileAccess {
+                    effect: Effect::Write,
                     path,
                     kind: ShellAccessKind::Edit,
                     extent: src.extent,
@@ -209,6 +211,32 @@ fn materialize(
 }
 
 impl ShellPathResolution {
+    /// A mandatory refusal, independent of configurable policy and approval mode.
+    /// The resolver supplies aliases and materialized transfer targets only when
+    /// supported by the actual command/file backend pair.
+    pub fn catastrophic_refusal(&self, analysis: &ShellAnalysis) -> Option<String> {
+        analysis
+            .expanded_denial
+            .clone()
+            .or_else(|| analysis.static_refusal())
+            .or_else(|| {
+                self.resolved.iter().find_map(|record| {
+                    let access = &record.access;
+                    let check = |path: &PathBuf| analysis.protected_paths.refusal(access, path);
+                    if access.effect == Effect::Remove {
+                        // Unlinking a leaf symlink does not overwrite its referent.
+                        if let Some(entry) = &record.link_entry {
+                            return check(entry);
+                        }
+                    }
+                    std::iter::once(&access.path)
+                        .chain(&record.known_paths)
+                        .chain(record.evidence().into_iter().flat_map(|e| &e.policy_paths))
+                        .find_map(check)
+                })
+            })
+    }
+
     /// Run only on the native file/command pair after resolving the declared
     /// targets. The resulting scope participates in the locked recheck.
     pub fn inspect_queries(

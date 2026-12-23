@@ -1,5 +1,6 @@
 pub(crate) mod access;
 mod access_commands;
+pub(crate) mod catastrophic;
 mod dangerous;
 mod git_config;
 pub(crate) use git_config::inspection_paths;

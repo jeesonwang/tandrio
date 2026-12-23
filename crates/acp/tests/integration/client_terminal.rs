@@ -1566,14 +1566,13 @@ async fn private_script_stays_outside_the_workspace() {
     assert!(!job_dir.exists(), "release left the private directory");
 }
 
-#[tokio::test]
-async fn terminal_capability_without_shared_filesystem_is_remote() {
+async fn remote_terminal_session(command: &'static str) -> (AcpTestRig, String) {
     let home = tempfile::tempdir().expect("home");
     let root = home.path().to_path_buf();
-    let factory = acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: root.clone() })
-        .with_sampler_factory(|| {
+    let factory = acp::ShellSessionFactory::new(acp::SessionStorageLayout { root })
+        .with_sampler_factory(move || {
             let (handle, _probe) =
-                sampler::scripted_handle(vec![scripted_bash("printf hi"), scripted_done()]);
+                sampler::scripted_handle(vec![scripted_bash(command), scripted_done()]);
             handle
         });
     let mut rig = AcpTestRig::start_with_namespace(
@@ -1588,6 +1587,68 @@ async fn terminal_capability_without_shared_filesystem_is_remote() {
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
     let session = rig.open_session().await;
+    (rig, session)
+}
+
+#[tokio::test]
+async fn catastrophic_remote_terminal_refuses_before_permission_or_create() {
+    let (mut rig, session) = remote_terminal_session("rm -rf ~/.ssh").await;
+    let done = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "run"}]}),
+        )
+        .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let updates = session_updates(&rig);
+    assert!(
+        updates.iter().any(|update| {
+            update["sessionUpdate"] == "tool_call_update"
+                && update["status"] == "failed"
+                && update
+                    .to_string()
+                    .contains("Refused: this command targets a protected path (~/.ssh)")
+        }),
+        "{updates:?}"
+    );
+    assert!(
+        !rig.trace().frames.iter().any(|frame| matches!(
+            frame["method"].as_str(),
+            Some("session/request_permission" | "terminal/create")
+        )),
+        "{}",
+        trace_text(&rig)
+    );
+}
+
+#[tokio::test]
+async fn catastrophic_remote_terminal_filtered_cleanup_uses_normal_permission() {
+    const COMMAND: &str = "find ~/Documents -type f -name '*.tmp' -delete";
+    let (mut rig, session) = remote_terminal_session(COMMAND).await;
+    rig.begin_call(
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": "run"}]}),
+    )
+    .await;
+    // The synthetic client acknowledges approval and captures the RPC only.
+    // No host shell is invoked.
+    let create = wait_for_terminal_create(&mut rig, &session).await;
+    assert_eq!(create["params"]["args"], json!(["-c", COMMAND]));
+    let frames = &rig.trace().frames;
+    let permission = frames
+        .iter()
+        .position(|f| f["method"] == "session/request_permission")
+        .unwrap();
+    let launch = frames
+        .iter()
+        .position(|f| f["method"] == "terminal/create")
+        .unwrap();
+    assert!(permission < launch);
+}
+
+#[tokio::test]
+async fn terminal_capability_without_shared_filesystem_is_remote() {
+    let (mut rig, session) = remote_terminal_session("printf hi").await;
     rig.begin_call(
         "session/prompt",
         json!({"sessionId": session, "prompt": [{"type": "text", "text": "run"}]}),
