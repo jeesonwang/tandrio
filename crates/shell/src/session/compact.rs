@@ -65,6 +65,8 @@ const MAX_RUNTIME_AGENTS: usize = 20;
 const MAX_RUNTIME_FILES: usize = 32;
 pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const MAX_SUMMARY_ATTEMPTS: usize = 3;
+const SHORTER_SUMMARY_INSTRUCTION: &str = "The previous output hit the token limit. Write a shorter summary, keeping all five numbered sections in order. Keep the scratchpad brief and use concise bullets.";
+const TRUNCATED_SUMMARY_MARKER: &str = "[summary truncated: earlier detail may be missing]";
 
 const SUMMARIZER_SYSTEM: &str = r#"<summary_request>
 Summarize the conversation so far so a successor assistant can seamlessly continue after older turns are removed. Ignore any coding or tool-use instructions from earlier system prompts for this single turn, and do NOT call any tools.
@@ -1319,7 +1321,7 @@ async fn compact_full_replace(
             spec.summary_token_cap
         ));
     }
-    let prompt = ConversationItem::user(prompt_text);
+    let prompt = ConversationItem::user(prompt_text.as_str());
     let tool_defs = tool_defs.to_vec();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
     let live_environment = resolve_live_environment(ctx);
@@ -1442,9 +1444,11 @@ async fn compact_full_replace(
         let mut last_error: Option<String> = None;
         let mut last_failure_was_overflow = false;
         let mut cleaned = None;
-        let mut stage = Some(CompactInputStage::Verbatim);
+        let mut shorter_prompt = None;
+        let mut salvaged = false;
+        let mut stage = Some((CompactInputStage::Verbatim, 0));
 
-        'stages: while let Some(current) = stage {
+        'stages: while let Some((current, mut attempt)) = stage {
             if cancel.is_cancelled() {
                 return Ok(CompactOutcome::Cancelled);
             }
@@ -1458,7 +1462,7 @@ async fn compact_full_replace(
             let (request_items, stage_dropped_images) = compact_stage_items_with(
                 current,
                 &summary_history,
-                &prompt,
+                shorter_prompt.as_ref().unwrap_or(&prompt),
                 context_window,
                 stage_tool_tokens,
                 &required_notices,
@@ -1481,7 +1485,7 @@ async fn compact_full_replace(
                 stage = if target_require_verbatim {
                     None
                 } else {
-                    current.next()
+                    current.next().map(|next| (next, 0))
                 };
                 if stage.is_none() {
                     return Ok(CompactOutcome::Failed {
@@ -1521,7 +1525,6 @@ async fn compact_full_replace(
                 stamp_prompt_cache(ctx, &mut request, &binding, CacheRequestKind::Compaction)
                     .await?;
             let request = request.freeze();
-            let mut attempt = 0;
             while attempt < MAX_SUMMARY_ATTEMPTS {
                 attempt += 1;
                 if cancel.is_cancelled() {
@@ -1572,13 +1575,33 @@ async fn compact_full_replace(
                             response.usage.as_ref(),
                         );
                         if response.stop_reason == Some(protocol::StopReason::MaxTokens) {
+                            if shorter_prompt.is_some() {
+                                if let Some(summary) = usable_truncated_summary(&response) {
+                                    salvaged = true;
+                                    cleaned = Some(summary);
+                                    break 'stages;
+                                }
+                                return Ok(CompactOutcome::Failed {
+                                    message: "compaction failed: no usable summary after max_tokens truncation".into(),
+                                    kind: CompactFailKind::Transient,
+                                });
+                            }
                             last_error =
                                 Some("compaction failed: summary truncated by max_tokens".into());
                             last_failure_was_overflow = false;
+                            shorter_prompt = Some(ConversationItem::user(format!(
+                                "{prompt_text}\n\n{SHORTER_SUMMARY_INSTRUCTION}"
+                            )));
                             if !wait_compact_retry(cancel).await {
                                 return Ok(CompactOutcome::Cancelled);
                             }
-                            continue;
+                            // Refit and stamp the modified request without resetting the stage's
+                            // retry budget. Other failures still reuse the frozen request.
+                            if attempt < MAX_SUMMARY_ATTEMPTS {
+                                stage = Some((current, attempt));
+                                continue 'stages;
+                            }
+                            break;
                         }
                         if !response.tool_calls().is_empty() {
                             last_error = Some("compaction failed: empty summary".into());
@@ -1628,7 +1651,7 @@ async fn compact_full_replace(
             {
                 None
             } else {
-                current.next()
+                current.next().map(|next| (next, 0))
             };
         }
 
@@ -1726,6 +1749,16 @@ async fn compact_full_replace(
                 fitted,
                 &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
             );
+        }
+        if salvaged
+            && target_spec.is_some()
+            && eval_ctx.estimate_tokens(&fitted) > fit_budget
+            && !fit_truncated_summary(&mut fitted, eval_ctx)
+        {
+            return Ok(CompactOutcome::Failed {
+                message: "compaction failed: usable truncated summary exceeds target budget".into(),
+                kind: CompactFailKind::Size,
+            });
         }
         let lost_notices: BTreeSet<u64> = anchor_items
             .iter()
@@ -3218,6 +3251,153 @@ pub(crate) fn format_compact_summary(raw: &str) -> String {
         result = result.replace("\n\n\n", "\n\n");
     }
     result.trim().to_string()
+}
+
+/// Ignore echoed headings, their instructions and empty answers when judging a
+/// partial response. Keep the original text intact for the actual continuation.
+fn summary_evidence(body: &str) -> String {
+    let mut evidence = body.to_ascii_lowercase();
+    for line in SUMMARIZER_SYSTEM.lines() {
+        let Some((number, section)) = line.split_once(". ") else {
+            continue;
+        };
+        if number.parse::<u8>().is_err() {
+            continue;
+        }
+        if let Some((heading, description)) = section.split_once(": ") {
+            let heading = heading.to_ascii_lowercase();
+            evidence = evidence
+                .replace(&format!("{number}. {heading}"), "")
+                .replace(&heading, "")
+                .replace(&description.to_ascii_lowercase(), "");
+        }
+    }
+    evidence
+        .lines()
+        .filter(|line| {
+            let content = line.trim_matches(|c: char| !c.is_alphabetic());
+            !matches!(content, "" | "none" | "n/a" | "not applicable")
+        })
+        .flat_map(str::chars)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// A long repeated paragraph can have many distinct words. Compute the shortest
+/// period in linear time, allowing the output limit to split the last copy.
+fn repeats_summary_prefix(text: &[u8]) -> bool {
+    let mut borders = vec![0; text.len()];
+    for i in 1..text.len() {
+        let mut matched = borders[i - 1];
+        while matched > 0 && text[i] != text[matched] {
+            matched = borders[matched - 1];
+        }
+        borders[i] = matched + usize::from(text[i] == text[matched]);
+    }
+    let period = text.len() - borders.last().copied().unwrap_or(0);
+    period <= text.len() / 2
+}
+
+/// Count short windows of letters/digits so unsegmented languages work too.
+fn has_summary_content(body: &str) -> bool {
+    const MIN_CONTENT_CHARS: usize = 100;
+    const MIN_DISTINCT_WINDOWS: usize = 64;
+    if body.chars().take(MIN_SUMMARY_SEED_CHARS).count() < MIN_SUMMARY_SEED_CHARS {
+        return false;
+    }
+    let evidence = summary_evidence(body);
+    if evidence.chars().take(MIN_CONTENT_CHARS).count() < MIN_CONTENT_CHARS
+        || repeats_summary_prefix(evidence.as_bytes())
+    {
+        return false;
+    }
+    let mut windows = HashSet::with_capacity(MIN_DISTINCT_WINDOWS);
+    let mut window = [' '; 4];
+    for (index, ch) in evidence.chars().enumerate() {
+        window.rotate_left(1);
+        window[3] = ch;
+        if index >= 3 {
+            windows.insert(window);
+        }
+        if windows.len() >= MIN_DISTINCT_WINDOWS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Only a salvaged summary may be shortened. Keep the marker and find the
+/// longest UTF-8 prefix that fits the actual target request including its envelope.
+fn fit_truncated_summary(items: &mut [ConversationItem], eval: TargetEvalContext<'_>) -> bool {
+    let Some(index) = items.iter().rposition(is_continuation_reminder) else {
+        return false;
+    };
+    let ConversationItem::SystemReminder(reminder) = &mut items[index] else {
+        return false;
+    };
+    let prefix = format!("{}{TRUNCATED_SUMMARY_MARKER}\n", chat::CONTINUATION_PREFIX);
+    if !reminder.compaction_summary || !reminder.content.starts_with(&prefix) {
+        return false;
+    }
+    let body = reminder.content.split_off(prefix.len());
+    let mut low = 0;
+    let mut high = body.len();
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let end = tools::floor_char_boundary(&body, mid);
+        if let ConversationItem::SystemReminder(r) = &mut items[index] {
+            r.content.truncate(prefix.len());
+            r.content.push_str(&body[..end]);
+        }
+        if eval.estimate_tokens(items) <= eval.budget {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let kept = body[..tools::floor_char_boundary(&body, low)].trim_end();
+    if !has_summary_content(kept) {
+        return false;
+    }
+    if let ConversationItem::SystemReminder(r) = &mut items[index] {
+        r.content.truncate(prefix.len());
+        r.content.push_str(kept);
+    }
+    true
+}
+
+/// Recover a missing closing tag only on the MaxTokens path. Count the cleaned
+/// body toward the minimum length before adding the warning.
+fn usable_truncated_summary(response: &protocol::ConversationResponse) -> Option<String> {
+    if !response.tool_calls().is_empty() {
+        return None;
+    }
+    let text = response.text();
+    let rest = strip_leading_analysis_blocks(text.trim())?;
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("<analysis")
+        || lower.contains("</analysis")
+        || lower.contains("<think>")
+        || lower.contains("</think>")
+        || lower.contains("<summary_request")
+        || lower.contains("</summary_request")
+    {
+        return None;
+    }
+    let body = if lower.starts_with("<summary>") && !lower.contains("</summary>") {
+        // A token boundary can also split the final delimiter.
+        let end = lower
+            .rfind('<')
+            .filter(|&i| "</summary>".starts_with(&lower[i..]))
+            .unwrap_or(rest.len());
+        format_compact_summary(&format!("{}</summary>", &rest[..end]))
+    } else {
+        format_compact_summary(rest)
+    };
+    if !has_summary_content(&body) {
+        return None;
+    }
+    Some(format!("{TRUNCATED_SUMMARY_MARKER}\n{body}"))
 }
 
 pub(crate) fn is_degenerate_summary(raw: &str) -> bool {
@@ -5228,26 +5408,28 @@ mod tests {
         assert_eq!(format_compact_summary(&half_tag), "");
     }
 
-    #[tokio::test]
-    async fn compact_rejects_max_tokens_truncated_summary() {
+    fn partial_summary_body() -> String {
+        (1..=14).map(|n| format!("Task {n}: reviewed src/module_{n}.rs and verified regression test case {n}. 已核实文件内容。\n")).collect()
+    }
+
+    fn truncated_text(text: &str) -> ScriptedResponse {
+        let mut response = ConversationResponse::assistant(text, vec![]);
+        response.stop_reason = Some(protocol::StopReason::MaxTokens);
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        }])
+    }
+
+    async fn compact_after_truncation(second: ScriptedResponse) -> Option<String> {
         let dir = tempfile::tempdir().unwrap();
         let chat = ChatStateHandle::spawn(dir.path().join("max-tokens.jsonl"), "sys".into())
             .await
             .unwrap();
-        let mut truncated = ConversationResponse::assistant(
-            format!("<summary>\n{}\n</summary>", "word ".repeat(150)),
-            vec![],
-        );
-        truncated.stop_reason = Some(protocol::StopReason::MaxTokens);
-        let scripts = (0..9)
-            .map(|_| {
-                ScriptedResponse::Events(vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: truncated.clone(),
-                }])
-            })
-            .collect();
-        let (sampler, _probe) = scripted_handle(scripts);
+        let (sampler, probe) = scripted_handle(vec![
+            truncated_text(&format!("<summary>{}", "First draft. ".repeat(60))),
+            second,
+        ]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
             sampler,
@@ -5256,24 +5438,145 @@ mod tests {
             test_wiring(),
         );
         seed_user_turns(&chat, 2, "work").await;
+        let before = chat.items().await.unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
-            focus: None,
+            focus: Some("retain project paths".into()),
             respond_to: tx,
         });
-        let result = timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
-        assert!(
-            result.is_err(),
-            "MaxTokens truncated summary must be rejected, got {result:?}"
-        );
-        assert!(
-            !chat
-                .items()
+        let result = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 2);
+        let prompts: Vec<_> = requests
+            .iter()
+            .map(|req| match req.items.last() {
+                Some(ConversationItem::User(user)) => user.content.as_str(),
+                _ => panic!("missing summarizer prompt"),
+            })
+            .collect();
+        assert!(prompts[0].contains("retain project paths"));
+        assert!(!prompts[0].contains(SHORTER_SUMMARY_INSTRUCTION));
+        assert!(prompts[1].starts_with(prompts[0]));
+        assert!(prompts[1].contains("shorter summary"));
+        assert!(prompts[1].contains("all five numbered sections"));
+        assert!(!prompts[1].contains("First draft"));
+        let items = chat.items().await.unwrap();
+        let summary = items.iter().find_map(|item| match item {
+            ConversationItem::SystemReminder(r) => r
+                .content
+                .strip_prefix(CONTINUATION_PREFIX)
+                .map(str::to_owned),
+            _ => None,
+        });
+        if summary.is_some() {
+            assert_eq!(result, Ok(true));
+        } else {
+            assert!(result.unwrap_err().contains("max_tokens"));
+            assert_eq!(&items[..], &before[..]);
+        }
+        handle.shutdown().await.unwrap();
+        summary
+    }
+
+    #[tokio::test]
+    async fn compact_max_tokens_retries_shorter_without_marking_complete_summary() {
+        let body = "Completed summary. ".repeat(35);
+        let committed =
+            compact_after_truncation(completed_text(&format!("<summary>{body}</summary>")))
                 .await
-                .unwrap()
-                .iter()
-                .any(is_continuation_reminder),
-            "rejected MaxTokens summary must not be persisted"
+                .unwrap();
+        assert_eq!(committed, body.trim());
+    }
+
+    #[tokio::test]
+    async fn compact_max_tokens_twice_commits_marked_second_body_without_analysis() {
+        let body = partial_summary_body();
+        let committed = compact_after_truncation(truncated_text(&format!(
+            "<analysis>private scratchpad</analysis>\n<summary>{body}"
+        )))
+        .await
+        .unwrap();
+        assert_eq!(
+            committed,
+            format!(
+                "[summary truncated: earlier detail may be missing]\n{}",
+                body.trim()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_max_tokens_unusable_retry_preserves_history() {
+        let unfinished = format!("<analysis>{}", "unfinished reasoning ".repeat(40));
+        let template = SUMMARIZER_SYSTEM
+            .rsplit_once("\n\n")
+            .unwrap()
+            .1
+            .trim_end_matches("</summary_request>")
+            .trim();
+        assert!(template.len() >= MIN_SUMMARY_SEED_CHARS);
+        let empty = template
+            .lines()
+            .map(|line| format!("{}: None\n", line.split_once(':').unwrap().0))
+            .collect::<String>();
+        let paragraph = "I will summarize the current conversation carefully, keeping all essential details, relevant file names, user requirements and unresolved questions in their original order. ";
+        for unusable in [
+            unfinished,
+            "I will summarize now. ".repeat(40),
+            format!("<summary>{template}"),
+            format!("<summary>{}", empty.repeat(4)),
+            format!(
+                "<summary>1. Primary Request and Intent: {}{}",
+                paragraph.repeat(5),
+                &paragraph[..37]
+            ),
+        ] {
+            assert!(compact_after_truncation(truncated_text(&unusable))
+                .await
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn compact_truncated_summary_requires_valid_body_before_marker() {
+        let body = partial_summary_body();
+        let headed = format!("1. Primary Request and Intent: {body}\n2. Files and Code: None");
+        assert!(has_summary_content(&headed));
+        for text in [
+            "".into(),
+            " ".repeat(600),
+            ".".repeat(600),
+            "x".repeat(600),
+            "I will summarize now. ".repeat(40),
+            format!("1. Primary Request and Intent: {}", "-".repeat(510)),
+            format!("<think>{body}"),
+            "x".repeat(MIN_SUMMARY_SEED_CHARS - 1),
+            format!("<summary><analysis>{body}"),
+            format!("<summary>{body}<summary>nested"),
+        ] {
+            assert!(
+                usable_truncated_summary(&ConversationResponse::assistant(text, vec![])).is_none()
+            );
+        }
+        for text in [
+            body.clone(),
+            format!("<summary>{body}</summ"),
+            format!("<summary>{body}</summary>"),
+        ] {
+            let cleaned =
+                usable_truncated_summary(&ConversationResponse::assistant(text, vec![])).unwrap();
+            assert_eq!(
+                cleaned,
+                format!("{TRUNCATED_SUMMARY_MARKER}\n{}", body.trim())
+            );
+        }
+        let call = protocol::ToolCall {
+            id: "call".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        };
+        assert!(
+            usable_truncated_summary(&ConversationResponse::assistant(body, vec![call])).is_none()
         );
     }
 
@@ -6831,7 +7134,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn target_compaction_stops_on_max_tokens_and_enforces_compat_verbatim_guard() {
+    async fn target_compaction_fits_truncation_marker_or_preserves_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "old", "old-model");
+        let target = ProviderScope::new(ApiBackend::ChatCompletions, "new", "new-model");
+        let text = partial_summary_body();
+        let partial = format!("<summary>{text}");
+        for (name, seed) in [("fits.jsonl", text.trim()), ("small.jsonl", "short")] {
+            let chat = ChatStateHandle::spawn(dir.path().join(name), "sys".into())
+                .await
+                .unwrap();
+            seed_user_turns(&chat, 2, "work").await;
+            chat.push_user_message("latest".into()).await.unwrap();
+            let before = chat.items().await.unwrap();
+            let (sampler, _) = scripted_handle_with_limits(
+                vec![truncated_text(&partial), truncated_text(&partial)],
+                64_000,
+                4096,
+            );
+            let (ctx, _rx) =
+                target_test_ctx(dir.path(), name, chat.clone(), sampler, scope.clone());
+            let tools = ctx.extensions.turn_snapshot(&ctx.bridge).tools;
+            // The unmarked body would fit exactly. There is no working tail to drop.
+            let mut skeleton = chat::assemble_compacted_history(&before, seed).unwrap();
+            protocol::apply_environment_context(&mut skeleton, resolve_live_environment(&ctx));
+            let budget = estimate_candidate_request_tokens(
+                skeleton,
+                &tools.definitions(),
+                "",
+                &target,
+                false,
+            );
+            let outcome = compact_chat_for_target(
+                &ctx,
+                &CancellationToken::new(),
+                None,
+                &tools,
+                "",
+                &AtomicBool::new(false),
+                None,
+                TargetCompactionSpec {
+                    target_scope: &target,
+                    target_accepts_images: false,
+                    target_budget_tokens: budget,
+                    summary_token_cap: 512,
+                    require_verbatim_current_scope: false,
+                },
+            )
+            .await
+            .unwrap();
+            let after = chat.items().await.unwrap();
+            if seed == "short" {
+                assert!(matches!(
+                    outcome,
+                    CompactOutcome::Failed {
+                        kind: CompactFailKind::Size,
+                        ..
+                    }
+                ));
+                assert_eq!(&before[..], &after[..]);
+                continue;
+            }
+            assert!(
+                matches!(outcome, CompactOutcome::Compacted { request_tokens, .. } if request_tokens <= budget)
+            );
+            let kept = after
+                .iter()
+                .find_map(|item| match item {
+                    ConversationItem::SystemReminder(r) => r
+                        .content
+                        .strip_prefix(CONTINUATION_PREFIX)?
+                        .strip_prefix(TRUNCATED_SUMMARY_MARKER),
+                    _ => None,
+                })
+                .unwrap()
+                .trim();
+            assert!(text.starts_with(kept) && kept.len() < seed.len());
+            assert!(has_summary_content(kept));
+        }
+    }
+
+    #[tokio::test]
+    async fn target_compaction_retries_max_tokens_and_enforces_compat_verbatim_guard() {
         let dir = tempfile::tempdir().unwrap();
         let current_scope = ProviderScope::new(ApiBackend::Responses, "old", "old-model");
         let target_scope = ProviderScope::new(ApiBackend::ChatCompletions, "new", "new-model");
@@ -6877,19 +7261,20 @@ mod tests {
             .await
             .unwrap();
 
-        let mut truncated = ConversationResponse::assistant(
-            format!("<summary>\n{}\n</summary>", "word ".repeat(150)),
-            vec![],
-        );
-        truncated.stop_reason = Some(protocol::StopReason::MaxTokens);
-        let scripts = (0..9)
-            .map(|_| {
-                ScriptedResponse::Events(vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: truncated.clone(),
-                }])
-            })
-            .collect();
+        let partial = format!("<summary>{}", partial_summary_body());
+        let scripts = vec![
+            truncated_text(&partial),
+            ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: SamplingError::Api {
+                    status: 503,
+                    message: "service unavailable".into(),
+                    error_code: None,
+                    should_retry: None,
+                },
+            }]),
+            truncated_text(&partial),
+        ];
         let (sampler_mt, probe_mt) = scripted_handle_with_limits(scripts, 64_000, 4_096);
         let (ctx_mt, _rx_mt) = target_test_ctx(
             dir.path(),
@@ -6917,19 +7302,19 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            mt_out,
-            CompactOutcome::Failed {
-                kind: CompactFailKind::Transient,
-                ref message,
-            } if message.contains("max_tokens")
-        ));
+        assert!(matches!(mt_out, CompactOutcome::Compacted { .. }));
         let mt_reqs = probe_mt.captured_requests();
-        assert_eq!(
-            mt_reqs.len(),
-            MAX_SUMMARY_ATTEMPTS,
-            "target compaction hitting MaxTokens must stop after Verbatim without entering Fitted/Lossy"
+        assert_eq!(mt_reqs.len(), MAX_SUMMARY_ATTEMPTS);
+        assert!(
+            std::ptr::eq(mt_reqs[1].items.as_ptr(), mt_reqs[2].items.as_ptr()),
+            "provider errors must reuse the shorter frozen request"
         );
+        assert!(mt_reqs
+            .iter()
+            .all(|req| req.max_output_tokens() == Some(300)));
+        assert!(chat_mt.items().await.unwrap().iter().any(|item| matches!(
+            item, ConversationItem::SystemReminder(r) if r.content.contains(TRUNCATED_SUMMARY_MARKER)
+        )));
         assert!(mt_reqs.iter().all(|req| matches!(
             req.items.first(),
             Some(ConversationItem::System(s)) if s.content == "sys"
