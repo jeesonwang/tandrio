@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::parse::normalize_skill_name;
@@ -10,6 +10,7 @@ use crate::types::{
 pub struct SkillCatalog {
     pub(crate) skills: BTreeMap<String, SkillInfo>,
     pub(crate) diagnostics: Vec<SkillDiagnostic>,
+    pub(crate) muted_at_discovery: BTreeSet<PathBuf>,
 }
 
 impl SkillCatalog {
@@ -21,6 +22,7 @@ impl SkillCatalog {
         };
         Self {
             skills: BTreeMap::new(),
+            muted_at_discovery: BTreeSet::new(),
             diagnostics: vec![SkillDiagnostic {
                 path: PathBuf::from("<discover>"),
                 kind,
@@ -55,6 +57,14 @@ impl SkillCatalog {
 
     pub fn diagnostics(&self) -> &[SkillDiagnostic] {
         &self.diagnostics
+    }
+
+    /// Diagnostics for the initial scan, excluding paths ignored or disabled at
+    /// discovery time. Explicit status queries still see every diagnostic.
+    pub fn startup_diagnostics(&self) -> impl Iterator<Item = &SkillDiagnostic> {
+        self.diagnostics.iter().filter(|d| {
+            d.kind != SkillDiagnosticKind::Ignored && !self.muted_at_discovery.contains(&d.path)
+        })
     }
 
     pub fn len(&self) -> usize {

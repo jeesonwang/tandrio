@@ -44,6 +44,17 @@ pub(crate) fn parse_skill_with_diagnostics(
     text: &str,
     hash: String,
 ) -> Result<(SkillInfo, Vec<SkillDiagnostic>), SkillError> {
+    parse_skill_with_name(path, text, hash, |_| {})
+}
+
+/// Report a resolved name even if a later field is invalid. When the YAML
+/// itself cannot be parsed we have no reliable name to match against disabled.
+pub(crate) fn parse_skill_with_name(
+    path: &Path,
+    text: &str,
+    hash: String,
+    on_name: impl FnOnce(&str),
+) -> Result<(SkillInfo, Vec<SkillDiagnostic>), SkillError> {
     let normalized = normalize_text(text);
     let (frontmatter, body) = split_frontmatter(&normalized)?;
     let mut diagnostics = Vec::new();
@@ -53,16 +64,25 @@ pub(crate) fn parse_skill_with_diagnostics(
     let mut disable_model_invocation = false;
     let mut argument_hint = None;
 
-    if let Some(yaml) = frontmatter {
-        let mapping = parse_mapping(path, &yaml)?;
-        diagnostics.extend(field_diagnostics(path, &mapping));
-        if mapping_get(&mapping, "name").is_some() {
-            let value = optional_string(&mapping, "name")?.unwrap_or_default();
+    let metadata = frontmatter
+        .as_deref()
+        .map(|yaml| parse_mapping(path, yaml))
+        .transpose()?;
+    if let Some(mapping) = metadata.as_ref() {
+        diagnostics.extend(field_diagnostics(path, mapping));
+        if mapping_get(mapping, "name").is_some() {
+            let value = optional_string(mapping, "name")?.unwrap_or_default();
             if !value.is_empty() {
                 raw_name = Some(value);
             }
         }
-        match optional_string(&mapping, "description")? {
+    }
+    let name = select_skill_name(raw_name.as_deref(), path);
+    if let Ok(name) = &name {
+        on_name(name);
+    }
+    if let Some(mapping) = metadata.as_ref() {
+        match optional_string(mapping, "description")? {
             None => {}
             Some(value) => {
                 let trimmed = value.trim();
@@ -72,18 +92,18 @@ pub(crate) fn parse_skill_with_diagnostics(
                 description = Some(truncate_description(trimmed));
             }
         }
-        if let Some(value) = optional_bool(&mapping, "user-invocable")? {
+        if let Some(value) = optional_bool(mapping, "user-invocable")? {
             user_invocable = value;
         }
-        if let Some(value) = optional_bool(&mapping, "disable-model-invocation")? {
+        if let Some(value) = optional_bool(mapping, "disable-model-invocation")? {
             disable_model_invocation = value;
         }
-        argument_hint = optional_string(&mapping, "argument-hint")?
+        argument_hint = optional_string(mapping, "argument-hint")?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
     }
 
-    let name = select_skill_name(raw_name.as_deref(), path)?;
+    let name = name?;
     let description = match description {
         Some(description) => description,
         None => {

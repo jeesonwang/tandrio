@@ -125,6 +125,69 @@ pub fn format_mcp_status(servers: &[McpServerInfo]) -> Vec<String> {
         .collect()
 }
 
+/// User-facing only. Never append these lines to the session or the model catalog.
+pub(crate) fn skill_startup_warnings<'a>(
+    diagnostics: impl IntoIterator<Item = &'a SkillDiagnostic>,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Vec<String> {
+    const MAX_WARNINGS: usize = 5;
+    const MAX_COLUMNS: usize = 240;
+    use crate::tui::{sanitize_single_line_display, truncate_middle};
+    let name_fix = format!(
+        "Use 1–{} ASCII letters, digits or hyphens in the skill name or directory.",
+        skills::MAX_SKILL_NAME_LEN
+    );
+    let mut lines = Vec::new();
+    let mut omitted = 0;
+    for diagnostic in diagnostics {
+        use SkillDiagnosticKind::*;
+        let action = match diagnostic.kind {
+            Ignored => continue,
+            InvalidMetadata if diagnostic.message == "empty description" => {
+                "Set a nonempty description, or remove the field and provide a first paragraph."
+            }
+            InvalidMetadata => "Fix the YAML frontmatter.",
+            InvalidName => name_fix.as_str(),
+            Overridden | Conflict => "Rename one skill or remove the duplicate.",
+            UnknownField => "Correct the field name or remove it.",
+            UnsupportedExecution => "Remove the unsupported execution field.",
+            OutsideRoot => "Move the file inside the skill root or fix its symlink.",
+            MissingPath => "Correct skills.paths or create the missing path.",
+            Io => "Check the path and read permissions.",
+            Limit => "Reduce the file size or scan scope to fit the reported limit.",
+            NotUtf8 => "Save the file as UTF-8.",
+        };
+        if lines.len() == MAX_WARNINGS {
+            omitted += 1;
+            continue;
+        }
+        let path = sanitize_single_line_display(&compact_source(&diagnostic.path, cwd, home));
+        let path = truncate_middle(&path, 72);
+        let detail = diagnostic
+            .message
+            .strip_prefix(diagnostic.path.to_string_lossy().as_ref())
+            .and_then(|rest| rest.strip_prefix(": "))
+            .unwrap_or(&diagnostic.message);
+        let detail = sanitize_single_line_display(&tools::redact_display_text(detail));
+        let detail = detail.trim_end_matches('.');
+        let prefix = format!("⚠ Skill {path} — ");
+        let available = MAX_COLUMNS.saturating_sub(prefix.width() + 2 + action.width());
+        // A duplicate's winning path is at the end of the diagnostic.
+        let detail = match diagnostic.kind {
+            Overridden | Conflict => truncate_middle(detail, available),
+            _ => truncate_ellipsis(detail, available),
+        };
+        lines.push(format!("{prefix}{detail}. {action}"));
+    }
+    if omitted > 0 {
+        lines.push(format!(
+            "Run /skills to see all diagnostics ({omitted} more)."
+        ));
+    }
+    lines
+}
+
 pub fn format_skills_status(
     skills: &[SkillInfo],
     diagnostics: &[SkillDiagnostic],
@@ -187,6 +250,7 @@ pub fn diagnostic_kind_label(kind: SkillDiagnosticKind) -> &'static str {
         SkillDiagnosticKind::UnknownField => "unknown field",
         SkillDiagnosticKind::UnsupportedExecution => "unsupported field",
         SkillDiagnosticKind::OutsideRoot => "outside root",
+        SkillDiagnosticKind::MissingPath => "missing path",
         SkillDiagnosticKind::Io => "io error",
         SkillDiagnosticKind::Limit => "limit",
         SkillDiagnosticKind::NotUtf8 => "not utf-8",
@@ -375,6 +439,115 @@ mod tests {
             last_error: None,
         }]);
         assert_eq!(lines, vec!["docs  disabled  0 tools".to_string()]);
+    }
+
+    #[test]
+    fn skill_startup_warning_keeps_paths_and_repair_with_long_unicode_details() {
+        let cwd = Path::new("/repo");
+        let long = "路径".repeat(500);
+        let path = cwd.join(&long).join("shadow/SKILL.md");
+        let diagnostics = [
+            SkillDiagnostic {
+                path: path.clone(),
+                kind: SkillDiagnosticKind::Overridden,
+                message: format!("overridden by /repo/{long}/winner/SKILL.md"),
+            },
+            SkillDiagnostic {
+                path,
+                kind: SkillDiagnosticKind::InvalidMetadata,
+                message: format!("invalid YAML\n\x1b[31m{long}"),
+            },
+        ];
+        let warnings = skill_startup_warnings(&diagnostics, cwd, None);
+        for line in &warnings {
+            assert!(line.width() <= 240, "{line}");
+            assert!(line.contains("shadow/SKILL.md"), "{line}");
+            assert!(!line.contains(['\n', '\x1b']));
+        }
+        assert!(warnings[0].contains("winner/SKILL.md"));
+        assert!(warnings[0].ends_with("Rename one skill or remove the duplicate."));
+        assert!(warnings[1].contains("invalid YAML"));
+        assert!(warnings[1].ends_with("Fix the YAML frontmatter."));
+    }
+
+    #[test]
+    fn skill_startup_warning_explains_name_length_limit() {
+        let cwd = Path::new("/repo");
+        let name = "a".repeat(skills::MAX_SKILL_NAME_LEN + 1);
+        let path = cwd.join(&name).join("SKILL.md");
+        let skills::SkillError::InvalidName(message) =
+            skills::parse_skill(&path, "Body").unwrap_err()
+        else {
+            panic!("expected an invalid name");
+        };
+        let diagnostic = SkillDiagnostic {
+            path,
+            kind: SkillDiagnosticKind::InvalidName,
+            message,
+        };
+        let warnings = skill_startup_warnings(&[diagnostic], cwd, None);
+        assert!(warnings[0].contains(&format!("1–{} ASCII letters", skills::MAX_SKILL_NAME_LEN)));
+        assert!(warnings[0].width() <= 240);
+    }
+
+    #[test]
+    fn skill_startup_warning_explains_how_to_enable_description_fallback() {
+        let diagnostic = SkillDiagnostic {
+            path: "/repo/docs/SKILL.md".into(),
+            kind: SkillDiagnosticKind::InvalidMetadata,
+            message: "empty description".into(),
+        };
+        let warnings = skill_startup_warnings(&[diagnostic], Path::new("/repo"), None);
+        assert!(warnings[0].contains("Set a nonempty description"));
+        assert!(warnings[0].contains("remove the field and provide a first paragraph"));
+    }
+
+    #[test]
+    fn skill_startup_warnings_skip_ignored_and_limit_single_line_notices() {
+        let cwd = Path::new("/repo");
+        let mut diagnostics = vec![SkillDiagnostic {
+            path: cwd.join("ignored/SKILL.md"),
+            kind: SkillDiagnosticKind::Ignored,
+            message: "intentionally ignored".into(),
+        }];
+        assert!(skill_startup_warnings(&diagnostics, cwd, None).is_empty());
+        for (index, kind) in [
+            SkillDiagnosticKind::MissingPath,
+            SkillDiagnosticKind::UnknownField,
+            SkillDiagnosticKind::UnsupportedExecution,
+            SkillDiagnosticKind::NotUtf8,
+            SkillDiagnosticKind::Io,
+            SkillDiagnosticKind::Limit,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            diagnostics.push(SkillDiagnostic {
+                path: cwd.join(format!("{index}/SKILL.md")),
+                kind,
+                message: "problem\n\x1b[31mdetail".into(),
+            });
+        }
+        let warnings = skill_startup_warnings(&diagnostics, cwd, None);
+        assert_eq!(warnings.len(), 6);
+        for (index, fix) in [
+            "skills.paths",
+            "Correct the field name",
+            "Remove the unsupported",
+            "UTF-8",
+            "read permissions",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let line = &warnings[index];
+            assert!(
+                line.contains(&format!("{index}/SKILL.md")) && line.contains(fix),
+                "{line}"
+            );
+            assert!(!line.contains(['\n', '\x1b']));
+        }
+        assert!(warnings[5].contains("/skills") && warnings[5].contains("1 more"));
     }
 
     #[test]

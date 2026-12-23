@@ -714,3 +714,29 @@ async fn model_and_user_eligibility_are_independent() {
     assert!(!encoded.contains("MODEL_BODY"), "{encoded}");
     handle.send(SessionCommand::Shutdown);
 }
+
+#[tokio::test]
+async fn missing_configured_skill_path_does_not_block_refresh() {
+    let cwd = leak_tempdir();
+    write_skill(
+        &cwd,
+        "review",
+        "name: review\ndescription: Review the diff.",
+        "Body",
+    );
+    let wiring = wiring_from_toml(None, &cwd).with_skills(SkillsConfig {
+        paths: vec![cwd.join("missing").display().to_string()],
+        ..Default::default()
+    });
+    let handle = spawn_host(cwd.clone(), wiring, vec![]).await;
+    assert!(handle
+        .skills_diagnostics()
+        .iter()
+        .any(|d| { d.kind == SkillDiagnosticKind::MissingPath && d.path == cwd.join("missing") }));
+    let refreshed = handle
+        .preview_fresh_skills(&Default::default())
+        .await
+        .unwrap();
+    assert!(refreshed.iter().any(|s| s.name == "review"));
+    handle.send(SessionCommand::Shutdown);
+}

@@ -1087,3 +1087,123 @@ async fn pty_unknown_window_and_error_notices() {
         assert!(status.success(), "Part C clean exit: {status}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_skill_startup_warnings_are_display_only_and_do_not_repeat_on_resume() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ChatResponder {
+            state: Arc::new(ChatResponderState::default()),
+        })
+        .mount(&server)
+        .await;
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
+    let ignored = cwd.path().join(".agents/skills/ignored");
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(home.path().join(".tandrio/config.toml"))
+            .unwrap(),
+        "\n[skills]\ndisabled = [\"disabled\"]\nignore = [{ignored:?}]"
+    )
+    .unwrap();
+    for (dir, body) in [
+        (".tandrio/skills/broken", "---\nname: [invalid\n---\nBroken"),
+        (".tandrio/skills/review", "Review files."),
+        (".agents/skills/shadow", "---\nname: review\n---\nShadow"),
+        (".agents/skills/valid", "Normal skill."),
+        (
+            ".agents/skills/disabled",
+            "---\nname: disabled\nwrong_key: true\n---\nDisabled skill.",
+        ),
+        (
+            ".agents/skills/ignored",
+            "---\nname: [invalid\n---\nIgnored skill.",
+        ),
+    ] {
+        let path = cwd.path().join(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("SKILL.md"), body).unwrap();
+    }
+    let timeout = Duration::from_secs(12);
+    let mut pty = PtySession::spawn(home.path(), cwd.path());
+    pty.wait_for_screen(timeout, "skill warnings", |text, _| {
+        text.contains("Fix the YAML") && text.contains("Rename one skill")
+    })
+    .await;
+    let screen = pty.screen_text();
+    assert_eq!(screen.matches("⚠ Skill").count(), 2, "{screen}");
+    for marker in [
+        "broken/SKILL.md",
+        "invalid YAML",
+        "shadow/SKILL.md",
+        "review/SKILL.md",
+    ] {
+        assert!(screen.contains(marker), "{screen}");
+    }
+    assert!(!screen.contains("valid/SKILL.md"));
+    assert!(!screen.contains("disabled/SKILL.md"));
+    assert!(!screen.contains("ignored/SKILL.md"));
+    pty.send_line("Check startup diagnostics");
+    pty.wait_for_screen(timeout, "first response", |text, _| {
+        text.contains("Default assistant reply")
+    })
+    .await;
+    pty.send_line("/exit");
+    assert!(pty.wait_exit(timeout).await.success());
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests
+        .iter()
+        .any(|r| String::from_utf8_lossy(&r.body).contains("Check startup diagnostics")));
+    let sessions = chat::sessions_dir(home.path(), cwd.path()).unwrap();
+    let paths = chat::list_session_paths(&sessions).unwrap();
+    assert_eq!(paths.len(), 1);
+    let disk = fs::read_to_string(&paths[0]).unwrap();
+    for req in requests {
+        let body = String::from_utf8_lossy(&req.body);
+        for marker in [
+            "Fix the YAML",
+            "Rename one skill",
+            "broken/SKILL.md",
+            "shadow/SKILL.md",
+        ] {
+            assert!(!body.contains(marker), "{marker} leaked into a request");
+            assert!(
+                !disk.contains(marker),
+                "{marker} persisted in session history"
+            );
+        }
+    }
+    let mut resumed = PtySession::spawn_with_args(home.path(), cwd.path(), &["--resume"]);
+    resumed
+        .wait_for_screen(timeout, "restored reply", |text, footer| {
+            text.contains("Default assistant reply") && footer.contains("big-model")
+        })
+        .await;
+    assert!(resumed
+        .frames_since(0)
+        .iter()
+        .all(|frame| !frame.contains("⚠ Skill")));
+    resumed.send_line("/exit");
+    assert!(resumed.wait_exit(timeout).await.success());
+
+    // An empty session is still a resume when selected by id.
+    let (id, empty) = chat::create_session_file(&sessions).unwrap();
+    let chat = chat::ChatStateHandle::spawn(empty, "sys".into())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let mut empty = PtySession::spawn_with_args(home.path(), cwd.path(), &["--resume", &id]);
+    empty
+        .wait_for_screen(timeout, "empty resume", |_, footer| {
+            footer.contains("big-model")
+        })
+        .await;
+    assert!(!empty.screen_text().contains("⚠ Skill"));
+    empty.send_line("/exit");
+    assert!(empty.wait_exit(timeout).await.success());
+}

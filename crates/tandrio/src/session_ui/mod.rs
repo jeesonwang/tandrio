@@ -247,6 +247,19 @@ async fn rollback_startup_worktree_and_print(rollback: Option<(PathBuf, PathBuf)
     }
 }
 
+/// Only the root UI owns this notice. Empty history is also valid on resume.
+fn skill_warnings(
+    handle: &shell::SessionHandle,
+    home: Option<&std::path::Path>,
+    new_root: bool,
+) -> Vec<String> {
+    if !new_root {
+        return Vec::new();
+    }
+    let catalog = handle.extensions().skills();
+    crate::extensions_ui::skill_startup_warnings(catalog.startup_diagnostics(), &handle.cwd(), home)
+}
+
 /// Runs the terminal UI or an injected input channel. For injected input,
 /// [`InteractivePermission::capture_line`] binds answers to the presented prompt.
 /// On terminals without key release events, press Tab after a shortcut is
@@ -274,7 +287,7 @@ pub async fn run_session_ui_with_input_options(
         endpoint_inputs,
         writable_roots,
         worktree,
-        startup_notices,
+        mut startup_notices,
         startup_worktree_rollback,
     } = options;
     let mut wiring = wiring;
@@ -292,6 +305,7 @@ pub async fn run_session_ui_with_input_options(
     };
     let mut route_memory = RouteMemory::install(&mut wiring, &sampler);
     route_memory.endpoint_inputs = endpoint_inputs;
+    let new_root = resume_path.is_none();
     let handle = match AgentHost::new_session_with_max_turns(
         cwd,
         sampler.clone(),
@@ -404,6 +418,11 @@ pub async fn run_session_ui_with_input_options(
                 return code;
             }
         }
+        startup_notices.extend(skill_warnings(
+            &handle,
+            wiring.extensions().skill_home.as_deref(),
+            new_root,
+        ));
         run_session_loop_with_question_rx(
             handle,
             events,

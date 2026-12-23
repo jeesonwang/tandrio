@@ -285,9 +285,12 @@ fn remote_discover_with_parent_dir_config_respects_ignore_on_unnormalized_entrie
         ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SkillSourceError>> + Send>> {
             Box::pin(async move {
                 if path.ends_with("blocked/SKILL.md") {
-                    Ok(b"---\nname: blocked\ndescription: ignored skill\n---\nBody\n".to_vec())
+                    Ok(b"---\nname: blocked\ndescription: ignored skill\nunknown: true\n---\nBody\n".to_vec())
                 } else if path.ends_with("kept/SKILL.md") {
-                    Ok(b"---\nname: kept\ndescription: kept skill\n---\nBody\n".to_vec())
+                    Ok(
+                        b"---\nname: kept\ndescription: kept skill\nextra: value\n---\nBody\n"
+                            .to_vec(),
+                    )
                 } else {
                     Err(SkillSourceError::not_found())
                 }
@@ -337,4 +340,41 @@ fn remote_discover_with_parent_dir_config_respects_ignore_on_unnormalized_entrie
     let catalog = ready(discover_with(&ParentDotDotSource, &roots, &cfg)).unwrap();
     assert!(catalog.get("blocked").is_none());
     assert!(catalog.get("kept").is_some());
+    let visible: Vec<_> = catalog.startup_diagnostics().collect();
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].path.ends_with("kept/SKILL.md"));
+    let disabled = SkillsConfig {
+        disabled: vec!["KEPT".into()],
+        ..cfg
+    };
+    let catalog = ready(discover_with(&ParentDotDotSource, &roots, &disabled)).unwrap();
+    assert_eq!(catalog.startup_diagnostics().count(), 0);
+    assert_eq!(
+        catalog
+            .diagnostics()
+            .iter()
+            .filter(|d| d.kind == skills::SkillDiagnosticKind::UnknownField)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn remote_missing_configured_path_keeps_valid_skills() {
+    let cwd = PathBuf::from("/remote/project");
+    let source = RemoteSource { root: cwd.clone() };
+    let roots = DiscoveryRoots {
+        cwd: cwd.clone(),
+        ..Default::default()
+    };
+    let config = SkillsConfig {
+        paths: vec!["missing".into()],
+        ..Default::default()
+    };
+    let catalog = ready(discover_with(&source, &roots, &config)).unwrap();
+    assert!(catalog.get("remote").is_some());
+    assert_eq!(catalog.diagnostics().len(), 1);
+    let diagnostic = &catalog.diagnostics()[0];
+    assert_eq!(diagnostic.path, cwd.join("missing"));
+    assert_eq!(diagnostic.kind, skills::SkillDiagnosticKind::MissingPath);
 }

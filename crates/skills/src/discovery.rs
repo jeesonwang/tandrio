@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::catalog::SkillCatalog;
 use crate::config::SkillsConfig;
-use crate::parse::{hash_bytes, normalize_skill_name, parse_skill_with_diagnostics};
+use crate::parse::{hash_bytes, normalize_skill_name, parse_skill_with_name};
 use crate::source::{DiscoverySource, SkillSourceError};
 use crate::types::{
     SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_SKILLS, MAX_SKILL_DEPTH,
@@ -23,12 +23,63 @@ pub struct DiscoveryRoots {
     pub config_dir: Option<PathBuf>,
 }
 
+struct ScanDiagnostics {
+    entries: Vec<SkillDiagnostic>,
+    disabled: HashSet<String>,
+    muted: BTreeSet<PathBuf>,
+}
+
+impl ScanDiagnostics {
+    fn new(config: &SkillsConfig) -> Self {
+        Self {
+            entries: Vec::new(),
+            disabled: config
+                .disabled
+                .iter()
+                .map(|name| normalize_skill_name(name))
+                .filter(|name| !name.is_empty())
+                .collect(),
+            muted: BTreeSet::new(),
+        }
+    }
+
+    fn push(&mut self, diagnostic: SkillDiagnostic) {
+        self.entries.push(diagnostic);
+    }
+
+    fn parse(
+        &mut self,
+        path: &Path,
+        text: &str,
+        hash: String,
+    ) -> Result<(SkillInfo, Vec<SkillDiagnostic>), SkillError> {
+        parse_skill_with_name(path, text, hash, |name| {
+            if self.disabled.contains(name) {
+                self.muted.insert(path.to_path_buf());
+            }
+        })
+    }
+}
+
 struct ScanRoot {
+    configured: bool,
     path: PathBuf,
     layer_boundary: Option<PathBuf>,
     source: String,
     model_source: String,
     priority: u32,
+}
+
+impl ScanRoot {
+    fn report_missing(&self, diagnostics: &mut ScanDiagnostics) {
+        if self.configured {
+            diagnostics.push(SkillDiagnostic {
+                path: self.path.clone(),
+                kind: SkillDiagnosticKind::MissingPath,
+                message: "configured skill path does not exist".into(),
+            });
+        }
+    }
 }
 
 struct Candidate {
@@ -46,13 +97,13 @@ pub fn discover(roots: &DiscoveryRoots, config: &SkillsConfig) -> Result<SkillCa
     let scan_roots = collect_scan_roots(roots, config, false)?;
     let ignore = resolve_ignore(config, roots, false)?;
     let mut candidates = Vec::new();
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = ScanDiagnostics::new(config);
     for root in &scan_roots {
         if let Err(error) = collect_from_root(root, roots, &mut candidates, &mut diagnostics) {
             diagnostics.push(skill_error_diagnostic(&root.path, error));
         }
     }
-    resolve_catalog(candidates, diagnostics, &ignore, &config.disabled)
+    resolve_catalog(candidates, diagnostics, &ignore)
 }
 
 /// Walk already-authorized roots through `source`. Paths that escape a root are not read.
@@ -67,7 +118,7 @@ pub async fn discover_with(
     let scan_roots = collect_scan_roots(roots, config, true)?;
     let ignore = resolve_ignore(config, roots, true)?;
     let mut candidates = Vec::new();
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = ScanDiagnostics::new(config);
     for root in &scan_roots {
         match collect_from_source(source, root, roots, &mut candidates, &mut diagnostics).await {
             Ok(()) => {}
@@ -75,7 +126,7 @@ pub async fn discover_with(
             Err(error) => diagnostics.push(skill_error_diagnostic(&root.path, error)),
         }
     }
-    resolve_catalog(candidates, diagnostics, &ignore, &config.disabled)
+    resolve_catalog(candidates, diagnostics, &ignore)
 }
 
 async fn collect_from_source(
@@ -83,11 +134,14 @@ async fn collect_from_source(
     root: &ScanRoot,
     roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
-    diagnostics: &mut Vec<SkillDiagnostic>,
+    diagnostics: &mut ScanDiagnostics,
 ) -> Result<(), SkillError> {
     let listed = match source.list(root.path.clone()).await {
         Ok(entries) => entries,
-        Err(error) if source_missing(&error) => return Ok(()),
+        Err(error) if source_missing(&error) => {
+            root.report_missing(diagnostics);
+            return Ok(());
+        }
         Err(error) if error.is_cancelled() => return Err(SkillError::Cancelled),
         Err(error) => {
             return Err(SkillError::Io(format!(
@@ -267,7 +321,7 @@ fn ingest_bytes(
     roots: &DiscoveryRoots,
     bytes: &[u8],
     candidates: &mut Vec<Candidate>,
-    diagnostics: &mut Vec<SkillDiagnostic>,
+    diagnostics: &mut ScanDiagnostics,
 ) -> Result<(), SkillError> {
     if !lexical_under(trust_root, path) {
         diagnostics.push(SkillDiagnostic {
@@ -300,7 +354,7 @@ fn ingest_bytes(
             return Ok(());
         }
     };
-    match parse_skill_with_diagnostics(path, text, hash_bytes(bytes)) {
+    match diagnostics.parse(path, text, hash_bytes(bytes)) {
         Ok((mut info, mut parsed_diagnostics)) => {
             info.source = root.source.clone();
             info.model_source = root.model_source.clone();
@@ -319,7 +373,7 @@ fn ingest_bytes(
                 trust_root.as_os_str().is_empty(),
             )
             .unwrap_or_else(|| path_to_unix(&norm_path));
-            diagnostics.append(&mut parsed_diagnostics);
+            diagnostics.entries.append(&mut parsed_diagnostics);
             candidates.push(Candidate {
                 info,
                 canonical: norm_path,
@@ -361,6 +415,7 @@ fn collect_scan_roots(
             Some(layer.clone()),
             &mut priority,
             remote,
+            false,
         );
         push_root(
             &mut out,
@@ -369,6 +424,7 @@ fn collect_scan_roots(
             Some(layer),
             &mut priority,
             remote,
+            false,
         );
     }
     if let Some(user_dir) = &roots.user_dir {
@@ -379,6 +435,7 @@ fn collect_scan_roots(
             None,
             &mut priority,
             remote,
+            false,
         );
     }
     if let Some(home) = &roots.home {
@@ -389,6 +446,7 @@ fn collect_scan_roots(
             None,
             &mut priority,
             remote,
+            false,
         );
     }
     let base = roots
@@ -398,7 +456,7 @@ fn collect_scan_roots(
         .unwrap_or(roots.cwd.as_path());
     for raw in &config.paths {
         let path = expand_path(raw, roots.home.as_deref(), base)?;
-        push_root(&mut out, roots, path, None, &mut priority, remote);
+        push_root(&mut out, roots, path, None, &mut priority, remote, true);
     }
     Ok(out)
 }
@@ -420,9 +478,11 @@ fn push_root(
     layer_boundary: Option<PathBuf>,
     priority: &mut u32,
     remote: bool,
+    configured: bool,
 ) {
     let model_source = format_skill_model_dir_with_mode(&path, roots, remote);
     out.push(ScanRoot {
+        configured,
         source: path.display().to_string(),
         layer_boundary,
         model_source,
@@ -626,7 +686,7 @@ fn resolve_ignore(
         out.push(if remote {
             normalize_lexical(&path)
         } else {
-            fs::canonicalize(&path).unwrap_or(path)
+            fs::canonicalize(&path).unwrap_or_else(|_| normalize_lexical(&path))
         });
     }
     Ok(out)
@@ -642,16 +702,22 @@ fn collect_from_root(
     root: &ScanRoot,
     roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
-    diagnostics: &mut Vec<SkillDiagnostic>,
+    diagnostics: &mut ScanDiagnostics,
 ) -> Result<(), SkillError> {
     match fs::symlink_metadata(&root.path) {
         Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            root.report_missing(diagnostics);
+            return Ok(());
+        }
         Err(err) => return Err(io_error(&root.source, err)),
     }
     let followed = match fs::metadata(&root.path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            root.report_missing(diagnostics);
+            return Ok(());
+        }
         Err(err) => return Err(io_error(&root.source, err)),
     };
 
@@ -768,7 +834,7 @@ fn ingest_file(
     root: &ScanRoot,
     roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
-    diagnostics: &mut Vec<SkillDiagnostic>,
+    diagnostics: &mut ScanDiagnostics,
 ) -> Result<(), SkillError> {
     let canonical = match fs::canonicalize(path) {
         Ok(path) => path,
@@ -809,7 +875,7 @@ fn ingest_file(
         }
     };
 
-    match parse_skill_with_diagnostics(&canonical, text, hash_bytes(&bytes)) {
+    match diagnostics.parse(&canonical, text, hash_bytes(&bytes)) {
         Ok((mut info, mut parsed_diagnostics)) => {
             info.source = root.source.clone();
             info.model_source = root.model_source.clone();
@@ -823,7 +889,7 @@ fn ingest_file(
                 .strip_prefix(trust_root)
                 .map(path_to_unix)
                 .unwrap_or_else(|_| path_to_unix(&canonical));
-            diagnostics.append(&mut parsed_diagnostics);
+            diagnostics.entries.append(&mut parsed_diagnostics);
             candidates.push(Candidate {
                 info,
                 canonical,
@@ -880,9 +946,8 @@ fn read_bounded(trust_root: &Path, path: &Path, source: &str) -> Result<Vec<u8>,
 
 fn resolve_catalog(
     candidates: Vec<Candidate>,
-    mut diagnostics: Vec<SkillDiagnostic>,
+    mut diagnostics: ScanDiagnostics,
     ignore: &[PathBuf],
-    disabled: &[String],
 ) -> Result<SkillCatalog, SkillError> {
     let mut by_canon: BTreeMap<PathBuf, Candidate> = BTreeMap::new();
     for candidate in candidates {
@@ -934,8 +999,9 @@ fn resolve_catalog(
                     path: candidate.canonical.clone(),
                     kind,
                     message: format!(
-                        "skill '{}' from {} overridden by {}",
-                        candidate.info.name, candidate.info.source, existing.info.source
+                        "skill '{}' overridden by {}",
+                        candidate.info.name,
+                        existing.canonical.display()
                     ),
                 });
             }
@@ -948,14 +1014,16 @@ fn resolve_catalog(
         )));
     }
 
-    let disabled: HashSet<String> = disabled
-        .iter()
-        .map(|name| normalize_skill_name(name))
-        .filter(|name| !name.is_empty())
-        .collect();
+    // Failed parses never produce a candidate. Filter their paths too, using
+    // logical paths for remote entries without resolving them on this host.
+    for diagnostic in &diagnostics.entries {
+        if !ignore.is_empty() && is_ignored(&normalize_lexical(&diagnostic.path), ignore) {
+            diagnostics.muted.insert(diagnostic.path.clone());
+        }
+    }
     let mut skills = BTreeMap::new();
     for (name, mut candidate) in winners {
-        if disabled.contains(&name) {
+        if diagnostics.disabled.contains(&name) {
             candidate.info.enabled = false;
         }
         skills.insert(name, candidate.info);
@@ -963,7 +1031,8 @@ fn resolve_catalog(
 
     let mut catalog = SkillCatalog {
         skills,
-        diagnostics,
+        diagnostics: diagnostics.entries,
+        muted_at_discovery: diagnostics.muted,
     };
     if let Err(SkillError::Limit(message)) = catalog.model_listing() {
         catalog.diagnostics.push(SkillDiagnostic {

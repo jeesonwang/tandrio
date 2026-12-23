@@ -1416,12 +1416,13 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     Some(SessionReplacePhase::Creating { future, request, .. }) => {
                         let abandon_path = request.abandon_path.clone();
                         let post_replace = request.post_replace.clone();
-                        Some((future.as_mut().await, abandon_path, post_replace, request.remember))
+                        let new_root = request.operation == crate::ui::UiOperation::Clearing;
+                        Some((future.as_mut().await, abandon_path, post_replace, request.remember, new_root))
                     }
                     _ => None,
                 }
             }, if matches!(rt.replace_phase, Some(SessionReplacePhase::Creating { .. })) => {
-                let Some((result, abandon_path, post_replace, remember)) = prepared else { continue };
+                let Some((result, abandon_path, post_replace, remember, new_root)) = prepared else { continue };
                 rt.replace_phase = None;
                 match result {
                     Ok(mut prepared) => {
@@ -1528,6 +1529,9 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                         publish_bound_changes(view, &rt.handle, &mut changes_rx);
                         if let Some(items) = replaced_items.as_deref() {
                             sync_changes_parent_name_from_items(items, view);
+                        }
+                        for warning in super::skill_warnings(&rt.handle, rt.skill_home.as_deref(), new_root) {
+                            view.system(&warning, SystemKind::Info);
                         }
                         let preference_saved = remember.is_some_and(|pref| rt.persist_worktree_preference(pref, view));
                         let saved = super::session_ops::PREFERENCE_SAVED;
