@@ -2688,11 +2688,13 @@ fn classifier_transcript_projects_only_completed_tool_call_occurrences() {
             vec![
                 query("skipped", "not-executed"),
                 query("repaired", "interrupted-call"),
+                query("missing", "missing-call"),
             ],
         ),
         result("call-1".into(), protocol::InvocationOutcome::Succeeded),
         result("skipped".into(), protocol::InvocationOutcome::Skipped),
         ConversationItem::tool_result("repaired", "interrupted"),
+        ConversationItem::tool_result("missing", protocol::INTERRUPTED_TOOL_RESULT),
         ConversationItem::assistant(
             "",
             vec![

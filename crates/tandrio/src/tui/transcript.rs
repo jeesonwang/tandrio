@@ -3265,7 +3265,8 @@ fn todo_write_result_failed(result: &ToolResultItem) -> bool {
         .lines()
         .next()
         .unwrap_or_default();
-    matches!(first, "interrupted" | "cancelled")
+    protocol::is_interrupted_tool_result(first)
+        || first == "cancelled"
         || first.starts_with(TODO_BRIDGE_ERROR)
         || first.starts_with("Duplicate todo ID in request:")
         || first.starts_with("invalid arguments:")
@@ -3344,7 +3345,7 @@ fn tool_status_from_result(result: &ToolResultItem) -> ToolStatus {
 }
 
 fn tool_result_failed(content: &str) -> bool {
-    content == "interrupted"
+    protocol::is_interrupted_tool_result(content)
         || content == "cancelled"
         || content.contains("permission denied")
         || content.contains("User rejected the execution")
@@ -8279,12 +8280,16 @@ mod tests {
             ("Tool execution cancelled due to earlier permission rejection for tool 'todo_write'", true),
             ("User rejected the execution for tool 'todo_write'", true),
             ("interrupted", true),
+            (protocol::INTERRUPTED_TOOL_RESULT, true),
             ("cancelled", true),
         ] {
             let ConversationItem::ToolResult(result) = ConversationItem::tool_result("id", content) else {
                 unreachable!()
             };
             assert_eq!(todo_write_result_failed(&result), failed, "{content}");
+            if matches!(content, "interrupted" | protocol::INTERRUPTED_TOOL_RESULT) {
+                assert_eq!(tool_status_from_result(&result), ToolStatus::Failed);
+            }
         }
     }
 

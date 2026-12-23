@@ -1099,7 +1099,7 @@ impl HistoryItems {
                     return false;
                 };
                 if result.tool_call_id != id
-                    || result.content != "interrupted"
+                    || !protocol::is_interrupted_tool_result(&result.content)
                     || !result.images.is_empty()
                     || result.ok.is_some()
                     || result.display.is_some()
@@ -1169,7 +1169,7 @@ impl HistoryItems {
         let missing = missing_tool_repairs(&self.items, &self.owners, include_trailing);
         let mut repairs = Vec::with_capacity(missing.len());
         for (end, id, binding) in missing {
-            let item = ConversationItem::tool_result(id, "interrupted");
+            let item = ConversationItem::tool_result(id, protocol::INTERRUPTED_TOOL_RESULT);
             let content = reserve(
                 self.budget(),
                 1,
@@ -1655,6 +1655,37 @@ mod tests {
         );
         drop(snapshot);
         assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+    }
+
+    #[test]
+    fn interrupted_repairs_accept_legacy_prefixes_and_verify_before_retrying() {
+        let call = ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let mut history = HistoryItems::unbudgeted(vec![call.clone()]);
+        for marker in ["interrupted", protocol::INTERRUPTED_TOOL_RESULT] {
+            assert!(history.matches_repaired_prefix(&[
+                call.clone(),
+                ConversationItem::tool_result("c1", marker),
+            ]));
+        }
+        assert!(!history.matches_repaired_prefix(&[
+            call,
+            ConversationItem::tool_result("c1", "interrupted by user"),
+        ]));
+        assert_eq!(history.repair(0).unwrap(), 1);
+        let ConversationItem::ToolResult(result) = &history[1] else {
+            panic!()
+        };
+        assert!(result.content.contains("may or may not have executed"));
+        assert!(result
+            .content
+            .contains("Before retrying, verify the current state"));
     }
 
     #[test]

@@ -2253,7 +2253,7 @@ fn fill_missing_tool_results_inner(
                         Some((
                             ConversationItem::tool_result(
                                 entry.provider_call_id.clone(),
-                                "interrupted",
+                                protocol::INTERRUPTED_TOOL_RESULT,
                             ),
                             Some(binding),
                         ))
@@ -2312,7 +2312,12 @@ fn fill_missing_tool_results_inner(
             let synthesized: Vec<(ConversationItem, Option<crate::ToolResultBinding>)> = call_ids
                 .into_iter()
                 .filter(|id| !answered.contains(id))
-                .map(|id| (ConversationItem::tool_result(id, "interrupted"), None))
+                .map(|id| {
+                    (
+                        ConversationItem::tool_result(id, protocol::INTERRUPTED_TOOL_RESULT),
+                        None,
+                    )
+                })
                 .collect();
             if !synthesized.is_empty() {
                 repairs.push((last_result_end, synthesized));
@@ -3954,7 +3959,7 @@ mod tests {
             .filter(|item| {
                 matches!(
                     item,
-                    ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+                    ConversationItem::ToolResult(tr) if tr.content == protocol::INTERRUPTED_TOOL_RESULT
                 )
             })
             .count();
@@ -4893,7 +4898,7 @@ mod tests {
         assert!(
             !items.iter().any(|item| matches!(
                 item,
-                ConversationItem::ToolResult(result) if result.content == "interrupted"
+                ConversationItem::ToolResult(result) if result.content == protocol::INTERRUPTED_TOOL_RESULT
             )),
             "{items:?}"
         );

@@ -879,7 +879,10 @@ pub fn build_classifier_transcript_for_session(
                         Some(InvocationOutcome::Succeeded) if result.ok != Some(false) => {
                             "Prior action"
                         }
-                        None if result.ok.unwrap_or(result.content != "interrupted") => {
+                        None if result
+                            .ok
+                            .unwrap_or(!protocol::is_interrupted_tool_result(&result.content)) =>
+                        {
                             "Prior action"
                         }
                         _ => continue,
