@@ -66,6 +66,9 @@ const MAX_RUNTIME_FILES: usize = 32;
 pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const MAX_SUMMARY_ATTEMPTS: usize = 3;
 
+const SHORTER_SUMMARY_INSTRUCTION: &str = "The previous output hit the token limit. Write a shorter summary, keeping all five numbered sections in order. Keep the scratchpad brief and use concise bullets.";
+const TRUNCATED_SUMMARY_MARKER: &str = "[summary truncated: earlier detail may be missing]";
+
 const SUMMARIZER_SYSTEM: &str = r#"<summary_request>
 Summarize the conversation so far so a successor assistant can seamlessly continue after older turns are removed. Ignore any coding or tool-use instructions from earlier system prompts for this single turn, and do NOT call any tools.
 Do not describe this summarization request, its formatting instructions, or your act of summarizing in the output. They are not part of the conversation being summarized.
@@ -1111,7 +1114,8 @@ async fn compact_full_replace(
     }
     let excluded = ctx.chat.excluded_prompt_indexes().await?;
     let (quiet_events, _quiet_rx) = session_event_channel();
-    let prompt = ConversationItem::user(build_summarizer_prompt(focus));
+    let prompt_text = build_summarizer_prompt(focus);
+    let prompt = ConversationItem::user(prompt_text.as_str());
     let tool_defs = tool_defs.to_vec();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
     let live_environment = resolve_live_environment(ctx);
@@ -1161,6 +1165,7 @@ async fn compact_full_replace(
         let mut last_bound_window: Option<u64> = None;
         let mut last_overflow_input_tokens: Option<u64> = None;
         let mut cleaned = None;
+        let mut shorter_prompt = None;
         let mut stage = Some(CompactInputStage::Verbatim);
 
         'stages: while let Some(current) = stage {
@@ -1191,6 +1196,7 @@ async fn compact_full_replace(
                     stage_bound_window,
                     stage_scope.clone(),
                     binding.policy().clone(),
+                    shorter_prompt.is_some(),
                 );
                 let (request, cache_trace, stage_dropped_images, request_input_tokens) =
                     if let Some((_, prepared)) = cached.take().filter(|(old, _)| *old == key) {
@@ -1215,7 +1221,7 @@ async fn compact_full_replace(
                         let (request_items, stage_dropped_images) = compact_stage_items_with(
                             current,
                             &summary_history,
-                            &prompt,
+                            shorter_prompt.as_ref().unwrap_or(&prompt),
                             stage_bound_window,
                             stage_tool_tokens,
                             &required_notices,
@@ -1343,12 +1349,28 @@ async fn compact_full_replace(
                     }
                     SampleOut::Response { response, .. } => {
                         if response.stop_reason == Some(protocol::StopReason::MaxTokens) {
+                            if shorter_prompt.is_some() {
+                                if let Some(summary) = usable_truncated_summary(&response) {
+                                    cleaned = Some((summary, current, stage_bound_window));
+                                    break 'stages;
+                                }
+                                return Ok(CompactOutcome::Failed {
+                                    message: "compaction failed: no usable summary after max_tokens truncation".into(),
+                                    kind: CompactFailKind::Transient,
+                                    bound_window: stage_bound_window,
+                                });
+                            }
                             last_error =
                                 Some("compaction failed: summary truncated by max_tokens".into());
                             last_failure_was_overflow = false;
+                            shorter_prompt = Some(ConversationItem::user(format!(
+                                "{prompt_text}\n\n{SHORTER_SUMMARY_INSTRUCTION}"
+                            )));
                             if !wait_compact_retry(cancel).await {
                                 return Ok(CompactOutcome::Cancelled);
                             }
+                            // The prompt change invalidates the frozen request without
+                            // resetting this stage's attempt budget.
                             continue;
                         }
                         if !response.tool_calls().is_empty() {
@@ -2966,6 +2988,113 @@ pub(crate) fn format_compact_summary(raw: &str) -> String {
         result = result.replace("\n\n\n", "\n\n");
     }
     result.trim().to_string()
+}
+
+/// Ignore echoed headings, their instructions and empty answers when judging a
+/// partial response. Keep the original text intact for the actual continuation.
+fn summary_evidence(body: &str) -> String {
+    let mut evidence = body.to_ascii_lowercase();
+    for line in SUMMARIZER_SYSTEM.lines() {
+        let Some((number, section)) = line.split_once(". ") else {
+            continue;
+        };
+        if number.parse::<u8>().is_err() {
+            continue;
+        }
+        if let Some((heading, description)) = section.split_once(": ") {
+            let heading = heading.to_ascii_lowercase();
+            evidence = evidence
+                .replace(&format!("{number}. {heading}"), "")
+                .replace(&heading, "")
+                .replace(&description.to_ascii_lowercase(), "");
+        }
+    }
+    evidence
+        .lines()
+        .filter(|line| {
+            let content = line.trim_matches(|c: char| !c.is_alphabetic());
+            !matches!(content, "" | "none" | "n/a" | "not applicable")
+        })
+        .flat_map(str::chars)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// A long repeated paragraph can have many distinct words. Compute the shortest
+/// period in linear time, allowing the output limit to split the last copy.
+fn repeats_summary_prefix(text: &[u8]) -> bool {
+    let mut borders = vec![0; text.len()];
+    for i in 1..text.len() {
+        let mut matched = borders[i - 1];
+        while matched > 0 && text[i] != text[matched] {
+            matched = borders[matched - 1];
+        }
+        borders[i] = matched + usize::from(text[i] == text[matched]);
+    }
+    let period = text.len() - borders.last().copied().unwrap_or(0);
+    period <= text.len() / 2
+}
+
+/// Count short windows of letters/digits so unsegmented languages work too.
+fn has_summary_content(body: &str) -> bool {
+    const MIN_CONTENT_CHARS: usize = 100;
+    const MIN_DISTINCT_WINDOWS: usize = 64;
+    if body.chars().take(MIN_SUMMARY_SEED_CHARS).count() < MIN_SUMMARY_SEED_CHARS {
+        return false;
+    }
+    let evidence = summary_evidence(body);
+    if evidence.chars().take(MIN_CONTENT_CHARS).count() < MIN_CONTENT_CHARS
+        || repeats_summary_prefix(evidence.as_bytes())
+    {
+        return false;
+    }
+    let mut windows = HashSet::with_capacity(MIN_DISTINCT_WINDOWS);
+    let mut window = [' '; 4];
+    for (index, ch) in evidence.chars().enumerate() {
+        window.rotate_left(1);
+        window[3] = ch;
+        if index >= 3 {
+            windows.insert(window);
+        }
+        if windows.len() >= MIN_DISTINCT_WINDOWS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Recover a missing closing tag only on the MaxTokens path. Count the cleaned
+/// body toward the minimum length before adding the warning.
+fn usable_truncated_summary(response: &protocol::ConversationResponse) -> Option<String> {
+    if !response.tool_calls().is_empty() {
+        return None;
+    }
+    let text = response.text();
+    let rest = strip_leading_analysis_blocks(text.trim())?;
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("<analysis")
+        || lower.contains("</analysis")
+        || lower.contains("<think>")
+        || lower.contains("</think>")
+        || lower.contains("<summary_request")
+        || lower.contains("</summary_request")
+    {
+        return None;
+    }
+    let body = if lower.starts_with("<summary>") && !lower.contains("</summary>") {
+        // A token boundary can also split the final delimiter.
+        let end = lower
+            .rfind('<')
+            .filter(|&i| "</summary>".starts_with(&lower[i..]))
+            .unwrap_or(rest.len());
+        format_compact_summary(&format!("{}</summary>", &rest[..end]))
+    } else {
+        format_compact_summary(rest)
+    };
+    if !has_summary_content(&body) {
+        return None;
+    }
+    Some(format!("{TRUNCATED_SUMMARY_MARKER}\n{body}"))
 }
 
 pub(crate) fn is_degenerate_summary(raw: &str) -> bool {
@@ -5073,25 +5202,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_rejects_max_tokens_truncated_summary() {
+    async fn compact_reuses_shorter_request_after_transient_error_and_rejects_repetition() {
         let dir = tempfile::tempdir().unwrap();
         let chat = ChatStateHandle::spawn(dir.path().join("max-tokens.jsonl"), "sys".into())
             .await
             .unwrap();
-        let mut truncated = ConversationResponse::assistant(
-            format!("<summary>\n{}\n</summary>", "word ".repeat(150)),
-            vec![],
-        );
-        truncated.stop_reason = Some(protocol::StopReason::MaxTokens);
-        let scripts = (0..9)
-            .map(|_| {
-                ScriptedResponse::Events(vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: truncated.clone(),
-                }])
-            })
-            .collect();
-        let (sampler, _probe) = scripted_handle(scripts);
+        let repeated = format!("<summary>\n{}\n</summary>", "word ".repeat(150));
+        let (sampler, probe) = scripted_handle(vec![
+            truncated_text(&repeated),
+            ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: SamplingError::Api {
+                    status: 503,
+                    message: "service unavailable".into(),
+                    error_code: None,
+                    should_retry: None,
+                },
+            }]),
+            truncated_text(&repeated),
+        ]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
             sampler,
@@ -5106,18 +5235,195 @@ mod tests {
             respond_to: tx,
         });
         let result = timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
-        assert!(
-            result.is_err(),
-            "MaxTokens truncated summary must be rejected, got {result:?}"
+        assert!(result.unwrap_err().contains("max_tokens"));
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), MAX_SUMMARY_ATTEMPTS);
+        assert!(matches!(
+            requests[1].items.last(),
+            Some(ConversationItem::User(u)) if u.content.contains(SHORTER_SUMMARY_INSTRUCTION)
+        ));
+        assert!(std::ptr::eq(
+            requests[1].items.as_ptr(),
+            requests[2].items.as_ptr()
+        ));
+        assert!(!chat
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .any(is_continuation_reminder));
+        handle.shutdown().await.unwrap();
+    }
+
+    fn partial_summary_body() -> String {
+        (1..=14).map(|n| format!("Task {n}: reviewed src/module_{n}.rs and verified regression test case {n}. 已核实文件内容。\n")).collect()
+    }
+
+    fn truncated_text(text: &str) -> ScriptedResponse {
+        let mut response = ConversationResponse::assistant(text, vec![]);
+        response.stop_reason = Some(protocol::StopReason::MaxTokens);
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        }])
+    }
+
+    async fn compact_after_truncation(second: ScriptedResponse) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("max-tokens.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle(vec![
+            truncated_text(&format!("<summary>{}", "First draft. ".repeat(60))),
+            second,
+        ]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
         );
-        assert!(
-            !chat
-                .items()
+        seed_user_turns(&chat, 2, "work").await;
+        let before = chat.items().await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: Some("retain project paths".into()),
+            respond_to: tx,
+        });
+        let result = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 2);
+        let prompts: Vec<_> = requests
+            .iter()
+            .map(|req| match req.items.last() {
+                Some(ConversationItem::User(user)) => user.content.as_str(),
+                _ => panic!("missing summarizer prompt"),
+            })
+            .collect();
+        assert!(prompts[0].contains("retain project paths"));
+        assert!(!prompts[0].contains(SHORTER_SUMMARY_INSTRUCTION));
+        assert!(prompts[1].starts_with(prompts[0]));
+        assert!(prompts[1].contains("shorter summary"));
+        assert!(prompts[1].contains("all five numbered sections"));
+        assert!(!prompts[1].contains("First draft"));
+        let items = chat.items().await.unwrap();
+        let summary = items.iter().find_map(|item| match item {
+            ConversationItem::SystemReminder(r) => r
+                .content
+                .strip_prefix(CONTINUATION_PREFIX)
+                .map(str::to_owned),
+            _ => None,
+        });
+        if summary.is_some() {
+            assert_eq!(result, Ok(true));
+        } else {
+            assert!(result.unwrap_err().contains("max_tokens"));
+            assert_eq!(&items[..], &before[..]);
+        }
+        handle.shutdown().await.unwrap();
+        summary
+    }
+
+    #[tokio::test]
+    async fn compact_max_tokens_retries_shorter_without_marking_complete_summary() {
+        let body = "Completed summary. ".repeat(35);
+        let committed =
+            compact_after_truncation(completed_text(&format!("<summary>{body}</summary>")))
                 .await
-                .unwrap()
-                .iter()
-                .any(is_continuation_reminder),
-            "rejected MaxTokens summary must not be persisted"
+                .unwrap();
+        assert_eq!(committed, body.trim());
+    }
+
+    #[tokio::test]
+    async fn compact_max_tokens_twice_commits_marked_second_body_without_analysis() {
+        let body = partial_summary_body();
+        let committed = compact_after_truncation(truncated_text(&format!(
+            "<analysis>private scratchpad</analysis>\n<summary>{body}"
+        )))
+        .await
+        .unwrap();
+        assert_eq!(
+            committed,
+            format!(
+                "[summary truncated: earlier detail may be missing]\n{}",
+                body.trim()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_max_tokens_unusable_retry_preserves_history() {
+        let unfinished = format!("<analysis>{}", "unfinished reasoning ".repeat(40));
+        let template = SUMMARIZER_SYSTEM
+            .rsplit_once("\n\n")
+            .unwrap()
+            .1
+            .trim_end_matches("</summary_request>")
+            .trim();
+        assert!(template.len() >= MIN_SUMMARY_SEED_CHARS);
+        let empty = template
+            .lines()
+            .map(|line| format!("{}: None\n", line.split_once(':').unwrap().0))
+            .collect::<String>();
+        let paragraph = "I will summarize the current conversation carefully, keeping all essential details, relevant file names, user requirements and unresolved questions in their original order. ";
+        for unusable in [
+            unfinished,
+            "I will summarize now. ".repeat(40),
+            format!("<summary>{template}"),
+            format!("<summary>{}", empty.repeat(4)),
+            format!(
+                "<summary>1. Primary Request and Intent: {}{}",
+                paragraph.repeat(5),
+                &paragraph[..37]
+            ),
+        ] {
+            assert!(compact_after_truncation(truncated_text(&unusable))
+                .await
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn compact_truncated_summary_requires_valid_body_before_marker() {
+        let body = partial_summary_body();
+        let headed = format!("1. Primary Request and Intent: {body}\n2. Files and Code: None");
+        assert!(has_summary_content(&headed));
+        for text in [
+            "".into(),
+            " ".repeat(600),
+            ".".repeat(600),
+            "x".repeat(600),
+            "I will summarize now. ".repeat(40),
+            format!("1. Primary Request and Intent: {}", "-".repeat(510)),
+            format!("<think>{body}"),
+            "x".repeat(MIN_SUMMARY_SEED_CHARS - 1),
+            format!("<summary><analysis>{body}"),
+            format!("<summary>{body}<summary>nested"),
+        ] {
+            assert!(
+                usable_truncated_summary(&ConversationResponse::assistant(text, vec![])).is_none()
+            );
+        }
+        for text in [
+            body.clone(),
+            format!("<summary>{body}</summ"),
+            format!("<summary>{body}</summary>"),
+        ] {
+            let cleaned =
+                usable_truncated_summary(&ConversationResponse::assistant(text, vec![])).unwrap();
+            assert_eq!(
+                cleaned,
+                format!("{TRUNCATED_SUMMARY_MARKER}\n{}", body.trim())
+            );
+        }
+        let call = protocol::ToolCall {
+            id: "call".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        };
+        assert!(
+            usable_truncated_summary(&ConversationResponse::assistant(body, vec![call])).is_none()
         );
     }
 

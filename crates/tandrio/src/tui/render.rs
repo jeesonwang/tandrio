@@ -3064,7 +3064,7 @@ fn display_cols(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-pub(super) fn truncate_middle(s: &str, max_cols: usize) -> String {
+pub(crate) fn truncate_middle(s: &str, max_cols: usize) -> String {
     if display_cols(s) <= max_cols {
         return s.to_string();
     }

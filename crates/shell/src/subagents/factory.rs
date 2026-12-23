@@ -1800,7 +1800,7 @@ mod tests {
         )));
         assert!(items.iter().any(|item| matches!(
             item,
-            ConversationItem::ToolResult(tr) if tr.tool_call_id == "c_open" && tr.content == "interrupted"
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == "c_open" && tr.content == protocol::INTERRUPTED_TOOL_RESULT
         )));
         assert!(items.iter().any(|item| matches!(
             item,

@@ -1126,7 +1126,7 @@ async fn client_user_repairs_open_tool_call_before_append() {
         matches!(
             item,
             ConversationItem::ToolResult(result)
-                if result.tool_call_id == "call-1" && result.content == "interrupted"
+                if result.tool_call_id == "call-1" && result.content == protocol::INTERRUPTED_TOOL_RESULT
         )
     });
     let user_at = items.iter().position(|item| {

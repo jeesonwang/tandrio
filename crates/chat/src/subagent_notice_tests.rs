@@ -178,7 +178,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     drop(broken);
     let repaired = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let items = repaired.items().await.unwrap();
-    assert!(items.iter().any(|item| matches!(item, ConversationItem::ToolResult(r) if r.content == "interrupted" && r.tool_call_id == "only")));
+    assert!(items.iter().any(|item| matches!(item, ConversationItem::ToolResult(r) if r.content == protocol::INTERRUPTED_TOOL_RESULT && r.tool_call_id == "only")));
     let user_at = items
         .iter()
         .position(|item| matches!(item, ConversationItem::User(u) if u.content == "real-user"))
@@ -186,7 +186,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     let synthetic = items
         .iter()
         .position(
-            |item| matches!(item, ConversationItem::ToolResult(r) if r.content == "interrupted"),
+            |item| matches!(item, ConversationItem::ToolResult(r) if r.content == protocol::INTERRUPTED_TOOL_RESULT),
         )
         .unwrap();
     assert!(synthetic < user_at, "{items:?}");

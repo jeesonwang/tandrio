@@ -54,6 +54,8 @@ pub enum SkillDiagnosticKind {
     UnknownField,
     UnsupportedExecution,
     OutsideRoot,
+    /// A configured root is absent. Unlike an I/O failure, the scan is complete.
+    MissingPath,
     Io,
     Limit,
     NotUtf8,

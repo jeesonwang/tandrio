@@ -332,6 +332,16 @@ pub struct AssistantItem {
     pub responses_tool_ids_paired: Option<bool>,
 }
 
+/// Synthetic result for a call whose execution outcome was never recorded.
+pub const INTERRUPTED_TOOL_RESULT: &str = "Tool result unavailable: the session was interrupted before this call's outcome was recorded. \
+    The call may or may not have executed, and side effects may already have occurred. \
+    Before retrying, verify the current state (e.g. git history, file contents, or remote state). Do not repeat the call blindly.";
+
+/// Recognize both the original persisted marker and the current repair text.
+pub fn is_interrupted_tool_result(content: &str) -> bool {
+    matches!(content, "interrupted" | INTERRUPTED_TOOL_RESULT)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolResultItem {
     pub tool_call_id: String,

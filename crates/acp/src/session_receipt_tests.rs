@@ -477,6 +477,8 @@ async fn fixture_for_terminal_sampler_in_namespace(
     let mut session = None;
     let mut setup_frames = 0usize;
     let mut setup_bytes = 0usize;
+    // Allow a slow CI runner to stall during startup without renewing the budget per frame.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     for (id, method, params) in [
         (
             "init",
@@ -498,11 +500,17 @@ async fn fixture_for_terminal_sampler_in_namespace(
         ),
     ] {
         let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        client
-            .get_mut()
-            .write_all(format!("{request}\n").as_bytes())
+        let request = format!("{request}\n");
+        tokio::time::timeout_at(deadline, client.get_mut().write_all(request.as_bytes()))
             .await
+            .unwrap_or_else(|_| panic!("ACP v{version} fixture timed out sending {method}"))
             .unwrap();
+        let read_timeout = |_| {
+            panic!(
+                "ACP v{version} fixture timed out waiting for {method} (driver finished: {})",
+                driver.is_finished()
+            )
+        };
         loop {
             let response: Value = if bounded_setup {
                 setup_frames += 1;
@@ -511,12 +519,12 @@ async fn fixture_for_terminal_sampler_in_namespace(
                     "local-owner inconclusive: setup frame count"
                 );
                 let mut bytes = Vec::new();
-                let n = tokio::time::timeout(
-                    Duration::from_secs(3),
+                let n = tokio::time::timeout_at(
+                    deadline,
                     (&mut client).take(65537).read_until(b'\n', &mut bytes),
                 )
                 .await
-                .unwrap()
+                .unwrap_or_else(read_timeout)
                 .unwrap();
                 assert!(
                     n > 0 && bytes.len() <= 65536 && bytes.last() == Some(&b'\n'),
@@ -530,10 +538,11 @@ async fn fixture_for_terminal_sampler_in_namespace(
                 serde_json::from_slice(&bytes).unwrap()
             } else {
                 let mut line = String::new();
-                tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut line))
+                let n = tokio::time::timeout_at(deadline, client.read_line(&mut line))
                     .await
-                    .unwrap()
+                    .unwrap_or_else(read_timeout)
                     .unwrap();
+                assert!(n > 0, "ACP v{version} fixture EOF waiting for {method}");
                 serde_json::from_str(&line).unwrap()
             };
             if response["id"] == id {
@@ -546,13 +555,13 @@ async fn fixture_for_terminal_sampler_in_namespace(
         }
     }
     let cell = gateway.lifecycle().session(&session.unwrap()).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout_at(deadline, async {
         while !cell.inner.live_ready.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("ACP v{version} fixture timed out waiting for live_ready"));
     let _ = fixture_cleanup.0.take();
     (home, gateway, cell, driver, client)
 }

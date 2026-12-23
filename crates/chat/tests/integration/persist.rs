@@ -225,7 +225,7 @@ async fn fills_missing_tool_results_with_interrupted() {
     match items.last() {
         Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c2");
-            assert_eq!(tr.content, "interrupted");
+            assert_eq!(tr.content, protocol::INTERRUPTED_TOOL_RESULT);
         }
         other => panic!("{other:?}"),
     }
@@ -234,9 +234,49 @@ async fn fills_missing_tool_results_with_interrupted() {
     match on_disk.last() {
         Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c2");
-            assert_eq!(tr.content, "interrupted");
+            assert_eq!(tr.content, protocol::INTERRUPTED_TOOL_RESULT);
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn resume_preserves_recorded_results_and_prompt_prefix() {
+    for content in ["ok", "interrupted"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let original = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", content),
+        ];
+        let mut bytes = Vec::new();
+        for item in &original {
+            serde_json::to_writer(&mut bytes, item).unwrap();
+            bytes.push(b'\n');
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let built = chat
+            .build_request(
+                Vec::new(),
+                ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(built.request.items, original);
+        chat.shutdown_history().await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 }
 
@@ -275,7 +315,7 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
     match req.items.get(3) {
         Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
-            assert_eq!(tr.content, "interrupted");
+            assert_eq!(tr.content, protocol::INTERRUPTED_TOOL_RESULT);
         }
         other => panic!("{other:?}"),
     }
@@ -316,7 +356,7 @@ async fn push_user_repairs_dangling_tool_calls_before_build_request() {
     match items.get(3) {
         Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
-            assert_eq!(tr.content, "interrupted");
+            assert_eq!(tr.content, protocol::INTERRUPTED_TOOL_RESULT);
         }
         other => panic!(
             "turn-starting user must persist interrupted before build_request, got {other:?}"
@@ -369,7 +409,7 @@ async fn environment_context_user_does_not_repair_dangling_tool_calls() {
     );
     assert!(
         !items.iter().any(|item| {
-            matches!(item, ConversationItem::ToolResult(tr) if tr.content == "interrupted")
+            matches!(item, ConversationItem::ToolResult(tr) if tr.content == protocol::INTERRUPTED_TOOL_RESULT)
         }),
         "environment context push must leave dangling tool calls unrepaired: {items:?}"
     );
@@ -494,7 +534,7 @@ async fn fill_missing_tool_results_skips_reasoning_between_assistant_and_result(
         .filter(|item| {
             matches!(
                 item,
-                ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+                ConversationItem::ToolResult(tr) if tr.content == protocol::INTERRUPTED_TOOL_RESULT
             )
         })
         .count();
@@ -539,7 +579,7 @@ async fn fill_missing_tool_results_skips_session_meta_between_assistant_and_resu
         .filter(|item| {
             matches!(
                 item,
-                ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+                ConversationItem::ToolResult(tr) if tr.content == protocol::INTERRUPTED_TOOL_RESULT
             )
         })
         .count();
@@ -924,7 +964,7 @@ async fn spawn_forked_preserves_unclosed_tools_until_first_build_request_fills_i
         .iter()
         .enumerate()
         .filter_map(|(idx, i)| {
-            matches!(i, ConversationItem::ToolResult(r) if r.content == "interrupted")
+            matches!(i, ConversationItem::ToolResult(r) if r.content == protocol::INTERRUPTED_TOOL_RESULT)
                 .then_some(idx)
         })
         .collect();

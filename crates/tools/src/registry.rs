@@ -420,6 +420,54 @@ impl ToolSnapshot {
         }
     }
 
+    /// Suggest only tools declared for direct use. A fork inherits its parent's
+    /// declarations, which can differ from a freshly planned tool surface.
+    pub fn format_lookup_error(&self, error: &ToolLookupError) -> String {
+        use crate::name_match::{whole_name_match, NameMatch, MAX_NAME_BYTES};
+
+        let mut message = error.to_string();
+        let ToolLookupError::Unknown { name } = error else {
+            return message;
+        };
+        let visible: Vec<&str> = match self.inherited_declared_names() {
+            Some(names) => names
+                .iter()
+                .map(String::as_str)
+                .filter(|n| self.contains(n))
+                .collect(),
+            None => self
+                .plan_surface()
+                .active_specs
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect(),
+        };
+        if !name.is_empty() && name.len() <= MAX_NAME_BYTES {
+            let query = name.to_ascii_lowercase();
+            let mut matches: Vec<_> = visible
+                .iter()
+                .copied()
+                .filter(|candidate| candidate.len() <= MAX_NAME_BYTES)
+                .filter_map(|candidate| {
+                    let score = whole_name_match(&query, &candidate.to_ascii_lowercase());
+                    (score.0 != NameMatch::Distant).then_some((score, candidate))
+                })
+                .collect();
+            matches.sort_unstable();
+            let suggestions: Vec<_> = matches.into_iter().take(3).map(|(_, name)| name).collect();
+            if !suggestions.is_empty() {
+                message.push_str(&format!(". Did you mean: {}?", suggestions.join(", ")));
+            }
+        }
+        if self.is_bridge_available() && visible.contains(&"tool_search") {
+            if !message.ends_with('?') {
+                message.push('.');
+            }
+            message.push_str(" Other tools can be discovered with tool_search.");
+        }
+        message
+    }
+
     pub(crate) fn has_registered(&self, name: &str) -> bool {
         self.tools.contains_key(name)
     }
@@ -448,7 +496,7 @@ impl ToolSnapshot {
         let registered = match self.resolve_allowed(name) {
             Ok(registered) => registered,
             Err(err) => {
-                let message = err.to_string();
+                let message = self.format_lookup_error(&err);
                 return ToolRunResult::new(false, message.clone(), message);
             }
         };

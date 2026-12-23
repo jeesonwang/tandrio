@@ -2150,7 +2150,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
         .enumerate()
         .filter(|(idx, i)| {
             *idx < aborted_pos
-                && matches!(i, ConversationItem::ToolResult(r) if r.content == "interrupted")
+                && matches!(i, ConversationItem::ToolResult(r) if r.content == protocol::INTERRUPTED_TOOL_RESULT)
         })
         .count();
     assert_eq!(

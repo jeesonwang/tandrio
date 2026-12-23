@@ -2253,7 +2253,7 @@ fn fill_missing_tool_results_inner(
                         Some((
                             ConversationItem::tool_result(
                                 entry.provider_call_id.clone(),
-                                "interrupted",
+                                protocol::INTERRUPTED_TOOL_RESULT,
                             ),
                             Some(binding),
                         ))
@@ -2312,7 +2312,12 @@ fn fill_missing_tool_results_inner(
             let synthesized: Vec<(ConversationItem, Option<crate::ToolResultBinding>)> = call_ids
                 .into_iter()
                 .filter(|id| !answered.contains(id))
-                .map(|id| (ConversationItem::tool_result(id, "interrupted"), None))
+                .map(|id| {
+                    (
+                        ConversationItem::tool_result(id, protocol::INTERRUPTED_TOOL_RESULT),
+                        None,
+                    )
+                })
                 .collect();
             if !synthesized.is_empty() {
                 repairs.push((last_result_end, synthesized));
@@ -3287,6 +3292,15 @@ fn macos_sync(file: &std::fs::File, command: libc::c_int) -> io::Result<()> {
 }
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    open_existing_regular(path, false)
+}
+
+/// Probe writer access without creating, truncating or changing permissions.
+pub(crate) fn open_existing_writable_regular(path: &Path) -> io::Result<std::fs::File> {
+    open_existing_regular(path, true)
+}
+
+fn open_existing_regular(path: &Path, writable: bool) -> io::Result<std::fs::File> {
     #[cfg(not(unix))]
     {
         let pre = std::fs::symlink_metadata(path)?;
@@ -3298,7 +3312,7 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
         }
     }
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+    options.read(true).write(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -3306,6 +3320,9 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
+    if writable && meta.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -3954,7 +3971,7 @@ mod tests {
             .filter(|item| {
                 matches!(
                     item,
-                    ConversationItem::ToolResult(tr) if tr.content == "interrupted"
+                    ConversationItem::ToolResult(tr) if tr.content == protocol::INTERRUPTED_TOOL_RESULT
                 )
             })
             .count();
@@ -4893,7 +4910,7 @@ mod tests {
         assert!(
             !items.iter().any(|item| matches!(
                 item,
-                ConversationItem::ToolResult(result) if result.content == "interrupted"
+                ConversationItem::ToolResult(result) if result.content == protocol::INTERRUPTED_TOOL_RESULT
             )),
             "{items:?}"
         );

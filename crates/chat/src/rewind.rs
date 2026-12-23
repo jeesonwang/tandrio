@@ -508,12 +508,17 @@ const MAX_REWIND_POINTS_FILE_BYTES: usize = 128 * 1024 * 1024;
 
 async fn scan_points(path: &Path) -> Result<ScannedPoints, RewindLoadError> {
     let path = path.to_path_buf();
-    let read_res = tokio::task::spawn_blocking(move || {
-        crate::persist::read_regular_bounded(&path, MAX_REWIND_POINTS_FILE_BYTES)
-    })
-    .await
-    .map_err(|err| std::io::Error::other(format!("rewind scan task failed: {err}")))?;
-    let bytes = match read_res {
+    tokio::task::spawn_blocking(move || scan_points_blocking(&path))
+        .await
+        .map_err(|err| std::io::Error::other(format!("rewind scan task failed: {err}")))?
+}
+
+pub(crate) fn points_are_readable(session: &Path) -> bool {
+    scan_points_blocking(&rewind_points_path(session)).is_ok()
+}
+
+fn scan_points_blocking(path: &Path) -> Result<ScannedPoints, RewindLoadError> {
+    let bytes = match crate::persist::read_regular_bounded(path, MAX_REWIND_POINTS_FILE_BYTES) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ScannedPoints {

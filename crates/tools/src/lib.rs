@@ -13,6 +13,7 @@ mod file_read_state;
 pub mod implementations;
 pub mod interaction;
 pub use interaction::run_pattern_worker;
+mod name_match;
 mod paths;
 pub mod permission;
 mod presentation;

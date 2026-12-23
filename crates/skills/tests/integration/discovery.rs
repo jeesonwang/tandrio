@@ -251,10 +251,11 @@ fn same_level_conflict_picks_lexicographic_path() {
         .unwrap()
         .path
         .ends_with("aaa/SKILL.md"));
+    let winner = catalog.resolve("clash").unwrap().path.display().to_string();
     assert!(catalog
         .diagnostics()
         .iter()
-        .any(|d| d.kind == SkillDiagnosticKind::Conflict));
+        .any(|d| d.kind == SkillDiagnosticKind::Conflict && d.message.contains(&winner)));
 }
 
 #[test]
@@ -661,10 +662,16 @@ fn overridden_skill_is_diagnosed() {
     )
     .unwrap();
     assert_eq!(desc(&catalog, "review"), "near-native");
+    let winner = catalog
+        .resolve("review")
+        .unwrap()
+        .path
+        .display()
+        .to_string();
     assert!(catalog
         .diagnostics()
         .iter()
-        .any(|d| d.kind == SkillDiagnosticKind::Overridden));
+        .any(|d| d.kind == SkillDiagnosticKind::Overridden && d.message.contains(&winner)));
 }
 
 #[test]
@@ -698,4 +705,79 @@ fn title_case_name_is_cataloged_as_slug() {
         "{:?}",
         catalog.diagnostics()
     );
+}
+
+#[test]
+fn only_explicit_missing_skill_paths_are_diagnosed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let roots = roots_for(cwd, Some(cwd), None, None);
+    let mut config = SkillsConfig::default();
+    assert!(discover(&roots, &config).unwrap().diagnostics().is_empty());
+    config.paths.push("missing".into());
+    let catalog = discover(&roots, &config).unwrap();
+    assert_eq!(catalog.diagnostics().len(), 1);
+    let diagnostic = &catalog.diagnostics()[0];
+    assert_eq!(diagnostic.kind, SkillDiagnosticKind::MissingPath);
+    assert_eq!(diagnostic.path, cwd.join("missing"));
+}
+
+#[test]
+fn startup_diagnostics_normalize_missing_ignored_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::create_dir(cwd.join("existing")).unwrap();
+    let config = SkillsConfig {
+        paths: vec!["existing/../missing".into(), "missing-other".into()],
+        ignore: vec!["existing/../missing".into()],
+        ..Default::default()
+    };
+    let catalog = discover(&roots_for(cwd, Some(cwd), None, None), &config).unwrap();
+    let visible: Vec<_> = catalog.startup_diagnostics().collect();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].path, cwd.join("missing-other"));
+    assert_eq!(catalog.diagnostics().len(), 2);
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .all(|d| d.kind == SkillDiagnosticKind::MissingPath));
+}
+
+#[test]
+fn startup_diagnostics_filter_paths_and_resolved_names_without_losing_details() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let root = cwd.join(".agents/skills");
+    for (folder, body) in [
+        ("ignored/broken", "---\nname: [invalid\n---\nBody"),
+        ("ignored/extra", "---\nunknown: true\n---\nBody"),
+        (
+            "custom",
+            "---\nname: Disabled_Name\nunknown: true\n---\nBody",
+        ),
+        (
+            "custom-invalid",
+            "---\nname: disabled-name\ndescription: ''\n---\nBody",
+        ),
+        ("visible", "---\nname: visible\ndescription: ''\n---\nBody"),
+    ] {
+        let path = root.join(folder);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("SKILL.md"), body).unwrap();
+    }
+    let config = SkillsConfig {
+        disabled: vec!["disabled-name".into()],
+        ignore: vec![".agents/skills/ignored".into()],
+        ..Default::default()
+    };
+    let catalog = discover(&roots_for(cwd, Some(cwd), None, None), &config).unwrap();
+    let visible: Vec<_> = catalog.startup_diagnostics().collect();
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].path.ends_with("visible/SKILL.md"));
+    assert_eq!(catalog.diagnostics().len(), 6);
+    assert!(catalog
+        .diagnostics()
+        .iter()
+        .any(|d| d.path.ends_with("ignored/broken/SKILL.md")));
+    assert!(!catalog.get("disabled-name").unwrap().enabled);
 }
