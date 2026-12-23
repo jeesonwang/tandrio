@@ -404,7 +404,8 @@ pub(crate) struct LayoutRequest {
     pub card_footer_rows: u16,
     pub confirmation: bool,
     pub cue: bool,
-    pub toast: bool,
+    /// One base row participates in compaction. Continuations use spare rows only.
+    pub toast_rows: u16,
     pub toast_urgent: bool,
     pub status: bool,
     pub todo_list_rows: u16,
@@ -1339,20 +1340,22 @@ fn stack_screen(
     }
 }
 
+fn readable_transcript_rows(height: u16) -> u16 {
+    match height {
+        24.. => 6,
+        16.. => 4,
+        _ => 2,
+    }
+}
+
 fn compact_request(mut req: LayoutRequest) -> LayoutRequest {
     if req.permission || req.slash_rows > 0 || req.height < 10 {
         return req;
     }
-    let transcript = if req.height >= 24 {
-        6
-    } else if req.height >= 16 {
-        4
-    } else {
-        2
-    };
+    let transcript = readable_transcript_rows(req.height);
     let packed = req.height.saturating_sub(outer_vpad(req.height));
     // Header, footer, header gap, input borders, and a readable transcript.
-    let fixed = 5 + transcript + u16::from(req.status) + u16::from(req.toast) + u16::from(req.cue);
+    let fixed = 5 + transcript + u16::from(req.status) + req.toast_rows.min(1) + u16::from(req.cue);
     let budget = packed.saturating_sub(fixed);
     let mut input = req.input_content_rows.clamp(1, 6);
     let fits = |todo: u16, queue: u16, input: u16| {
@@ -1402,7 +1405,7 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
     let mut header = 1u16;
     let mut footer = 1u16;
     let mut status = u16::from(req.status);
-    let mut toast = u16::from(req.toast);
+    let mut toast = req.toast_rows.min(1);
     let mut cue = u16::from(req.cue && !has_perm && !has_slash);
     let mut confirmation = if req.confirmation { 2u16 } else { 0 }.min(pack_h);
     let desired_input = req.input_content_rows.clamp(1, 6).saturating_add(2);
@@ -1689,6 +1692,14 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
         extra = extra.saturating_sub(grow);
     }
     trans = trans.saturating_add(extra);
+    // Never shrink the composer, queue, status or a readable transcript for
+    // additional error text. The cue pass uses the same budget.
+    if toast > 0 && req.toast_urgent && h >= 10 {
+        let spare = trans.saturating_sub(readable_transcript_rows(h));
+        let grow = req.toast_rows.saturating_sub(toast).min(spare);
+        toast += grow;
+        trans -= grow;
+    }
 
     fold_header_into_status_row(stack_screen(
         LayoutMode::Normal,
@@ -2118,7 +2129,7 @@ mod tests {
             card_footer_rows: 0,
             confirmation: false,
             cue: false,
-            toast: false,
+            toast_rows: 0,
             toast_urgent: false,
             status: false,
             queue_list_rows: 0,
@@ -2473,7 +2484,7 @@ mod tests {
         perm.permission_body_lines = 8;
         perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         perm.cue = true;
-        perm.toast = true;
+        perm.toast_rows = 1;
         perm.status = true;
         perm.input_content_rows = 6;
         let screen = allocate_screen(perm);
@@ -2486,7 +2497,7 @@ mod tests {
         slash.rail_cols = 30;
         slash.slash_rows = 8;
         slash.cue = true;
-        slash.toast = true;
+        slash.toast_rows = 1;
         slash.status = true;
         slash.input_content_rows = 6;
         let screen = allocate_screen(slash);
@@ -2812,7 +2823,7 @@ mod tests {
                 for (slash, panels) in [(0usize, false), (8, false), (8, true)] {
                     for confirmation in [false, true] {
                         for cue in [false, true] {
-                            for toast in [false, true] {
+                            for toast in [0, 1, 3] {
                                 for status in [false, true] {
                                     let mut r = req(w, h);
                                     r.permission = permission;
@@ -2829,7 +2840,8 @@ mod tests {
                                     }
                                     r.confirmation = confirmation;
                                     r.cue = cue;
-                                    r.toast = toast;
+                                    r.toast_rows = toast;
+                                    r.toast_urgent = toast > 1;
                                     r.status = status;
                                     r.input_content_rows = 6;
                                     let screen = allocate_screen(r);
@@ -2907,7 +2919,7 @@ mod tests {
         perm.permission_body_lines = 8;
         perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         perm.cue = true;
-        perm.toast = true;
+        perm.toast_rows = 1;
         perm.status = true;
         perm.input_content_rows = 6;
         let screen = allocate_screen(perm);
@@ -2949,7 +2961,7 @@ mod tests {
         let mut slash = req(80, 16);
         slash.slash_rows = 8;
         slash.cue = true;
-        slash.toast = true;
+        slash.toast_rows = 1;
         slash.status = true;
         slash.input_content_rows = 6;
         let mut closed = slash.clone();
@@ -2968,7 +2980,7 @@ mod tests {
         perm.permission_body_lines = 8;
         perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         perm.cue = true;
-        perm.toast = true;
+        perm.toast_rows = 1;
         perm.status = true;
         let screen = allocate_screen(perm);
         assert_eq!(screen.mode, LayoutMode::PermissionTiny);
@@ -3042,10 +3054,43 @@ mod tests {
     }
 
     #[test]
+    fn error_toast_only_uses_rows_above_the_readable_transcript_budget() {
+        let mut heights = std::collections::BTreeSet::new();
+        for height in 6..=32 {
+            let mut r = req(60, height);
+            r.input_content_rows = 4;
+            r.todo_list_rows = 3;
+            r.queue_list_rows = 3;
+            r.status = true;
+            r.cue = true;
+            r.toast_urgent = true;
+            r.toast_rows = 1;
+            let baseline = allocate_screen(r.clone());
+            r.toast_rows = 3;
+            let expanded = allocate_screen(r);
+            assert_eq!(expanded.input, baseline.input);
+            assert_eq!(expanded.footer, baseline.footer);
+            assert_eq!(expanded.queue_list, baseline.queue_list);
+            assert_eq!(expanded.todo_list, baseline.todo_list);
+            assert_eq!(expanded.status, baseline.status);
+            assert_eq!(expanded.cue.height, baseline.cue.height);
+            assert_eq!(expanded.heights_sum(), baseline.heights_sum());
+            let minimum = readable_transcript_rows(height).min(baseline.transcript.height);
+            assert!(expanded.transcript.height >= minimum);
+            if height < 10 {
+                assert_eq!(expanded, baseline);
+            } else {
+                heights.insert(expanded.toast.height);
+            }
+        }
+        assert_eq!(heights, [1, 2, 3].into_iter().collect());
+    }
+
+    #[test]
     fn toast_cut_before_cue_at_normal_height() {
         let mut r = req(80, 24);
         r.cue = true;
-        r.toast = true;
+        r.toast_rows = 1;
         r.status = true;
         let screen = allocate_screen(r);
         assert_eq!(screen.mode, LayoutMode::Normal);
@@ -3055,7 +3100,7 @@ mod tests {
 
         let mut tight = req(80, 7);
         tight.cue = true;
-        tight.toast = true;
+        tight.toast_rows = 1;
         tight.status = true;
         let screen = allocate_screen(tight);
         assert_eq!(screen.toast.height, 0);

@@ -2401,3 +2401,25 @@ fn clicking_rail_changes_summary_opens_changes_panel() {
     v.draw().expect("changes panel draw");
     assert!(buffer_has(&v, "Changes this turn"), "{}", v.test_backend());
 }
+
+#[test]
+fn rail_error_toast_uses_the_left_column_and_leaves_rail_hits_unchanged() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    show_todos(&mut v, vec![todo("ship the rail")]);
+    v.draw().unwrap();
+    let rail = v.geometry.rail_area;
+    let todo_area = v.geometry.todo_list_area;
+    let page = v.page;
+    let input = v.geometry.input_area;
+    let message = "Failed to open the selected model. Check the provider in config.toml.";
+    assert!(message.len() < v.content_cols() && message.len() > input.width as usize);
+    v.toast(message, Duration::from_secs(2), ToastKind::Danger);
+    v.draw().unwrap();
+    assert_eq!(v.page, page - 2);
+    assert_eq!(v.geometry.rail_area, rail);
+    assert_eq!(v.geometry.todo_list_area, todo_area);
+    assert_eq!(v.geometry.input_area, input);
+    let first = find_row(&v, "Failed to open").unwrap();
+    assert!(buffer_row_in(&v, input, first + 1).contains("config.toml."));
+    assert!(buffer_has(&v, "ship the rail"));
+}

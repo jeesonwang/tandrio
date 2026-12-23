@@ -229,8 +229,16 @@ fn polish_truncated_errors_show_a_status_detail_hint() {
         ToastKind::Danger,
     );
     v.draw().unwrap();
-    assert!(buffer_has(&v, "/status"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "…"), "{}", v.test_backend());
+    let first = find_row(&v, "Cannot delete session").unwrap();
+    assert!(buffer_row(&v, first + 1).contains("selected history file."));
+    assert!(!buffer_has(&v, "/status"));
+
+    // With only one row available the same error needs a details shortcut.
+    v.test_backend_mut().resize(52, 8);
+    v.handle_crossterm(Event::Resize(52, 8));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "… · /status"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "selected history file."));
 }
 
 #[test]
@@ -512,8 +520,19 @@ fn polish_multiline_error_summary_always_marks_hidden_details() {
         ToastKind::Danger,
     );
     v.draw().unwrap();
-    assert!(buffer_has(&v, "…"));
-    assert!(buffer_has(&v, "/status"));
+    let first = find_row(&v, "Short first line").unwrap();
+    assert!(buffer_row(&v, first + 1).contains("The next line has more diagnostic details."));
+    assert!(!buffer_has(&v, "/status"));
+
+    v.toast(
+        "Short first line\nSecond line\nThird line\nMore diagnostic details.",
+        Duration::from_secs(6),
+        ToastKind::Danger,
+    );
+    v.draw().unwrap();
+    let first = find_row(&v, "Short first line").unwrap();
+    assert!(buffer_row(&v, first + 2).contains("Third line… · /status"));
+    assert!(!buffer_has(&v, "More diagnostic details."));
 }
 
 #[test]

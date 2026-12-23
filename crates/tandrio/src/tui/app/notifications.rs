@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const MAX_ERROR_ROWS: usize = 3;
+const STATUS_HINT: &str = " · /status";
 const NOTIFICATION_LIMIT: usize = 20;
 const ERROR_TOAST_DURATION: Duration = Duration::from_secs(6);
 
@@ -50,6 +52,75 @@ impl Toast {
     pub(crate) fn urgent(&self) -> bool {
         is_error_notice(&self.text, self.kind)
     }
+
+    /// Keep one overflow row so the painter knows when to offer /status.
+    /// Limit wrapping work even when a provider sends a very long diagnostic.
+    pub(super) fn wrap_error(&self, width: usize) -> Vec<String> {
+        if !self.urgent() || width <= STATUS_HINT.width() + 1 {
+            return Vec::new();
+        }
+        let text = self.text.trim_end();
+        if text.len() <= width && !text.contains('\n') && text.width() <= width {
+            return Vec::new();
+        }
+        // Allow a break after each full row plus one visible grapheme to
+        // detect overflow even when the third row ends in a newline.
+        let end = text
+            .grapheme_indices(true)
+            .filter(|(_, g)| g.contains('\n') || g.width() > 0)
+            .nth((width + 1) * MAX_ERROR_ROWS + 1)
+            .map_or(text.len(), |(i, _)| i);
+        let mut rows = crate::tui::wrap::wrap_display(&text[..end], width);
+        // Background task summaries have a dedicated compact form that
+        // keeps the exit code intact even when the origin label is long.
+        if let NoticeSource::TaskFailure {
+            exit_code: Some(code),
+            ..
+        } = self.source
+        {
+            if !rows
+                .first()
+                .is_some_and(|row| row.contains(&format!("exit {code}")))
+            {
+                return Vec::new();
+            }
+        }
+        rows.truncate(MAX_ERROR_ROWS + 1);
+        rows
+    }
+
+    pub(super) fn lines(
+        &self,
+        theme: ThemePreference,
+        width: usize,
+        height: usize,
+        mut wrapped: Vec<String>,
+    ) -> Vec<Line<'static>> {
+        if height <= 1 || wrapped.len() <= 1 {
+            return vec![self.line(theme, width)];
+        }
+        if wrapped.len() > height {
+            wrapped.truncate(height);
+            let last = &mut wrapped[height - 1];
+            let summary = format!("{}…", last.trim_end().trim_end_matches('…'));
+            *last = format!(
+                "{}{STATUS_HINT}",
+                truncate_ellipsis(&summary, width.saturating_sub(STATUS_HINT.width()))
+            );
+        }
+        wrapped
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                if i == 0 {
+                    paint_toast(theme, &row, self.kind)
+                } else {
+                    Line::styled(row, Style::default().fg(rgb(theme.colors().fg_secondary)))
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn line(&self, theme: ThemePreference, width: usize) -> Line<'static> {
         let mut lines = self.text.lines();
         let first = lines.next().unwrap_or("").trim_end();
@@ -61,7 +132,7 @@ impl Toast {
             first.into()
         };
         let truncated = first.width() > width || hidden_lines;
-        let hint = " · /status";
+        let hint = STATUS_HINT;
         let mut show_hint = truncated && self.urgent() && width > hint.width() + 1;
         // Reserve the exit code before allocating space to a label or the history shortcut.
         if let NoticeSource::TaskFailure {
@@ -91,22 +162,18 @@ impl Toast {
 }
 
 impl TuiView {
-    pub(super) fn prepare_toast_line(&mut self, width: usize) -> Option<Line<'static>> {
-        if let NoticeSource::TaskFailure {
+    pub(super) fn discard_stale_task_toast(&mut self) {
+        if let Some(NoticeSource::TaskFailure {
             origin: TaskOrigin::Subagent { session_id, path },
             ..
-        } = &self.toast.as_ref()?.source
+        }) = self.toast.as_ref().map(|toast| &toast.source)
         {
             if !self.active_subagent_view().is_some_and(|view| {
                 view.live && &view.session_id == session_id && &view.agent_path == path
             }) {
                 self.toast = None;
-                return None;
             }
         }
-        self.toast
-            .as_ref()
-            .map(|toast| toast.line(self.theme, width))
     }
 
     pub(super) fn show_toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {

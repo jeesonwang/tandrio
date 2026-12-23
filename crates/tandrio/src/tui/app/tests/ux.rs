@@ -320,3 +320,157 @@ fn ux_footer_keeps_context_actions_and_permission_mode() {
     v.draw().unwrap();
     assert!(buffer_has(&v, "Enter steer"), "{}", v.test_backend());
 }
+
+#[test]
+fn error_toast_grows_only_for_visible_rows_and_keeps_the_draft() {
+    let mut v = TuiView::headless_for_test(60, 24);
+    v.set_input("draft\nsecond line");
+    v.draw().unwrap();
+    let input = v.geometry.input_area;
+    let footer = v.geometry.footer_area;
+    let page = v.page;
+    for (text, kind, rows) in [
+        ("Done\nhidden", ToastKind::Info, 1),
+        ("Permission\nhidden", ToastKind::Permission, 1),
+        ("Failed", ToastKind::Danger, 1),
+        ("Failed\nSet api_key", ToastKind::Danger, 2),
+        ("Failed\nSet api_key\nRetry.", ToastKind::Danger, 3),
+    ] {
+        v.toast(text, Duration::from_secs(2), kind);
+        v.draw().unwrap();
+        assert_eq!(v.page, page - rows, "{text}\n{}", v.test_backend());
+        assert_eq!(v.geometry.input_area, input);
+        assert_eq!(v.geometry.footer_area, footer);
+        assert_eq!(v.input_text(), "draft\nsecond line");
+        assert!(!buffer_has(&v, "hidden"));
+        assert!(!buffer_has(&v, "/status"));
+        if rows > 1 {
+            let y = find_row(&v, "Failed").unwrap();
+            assert_eq!(fg_of_text(&v, y, "Failed"), rgb(v.theme.colors().failed));
+            assert_eq!(
+                fg_of_text(&v, y + 1, "Set api_key"),
+                rgb(v.theme.colors().fg_secondary)
+            );
+        }
+    }
+    assert!(buffer_has(&v, "Retry."));
+}
+
+#[test]
+fn error_toast_exactly_three_full_rows_hints_only_when_more_text_follows() {
+    let mut v = TuiView::headless_for_test(40, 18);
+    let rows = ["a", "b", "c"]
+        .map(|s| s.repeat(v.content_cols()))
+        .join("\n");
+    v.toast(&rows, Duration::from_secs(2), ToastKind::Danger);
+    v.draw().unwrap();
+    let y = find_row(&v, "aaaa").unwrap();
+    assert!(!buffer_has(&v, "/status"));
+    let longer = format!("{rows}\nmore");
+    v.toast(&longer, Duration::from_secs(2), ToastKind::Danger);
+    v.draw().unwrap();
+    assert_eq!(find_row(&v, "… · /status"), Some(y + 2));
+    assert!(!buffer_has(&v, "more"));
+    assert_eq!(v.notifications.back().unwrap().0, longer);
+}
+
+#[test]
+fn error_toast_rewraps_unicode_after_resize_and_status_keeps_the_full_message() {
+    let mut v = TuiView::headless_for_test(20, 24);
+    let cluster = "👩‍💻";
+    let text = format!(
+        "配置错误{}e\u{301}{}",
+        cluster.repeat(5),
+        "检查模型配置".repeat(5)
+    );
+    v.toast(&text, Duration::from_secs(2), ToastKind::Danger);
+    v.draw().unwrap();
+    let y = find_visual_row(&v, "配置错误").unwrap();
+    assert_eq!(find_row(&v, "/status"), Some(y + 2), "{}", v.test_backend());
+    assert!(buffer_row(&v, y + 2).contains("… · /status"));
+    let visible = (y..y + 3)
+        .map(|i| visual_buffer_row(&v, i))
+        .collect::<String>();
+    assert_eq!(visible.matches(cluster).count(), 5);
+    assert!(visible.contains("e\u{301}"));
+    for (width, height) in [(120, 24), (60, 8), (20, 24)] {
+        v.test_backend_mut().resize(width, height);
+        v.handle_crossterm(Event::Resize(width, height));
+        v.draw().unwrap();
+        if width == 120 {
+            assert!(find_visual_row(&v, &text).is_some());
+            assert!(!buffer_has(&v, "/status"));
+        } else {
+            let y = find_visual_row(&v, "配置错误").unwrap();
+            assert_eq!(
+                find_row(&v, "/status"),
+                Some(if height == 8 { y } else { y + 2 })
+            );
+        }
+    }
+    v.overlay(OverlayCommand::Open(OverlayOpen::Status { lines: vec![] }));
+    let history = v.overlays.detail_list.as_ref().unwrap().status_lines();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].1, text);
+}
+
+#[test]
+fn expanding_and_expiring_error_toast_preserves_scroll_anchor_and_cue() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 60);
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.draw().unwrap();
+    let anchor = v.first_content_line(v.scroll, v.page as usize).unwrap();
+    let page = v.page;
+    let input = v.geometry.input_area;
+    let now = Instant::now();
+    v.toast(
+        "Failed\nCheck config.toml\nRetry.",
+        Duration::from_secs(1),
+        ToastKind::Danger,
+    );
+    v.draw_at(now).unwrap();
+    assert_eq!(v.page, page - 3);
+    assert_eq!(
+        v.first_content_line(v.scroll, v.page as usize),
+        Some(anchor)
+    );
+    assert_eq!(
+        v.geometry.cue_area.bottom(),
+        find_row(&v, "Failed").unwrap()
+    );
+    assert_eq!(v.geometry.input_area, input);
+    v.tick(now + Duration::from_secs(7));
+    v.draw_at(now + Duration::from_secs(7)).unwrap();
+    assert_eq!(v.page, page);
+    assert!(!v.follow);
+    assert_eq!(
+        v.first_content_line(v.scroll, v.page as usize),
+        Some(anchor)
+    );
+    assert!(!buffer_has(&v, "Check config.toml"));
+}
+
+#[test]
+fn long_toast_keeps_permission_layout_and_keyboard_targets() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    v.toast("Short", Duration::from_secs(2), ToastKind::Danger);
+    v.draw().unwrap();
+    let card = v.geometry.card_layout.clone().unwrap();
+    let input = v.geometry.input_area;
+    v.toast(
+        "Failed\nhidden action\nhidden detail",
+        Duration::from_secs(2),
+        ToastKind::Danger,
+    );
+    v.draw().unwrap();
+    assert_eq!(v.geometry.card_layout.as_ref(), Some(&card));
+    assert_eq!(v.permission_layout().unwrap().0, card);
+    assert_eq!(v.geometry.input_area, input);
+    assert!(buffer_has(&v, "Failed… · /status"));
+    assert!(!buffer_has(&v, "hidden action"));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(v.permission.as_ref().unwrap().selected, 1);
+}

@@ -120,6 +120,7 @@ impl TuiView {
         let decorations = theme.decorations();
         self.sync_queue_card_slot();
         self.sync_mention_list();
+        self.discard_stale_task_toast();
         let old_column_width = self.geometry.transcript_area.width as usize;
         let previous_scroll = (self.scroll, self.anchor);
         let previous_stack = self.frame_stack_cols;
@@ -200,6 +201,9 @@ impl TuiView {
             0
         };
         let measure = FrameMeasure {
+            expand_toast: startup.is_none()
+                && !self.card_slot_occupied()
+                && !self.overlays.queue_focused(),
             now,
             footer_width,
             fixed_slash_rows,
@@ -235,6 +239,7 @@ impl TuiView {
         }
         let FramePass {
             mut screen,
+            toast_wrap,
             status_line,
             rail_frame,
             ..
@@ -275,7 +280,6 @@ impl TuiView {
             screen.toast
         };
         let overlay_area = self.overlay_area_for(screen.rail);
-        let stack_width = self.frame_stack_cols.unwrap_or(footer_width);
         // Keep the pending diff in the uncovered transcript viewport.
         if self
             .permission
@@ -297,7 +301,6 @@ impl TuiView {
             super::super::permission_label(self.bypass, self.accept_edits, self.auto_approve);
         let mode_style =
             permission_mode_style(theme, self.bypass, self.accept_edits, self.auto_approve);
-        let toast_line = self.prepare_toast_line(stack_width);
         let (cue_line, cue_button) = if cue_visible {
             self.prepare_follow_cue(screen.cue)
         } else {
@@ -476,7 +479,14 @@ impl TuiView {
             None
         };
         let draw_toast = if toast_area.height > 0 {
-            toast_line
+            self.toast.as_ref().map(|toast| {
+                toast.lines(
+                    theme,
+                    toast_area.width as usize,
+                    toast_area.height as usize,
+                    toast_wrap,
+                )
+            })
         } else {
             None
         };
@@ -1057,7 +1067,7 @@ impl TuiView {
                         }
                     }
                 }
-                if let Some(mut toast_line) = draw_toast {
+                if let Some(mut toast_lines) = draw_toast {
                     let mut area = toast_a;
                     if let Some((toast, popup)) = modal_notice
                         .zip(chrome.popup_area)
@@ -1067,11 +1077,13 @@ impl TuiView {
                         // and shortcut hit areas. Refit the detail hint to the
                         // actual popup width, including compact empty states.
                         area = Rect::new(popup.x + 1, popup.bottom() - 1, popup.width - 2, 1);
-                        toast_line = toast.line(theme, area.width.saturating_sub(2) as usize);
+                        let mut toast_line =
+                            toast.line(theme, area.width.saturating_sub(2) as usize);
                         toast_line.spans.insert(0, Span::raw(" "));
                         toast_line.spans.push(Span::raw(" "));
+                        toast_lines = vec![toast_line];
                     }
-                    f.render_widget(Paragraph::new(toast_line), area);
+                    f.render_widget(Paragraph::new(toast_lines), area);
                 }
                 if let Some(card) = startup {
                     card.render(theme, f);
@@ -1248,6 +1260,7 @@ impl TuiView {
         let ghost =
             slash_argument_ghost_for_scope(buffer, cursor, self.active_subagent_view().is_some());
         let pass = self.open_rail_or_full(FrameMeasure {
+            expand_toast: false,
             now: Instant::now(),
             footer_width: self.content_cols(),
             fixed_slash_rows: 0,
@@ -1396,6 +1409,14 @@ impl TuiView {
         } else {
             (0, 0, 0)
         };
+        // Use the candidate stack width, which excludes the rail. The
+        // accepted pass owns the same wrapped rows for layout and paint.
+        let toast_wrap = self
+            .toast
+            .as_ref()
+            .filter(|_| measure.expand_toast && self.height >= 10)
+            .map(|toast| toast.wrap_error(column_width))
+            .unwrap_or_default();
         let request = LayoutRequest {
             width: self.width.max(1),
             height: self.height,
@@ -1413,7 +1434,11 @@ impl TuiView {
             card_footer_rows: measure.card_footer_rows.max(q_footer_rows),
             confirmation: false,
             cue: false,
-            toast: self.toast.is_some(),
+            toast_rows: if self.toast.is_some() {
+                toast_wrap.len().clamp(1, notifications::MAX_ERROR_ROWS) as u16
+            } else {
+                0
+            },
             toast_urgent: self.toast.as_ref().is_some_and(Toast::urgent),
             status: status_line.is_some(),
             todo_list_rows: todo_rows,
@@ -1444,6 +1469,7 @@ impl TuiView {
         let screen = self.allocate_status_and_queue(&request);
         FramePass {
             screen,
+            toast_wrap,
             request,
             status_line,
             rail_frame: None,
@@ -1457,6 +1483,7 @@ impl TuiView {
 
 #[derive(Clone, Copy)]
 struct FrameMeasure<'a> {
+    expand_toast: bool,
     now: Instant,
     footer_width: usize,
     fixed_slash_rows: usize,
@@ -1466,6 +1493,7 @@ struct FrameMeasure<'a> {
 }
 
 struct FramePass {
+    toast_wrap: Vec<String>,
     permission_action: std::ops::Range<usize>,
     screen: ScreenLayout,
     request: LayoutRequest,

@@ -84,8 +84,15 @@ fn task_failure_keeps_the_full_exit_code_before_offering_status() {
         v.handle_crossterm(Event::Resize(width, 24));
         v.draw().unwrap();
         let row = find_row(&v, "exit 127").expect("exit code must fit in full");
-        let line = buffer_row(&v, row);
-        assert_eq!(line.contains("/status"), width >= 40, "{line}");
+        assert_eq!(row, v.geometry.transcript_area.bottom());
+        // The hint moves to the last visible line and is unnecessary when
+        // the full summary fits. Narrow views must still show the exit code.
+        assert_eq!(
+            find_row(&v, "/status"),
+            (width < 40).then_some(row + 2),
+            "{}",
+            v.test_backend()
+        );
     }
     assert_eq!(v.notifications.back().unwrap().0, summary);
 }
@@ -143,6 +150,11 @@ fn modal_toasts_stay_inside_the_popup_without_menu_hits() {
         OverlayOpen::Help {
             session_id: "test".into(),
         },
+        OverlayOpen::Model {
+            current: "model-0".into(),
+            small: None,
+            entries: vec![model_picker_entry("model-0", "Test model")],
+        },
         OverlayOpen::Settings {
             snapshot: sample_snapshot(),
         },
@@ -171,13 +183,16 @@ fn modal_toasts_stay_inside_the_popup_without_menu_hits() {
         });
         v.overlay(OverlayCommand::Open(open));
         v.toast(
-            "visible-notification",
+            "visible-notification\nhidden recovery step\nhidden detail",
             Duration::from_secs(3),
             ToastKind::Danger,
         );
         v.draw().unwrap();
         let row = find_row(&v, "visible-notification").expect("toast remains visible");
         let popup = v.overlays.modal_chrome.popup_area.expect("modal");
+        assert!(buffer_row(&v, row).contains("/status"));
+        assert!(!buffer_has(&v, "hidden recovery step"));
+        assert!(v.notifications.back().unwrap().0.ends_with("hidden detail"));
         assert!(
             row == popup.bottom() - 1,
             "toast must use the popup border without covering its body\n{}",
@@ -964,7 +979,7 @@ fn narrow_status_drops_right_metadata_in_order() {
 }
 
 #[test]
-fn multiline_toast_avoids_repeated_punctuation_and_keeps_history_hint() {
+fn single_row_toast_fallback_avoids_repeated_punctuation_and_keeps_history_hint() {
     let mut v = TuiView::headless_for_test(80, 12);
     for (input, expected) in [
         ("Failed.\ndetail", "Failed. · /status"),
@@ -974,7 +989,7 @@ fn multiline_toast_avoids_repeated_punctuation_and_keeps_history_hint() {
         ("Done\n", "Done"),
     ] {
         v.toast(input, Duration::from_secs(2), ToastKind::Danger);
-        let line = v.prepare_toast_line(80).unwrap().to_string();
+        let line = v.toast.as_ref().unwrap().line(v.theme, 80).to_string();
         assert_eq!(line.trim(), expected);
     }
 }
@@ -1425,12 +1440,11 @@ async fn ux_fix_status_copies_untruncated_value() {
     let mut v = TuiView::headless_for_test(40, 24);
     let clipboard = MemoryClipboard::new();
     v.set_clipboard(clipboard.clone());
-    v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-        lines: vec![(
-            crate::ui::StatusKey::Notification("Session".into()),
-            value.clone(),
-        )],
-    }));
+    v.toast(&value, Duration::from_secs(6), ToastKind::Danger);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "… · /status"));
+    assert!(!buffer_has(&v, "TAIL-ID"));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Status { lines: vec![] }));
     v.draw().unwrap();
     assert!(!buffer_has(&v, "TAIL-ID"));
     v.handle_crossterm(key_enter());
