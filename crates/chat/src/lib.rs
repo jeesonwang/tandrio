@@ -78,7 +78,8 @@ pub use protocol::UsageCompleteness;
 pub use session_id::{
     create_session, create_session_file, cwd_hash, format_time_ago,
     latest_interactive_session_path, latest_session_path, list_session_paths,
-    list_session_paths_cancellable, sessions_dir, workspace_hash, SessionStorageLayout,
+    list_session_paths_cancellable, resume_hint_id, sessions_dir, workspace_hash,
+    SessionStorageLayout,
 };
 pub use session_preview::{
     conversation_has_user_turn, conversation_is_unused, first_user_preview,

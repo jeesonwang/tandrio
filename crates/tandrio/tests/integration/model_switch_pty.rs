@@ -273,6 +273,7 @@ impl vte::Perform for VteScreen {
 }
 
 struct CapturedScreenState {
+    raw_tail: Vec<u8>,
     screen: VteScreen,
     frames: Vec<String>,
     footers: Vec<String>,
@@ -288,6 +289,19 @@ struct PtySession {
 
 impl PtySession {
     fn spawn(home_dir: &Path, cwd: &Path) -> Self {
+        Self::spawn_with_args(home_dir, cwd, &[])
+    }
+
+    fn spawn_with_args(home_dir: &Path, cwd: &Path, args: &[&str]) -> Self {
+        Self::spawn_with_stderr(home_dir, cwd, args, None)
+    }
+
+    fn spawn_with_stderr(
+        home_dir: &Path,
+        cwd: &Path,
+        args: &[&str],
+        stderr: Option<Stdio>,
+    ) -> Self {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
         let mut ws = libc::winsize {
@@ -324,8 +338,10 @@ impl PtySession {
         }
 
         let slave_raw = slave.as_raw_fd();
+        let stderr_to_pty = stderr.is_none();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tandrio"));
-        cmd.current_dir(cwd)
+        cmd.args(args)
+            .current_dir(cwd)
             .env("HOME", home_dir)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
@@ -334,7 +350,7 @@ impl PtySession {
             .env_remove("OPENAI_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr.unwrap_or_else(Stdio::null));
 
         // SAFETY: pre_exec runs between fork and exec; only async-signal-safe POSIX/BSD calls are made with valid slave_raw.
         unsafe {
@@ -347,7 +363,7 @@ impl PtySession {
                 }
                 if libc::dup2(slave_raw, 0) < 0
                     || libc::dup2(slave_raw, 1) < 0
-                    || libc::dup2(slave_raw, 2) < 0
+                    || (stderr_to_pty && libc::dup2(slave_raw, 2) < 0)
                 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -371,6 +387,7 @@ impl PtySession {
         let master_write = std::fs::File::from(master);
 
         let state = Arc::new(Mutex::new(CapturedScreenState {
+            raw_tail: Vec::new(),
             screen: VteScreen::new(SCREEN_ROWS, SCREEN_COLS),
             frames: Vec::new(),
             footers: Vec::new(),
@@ -388,6 +405,9 @@ impl PtySession {
                     Ok(0) => break,
                     Ok(n) => {
                         let mut guard = reader_state.lock().expect("screen lock");
+                        guard.raw_tail.extend_from_slice(&buf[..n]);
+                        let excess = guard.raw_tail.len().saturating_sub(8192);
+                        guard.raw_tail.drain(..excess);
                         for &byte in &buf[..n] {
                             parser.advance(&mut guard.screen, &[byte]);
                         }
@@ -488,6 +508,14 @@ impl PtySession {
             );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
+    }
+
+    async fn exit_output(mut self) -> String {
+        self.send_line("/exit");
+        let state = self.state.clone();
+        assert!(self.wait_exit(Duration::from_secs(10)).await.success());
+        let guard = state.lock().unwrap();
+        String::from_utf8_lossy(&guard.raw_tail).into_owned()
     }
 
     async fn wait_exit(mut self, timeout_dur: Duration) -> std::process::ExitStatus {
@@ -1086,6 +1114,128 @@ async fn pty_unknown_window_and_error_notices() {
         let status = pty.wait_exit(Duration::from_secs(8)).await;
         assert!(status.success(), "Part C clean exit: {status}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_exit_resume_command_restores_the_session_and_skips_empty_sessions() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ChatResponder {
+            state: Arc::default(),
+        })
+        .mount(&server)
+        .await;
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
+    let timeout = Duration::from_secs(12);
+    let empty = PtySession::spawn(home.path(), cwd.path());
+    empty
+        .wait_for_screen(timeout, "empty session", |_, footer| {
+            footer.contains("big-model")
+        })
+        .await;
+    assert!(!empty
+        .exit_output()
+        .await
+        .contains("Resume this session with:"));
+
+    let stderr = home.path().join("stderr.log");
+    let mut pty = PtySession::spawn_with_stderr(
+        home.path(),
+        cwd.path(),
+        &[],
+        Some(fs::File::create(&stderr).unwrap().into()),
+    );
+    pty.wait_for_screen(timeout, "ready", |_, footer| footer.contains("big-model"))
+        .await;
+    pty.send_line("Keep this turn");
+    pty.wait_for_screen(timeout, "reply", |text, _| {
+        text.contains("Default assistant reply")
+    })
+    .await;
+    let output = pty.exit_output().await;
+    assert!(!fs::read_to_string(stderr)
+        .unwrap()
+        .contains("Resume this session with:"));
+    let (_, restored) = output
+        .rsplit_once("\x1b[?1049l")
+        .expect("left alternate screen");
+    let prefix = "\x1b[2mResume this session with: ";
+    assert_eq!(
+        output.matches("Resume this session with:").count(),
+        1,
+        "{restored:?}"
+    );
+    let command = restored
+        .split_once(prefix)
+        .unwrap()
+        .1
+        .split_once("\x1b[0m")
+        .unwrap()
+        .0;
+    let sessions = chat::sessions_dir(home.path(), cwd.path()).unwrap();
+    let paths = chat::list_session_paths(&sessions).unwrap();
+    assert_eq!(paths.len(), 1);
+    let id = chat::session_file_id(&paths[0]).unwrap();
+    assert_eq!(command, format!("tandrio --resume {id}"));
+    let args: Vec<_> = command.split_whitespace().skip(1).collect();
+    let resumed = PtySession::spawn_with_args(home.path(), cwd.path(), &args);
+    resumed
+        .wait_for_screen(timeout, "restored conversation", |text, _| {
+            text.contains("Keep this turn") && text.contains("Default assistant reply")
+        })
+        .await;
+    assert!(resumed.exit_output().await.contains(command));
+
+    let mut switched = PtySession::spawn_with_args(home.path(), cwd.path(), &args);
+    switched
+        .wait_for_screen(timeout, "before /new", |text, _| {
+            text.contains("Keep this turn")
+        })
+        .await;
+    switched.send_line("/new --no-worktree");
+    switched
+        .wait_for_screen(timeout, "new session", |text, footer| {
+            !text.contains("Keep this turn")
+                && !text.contains("Default assistant reply")
+                && footer.contains("big-model")
+        })
+        .await;
+    switched.send_line("Different session");
+    switched
+        .wait_for_screen(timeout, "new reply", |text, _| {
+            text.contains("Different session") && text.contains("Default assistant reply")
+        })
+        .await;
+    let output = switched.exit_output().await;
+    let new_path = chat::list_session_paths(&sessions)
+        .unwrap()
+        .into_iter()
+        .find(|p| p != &paths[0])
+        .unwrap();
+    let new_id = chat::session_file_id(&new_path).unwrap();
+    assert!(output.contains(&format!("{prefix}tandrio --resume {new_id}")));
+    assert!(!output.contains(command));
+
+    // Keep the JSONL intact but make the rewind sidecar unreadable by the loader.
+    let broken = PtySession::spawn_with_args(home.path(), cwd.path(), &args);
+    broken
+        .wait_for_screen(timeout, "before sidecar failure", |text, _| {
+            text.contains("Keep this turn")
+        })
+        .await;
+    let points = chat::rewind::rewind_points_path(&paths[0]);
+    if points.exists() {
+        fs::rename(&points, home.path().join("saved-points")).unwrap();
+    }
+    fs::create_dir(&points).unwrap();
+    assert!(!broken
+        .exit_output()
+        .await
+        .contains("Resume this session with:"));
+    assert!(points.is_dir());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

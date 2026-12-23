@@ -256,6 +256,34 @@ fn read_session_entry(ent: std::fs::DirEntry) -> io::Result<Option<(PathBuf, Sys
     Ok(Some((path, metadata.modified()?)))
 }
 
+/// Check only the exact file in the launch directory. Never enumerate sessions,
+/// acquire a writer lease or run recovery just to display a resume command.
+pub fn resume_hint_id(
+    dir: &Path,
+    path: &Path,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Option<String> {
+    if cancelled() || path.parent() != Some(dir) || !is_session_jsonl(path) {
+        return None;
+    }
+    let id = crate::session_file_id(path)?;
+    if persist::open_existing_writable_regular(path).is_err()
+        || crate::session_deletion_pending(path)
+        || crate::rewind::rewind_txn_path(path).try_exists().ok()?
+        || !matches!(
+            crate::inspect_resume_log_cancellable(path, cancelled),
+            crate::ScanOutcome::Completed(crate::ResumeEligibility::Resumable(_))
+        )
+        || cancelled()
+        || !crate::rewind::points_are_readable(path)
+        || cancelled()
+        || !crate::lease::writer_is_idle(path)
+    {
+        return None;
+    }
+    Some(id)
+}
+
 fn is_session_jsonl(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -292,6 +320,87 @@ fn select_latest(entries: impl IntoIterator<Item = (PathBuf, SystemTime)>) -> Op
 mod tests {
     use std::collections::VecDeque;
     use std::path::PathBuf;
+
+    #[test]
+    fn resume_hint_id_checks_only_the_exact_file_and_never_repairs_sidecars() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (id, path) = super::create_session_file(dir).unwrap();
+        let probe = || super::resume_hint_id(dir, &path, &mut || false);
+        let user = serde_json::to_string(&protocol::ConversationItem::user("hello")).unwrap();
+        fs::write(&path, &user).unwrap();
+        let partial = dir.join(format!("{}.jsonl", &id[..8]));
+        fs::write(&partial, &user).unwrap();
+        assert_eq!(super::resume_hint_id(dir, &partial, &mut || false), None);
+        let (_, other) = super::create_session_file(dir).unwrap();
+        fs::write(&other, "corrupt").unwrap();
+        assert_eq!(probe().as_deref(), Some(id.as_str()));
+        assert_eq!(super::resume_hint_id(dir, &path, &mut || true), None);
+        assert!(!crate::session_write_lock_path(&path).exists());
+
+        let points = crate::rewind::rewind_points_path(&path);
+        assert!(!points.exists());
+        for sidecar in [
+            crate::rewind::sidecar_suffix(&path, ".delete-intent"),
+            crate::rewind::rewind_txn_path(&path),
+            points.clone(),
+        ] {
+            fs::write(&sidecar, "invalid\n").unwrap();
+            assert_eq!(probe(), None, "{sidecar:?}");
+            assert_eq!(fs::read_to_string(&sidecar).unwrap(), "invalid\n");
+            fs::remove_file(sidecar).unwrap();
+        }
+        fs::create_dir(&points).unwrap();
+        assert_eq!(probe(), None);
+        fs::remove_dir(points).unwrap();
+        #[cfg(unix)]
+        {
+            let lease = crate::SessionWriteLease::acquire(&path).unwrap();
+            assert_eq!(probe(), None);
+            drop(lease);
+        }
+        assert_eq!(probe(), Some(id));
+        assert!(crate::SessionWriteLease::acquire(&path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_hint_id_rejects_read_only_history_or_writer_anchor_without_modifying_either() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (id, path) = super::create_session_file(dir).unwrap();
+        fs::write(&path, r#"{"type":"user","content":"resume"}"#).unwrap();
+        let lock = crate::session_write_lock_path(&path);
+        fs::write(&lock, "anchor").unwrap();
+        let probe = || super::resume_hint_id(dir, &path, &mut || false);
+        for file in [&path, &lock] {
+            let before = fs::read(file).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o400)).unwrap();
+            assert_eq!(probe(), None, "{file:?}");
+            assert_eq!(fs::read(file).unwrap(), before);
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(probe().as_deref(), Some(id.as_str()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_hint_id_needs_no_directory_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (id, path) = super::create_session_file(dir).unwrap();
+        std::fs::write(&path, r#"{"type":"user","content":"resume"}"#).unwrap();
+        let original = dir.metadata().unwrap().permissions();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let hint = super::resume_hint_id(dir, &path, &mut || false);
+        std::fs::set_permissions(dir, original).unwrap();
+        assert_eq!(hint, Some(id));
+    }
 
     #[test]
     fn latest_interactive_session_path_excludes_headless_and_reports_unreadable_interactive() {

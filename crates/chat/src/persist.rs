@@ -3292,6 +3292,15 @@ fn macos_sync(file: &std::fs::File, command: libc::c_int) -> io::Result<()> {
 }
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    open_existing_regular(path, false)
+}
+
+/// Probe writer access without creating, truncating or changing permissions.
+pub(crate) fn open_existing_writable_regular(path: &Path) -> io::Result<std::fs::File> {
+    open_existing_regular(path, true)
+}
+
+fn open_existing_regular(path: &Path, writable: bool) -> io::Result<std::fs::File> {
     #[cfg(not(unix))]
     {
         let pre = std::fs::symlink_metadata(path)?;
@@ -3303,7 +3312,7 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
         }
     }
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+    options.read(true).write(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -3311,6 +3320,9 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
+    if writable && meta.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

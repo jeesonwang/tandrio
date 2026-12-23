@@ -203,6 +203,14 @@ pub fn resolve_session_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
     if id.is_empty() {
         return Err("missing session id".into());
     }
+    // The exit hint supplies a complete UUID. Only construct a path after
+    // validating it, and leave partial IDs to the ambiguity checks below.
+    if uuid::Uuid::parse_str(id).is_ok() {
+        let exact = dir.join(format!("{id}.jsonl"));
+        if exact.is_file() {
+            return Ok(exact);
+        }
+    }
     let paths = chat::list_session_paths(dir).map_err(|err| err.to_string())?;
     let stem_of = |path: &Path| -> String {
         path.file_stem()
@@ -293,6 +301,37 @@ pub fn launch_plan(cli: &Cli, latest: Option<PathBuf>) -> Result<LaunchPlan, Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_full_id_and_unique_or_ambiguous_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "11223344-1111-4000-8000-000000000001";
+        let path = dir.path().join(format!("{id}.jsonl"));
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(resolve_session_id(dir.path(), "1122").unwrap(), path);
+        let other = dir
+            .path()
+            .join("11223344-1111-4000-8000-000000000002.jsonl");
+        std::fs::write(other, "").unwrap();
+        assert!(resolve_session_id(dir.path(), "1122")
+            .unwrap_err()
+            .contains("ambiguous"));
+        #[cfg(unix)]
+        let original = {
+            use std::os::unix::fs::PermissionsExt;
+            let original = dir.path().metadata().unwrap().permissions();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+            original
+        };
+        let exact = resolve_session_id(dir.path(), id);
+        #[cfg(unix)]
+        std::fs::set_permissions(dir.path(), original).unwrap();
+        assert_eq!(exact.unwrap(), path);
+        assert_eq!(
+            resolve_session_id(dir.path(), &format!("{id}.jsonl")).unwrap(),
+            path
+        );
+    }
 
     #[test]
     fn config_flag_conflict_rejects_entries_without_acp_login() {

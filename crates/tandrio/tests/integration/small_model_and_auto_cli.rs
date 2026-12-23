@@ -636,6 +636,9 @@ id = "main-model"
         .output()
         .unwrap();
     assert_eq!(headless_output.status.code(), Some(0));
+    for bytes in [&headless_output.stdout, &headless_output.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains("Resume this session with:"));
+    }
     let requests = server.requests.lock().unwrap();
     let headless_provider_text = requests[0]["messages"]
         .as_array()

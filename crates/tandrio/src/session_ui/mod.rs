@@ -423,7 +423,7 @@ pub async fn run_session_ui_with_input_options(
             wiring.extensions().skill_home.as_deref(),
             new_root,
         ));
-        run_session_loop_with_question_rx(
+        let (code, path) = run_session_loop_with_question_rx(
             handle,
             events,
             permission,
@@ -435,7 +435,7 @@ pub async fn run_session_ui_with_input_options(
             sampler,
             None,
             factory,
-            config_path,
+            config_path.clone(),
             follow_up_behavior,
             wiring.extensions().skill_user_dir.clone(),
             wiring.extensions().skill_home.clone(),
@@ -450,8 +450,48 @@ pub async fn run_session_ui_with_input_options(
             startup_notices,
             &mut view,
         )
-        .await
+        .await;
+        drop(view);
+        if code == 0 {
+            if let Some(id) = exit_resume_id(path, config_path).await {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "\x1b[2mResume this session with: tandrio --resume {id}\x1b[0m"
+                );
+            }
+        }
+        code
     }
+}
+
+async fn exit_resume_id(path: PathBuf, config_path: Option<PathBuf>) -> Option<String> {
+    let root = config_path?.parent()?.to_owned();
+    bounded_resume_probe(move |mut cancelled| {
+        // --resume resolves against the launching shell, even after a worktree switch.
+        let cwd = std::env::current_dir().ok()?;
+        let dir = root.join("sessions").join(chat::cwd_hash(&cwd).ok()?);
+        chat::resume_hint_id(&dir, &path, &mut cancelled)
+    })
+    .await
+}
+
+async fn bounded_resume_probe(
+    probe: impl FnOnce(&dyn Fn() -> bool) -> Option<String> + Send + 'static,
+) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A blocked filesystem call on Tokio's blocking pool would delay runtime
+    // shutdown even after timeout. A detached worker can never print late.
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = probe(&|| tx.is_closed());
+            let _ = tx.send(result);
+        })
+        .ok()?;
+    tokio::time::timeout(std::time::Duration::from_millis(100), rx)
+        .await
+        .ok()?
+        .ok()?
 }
 
 #[cfg(test)]
@@ -467,6 +507,52 @@ mod tests {
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use tokio::time::timeout;
     use tools::{AtomicPermission, PolicyVerdict, ToolAccess};
+
+    #[tokio::test]
+    async fn exit_resume_id_does_not_wait_for_a_stalled_probe() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let (done, stopped) = oneshot::channel();
+        let result = timeout(
+            Duration::from_secs(2),
+            bounded_resume_probe(move |cancelled| {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                let _ = done.send(cancelled());
+                Some("too late".into())
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+        release.send(()).unwrap();
+        assert!(stopped.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn exit_resume_id_requires_persisted_user_turn_in_launch_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let config = Some(home.path().join(".tandrio/config.toml"));
+        let dir = chat::sessions_dir(home.path(), &cwd).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (id, path) = chat::create_session_file(&dir).unwrap();
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "system".into())
+            .await
+            .unwrap();
+        chat.shutdown_history().await.unwrap();
+        assert_eq!(exit_resume_id(path.clone(), config.clone()).await, None);
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "system".into())
+            .await
+            .unwrap();
+        chat.push_user_message("resume me".into()).await.unwrap();
+        chat.shutdown_history().await.unwrap();
+        assert_eq!(exit_resume_id(path.clone(), config.clone()).await, Some(id));
+        let elsewhere = chat::sessions_dir(home.path(), home.path()).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let moved = elsewhere.join(path.file_name().unwrap());
+        std::fs::rename(&path, &moved).unwrap();
+        assert_eq!(exit_resume_id(path, config.clone()).await, None);
+        assert_eq!(exit_resume_id(moved, config).await, None);
+    }
 
     fn dummy_session_handle() -> (SessionHandle, mpsc::UnboundedReceiver<SessionCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();

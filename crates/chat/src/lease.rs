@@ -194,6 +194,27 @@ pub fn session_write_lock_path(session: &Path) -> PathBuf {
     session.with_file_name(name)
 }
 
+/// Probe the existing anchor without creating it or changing its permissions.
+/// Drop the descriptor immediately so a slow transcript scan never holds a lock.
+pub(crate) fn writer_is_idle(session: &Path) -> bool {
+    let file =
+        match crate::persist::open_existing_writable_regular(&session_write_lock_path(session)) {
+            Ok(file) => file,
+            Err(err) => return err.kind() == std::io::ErrorKind::NotFound,
+        };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: file owns this descriptor for the duration of the call.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        drop(file);
+        true
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WriterPause {

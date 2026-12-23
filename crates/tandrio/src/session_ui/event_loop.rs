@@ -658,6 +658,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         view,
     )
     .await
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -687,7 +688,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
     worktree: WorktreeConfig,
     startup_notices: Vec<String>,
     view: &mut V,
-) -> i32 {
+) -> (i32, PathBuf) {
     let mcp_cache = handle.mcp_status();
     let skills_cache = handle.skills_status();
     let catalog = provider_catalog.unwrap_or_else(|| current_only_catalog(&sampler.model));
@@ -865,7 +866,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
 
     let mut term_signals = TerminationSignals::new();
 
-    loop {
+    let code = 'session: loop {
         // This loop is biased toward session events. Flush even under continuous output.
         rt.flush_due_task_completions(view);
         rt.sync_resume_overlay_open(view);
@@ -886,14 +887,14 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                 tokio::select! {
                     biased;
                     code2 = term_signals.recv() => {
-                        return finish_session_loop(view, rt.replace_phase, code2);
+                        break 'session code2;
                     }
                     warnings = handle_exit_with_warnings(
                         &rt.handle,
                         cancellable_busy(&rt.queue, &rt.compact_rx, &rt.pending_model_switch),
                     ) => {
                         view.add_exit_warnings(warnings);
-                        return finish_session_loop(view, rt.replace_phase, code);
+                        break 'session code;
                     }
                 }
             }
@@ -1081,7 +1082,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                                 )
                                 .await
                                 {
-                                    return finish_session_loop(view, rt.replace_phase, code);
+                                    break 'session code;
                                 }
                             }
                         }
@@ -1091,7 +1092,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     let msg = "session actor exited unexpectedly";
                     view.system(msg, SystemKind::Error);
                     view.add_exit_warnings(vec![msg.to_string()]);
-                    return finish_session_loop(view, rt.replace_phase, 1);
+                    break 'session 1;
                 }
             },
             restored = async {
@@ -1124,7 +1125,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     )
                     .await
                     {
-                        return finish_session_loop(view, rt.replace_phase, code);
+                        break 'session code;
                     }
                 }
             },
@@ -1356,14 +1357,14 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                                 view.add_exit_warnings(vec![warning]);
                             }
                         }
-                        return finish_session_loop(view, rt.replace_phase, 0);
+                        break 'session 0;
                     }
                     Some(Ok(Err(err))) => {
                         let msg = format!("delete failed: {}", err.message);
                         session_operation_error(view, &msg);
                         if err.actor_exited {
                             view.add_exit_warnings(vec![msg]);
-                            return finish_session_loop(view, rt.replace_phase, 1);
+                            break 'session 1;
                         }
                         rt.delete_rx = None;
                         if input_rx.is_none() && term_rx.is_none() {
@@ -1380,14 +1381,14 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                                 .await,
                             );
                             view.add_exit_warnings(warnings);
-                            return finish_session_loop(view, rt.replace_phase, 1);
+                            break 'session 1;
                         }
                     }
                     Some(Err(_)) | None => {
                         let msg = "delete failed";
                         session_operation_error(view, msg);
                         view.add_exit_warnings(vec![msg.to_string()]);
-                        return finish_session_loop(view, rt.replace_phase, 1);
+                        break 'session 1;
                     }
                 }
             },
@@ -1407,7 +1408,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                 )
                 .await
                 {
-                    return finish_session_loop(view, rt.replace_phase, code);
+                    break 'session code;
                 }
                 let _ = maybe_enter_creating_from_waiting(&mut rt.replace_phase, &rt.factory, view);
             },
@@ -1673,7 +1674,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             }, if input_rx.is_some() => match input {
                 Some(ev) => {
                     if let Some(code) = rt.dispatch_input(ev, view).await {
-                        return finish_session_loop(view, rt.replace_phase, code);
+                        break 'session code;
                     }
                 }
                 None => {
@@ -1688,7 +1689,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                         )
                         .await;
                         view.add_exit_warnings(warnings);
-                        return finish_session_loop(view, rt.replace_phase, 0);
+                        break 'session 0;
                     }
                 }
             },
@@ -1704,7 +1705,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     rt.sync_resume_overlay_open(view);
                     if let Some(input) = routed {
                         if let Some(code) = rt.dispatch_input(input, view).await {
-                            return finish_session_loop(view, rt.replace_phase, code);
+                            break 'session code;
                         }
                     }
                 }
@@ -1720,7 +1721,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                         )
                         .await;
                         view.add_exit_warnings(warnings);
-                        return finish_session_loop(view, rt.replace_phase, 0);
+                        break 'session 0;
                     }
                 }
             },
@@ -1814,7 +1815,10 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                 view.tick(Instant::now())
             },
         }
-    }
+    };
+    // /new, /resume and /fork can all replace the initial handle.
+    let path = rt.handle.session_path();
+    (finish_session_loop(view, rt.replace_phase, code), path)
 }
 
 struct TerminationSignals {
