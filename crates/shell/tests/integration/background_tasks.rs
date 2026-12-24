@@ -3399,7 +3399,9 @@ async fn bg_contract_prompt_surface_results() {
 
 #[tokio::test]
 async fn bg_contract_e2e_reminder_budget() {
-    for mode in ["answers", "direct", "deferred", "multi"] {
+    for mode in ["answers", "direct", "deferred", "multi", "reassess"] {
+        let reassess = mode == "reassess";
+        let multi = mode == "multi" || reassess;
         let mut script = Vec::new();
         let mut replies = Vec::new();
         let mut wiring = test_wiring().with_background_task_auto_wake(false);
@@ -3429,6 +3431,10 @@ async fn bg_contract_e2e_reminder_budget() {
                 replies.push((started, send));
             }
         }
+        let answer = "verification failed, exit 7";
+        if reassess {
+            script.push(completed_text(answer));
+        }
         let s = spawn_session_with_wiring(script, wiring).await;
         let mut ids = [ordinary_running(&s.handle), ordinary_running(&s.handle)];
         ids.sort();
@@ -3436,12 +3442,14 @@ async fn bg_contract_e2e_reminder_budget() {
         let provide = async {
             for (i, (started, send)) in replies.into_iter().enumerate() {
                 started.notified().await;
-                let selected = if mode == "multi" {
+                let selected = if multi {
                     ids.to_vec()
                 } else {
                     vec![ids[i % 2].clone()]
                 };
-                let args = serde_json::json!({"task_ids":selected,"timeout":10+i});
+                let final_wait = reassess && i == 3;
+                let deadline = if final_wait { 5000 } else { 10 + i };
+                let args = serde_json::json!({"task_ids":selected,"timeout":deadline});
                 let (name, args) = if mode == "deferred" {
                     (
                         "tool_call",
@@ -3458,40 +3466,100 @@ async fn bg_contract_e2e_reminder_budget() {
                     ),
                 }])
                 .unwrap();
+                if final_wait {
+                    let tasks = s.handle.tasks().unwrap();
+                    timeout(Duration::from_secs(3), async {
+                        while !ids.iter().all(|id| tasks.has_active_waiters(id)) {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("fourth wait registered for both IDs");
+                    for (id, code) in ids.iter().zip([0, 7]) {
+                        tasks
+                            .commit_terminal(
+                                id,
+                                TerminationReason::Exited(code),
+                                false,
+                                false,
+                                None,
+                            )
+                            .unwrap();
+                    }
+                }
             }
             std::future::pending::<()>().await
         };
         let out = tokio::select! {out=prompt_and_wait(&s.handle,mode,"verify")=>out, _=provide=>unreachable!()};
-        assert!(matches!(out, TurnOutcome::Error { .. }), "{mode}: {out:?}");
-        let report = s
-            .handle
-            .receive_turn_report(receipt)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            report.reason,
-            Some(protocol::BackgroundReportReason::ReminderLimit),
-            "{mode}"
-        );
-        let mut unresolved = report
-            .unresolved
-            .iter()
-            .map(|e| e.task_id.clone())
-            .collect::<Vec<_>>();
-        unresolved.sort();
-        assert_eq!(unresolved, ids);
+        let report = s.handle.receive_turn_report(receipt).await.unwrap();
+        if reassess {
+            assert_eq!(
+                out,
+                TurnOutcome::Completed {
+                    final_text: answer.into()
+                }
+            );
+            assert!(report.is_none());
+            let tasks = s.handle.tasks().unwrap();
+            assert_eq!(tasks.undelivered_count(), 0);
+            let anchors = ids
+                .each_ref()
+                .map(|id| tasks.record_snapshot(id).unwrap().observed.unwrap().anchor);
+            assert_eq!(anchors[0], anchors[1]);
+            assert_eq!(anchors[0].turn_id, mode);
+        } else {
+            assert!(matches!(out, TurnOutcome::Error { .. }), "{mode}: {out:?}");
+            let report = report.unwrap();
+            assert_eq!(
+                report.reason,
+                Some(protocol::BackgroundReportReason::ReminderLimit),
+                "{mode}"
+            );
+            let mut unresolved = report
+                .unresolved
+                .iter()
+                .map(|e| e.task_id.clone())
+                .collect::<Vec<_>>();
+            unresolved.sort();
+            assert_eq!(unresolved, ids);
+        }
         let requests = s._probe.captured_requests();
         assert_eq!(
             requests.len(),
-            4 + usize::from(mode == "deferred"),
+            4 + usize::from(mode == "deferred") + usize::from(reassess),
             "{mode}"
         );
-        for (i, request) in requests.iter().rev().take(3).enumerate() {
-            let marker = format!("Reminder {}/3", 3 - i);
-            assert!(request.items.iter().any(|item| {
-                matches!(item, ConversationItem::SystemReminder(m) if m.content.contains(&marker))
-            }),"{mode}: {marker}");
+        if reassess {
+            let last = &requests[4];
+            assert!(last.items.iter().any(|item| {
+                matches!(item, ConversationItem::ToolResult(r)
+                    if r.tool_call_id == "wait-3" && ids.iter().all(|id| r.content.contains(id))
+                        && r.content.contains("exited (0)") && r.content.contains("exited (7)"))
+            }));
+        }
+        let reminders = requests
+            .iter()
+            .enumerate()
+            .flat_map(|(index, request)| {
+                request.items.iter().filter_map(move |item| match item {
+                    ConversationItem::SystemReminder(r)
+                        if r.content
+                            .contains("Background verification incomplete. Reminder ") =>
+                    {
+                        Some((index, &r.content))
+                    }
+                    _ => None,
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reminders.len(), 3, "{mode}");
+        let offset = usize::from(mode == "deferred");
+        for (i, (index, text)) in reminders.into_iter().enumerate() {
+            assert_eq!(index, offset + i + 1, "{mode}");
+            assert!(
+                text.contains(&format!("Reminder {}/3", i + 1)),
+                "{mode}: {text}"
+            );
         }
         if mode != "answers" {
             let items = s.handle.items().await.unwrap();
@@ -3508,7 +3576,7 @@ async fn bg_contract_e2e_reminder_budget() {
                 let rows = result.display.as_ref().unwrap()["task_observations"]
                     .as_array()
                     .unwrap();
-                let expected = if mode == "multi" {
+                let expected = if multi {
                     ids.to_vec()
                 } else {
                     vec![ids[i % 2].clone()]
@@ -3516,9 +3584,10 @@ async fn bg_contract_e2e_reminder_budget() {
                 assert_eq!(rows.len(), expected.len());
                 for (row, id) in rows.iter().zip(expected) {
                     assert_eq!(row["task_id"], id);
-                    assert_eq!(row["wait_timed_out"], true);
+                    let final_wait = reassess && i == 3;
+                    assert_eq!(row["wait_timed_out"], !final_wait);
                     assert_eq!(row["bridged"], mode == "deferred");
-                    assert_eq!(row["timeout_ms"], 10 + i);
+                    assert_eq!(row["timeout_ms"], if final_wait { 5000 } else { 10 + i });
                 }
             }
         }
@@ -3643,7 +3712,11 @@ async fn bg_contract_e2e_recovery_cut() {
         registry
             .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
             .unwrap();
-        records.push(registry.record_snapshot(&id).unwrap());
+        let mut record = registry.record_snapshot(&id).unwrap();
+        // Keep the eviction order independent of host clock precision or adjustment.
+        record.started_at_ms = i;
+        record.finished_at_ms = Some(i);
+        records.push(record);
         calls.push(tool_call(
             &call,
             "bash",
@@ -3690,6 +3763,13 @@ async fn bg_contract_e2e_recovery_cut() {
     let mut history = tools::TaskLogStore::recover_persisted_tasks(&path).unwrap();
     assert_eq!(history.len(), 256);
     assert!(history.iter().all(|r| r.observed.is_some()));
+    // The first registration is oldest.
+    // Once it is observed the other 256 must survive, regardless of disk contents.
+    let expected = records[1..]
+        .iter()
+        .map(|r| r.id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(expected.len(), 256);
     let id = records[0].id.clone();
     history.insert(0, records.remove(0));
     let bytes = serde_json::to_vec(&history).unwrap();
@@ -3729,15 +3809,22 @@ async fn bg_contract_e2e_recovery_cut() {
         .iter()
         .any(|r| r.id == id && !r.needs_model_delivery && r.observed.is_none()));
     let started = Arc::new(Notify::new());
+    let history = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
     let (second, probe, _) = open(
-        ChatStateHandle::load(path.clone(), "sys".into())
-            .await
-            .unwrap(),
-        vec![ScriptedResponse::AtRequestStart {
-            started: started.clone(),
-            release: Arc::new(Notify::new()),
-            response: Box::new(completed_text("never")),
-        }],
+        history.clone(),
+        vec![
+            ScriptedResponse::AtRequestStart {
+                started: started.clone(),
+                release: Arc::new(Notify::new()),
+                response: Box::new(completed_text("never")),
+            },
+            completed_text(&format!(
+                "<summary>verification {}</summary>",
+                "s".repeat(520)
+            )),
+        ],
     );
     assert_eq!(second.list_tasks().await.unwrap().len(), 257);
     let tasks = second.tasks().unwrap();
@@ -3763,10 +3850,40 @@ async fn bg_contract_e2e_recovery_cut() {
     assert_eq!(out, TurnOutcome::Cancelled);
     let requests = probe.captured_requests();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].items.iter().any(|i|matches!(i,ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e|e.task_id==id&&e.exit_code==Some(7)))));
+    let has_cut = |items: &[ConversationItem]| {
+        items.iter().any(|item| {
+            matches!(item, ConversationItem::BackgroundTaskNotice(n)
+                if n.entries.iter().any(|e| e.task_id == id && e.exit_code == Some(7)))
+        })
+    };
+    assert!(has_cut(&requests[0].items));
+    let cut_prompt = requests[0]
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ConversationItem::User(u) if u.content == "retry" => u.prompt_index,
+            _ => None,
+        })
+        .expect("cancelled prompt index");
+    let (respond_to, done) = oneshot::channel();
+    second.send(SessionCommand::Compact {
+        focus: None,
+        respond_to,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(10), done)
+            .await
+            .unwrap()
+            .unwrap(),
+        Ok(true)
+    );
+    assert!(!has_cut(&history.items().await.unwrap()));
+    assert!(has_cut(&history.rewind_history().await.unwrap()));
+    assert_eq!(probe.captured_requests().len(), 2);
     second.shutdown().await.unwrap();
     second.shutdown_history().await.unwrap();
-    drop((second, tasks));
+    drop((second, tasks, history));
     let book = || {
         chat::usage::read_meta(&chat::usage::meta_path_for(&path))
             .unwrap()
@@ -3788,7 +3905,7 @@ async fn bg_contract_e2e_recovery_cut() {
         .into_iter()
         .map(|r| r.id)
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(durable.len(), 256);
+    assert_eq!(durable, expected);
     let (third, probe, _) = open(
         ChatStateHandle::load(path.clone(), "sys".into())
             .await
@@ -3802,13 +3919,47 @@ async fn bg_contract_e2e_recovery_cut() {
         .into_iter()
         .map(|r| r.id)
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(retained, durable);
+    assert_eq!(retained, expected);
     assert_eq!(third.tasks().unwrap().undelivered_count(), 0);
     assert!(third.tasks().unwrap().reserve_capacity().is_ok());
     assert!(probe.captured_requests().is_empty());
     assert_eq!(book().submissions, before.submissions);
+
+    // Use the archived user boundary, not the most recent live summary.
+    let rewind = rewind_and_wait(&third, Some(cut_prompt)).await;
+    assert_eq!(rewind.message, "rewound", "{rewind:?}");
+    assert_eq!(rewind.target, Some(cut_prompt));
+    let after = book();
+    assert_eq!(after.branch_id, before.branch_id + 1);
+    assert_eq!(after.high_water, before.high_water);
+    let mut surviving = before.submissions.clone();
+    assert_eq!(surviving.remove(&cut.anchor.request_id).as_ref(), Some(cut));
+    assert_eq!(surviving.len(), 1);
+    assert_eq!(after.submissions, surviving);
+    assert_eq!(third.tasks().unwrap().undelivered_count(), 0);
+    assert!(probe.captured_requests().is_empty());
     third.shutdown().await.unwrap();
     third.shutdown_history().await.unwrap();
+    drop(third);
+    let (restored, probe, _) = open(
+        ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+        vec![],
+    );
+    let retained = restored
+        .list_tasks()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(retained, expected);
+    assert_eq!(book(), after);
+    assert_eq!(restored.tasks().unwrap().undelivered_count(), 0);
+    assert!(probe.captured_requests().is_empty());
+    restored.shutdown().await.unwrap();
+    restored.shutdown_history().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

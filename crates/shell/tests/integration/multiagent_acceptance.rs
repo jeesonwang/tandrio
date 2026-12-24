@@ -1066,17 +1066,20 @@ impl HostFixture {
     }
 
     async fn read_agent_messages_on_root(&self) -> Vec<AgentMessageItem> {
-        self.root_handle
-            .items()
-            .await
-            .unwrap()
-            .iter()
-            .filter_map(|item| match item {
-                ConversationItem::AgentMessage(m) => Some(m.clone()),
-                _ => None,
-            })
-            .collect()
+        agent_messages(&self.root_handle).await
     }
+}
+
+async fn agent_messages(root: &SessionHandle) -> Vec<AgentMessageItem> {
+    root.items()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m) => Some(m.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 struct GatedTreeFixture {
@@ -11705,38 +11708,45 @@ async fn background_worker(script: Vec<ScriptedResponse>) -> HostFixture {
     )
     .await;
     f.root_handle.begin_idle_checkpoint_for_test(1);
-    f.control()
-        .spawn_agent(
-            "worker",
-            "verify".into(),
-            None,
-            Some(ForkTurns::None),
-            None,
-            None,
-            None,
-            "spawn-worker",
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    spawn_worker(f.control().as_ref()).await;
     f
 }
 
+async fn spawn_worker(ctrl: &dyn AgentControl) {
+    ctrl.spawn_agent(
+        "worker",
+        "verify".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "spawn-worker",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+}
+
 async fn worker_result(f: &HostFixture, body: &str) -> AgentMessageItem {
-    let snap =
-        wait_for_settled_message(f.control().as_ref(), WORKER, AgentStatus::Completed, body).await;
+    worker_result_on(&f.root_handle, f.control().as_ref(), body).await
+}
+
+async fn worker_result_on(
+    root: &SessionHandle,
+    ctrl: &dyn AgentControl,
+    body: &str,
+) -> AgentMessageItem {
+    let snap = wait_for_settled_message(ctrl, WORKER, AgentStatus::Completed, body).await;
     let turn = snap.last_turn_id.unwrap();
     let matches_turn = |m: &&AgentMessageItem| {
         m.sender_session_id == snap.session_id && m.turn_id.as_ref() == Some(&turn)
     };
     wait_until_async("parent history", || async {
-        f.read_agent_messages_on_root()
-            .await
-            .iter()
-            .any(|m| matches_turn(&m))
+        agent_messages(root).await.iter().any(|m| matches_turn(&m))
     })
     .await;
-    let mail = f.read_agent_messages_on_root().await;
+    let mail = agent_messages(root).await;
     let results: Vec<_> = mail.iter().filter(matches_turn).collect();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].body, body);
@@ -11750,36 +11760,63 @@ async fn worker_result(f: &HostFixture, body: &str) -> AgentMessageItem {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bg_contract_e2e_service_exit_boundary() {
     let dir = tempfile::tempdir().unwrap();
-    let f = background_worker(vec![
-        barrier_bash(dir.path(), "verify", 7, true),
-        completed("已启动"),
-        completed("read exit"),
-    ])
+    let f = GatedTreeFixture::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![vec![
+            barrier_bash(dir.path(), "verify", 7, true),
+            completed("已启动"),
+            completed("read exit"),
+        ]],
+        Arc::new(AtomicPermission::allow_all()),
+    )
     .await;
-    wait_until("ready", || dir.path().join("verify.ready").exists()).await;
     let ctrl = f.control();
+    spawn_worker(ctrl.as_ref()).await;
+    wait_until("ready", || dir.path().join("verify.ready").exists()).await;
     let snap = snap_by_path(ctrl.as_ref(), WORKER).await;
     let tasks = f.observed(&snap.session_id).tasks.unwrap();
     let id = tasks.running_snapshots()[0].id.clone();
     assert!(tasks.record_snapshot(&id).unwrap().detached);
-    let first = worker_result(&f, "已启动").await;
+    let first = worker_result_on(&f.root_handle, ctrl.as_ref(), "已启动").await;
     let report = first.background_tasks.as_ref().unwrap();
     assert_eq!(report.detached_running[0].task_id, id);
     let cancel = CancellationToken::new();
     assert!(!ctrl.wait_agent(500, &cancel).await.unwrap().timed_out);
-    let wait = ctrl.wait_agent(150, &cancel);
+    let parked = Arc::new(Notify::new());
+    let fire = Arc::new(Notify::new());
+    f.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(parked.clone()),
+        timeout_fire: Some(fire.clone()),
+        ..Default::default()
+    });
+    let wait = ctrl.wait_agent(30_000, &cancel);
     tokio::pin!(wait);
-    tokio::select! { biased; early=&mut wait=>panic!("stale activity {early:?}"), _=tokio::task::yield_now()=>{} }
-    std::fs::write(dir.path().join("verify.release"), "").unwrap();
-    wait_until("terminal", || {
-        tasks
-            .snapshot(&id)
-            .is_some_and(|s| matches!(s.status, TaskStatus::Exited(7)))
-    })
-    .await;
-    assert!(wait.await.unwrap().timed_out);
-    assert_eq!(f.read_agent_messages_on_root().await, [first]);
-    let probe = f.child_probes.lock().unwrap()["default"][0].clone();
+    // The wall-clock timeout only guards the test. The manager deadline is
+    // manually released after the real process waiter publishes exit 7.
+    let passive_exit = async {
+        tokio::select! {
+            biased;
+            early = &mut wait => panic!("stale activity before parking: {early:?}"),
+            _ = parked.notified() => {}
+        }
+        std::fs::write(dir.path().join("verify.release"), "").unwrap();
+        let terminal = tokio::select! {
+            biased;
+            early = &mut wait => panic!("parent woke during passive exit: {early:?}"),
+            terminal = tasks.wait(&id, 5000) => terminal.unwrap(),
+        };
+        assert!(matches!(terminal.status, TaskStatus::Exited(7)));
+        assert_eq!(agent_messages(&f.root_handle).await, [first]);
+        fire.notify_one();
+        assert!(wait.await.unwrap().timed_out);
+    };
+    timeout(Duration::from_secs(10), passive_exit)
+        .await
+        .expect("passive exit and controlled wait timeout");
+    f.manager.set_wait_hooks(WaitTestHooks::default());
+    let probe = f.child_probes.lock().unwrap()[0].clone();
     assert_eq!(probe.captured_requests().len(), 2);
     ctrl.send_agent_message(
         WORKER,
@@ -11791,11 +11828,12 @@ async fn bg_contract_e2e_service_exit_boundary() {
     )
     .await
     .unwrap();
-    let next = worker_result(&f, "read exit").await;
+    let next = worker_result_on(&f.root_handle, ctrl.as_ref(), "read exit").await;
     assert!(next.background_tasks.is_none());
     let requests = probe.captured_requests();
     assert_eq!(requests.len(), 3);
     assert!(requests[2].items.iter().any(|i|matches!(i,ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e| e.task_id==id && e.exit_code==Some(7)))));
+    f.manager.shutdown_descendants().await.unwrap();
     f.root_handle.shutdown().await.unwrap();
 }
 
