@@ -3296,3 +3296,69 @@ async fn bg_contract_refusal_without_background_work_preserves_outcome() {
         assert_eq!(s._probe.captured_requests().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn bg_contract_refusal_tool_batch_preserves_max_turns() {
+    for (limit, blocked) in [(1, true), (1, false), (2, true), (2, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README"), "test fixture").unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let mut response = ConversationResponse::assistant(
+            "",
+            vec![tool_call(
+                "inspect",
+                "read_file",
+                r#"{"file_path":"README"}"#,
+            )],
+        );
+        response.stop_reason = Some(protocol::StopReason::ProviderRefusal);
+        let (sampler, probe) = scripted_handle(vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            }]),
+            completed_text("unexpected correction"),
+        ]);
+        let handle = AgentHost::new_session_with_handles_and_max_turns(
+            dir.path().into(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring().with_background_task_auto_wake(false),
+            Some(limit),
+        );
+        let blocker = blocked.then(|| ordinary_running(&handle));
+        let receipt = handle.subscribe_turn_report("refused");
+        let outcome = prompt_and_wait(&handle, "refused", "verify").await;
+        let report = handle.receive_turn_report(receipt).await.unwrap();
+        assert_eq!(probe.captured_requests().len(), 1);
+        let items = handle.items().await.unwrap();
+        assert!(items.iter().any(|item| {
+            matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == "inspect" && r.ok == Some(true))
+        }), "{items:?}");
+        if let Some(id) = blocker {
+            assert!(
+                matches!(&outcome, TurnOutcome::Error { message } if message.contains("后台任务验证未完成")),
+                "{outcome:?}"
+            );
+            let report = report.unwrap();
+            assert_eq!(report.unresolved[0].task_id, id);
+            assert_eq!(
+                report.reason,
+                (limit == 1).then_some(protocol::BackgroundReportReason::MaxTurns)
+            );
+        } else {
+            assert!(report.is_none());
+            assert_eq!(
+                outcome,
+                if limit == 1 {
+                    TurnOutcome::MaxTurnsReached { limit }
+                } else {
+                    TurnOutcome::Empty
+                }
+            );
+        }
+    }
+}

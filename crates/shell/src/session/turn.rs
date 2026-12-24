@@ -3090,12 +3090,6 @@ async fn process_conversation_turn_inner(
                         },
                     }
                 }
-                if refused {
-                    // Even a refusal carrying tool calls must settle the whole
-                    // group before closure, without sampling a follow-up.
-                    boundary = Boundary::refusal(TurnOutcome::Empty);
-                    continue;
-                }
                 if let Some(before) = &submitted_cut {
                     boundary.batch = Some(matches!(
                         CheckCause::after_batch(before, &task_observations),
@@ -3106,6 +3100,12 @@ async fn process_conversation_turn_inner(
                         boundary.hard_stop = Some(Stop::MaxTurns);
                         continue;
                     }
+                }
+                // A settled tool group consumes its step even on refusal.
+                // Preserve an exhausted limit before closing without resampling.
+                if refused {
+                    boundary = Boundary::refusal(TurnOutcome::Empty);
+                    continue;
                 }
                 let next_turn = loop_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
