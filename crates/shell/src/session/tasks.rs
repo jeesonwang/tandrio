@@ -651,38 +651,32 @@ impl SessionTaskCoordinator {
     }
 
     /// A previous writer may have lost its receipt after the JSONL commit.
-    pub(super) fn reconcile_retries(
+    pub(super) fn reconcile_retry(
         &mut self,
-        fixed: &[String],
-        items: &[protocol::ConversationItem],
+        delivery_id: &str,
+        task_ids: &[String],
+        notice_seq: u64,
         registry: &TaskRegistry,
     ) {
-        for item in items {
-            let protocol::ConversationItem::BackgroundTaskNotice(row) = item else {
+        for id in task_ids {
+            let Some(record) = self.tasks.get_mut(id) else {
                 continue;
             };
-            for entry in &row.entries {
-                let Some(record) = self.tasks.get_mut(&entry.task_id) else {
-                    continue;
+            if record.failed_delivery_id.as_deref() == Some(delivery_id)
+                && matches!(record.delivery, DeliveryState::Pending)
+            {
+                record.delivery = DeliveryState::Reserved {
+                    delivery_id: delivery_id.to_owned(),
                 };
-                if row.notice_seq > 0
-                    && record.failed_delivery_id.as_ref() == Some(&row.delivery_id)
-                    && fixed.contains(&entry.task_id)
-                    && matches!(record.delivery, DeliveryState::Pending)
-                {
-                    record.delivery = DeliveryState::Reserved {
-                        delivery_id: row.delivery_id.clone(),
-                    };
-                    self.commit_batch_delivered(
-                        std::slice::from_ref(&entry.task_id),
-                        &row.delivery_id,
-                        row.notice_seq,
-                        self.last_committed_prompt_index,
-                        registry,
-                    );
-                }
             }
         }
+        self.commit_batch_delivered(
+            task_ids,
+            delivery_id,
+            notice_seq,
+            self.last_committed_prompt_index,
+            registry,
+        );
     }
 
     pub(super) fn in_flight(&self) -> Option<tokio::sync::watch::Receiver<()>> {
@@ -753,7 +747,9 @@ impl SessionTaskCoordinator {
             let candidate_draft = BackgroundTaskNoticeDraft {
                 delivery_id: "00000000-0000-0000-0000-000000000000".to_string(),
                 entries: candidate_entries,
-                remaining_pending: total_pending.saturating_sub(entries.len() + 1),
+                // A retry keeps its members even if later completions add digits
+                // to the remainder. Only the emitted draft uses the actual count.
+                remaining_pending: tools::MAX_UNDELIVERED_TASKS.max(total_pending),
                 summary: format!("{} background task(s) completed", entries.len() + 1),
             };
             let candidate_bytes = serde_json::to_vec(&candidate_draft)
@@ -2025,5 +2021,93 @@ mod notice_budget_regression {
                 .count();
             assert_eq!(notices, usize::from(notice_first));
         }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_proof_retry_compacted_receipt_before_budget() {
+        use crate::session::actor::{flush_input_notices, NoticeFlush};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compact.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let registry = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        complete(&mut c, "old", true, 0);
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        let receipt = chat.append_background_task_notice(draft).await.unwrap();
+        c.rollback_reservation(&ids, &receipt.delivery_id);
+        chat.shutdown_history().await.unwrap();
+        // Compact away the row while retaining the real meta sidecar.
+        let system = serde_json::to_string(&protocol::ConversationItem::system("sys")).unwrap();
+        std::fs::write(&path, format!("{system}\n")).unwrap();
+        let chat = chat::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        complete(&mut c, "new", false, 0);
+        let fixed = c.input_tasks();
+        let state = std::sync::Mutex::new(c);
+        let report = flush_input_notices(&state, &chat, &registry, fixed, 0, false).await;
+        assert_eq!(report.committed, ["old"]);
+        assert_eq!(report.undelivered, ["new"]);
+        assert!(matches!(report.stop, NoticeFlush::BudgetBlocked));
+        {
+            let c = state.lock().unwrap();
+            let DeliveryState::Delivered { proof } = &c.get_task("old").unwrap().delivery else {
+                panic!("missing delivery proof")
+            };
+            assert_eq!(
+                proof.kind,
+                DeliveryProofKind::Notice {
+                    delivery_id: receipt.delivery_id,
+                    notice_seq: receipt.notice_seq,
+                }
+            );
+        }
+        assert!(!chat
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i, protocol::ConversationItem::BackgroundTaskNotice(_))));
+    }
+
+    #[test]
+    fn bg_contract_delivery_proof_retry_counter_growth_keeps_full_batch() {
+        // Find the exact two-entry threshold without assuming a particular JSON schema.
+        let pair = || {
+            let mut c = SessionTaskCoordinator::new();
+            complete(&mut c, "a", false, 0);
+            complete(&mut c, "b", false, 0);
+            c
+        };
+        let mut low = 0;
+        let mut high = DEFAULT_MAX_NOTICE_BYTES;
+        while low < high {
+            let mid = (low + high) / 2;
+            if pair()
+                .reserve_next_batch(16, mid)
+                .is_some_and(|(_, ids)| ids.len() == 2)
+            {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        let mut c = pair();
+        let (first, ids) = c.reserve_next_batch(16, high).unwrap();
+        assert_eq!(ids, ["a", "b"]);
+        c.rollback_reservation(&ids, &first.delivery_id);
+        for i in 0..100 {
+            complete(&mut c, &format!("late-{i}"), false, 0);
+        }
+        let (retry, retried) = c
+            .reserve_next_batch(16, high)
+            .expect("same budget must fit after counter growth");
+        assert_eq!(retry.delivery_id, first.delivery_id);
+        assert_eq!(retried, ids);
+        assert_eq!(retry.entries, first.entries);
+        assert_eq!(retry.remaining_pending, 100);
+        assert!(serde_json::to_vec(&retry).unwrap().len() + NOTICE_SEQ_BYTES <= high);
     }
 }

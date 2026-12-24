@@ -288,6 +288,11 @@ pub(crate) enum ChatCommand {
     RestoreAfterRewindRollback {
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    LookupBackgroundTaskNotice {
+        delivery_id: String,
+        task_ids: Vec<String>,
+        reply: oneshot::Sender<ChatResult<Option<u64>>>,
+    },
     AppendBackgroundTaskNotice {
         notice: BackgroundTaskNoticeDraft,
         reply: oneshot::Sender<ChatResult<BackgroundTaskNoticeReceipt>>,

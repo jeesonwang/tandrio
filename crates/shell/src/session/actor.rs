@@ -11559,36 +11559,42 @@ pub(super) async fn flush_pending_task_notices(
     budget: usize,
 ) -> NoticeFlush {
     let _delivery = chat.lock_task_delivery().await;
-    let retry = {
+    // Receipt lookup is read-only and precedes all budget checks. Compaction
+    // can remove a committed row while its NoticeBook entry remains valid.
+    let retries = {
         let c = coordinator.lock().unwrap();
         if let Some(wait) = c.in_flight() {
             return NoticeFlush::InFlight(wait);
         }
-        fixed
-            .iter()
-            .find_map(|id| c.get_task(id)?.failed_delivery_id.clone())
+        let mut batches = BTreeMap::<String, Vec<String>>::new();
+        for id in fixed {
+            if let Some(delivery_id) = c.get_task(id).and_then(|r| r.failed_delivery_id.as_ref()) {
+                batches
+                    .entry(delivery_id.clone())
+                    .or_default()
+                    .push(id.clone());
+            }
+        }
+        batches
     };
-    if let Some(delivery_id) = retry {
-        match chat.items().await {
-            Ok(items) => coordinator
-                .lock()
-                .unwrap()
-                .reconcile_retries(fixed, &items, tasks),
+    for (delivery_id, task_ids) in retries {
+        match chat
+            .lookup_background_task_notice(&delivery_id, &task_ids)
+            .await
+        {
+            Ok(Some(seq)) => {
+                coordinator
+                    .lock()
+                    .unwrap()
+                    .reconcile_retry(&delivery_id, &task_ids, seq, tasks)
+            }
+            Ok(None) => {}
             Err(err) => {
-                let c = coordinator.lock().unwrap();
-                let task_ids = fixed
-                    .iter()
-                    .filter(|id| {
-                        c.get_task(id)
-                            .is_some_and(|r| r.failed_delivery_id.as_ref() == Some(&delivery_id))
-                    })
-                    .cloned()
-                    .collect();
                 return NoticeFlush::WriteFailed {
                     delivery_id,
                     task_ids,
                     error: err.to_string(),
-                };
+                }
             }
         }
     }
@@ -11624,19 +11630,10 @@ pub(super) async fn flush_pending_task_notices(
         Err(err) => {
             // The JSONL row can be committed even though updating meta failed.
             // Settle that exact row before allowing a competing tool proof.
-            let seq = match chat.items().await {
-                Ok(items) => items.iter().find_map(|item| match item {
-                    protocol::ConversationItem::BackgroundTaskNotice(n)
-                        if n.delivery_id == delivery_id
-                            && n.entries.iter().map(|e| &e.task_id).eq(&task_ids) =>
-                    {
-                        Some(n.notice_seq)
-                    }
-                    _ => None,
-                }),
-                Err(_) => None,
-            };
-            if let Some(seq) = seq {
+            if let Ok(Some(seq)) = chat
+                .lookup_background_task_notice(&delivery_id, &task_ids)
+                .await
+            {
                 let mut c = coordinator.lock().unwrap();
                 let anchor = c.last_committed_prompt_index();
                 c.commit_batch_delivered(&task_ids, &delivery_id, seq, anchor, tasks);

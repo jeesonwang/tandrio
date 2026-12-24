@@ -1750,6 +1750,18 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::LookupBackgroundTaskNotice {
+                delivery_id,
+                task_ids,
+                reply,
+            } => {
+                let result = rewind_blocked(&rewind_pause)
+                    .and_then(|()| snapshot(&failed, || ()))
+                    .and_then(|()| {
+                        lookup_background_task_notice(&notices, &delivery_id, &task_ids)
+                    });
+                let _ = reply.send(result);
+            }
             ChatCommand::AppendBackgroundTaskNotice { notice, reply } => {
                 let _ = reply.send(
                     append_background_task_notice(
@@ -3920,6 +3932,23 @@ async fn snapshot_for_compact(
     })
 }
 
+fn lookup_background_task_notice(
+    notices: &NoticeBook,
+    delivery_id: &str,
+    task_ids: &[String],
+) -> ChatResult<Option<u64>> {
+    let Some(&seq) = notices.receipts.get(&bg_task_notice_key(delivery_id)) else {
+        return Ok(None);
+    };
+    let members = crate::usage::bg_members_key(delivery_id, task_ids);
+    if seq == 0 || notices.receipts.get(&members) != Some(&seq) {
+        return Err(ChatError::PersistenceFailed(
+            "background notice membership mismatch".into(),
+        ));
+    }
+    Ok(Some(seq))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn append_background_task_notice(
     persistence: &mut ChatPersistence,
@@ -3942,13 +3971,7 @@ async fn append_background_task_notice(
         .map(|entry| entry.task_id.clone())
         .collect();
     let delivery_id = draft.delivery_id.clone();
-    let members = crate::usage::bg_members_key(&delivery_id, &draft.entries);
-    if let Some(notice_seq) = notices.receipts.get(&key).copied() {
-        if notices.receipts.get(&members) != Some(&notice_seq) {
-            return Err(ChatError::PersistenceFailed(
-                "background notice membership mismatch".into(),
-            ));
-        }
+    if let Some(notice_seq) = lookup_background_task_notice(notices, &delivery_id, &task_ids)? {
         return Ok(BackgroundTaskNoticeReceipt {
             delivery_id,
             task_ids,
@@ -3966,7 +3989,10 @@ async fn append_background_task_notice(
     push(persistence, items, ledger, failed, rewind_pause, item).await?;
     notices.high_water = notice_seq;
     notices.receipts.insert(key, notice_seq);
-    notices.receipts.insert(members, notice_seq);
+    notices.receipts.insert(
+        crate::usage::bg_members_key(&delivery_id, &task_ids),
+        notice_seq,
+    );
     persist_meta(
         persistence,
         items,

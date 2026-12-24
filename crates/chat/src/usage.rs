@@ -471,15 +471,15 @@ pub fn bg_task_notice_key(delivery_id: &str) -> String {
 
 /// Keep ordered membership alongside the delivery receipt even after compact
 /// removes the row. Length prefixes disambiguate identifiers containing separators.
-pub(crate) fn bg_members_key(
+pub(crate) fn bg_members_key<'a>(
     delivery_id: &str,
-    entries: &[protocol::BackgroundTaskNoticeEntry],
+    task_ids: impl IntoIterator<Item = &'a String>,
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    for entry in entries {
-        digest.update((entry.task_id.len() as u64).to_be_bytes());
-        digest.update(entry.task_id.as_bytes());
+    for id in task_ids {
+        digest.update((id.len() as u64).to_be_bytes());
+        digest.update(id.as_bytes());
     }
     format!("bg_members\0{delivery_id}\0{:x}", digest.finalize())
 }
@@ -525,7 +525,10 @@ pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> 
         let (key, notice_seq) = match item {
             ConversationItem::BackgroundTaskNotice(notice) => {
                 book.receipts.insert(
-                    bg_members_key(&notice.delivery_id, &notice.entries),
+                    bg_members_key(
+                        &notice.delivery_id,
+                        notice.entries.iter().map(|e| &e.task_id),
+                    ),
                     notice.notice_seq,
                 );
                 (bg_task_notice_key(&notice.delivery_id), notice.notice_seq)

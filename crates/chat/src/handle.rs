@@ -1346,6 +1346,23 @@ impl ChatStateHandle {
         self.task_delivery.lock().await
     }
 
+    /// Read the committed sequence for this exact ordered batch, including compacted rows.
+    pub async fn lookup_background_task_notice(
+        &self,
+        delivery_id: &str,
+        task_ids: &[String],
+    ) -> ChatResult<Option<u64>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::LookupBackgroundTaskNotice {
+                delivery_id: delivery_id.to_owned(),
+                task_ids: task_ids.to_vec(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn append_background_task_notice(
         &self,
         notice: BackgroundTaskNoticeDraft,
