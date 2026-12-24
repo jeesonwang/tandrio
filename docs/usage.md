@@ -24,8 +24,8 @@ With the default **Steer** setting, pressing Enter adds your guidance to the cur
 - **/steer** toggles the Enter behavior and saves it. You can also set **Follow-up behavior** in `/settings`. If your terminal intercepts Ctrl+Q, choose **Queue** and use Enter to queue and Ctrl+O to steer.
 - The preview shows up to three messages. **↑** on an empty input or **/queue** opens the full list. Use ↑/↓ to select, Enter to steer a queued message, `e` to edit, `d` to delete, and `j` or `k` to reorder. When editing, Enter saves and Ctrl+Q saves for a later turn. Skill invocations run as separate turns. Messages being delivered are locked.
 - To interrupt the current task and run a selected message, press **x** and confirm with **y**. Press **n** or **Esc** to cancel the confirmation. Esc leaves the list. Empty Enter never interrupts a turn. If an approval interrupts queue navigation, any pending interrupt confirmation is cancelled. Press Tab to review the approval.
-- **Ctrl+C** in the composer or focused queue cancels the current turn and restores queued messages to the input. It closes an open information panel, picker or completion list first.
-- In a subagent’s conversation, **Ctrl+C** targets that subagent’s active turn. The parent session can keep running in the background.
+- In the main session, **Ctrl+C** in the composer or focused queue cancels the current turn and restores queued messages to the input. It closes an open information panel, picker or completion list first.
+- In a subagent’s conversation, **Ctrl+C** stops the current turn and cancels pending `queue` and `steer` messages, just like [`interrupt_agent`](subagents.md#interrupt-an-agent). The child keeps its notes and history. Its background tasks and the parent session continue.
 - If a background task fails while a reply is streaming, an alert appears and the reply continues uninterrupted. Open `/status` to read recent alerts. A failed todo update leaves the previous list in place and shows the reason in the conversation.
 
 ## Navigating dialogs

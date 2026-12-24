@@ -1029,6 +1029,22 @@ pub struct SubagentHostHandle {
 }
 
 impl SubagentHostHandle {
+    /// Clear only pending agent mail when the view had no active turn.
+    pub async fn cancel_idle_followups(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+    ) -> Result<tools::HostCancelOutcome, SubagentError> {
+        match self.cleanup_coordinator.manager() {
+            Some(manager) => {
+                manager
+                    .cancel_idle_followups(root_session_id, target_session_id)
+                    .await
+            }
+            None => Ok(tools::HostCancelOutcome::StaleOrIdle),
+        }
+    }
+
     pub async fn cancel_subagent_turn(
         &self,
         root_session_id: &str,

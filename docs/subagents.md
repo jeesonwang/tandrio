@@ -51,6 +51,19 @@ An unloaded agent can resume on a follow-up if Tandrio can rebuild its saved con
 
 ## Interrupt, rewind and delete
 
-- `interrupt_agent` takes a `target` path and cancels another agent's current turn. The agent stays loaded and its background tasks continue. You cannot target `/root`.
+### Interrupt an agent
+
+Press **Ctrl+C** in a child conversation or call `interrupt_agent` with another agent's `target` path. Both stop the child’s current turn and cancel all pending follow-ups from agents. This includes `queue` messages, undelivered `steer` messages and follow-ups claimed for a turn that has yet to start. The tool cannot target the calling agent or `/root`.
+
+The tool result includes `previous_status` and `dropped_followups`. For example, interrupting a running turn with two queued tasks returns `{"previous_status":"running","dropped_followups":2}`. The count excludes the running turn and steers already delivered to it. Each sender gets a cancellation notice identifying the original `message_id`. Check the activity summary from `wait_agent` for that ID. The running turn reports its own result separately.
+
+A cancelled turn leaves the agent `interrupted` unless other work starts. Clearing only pending messages, including a claimed follow-up waiting to start, preserves the last turn's status and result and adds no rewind checkpoint taint. An active turn can be interrupted regardless of who started it. An empty queue on an idle agent gives a count of zero. Interrupting an unloaded agent never loads it.
+
+The agent retains its history, notes, results and background tasks, including pending completion notices. Its descendants keep running. Send a new `steer` to continue in the same context. Messages accepted after the interrupt takes effect remain eligible to run.
+
+A message you submit in a running child view steers the current turn. If that turn is cancelled before the correction is injected, the view reports the rejection and keeps your draft. It never starts a new turn with that correction. A delayed Ctrl+C for an earlier turn cannot cancel a newer turn or its pending work. In the main session, Ctrl+C still restores queued input to the composer.
+
+### Rewind and delete
+
 - An open subtree can block a parent rewind. A refused rewind leaves running children active. Once the children finish or are interrupted, a rewind across their work can succeed with a warning. Rewinding the conversation leaves workspace files unchanged.
 - Deleting the parent session also removes its child records after shutdown.

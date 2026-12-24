@@ -3501,6 +3501,17 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         "no-op interrupt must not persist TurnEffectRecord"
     );
 
+    let queued = builder_ctrl
+        .send_agent_message(
+            "/root/build/recovery",
+            "discard while Bash continues".into(),
+            AgentMessageMode::Queue,
+            Some("wake-builder"),
+            "c-queue-rec",
+            &cancel,
+        )
+        .await
+        .unwrap();
     // Effective interrupt on sibling /root/build/recovery succeeds & preserves background Bash task!
     let int_res = builder_ctrl
         .interrupt_agent(
@@ -3511,6 +3522,12 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         )
         .await
         .unwrap();
+    assert_eq!(int_res.dropped_followups, 1);
+    let notice = builder_ctrl.wait_agent(1000, &cancel).await.unwrap();
+    assert!(
+        notice.message.contains(&queued.message_id) && notice.message.contains("cancelled"),
+        "{notice:?}"
+    );
     assert_eq!(int_res.previous_status, AgentStatus::Running);
     wait_for_status(
         &h.manager,
@@ -3536,7 +3553,7 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         )
         .await
         .unwrap();
-    assert_eq!(retry_int.previous_status, AgentStatus::Running);
+    assert_eq!(retry_int, int_res);
 
     // Background Bash task on /root/build/recovery MUST still be running after interrupt_agent!
     let tasks_after_interrupt = slot.list_tree_tasks().await.unwrap();
@@ -3563,6 +3580,7 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         .await
         .unwrap();
     assert_eq!(unloaded_int.previous_status, AgentStatus::Completed);
+    assert_eq!(unloaded_int.dropped_followups, 0);
     assert!(!h.manager.snapshot(&builder_sid).unwrap().resident);
     assert_eq!(
         h.created_count.load(Ordering::SeqCst),
@@ -10162,7 +10180,20 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
     // Wait until worker is actively running.
     tokio::time::sleep(Duration::from_millis(25)).await;
 
-    // Park the worker's actor loop in answer_mark_subagent_taint so SessionCommand::Cancel queues without being read yet.
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "must not run".into(),
+            Some("u1"),
+            "queue-retry",
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    // Hold the actor until the interrupt caller drops its future.
     let hold_started = Arc::new(Notify::new());
     let hold_release = Arc::new(Notify::new());
     h.manager.set_child_taint_test_hold(
@@ -10231,6 +10262,7 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
         )
         .await
         .unwrap();
+    assert_eq!(retry.dropped_followups, 1);
     assert_eq!(
         retry.previous_status,
         AgentStatus::Running,
@@ -17083,6 +17115,7 @@ async fn cancel_agent_turn_distinguishes_confirmed_stale_and_timeout_and_checks_
                         ]),
                     }],
                 },
+                completed_text_response("preserved follow-up"),
             ]],
         )],
     )
@@ -17200,6 +17233,27 @@ async fn cancel_agent_turn_distinguishes_confirmed_stale_and_timeout_and_checks_
         .await
         .expect("turn 2 did not start");
 
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "must survive stale Ctrl+C".into(),
+            Some("u2"),
+            "queued-after-t2",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.root_handle
+            .subagent_host()
+            .cancel_idle_followups(&h.root_id, &worker_sid)
+            .await
+            .unwrap(),
+        tools::HostCancelOutcome::StaleOrIdle,
+        "an idle-view keypress must not touch the new turn or its pending work"
+    );
     let mismatched_t2 = tokio::time::timeout(
         Duration::from_secs(5),
         h.manager
@@ -17235,6 +17289,7 @@ async fn cancel_agent_turn_distinguishes_confirmed_stale_and_timeout_and_checks_
         .set_active_turn_id_for_test(&worker_sid, Some(t2_id));
     assert_eq!(stale, tools::HostCancelOutcome::StaleOrIdle);
 
+    assert_eq!(h.manager.pending_inbox_len(&worker_sid), 1);
     // Unresponsive actor returns TimedOut instead of faking Confirmed.
     let hold_started = Arc::new(Notify::new());
     let hold_release = Arc::new(Notify::new());
@@ -17276,14 +17331,9 @@ async fn cancel_agent_turn_distinguishes_confirmed_stale_and_timeout_and_checks_
 
     hold_release.notify_waiters();
     h.manager.set_cancel_turn_timeout_for_test(None);
-    t2_release.notify_waiters();
-    wait_for_status(
-        &h.manager,
-        &h.root_id,
-        "/root/worker",
-        AgentStatus::Completed,
-    )
-    .await;
+    assert_eq!(h.manager.pending_inbox_len(&worker_sid), 1);
+    t2_release.notify_one();
+    wait_for_published_result(&h.manager, &worker_sid, "preserved follow-up").await;
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
         h.manager.wait_agent(&h.root_id, Some(500), &cancel),
@@ -17355,6 +17405,82 @@ async fn poll_human_start_once<F: std::future::Future>(submit: std::pin::Pin<&mu
         _ = submit => panic!("human start settled before actor admission"),
         _ = std::future::ready(()) => {}
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_cancel_at_settlement_drops_queue_before_next_claim() {
+    let started = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let (h, sid) = idle_worker_for_human_start(ScriptedResponse::Gated {
+        started: started.clone(),
+        release: finish.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("finished first", vec![]),
+        }],
+    })
+    .await;
+    let ctrl = crate::subagents::root_control(&h.manager);
+    let cancel = CancellationToken::new();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "first".into(),
+        AgentMessageMode::Steer,
+        Some("t1"),
+        "first",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let turn_id = h.manager.snapshot(&sid).unwrap().active_turn_id.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "discard me".into(),
+        AgentMessageMode::Queue,
+        Some("t1"),
+        "queue",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let at_boundary = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    h.manager.set_child_inject_test_pause(
+        &sid,
+        Some(crate::session::InjectTestPause {
+            after_usage: Some(at_boundary.clone()),
+            resume: resume.clone(),
+            after_lease: None,
+            after_persist: None,
+            after_empty_lease: None,
+            after_config_commit: None,
+        }),
+    );
+    finish.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), at_boundary.notified())
+        .await
+        .unwrap();
+    let stop = h
+        .manager
+        .cancel_agent_turn(&h.root_id, &sid, Some(&turn_id));
+    tokio::pin!(stop);
+    // Poll through dispatch before allowing T1 to publish TurnEnded.
+    tokio::select! {
+        biased;
+        reply = &mut stop => panic!("unexpected early receipt: {reply:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    h.manager.set_child_inject_test_pause(&sid, None);
+    resume.notify_one();
+    assert_eq!(stop.await.unwrap(), tools::HostCancelOutcome::Confirmed);
+    let snap = wait_for_published_result(&h.manager, &sid, "finished first").await;
+    assert_eq!(snap.last_turn_id.as_ref(), Some(&turn_id));
+    assert_eq!(h.manager.pending_inbox_len(&sid), 0);
+    assert!(!h.manager.has_open_agents());
+    h.manager.shutdown_descendants().await.unwrap();
 }
 
 #[tokio::test]
@@ -19603,4 +19729,1139 @@ fn small_model_slot_live_update_updates_child_factory_and_unconfigured_hint() {
 
     slot.set(SmallModelRoute::Unconfigured);
     assert!(!factory.allows_subagent_grade_for(&routes));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_stranded_followups_preserves_last_result_and_notifies_sibling() {
+    check_stranded_followups(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_cancel_idle_followups_preserves_last_result_and_notifies_sibling() {
+    check_stranded_followups(true).await;
+}
+
+async fn check_stranded_followups(host: bool) {
+    let h = TreeHarness::new_with_actor_batches(
+        3,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![
+                vec![completed_text_response("last result")],
+                vec![completed_text_response("peer")],
+            ],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    for name in ["worker", "sender"] {
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                name,
+                "start".into(),
+                None,
+                Some(ForkTurns::None),
+                None,
+                None,
+                Some("u1"),
+                name,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            &format!("/root/{name}"),
+            AgentStatus::Completed,
+        )
+        .await;
+    }
+    let target = "/root/worker";
+    let sid = h.manager.resolve_target(&h.root_id, target).unwrap();
+    let sender = h
+        .manager
+        .resolve_target(&h.root_id, "/root/sender")
+        .unwrap();
+    for (idx, status) in [
+        AgentStatus::Completed,
+        AgentStatus::Errored,
+        AgentStatus::Interrupted,
+        AgentStatus::Completed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("stranded-{idx}");
+        if idx == 3 {
+            assert!(h
+                .manager
+                .evict_lru_victim(&std::collections::HashSet::from([sender.clone()]), &cancel)
+                .await
+                .unwrap());
+        }
+        {
+            let mut tree = h.manager.shared.tree.lock().unwrap();
+            let node = tree.nodes_by_session.get_mut(&sid).unwrap();
+            node.status = status;
+            let seq = node.inbox.enqueue(
+                protocol::AgentMessageDraft {
+                    message_id: id.clone(),
+                    sender_session_id: sender.clone(),
+                    sender_path: "/root/sender".into(),
+                    recipient_session_id: sid.clone(),
+                    recipient_path: target.into(),
+                    kind: AgentMessageKind::Followup,
+                    turn_id: None,
+                    status: None,
+                    body: "do not run".into(),
+                    truncated: false,
+                },
+                DeliveryTiming::Queue,
+            );
+            node.activity_log.push(
+                Some(seq),
+                Some(id.clone()),
+                "/root/sender",
+                AgentMessageKind::Followup,
+                None,
+                "queued followup",
+            );
+        }
+        h.begin_root_checkpoint(2 + idx as u64);
+        let before = h.manager.snapshot(&sid).unwrap();
+        if host {
+            let host = h.root_handle.subagent_host();
+            assert_eq!(
+                host.cancel_idle_followups(&h.root_id, &sid).await.unwrap(),
+                tools::HostCancelOutcome::Confirmed
+            );
+            assert_eq!(
+                host.cancel_idle_followups(&h.root_id, &sid).await.unwrap(),
+                tools::HostCancelOutcome::StaleOrIdle
+            );
+        } else {
+            let result = h
+                .manager
+                .interrupt_agent(&h.root_id, target, None, &id, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(result.previous_status, status);
+            assert_eq!(result.dropped_followups, 1);
+            assert_eq!(
+                h.manager
+                    .interrupt_agent(&h.root_id, target, None, &id, &cancel)
+                    .await
+                    .unwrap(),
+                result
+            );
+        }
+        assert_eq!(h.manager.pending_inbox_len(&sid), 0);
+        let after = h.manager.snapshot(&sid).unwrap();
+        assert_eq!(after.status, status);
+        assert_eq!(before.last_turn_id, after.last_turn_id);
+        assert_eq!(before.message, after.message);
+        assert_eq!(before.result_truncated, after.result_truncated);
+        assert_eq!(after.resident, idx != 3);
+        assert!(!h
+            .root_handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })));
+        assert!(!h.manager.has_open_agents());
+        let waited = tokio::time::timeout(
+            Duration::from_secs(2),
+            h.manager.wait_agent(&sender, Some(1000), &cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !waited.timed_out
+                && waited.message.contains(&id)
+                && waited.message.contains("cancelled"),
+            "{waited:?}"
+        );
+        let tree = h.manager.shared.tree.lock().unwrap();
+        assert!(!tree.nodes_by_session[&sid]
+            .activity_log
+            .peek_unobserved()
+            .iter()
+            .any(|ev| ev.message_id.as_ref() == Some(&id)));
+        assert!(!tree.nodes_by_session[&sender].activity_log.has_unobserved());
+    }
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_cancels_human_turn_and_rejects_uninjected_correction() {
+    let started = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                completed_text_response("ready"),
+                ScriptedResponse::Gated {
+                    started: started.clone(),
+                    release: Arc::new(Notify::new()),
+                    events: vec![],
+                },
+                completed_text_response("resumed"),
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let target = "/root/worker";
+    let ctrl = crate::subagents::root_control(&h.manager);
+    ctrl.spawn_agent(
+        "worker",
+        "start".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        Some("u1"),
+        "spawn",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let sid = h.manager.resolve_target(&h.root_id, target).unwrap();
+    wait_for_published_result(&h.manager, &sid, "ready").await;
+    let tools::SubagentUserSubmitOutcome::StartedTurn { turn_id } = ctrl
+        .submit_subagent_user_message(&h.root_id, &sid, "human turn".into(), vec![], None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a human turn")
+    };
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let accepted = notify_on_child_prompt_accept(&h.manager, &sid);
+    let correction = ctrl.submit_subagent_user_message(
+        &h.root_id,
+        &sid,
+        "only-this-turn".into(),
+        vec![],
+        Some(&turn_id),
+    );
+    let interrupt = async {
+        accepted.notified().await;
+        ctrl.interrupt_agent(target, Some("u1"), "stop", &cancel)
+            .await
+    };
+    let (submitted, receipt) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(correction, interrupt)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        submitted.unwrap(),
+        tools::SubagentUserSubmitOutcome::Rejected("steer cancelled before injection".into())
+    );
+    assert_eq!(receipt.unwrap().dropped_followups, 0);
+    assert_eq!(
+        h.manager.snapshot(&sid).unwrap().status,
+        AgentStatus::Interrupted
+    );
+    h.manager.set_child_taint_test_hold(&sid, None);
+    ctrl.send_agent_message(
+        target,
+        "new direction".into(),
+        AgentMessageMode::Steer,
+        Some("u1"),
+        "resume",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_published_result(&h.manager, &sid, "resumed").await;
+    let requests = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(!format!("{:?}", requests[2].items).contains("only-this-turn"));
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+async fn hold_child_actor(h: &TreeHarness, sid: &str) -> Arc<Notify> {
+    let held = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    h.manager.set_child_taint_test_hold(
+        sid,
+        Some(crate::session::SubagentTaintTestHold {
+            started: held.clone(),
+            release: resume.clone(),
+        }),
+    );
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    h.child_handles.lock().unwrap()[sid]
+        .command_sender()
+        .send(SessionCommand::MarkSubagentTaint {
+            reason: "hold".into(),
+            rollback: false,
+            target_checkpoint: None,
+            preserve: None,
+            max_epoch: None,
+            epoch_out: None,
+            respond_to: tx,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), held.notified())
+        .await
+        .unwrap();
+    resume
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_excludes_delivered_steer_and_preserves_post_cutoff_send() {
+    let first = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let second = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                ScriptedResponse::Gated {
+                    started: first.clone(),
+                    release: release.clone(),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("first", vec![]),
+                    }],
+                },
+                ScriptedResponse::Gated {
+                    started: second.clone(),
+                    release: Arc::new(Notify::new()),
+                    events: vec![],
+                },
+                completed_text_response("fresh result"),
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let target = "/root/work";
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "work",
+            "initial".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "spawn",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), first.notified())
+        .await
+        .unwrap();
+    let sid = h.manager.resolve_target(&h.root_id, target).unwrap();
+    let delivered = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            target,
+            AgentMessageMode::Steer,
+            "already injected".into(),
+            Some("u1"),
+            "old",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), second.notified())
+        .await
+        .unwrap();
+    let probe = h.child_probes.lock().unwrap()["default"][0].clone();
+    assert!(format!("{:?}", probe.captured_requests()[1].items).contains(&delivered.message_id));
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            target,
+            AgentMessageMode::Queue,
+            "obsolete".into(),
+            Some("u1"),
+            "drop",
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    // Hold the actor after the interrupt has retired old mail, before T1 can settle.
+    let resume = hold_child_actor(&h, &sid).await;
+    let mgr = h.manager.clone();
+    let root = h.root_id.clone();
+    let interrupt = tokio::spawn(async move {
+        mgr.interrupt_agent(&root, target, Some("u1"), "stop", &CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.manager.pending_inbox_len(&sid) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            target,
+            AgentMessageMode::Steer,
+            "post cutoff".into(),
+            Some("u1"),
+            "fresh",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    h.manager.set_child_taint_test_hold(&sid, None);
+    resume.notify_one();
+    assert_eq!(interrupt.await.unwrap().unwrap().dropped_followups, 1);
+    wait_for_status(&h.manager, &h.root_id, target, AgentStatus::Completed).await;
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 3);
+    let history = format!("{:?}", requests[2].items);
+    assert!(
+        history.contains("post cutoff")
+            && history.contains("already injected")
+            && !history.contains("obsolete")
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_counts_only_accepted_followups_during_idle_wake_reservation() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("init")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let target = "/root/worker";
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "start".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "spawn",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let sid = h.manager.resolve_target(&h.root_id, target).unwrap();
+    let initial = wait_for_published_result(&h.manager, &sid, "init").await;
+    let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(gate.clone()));
+    let mgr = h.manager.clone();
+    let root = h.root_id.clone();
+    let pending = tokio::spawn(async move {
+        mgr.send_agent_message(
+            &root,
+            target,
+            AgentMessageMode::Queue,
+            "reservation".into(),
+            Some("u1"),
+            "reserved",
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_test_gate(None);
+    let accepted = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            target,
+            AgentMessageMode::Queue,
+            "accepted".into(),
+            Some("u1"),
+            "accepted",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let mgr = h.manager.clone();
+    let root = h.root_id.clone();
+    let stop = tokio::spawn(async move {
+        mgr.interrupt_agent(&root, target, Some("u1"), "stop", &CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.manager.pending_inbox_len(&sid) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    gate.release.notify_one();
+    assert_eq!(stop.await.unwrap().unwrap().dropped_followups, 1);
+    assert!(pending.await.unwrap().is_err());
+    assert_eq!(
+        h.manager.snapshot(&sid).unwrap().last_turn_id,
+        initial.last_turn_id
+    );
+    assert_eq!(
+        h.manager.snapshot(&sid).unwrap().status,
+        AgentStatus::Completed
+    );
+    let activity = h
+        .manager
+        .wait_agent(&h.root_id, Some(1000), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(activity.message.matches(&accepted.message_id).count(), 1);
+    assert_eq!(activity.message.matches("cancelled").count(), 1);
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_fresh_steer_before_held_human_turn_settles() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("fresh")).await;
+    // Hold the tree slot as it would be while a human start awaits ReleaseTurn.
+    let generation = h.manager.runtime_gen_for_test(&sid).unwrap();
+    let permit = {
+        let mut tree = h.manager.shared.tree.lock().unwrap();
+        let permit = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(&sid, generation, "human", None, Some(&permit), None)
+            .unwrap();
+        assert_eq!(tree.interrupt_followups(&sid, Some("human")).0, 0);
+        permit
+    };
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Steer,
+            "after stop".into(),
+            Some("t1"),
+            "fresh",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.manager.pending_inbox_len(&sid), 1);
+    // Unstarted prompts settle without an inline actor handoff.
+    let drainer = super::NodeInboxDrainer::for_session(&h.manager.shared, sid.clone(), generation);
+    assert!(drainer
+        .on_turn_finished_and_claim_next("human", &crate::TurnOutcome::Cancelled, false, false)
+        .is_none());
+    drop(permit);
+    let result = wait_for_published_result(&h.manager, &sid, "fresh").await;
+    assert_eq!(result.task_line.as_deref(), Some("after stop"));
+    assert_eq!(h.manager.pending_inbox_len(&sid), 0);
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_rolled_back_handoff_notifies_once_and_releases_slot() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("fresh")).await;
+    let target = "/root/worker";
+    h.manager
+        .shared
+        .tree
+        .lock()
+        .unwrap()
+        .nodes_by_session
+        .get_mut(&h.root_id)
+        .unwrap()
+        .activity_log
+        .claim_new();
+    h.manager.enqueue_followup_raw_for_test(
+        &sid,
+        protocol::AgentMessageDraft {
+            message_id: "aborted-handoff".into(),
+            sender_session_id: h.root_id.clone(),
+            sender_path: "/root".into(),
+            recipient_session_id: sid.clone(),
+            recipient_path: target.into(),
+            kind: AgentMessageKind::Followup,
+            turn_id: None,
+            status: None,
+            body: "never delivered".into(),
+            truncated: false,
+        },
+    );
+    let (_, generation, status, line, pin, wake) = h
+        .manager
+        .shared
+        .tree
+        .lock()
+        .unwrap()
+        .claim_stranded_followup_wakes(None)
+        .pop()
+        .unwrap();
+    let mgr = h.manager.clone();
+    let root = h.root_id.clone();
+    let stop = tokio::spawn(async move {
+        mgr.interrupt_agent(&root, target, Some("t1"), "stop", &CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.manager.pending_inbox_len(&sid) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The actor never accepted DrainAgentInbox. Simulate the dispatcher's failure path.
+    super::rollback_handoff_turn(
+        &h.manager.shared,
+        &sid,
+        generation,
+        &wake.turn_id,
+        status,
+        line,
+    );
+    drop(pin);
+    drop(wake.execution_permit);
+    assert_eq!(stop.await.unwrap().unwrap().dropped_followups, 1);
+    let after = h.manager.snapshot(&sid).unwrap();
+    assert_eq!(after.status, AgentStatus::Completed);
+    assert_eq!(after.task_line.as_deref(), Some("boot"));
+    assert!(!h.manager.has_open_agents());
+    let cancel = CancellationToken::new();
+    let wait = h
+        .manager
+        .wait_agent(&h.root_id, Some(1000), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        wait.message.matches("aborted-handoff").count(),
+        1,
+        "{wait:?}"
+    );
+    assert!(wait.message.contains(&wake.turn_id));
+    assert!(wait.message.contains("cancelled"));
+    // A duplicate terminal from the same generation cannot deliver a second receipt.
+    super::route_turn_terminal_shared(
+        &h.manager.shared,
+        &sid,
+        generation,
+        &wake.turn_id,
+        protocol::AgentTurnStatus::Interrupted,
+        None,
+        false,
+        None,
+    )
+    .await;
+    assert!(
+        !h.manager.shared.tree.lock().unwrap().nodes_by_session[&h.root_id]
+            .activity_log
+            .has_unobserved()
+    );
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            target,
+            AgentMessageMode::Steer,
+            "new".into(),
+            Some("t1"),
+            "again",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_published_result(&h.manager, &sid, "fresh").await;
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_removes_pending_steer_preview_even_after_late_commit() {
+    let started = Arc::new(Notify::new());
+    let (h, sid) = idle_worker_for_human_start(ScriptedResponse::Gated {
+        started: started.clone(),
+        release: Arc::new(Notify::new()),
+        events: vec![],
+    })
+    .await;
+    let target = "/root/worker";
+    let cancel = CancellationToken::new();
+    for message in ["active", "preview"] {
+        h.manager
+            .send_agent_message(
+                &h.root_id,
+                target,
+                AgentMessageMode::Steer,
+                message.into(),
+                Some("t1"),
+                message,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        if message == "active" {
+            tokio::time::timeout(Duration::from_secs(3), started.notified())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            h.manager.snapshot(&sid).unwrap().task_line.as_deref(),
+            Some(message)
+        );
+    }
+    let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate.clone()));
+    let mgr = h.manager.clone();
+    let root = h.root_id.clone();
+    let late = tokio::spawn(async move {
+        mgr.send_agent_message(
+            &root,
+            target,
+            AgentMessageMode::Steer,
+            "late".into(),
+            Some("t1"),
+            "late",
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_test_gate(None);
+    let result = h
+        .manager
+        .interrupt_agent(&h.root_id, target, Some("t1"), "stop", &cancel)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    assert!(late.await.unwrap().unwrap().accepted);
+    assert_eq!(result.dropped_followups, 2);
+    assert_eq!(
+        h.manager.snapshot(&sid).unwrap().task_line.as_deref(),
+        Some("active")
+    );
+    assert_eq!(
+        h.manager
+            .store()
+            .read_record(&sid)
+            .unwrap()
+            .snapshot
+            .task_line
+            .as_deref(),
+        Some("active")
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_race_human_submit_after_interrupt_command() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("must not run")).await;
+    let generation = h.manager.runtime_gen_for_test(&sid).unwrap();
+    let previous = h.manager.snapshot(&sid).unwrap();
+    // Stop between the tree reservation and SubmitSubagentUserPrompt reaching the actor.
+    let permit = {
+        let mut tree = h.manager.shared.tree.lock().unwrap();
+        let permit = Arc::new(tree.acquire_execution_permit().unwrap());
+        tree.record_turn_started(
+            &sid,
+            generation,
+            "reserved-human",
+            None,
+            Some(&permit),
+            None,
+        )
+        .unwrap();
+        permit
+    };
+    let (accept, accept_rx) = tokio::sync::oneshot::channel();
+    let mut admission = super::PendingHumanStart {
+        shared: &h.manager.shared,
+        target_sid: &sid,
+        runtime_gen: generation,
+        turn_id: "reserved-human",
+        prev_status: previous.status,
+        prev_task_line: previous.task_line,
+        accept_rx,
+        accepted: false,
+        runtime: tokio::runtime::Handle::current(),
+    };
+    let (_, running) =
+        super::dispatch_agent_interrupt(&h.manager.shared, &sid, Some(generation), true)
+            .unwrap()
+            .unwrap();
+    running.unwrap().ack.await.unwrap();
+    let (respond_to, outcome) = tokio::sync::oneshot::channel();
+    h.child_handles.lock().unwrap()[&sid]
+        .command_sender()
+        .send(SessionCommand::SubmitSubagentUserPrompt {
+            prompt_id: "reserved-human".into(),
+            text: "cancel before submission".into(),
+            image_spans: vec![],
+            skill: None,
+            expected_running_turn_id: None,
+            steer_only: false,
+            execution_permit: Some(permit),
+            accept,
+            respond_to,
+        })
+        .unwrap();
+    let receipt = (&mut admission.accept_rx).await.unwrap();
+    admission.accepted = receipt.is_ok();
+    drop(admission);
+    assert!(
+        receipt.is_err(),
+        "late human turn was accepted: {receipt:?}"
+    );
+    assert_eq!(outcome.await.unwrap(), crate::TurnOutcome::Cancelled);
+    assert_eq!(
+        h.manager.snapshot(&sid).unwrap().last_turn_id,
+        previous.last_turn_id
+    );
+    assert!(!h.manager.has_open_agents());
+    assert_eq!(
+        h.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len(),
+        1
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_race_human_interrupt_before_acceptance_restores_draft() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("fresh")).await;
+    let hold = crate::session::SubagentAcceptSendHold {
+        reached: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        sent: Arc::new(Notify::new()),
+        after_sent: None,
+    };
+    h.manager.shared.live_handles.lock().unwrap()[&sid]
+        .handle
+        .as_ref()
+        .unwrap()
+        .set_subagent_accept_send_hold(Some(hold.clone()));
+    let mgr = h.manager.clone();
+    let root = h.root_id.clone();
+    let child = sid.clone();
+    let submit = tokio::spawn(async move {
+        mgr.submit_user_message(&root, &child, "withdrawn input".into(), vec![], None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), hold.reached.notified())
+        .await
+        .unwrap();
+    let turn = h.manager.snapshot(&sid).unwrap().active_turn_id.unwrap();
+    let mgr = h.manager.clone();
+    let root = h.root_id.clone();
+    let stop = tokio::spawn(async move {
+        mgr.interrupt_agent(
+            &root,
+            "/root/worker",
+            Some("u2"),
+            "stop",
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !h
+            .manager
+            .shared
+            .tree
+            .lock()
+            .unwrap()
+            .interrupt_requested(&sid, &turn)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    hold.release.notify_one();
+    let receipt = submit.await.unwrap().unwrap();
+    assert!(
+        matches!(receipt, tools::SubagentUserSubmitOutcome::Rejected(_)),
+        "{receipt:?}"
+    );
+    assert_eq!(stop.await.unwrap().unwrap().dropped_followups, 0);
+    assert_eq!(
+        h.manager.snapshot(&sid).unwrap().status,
+        AgentStatus::Completed
+    );
+    let cancel = CancellationToken::new();
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Steer,
+            "new direction".into(),
+            Some("t1"),
+            "fresh",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_published_result(&h.manager, &sid, "fresh").await;
+    let requests = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!format!("{:?}", requests[1].items).contains("withdrawn input"));
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_race_completed_turn_chains_fresh_work_without_interrupt_taint() {
+    let started = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                ScriptedResponse::Gated {
+                    started: started.clone(),
+                    release: finish.clone(),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("first", vec![]),
+                    }],
+                },
+                completed_text_response("fresh"),
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let target = "/root/worker";
+    let ctrl = crate::subagents::root_control(&h.manager);
+    ctrl.spawn_agent(
+        "worker",
+        "first".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        Some("t1"),
+        "spawn",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    let sid = h.manager.resolve_target(&h.root_id, target).unwrap();
+    queue_during_human_start(&h, &sid).await;
+    let boundary = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    h.manager.set_child_inject_test_pause(
+        &sid,
+        Some(crate::session::InjectTestPause {
+            after_usage: Some(boundary.clone()),
+            resume: resume.clone(),
+            after_lease: None,
+            after_persist: None,
+            after_empty_lease: None,
+            after_config_commit: None,
+        }),
+    );
+    finish.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), boundary.notified())
+        .await
+        .unwrap();
+    h.begin_root_checkpoint(2);
+    let gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_terminal_route_gate(Some(gate.clone()));
+    let mgr = h.manager.clone();
+    let root = h.root_id.clone();
+    let stop = tokio::spawn(async move {
+        mgr.interrupt_agent(&root, target, Some("t2"), "stop", &CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.manager.pending_inbox_len(&sid) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Insert a fresh steer without charging its send to the interrupting checkpoint.
+    {
+        let mut tree = h.manager.shared.tree.lock().unwrap();
+        tree.nodes_by_session.get_mut(&sid).unwrap().inbox.enqueue(
+            protocol::AgentMessageDraft {
+                message_id: "after-stop".into(),
+                sender_session_id: h.root_id.clone(),
+                sender_path: "/root".into(),
+                recipient_session_id: sid.clone(),
+                recipient_path: target.into(),
+                kind: AgentMessageKind::Followup,
+                turn_id: None,
+                status: None,
+                body: "new work".into(),
+                truncated: false,
+            },
+            DeliveryTiming::Steer,
+        );
+    }
+    h.manager.set_child_inject_test_pause(&sid, None);
+    resume.notify_one();
+    let receipt = tokio::time::timeout(Duration::from_secs(3), stop)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    h.manager.set_terminal_route_gate(None);
+    gate.release.notify_waiters();
+    assert_eq!(receipt.dropped_followups, 1);
+    wait_for_published_result(&h.manager, &sid, "fresh").await;
+    assert!(
+        h.root_handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .is_empty(),
+        "only the queue was cancelled, T1 completed normally"
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_new_steer_during_claimed_wake_cancellation_is_not_stranded() {
+    check_stop_before_dispatch(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_race_host_before_claim_dispatch() {
+    check_stop_before_dispatch(true).await;
+}
+
+async fn check_stop_before_dispatch(host: bool) {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("fresh")).await;
+    let target = "/root/worker";
+    let cancel = CancellationToken::new();
+    let ctrl = crate::subagents::root_control(&h.manager);
+    let prior = h.manager.snapshot(&sid).unwrap();
+    // Hold a real claim before its handoff command reaches the actor.
+    h.manager.enqueue_followup_raw_for_test(
+        &sid,
+        protocol::AgentMessageDraft {
+            message_id: "old-claim".into(),
+            sender_session_id: h.root_id.clone(),
+            sender_path: "/root".into(),
+            recipient_session_id: sid.clone(),
+            recipient_path: target.into(),
+            kind: AgentMessageKind::Followup,
+            turn_id: None,
+            status: None,
+            body: "discard claimed".into(),
+            truncated: false,
+        },
+    );
+    let (_, _, _, _, pin, wake) = h
+        .manager
+        .shared
+        .tree
+        .lock()
+        .unwrap()
+        .claim_stranded_followup_wakes(None)
+        .pop()
+        .unwrap();
+    let send_fresh = ctrl.send_agent_message(
+        target,
+        "new direction".into(),
+        AgentMessageMode::Steer,
+        Some("u1"),
+        "fresh",
+        &cancel,
+    );
+    if host {
+        assert_eq!(
+            h.manager
+                .cancel_agent_turn(&h.root_id, &sid, Some(&wake.turn_id))
+                .await
+                .unwrap(),
+            tools::HostCancelOutcome::Confirmed
+        );
+        assert_eq!(
+            h.manager.snapshot(&sid).unwrap().last_turn_id,
+            prior.last_turn_id
+        );
+        assert!(!h.manager.has_open_agents());
+        send_fresh.await.unwrap();
+    } else {
+        let resume = hold_child_actor(&h, &sid).await;
+        let stop_ctrl = ctrl.clone();
+        let stop = tokio::spawn(async move {
+            stop_ctrl
+                .interrupt_agent(target, Some("t1"), "stop", &CancellationToken::new())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while h.manager.pending_inbox_len(&sid) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        send_fresh.await.unwrap();
+        assert_eq!(
+            h.manager
+                .drainer_for_session(&sid)
+                .wake_prompt_text(wake.origin_message_id.as_deref()),
+            None
+        );
+        h.manager.set_child_taint_test_hold(&sid, None);
+        resume.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(2), stop)
+            .await
+            .expect("stop must not wait for a handoff that has not been dispatched")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.dropped_followups, 1);
+    }
+    let child = h.child_handles.lock().unwrap()[&sid].clone();
+    let late = child
+        .drain_agent_inbox(
+            true,
+            Some(wake.turn_id),
+            wake.origin_message_id,
+            wake.execution_permit,
+        )
+        .await;
+    assert!(
+        late.is_err(),
+        "cancelled wake must be rejected before PromptStarted: {late:?}"
+    );
+    wait_for_published_result(&h.manager, &sid, "fresh").await;
+    assert_eq!(h.manager.pending_inbox_len(&sid), 0);
+    let requests = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+    assert_eq!(requests.len(), 2);
+    let items = format!("{:?}", requests[1].items);
+    assert!(items.contains("new direction") && !items.contains("discard claimed"));
+    drop(pin);
+    h.manager.shutdown_descendants().await.unwrap();
 }

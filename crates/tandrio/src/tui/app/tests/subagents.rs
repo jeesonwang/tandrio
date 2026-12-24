@@ -6923,7 +6923,7 @@ fn switching_between_root_and_two_subagents_preserves_independent_drafts_without
         v.input.is_empty(),
         "subagent A composer must start empty without root draft"
     );
-    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop turn"));
+    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop"));
 
     // Type draft + image in /root/a, check no Queue/Steer/queued root mode text
     v.input.set_text("draft a");
@@ -6931,7 +6931,7 @@ fn switching_between_root_and_two_subagents_preserves_independent_drafts_without
     v.draw().expect("draw subagent A with draft");
     let painted_a = buffer_text(&v);
     assert!(painted_a.contains("Message @a"), "{painted_a}");
-    assert!(painted_a.contains("Ctrl+C stop turn"), "{painted_a}");
+    assert!(painted_a.contains("Ctrl+C stop"), "{painted_a}");
     let root_hints = [
         "Enter queue",
         "Ctrl+Q queue",
@@ -6980,7 +6980,7 @@ fn switching_between_root_and_two_subagents_preserves_independent_drafts_without
         assert!(!narrow_painted.contains(hint), "{narrow_painted}");
     }
 
-    // Cancelling shows Stopping… instead of Ctrl+C stop turn
+    // Cancelling shows Stopping… instead of Ctrl+C stop
     v.set_subagent_cancelling("sid-a", true);
     assert_eq!(v.subagent_cancel_status_line(), Some("Stopping…"));
     v.draw().expect("draw stopping");
@@ -8279,11 +8279,21 @@ fn subagent_detail_without_an_active_turn_never_offers_to_stop_the_parent() {
     v.draw().unwrap();
     assert!(row_text(&v, "worker").contains("completed"));
     assert!(!buffer_has(&v, "Ctrl+C stop"), "{}", buffer_text(&v));
-    assert!(v
-        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
-        .is_none());
+    v.input.set_text("keep my draft");
+    let Some(InputEvent::SubagentCancel {
+        session_id,
+        expected_turn_id,
+        ..
+    }) = v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+    else {
+        panic!("idle Ctrl+C must check the child's inbox")
+    };
+    assert_eq!(expected_turn_id, None);
+    assert_eq!(session_id, v.active_subagent_view().unwrap().session_id);
+    v.subagent_cancel_settled(&session_id, None, shell::HostCancelOutcome::StaleOrIdle);
+    assert_eq!(v.input.buffer(), "keep my draft");
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Subagent is not running"));
+    assert!(buffer_has(&v, "Subagent already idle"));
     assert!(!turn_idle(&v));
 }
 
@@ -8331,7 +8341,7 @@ fn subagent_view_ctrl_c_cancels_delete_and_rewind_dialogs_instead_of_child() {
         Some(InputEvent::DeleteCancel)
     );
     assert!(!v.overlay_open(OverlayKind::Delete));
-    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop turn"));
+    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop"));
 
     v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
         target: 1,
@@ -8343,7 +8353,7 @@ fn subagent_view_ctrl_c_cancels_delete_and_rewind_dialogs_instead_of_child() {
         Some(InputEvent::RewindCancel)
     );
     assert!(!v.overlay_open(OverlayKind::Rewind));
-    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop turn"));
+    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop"));
 }
 
 #[test]
@@ -8588,6 +8598,36 @@ fn subagent_review_image_commands_use_scoped_routing() {
         }
         assert_eq!(v.input.image_spans().len(), 1);
     }
+}
+
+#[test]
+fn interrupted_subagent_steer_keeps_draft_and_shows_rejection() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    push_parent_row(&mut v);
+    let mut child = running_snapshot(AgentStatus::Running);
+    child.active_turn_id = Some("current".into());
+    v.set_subagents(&[child]);
+    open_selected_row(&mut v, OPEN_AGENT);
+    v.input.set_text("only correct this turn");
+    let Some(InputEvent::SubagentSubmit {
+        draft_generation, ..
+    }) = v.submit_subagent_composer()
+    else {
+        panic!("expected a child submission");
+    };
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Interrupted),
+    });
+    v.subagent_submit_settled(
+        OPEN_AGENT_SID,
+        draft_generation,
+        Err("steer cancelled before injection".into()),
+    );
+    assert_eq!(v.input.buffer(), "only correct this turn");
+    assert_eq!(
+        v.toast.as_ref().unwrap().text,
+        "steer cancelled before injection"
+    );
 }
 
 #[test]

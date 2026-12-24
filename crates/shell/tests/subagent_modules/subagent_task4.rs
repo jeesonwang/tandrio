@@ -692,7 +692,7 @@ async fn subagent_followup_cancel_after_accept_keeps_running() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subagent_followup_interrupt_keeps_running_when_input_remains() {
+async fn subagent_followup_interrupt_drops_pending_work_and_resumes_only_on_new_input() {
     let running_started = Arc::new(Notify::new());
     let running_release = Arc::new(Notify::new());
     let queued_started = Arc::new(Notify::new());
@@ -734,18 +734,32 @@ async fn subagent_followup_interrupt_keeps_running_when_input_remains() {
     timeout(Duration::from_secs(3), running_started.notified())
         .await
         .expect("child running");
-    manager
-        .send_agent_message(
-            &root_id,
-            "/root/interrupt_me",
-            AgentMessageMode::Queue,
-            "keep-going".into(),
-            Some("turn-1"),
-            &fixture.next_call_id(),
-            &CancellationToken::new(),
-        )
-        .await
-        .expect("queue");
+    let cancel = CancellationToken::new();
+    let target = "/root/interrupt_me";
+    let child = manager.resolve_target(&root_id, target).unwrap();
+    let mut ids = Vec::new();
+    for (mode, body) in [
+        (AgentMessageMode::Queue, "discard-queue-a"),
+        (AgentMessageMode::Note, "keep-note"),
+        (AgentMessageMode::Queue, "discard-queue-b"),
+        (AgentMessageMode::Steer, "discard-steer"),
+    ] {
+        let sent = manager
+            .send_agent_message(
+                &root_id,
+                target,
+                mode,
+                body.into(),
+                Some("turn-1"),
+                &fixture.next_call_id(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        if mode != AgentMessageMode::Note {
+            ids.push(sent.message_id);
+        }
+    }
     let interrupted = manager
         .interrupt_agent(
             &root_id,
@@ -757,26 +771,76 @@ async fn subagent_followup_interrupt_keeps_running_when_input_remains() {
         .await
         .expect("interrupt");
     assert_eq!(interrupted.previous_status, AgentStatus::Running);
-    timeout(Duration::from_secs(3), queued_started.notified())
-        .await
-        .expect("queued continued");
-    let snap = lookup_by_path(&manager, "/root/interrupt_me").await;
+    let snap = lookup_by_path(&manager, target).await;
+    assert_eq!(snap.status, AgentStatus::Interrupted);
     assert!(snap.resident && snap.resumable);
-    assert_eq!(snap.status, AgentStatus::Running);
+    assert_eq!(interrupted.dropped_followups, 3);
+    assert_eq!(manager.pending_inbox_len(&child), 1);
+    assert!(!manager.has_open_agents());
+    let again = manager
+        .interrupt_agent(&root_id, target, Some("turn-1"), "int-1", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(again, interrupted);
     let msgs = timeout(Duration::from_secs(3), async {
         loop {
-            let m = parent_messages(&fixture.handle.items().await.unwrap());
-            if m.iter().any(|msg| {
-                msg.status == Some(AgentTurnStatus::Interrupted) && msg.body == CANCELLED_BODY
-            }) {
-                return m;
+            let msgs = parent_messages(&fixture.handle.items().await.unwrap());
+            if msgs.len() >= 4 {
+                return msgs;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("cancelled TurnResult arrived");
-    assert!(msgs.iter().any(|m| m.body == CANCELLED_BODY));
+    .expect("T1 and each dropped follow-up must have separate results");
+    assert_eq!(msgs.len(), 4);
+    assert!(msgs.iter().all(|m| m.kind == AgentMessageKind::TurnResult
+        && m.status == Some(AgentTurnStatus::Interrupted)));
+    assert!(msgs
+        .iter()
+        .any(|m| m.body == CANCELLED_BODY && m.turn_id == snap.last_turn_id));
+    let wait = wait_for_activity(&manager).await;
+    assert!(!wait.timed_out);
+    for id in ids {
+        assert_eq!(
+            msgs.iter()
+                .filter(|m| m.body.contains(&id)
+                    && m.body.contains("cancelled")
+                    && m.turn_id.is_none())
+                .count(),
+            1
+        );
+        assert_eq!(wait.message.matches(&id).count(), 1);
+    }
+    assert!(
+        timeout(Duration::from_millis(100), queued_started.notified())
+            .await
+            .is_err()
+    );
+    manager
+        .send_agent_message(
+            &root_id,
+            target,
+            AgentMessageMode::Steer,
+            "new-direction".into(),
+            Some("turn-1"),
+            &fixture.next_call_id(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), queued_started.notified())
+        .await
+        .unwrap();
+    let text = child_text(&fixture);
+    assert!(
+        text.contains("interrupt-me")
+            && text.contains("keep-note")
+            && text.contains("new-direction"),
+        "{text}"
+    );
+    assert!(!text.contains("discard-"), "{text}");
+    assert_eq!(lookup_by_path(&manager, target).await.session_id, child);
     let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
@@ -835,6 +899,7 @@ async fn subagent_followup_interrupt_idle_interrupted_is_idempotent() {
     .expect("second interrupt")
     .expect("idempotent");
     assert_eq!(second.previous_status, AgentStatus::Interrupted);
+    assert_eq!(second.dropped_followups, 0);
     let resumed = manager
         .send_agent_message(
             &root_id,

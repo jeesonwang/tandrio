@@ -492,6 +492,9 @@ pub struct AgentListResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInterruptResult {
     pub previous_status: AgentStatus,
+    /// Number of accepted follow-ups cancelled before delivery, excluding the running turn.
+    #[serde(default)]
+    pub dropped_followups: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1209,7 +1212,7 @@ impl Tool for InterruptAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Cancel another agent's current turn. The agent stays loaded and background tasks continue."
+        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. The agent stays loaded and background tasks continue. Returns previous_status and dropped_followups."
     }
 
     fn should_defer(&self) -> bool {

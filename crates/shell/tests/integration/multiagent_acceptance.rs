@@ -4907,6 +4907,7 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s9_07_long_lived_subagent_real_bash_ownership() {
+    let working = Arc::new(Notify::new());
     let flag_dir = tempfile::tempdir().unwrap();
     let go_flag = flag_dir.path().join("child_bg_go.flag");
     let started_flag = flag_dir.path().join("child_bg_started.flag");
@@ -4922,7 +4923,7 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
             "default",
             vec![
                 // /root/worker: Turn 1 starts real background bash -> ends turn;
-                // Turn 2 wakes in original session after natural exit.
+                // Turn 2 is interrupted, then Turn 3 reads the natural exit notice.
                 vec![
                     calls_response(vec![tool_call(
                         "w-start-bg",
@@ -4930,6 +4931,7 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
                         json!({"command": bg_cmd, "block_until_ms": 0}),
                     )]),
                     completed("worker-bg-launched"),
+                    gated_text(working.clone(), Arc::new(Notify::new()), "discarded turn"),
                     completed("worker-read-real-output"),
                 ],
                 // /root/sibling: spawned AFTER worker starts bash -> dynamically gets real task_id!
@@ -5053,6 +5055,45 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
         },
     )
     .await;
+    ctrl.send_agent_message(
+        "/root/worker",
+        "interim task".into(),
+        AgentMessageMode::Steer,
+        None,
+        "interim",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), working.notified())
+        .await
+        .unwrap();
+    let queued = ctrl
+        .send_agent_message(
+            "/root/worker",
+            "discard queued".into(),
+            AgentMessageMode::Queue,
+            None,
+            "queued",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let stopped = ctrl
+        .interrupt_agent("/root/worker", None, "hard-stop", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(stopped.dropped_followups, 1);
+    let interrupted = snap_by_path(ctrl.as_ref(), "/root/worker").await;
+    assert_eq!(interrupted.status, AgentStatus::Interrupted);
+    assert_eq!(worker_tasks.running_snapshots().len(), 1);
+    wait_until_async("both interrupt results persisted", || async {
+        let msgs = f.read_agent_messages_on_root().await;
+        msgs.iter()
+            .any(|m| m.sender_path == "/root/worker" && m.turn_id == interrupted.last_turn_id)
+            && msgs.iter().any(|m| m.body.contains(&queued.message_id))
+    })
+    .await;
     let root_msgs_before_exit = f.read_agent_messages_on_root().await.len();
     let worker_probe = f.child_probes.lock().unwrap()["default"][0].clone();
     let worker_submits_before_exit = worker_probe.submits.load(Ordering::SeqCst);
@@ -5096,20 +5137,20 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     assert_eq!(woken_snap.session_id, worker_snap.session_id);
     assert!(worker_probe.submits.load(Ordering::SeqCst) > worker_submits_before_exit);
     let worker_reqs = worker_probe.captured_requests();
-    let turn2_req = worker_reqs.last().expect("worker Turn 2 request");
+    let resumed_req = worker_reqs.last().expect("resumed worker request");
     assert!(
-        turn2_req.items.iter().any(|i| matches!(
+        resumed_req.items.iter().any(|i| matches!(
             i,
             ConversationItem::AgentMessage(m)
                 if m.sender_path == "/root"
                     && m.kind == AgentMessageKind::Followup
                     && m.body == "read task output"
         )),
-        "Turn 2 must deliver parent Steer message: {:?}",
-        turn2_req.items
+        "Resumed turn must deliver parent Steer message: {:?}",
+        resumed_req.items
     );
     assert!(
-        turn2_req.items.iter().any(|i| matches!(
+        resumed_req.items.iter().any(|i| matches!(
             i,
             ConversationItem::BackgroundTaskNotice(n)
                 if n.entries.iter().any(|e| {
@@ -5118,8 +5159,8 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
                         && e.exit_code == Some(0)
                 })
         )),
-        "Turn 2 must deliver natural-exit BackgroundTaskNotice alongside Steer: {:?}",
-        turn2_req.items
+        "Resumed turn must deliver natural-exit BackgroundTaskNotice alongside Steer: {:?}",
+        resumed_req.items
     );
     let read_res = call_coord_tool(
         TaskOutputTool {
@@ -10408,9 +10449,9 @@ async fn reliable_completion_child_cancel_during_holding_release_settles_without
         "guided turn must still be parked in holding_release before ReleaseTurn"
     );
 
-    // Interrupt child BEFORE ReleaseTurn arrives (`SessionCommand::Cancel { drop_queue: false }`).
+    // Interrupt child before ReleaseTurn arrives.
     // Must complete promptly via turn_settled (no wedge) and clear active_turn_id / ExecutionPool!
-    timeout(
+    let interrupted = timeout(
         Duration::from_secs(5),
         ctrl.interrupt_agent("/root/held_worker", None, "int-held", &cancel),
     )
@@ -10418,6 +10459,7 @@ async fn reliable_completion_child_cancel_during_holding_release_settles_without
     .expect("interrupt_agent during ReliableCompletion holding_release must not deadlock")
     .unwrap();
 
+    assert_eq!(interrupted.dropped_followups, 0);
     let snap_after_cancel = snap_by_path(ctrl.as_ref(), "/root/held_worker").await;
     assert_eq!(snap_after_cancel.status, AgentStatus::Interrupted);
     assert_eq!(
@@ -10440,7 +10482,7 @@ async fn reliable_completion_child_cancel_during_holding_release_settles_without
     assert_eq!(
         probe.submits.load(Ordering::SeqCst),
         1,
-        "ReleaseTurn after Cancel(drop_queue=false) must NOT start cancelled guidance turn"
+        "ReleaseTurn after interrupt_agent must not start cancelled guidance"
     );
 
     // Sending a subsequent follow-up still works cleanly, and child script index 1 (`SHOULD_NOT_RUN...`)
@@ -10899,4 +10941,308 @@ async fn ordered_spawn_models_survive_failed_validation_and_apply_to_retries() {
         );
     }
     f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_agent_retires_claimed_wake_before_release_once() {
+    check_interrupt_before_release(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_cancel_retires_claimed_wake_before_release_once() {
+    check_interrupt_before_release(true).await;
+}
+
+async fn check_interrupt_before_release(host: bool) {
+    let started = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let gf = GatedTreeFixture::new_reliable(
+        2,
+        WaitBounds::default(),
+        vec![completed("root-ok")],
+        vec![vec![
+            gated_text(started.clone(), finish.clone(), "first"),
+            completed("resumed"),
+        ]],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let ctrl = gf.control();
+    let cancel = CancellationToken::new();
+    let target = "/root/held";
+    ctrl.spawn_agent(
+        "held",
+        "retain original context".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "start",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let before = snap_by_path(ctrl.as_ref(), target).await;
+    let first_id = gf
+        .manager
+        .snapshot(&before.session_id)
+        .unwrap()
+        .active_turn_id
+        .unwrap();
+    let queued = ctrl
+        .send_agent_message(
+            target,
+            "discard claimed".into(),
+            AgentMessageMode::Queue,
+            None,
+            "queued",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    gf.manager.set_terminal_route_gate(Some(gate.clone()));
+    // Pause after provisional taint while T1 is running. Let its settlement
+    // claim T2, then complete the interrupt before ReleaseTurn(T1).
+    gf.root_handle.begin_idle_checkpoint_for_test(2);
+    let interrupt_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    let stop = if host {
+        None
+    } else {
+        gf.manager
+            .set_interrupt_test_gate(Some(interrupt_gate.clone()));
+        let stop_ctrl = ctrl.clone();
+        let stop = tokio::spawn(async move {
+            stop_ctrl
+                .interrupt_agent(target, None, "stop", &CancellationToken::new())
+                .await
+        });
+        timeout(Duration::from_secs(5), interrupt_gate.entered.notified())
+            .await
+            .unwrap();
+        Some(stop)
+    };
+    finish.notify_one();
+    wait_until("T2 claimed while ReleaseTurn(T1) is held", || {
+        gate.entered_count.load(Ordering::SeqCst) > 0
+            && gf
+                .manager
+                .snapshot(&before.session_id)
+                .unwrap()
+                .active_turn_id
+                .is_some_and(|id| id != first_id)
+    })
+    .await;
+    let claimed = gf
+        .manager
+        .snapshot(&before.session_id)
+        .unwrap()
+        .active_turn_id
+        .unwrap();
+    if let Some(stop) = stop {
+        gf.manager.set_interrupt_test_gate(None);
+        interrupt_gate.release.notify_one();
+        let receipt = timeout(Duration::from_secs(3), stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.dropped_followups, 1);
+    } else {
+        let root = gf.root_handle.session_id();
+        // A late Ctrl+C for T1 must not retire T2.
+        assert_eq!(
+            ctrl.cancel_subagent_turn(&root, &before.session_id, Some(&first_id))
+                .await
+                .unwrap(),
+            tools::HostCancelOutcome::StaleOrIdle
+        );
+        assert_eq!(gf.manager.pending_inbox_len(&before.session_id), 1);
+        assert_eq!(
+            timeout(
+                Duration::from_secs(3),
+                ctrl.cancel_subagent_turn(&root, &before.session_id, Some(&claimed))
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            tools::HostCancelOutcome::Confirmed
+        );
+    }
+    assert_eq!(gf.manager.pending_inbox_len(&before.session_id), 0);
+    assert!(!gf.manager.has_open_agents());
+    let after = snap_by_path(ctrl.as_ref(), target).await;
+    assert_eq!(after.status, AgentStatus::Completed);
+    assert_eq!(after.last_turn_id.as_ref(), Some(&first_id));
+    assert_eq!(after.task_line, before.task_line);
+    assert!(gf
+        .root_handle
+        .open_checkpoint_taints()
+        .unwrap_or_default()
+        .is_empty());
+    let probe = gf.child_probes.lock().unwrap()[0].clone();
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    gf.manager.set_terminal_route_gate(None);
+    gate.release.notify_waiters();
+    wait_until_async("T1 and one cancelled T2 result", || async {
+        gf.root_chat.items().await.unwrap().iter().filter(|item| matches!(item,
+            ConversationItem::AgentMessage(m) if m.sender_path == target && m.kind == AgentMessageKind::TurnResult)).count() >= 2
+    }).await;
+    let items = gf.root_chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m) if m.sender_path == target => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().any(|m| m.turn_id.as_ref() == Some(&claimed)
+        && m.body.contains(&queued.message_id)
+        && m.body.contains("cancelled")));
+    let rows = ctrl.list_agents(Some(target)).await.unwrap();
+    assert_eq!(rows.agents[0].last_turn_id.as_ref(), Some(&first_id));
+    assert_eq!(rows.agents[0].last_message.as_deref(), Some("first"));
+    let wait = ctrl.wait_agent(1000, &cancel).await.unwrap();
+    assert_eq!(wait.message.matches(&queued.message_id).count(), 1);
+    ctrl.send_agent_message(
+        target,
+        "resume explicitly".into(),
+        AgentMessageMode::Steer,
+        None,
+        "fresh",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_settled_message(ctrl.as_ref(), target, AgentStatus::Completed, "resumed").await;
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    let context = format!("{:?}", requests[1].items);
+    assert!(
+        context.contains("retain original context")
+            && context.contains("resume explicitly")
+            && !context.contains("discard claimed")
+    );
+    gf.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_agent_stops_admitted_human_turn_before_release() {
+    check_human_interrupt_before_release(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_cancel_stops_admitted_human_turn_before_release() {
+    check_human_interrupt_before_release(true).await;
+}
+
+async fn check_human_interrupt_before_release(host: bool) {
+    let started = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let gf = GatedTreeFixture::new_reliable(
+        2,
+        WaitBounds::default(),
+        vec![completed("root-ok")],
+        vec![vec![
+            gated_text(started.clone(), finish.clone(), "first"),
+            completed("fresh"),
+        ]],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let ctrl = gf.control();
+    let cancel = CancellationToken::new();
+    let target = "/root/held";
+    ctrl.spawn_agent(
+        "held",
+        "first".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "start",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let sid = snap_by_path(ctrl.as_ref(), target).await.session_id;
+    let root = gf.root_handle.session_id();
+    let gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    gf.manager.set_terminal_route_gate(Some(gate.clone()));
+    finish.notify_one();
+    wait_until("T1 finished but ReleaseTurn still held", || {
+        gate.entered_count.load(Ordering::SeqCst) > 0
+            && gf.manager.snapshot(&sid).unwrap().status == AgentStatus::Completed
+    })
+    .await;
+    let tools::SubagentUserSubmitOutcome::StartedTurn { turn_id } = gf
+        .manager
+        .submit_user_message(&root, &sid, "held human prompt".into(), vec![], None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected admitted human turn")
+    };
+    ctrl.send_agent_message(
+        target,
+        "discard followup".into(),
+        AgentMessageMode::Queue,
+        None,
+        "queued",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    if host {
+        assert_eq!(
+            ctrl.cancel_subagent_turn(&root, &sid, Some(&turn_id))
+                .await
+                .unwrap(),
+            tools::HostCancelOutcome::Confirmed
+        );
+    } else {
+        let receipt = timeout(
+            Duration::from_secs(3),
+            ctrl.interrupt_agent(target, None, "stop", &cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt.dropped_followups, 1);
+    }
+    let stopped = gf.manager.snapshot(&sid).unwrap();
+    assert_eq!(stopped.status, AgentStatus::Interrupted);
+    assert_eq!(stopped.last_turn_id, Some(turn_id));
+    assert!(!gf.manager.has_open_agents());
+    gf.manager.set_terminal_route_gate(None);
+    gate.release.notify_waiters();
+    ctrl.send_agent_message(
+        target,
+        "resume".into(),
+        AgentMessageMode::Steer,
+        None,
+        "resume",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_settled_message(ctrl.as_ref(), target, AgentStatus::Completed, "fresh").await;
+    let requests = gf.child_probes.lock().unwrap()[0].captured_requests();
+    assert_eq!(requests.len(), 2);
+    let context = format!("{:?}", requests[1].items);
+    assert!(
+        context.contains("resume")
+            && !context.contains("held human prompt")
+            && !context.contains("discard followup")
+    );
+    gf.manager.shutdown_descendants().await.unwrap();
 }

@@ -1631,10 +1631,10 @@ impl TuiView {
         if snap.status == tools::AgentStatus::PendingInit {
             return Err("Subagent is starting; wait until ready");
         }
-        if !snap.resident {
+        if snap.status == tools::AgentStatus::Shutdown || (!snap.resident && !snap.resumable) {
             return Err("Subagent is not loaded");
         }
-        if snap.active_turn_id.is_none() {
+        if snap.status == tools::AgentStatus::Running && snap.active_turn_id.is_none() {
             return Err("Subagent is not running");
         }
         let session_id = if view.session_id.is_empty() {
@@ -1655,14 +1655,16 @@ impl TuiView {
     }
 
     pub(crate) fn subagent_cancel_status_line(&self) -> Option<&'static str> {
-        let pending = self
-            .subagent_cancel_pending(self.active_subagent_view()?)
-            .ok()?;
-        Some(if pending {
-            "Stopping…"
-        } else {
-            "Ctrl+C stop turn"
-        })
+        let view = self.active_subagent_view()?;
+        if self.subagent_cancel_pending(view).ok()? {
+            return Some("Stopping…");
+        }
+        self.subagents
+            .iter()
+            .find(|row| view.matches_snapshot(row))?
+            .active_turn_id
+            .as_ref()
+            .map(|_| "Ctrl+C stop")
     }
 
     pub(crate) fn upgrade_replayed_subagent_view_to_live(

@@ -3657,10 +3657,8 @@ async fn child_file_read_waits_for_publication_and_cannot_run_after_cancel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_cancel_preserves_background_bash_and_inbox_then_accepts_a_human_turn() {
+async fn host_cancel_drops_followups_preserves_background_bash_and_accepts_a_human_turn() {
     let interrupted_started = Arc::new(Notify::new());
-    let queued_started = Arc::new(Notify::new());
-    let queued_release = Arc::new(Notify::new());
     let fixture = ParentFixture::boot_with(
         1,
         vec![
@@ -3683,14 +3681,6 @@ async fn host_cancel_preserves_background_bash_and_inbox_then_accepts_a_human_tu
                 started: interrupted_started.clone(),
                 release: Arc::new(Notify::new()),
                 events: vec![],
-            },
-            ScriptedResponse::Gated {
-                started: queued_started.clone(),
-                release: queued_release.clone(),
-                events: vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: ConversationResponse::assistant("queued result", vec![]),
-                }],
             },
             completed("human result"),
         ],
@@ -3731,19 +3721,29 @@ async fn host_cancel_preserves_background_bash_and_inbox_then_accepts_a_human_tu
         })
         .expect("registered background Bash");
     assert_eq!(task.phase, tools::TaskPhase::Running);
-    manager
-        .send_agent_message(
-            &root,
-            target,
-            tools::AgentMessageMode::Queue,
-            "queued model work".into(),
-            Some("model-turn"),
-            &fixture.next_call_id(),
-            &cancel,
-        )
-        .await
-        .unwrap();
-    assert_eq!(manager.pending_inbox_len(&child), 1);
+    let mut dropped = Vec::new();
+    for (mode, body) in [
+        (tools::AgentMessageMode::Queue, "discard queued work"),
+        (tools::AgentMessageMode::Note, "retain note"),
+        (tools::AgentMessageMode::Steer, "discard pending steer"),
+    ] {
+        let receipt = manager
+            .send_agent_message(
+                &root,
+                target,
+                mode,
+                body.into(),
+                Some("model-turn"),
+                &fixture.next_call_id(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        if mode != tools::AgentMessageMode::Note {
+            dropped.push(receipt.message_id);
+        }
+    }
+    assert_eq!(manager.pending_inbox_len(&child), 3);
 
     assert_eq!(
         manager
@@ -3752,25 +3752,38 @@ async fn host_cancel_preserves_background_bash_and_inbox_then_accepts_a_human_tu
             .unwrap(),
         tools::HostCancelOutcome::Confirmed
     );
-    timeout(Duration::from_secs(5), queued_started.notified())
-        .await
-        .expect("cancelling must leave queued work eligible to start");
-    let active = manager.snapshot(&child).unwrap();
-    let queued_turn = active.active_turn_id.unwrap();
-    assert_ne!(queued_turn, interrupted_turn);
-    assert_eq!(manager.pending_inbox_len(&child), 0);
+    let stopped = manager.snapshot(&child).unwrap();
+    assert_eq!(stopped.status, AgentStatus::Interrupted);
+    assert!(stopped.resident && stopped.resumable);
+    assert_eq!(stopped.active_turn_id, None);
+    assert_eq!(stopped.last_turn_id.as_ref(), Some(&interrupted_turn));
+    assert_eq!(
+        manager.pending_inbox_len(&child),
+        1,
+        "only the note remains"
+    );
     assert!(manager
         .list_tree_tasks()
         .await
         .unwrap()
         .iter()
         .any(|current| { current.id == task.id && current.phase == tools::TaskPhase::Running }));
-    queued_release.notify_one();
-    wait_until(|| manager.pending_inbox_len(&root) == 2).await;
+    wait_until(|| manager.pending_inbox_len(&root) == 3).await;
+    let wait = manager
+        .wait_agent(&root, Some(1000), &cancel)
+        .await
+        .unwrap();
+    assert!(!wait.timed_out);
+    for id in dropped {
+        assert_eq!(wait.message.matches(&id).count(), 1, "{wait:?}");
+    }
+    assert_eq!(wait.message.matches("cancelled").count(), 2);
     assert_eq!(
-        manager.pending_inbox_len(&root),
-        2,
-        "both model turns owe the parent a result"
+        manager
+            .cancel_agent_turn(&root, &child, Some(&interrupted_turn))
+            .await
+            .unwrap(),
+        tools::HostCancelOutcome::StaleOrIdle
     );
 
     let outcome = manager
@@ -3783,7 +3796,7 @@ async fn host_cancel_preserves_background_bash_and_inbox_then_accepts_a_human_tu
     else {
         panic!("expected a new human turn, got {outcome:?}");
     };
-    assert_ne!(human_turn, queued_turn);
+    assert_ne!(human_turn, interrupted_turn);
     let listed = timeout(Duration::from_secs(5), async {
         loop {
             let listed = manager.list_agents(&root, Some(target)).await.unwrap();
@@ -3806,7 +3819,7 @@ async fn host_cancel_preserves_background_bash_and_inbox_then_accepts_a_human_tu
     assert_eq!(listed.agents[0].truncated, Some(false));
     assert_eq!(
         manager.pending_inbox_len(&root),
-        2,
+        3,
         "the human turn owes no parent result"
     );
     manager.shutdown_descendants().await.unwrap();

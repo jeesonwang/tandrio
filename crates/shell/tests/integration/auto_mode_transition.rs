@@ -194,6 +194,7 @@ impl AgentControl for NoopAgentControl {
         _cancel: &CancellationToken,
     ) -> Result<AgentInterruptResult, SubagentError> {
         Ok(AgentInterruptResult {
+            dropped_followups: 0,
             previous_status: tools::AgentStatus::Running,
         })
     }

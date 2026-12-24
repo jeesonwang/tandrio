@@ -653,7 +653,7 @@ fn render_multiagent_section(
         ("spawn_agent", "start an independent task and keep its returned path."),
         ("send_agent_message", "use `queue` for follow-ups, `steer` to redirect or `note` for information. Target `/root` accepts only `note`."),
         ("wait_agent", "wait for messages or direct children. Check results before concluding."),
-        ("interrupt_agent", "stop a non-root turn, keeping agent state and background tasks."),
+        ("interrupt_agent", "cancel a non-root agent's current turn, if any, and drop pending `queue` and `steer` messages. Keep notes, agent state and background tasks. Returns `previous_status` and `dropped_followups`."),
         ("list_agents", "check status or inspect a truncated result with `path_prefix` set to the sender path. Verify the turn ID and truncation flag."),
     ] {
         let label = if active_tools.contains(name) {

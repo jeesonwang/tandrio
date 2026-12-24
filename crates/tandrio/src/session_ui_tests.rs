@@ -18560,10 +18560,7 @@ async fn subagent_ctrl_c_dedupes_in_flight_and_keeps_unconfirmed_not_interrupted
     {
         let guard = tui.lock().unwrap();
         assert_eq!(guard.active_subagent_path(), Some("/root/b"));
-        assert_eq!(
-            guard.subagent_cancel_status_line(),
-            Some("Ctrl+C stop turn")
-        );
+        assert_eq!(guard.subagent_cancel_status_line(), Some("Ctrl+C stop"));
         assert!(
             guard.toast.is_none(),
             "late cancel receipt for A must not mutate or toast on B view"
@@ -18919,6 +18916,9 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
         completed_text("human finished"),
     ]);
     let child_sampler = Mutex::new(Some(child_sampler));
+    // Keep the parent checkpoint open until the child has started and
+    // the additional follow-up has been accepted.
+    let finish_parent = Arc::new(Notify::new());
     let (root_sampler, root_probe) = scripted_handle(vec![
         completed_with_calls(
             "",
@@ -18945,7 +18945,14 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
                 r#"{"target":"/root/worker","message":"second model turn","mode":"queue"}"#,
             )],
         ),
-        completed_text("follow-up sent"),
+        ScriptedResponse::Gated {
+            started: Arc::new(Notify::new()),
+            release: finish_parent.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("follow-up sent", vec![]),
+            }],
+        },
         completed_text("notices inspected"),
     ]);
     let dir = tempfile::tempdir().unwrap();
@@ -19206,6 +19213,18 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
         Some(tail.as_str())
     );
     assert_ne!(cancelled_turn, initial_turn);
+    let queued = control
+        .send_agent_message(
+            WORKER,
+            "do not auto-run after Ctrl+C".into(),
+            tools::AgentMessageMode::Queue,
+            None,
+            "queue-before-ctrl-c",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    finish_parent.notify_one();
     open_worker(&cancelled_turn);
     term_tx
         .send(unprompted_terminal_event(crossterm::event::Event::Key(
@@ -19259,8 +19278,18 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
         .collect();
     assert_eq!(
         notices.len(),
-        2,
-        "only model-initiated turns notify the parent"
+        3,
+        "two model turns and the cancelled follow-up"
+    );
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|msg| msg.turn_id.is_none()
+                && msg.status == Some(AgentTurnStatus::Interrupted)
+                && msg.body.contains("cancelled")
+                && msg.body.contains(&queued.message_id))
+            .count(),
+        1
     );
     let completed = notices
         .iter()

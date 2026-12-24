@@ -31,11 +31,20 @@ pub struct AgentEnvelope {
     pub draft: AgentMessageDraft,
 }
 
+impl AgentEnvelope {
+    // Only spawn's initial instruction is born with a turn ID. It represents
+    // the running turn even when preparation has not reached the first drain.
+    pub(super) fn is_initial_task(&self) -> bool {
+        self.draft.kind == AgentMessageKind::Followup && self.draft.turn_id.is_some()
+    }
+}
+
 /// Per-node in-memory inbox that survives runtime eviction and reload within a process.
 #[derive(Debug, Clone)]
 pub struct NodeInbox {
     next_seq: u64,
     pending: VecDeque<AgentEnvelope>,
+    task_preview: Option<u64>,
 }
 
 impl Default for NodeInbox {
@@ -43,6 +52,7 @@ impl Default for NodeInbox {
         Self {
             next_seq: 1,
             pending: VecDeque::new(),
+            task_preview: None,
         }
     }
 }
@@ -105,6 +115,33 @@ impl NodeInbox {
         }
         let delivered: HashSet<u64> = delivered_seqs.iter().copied().collect();
         self.pending.retain(|env| !delivered.contains(&env.seq));
+        if self
+            .task_preview
+            .is_some_and(|seq| delivered.contains(&seq))
+        {
+            self.task_preview = None;
+        }
+    }
+
+    pub(super) fn contains_queued_followup(&self, id: &str) -> bool {
+        self.pending.iter().any(|env| {
+            env.draft.kind == AgentMessageKind::Followup
+                && env.draft.message_id == id
+                && !env.is_initial_task()
+        })
+    }
+
+    /// Show a claimed task or committed steer only while its envelope exists.
+    /// A late commit cannot replace a newer preview or resurrect cancelled mail.
+    pub(super) fn preview_task(&mut self, seq: u64) {
+        if self.task_preview.is_none_or(|prior| seq > prior) && self.pending_message(seq).is_some()
+        {
+            self.task_preview = Some(seq);
+        }
+    }
+
+    pub(super) fn task_preview(&self) -> Option<&AgentMessageDraft> {
+        self.pending_message(self.task_preview?)
     }
 
     pub fn has_pending_followup(&self) -> bool {
@@ -137,22 +174,47 @@ impl NodeInbox {
 
     pub fn peek_body(&self, message_id: Option<&str>) -> Option<String> {
         if let Some(id) = message_id {
-            if let Some(found) = self.pending.iter().find(|env| env.draft.message_id == id) {
-                return Some(found.draft.body.clone());
-            }
+            return self
+                .pending
+                .iter()
+                .find(|env| env.draft.message_id == id)
+                .map(|env| env.draft.body.clone());
         }
         self.first_pending_followup()
             .map(|env| env.draft.body.clone())
     }
 
     pub(super) fn discard_followup(&mut self, message_id: &str) {
+        if self
+            .task_preview()
+            .is_some_and(|draft| draft.message_id == message_id)
+        {
+            self.task_preview = None;
+        }
         self.pending.retain(|env| {
             env.draft.kind != AgentMessageKind::Followup || env.draft.message_id != message_id
         });
     }
 
+    /// Return only pending tasks, in acceptance order. Passive mail keeps its sequence.
+    pub(super) fn take_pending_followups(&mut self) -> Vec<AgentEnvelope> {
+        self.task_preview = None;
+        let mut tasks = Vec::new();
+        let mut mail = VecDeque::new();
+        for env in self.pending.drain(..) {
+            if env.draft.kind == AgentMessageKind::Followup {
+                tasks.push(env);
+            } else {
+                mail.push_back(env);
+            }
+        }
+        self.pending = mail;
+        tasks
+    }
+
     /// Drop queued work while preserving passive messages.
     pub fn clear_pending_followups(&mut self) {
+        self.task_preview = None;
         self.pending
             .retain(|env| env.draft.kind != AgentMessageKind::Followup);
     }
@@ -250,6 +312,26 @@ impl NodeActivityLog {
             self.commit_observed_up_to(last.activity_seq);
         }
         claimed
+    }
+
+    /// Retire cancelled deliveries without advancing past unrelated unread mail.
+    pub(super) fn retire_followups(&mut self, dropped: &[AgentEnvelope]) {
+        if dropped.is_empty() {
+            return;
+        }
+        let ids: HashSet<_> = dropped
+            .iter()
+            .map(|env| env.draft.message_id.as_str())
+            .collect();
+        self.events.retain(|event| {
+            event.kind != AgentMessageKind::Followup
+                || !event
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|id| ids.contains(id))
+        });
+        self.prune_seen_message_ids();
+        self.mark_delivered_seen_for_messages(&[]);
     }
 
     pub fn notify_wake(&self) {

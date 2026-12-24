@@ -24,7 +24,7 @@ modal while it has focus.
 | `Shift+Enter` or `Alt+Enter` | Insert a newline |
 | `Tab` | Move between the prompt and scrollback. From the prompt, jump to the first unread agent reply when one exists |
 | `Shift+Tab` | Cycle `default`, `accept-edits`, `auto`, and `always-approve` permission modes |
-| `Ctrl+C` | Close a completion or information overlay. In the composer or queue, stop the current turn and restore queued input. When idle, clear the draft |
+| `Ctrl+C` | Close a completion or information overlay. In the main session, stop the current turn and restore queued input. When idle, clear the main draft. In a [child view](#subagent-transcript-view), stop the child and cancel pending follow-ups |
 | `Esc` | Follow the current context's cancel, close, focus, clear, or rewind behavior |
 | `Ctrl+.` | Open the searchable keyboard help overlay |
 | `?` | Open keyboard help when the prompt is empty and no overlay is open |
@@ -275,8 +275,11 @@ it toggles collapse, as do `←` and `→`. `Esc` returns to the parent session.
 
 Sending works the same for `Enter`, `Ctrl+Enter`, and `Ctrl+O`: the message
 goes to the child with no steer/queue distinction. `Ctrl+C` first closes an
-open delete or rewind card, then targets the active child turn. `Ctrl+B`
-backgrounds an active Bash command in the child when available. Root-session
+open delete or rewind card. Otherwise it stops the child’s current turn and
+cancels pending `queue` and `steer` messages, including follow-ups waiting to
+start. Senders receive cancellation notices. The child keeps its history,
+notes and background tasks. The parent’s queue and your draft stay intact.
+`Ctrl+B` backgrounds an active Bash command in the child when available. Root-session
 actions such as `Ctrl+Q`, `Shift+Tab`, and `Ctrl+R` are unavailable while
 viewing a child transcript.
 

@@ -406,6 +406,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
                 caller_call_id: caller_call_id.to_string(),
             });
             Ok(AgentInterruptResult {
+                dropped_followups: 2,
                 previous_status: AgentStatus::Running,
             })
         }
@@ -770,6 +771,13 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
     }
     assert_eq!(fake.calls().len(), list_calls_before);
 
+    let interrupt = defs
+        .iter()
+        .find(|spec| spec.name == "interrupt_agent")
+        .unwrap();
+    assert_eq!(properties(&interrupt.parameters).len(), 1);
+    assert_eq!(interrupt.description,
+        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. The agent stays loaded and background tasks continue. Returns previous_status and dropped_followups.");
     // interrupt_agent exact shape & cancellation token propagation.
     let int_res = parse_success(
         &bridge
@@ -781,7 +789,10 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             )
             .await,
     );
-    assert_eq!(int_res, json!({"previous_status": "running"}));
+    assert_eq!(
+        int_res,
+        json!({"previous_status": "running", "dropped_followups": 2})
+    );
 
     let cancelled_ctx = ctx();
     cancelled_ctx.cancel.cancel();

@@ -15,7 +15,7 @@ use tools::{
 };
 
 use super::config::{PersistedChildConfig, ReloadConfigError};
-use super::inbox::{NodeActivityLog, NodeInbox};
+use super::inbox::{AgentEnvelope, NodeActivityLog, NodeInbox};
 use super::store::AgentRecord;
 use crate::session::turn::RootSampleText;
 use crate::session::{NextAgentTurn, TurnOutcome};
@@ -310,11 +310,22 @@ impl TreeNode {
             resumable: self.resumable,
             active_turn_id: if resident { active_turn_id } else { None },
             last_turn_id: self.last_turn_id.clone(),
-            message: self.last_turn_message.clone(),
-            result_truncated: self.last_turn_truncated,
+            message: if self.status == AgentStatus::Running {
+                None
+            } else {
+                self.last_turn_message.clone()
+            },
+            result_truncated: self.status != AgentStatus::Running && self.last_turn_truncated,
             session_path: self.session_path.clone(),
             reload_failure: self.reload_failure.map(|err| err.as_str().to_string()),
-            task_line: self.task_line.clone(),
+            task_line: self
+                .inbox
+                .task_preview()
+                .filter(|_| self.status == AgentStatus::Running)
+                .map_or_else(
+                    || self.task_line.clone(),
+                    |draft| task_line_from(&draft.body),
+                ),
             activity_name: self.active_tools.last().map(|tool| tool.name.clone()),
             activity_summary: self.active_tools.last().map(|tool| tool.summary.clone()),
             segment_started_at: self
@@ -1132,13 +1143,26 @@ pub enum TerminalDisposition {
     UnknownTurn,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnAdmission {
+    /// The actor has not yet acknowledged a send to an idle agent.
+    Reserved,
+    Accepted,
+    Interrupted,
+    /// An accepted wake cancelled before its original message was delivered.
+    DroppedFollowup,
+}
+
 #[derive(Debug, Clone)]
 struct AdmittedTurn {
     runtime_gen: u64,
     initiator_session_id: Option<String>,
     origin_message_id: Option<String>,
-    turn_finished: bool,
+    terminal_status: Option<AgentStatus>,
     claim_next_handled: bool,
+    admission: TurnAdmission,
+    /// Status to restore if an admitted wake never consumes its origin message.
+    previous_status: AgentStatus,
     result_delivered: bool,
     committed_assistant_message: Option<(String, bool)>,
 }
@@ -1150,6 +1174,15 @@ pub(crate) struct PendingInitialTurn {
     pub early_terminal: Option<(TurnOutcome, bool, bool)>,
     pub committed_assistant_message: Option<(String, bool)>,
 }
+
+pub(super) type ClaimedWake = (
+    String,
+    u64,
+    AgentStatus,
+    Option<String>,
+    OwnedRwLockReadGuard<()>,
+    NextAgentTurn,
+);
 
 /// Shared in-memory state of one agent tree; mutations hold `std::sync::Mutex<TreeState>` briefly
 /// and never across `.await`.
@@ -1707,11 +1740,20 @@ impl TreeState {
         if runtime.stopping {
             return Err(SubagentError::ShuttingDown);
         }
+        let node = self
+            .nodes_by_session
+            .get_mut(session_id)
+            .ok_or(SubagentError::NotFound)?;
         runtime.active_turn_id = Some(turn_id.clone());
-        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-            node.status = AgentStatus::Running;
-            node.start_segment();
-        }
+        let previous_status = node.status;
+        node.status = AgentStatus::Running;
+        node.start_segment();
+        // Human starts also wait for the actor's acceptance receipt. An
+        // interrupt that wins this race rejects the submission before sampling.
+        let reserved = initiator_session_id.is_none()
+            || origin_message_id
+                .as_ref()
+                .is_some_and(|id| node.in_flight_message_ids.contains(id));
         self.touch_lru(session_id);
         self.admitted_turns.insert(
             (session_id.to_string(), turn_id.clone()),
@@ -1719,8 +1761,14 @@ impl TreeState {
                 runtime_gen,
                 initiator_session_id,
                 origin_message_id,
-                turn_finished: false,
+                terminal_status: None,
                 claim_next_handled: false,
+                previous_status,
+                admission: if reserved {
+                    TurnAdmission::Reserved
+                } else {
+                    TurnAdmission::Accepted
+                },
                 result_delivered: false,
                 committed_assistant_message: None,
             },
@@ -1730,6 +1778,119 @@ impl TreeState {
                 .bind_turn(session_id, &turn_id, permit.permit_id());
         }
         Ok(())
+    }
+
+    pub(super) fn settled_status(&self, sid: &str, turn_id: &str) -> Option<AgentStatus> {
+        self.admitted_turns
+            .get(&(sid.into(), turn_id.into()))?
+            .terminal_status
+    }
+
+    pub(super) fn dropped_wake_settled(&self, sid: &str, turn_id: &str) -> bool {
+        self.admitted_turns
+            .get(&(sid.into(), turn_id.into()))
+            .is_some_and(|turn| {
+                turn.admission == TurnAdmission::DroppedFollowup && turn.claim_next_handled
+            })
+    }
+
+    pub(super) fn is_reserved(&self, sid: &str, turn_id: &str) -> bool {
+        self.admitted_turns
+            .get(&(sid.into(), turn_id.into()))
+            .is_some_and(|turn| turn.admission == TurnAdmission::Reserved)
+    }
+
+    pub(super) fn is_pending_wake(&self, sid: &str, id: &str) -> bool {
+        let Some(turn) = self.admitted_turns.get(&(sid.into(), id.into())) else {
+            return false;
+        };
+        turn.admission == TurnAdmission::DroppedFollowup
+            || turn.origin_message_id.as_ref().is_some_and(|origin| {
+                self.nodes_by_session
+                    .get(sid)
+                    .is_some_and(|node| node.inbox.contains_queued_followup(origin))
+            })
+    }
+
+    /// Caller holds the node's drain lock and the tree lock. A claimed wake still
+    /// owns its normal terminal result even while its envelope is in the inbox.
+    pub(super) fn interrupt_followups(
+        &mut self,
+        sid: &str,
+        turn_id: Option<&str>,
+    ) -> (usize, Vec<AgentEnvelope>) {
+        let Some(node) = self.nodes_by_session.get_mut(sid) else {
+            return (0, Vec::new());
+        };
+        let mut dropped = node.inbox.take_pending_followups();
+        node.activity_log.retire_followups(&dropped);
+        let mut count = dropped.len();
+        if let Some(turn) =
+            turn_id.and_then(|id| self.admitted_turns.get_mut(&(sid.into(), id.into())))
+        {
+            if let Some(index) = dropped
+                .iter()
+                .position(|env| Some(&env.draft.message_id) == turn.origin_message_id.as_ref())
+            {
+                let origin = dropped.remove(index);
+                if origin.is_initial_task() || turn.admission == TurnAdmission::Reserved {
+                    // Spawn owns its own terminal. An unaccepted reservation
+                    // is rejected at admission. Neither is a queued task.
+                    count -= 1;
+                    turn.admission = TurnAdmission::Interrupted;
+                } else {
+                    turn.admission = TurnAdmission::DroppedFollowup;
+                }
+            } else if turn.admission != TurnAdmission::DroppedFollowup {
+                turn.admission = TurnAdmission::Interrupted;
+            }
+        }
+        (count, dropped)
+    }
+
+    /// Serialize the actor's acceptance receipt with interrupt_followups.
+    pub(super) fn accept_agent_turn(
+        &mut self,
+        sid: &str,
+        turn_id: &str,
+        accept: tokio::sync::oneshot::Sender<Result<String, String>>,
+    ) -> bool {
+        let turn = self.admitted_turns.get_mut(&(sid.into(), turn_id.into()));
+        if let Some(reason) = turn.as_ref().and_then(|t| match t.admission {
+            TurnAdmission::Interrupted => Some("cancelled"),
+            TurnAdmission::DroppedFollowup => Some("follow-up retired"),
+            _ => None,
+        }) {
+            let _ = accept.send(Err(reason.into()));
+            return false;
+        }
+        if accept.send(Ok(turn_id.to_owned())).is_err() {
+            return false;
+        }
+        if let Some(turn) = turn {
+            if turn.admission == TurnAdmission::Reserved {
+                turn.admission = TurnAdmission::Accepted;
+            }
+        }
+        true
+    }
+
+    pub(super) fn interrupt_requested(&self, sid: &str, turn_id: &str) -> bool {
+        self.admitted_turns
+            .get(&(sid.into(), turn_id.into()))
+            .is_some_and(|turn| {
+                matches!(
+                    turn.admission,
+                    TurnAdmission::Interrupted | TurnAdmission::DroppedFollowup
+                )
+            })
+    }
+
+    pub(super) fn dropped_origin(&self, sid: &str, turn_id: &str) -> Option<&str> {
+        self.admitted_turns
+            .get(&(sid.into(), turn_id.into()))
+            .filter(|turn| turn.admission == TurnAdmission::DroppedFollowup)
+            .and_then(|turn| turn.origin_message_id.as_deref())
     }
 
     pub fn record_committed_assistant_message(
@@ -1790,26 +1951,29 @@ impl TreeState {
             .or(committed)
             .map_or((None, false), |(text, truncated)| (Some(text), truncated));
 
-        let is_active_on_current_runtime =
-            self.runtimes_by_session.get(session_id).is_some_and(|rt| {
+        // An unstarted wake owns a terminal notice but never owns the last
+        // sampled turn's result. Its actor settlement restores the prior status.
+        let dropped_wake = admitted.admission == TurnAdmission::DroppedFollowup;
+        let is_active_on_current_runtime = !dropped_wake
+            && self.runtimes_by_session.get(session_id).is_some_and(|rt| {
                 rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id)
             });
-        let same_runtime_idle_latest = self
-            .runtimes_by_session
-            .get(session_id)
-            .is_some_and(|rt| rt.runtime_gen == runtime_gen && rt.active_turn_id.is_none());
-        let unloaded_latest = !self.runtimes_by_session.contains_key(session_id);
-        let is_finished_latest_on_same_runtime = (same_runtime_idle_latest || unloaded_latest)
+        let runtime = self.runtimes_by_session.get(session_id);
+        // A successor may already own the slot when the preceding turn's
+        // stream finishes. Backfill history without changing the live turn.
+        let latest_history = !dropped_wake
+            && runtime.is_none_or(|rt| rt.runtime_gen == runtime_gen)
             && self.nodes_by_session.get(session_id).is_some_and(|node| {
                 node.last_turn_id.as_deref() == Some(turn_id)
                     && node.status != AgentStatus::Shutdown
             });
+        let is_finished_latest_on_same_runtime =
+            latest_history && runtime.is_none_or(|rt| rt.active_turn_id.is_none());
 
         let superseded_or_retired =
             !(is_active_on_current_runtime || is_finished_latest_on_same_runtime);
 
-        if !admitted.turn_finished {
-            admitted.turn_finished = true;
+        if admitted.terminal_status.replace(agent_status).is_none() {
             self.execution_pool.release_turn(session_id, turn_id);
         }
 
@@ -1829,9 +1993,9 @@ impl TreeState {
                 node.last_turn_full_truncated = full_truncated;
             }
             self.touch_lru(session_id);
-        } else if is_finished_latest_on_same_runtime {
+        } else if latest_history {
             if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-                if node.status != AgentStatus::Shutdown {
+                if is_finished_latest_on_same_runtime {
                     node.status = agent_status;
                 }
                 node.last_turn_message = message;
@@ -1901,13 +2065,31 @@ impl TreeState {
             return None;
         }
 
+        let settled_status = resolved_terminal.as_ref().map_or_else(
+            || agent_status_from_turn_outcome(outcome),
+            |(status, ..)| agent_status_from_turn_status(*status),
+        );
         let (was_result_delivered, admitted_origin_message_id, committed_assistant_message) = {
             let admitted = self.admitted_turns.get_mut(&turn_key)?;
             if admitted.runtime_gen != runtime_gen || admitted.claim_next_handled {
                 return None;
             }
             admitted.claim_next_handled = true;
-            admitted.turn_finished = true;
+            admitted.terminal_status.get_or_insert(settled_status);
+            if admitted.admission == TurnAdmission::DroppedFollowup {
+                self.execution_pool
+                    .release_turn(session_id, finished_turn_id);
+                if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+                    rt.active_turn_id = None;
+                }
+                if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                    node.segment_timer = None;
+                    if node.status != AgentStatus::Shutdown {
+                        node.status = admitted.previous_status;
+                    }
+                }
+                return None;
+            }
             // An interrupted sample may have emitted text after the last commit.
             // Leave its message to terminal routing, which also sees that stream.
             let committed = match outcome {
@@ -1939,7 +2121,7 @@ impl TreeState {
                 (
                     env.draft.message_id.clone(),
                     env.draft.sender_session_id.clone(),
-                    task_line_from(&env.draft.body),
+                    env.seq,
                 )
             })
         });
@@ -1954,7 +2136,7 @@ impl TreeState {
             && followup_meta.is_some();
 
         if can_chain {
-            let (origin_message_id, initiator_session_id, next_task_line) =
+            let (origin_message_id, initiator_session_id, task_seq) =
                 followup_meta.expect("checked Some");
             let next_turn_id = uuid::Uuid::now_v7().to_string();
             if let Ok(new_permit) =
@@ -1978,7 +2160,7 @@ impl TreeState {
                     }
                     node.last_turn_id = Some(finished_turn_id.to_string());
                     if !node.is_root() {
-                        node.task_line = next_task_line;
+                        node.inbox.preview_task(task_seq);
                     }
                 }
                 self.touch_lru(session_id);
@@ -1988,8 +2170,10 @@ impl TreeState {
                         runtime_gen,
                         initiator_session_id: Some(initiator_session_id),
                         origin_message_id: Some(origin_message_id.clone()),
-                        turn_finished: false,
+                        terminal_status: None,
                         claim_next_handled: false,
+                        previous_status: settled_status,
+                        admission: TurnAdmission::Accepted,
                         result_delivered: false,
                         committed_assistant_message: None,
                     },
@@ -2091,7 +2275,7 @@ impl TreeState {
 
         if let Some(admitted) = self.admitted_turns.get_mut(&turn_key) {
             admitted.claim_next_handled = true;
-            admitted.turn_finished = true;
+            admitted.terminal_status = Some(AgentStatus::Interrupted);
             admitted.result_delivered = true;
         }
         if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
@@ -2114,8 +2298,10 @@ impl TreeState {
                 runtime_gen,
                 initiator_session_id,
                 origin_message_id: origin_message_id.clone(),
-                turn_finished: false,
+                terminal_status: None,
                 claim_next_handled: false,
+                previous_status: AgentStatus::Interrupted,
+                admission: TurnAdmission::Accepted,
                 result_delivered: false,
                 committed_assistant_message: None,
             },
@@ -2183,7 +2369,7 @@ impl TreeState {
                         (
                             env.draft.message_id.clone(),
                             env.draft.sender_session_id.clone(),
-                            task_line_from(&env.draft.body),
+                            env.seq,
                         )
                     })
                 })
@@ -2191,7 +2377,7 @@ impl TreeState {
                 None
             };
 
-        if let Some((origin_message_id, initiator_session_id, next_task_line)) = followup_meta {
+        if let Some((origin_message_id, initiator_session_id, task_seq)) = followup_meta {
             let next_turn_id = uuid::Uuid::now_v7().to_string();
             if let Ok(new_permit) =
                 self.execution_pool
@@ -2206,7 +2392,8 @@ impl TreeState {
                     node.status = AgentStatus::Running;
                     node.start_segment();
                     if !node.is_root() {
-                        node.task_line = next_task_line;
+                        node.task_line = prev_task_line;
+                        node.inbox.preview_task(task_seq);
                     }
                 }
                 self.touch_lru(session_id);
@@ -2216,8 +2403,10 @@ impl TreeState {
                         runtime_gen,
                         initiator_session_id: Some(initiator_session_id),
                         origin_message_id: Some(origin_message_id.clone()),
-                        turn_finished: false,
+                        terminal_status: None,
                         claim_next_handled: false,
+                        previous_status: prev_status,
+                        admission: TurnAdmission::Accepted,
                         result_delivered: false,
                         committed_assistant_message: None,
                     },
@@ -2240,17 +2429,7 @@ impl TreeState {
         None
     }
 
-    #[allow(clippy::type_complexity)]
-    pub fn claim_stranded_followup_wakes(
-        &mut self,
-    ) -> Vec<(
-        String,
-        u64,
-        AgentStatus,
-        Option<String>,
-        OwnedRwLockReadGuard<()>,
-        NextAgentTurn,
-    )> {
+    pub(super) fn claim_stranded_followup_wakes(&mut self, only: Option<&str>) -> Vec<ClaimedWake> {
         if self.admission_mode != AdmissionMode::Open {
             return Vec::new();
         }
@@ -2258,7 +2437,8 @@ impl TreeState {
             .runtimes_by_session
             .iter()
             .filter(|(sid, rt)| {
-                sid.as_str() != self.root_session_id
+                only.is_none_or(|target| target == sid.as_str())
+                    && sid.as_str() != self.root_session_id
                     && !rt.stopping
                     && rt.active_turn_id.is_none()
                     && self.nodes_by_session.get(*sid).is_some_and(|node| {
@@ -2286,7 +2466,7 @@ impl TreeState {
                 };
                 (rt.runtime_gen, pin)
             };
-            let Some((prev_status, prev_task_line, origin_msg_id, initiator_sid, next_task_line)) =
+            let Some((prev_status, prev_task_line, origin_msg_id, initiator_sid, task_seq)) =
                 self.nodes_by_session.get(&sid).and_then(|node| {
                     if node.is_root() || node.status == AgentStatus::Shutdown {
                         return None;
@@ -2297,7 +2477,7 @@ impl TreeState {
                         node.task_line.clone(),
                         env.draft.message_id.clone(),
                         env.draft.sender_session_id.clone(),
-                        task_line_from(&env.draft.body),
+                        env.seq,
                     ))
                 })
             else {
@@ -2323,7 +2503,7 @@ impl TreeState {
             }
             if let Some(node) = self.nodes_by_session.get_mut(&sid) {
                 if !node.is_root() {
-                    node.task_line = next_task_line;
+                    node.inbox.preview_task(task_seq);
                 }
             }
             self.touch_lru(&sid);
@@ -2386,12 +2566,7 @@ impl TreeState {
     ) -> Result<OpAdmission, SubagentError> {
         let mut state = tree.lock().unwrap_or_else(|p| p.into_inner());
         match state.begin_op_in_lock(key, fingerprint)? {
-            RawOpAdmission::Owner(token) => Ok(OpAdmission::Owner(OpGuard {
-                tree: Arc::clone(tree),
-                key: token.key,
-                attempt_id: token.attempt_id,
-                settled: false,
-            })),
+            RawOpAdmission::Owner(token) => Ok(OpAdmission::Owner(token.into_guard(tree))),
             RawOpAdmission::Waiter(waiter) => Ok(OpAdmission::Waiter(waiter)),
             RawOpAdmission::Accepted(receipt) => Ok(OpAdmission::Accepted(receipt)),
         }
@@ -3574,6 +3749,125 @@ mod tests {
     }
 
     #[test]
+    fn stop_race_preserves_completed_terminal_before_claim_is_cancelled() {
+        check_terminal_before_cancel(
+            TurnOutcome::Completed {
+                final_text: "answer".into(),
+            },
+            AgentTurnStatus::Completed,
+            "answer",
+        );
+    }
+
+    #[test]
+    fn stop_race_preserves_partial_error_before_claim_is_cancelled() {
+        check_terminal_before_cancel(
+            TurnOutcome::Error {
+                message: "stream failed".into(),
+            },
+            AgentTurnStatus::Errored,
+            "partial text",
+        );
+    }
+
+    fn check_terminal_before_cancel(outcome: TurnOutcome, status: AgentTurnStatus, text: &str) {
+        let mut tree = TreeState::new("root-1", 2);
+        seed_resident_child(&mut tree, "a", "a", AgentStatus::Completed, 0);
+        let generation = tree.runtimes_by_session["a"].runtime_gen;
+        let permit = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(
+            "a",
+            generation,
+            "first",
+            Some("root-1".into()),
+            Some(&permit),
+            None,
+        )
+        .unwrap();
+        if status == AgentTurnStatus::Completed {
+            tree.record_committed_assistant_message("a", generation, "first", (text.into(), false));
+        }
+        tree.nodes_by_session.get_mut("a").unwrap().inbox.enqueue(
+            msg_draft("next", AgentMessageKind::Followup, "a"),
+            DeliveryTiming::Queue,
+        );
+        let next = tree
+            .finish_turn_and_claim_next("a", "first", &outcome, true)
+            .unwrap();
+        // T1's event reaches the manager after claim, but before ReleaseTurn(T1).
+        let streamed = (status == AgentTurnStatus::Errored).then(|| text.to_owned());
+        assert!(matches!(
+            tree.record_turn_terminal(
+                "a",
+                generation,
+                "first",
+                status,
+                Some("preview".into()),
+                true,
+                streamed
+            ),
+            TerminalDisposition::Deliver {
+                superseded_or_retired: true,
+                ..
+            }
+        ));
+        assert_eq!(tree.nodes_by_session["a"].status, AgentStatus::Running);
+        assert_eq!(tree.interrupt_followups("a", Some(&next.turn_id)).0, 1);
+        tree.finish_turn_and_claim_next("a", &next.turn_id, &TurnOutcome::Cancelled, false);
+        let node = &tree.nodes_by_session["a"];
+        assert_eq!(node.status, super::agent_status_from_turn_status(status));
+        assert_eq!(node.last_turn_id.as_deref(), Some("first"));
+        assert_eq!(node.last_turn_full_message.as_deref(), Some(text));
+        assert_eq!(node.last_turn_message.as_deref(), Some("preview"));
+        assert!(node.last_turn_truncated);
+        assert!(!node.last_turn_full_truncated);
+        assert!(!tree.has_open_agents());
+    }
+
+    #[test]
+    fn interrupt_before_initial_drain_settles_spawn_as_a_turn() {
+        let mut tree = TreeState::new("root-1", 2);
+        seed_resident_child(&mut tree, "a", "a", AgentStatus::Running, 0);
+        let generation = tree.runtimes_by_session["a"].runtime_gen;
+        let mut initial = msg_draft("initial", AgentMessageKind::Followup, "a");
+        initial.turn_id = Some("spawn".into());
+        let inbox = &mut tree.nodes_by_session.get_mut("a").unwrap().inbox;
+        inbox.enqueue(initial, DeliveryTiming::Queue);
+        inbox.enqueue(
+            msg_draft("next", AgentMessageKind::Followup, "a"),
+            DeliveryTiming::Queue,
+        );
+        let permit = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(
+            "a",
+            generation,
+            "spawn",
+            Some("root-1".into()),
+            Some(&permit),
+            Some("initial".into()),
+        )
+        .unwrap();
+
+        assert!(!tree.is_pending_wake("a", "spawn"));
+        let (count, notices) = tree.interrupt_followups("a", Some("spawn"));
+        assert_eq!(count, 1);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].draft.message_id, "next");
+        assert!(tree.interrupt_requested("a", "spawn"));
+        assert_eq!(tree.dropped_origin("a", "spawn"), None);
+        assert!(tree
+            .finish_turn_and_claim_next("a", "spawn", &TurnOutcome::Cancelled, true)
+            .is_none());
+        assert_eq!(tree.nodes_by_session["a"].status, AgentStatus::Interrupted);
+        assert_eq!(
+            tree.nodes_by_session["a"].last_turn_id.as_deref(),
+            Some("spawn")
+        );
+        assert!(!tree.has_open_agents());
+        assert_eq!(tree.active_turn_count(), 0);
+    }
+
+    #[test]
     fn finish_turn_error_before_consuming_origin_message_id_does_not_rechain() {
         check_retired_followup(
             TurnOutcome::Error {
@@ -3778,7 +4072,7 @@ mod tests {
         drop(permit);
         assert!(!tree.has_open_agents());
         assert!(!tree.fork_is_busy());
-        assert!(tree.claim_stranded_followup_wakes().is_empty());
+        assert!(tree.claim_stranded_followup_wakes(None).is_empty());
         assert_eq!(
             tree.eviction_candidates(&HashSet::new(), &|_| false).len(),
             1

@@ -468,14 +468,19 @@ impl SessionRuntime {
                 let subagents = self.handle.subagent_host();
                 let tx = self.subagent_cancel_tx.clone();
                 tokio::spawn(async move {
-                    let outcome = match subagents
-                        .cancel_subagent_turn(
-                            &root_session_id,
-                            &session_id,
-                            expected_turn_id.as_deref(),
-                        )
-                        .await
-                    {
+                    let result = match expected_turn_id.as_deref() {
+                        Some(turn_id) => {
+                            subagents
+                                .cancel_subagent_turn(&root_session_id, &session_id, Some(turn_id))
+                                .await
+                        }
+                        None => {
+                            subagents
+                                .cancel_idle_followups(&root_session_id, &session_id)
+                                .await
+                        }
+                    };
+                    let outcome = match result {
                         Ok(outcome) => outcome,
                         Err(err) => shell::HostCancelOutcome::Failed(err.to_string()),
                     };

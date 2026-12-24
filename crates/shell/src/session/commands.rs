@@ -49,6 +49,27 @@ pub trait AgentInboxDrainer: Send + Sync {
         close_if_empty: bool,
         turn_id: &str,
     ) -> Result<usize, String>;
+    /// Acknowledge a managed child start under the same lock as an interrupt.
+    fn accept_agent_turn(
+        &self,
+        turn_id: &str,
+        accept: oneshot::Sender<Result<String, String>>,
+    ) -> bool {
+        accept.send(Ok(turn_id.to_owned())).is_ok()
+    }
+    /// The tree can own a claimed follow-up before the actor receives the wake.
+    fn has_claimed_wake(&self, _turn_id: &str) -> bool {
+        false
+    }
+    /// Retire a child turn's pending follow-ups at host cancellation admission.
+    /// Return the number retired, or None for a stale runtime or turn.
+    async fn interrupt_followups(&self, _turn_id: &str) -> Option<usize> {
+        Some(0)
+    }
+    /// An interrupted wake must not sample a passive note or a later follow-up.
+    fn interrupt_requested(&self, _turn_id: &str) -> bool {
+        false
+    }
     fn on_sampling_submitted(&self, message_ids: &[String]);
     /// Opens a fresh capture for a main sample of the active root turn.
     fn start_root_sample(&self, _turn_id: &str) -> Option<Arc<Mutex<super::turn::RootSampleText>>> {
@@ -452,6 +473,11 @@ pub enum SessionCommand {
         original_input: String,
         image_spans: Vec<ImageSpan>,
         respond_to: oneshot::Sender<TurnOutcome>,
+    },
+    /// The manager has already retired undelivered follow-ups under the tree lock.
+    InterruptAgent {
+        turn_id: String,
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
     },
     Cancel {
         drop_queue: bool,

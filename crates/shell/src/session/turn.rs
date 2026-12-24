@@ -3253,6 +3253,9 @@ pub(crate) fn spawn_turn_supervisor(
                     Ok(count) => count,
                     Err(message) => return TurnOutcome::Error { message },
                 };
+                if drainer.interrupt_requested(&turn_id) {
+                    return TurnOutcome::Cancelled;
+                }
                 if drained == 0 {
                     match chat_has_unsampled_tail(&ctx).await {
                         Ok(true) => {}

@@ -3074,6 +3074,19 @@ impl SessionActor {
         self.turn_ctx.events.clear_budget_failure();
         let has_host_permit = opts.execution_permit.is_some();
         let request = &start_input.request;
+        if (has_host_permit || matches!(request, TurnRequest::AgentWake { .. }))
+            && self
+                .turn_ctx
+                .inbox_drainer
+                .as_ref()
+                .is_some_and(|drainer| drainer.interrupt_requested(&prompt_id))
+        {
+            let outcome = TurnOutcome::Cancelled;
+            self.complete_before_start(&prompt_id, &outcome);
+            self.notify_unspawned_admitted_turn_end(request, has_host_permit, &prompt_id, &outcome);
+            let _ = respond_to.send(outcome);
+            return false;
+        }
         if self
             .unavailable_providers()
             .contains(&self.turn_ctx.route_name)
@@ -4332,6 +4345,62 @@ impl SessionActor {
         self.publish_queue_state();
     }
 
+    // Reliable delivery can hold an admitted child turn behind ReleaseTurn.
+    // A human start owns a permit too. Strict steers and root input do not.
+    fn queued_subagent_turn(&self, turn_id: &str) -> Option<usize> {
+        self.queued.iter().position(|row| {
+            row.prompt_id == turn_id
+                && (matches!(row.request, TurnRequest::AgentWake { .. })
+                    || (matches!(row.request, TurnRequest::Prompt { .. })
+                        && row.execution_permit.is_some()
+                        && !row.is_approval_guidance))
+        })
+    }
+
+    fn cancel_queued_subagent_turn(&mut self, index: usize) {
+        if let Some(row) = self.queued.remove(index) {
+            self.complete_queued(row, TurnOutcome::Cancelled);
+            self.publish_queue_state();
+        }
+    }
+
+    fn has_claimed_wake(&self, turn_id: &str) -> bool {
+        self.turn_ctx
+            .inbox_drainer
+            .as_ref()
+            .is_some_and(|drainer| drainer.has_claimed_wake(turn_id))
+    }
+
+    // A stop can reach this mailbox before the task dispatching DrainAgentInbox.
+    // Retire the claim now. The delayed admission will observe the same stop.
+    fn settle_undispatched_wake(&self, turn_id: &str) {
+        if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+            drainer.on_turn_finished_and_claim_next(turn_id, &TurnOutcome::Cancelled, false, false);
+        }
+    }
+
+    fn handle_agent_interrupt(
+        &mut self,
+        turn_id: String,
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+    ) {
+        if let Some(index) = self.queued_subagent_turn(&turn_id) {
+            self.cancel_queued_subagent_turn(index);
+        } else if self
+            .running
+            .as_ref()
+            .is_some_and(|run| run.prompt_id == turn_id)
+        {
+            self.handle_cancel(false, false, respond_to);
+            return;
+        } else if self.cancel_pending_approval_guidance_entries(Some(&turn_id)) {
+            self.publish_queue_state();
+        } else if self.has_claimed_wake(&turn_id) {
+            self.settle_undispatched_wake(&turn_id);
+        }
+        let _ = respond_to.send(Vec::new());
+    }
+
     fn handle_cancel(
         &mut self,
         drop_queue: bool,
@@ -4417,10 +4486,25 @@ impl SessionActor {
         self.cancel_running(respond_to);
     }
 
-    fn handle_cancel_turn(
+    async fn retire_host_followups(
+        &mut self,
+        turn_id: &str,
+        reply: &mut oneshot::Sender<tools::HostCancelOutcome>,
+    ) -> Option<usize> {
+        let Some(drainer) = &self.turn_ctx.inbox_drainer else {
+            return Some(0);
+        };
+        tokio::select! {
+            biased;
+            _ = reply.closed() => None,
+            count = drainer.interrupt_followups(turn_id) => count,
+        }
+    }
+
+    async fn handle_cancel_turn(
         &mut self,
         expected_turn_id: Option<String>,
-        respond_to: oneshot::Sender<tools::HostCancelOutcome>,
+        mut respond_to: oneshot::Sender<tools::HostCancelOutcome>,
     ) {
         if respond_to.is_closed() {
             return;
@@ -4428,6 +4512,33 @@ impl SessionActor {
         if self.shutdown_finished || self.exit_after_transition {
             let _ = respond_to.send(tools::HostCancelOutcome::Failed("session shut down".into()));
             return;
+        }
+        // Bind the host stop to the actor's actual turn before touching the
+        // inbox. A timed-out request still in the mailbox cannot drop later work.
+        if let Some(id) = expected_turn_id.as_deref() {
+            let queued = self.queued_subagent_turn(id);
+            let matches = queued.is_some()
+                || self.running.as_ref().is_some_and(|run| run.prompt_id == id)
+                || self.has_pending_approval_guidance(Some(id));
+            if (!matches && !self.has_claimed_wake(id))
+                || self
+                    .retire_host_followups(id, &mut respond_to)
+                    .await
+                    .is_none()
+            {
+                let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
+                return;
+            }
+            if let Some(index) = queued {
+                self.cancel_queued_subagent_turn(index);
+                let _ = respond_to.send(tools::HostCancelOutcome::Confirmed);
+                return;
+            }
+            if !matches {
+                self.settle_undispatched_wake(id);
+                let _ = respond_to.send(tools::HostCancelOutcome::Confirmed);
+                return;
+            }
         }
         let Some(current_prompt_id) = self.running.as_ref().map(|run| run.prompt_id.clone()) else {
             let target = expected_turn_id.as_deref();
@@ -4550,7 +4661,7 @@ impl SessionActor {
         self.complete_running_turn().await
     }
 
-    fn take_boundary_guidance_and_collect_controls(
+    async fn take_boundary_guidance_and_collect_controls(
         &mut self,
         settled_prompt_id: &str,
         settled_owner: &protocol::ExecutionOwner,
@@ -4597,14 +4708,33 @@ impl SessionActor {
                     }
                     controls.push(command);
                 }
+                SessionCommand::InterruptAgent { ref turn_id, .. } => {
+                    if turn_id == settled_prompt_id {
+                        block_guidance = true;
+                        cancel_seen_at_settlement = true;
+                    }
+                    controls.push(command);
+                }
                 SessionCommand::CancelTurn {
-                    ref expected_turn_id,
-                    ..
+                    expected_turn_id,
+                    mut respond_to,
                 } => {
                     let matches_settled = expected_turn_id
                         .as_deref()
                         .is_none_or(|expected| expected == settled_prompt_id);
+                    let mut dropped = 0;
                     if matches_settled {
+                        // T1 is out of self.running, but still owns the tree slot.
+                        // Retire its inbox before TurnEnded can release that slot
+                        // or claim T2. Preserve the worker's actual outcome.
+                        if let Some(id) = expected_turn_id.as_deref() {
+                            let Some(count) = self.retire_host_followups(id, &mut respond_to).await
+                            else {
+                                let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
+                                continue;
+                            };
+                            dropped = count;
+                        }
                         block_guidance = true;
                         cancel_seen_at_settlement = true;
                         self.coordinator
@@ -4613,7 +4743,14 @@ impl SessionActor {
                             .set_auto_wake_suppressed(true);
                         self.queue_edit_hold = None;
                     }
-                    controls.push(command);
+                    if dropped > 0 {
+                        let _ = respond_to.send(tools::HostCancelOutcome::Confirmed);
+                    } else {
+                        controls.push(SessionCommand::CancelTurn {
+                            expected_turn_id,
+                            respond_to,
+                        });
+                    }
                 }
                 SessionCommand::Shutdown
                 | SessionCommand::ConfirmShutdown { .. }
@@ -4642,7 +4779,7 @@ impl SessionActor {
         )
     }
 
-    fn apply_boundary_controls(&mut self, controls: Vec<SessionCommand>) {
+    async fn apply_boundary_controls(&mut self, controls: Vec<SessionCommand>) {
         for command in controls {
             match command {
                 SessionCommand::Cancel {
@@ -4652,11 +4789,17 @@ impl SessionActor {
                 } => {
                     self.handle_cancel(drop_queue, quiet_drop, respond_to);
                 }
+                SessionCommand::InterruptAgent {
+                    turn_id,
+                    respond_to,
+                } => {
+                    self.handle_agent_interrupt(turn_id, respond_to);
+                }
                 SessionCommand::CancelTurn {
                     expected_turn_id,
                     respond_to,
                 } => {
-                    self.handle_cancel_turn(expected_turn_id, respond_to);
+                    self.handle_cancel_turn(expected_turn_id, respond_to).await;
                 }
                 SessionCommand::Shutdown => {
                     self.exit_after_transition = true;
@@ -4935,7 +5078,8 @@ impl SessionActor {
                 &settled_owner,
                 &pending,
                 &outcome,
-            );
+            )
+            .await;
         // Perform child-session turn handoff atomically BEFORE publishing `TurnEnded` so
         // `handle_child_event` -> `route_turn_terminal_shared` cannot race ahead and deliver
         // an early `PermissionDenied` failure to the parent.
@@ -4974,7 +5118,7 @@ impl SessionActor {
             &mut run.turn_cancel_acks,
             turn_cancel_outcome,
         );
-        self.apply_boundary_controls(boundary_controls);
+        self.apply_boundary_controls(boundary_controls).await;
         let allow_chain = guidance_prompt.is_none()
             && !self.exit_after_transition
             && !self.turn_ctx.sampling_blocked
@@ -5425,7 +5569,11 @@ impl SessionActor {
         // concurrent `oneshot::Receiver::close()` can never race behind turn creation without
         // blocking `DrainAgentInbox` on any `.await` (sampling_blocked is false and
         // `TurnRequest::AgentWake` spans are always valid, so start/enqueue cannot fail).
-        if accept.send(Ok(turn_id.clone())).is_err() {
+        let accepted = match &self.turn_ctx.inbox_drainer {
+            Some(drainer) => drainer.accept_agent_turn(&turn_id, accept),
+            None => accept.send(Ok(turn_id.clone())).is_ok(),
+        };
+        if !accepted {
             return;
         }
         self.commit_queue_change(queue_prepared);
@@ -5582,44 +5730,37 @@ impl SessionActor {
     #[inline(always)]
     fn notify_accept_send_cancelled(_hold: Option<()>) {}
 
-    #[cfg(any(test, feature = "test-support"))]
     async fn deliver_subagent_accept(
         &self,
         accept: oneshot::Sender<Result<String, String>>,
-        accepted_id: String,
-        hold: Option<SubagentAcceptSendHold>,
+        accepted_id: &str,
+        managed_start: bool,
+        #[cfg(any(test, feature = "test-support"))] hold: Option<SubagentAcceptSendHold>,
+        #[cfg(not(any(test, feature = "test-support")))] _hold: Option<()>,
     ) -> bool {
-        let sent = if let Some(hold) = hold {
-            let sent = accept.send(Ok(accepted_id)).is_ok();
-            hold.sent.notify_one();
-            if sent {
-                if let Some(after) = hold.after_sent {
-                    let release = after.release.notified();
-                    tokio::pin!(release);
-                    release.as_mut().enable();
-                    after.started.notify_one();
-                    release.await;
+        let sent = match &self.turn_ctx.inbox_drainer {
+            Some(drainer) if managed_start => drainer.accept_agent_turn(accepted_id, accept),
+            _ => accept.send(Ok(accepted_id.to_owned())).is_ok(),
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            if let Some(hold) = hold {
+                hold.sent.notify_one();
+                if sent {
+                    if let Some(after) = hold.after_sent {
+                        let release = after.release.notified();
+                        tokio::pin!(release);
+                        release.as_mut().enable();
+                        after.started.notify_one();
+                        release.await;
+                    }
                 }
             }
-            sent
-        } else {
-            accept.send(Ok(accepted_id)).is_ok()
-        };
-        if sent {
-            self.notify_subagent_accept_for_test();
+            if sent {
+                self.notify_subagent_accept_for_test();
+            }
         }
         sent
-    }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    #[inline(always)]
-    async fn deliver_subagent_accept(
-        &self,
-        accept: oneshot::Sender<Result<String, String>>,
-        accepted_id: String,
-        _hold: Option<()>,
-    ) -> bool {
-        accept.send(Ok(accepted_id)).is_ok()
     }
 
     async fn admit_subagent_prompt(
@@ -5788,7 +5929,15 @@ impl SessionActor {
             prompt_id.clone()
         };
         let hold = self.acquire_accept_send_hold().await;
-        if accept.is_closed() {
+        let managed_start = opts.execution_permit.is_some() && !strict_steer;
+        if accept.is_closed()
+            || (managed_start
+                && self
+                    .turn_ctx
+                    .inbox_drainer
+                    .as_ref()
+                    .is_some_and(|drainer| drainer.interrupt_requested(&prompt_id)))
+        {
             Self::notify_accept_send_cancelled(hold);
             Self::finish_cancelled_subagent_submit(accept, respond_to);
             return;
@@ -5906,7 +6055,7 @@ impl SessionActor {
             None
         };
         if !self
-            .deliver_subagent_accept(accept, accepted_id.clone(), hold)
+            .deliver_subagent_accept(accept, &accepted_id, managed_start, hold)
             .await
         {
             if let Some(notice) = prepared_notice {
@@ -6346,7 +6495,8 @@ impl SessionActor {
             SessionCommand::QueueTake { respond_to, .. } => {
                 let _ = respond_to.send(None);
             }
-            SessionCommand::Cancel { respond_to, .. } => {
+            SessionCommand::Cancel { respond_to, .. }
+            | SessionCommand::InterruptAgent { respond_to, .. } => {
                 let _ = respond_to.send(Vec::new());
             }
             SessionCommand::CancelTurn { respond_to, .. } => {
@@ -7199,7 +7349,7 @@ impl SessionActor {
         }
     }
 
-    fn config_io_control(&mut self, command: SessionCommand) {
+    async fn config_io_control(&mut self, command: SessionCommand) {
         match command {
             SessionCommand::SubmitConfig {
                 change,
@@ -7223,6 +7373,19 @@ impl SessionActor {
                 }
                 self.handle_cancel(drop_queue, quiet_drop, respond_to);
             }
+            SessionCommand::InterruptAgent {
+                turn_id,
+                respond_to,
+            } => {
+                if self.committing_prompt.is_some() {
+                    self.deferred.push_back(SessionCommand::InterruptAgent {
+                        turn_id,
+                        respond_to,
+                    });
+                } else {
+                    self.handle_agent_interrupt(turn_id, respond_to);
+                }
+            }
             SessionCommand::CancelTurn {
                 expected_turn_id,
                 respond_to,
@@ -7233,7 +7396,7 @@ impl SessionActor {
                         respond_to,
                     });
                 } else {
-                    self.handle_cancel_turn(expected_turn_id, respond_to);
+                    self.handle_cancel_turn(expected_turn_id, respond_to).await;
                 }
             }
             SessionCommand::ReadConfig { respond_to } => {
@@ -7289,7 +7452,7 @@ impl SessionActor {
                     }
                 },
                 command = self.mailbox.recv() => match command {
-                    Some(command) => self.config_io_control(command),
+                    Some(command) => self.config_io_control(command).await,
                     None => return Err("session closed".into()),
                 }
             }
@@ -7361,7 +7524,7 @@ impl SessionActor {
                 result = &mut append => return result,
                 command = self.mailbox.recv(), if listen => {
                     match command {
-                        Some(command) => self.config_io_control(command),
+                        Some(command) => self.config_io_control(command).await,
                         None => listen = false,
                     }
                 }
@@ -7384,7 +7547,7 @@ impl SessionActor {
             tokio::select! {
                 _ = &mut pause => break,
                 command = self.mailbox.recv() => match command {
-                    Some(command) => self.config_io_control(command),
+                    Some(command) => self.config_io_control(command).await,
                     None => break,
                 }
             }
@@ -8940,11 +9103,18 @@ impl SessionActor {
                 );
                 None
             }
+            Some(SessionCommand::InterruptAgent {
+                turn_id,
+                respond_to,
+            }) => {
+                self.handle_agent_interrupt(turn_id, respond_to);
+                None
+            }
             Some(SessionCommand::CancelTurn {
                 expected_turn_id,
                 respond_to,
             }) => {
-                self.handle_cancel_turn(expected_turn_id, respond_to);
+                self.handle_cancel_turn(expected_turn_id, respond_to).await;
                 None
             }
             Some(SessionCommand::QueueRemove { prompt_id }) => {
@@ -9487,11 +9657,17 @@ impl SessionActor {
                     }) => {
                         self.handle_nested_cancel(&mut nested, drop_queue, quiet_drop, respond_to);
                     }
+                    Some(SessionCommand::InterruptAgent {
+                        turn_id,
+                        respond_to,
+                    }) => {
+                        self.handle_agent_interrupt(turn_id, respond_to);
+                    }
                     Some(SessionCommand::CancelTurn {
                         expected_turn_id,
                         respond_to,
                     }) => {
-                        self.handle_cancel_turn(expected_turn_id, respond_to);
+                        self.handle_cancel_turn(expected_turn_id, respond_to).await;
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
                         self.queue_remove(prompt_id).await;
@@ -10313,11 +10489,17 @@ impl SessionActor {
                 }) => {
                     self.handle_cancel(drop_queue, quiet_drop, respond_to);
                 }
+                Some(SessionCommand::InterruptAgent {
+                    turn_id,
+                    respond_to,
+                }) => {
+                    self.handle_agent_interrupt(turn_id, respond_to);
+                }
                 Some(SessionCommand::CancelTurn {
                     expected_turn_id,
                     respond_to,
                 }) => {
-                    self.handle_cancel_turn(expected_turn_id, respond_to);
+                    self.handle_cancel_turn(expected_turn_id, respond_to).await;
                 }
                 Some(SessionCommand::QueueRemove { prompt_id }) => {
                     self.queue_remove(prompt_id).await;
@@ -14178,6 +14360,69 @@ mod tests {
             !emitted_queued_steer.load(std::sync::atomic::Ordering::SeqCst),
             "StrictSteer must never emit PromptQueued"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupt_agent_preserves_background_wake_and_unrelated_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, _commands, _, _, _events) = build_actor_for_test(
+            dir.path().join("mixed.jsonl"),
+            dir.path().to_path_buf(),
+            vec![],
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        let (wake_tx, mut wake_rx) = oneshot::channel();
+        assert!(actor.enqueue_prompt(
+            "background".into(),
+            TurnRequest::BackgroundWake,
+            wake_tx,
+            None
+        ));
+        let (guidance_tx, mut guidance_rx) = oneshot::channel();
+        assert!(actor.enqueue_prompt(
+            "unrelated-guidance".into(),
+            TurnRequest::Prompt {
+                text: "approval correction".into(),
+                image_spans: vec![],
+                mention_source: MentionSource::Prompt,
+            },
+            guidance_tx,
+            None,
+        ));
+        actor.queued.back_mut().unwrap().is_approval_guidance = true;
+        let (agent_tx, agent_rx) = oneshot::channel();
+        assert!(actor.enqueue_prompt(
+            "claimed".into(),
+            TurnRequest::AgentWake {
+                turn_id: "claimed".into(),
+                origin_message_id: Some("message".into()),
+                execution_permit: None,
+            },
+            agent_tx,
+            None
+        ));
+        let (tx, rx) = oneshot::channel();
+        actor.handle_agent_interrupt("claimed".into(), tx);
+        rx.await.unwrap();
+        assert_eq!(agent_rx.await.unwrap(), TurnOutcome::Cancelled);
+        assert_eq!(actor.queued.len(), 2);
+        assert!(actor.has_pending_approval_guidance(Some("unrelated-guidance")));
+        assert!(matches!(
+            guidance_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            actor.queued[0].request,
+            TurnRequest::BackgroundWake
+        ));
+        assert!(matches!(
+            wake_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
