@@ -13097,9 +13097,6 @@ pub(super) mod tests {
             let permission = Arc::new(AtomicPermission::allow_all());
             let (ctx, _chat, _event_rx) =
                 turn_ctx_with_events(cwd, permission, empty_policy()).await;
-            let (sink, mut task_rx) = tools::TaskEventSink::channel();
-            ctx.bridge.bash.set_event_sink(sink);
-
             let cancel = CancellationToken::new();
             let batch_handle = tokio::spawn({
                 let ctx = ctx.clone();
@@ -13117,25 +13114,19 @@ pub(super) mod tests {
                 }
             });
 
-            let mut spawned_ids = std::collections::BTreeSet::new();
-            timeout(Duration::from_secs(5), async {
-                while spawned_ids.len() < 2 {
-                    match task_rx.recv().await {
-                        Some(tools::TaskLifecycleEvent::ForegroundSpawned { call_id }) => {
-                            spawned_ids.insert(call_id);
-                        }
-                        Some(_) => {}
-                        None => panic!("task event sink closed early"),
+            let mut spawned_ids = timeout(Duration::from_secs(5), async {
+                loop {
+                    let calls = ctx.bridge.bash.active_calls();
+                    if calls.len() == 2 {
+                        break calls;
                     }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("both read-only bash calls must spawn concurrently");
-            assert_eq!(
-                spawned_ids,
-                ["b1".to_string(), "b2".to_string()].into_iter().collect()
-            );
-            assert_eq!(ctx.bridge.bash.active_calls().len(), 2);
+            spawned_ids.sort();
+            assert_eq!(spawned_ids, ["b1", "b2"]);
 
             cancel.cancel();
 
@@ -13147,25 +13138,6 @@ pub(super) mod tests {
             assert!(
                 ctx.bridge.bash.active_calls().is_empty(),
                 "active_calls must be empty after cancellation cleanup"
-            );
-
-            let mut cleared_ids = std::collections::BTreeSet::new();
-            timeout(Duration::from_secs(5), async {
-                while cleared_ids.len() < 2 {
-                    match task_rx.recv().await {
-                        Some(tools::TaskLifecycleEvent::ForegroundCleared { call_id }) => {
-                            cleared_ids.insert(call_id);
-                        }
-                        Some(_) => {}
-                        None => break,
-                    }
-                }
-            })
-            .await
-            .expect("both ForegroundCleared events must arrive");
-            assert_eq!(
-                cleared_ids,
-                ["b1".to_string(), "b2".to_string()].into_iter().collect()
             );
 
             let _excl = timeout(

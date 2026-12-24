@@ -560,10 +560,7 @@ pub(crate) fn render(
             frame,
             chrome,
             "Background Tasks",
-            &[
-                "No background tasks",
-                "Press Ctrl+B during a supported command to run it in the background.",
-            ],
+            &["No background tasks"],
             &["Esc close"],
         );
         return;

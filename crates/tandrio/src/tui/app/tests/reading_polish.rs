@@ -257,7 +257,7 @@ fn polish_empty_overlays_keep_large_geometry_and_center_complete_guidance() {
             ),
             (
                 OverlayOpen::Tasks { tasks: Vec::new() },
-                vec!["No background tasks", "Ctrl+B"],
+                vec!["No background tasks"],
             ),
         ] {
             let mut v = TuiView::headless_for_test(width, height);

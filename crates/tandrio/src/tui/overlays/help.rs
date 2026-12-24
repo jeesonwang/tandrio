@@ -273,7 +273,7 @@ fn short_hint<'a>(key: &str, full: &'a str, width: usize) -> &'a str {
         "Ctrl+U" => "cut to start",
         "Ctrl+K" => "cut to end",
         "Ctrl+W" => "cut word",
-        "Ctrl+Backspace" => "delete back",
+        "Control+Backspace" => "delete back",
         "Ctrl+Delete" => "delete word",
         "Ctrl+Y" => "paste cut",
         _ => full,

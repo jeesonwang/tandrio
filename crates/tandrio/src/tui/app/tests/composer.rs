@@ -3902,278 +3902,32 @@ async fn clipboard_read_timeout_does_not_store() {
 }
 
 #[test]
-fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_left_otherwise() {
+fn control_b_only_moves_the_cursor_during_foreground_bash() {
     let mut v = TuiView::headless_for_test(80, 24);
-
-    let action_str = |view: &TuiView| -> String {
-        let line = view.prepare_action_line(80, view.slash_card_open(), view.mention_card_open());
-        line.spans.iter().map(|s| s.content.as_ref()).collect()
-    };
-
-    // Precondition 9: 0 spawned foreground bashes -> fails
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-
-    // Spawn 2 foreground bashes -> can_ctrl_b_background is true (moves all to background)
-    v.apply_event(&SessionEvent::ForegroundBashSpawned {
-        call_id: "call-1".into(),
+    v.begin_turn();
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "bash-1".into(),
+        name: "bash".into(),
+        summary: "sleep 60".into(),
+        display: None,
     });
-    v.apply_event(&SessionEvent::ForegroundBashSpawned {
-        call_id: "call-2".into(),
-    });
-    assert_eq!(v.active_spawned_foreground_bashes.len(), 2);
-    assert!(v.can_ctrl_b_background());
-    assert!(action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        Some(InputEvent::BackgroundActiveBash)
-    );
-
-    // Clear one bash so len == 1
-    v.apply_event(&SessionEvent::ForegroundBashCleared {
-        call_id: "call-2".into(),
-    });
-    assert_eq!(v.active_spawned_foreground_bashes.len(), 1);
-
-    // Now test each of the remaining preconditions failing while active_spawned == 1:
-
-    // 1. Scrollback focus
-    v.focus = Focus::Scrollback;
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-    v.focus = Focus::Input;
-
-    // 2. Modal overlay open (/tasks)
-    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
-        tasks: Vec::new(),
-    }));
-    assert!(v.modal_overlay_open());
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-    v.close_modal();
-    assert!(!v.modal_overlay_open());
-
-    // 3. Permission prompt open
-    v.set_permission_ask(Some(("bash", "echo prompt")));
-    assert!(v.permission.is_some());
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-    v.set_permission_ask(None);
-    assert!(v.permission.is_none());
-
-    // 4. Slash card open
-    v.handle_crossterm(key('/'));
-    assert!(v.slash_card_open());
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
+    for event in [
+        key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        key_mod(KeyCode::Char('B'), KeyModifiers::CONTROL),
+        key_code(KeyCode::Char('\u{0002}')),
+    ] {
+        v.input.set_text("hello");
+        assert_eq!(v.handle_crossterm(event), None);
+        assert_eq!(v.input.cursor(), 4);
+        assert!(v.toast.is_none());
+    }
     v.clear_input();
-    assert!(!v.slash_card_open());
-
-    // 5. Mention card open
-    v.handle_crossterm(key('@'));
-    assert!(v.mention_card_open());
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
     );
-    v.clear_input();
-    assert!(!v.mention_card_open());
-
-    // 6. editing_queue is some
-    v.editing_queue = Some(QueueEditSession {
-        prompt_id: "q1".into(),
-        stash: None,
-    });
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-    v.editing_queue = None;
-
-    // 7. Non-empty input buffer -> must fall back to cursor left (move_left)
-    v.input.set_text("hello");
-    assert_eq!(v.input.cursor(), 5);
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-    assert_eq!(
-        v.input.cursor(),
-        4,
-        "Ctrl+B must fall back cleanly to move_left"
-    );
-    v.clear_input();
-
-    // 8. Subagent transcript view open: root's foreground bashes do NOT enable Ctrl+B in child view;
-    // child's own foreground bashes enable Ctrl+B scoped to that child.
-    let mut child_snap = crate::tui::app::tests::subagents::snapshot(
-        "/root/child-agent",
-        tools::AgentStatus::Running,
-    );
-    child_snap.root_session_id = "root-sid".into();
-    child_snap.session_id = "child-sid".into();
-    child_snap.active_turn_id = Some("turn-1".into());
-    v.set_subagents(&[child_snap]);
-    v.open_live_subagent("/root/child-agent".into());
-    assert!(!v.subagent_view_stack.is_empty());
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-    v.apply_event(&SessionEvent::SubagentTranscript {
-        written: None,
-        source: None,
-        generation: 0,
-        agent_id: "child-sid".into(),
-        correlation: shell::AgentEventCorrelation {
-            root_session_id: "root-sid".into(),
-            parent_session_id: Some("root-sid".into()),
-            session_id: "child-sid".into(),
-            agent_path: "/root/child-agent".into(),
-            turn_id: Some("turn-1".into()),
-            tool_call_id: None,
-        },
-        event: Box::new(SessionEvent::ForegroundBashSpawned {
-            call_id: "child-bash-1".into(),
-        }),
-    });
-    v.apply_event(&SessionEvent::SubagentTranscript {
-        written: None,
-        source: None,
-        generation: 0,
-        agent_id: "child-sid".into(),
-        correlation: shell::AgentEventCorrelation {
-            root_session_id: "root-sid".into(),
-            parent_session_id: Some("root-sid".into()),
-            session_id: "child-sid".into(),
-            agent_path: "/root/child-agent".into(),
-            turn_id: Some("turn-1".into()),
-            tool_call_id: None,
-        },
-        event: Box::new(SessionEvent::ForegroundBashSpawned {
-            call_id: "child-bash-2".into(),
-        }),
-    });
-    assert!(v.can_ctrl_b_background());
-    assert!(action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        Some(InputEvent::BackgroundSubagentBash {
-            root_session_id: "root-sid".into(),
-            session_id: "child-sid".into(),
-        })
-    );
-    // Child with can_background_bash = false hides Ctrl+B hint and ignores Ctrl+B even with spawned bash.
-    let mut fg_only_snap = crate::tui::app::tests::subagents::snapshot(
-        "/root/child-agent",
-        tools::AgentStatus::Running,
-    );
-    fg_only_snap.root_session_id = "root-sid".into();
-    fg_only_snap.session_id = "child-sid".into();
-    fg_only_snap.active_turn_id = Some("turn-1".into());
-    fg_only_snap.can_background_bash = false;
-    v.set_subagents(&[fg_only_snap]);
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B background"));
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-    v.close_subagent_view();
-    assert!(v.subagent_view_stack.is_empty());
-
-    // Extra modifier keys: Ctrl+Alt+B, Super+B, Ctrl+Shift+B must NOT trigger transfer
-    assert_eq!(
-        v.handle_crossterm(key_mod(
-            KeyCode::Char('b'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT
-        )),
-        None
-    );
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::SUPER)),
-        None
-    );
-    assert_eq!(
-        v.handle_crossterm(key_mod(
-            KeyCode::Char('b'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT
-        )),
-        None
-    );
-
-    // WHEN ALL 7 CONDITIONS HOLD:
-    assert!(v.can_ctrl_b_background(), "all 7 conditions now hold");
-    let act = action_str(&v);
-    assert!(
-        act.contains("Ctrl+B background"),
-        "footer hint must include 'Ctrl+B background': {act}"
-    );
-
-    // Exact Ctrl+b
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        Some(InputEvent::BackgroundActiveBash)
-    );
-
-    // Exact Ctrl+B
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('B'), KeyModifiers::CONTROL)),
-        Some(InputEvent::BackgroundActiveBash)
-    );
-
-    // Exact \u{0002} with empty modifiers
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('\u{0002}'), KeyModifiers::NONE)),
-        Some(InputEvent::BackgroundActiveBash)
-    );
-
-    // Clearing foreground bash disables Ctrl+B transfer
-    v.apply_event(&SessionEvent::ForegroundBashCleared {
-        call_id: "call-1".into(),
-    });
-    assert!(!v.can_ctrl_b_background());
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
-    );
-
-    // Resetting session clears active_spawned_foreground_bashes
-    v.apply_event(&SessionEvent::ForegroundBashSpawned {
-        call_id: "call-3".into(),
-    });
-    assert!(v.can_ctrl_b_background());
-    v.reset_for_session();
-    assert!(v.active_spawned_foreground_bashes.is_empty());
-    assert!(!v.can_ctrl_b_background());
+    assert_eq!(v.input.cursor(), 0);
+    assert!(v.toast.is_none());
 }
 
 #[test]

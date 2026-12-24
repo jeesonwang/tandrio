@@ -194,11 +194,6 @@ pub enum InputEvent {
         owner_session_id: Option<String>,
         task_id: String,
     },
-    BackgroundActiveBash,
-    BackgroundSubagentBash {
-        root_session_id: String,
-        session_id: String,
-    },
     CtrlC {
         queue_edit_aborted: bool,
         editing_prompt_id: Option<String>,

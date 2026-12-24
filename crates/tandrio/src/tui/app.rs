@@ -34,7 +34,7 @@ use self::selection::*;
 pub(crate) use self::style::compose_style_with_theme;
 use self::style::*;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -512,7 +512,6 @@ pub struct TuiView {
     subagent_cancelling: HashSet<String>,
     subagent_cancelling_turns: HashMap<String, Option<String>>,
     modal_pointer_capture: bool,
-    pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
     exit_warnings: Vec<String>,
     #[cfg(test)]
     draw_count: usize,
@@ -715,7 +714,6 @@ impl TuiView {
             subagent_cancelling: HashSet::new(),
             subagent_cancelling_turns: HashMap::new(),
             modal_pointer_capture: false,
-            active_spawned_foreground_bashes: BTreeSet::new(),
             exit_warnings: Vec::new(),
             #[cfg(test)]
             draw_count: 0,

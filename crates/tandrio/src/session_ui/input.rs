@@ -74,56 +74,6 @@ fn restore_edit_stash(view: &mut dyn SessionView, stash: &Option<ComposerDraft>)
     }
 }
 
-fn report_background_bash_outcome(
-    view: &mut dyn SessionView,
-    result: Result<tools::BackgroundTransferOutcome, tools::TransferError>,
-) {
-    match result {
-        Ok(outcome) if outcome.remaining_foreground == 0 => match outcome.task_ids.len() {
-            0 => session_operation_error(
-                view,
-                "failed to background bash: no active spawned bash process to background",
-            ),
-            1 => ephemeral_info(
-                view,
-                &format!("backgrounded task {}", outcome.task_ids[0]),
-                ToastKind::Info,
-            ),
-            count => ephemeral_info(
-                view,
-                &format!("{count} commands moved to background"),
-                ToastKind::Info,
-            ),
-        },
-        Ok(outcome) => {
-            let moved = outcome.task_ids.len();
-            let stayed = outcome.remaining_foreground;
-            let reason = outcome
-                .failure_reason
-                .as_deref()
-                .unwrap_or("background task limit reached");
-            let msg = if moved == 0 {
-                if stayed == 1 {
-                    format!("failed to background bash: {reason}")
-                } else {
-                    format!(
-                        "0 commands moved to background; {stayed} stayed in foreground ({reason})"
-                    )
-                }
-            } else {
-                let moved_noun = if moved == 1 { "command" } else { "commands" };
-                format!(
-                    "{moved} {moved_noun} moved to background; {stayed} stayed in foreground ({reason})"
-                )
-            };
-            session_operation_error(view, &msg);
-        }
-        Err(err) => {
-            session_operation_error(view, &format!("failed to background bash: {err}"));
-        }
-    }
-}
-
 fn abort_queued_edit(
     handle: &shell::SessionHandle,
     view: &mut dyn SessionView,
@@ -1080,25 +1030,6 @@ impl SessionRuntime {
                         session_operation_error(view, &format!("kill task error: {err}"));
                     }
                 }
-                None
-            }
-            InputEvent::BackgroundActiveBash => {
-                let result = self.handle.background_active_bash().await;
-                report_background_bash_outcome(view, result);
-                None
-            }
-            InputEvent::BackgroundSubagentBash {
-                root_session_id,
-                session_id,
-            } => {
-                if !root_session_id.is_empty() && root_session_id != self.handle.session_id() {
-                    return None;
-                }
-                let result = self
-                    .handle
-                    .background_subagent_bash(&self.handle.session_id(), &session_id)
-                    .await;
-                report_background_bash_outcome(view, result);
                 None
             }
             InputEvent::CtrlC {

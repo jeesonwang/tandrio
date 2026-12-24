@@ -33,7 +33,6 @@ modal while it has focus.
 | `Ctrl+T` | Show or hide the todo list |
 | `Ctrl+D` | Exit when the prompt is empty and no modal is open |
 | `Ctrl+V` or `Alt+V` | Read an image from the system clipboard and attach it, when the prompt has focus |
-| `Ctrl+B` | Send the active Bash command to the background when the footer offers this action |
 
 `Shift+Tab` is available in the root session, except while most overlays are
 open (`/permissions` still cycles). `Ctrl+.` does not open help while a
@@ -71,13 +70,13 @@ selected command or inserts the selected file, like `Enter`; `Ctrl+O` and
 | `←` or `→` | Move by one character |
 | `Home` or `Ctrl+A` | Move to the start of the current line |
 | `End` or `Ctrl+E` | Move to the end of the current line |
-| `Ctrl+B` | Move left by one character. When an active Bash command is available, the footer action takes priority |
+| `Control+B` | Move left by one character |
 | `Ctrl+F` | Move right by one character |
 | `Alt+B`, `Ctrl+←`, or `Alt+←` | Move left by one word |
 | `Alt+F`, `Ctrl+→`, or `Alt+→` | Move right by one word |
 | `Backspace` or `Ctrl+H` | Delete behind the cursor |
 | `Delete` or `Ctrl+D` | Delete ahead of the cursor |
-| `Alt+Backspace` or `Ctrl+Backspace` | Delete the previous word |
+| `Alt+Backspace` or `Control+Backspace` | Delete the previous word |
 | `Alt+D`, `Super+D`, or `Ctrl+Delete` | Delete the next word |
 | `Ctrl+W` | Cut back to the previous whitespace-delimited word |
 | `Ctrl+U` | Cut back to the start of the line. At the start of a line, join it to the previous line |
@@ -257,6 +256,13 @@ list.
 | `/context` | `↑/↓` select a source or prompt, `Enter` expands or collapses details, `Page Up/Page Down` scroll, `Esc` closes |
 | `/subagents` | `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` open the selected child, `Esc` close |
 
+For a long command, the agent can set `block_until_ms` when it calls
+`bash`. A value of `0` starts a background task immediately. A positive value
+waits that many milliseconds and moves the command to the background only
+if it is still running. Without this parameter the command stays in the
+foreground and times out after 120 seconds by default. Use `/tasks` to
+inspect or stop background tasks.
+
 Confirmation cards use `y` to confirm and `n` or `Esc` to cancel unless the
 footer shows a different choice. Cards with a choice list also accept `↑`/`↓`
 plus `Enter`, and default to Cancel.
@@ -279,9 +285,8 @@ open delete or rewind card. Otherwise it stops the child’s current turn and
 cancels pending `queue` and `steer` messages, including follow-ups waiting to
 start. Senders receive cancellation notices. The child keeps its history,
 notes and background tasks. The parent’s queue and your draft stay intact.
-`Ctrl+B` backgrounds an active Bash command in the child when available. Root-session
-actions such as `Ctrl+Q`, `Shift+Tab`, and `Ctrl+R` are unavailable while
-viewing a child transcript.
+Root-session actions such as `Ctrl+Q`, `Shift+Tab`, and `Ctrl+R` are unavailable
+while viewing a child transcript.
 
 See [Subagents](subagents.md) for how to delegate work and collect results.
 You can also [adjust capacity and wait times](configuration.md#subagent-limits)

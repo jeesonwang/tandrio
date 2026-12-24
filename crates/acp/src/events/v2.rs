@@ -715,8 +715,6 @@ impl V2Events {
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
-            | SessionEvent::ForegroundBashSpawned { .. }
-            | SessionEvent::ForegroundBashCleared { .. }
             | SessionEvent::EffectivePermissionModeChanged { .. } => {}
         }
         Ok(updates)

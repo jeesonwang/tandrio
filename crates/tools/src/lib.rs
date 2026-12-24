@@ -72,10 +72,7 @@ pub use backends::{
     TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_START, TOOL_STATE,
     TOOL_STATUS,
 };
-pub use bridge::{
-    ActiveBashCallState, BackgroundTransferOutcome, BashRegistry, FileReadInitialization,
-    ForegroundBashGuard, ToolBridge, TransferError, TransferRequest,
-};
+pub use bridge::{BashRegistry, FileReadInitialization, ToolBridge};
 #[cfg(any(test, feature = "test-support"))]
 pub use changes::inject_write_fault;
 pub use changes::{

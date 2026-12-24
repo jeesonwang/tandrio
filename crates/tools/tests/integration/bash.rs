@@ -1968,49 +1968,6 @@ async fn default_background_limit_expires_and_releases_capacity() {
 }
 
 #[tokio::test]
-async fn foreground_transfer_uses_background_runtime_from_spawn() {
-    let dir = tempfile::tempdir().unwrap();
-    let tool = Arc::new(fg_tool().with_background_max_runtime(Duration::from_millis(250)));
-    let runner = tool.clone();
-    let context = ctx(dir.path());
-    let running = tokio::spawn(async move {
-        runner
-            .run(
-                &context,
-                BashArgs {
-                    command: "sleep 30".into(),
-                    timeout: None,
-                    description: None,
-                    block_until_ms: None,
-                },
-            )
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while tool.registry.active_calls().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let id = tool.registry.transfer().await.unwrap();
-    assert!(running.await.unwrap().ok);
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            if let Some(record) = tool.tasks.record_snapshot(&id) {
-                if record.termination.is_some() {
-                    assert_eq!(record.termination, Some(tools::TerminationReason::TimedOut));
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("transferred task did not time out");
-}
-
-#[tokio::test]
 async fn expired_background_tasks_free_all_32_slots() {
     let dir = tempfile::tempdir().unwrap();
     let tool = fg_tool().with_background_max_runtime(Duration::from_secs(3));
@@ -3014,84 +2971,6 @@ async fn task_log_store_continuous_utf8_pagination_and_rejects_removed_tool_para
 }
 
 #[tokio::test]
-async fn transfer_all_partial_success_on_capacity_full_keeps_overflow_in_foreground() {
-    let dir = tempfile::tempdir().unwrap();
-    let tool = Arc::new(fg_tool().with_background_max_runtime(Duration::from_secs(5)));
-
-    // Occupy 30 of 32 active background slots, leaving 2 slots free.
-    let mut prefill = Vec::new();
-    for _ in 0..30 {
-        prefill.push(tool.tasks.reserve_capacity().expect("slot available"));
-    }
-
-    let mut handles = Vec::new();
-    for i in 0..3 {
-        let runner = Arc::clone(&tool);
-        let context = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
-            .with_call_id(format!("fg-call-{i}"))
-            .with_read_only_bash(true);
-        handles.push(tokio::spawn(async move {
-            runner
-                .run(
-                    &context,
-                    BashArgs {
-                        command: "sleep 30".into(),
-                        timeout: None,
-                        description: None,
-                        block_until_ms: None,
-                    },
-                )
-                .await
-        }));
-    }
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while tool.registry.active_calls().len() < 3 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("all 3 foreground bash processes must spawn");
-
-    let outcome = tool
-        .registry
-        .transfer_all()
-        .await
-        .expect("transfer_all must return partial outcome");
-    assert_eq!(outcome.task_ids.len(), 2, "{outcome:?}");
-    assert_eq!(outcome.remaining_foreground, 1, "{outcome:?}");
-    assert!(
-        outcome
-            .failure_reason
-            .as_deref()
-            .is_some_and(|msg| msg.contains("32")),
-        "{outcome:?}"
-    );
-    assert_eq!(tool.registry.active_calls().len(), 1);
-
-    // Free 1 background slot and verify the remaining foreground command can now move too.
-    drop(prefill.pop());
-    let second = tool
-        .registry
-        .transfer_all()
-        .await
-        .expect("remaining foreground command should move after slot freed");
-    assert_eq!(second.task_ids.len(), 1, "{second:?}");
-    assert_eq!(second.remaining_foreground, 0, "{second:?}");
-    assert!(tool.registry.active_calls().is_empty());
-
-    for handle in handles {
-        let res = handle.await.unwrap();
-        assert!(res.ok, "{}", res.prompt_text);
-    }
-
-    for id in outcome.task_ids.into_iter().chain(second.task_ids) {
-        let _ = tool.tasks.kill(&id).await;
-    }
-    drop(prefill);
-}
-
-#[tokio::test]
 async fn bash_strips_internal_tandrio_env_vars() {
     const CHILD: &str = "TANDRIO_STRIP_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -3338,70 +3217,58 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
 }
 
 #[tokio::test]
-async fn foreground_transfer_after_spill_preserves_full_background_log() {
+async fn delayed_background_preserves_full_output_log() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(
         tools::TaskLogStore::new_persistent(
-            dir.path().join("transfer_spill.jsonl"),
+            dir.path().join("delayed_background.jsonl"),
             tools::TaskLogConfig::default(),
         )
         .unwrap(),
     );
     let registry = Arc::new(BashRegistry::new());
     let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
-    let tool = Arc::new(BashTool {
-        registry: Arc::clone(&registry),
-        state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(
-            dir.path().to_path_buf(),
-        ))),
-        tasks: Arc::clone(&tasks),
-        backend: Arc::new(NativeCommandBackend::new()),
-        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
-        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
-        can_background_bash: true,
-        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
-    });
-
-    let tool_run = Arc::clone(&tool);
     let cwd = dir.path().to_path_buf();
-    let handle = tokio::spawn(async move {
-        tool_run
-            .run(
-                &ctx(&cwd),
-                BashArgs {
-                    command: "python3 -c 'import sys,time; sys.stdout.write(\"PRE_\" + \"a\"*24000 + \"\\n\"); sys.stdout.flush(); time.sleep(0.3); sys.stdout.write(\"POST_DONE\\n\"); sys.stdout.flush()'".into(),
-                    timeout: Some(5000),
-                    description: None,
-                    block_until_ms: None,
-                },
-            )
-            .await
-    });
+    let state = Arc::new(std::sync::Mutex::new(tools::ShellState::new(cwd.clone())));
+    let tool = BashTool::new(
+        Arc::clone(&registry),
+        Arc::clone(&state),
+        Arc::clone(&tasks),
+    );
+    let result = tool
+        .run(
+            &ctx(&cwd),
+            BashArgs {
+                command: "printf 'PRE_%024000d\\n' 1; while [ ! -f release ]; do sleep 0.02; done; cd /; echo POST_DONE".into(),
+                timeout: Some(5000),
+                description: None,
+                block_until_ms: Some(100),
+            },
+        )
+        .await;
+    assert!(result.ok, "{}", result.prompt_text);
+    assert!(result.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
+    let id = task_id(&result.prompt_text);
+    assert!(registry.active_calls().is_empty());
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if !registry.active_calls().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let id = registry.transfer().await.unwrap();
-    let transferred = handle.await.unwrap();
-    assert!(transferred.ok, "{}", transferred.prompt_text);
-    assert!(transferred.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
-    assert!(transferred.prompt_text.contains(&format!("task_id: {id}")));
-
+    // A foreground interrupt must leave the background process and its output intact.
+    registry.kill();
+    std::fs::write(cwd.join("release"), "").unwrap();
     let waited = tasks.wait_all(std::slice::from_ref(&id), 5000).await;
-    assert_eq!(waited.len(), 1);
+    assert_eq!(
+        waited[0].1.as_ref().unwrap().status,
+        tools::TaskStatus::Exited(0)
+    );
+    assert_eq!(state.lock().unwrap().cwd, cwd);
     store.flush().await.unwrap();
     let bg_path = store.log_path_for(&id).unwrap();
     let full = std::fs::read_to_string(&bg_path).unwrap();
-    assert!(full.contains("PRE_"), "missing pre-transfer spill");
-    assert!(full.contains("POST_DONE"), "missing post-transfer output");
+    let expected = format!("PRE_{:024000}\nPOST_DONE\n", 1);
+    assert_eq!(full.len(), expected.len());
+    assert!(
+        full == expected,
+        "log must contain the full output in order"
+    );
     store.quiesce_for_delete().await;
 }
 

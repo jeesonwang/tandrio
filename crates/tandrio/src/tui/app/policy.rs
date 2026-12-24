@@ -227,42 +227,4 @@ impl TuiView {
         self.sync_queue_card_slot();
         self.dirty = true;
     }
-
-    pub(crate) fn active_foreground_bash_count(&self) -> usize {
-        match self.subagent_view_stack.last() {
-            Some(view) if view.live => view.active_spawned_foreground_bashes.len(),
-            Some(_) => 0,
-            None => self.active_spawned_foreground_bashes.len(),
-        }
-    }
-
-    pub(crate) fn can_ctrl_b_background(&self) -> bool {
-        if self.modal_overlay_open() || self.permission.is_some() {
-            return false;
-        }
-        if self.focus != Focus::Input {
-            return false;
-        }
-        if self.slash_card_open() || self.mention_card_open() {
-            return false;
-        }
-        if self.editing_queue.is_some() {
-            return false;
-        }
-        if !self.input.is_empty() {
-            return false;
-        }
-        if let Some(view) = self.subagent_view_stack.last() {
-            if !view.live
-                || self
-                    .subagents
-                    .iter()
-                    .find(|row| view.matches_snapshot(row))
-                    .is_some_and(|row| !row.can_background_bash)
-            {
-                return false;
-            }
-        }
-        self.active_foreground_bash_count() > 0
-    }
 }

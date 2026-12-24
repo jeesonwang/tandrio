@@ -5697,21 +5697,7 @@ mod tests {
         );
         handle.set_rewind_test_hold(None);
 
-        // 5. BackgroundActiveBash respects live_root_policy tightening
-        handle.update_live_policy(tools::SessionPolicy {
-            policy: tools::PermissionPolicy::compile(&[]).unwrap(),
-            writable_roots: vec![],
-            enforce_workspace_boundary: true,
-            bash_enforcement: tools::BashEnforcement::RequireSandbox,
-            sandbox_available: false,
-        });
-        let bg_err = handle.background_active_bash().await.unwrap_err();
-        assert!(
-            matches!(&bg_err, tools::TransferError::Other(msg) if msg.contains("permission denied")),
-            "expected live policy denial on BackgroundActiveBash, got {bg_err:?}"
-        );
-
-        // 6. DrainAgentInbox { wake_if_idle: false } during drive_delete_hook -> strict Ok("") no-op
+        // 5. DrainAgentInbox { wake_if_idle: false } during drive_delete_hook -> strict Ok("") no-op
         let del_started = Arc::new(Notify::new());
         let del_release = Arc::new(Notify::new());
         {

@@ -297,21 +297,6 @@ impl AgentControl for AgentControlView {
         self.manager.kill_tree_task(owner_session_id, task_id).await
     }
 
-    async fn background_subagent_bash(
-        &self,
-        root_session_id: &str,
-        target_session_id: &str,
-    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
-        if !self.caller_path.is_root() {
-            return Err(tools::TransferError::Other(
-                "host subagent action requires root control".into(),
-            ));
-        }
-        self.manager
-            .background_agent_bash(root_session_id, target_session_id)
-            .await
-    }
-
     async fn association(
         &self,
         parent: &std::path::Path,

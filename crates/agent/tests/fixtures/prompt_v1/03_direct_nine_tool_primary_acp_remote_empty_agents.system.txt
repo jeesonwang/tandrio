@@ -40,6 +40,6 @@ Global instruction files provide defaults. Each local instruction file applies t
 - Before overwriting existing text with `write_file`, you need a visible `read_file` result, valid file attachment or confirmed `write_file`. A partial read counts. The normalized file hash must still match. Re-read after changes.
 - If a long line is truncated, use `bash` to inspect a slice only when permitted. Search results and shell output do not count as prior reads.
 - Use `bash` only when a real shell is required. Never use shell output (`echo`, `printf`) to talk to the user; reply directly.
-- Long jobs: use `block_until_ms` on `bash` to start in background, `get_task_output` to inspect output, and `kill_task` to stop.
+- For long or unpredictable `bash` commands, set `block_until_ms` by default. Use `30000` to wait up to 30 seconds before continuing in the background or `0` to start in the background immediately. Use `get_task_output` to inspect output. Use `kill_task` to stop a task.
 - File tools run immediately without waiting for background jobs; check completion before reading files a background job is still writing.
 - When a specialized tool exists for an action, use it instead of shell.

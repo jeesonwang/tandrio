@@ -356,8 +356,6 @@ impl TurnStatus {
             | SessionEvent::InteractionClosed { .. }
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
-            | SessionEvent::ForegroundBashSpawned { .. }
-            | SessionEvent::ForegroundBashCleared { .. }
             | SessionEvent::EffectivePermissionModeChanged { .. } => {}
             SessionEvent::BackgroundWakeStarted { .. } => {
                 self.begin_turn(now);

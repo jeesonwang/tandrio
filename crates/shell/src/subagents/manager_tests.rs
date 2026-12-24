@@ -6105,13 +6105,6 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
         })
         .unwrap();
 
-    let marker_dir = tempfile::tempdir().unwrap();
-    let bash_marker = marker_dir.path().join("bash-running.flag");
-    let marker_cmd = format!(
-        "touch '{}' && sleep 0.35 && echo fg-after-xfer",
-        bash_marker.display()
-    );
-
     let child_fg_calls = vec![
         calls_response(vec![
             // 1. Denied load_skill -> preflight rejects before LoadSkillTool prepared handler.
@@ -6137,12 +6130,6 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
                 "call-bg-50",
                 "bash",
                 serde_json::json!({"command": "sleep 0.1", "block_until_ms": 50}),
-            ),
-            // 5. Long foreground bash so test issues live BackgroundActiveBash transfer while running!
-            make_tool_call(
-                "call-live-xfer",
-                "bash",
-                serde_json::json!({"command": marker_cmd}),
             ),
         ]),
         // Spawn grandchild with `default` role (which normally has all tools + background bash) -> inherits restriction!
@@ -6234,27 +6221,6 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
         "unrestricted root must see <skill_catalog>"
     );
 
-    // Wait until live bash inside /root/worker creates the marker, then test live BackgroundActiveBash transfer rejection!
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !bash_marker.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for child foreground bash to start"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    f.sync_child_paths().await;
-    let worker_ref = f.child_ref("/root/worker");
-    let (xfer_tx, xfer_rx) = tokio::sync::oneshot::channel();
-    worker_ref.send(SessionCommand::BackgroundActiveBash {
-        respond_to: xfer_tx,
-    });
-    let xfer_res = xfer_rx.await.unwrap();
-    assert!(
-        xfer_res.is_err(),
-        "live background transfer request on foreground-only child must fail: {xfer_res:?}"
-    );
-
     wait_for_status(
         &f.manager,
         &f.root_handle.session_id(),
@@ -6270,6 +6236,7 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     )
     .await;
     f.sync_child_paths().await;
+    let worker_ref = f.child_ref("/root/worker");
     let snaps = f.manager.snapshots().await.unwrap();
     let worker_snap = snaps
         .iter()
@@ -6347,14 +6314,11 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     let has_fg_ok = worker_snap_req
         .iter()
         .any(|item| format!("{item:?}").contains("fg-ok"));
-    let has_xfer_fg_ok = worker_snap_req
-        .iter()
-        .any(|item| format!("{item:?}").contains("fg-after-xfer"));
     let has_skill_body = worker_snap_req
         .iter()
         .any(|item| format!("{item:?}").contains("SECRET_SKILL_BODY"));
     assert!(
-        has_fg_ok && has_xfer_fg_ok,
+        has_fg_ok,
         "foreground bash output missing in worker transcript"
     );
     assert!(
@@ -10346,22 +10310,6 @@ fn mirrored_child_event_forwards_stream_started() {
     assert!(
         super::mirrored_child_event(&crate::SessionEvent::StreamStarted),
         "StreamStarted must be mirrored to parent event stream for child PauseTurn UI status"
-    );
-}
-
-#[test]
-fn mirrored_child_event_forwards_foreground_bash_events() {
-    assert!(
-        super::mirrored_child_event(&crate::SessionEvent::ForegroundBashSpawned {
-            call_id: "c1".into(),
-        }),
-        "ForegroundBashSpawned must be mirrored so subagent Ctrl+B tracks active foreground bashes"
-    );
-    assert!(
-        super::mirrored_child_event(&crate::SessionEvent::ForegroundBashCleared {
-            call_id: "c1".into(),
-        }),
-        "ForegroundBashCleared must be mirrored so subagent Ctrl+B clears finished bashes"
     );
 }
 
@@ -19742,185 +19690,6 @@ async fn review_regression_list_agents_preserves_last_message_boundaries_and_sil
         [Some("final only"), Some("last text before silent sample")]
     );
     h.root_handle.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn background_agent_bash_transfers_only_target_subagent_foreground_bashes() {
-    let mut catalog = RoleCatalog::builtin();
-    for role_name in ["worker_role", "other_role"] {
-        catalog
-            .register(agent::AgentRole {
-                name: role_name.to_string(),
-                description: "Foreground bash test role".to_string(),
-                instructions: "Run assigned shell commands.".to_string(),
-                allowed_tools: None,
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: false,
-                can_background_bash: true,
-                ..Default::default()
-            })
-            .unwrap();
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let probe_file = dir.path().join("watch.txt");
-    std::fs::write(&probe_file, "ready\n").unwrap();
-    let tail_cmd = format!("tail -f '{}'", probe_file.display());
-
-    let worker_calls = vec![
-        calls_response(vec![
-            make_tool_call("w-bash-1", "bash", serde_json::json!({"command": tail_cmd})),
-            make_tool_call("w-bash-2", "bash", serde_json::json!({"command": tail_cmd})),
-        ]),
-        completed_text_response("worker-done"),
-    ];
-    let other_calls = vec![
-        calls_response(vec![make_tool_call(
-            "o-bash-1",
-            "bash",
-            serde_json::json!({"command": tail_cmd}),
-        )]),
-        completed_text_response("other-done"),
-    ];
-
-    let f = HostTreeFixture::new(
-        vec![
-            calls_response(vec![
-                make_tool_call(
-                    "root-spawn-worker",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "worker",
-                        "message": "run two readonly bashes",
-                        "agent_type": "worker_role",
-                        "fork_turns": "none"
-                    }),
-                ),
-                make_tool_call(
-                    "root-spawn-other",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "other",
-                        "message": "run one readonly bash",
-                        "agent_type": "other_role",
-                        "fork_turns": "none"
-                    }),
-                ),
-            ]),
-            completed_text_response("root-done"),
-        ],
-        vec![
-            ("worker_role", vec![worker_calls]),
-            ("other_role", vec![other_calls]),
-        ],
-        |w, _| {
-            w.with_role_catalog(catalog)
-                .with_tool_scope(tools::ToolScope::All)
-                .with_can_background_bash(true)
-        },
-    )
-    .await;
-    let mut rx = f.root_handle.subscribe().unwrap();
-    let root_cmd = f.root_handle.command_sender();
-    let (spawn_tx, mut spawn_rx) = tokio::sync::watch::channel((0usize, 0usize));
-    let drain_task = tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            let mut cur = &ev;
-            while let crate::SessionEvent::SubagentTranscript {
-                correlation, event, ..
-            } = cur
-            {
-                match event.as_ref() {
-                    crate::SessionEvent::ForegroundBashSpawned { .. } => {
-                        if correlation.agent_path == "/root/worker" {
-                            spawn_tx.send_modify(|(w, _)| *w += 1);
-                        } else if correlation.agent_path == "/root/other" {
-                            spawn_tx.send_modify(|(_, o)| *o += 1);
-                        }
-                    }
-                    crate::SessionEvent::SubagentTranscript { .. } => {
-                        cur = event.as_ref();
-                        continue;
-                    }
-                    _ => {}
-                }
-                break;
-            }
-            match &ev {
-                crate::SessionEvent::OutputBarrier { receipt } => receipt.confirm(),
-                crate::SessionEvent::SubagentTranscript {
-                    written: Some(receipt),
-                    ..
-                } => receipt.confirm(crate::SubagentWriteStatus::Written),
-                _ => {}
-            }
-            if let Some(tok) = rx.last_write_token() {
-                rx.finish_write_token(tok);
-            } else {
-                rx.finish_write();
-            }
-            if let crate::SessionEvent::TurnEnded { prompt_id, .. }
-            | crate::SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } = &ev
-            {
-                let _ = root_cmd.send(SessionCommand::ReleaseTurn {
-                    prompt_id: prompt_id.clone(),
-                });
-            }
-        }
-    });
-
-    let submit_root = Arc::clone(&f.root_handle);
-    let prompt_task =
-        tokio::spawn(async move { prompt_outcome(&submit_root, "p-bg-child", "spawn both").await });
-
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        spawn_rx.wait_for(|&(w, o)| w >= 2 && o >= 1),
-    )
-    .await
-    .expect("timed out waiting for child foreground bashes")
-    .expect("spawn watcher closed");
-
-    f.sync_child_paths().await;
-    let worker_sid = f
-        .manager
-        .resolve_target(&f.root_handle.session_id(), "/root/worker")
-        .unwrap();
-    let other_sid = f
-        .manager
-        .resolve_target(&f.root_handle.session_id(), "/root/other")
-        .unwrap();
-
-    // Transfer all foreground bashes of /root/worker via root handle.
-    let outcome = f
-        .root_handle
-        .background_subagent_bash(&f.root_handle.session_id(), &worker_sid)
-        .await
-        .expect("background_subagent_bash must succeed for worker");
-    assert_eq!(outcome.task_ids.len(), 2, "{outcome:?}");
-    assert_eq!(outcome.remaining_foreground, 0, "{outcome:?}");
-
-    // /root/other must still have its foreground bash running until transferred separately.
-    let other_outcome = f
-        .root_handle
-        .background_subagent_bash(&f.root_handle.session_id(), &other_sid)
-        .await
-        .expect("other subagent bash must still be foreground until transferred");
-    assert_eq!(other_outcome.task_ids.len(), 1, "{other_outcome:?}");
-    assert_eq!(other_outcome.remaining_foreground, 0, "{other_outcome:?}");
-
-    for id in outcome.task_ids.iter().chain(other_outcome.task_ids.iter()) {
-        let owner = if outcome.task_ids.contains(id) {
-            worker_sid.as_str()
-        } else {
-            other_sid.as_str()
-        };
-        let _ = f.root_handle.kill_tree_task(Some(owner), id).await;
-    }
-    let _ = prompt_task.await;
-    f.root_handle.shutdown().await.unwrap();
-    drain_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

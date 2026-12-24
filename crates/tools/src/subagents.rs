@@ -728,14 +728,6 @@ pub trait AgentControl: Send + Sync {
         task_id: &str,
     ) -> Result<KillOutcome, SubagentError>;
 
-    async fn background_subagent_bash(
-        &self,
-        _root_session_id: &str,
-        _target_session_id: &str,
-    ) -> Result<crate::bridge::BackgroundTransferOutcome, crate::bridge::TransferError> {
-        Err(crate::bridge::TransferError::Other("unsupported".into()))
-    }
-
     async fn association(
         &self,
         _parent: &std::path::Path,

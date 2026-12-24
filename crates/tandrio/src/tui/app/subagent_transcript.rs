@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use super::*;
 use crate::tui::transcript::MirroredEntry;
@@ -348,7 +348,6 @@ pub(crate) struct SubagentTranscriptView {
     pub(super) selection: Option<InteractionTarget>,
     pub(super) activity_units: Vec<ActivityUnit>,
     pub(super) activity_state: ActivityState,
-    pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
 }
 
 impl SubagentTranscriptView {
@@ -647,7 +646,6 @@ impl TuiView {
         for view in &mut self.subagent_view_stack {
             if view.matches_correlation(correlation) && view.live {
                 mirror.apply(&mut view.transcript, index);
-                apply_foreground_bash_event(&mut view.active_spawned_foreground_bashes, event);
                 painted = true;
             }
         }
@@ -1362,7 +1360,6 @@ impl TuiView {
             if view.matches_key_or_path(key, agent_path) {
                 freezing |= view.live;
                 view.live = false;
-                view.active_spawned_foreground_bashes.clear();
             }
         }
         if let Some(mirror) = self.subagent_mirrors.get_mut(key) {
@@ -1434,15 +1431,7 @@ impl TuiView {
             mirror.replay(&mut transcript);
         }
         transcript.sync_subagent_rows(&self.subagents);
-        let active_bashes = collect_active_foreground_bashes(&mirror.events);
-        self.install_subagent_view(
-            session_id,
-            agent_path,
-            transcript,
-            true,
-            false,
-            active_bashes,
-        );
+        self.install_subagent_view(session_id, agent_path, transcript, true, false);
     }
 
     fn open_replayed_subagent_entry(
@@ -1476,14 +1465,7 @@ impl TuiView {
                 mirror.failed_turns.insert(turn_id.clone());
             }
         }
-        self.install_subagent_view(
-            session_id,
-            agent_path,
-            transcript,
-            false,
-            false,
-            BTreeSet::new(),
-        );
+        self.install_subagent_view(session_id, agent_path, transcript, false, false);
     }
 
     fn open_missing_subagent_entry(&mut self, session_id: String, agent_path: String) {
@@ -1492,14 +1474,7 @@ impl TuiView {
         }
         self.subagent_mirrors.remove(&agent_path);
         let transcript = self.fresh_child_transcript(&agent_path);
-        self.install_subagent_view(
-            session_id,
-            agent_path,
-            transcript,
-            false,
-            true,
-            BTreeSet::new(),
-        );
+        self.install_subagent_view(session_id, agent_path, transcript, false, true);
     }
 
     fn active_draft_key(&self) -> String {
@@ -1749,8 +1724,6 @@ impl TuiView {
             }
             view.live = true;
             view.missing = false;
-            view.active_spawned_foreground_bashes =
-                collect_active_foreground_bashes(&mirror.events);
             upgraded_targets.push((view.session_id.clone(), view.agent_path.clone()));
             upgraded = true;
         }
@@ -1830,7 +1803,6 @@ impl TuiView {
         transcript: TranscriptModel,
         live: bool,
         missing: bool,
-        active_spawned_foreground_bashes: BTreeSet<String>,
     ) {
         self.save_active_session_draft();
         // Keep only strict tree ancestors of `agent_path` on the stack so
@@ -1868,7 +1840,6 @@ impl TuiView {
             selection: None,
             activity_units: Vec::new(),
             activity_state: ActivityState::default(),
-            active_spawned_foreground_bashes,
         });
         self.sync_subagent_scope();
         self.restore_active_session_draft();
@@ -3506,29 +3477,6 @@ fn check_turn_slice_persisted_with_end(
     } else {
         (TurnPersistMatch::Unpersisted, None)
     }
-}
-
-fn apply_foreground_bash_event(active: &mut BTreeSet<String>, event: &SessionEvent) {
-    match event {
-        SessionEvent::ForegroundBashSpawned { call_id } => {
-            active.insert(call_id.clone());
-        }
-        SessionEvent::ForegroundBashCleared { call_id } => {
-            active.remove(call_id);
-        }
-        SessionEvent::TurnEnded { .. } => {
-            active.clear();
-        }
-        _ => {}
-    }
-}
-
-fn collect_active_foreground_bashes(events: &[SessionEvent]) -> BTreeSet<String> {
-    let mut active = BTreeSet::new();
-    for event in events {
-        apply_foreground_bash_event(&mut active, event);
-    }
-    active
 }
 
 fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent, time: ChildEventTime) {

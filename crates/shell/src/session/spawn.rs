@@ -128,8 +128,7 @@ pub(crate) fn prepare_session(
             .with_authorized_workspace(workspace);
     }
     let (task_sink, task_event_rx) = tools::TaskEventSink::channel();
-    turn_ctx.bridge.tasks.set_event_sink(task_sink.clone());
-    turn_ctx.bridge.bash.set_event_sink(task_sink);
+    turn_ctx.bridge.tasks.set_event_sink(task_sink);
     PreparedSession {
         profile,
         turn_ctx,

@@ -157,8 +157,6 @@ pub struct TaskCompleteEvent {
 pub enum TaskLifecycleEvent {
     Started(TaskStartEvent),
     Completed(TaskCompleteEvent),
-    ForegroundSpawned { call_id: String },
-    ForegroundCleared { call_id: String },
 }
 
 #[derive(Clone)]
@@ -185,18 +183,6 @@ impl TaskEventSink {
 
     pub fn emit_completed(&self, event: TaskCompleteEvent) {
         let _ = self.sender.send(TaskLifecycleEvent::Completed(event));
-    }
-
-    pub fn emit_foreground_spawned(&self, call_id: String) {
-        let _ = self
-            .sender
-            .send(TaskLifecycleEvent::ForegroundSpawned { call_id });
-    }
-
-    pub fn emit_foreground_cleared(&self, call_id: String) {
-        let _ = self
-            .sender
-            .send(TaskLifecycleEvent::ForegroundCleared { call_id });
     }
 }
 
@@ -2326,8 +2312,6 @@ mod tests {
                             break;
                         }
                     }
-                    TaskLifecycleEvent::ForegroundSpawned { .. }
-                    | TaskLifecycleEvent::ForegroundCleared { .. } => {}
                 }
             }
             completed_count

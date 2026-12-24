@@ -1313,9 +1313,6 @@ fn spawn_idle_handle_with_command_results(
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(kill_result.clone());
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -1496,9 +1493,6 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -3075,9 +3069,6 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -3254,9 +3245,6 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -3462,9 +3450,6 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -6080,9 +6065,6 @@ fn spawn_latched_compact_handle(
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -6471,9 +6453,6 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -7327,9 +7306,6 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -7500,9 +7476,6 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -7681,9 +7654,6 @@ fn spawn_gated_delete_handle(
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -7858,9 +7828,6 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -8027,9 +7994,6 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -8524,9 +8488,6 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -8788,9 +8749,6 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -9264,9 +9222,6 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -12275,13 +12230,69 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
 }
 
 #[tokio::test]
-async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill() {
+async fn cursor_left_leaves_a_live_foreground_command_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let call = tool_call(
+        "foreground",
+        "bash",
+        r#"{"command":"echo ready; while [ ! -f release ]; do sleep 0.02; done; touch finished"}"#,
+    );
+    let handle = spawn_image_session(
+        dir.path(),
+        vec![completed_with_calls("", vec![call]), completed_text("done")],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let mut view = TuiView::headless_for_test(100, 24);
+    view.begin_turn();
+    let _turn = handle.submit_prompt("run the command".into()).unwrap();
+    timeout(Duration::from_secs(10), async {
+        let mut pressed = false;
+        while let Some(event) = events.recv().await {
+            view.apply_event(&event);
+            match event {
+                SessionEvent::ToolOutputDelta { text, .. }
+                | SessionEvent::ToolOutputBytes { text, .. }
+                    if !pressed && text.contains("ready") =>
+                {
+                    for draft in ["", "hello"] {
+                        view.input.set_text(draft);
+                        let key = crate::tui::test_support::key_mod(
+                            KeyCode::Char('b'),
+                            KeyModifiers::CONTROL,
+                        );
+                        assert_eq!(view.handle_crossterm(key), None);
+                        assert_eq!(view.input.cursor(), draft.len().saturating_sub(1));
+                        assert!(view.toast.is_none());
+                    }
+                    assert!(handle.list_tasks().await.unwrap().is_empty());
+                    pressed = true;
+                    std::fs::write(dir.path().join("release"), "").unwrap();
+                }
+                SessionEvent::TaskStarted { .. } => panic!("unexpected background task"),
+                SessionEvent::TurnEnded { outcome, .. } => {
+                    assert!(pressed);
+                    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+                    assert!(dir.path().join("finished").exists());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("session closed before the command finished");
+    })
+    .await
+    .expect("foreground command did not finish");
+}
+
+#[tokio::test]
+async fn tasks_overlay_inspects_and_kills_background_task() {
     let mut rt = test_runtime();
     let mut view = TuiView::headless_for_test(100, 24);
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let (_event_tx, event_rx) = session_event_channel();
-    let active_session_id = "session-ctrl-b";
+    let active_session_id = "session-tasks";
     let handle = SessionHandle::from_parts(
         cmd_tx,
         event_rx,
@@ -12294,25 +12305,15 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
 
     let killed = Arc::new(Mutex::new(Vec::new()));
     let killed_clone = killed.clone();
-    let transfer_called = Arc::new(AtomicBool::new(false));
-    let transfer_clone = transfer_called.clone();
 
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    transfer_clone.store(true, Ordering::SeqCst);
-                    let _ = respond_to.send(Ok(tools::BackgroundTransferOutcome {
-                        task_ids: vec!["task-ctrl-b-1".into()],
-                        remaining_foreground: 0,
-                        failure_reason: None,
-                    }));
-                }
                 SessionCommand::ListTasks { respond_to } => {
                     let _ = respond_to.send(Ok(vec![tools::TaskRecordSnapshot {
-                        id: "task-ctrl-b-1".into(),
+                        id: "task-ui-1".into(),
                         tool_call_id: Some("call-bg-1".into()),
-                        owner_session_id: Some("session-ctrl-b".into()),
+                        owner_session_id: Some("session-tasks".into()),
                         owner_agent_path: None,
                         command: "sleep 600".into(),
                         description: Some("Slow task".into()),
@@ -12361,201 +12362,33 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
         }
     });
 
-    // 1. Simulate foreground bash spawning
-    let spawn_ev = SessionEvent::ForegroundBashSpawned {
-        call_id: "call-bg-1".into(),
-    };
-    view.apply_event(&spawn_ev);
-
-    // 2. Drive real TuiView keystroke Ctrl+B
-    let ev = view.handle_crossterm(crate::tui::test_support::key_mod(
-        KeyCode::Char('b'),
-        KeyModifiers::CONTROL,
-    ));
-    assert_eq!(ev, Some(InputEvent::BackgroundActiveBash));
-
-    // 3. Dispatch BackgroundActiveBash in SessionUI
-    let res = rt.dispatch_input(ev.unwrap(), &mut view).await;
-    assert_eq!(res, None);
-    assert!(
-        transfer_called.load(Ordering::SeqCst),
-        "SessionHandle::background_active_bash must be called"
-    );
-
-    // Simulate ForegroundBashCleared after transfer
-    let clear_ev = SessionEvent::ForegroundBashCleared {
-        call_id: "call-bg-1".into(),
-    };
-    view.apply_event(&clear_ev);
-    assert!(
-        !view.can_ctrl_b_background(),
-        "can_ctrl_b_background is false once cleared"
-    );
-
-    // 4. Inspect via /tasks overlay
+    // Inspect via /tasks overlay
     let _ = rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
     assert!(view.overlay_open(OverlayKind::Tasks));
 
-    // 5. Select log page
+    // Select log page
     let _ = rt
         .dispatch_input(
             InputEvent::TasksSelectPage {
                 owner_session_id: None,
-                task_id: "task-ctrl-b-1".into(),
+                task_id: "task-ui-1".into(),
                 offset: 0,
             },
             &mut view,
         )
         .await;
 
-    // 6. Kill task from overlay
+    // Kill task from overlay
     let _ = rt
         .dispatch_input(
             InputEvent::TasksKill {
                 owner_session_id: None,
-                task_id: "task-ctrl-b-1".into(),
+                task_id: "task-ui-1".into(),
             },
             &mut view,
         )
         .await;
-    assert!(killed
-        .lock()
-        .unwrap()
-        .contains(&"task-ctrl-b-1".to_string()));
-}
-
-#[tokio::test]
-async fn ctrl_b_toasts_multi_command_background_and_partial_capacity_outcomes() {
-    let mut rt = test_runtime();
-    let mut view = RecordingView::new();
-    view.hosted = true;
-    let (tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let (_events, events_rx) = session_event_channel();
-    rt.handle = SessionHandle::from_parts(
-        tx,
-        events_rx,
-        "session-ctrl-b-multi".into(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/ctrl-b-multi.jsonl"),
-        Arc::new(AtomicPermission::allow_all()),
-    );
-
-    let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
-        Ok(tools::BackgroundTransferOutcome {
-            task_ids: vec!["t1".into(), "t2".into(), "t3".into()],
-            remaining_foreground: 0,
-            failure_reason: None,
-        }),
-        Ok(tools::BackgroundTransferOutcome {
-            task_ids: vec!["t4".into(), "t5".into()],
-            remaining_foreground: 1,
-            failure_reason: Some(
-                "capacity full: Maximum active background tasks (32) reached".into(),
-            ),
-        }),
-        Ok(tools::BackgroundTransferOutcome {
-            task_ids: vec![],
-            remaining_foreground: 0,
-            failure_reason: None,
-        }),
-    ])));
-    let responses_clone = Arc::clone(&responses);
-    tokio::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
-            if let SessionCommand::BackgroundActiveBash { respond_to } = cmd {
-                let next = responses_clone.lock().unwrap().pop_front().unwrap();
-                let _ = respond_to.send(next);
-            }
-        }
-    });
-
-    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
-        .await;
-    assert_eq!(
-        view.toasts.lock().unwrap().as_slice(),
-        ["3 commands moved to background"]
-    );
-    assert_eq!(
-        view.toast_kinds.lock().unwrap().as_slice(),
-        [ToastKind::Info]
-    );
-
-    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
-        .await;
-    let toasts = view.toasts.lock().unwrap().clone();
-    assert_eq!(toasts.len(), 2);
-    assert!(
-        toasts[1].starts_with("2 commands moved to background; 1 stayed in foreground"),
-        "{toasts:?}"
-    );
-    assert_eq!(view.toast_kinds.lock().unwrap()[1], ToastKind::Danger);
-
-    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
-        .await;
-    let toasts = view.toasts.lock().unwrap().clone();
-    assert_eq!(toasts.len(), 3);
-    assert_eq!(
-        toasts[2],
-        "failed to background bash: no active spawned bash process to background"
-    );
-    assert_eq!(view.toast_kinds.lock().unwrap()[2], ToastKind::Danger);
-}
-
-#[tokio::test]
-async fn ctrl_b_in_subagent_view_routes_to_subagent_and_reports_toast() {
-    let snap = test_subagent_snapshot(
-        "root-bg-sub",
-        "sid-worker",
-        "/root/worker",
-        tools::AgentStatus::Running,
-        Some("turn-w1"),
-    );
-    let control = Arc::new(MockSubagentControl::new(vec![snap]));
-    control
-        .bg_bash_results
-        .lock()
-        .unwrap()
-        .push_back(Ok(tools::BackgroundTransferOutcome {
-            task_ids: vec!["sub-t1".into(), "sub-t2".into(), "sub-t3".into()],
-            remaining_foreground: 0,
-            failure_reason: None,
-        }));
-    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-    let (_event_tx, event_rx) = session_event_channel();
-    let handle = SessionHandle::from_parts(
-        cmd_tx,
-        event_rx,
-        "root-bg-sub".into(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/root-bg-sub.jsonl"),
-        Arc::new(AtomicPermission::allow_all()),
-    )
-    .with_test_agent_control(Arc::clone(&control) as Arc<dyn tools::AgentControl>);
-
-    let mut rt = runtime_with_handle(handle);
-    let mut view = RecordingView::new();
-    view.hosted = true;
-    rt.dispatch_input(
-        InputEvent::BackgroundSubagentBash {
-            root_session_id: "root-bg-sub".into(),
-            session_id: "sid-worker".into(),
-        },
-        &mut view,
-    )
-    .await;
-
-    assert_eq!(
-        control.bg_bash_calls.lock().unwrap().as_slice(),
-        [("root-bg-sub".to_string(), "sid-worker".to_string())]
-    );
-    assert_eq!(
-        view.toasts.lock().unwrap().as_slice(),
-        ["3 commands moved to background"]
-    );
-    assert_eq!(
-        view.toast_kinds.lock().unwrap().as_slice(),
-        [ToastKind::Info]
-    );
+    assert!(killed.lock().unwrap().contains(&"task-ui-1".to_string()));
 }
 
 #[tokio::test]
@@ -17957,10 +17790,6 @@ struct MockSubagentControl {
         >,
     >,
     cancel_entered: Notify,
-    bg_bash_calls: Mutex<Vec<(String, String)>>,
-    bg_bash_results: Mutex<
-        std::collections::VecDeque<Result<tools::BackgroundTransferOutcome, tools::TransferError>>,
-    >,
 }
 
 impl MockSubagentControl {
@@ -17974,8 +17803,6 @@ impl MockSubagentControl {
             cancel_args: Mutex::new(Vec::new()),
             cancel_rx: Mutex::new(std::collections::VecDeque::new()),
             cancel_entered: Notify::new(),
-            bg_bash_calls: Mutex::new(Vec::new()),
-            bg_bash_results: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -18124,27 +17951,6 @@ impl tools::AgentControl for MockSubagentControl {
         _: &str,
     ) -> Result<tools::KillOutcome, tools::SubagentError> {
         Err(tools::SubagentError::Runtime("unused".into()))
-    }
-    async fn background_subagent_bash(
-        &self,
-        root_session_id: &str,
-        target_session_id: &str,
-    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
-        self.bg_bash_calls
-            .lock()
-            .unwrap()
-            .push((root_session_id.to_string(), target_session_id.to_string()));
-        self.bg_bash_results
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| {
-                Ok(tools::BackgroundTransferOutcome {
-                    task_ids: vec!["sub-t1".into()],
-                    remaining_foreground: 0,
-                    failure_reason: None,
-                })
-            })
     }
 }
 
