@@ -13312,6 +13312,43 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
     h2.shutdown_history().await.unwrap();
 }
 
+// A child can be Completed before its terminal router publishes to the parent.
+// Consume each result before starting the next child: a single wait after both
+// spawns can return just c1, leaving c2 to hit the next test's before_claim gate.
+async fn consume_initial_child_result(h: &TreeHarness, name: &str, cancel: &CancellationToken) {
+    let activity = h.manager.shared.tree.lock().unwrap().nodes_by_session[&h.root_id]
+        .activity_log
+        .notify();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let published = activity.notified();
+            tokio::pin!(published);
+            published.as_mut().enable();
+            if h.manager.shared.tree.lock().unwrap().nodes_by_session[&h.root_id]
+                .activity_log
+                .has_unobserved()
+            {
+                break;
+            }
+            published.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no initial activity from {name}"));
+    let result = h
+        .manager
+        .wait_agent(&h.root_id, Some(20), cancel)
+        .await
+        .unwrap();
+    assert!(
+        !result.timed_out
+            && result
+                .message
+                .contains(&format!("[/root/{name} turn_result]")),
+        "missing initial result for {name}: {result:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     let h = TreeHarness::new(
@@ -13351,25 +13388,7 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
             AgentStatus::Completed,
         )
         .await;
-    }
-    loop {
-        let _ = h
-            .manager
-            .wait_agent(&h.root_id, Some(20), &cancel)
-            .await
-            .unwrap();
-        let has_unobserved = h
-            .manager
-            .shared
-            .tree
-            .lock()
-            .unwrap()
-            .nodes_by_session
-            .get(&h.root_id)
-            .is_some_and(|node| node.activity_log.has_unobserved());
-        if !has_unobserved {
-            break;
-        }
+        consume_initial_child_result(&h, name, &cancel).await;
     }
 
     // 1. Coalesces 2 direct-child TurnResults within window, leaving bodies separate,
@@ -13672,6 +13691,9 @@ async fn wait_agent_photo_finish_preserves_winner_class_boundary() {
     let cancel = CancellationToken::new();
 
     for (name, call_id) in [("c1", "sc-pf-1"), ("c2", "sc-pf-2")] {
+        // Force the previously intermittent ordering on the second child.
+        let delayed = (name == "c2").then(|| SpawnTestGate::new(SpawnPause::BeforeListMerge));
+        h.manager.set_terminal_route_gate(delayed.clone());
         h.manager
             .spawn_agent(
                 &h.root_id,
@@ -13694,12 +13716,21 @@ async fn wait_agent_photo_finish_preserves_winner_class_boundary() {
             AgentStatus::Completed,
         )
         .await;
+        if let Some(gate) = delayed {
+            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            h.manager.set_terminal_route_gate(None);
+            assert!(
+                !h.manager.shared.tree.lock().unwrap().nodes_by_session[&h.root_id]
+                    .activity_log
+                    .has_unobserved(),
+                "the first result must already be consumed"
+            );
+            gate.release.notify_waiters();
+        }
+        consume_initial_child_result(&h, name, &cancel).await;
     }
-    let _ = h
-        .manager
-        .wait_agent(&h.root_id, Some(20), &cancel)
-        .await
-        .unwrap();
 
     let c1_sid = h.manager.resolve_target(&h.root_id, "/root/c1").unwrap();
     let c2_sid = h.manager.resolve_target(&h.root_id, "/root/c2").unwrap();
@@ -13958,11 +13989,7 @@ async fn wait_agent_coalescing_covers_pending_init_commit_and_rollback() {
         .await
         .unwrap();
     wait_for_status(&h.manager, &h.root_id, "/root/c1", AgentStatus::Completed).await;
-    let _ = h
-        .manager
-        .wait_agent(&h.root_id, Some(20), &cancel)
-        .await
-        .unwrap();
+    consume_initial_child_result(&h, "c1", &cancel).await;
 
     // 1. Sibling in ReservedPlaceholder/PendingInit commits and completes inside 1.5s window -> coalesced.
     let c1_sid = h.manager.resolve_target(&h.root_id, "/root/c1").unwrap();
