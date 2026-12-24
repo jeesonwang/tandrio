@@ -635,6 +635,22 @@ impl TaskRegistry {
         let mut inner = self.inner.lock().expect("task registry");
         // A sidecar copy alone cannot establish observation after restart.
         for snap in store.record_snapshots() {
+            if let Some(proof) = inner.observations.get(&snap.id) {
+                // Only this registry's confirmed proof can settle a rebound
+                // store. A fresh registry must reconcile with session meta.
+                if !inner
+                    .log_store
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, &store))
+                {
+                    let waiters = inner
+                        .tasks
+                        .get(&snap.id)
+                        .map(|task| task.active_waiters.clone());
+                    store.settle_observation(&snap.id, Some(proof.clone()), waiters);
+                }
+                continue;
+            }
             if snap.origin_branch_active
                 && !inner.tasks.contains_key(&snap.id)
                 && inner.unobserved.insert(snap.id)
@@ -1478,7 +1494,12 @@ impl TaskRegistry {
             store.settle_observation(id, proof.clone(), waiters.clone());
         }
         if let Some(proof) = proof {
-            if waiters.is_some() {
+            if waiters.is_some()
+                || inner
+                    .log_store
+                    .as_ref()
+                    .is_some_and(|store| store.record_snapshot(id).is_some())
+            {
                 inner.observations.entry(id.to_owned()).or_insert(proof);
             }
         }
@@ -2088,14 +2109,24 @@ fn prune_completed_locked(inner: &mut RegistryInner) {
         })
         .collect::<Vec<_>>();
 
-    if eligible.len() <= MAX_COMPLETED_TASKS {
-        return;
+    if eligible.len() > MAX_COMPLETED_TASKS {
+        eligible.sort_unstable_by_key(|(_, seq)| *seq);
     }
-    eligible.sort_unstable_by_key(|(_, seq)| *seq);
     let remove_count = eligible.len().saturating_sub(MAX_COMPLETED_TASKS);
     for (id, _) in eligible.into_iter().take(remove_count) {
         inner.tasks.remove(&id);
-        inner.observations.remove(&id);
+    }
+    // The log index outlives the in-memory task. Keep confirmations for
+    // the union of both stores without retaining an unbounded session log.
+    if inner.observations.len() > MAX_COMPLETED_TASKS {
+        let indexed: std::collections::HashSet<_> = inner
+            .log_store
+            .as_ref()
+            .map(|store| store.snapshot_ids().into_iter().collect())
+            .unwrap_or_default();
+        inner
+            .observations
+            .retain(|id, _| inner.tasks.contains_key(id) || indexed.contains(id));
     }
 }
 
@@ -2162,6 +2193,61 @@ mod tests {
             assert!(restored.record_snapshot(&id).unwrap().needs_model_delivery);
         }
         restored.quiesce_for_delete().await;
+    }
+
+    #[test]
+    fn bg_contract_observation_fix_rebind_after_memory_prune() {
+        let store = Arc::new(TaskLogStore::in_memory(
+            crate::task_logs::TaskLogConfig::default(),
+        ));
+        let tasks = TaskRegistry::new().with_log_store(store.clone());
+        tasks.set_owner_session_id("s");
+        let mut ids = Vec::new();
+        for n in 0..=MAX_COMPLETED_TASKS {
+            let id = tasks.register_reserved(
+                tasks.reserve_capacity().unwrap(),
+                "exit 7".into(),
+                1,
+                Default::default(),
+                None,
+            );
+            tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+            tasks.mark_delivered(&id);
+            tasks.mark_observed(ObservationProof {
+                delivery: DeliveryProof {
+                    owner_session_id: Some("s".into()),
+                    branch: 0,
+                    task_id: id.clone(),
+                    prompt_index: None,
+                    kind: DeliveryProofKind::Notice {
+                        delivery_id: format!("d-{n}"),
+                        notice_seq: n as u64 + 1,
+                    },
+                },
+                anchor: SubmissionAnchor {
+                    session_id: "s".into(),
+                    branch_id: 0,
+                    turn_id: "turn".into(),
+                    request_id: format!("r-{n}"),
+                    submit_seq: n as u64 + 1,
+                },
+            });
+            ids.push(id);
+        }
+        let oldest = &ids[0];
+        assert!(!tasks.inner.lock().unwrap().tasks.contains_key(oldest));
+        let proof = store.record_snapshot(oldest).unwrap().observed.unwrap();
+        assert_eq!(tasks.undelivered_count(), 0);
+        tasks.set_log_store(store.clone());
+        assert_eq!(tasks.undelivered_count(), 0);
+        tasks.force_reclaim_undelivered_slot(oldest);
+        tasks.set_log_store(store.clone());
+        assert_eq!(tasks.undelivered_count(), 1);
+        tasks.mark_observed(proof);
+        tasks.set_log_store(store.clone());
+        assert_eq!(tasks.undelivered_count(), 0);
+        let fresh = TaskRegistry::new().with_log_store(store);
+        assert_eq!(fresh.undelivered_count(), ids.len());
     }
 
     #[tokio::test]

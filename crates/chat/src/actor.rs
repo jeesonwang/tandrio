@@ -4039,9 +4039,8 @@ async fn record_observation(
     let anchor = batch.anchor.clone();
     book.submissions.insert(id.clone(), batch);
     if let Some(path) = path {
-        let meta = meta
-            .with_book(history_epoch, &candidate)
-            .with_cache_lineage(meta_state.cache_lineage.clone());
+        let base = meta.with_cache_lineage(meta_state.cache_lineage.clone());
+        let meta = base.clone().with_book(history_epoch, &candidate);
         // A late blocking worker may finish staging but cannot publish over
         // another turn. The actor alone owns the commit and its sequence.
         let dest = path.clone();
@@ -4054,9 +4053,22 @@ async fn record_observation(
             result=prepare=>result.map_err(|e|ChatError::PersistenceFailed(e.to_string()))??,
         };
         if let Err(error) = staged.publish(&path) {
-            if !matches!(read_meta(&path),Ok(Some(saved)) if saved.observations==candidate.observations)
+            // Readback can identify a completed rename, but cannot confirm
+            // that the directory entry survived a crash.
+            if !matches!(read_meta(&path), Ok(Some(saved)) if saved.observations == candidate.observations)
             {
                 return Err(error.into());
+            }
+            if let Err(sync_error) = crate::persist::sync_parent_dir(&path) {
+                // Avoid exposing the unacknowledged batch on a normal reopen.
+                // The actor keeps the previous book even if rollback also fails.
+                if let Err(rollback_error) =
+                    write_meta_atomic(&path, &base.with_book(history_epoch, notices))
+                {
+                    meta_state.dirty = true;
+                    tracing::warn!(%rollback_error, "failed to restore previous observation metadata");
+                }
+                return Err(sync_error.into());
             }
         }
         meta_state.dirty = false;
@@ -4605,6 +4617,65 @@ mod tests {
 
     use crate::handle::ChatStateHandle;
     use crate::ChatError;
+
+    #[tokio::test]
+    async fn bg_contract_observation_fix_parent_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let meta = super::meta_path_for(&path);
+        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+        let batch = tools::ObservationBatch {
+            anchor: tools::SubmissionAnchor {
+                session_id: "s".into(),
+                branch_id: 0,
+                turn_id: "turn".into(),
+                request_id: "first".into(),
+                submit_seq: 0,
+            },
+            deliveries: vec![tools::DeliveryProof {
+                owner_session_id: Some("s".into()),
+                task_id: "b-42".into(),
+                branch: 0,
+                prompt_index: None,
+                kind: tools::DeliveryProofKind::Builtin {
+                    operation: tools::TaskOperation::GetTaskOutput,
+                    bridged: false,
+                    batch_id: "batch".into(),
+                    assistant_offset: 0,
+                    raw_index: 0,
+                    tool_call_id: "get".into(),
+                    result_id: "row".into(),
+                },
+            }],
+        };
+        // Fail both publication and its one allowed sync retry after rename.
+        for _ in 0..2 {
+            crate::persist::fault::fail_parent_sync_for(meta.clone());
+        }
+        let result = chat.record_observation(batch.clone()).await;
+        assert!(matches!(result, Err(ChatError::Io(_))), "{result:?}");
+        assert!(chat.lookup_observation(batch.clone()).await.is_err());
+        assert!(super::read_meta(&meta)
+            .unwrap()
+            .unwrap()
+            .observations
+            .is_none());
+        assert!(!crate::persist::fault::take_fail_parent_sync(&meta));
+        crate::persist::fault::fail_parent_sync_for(meta.clone());
+        let anchor = chat.record_observation(batch.clone()).await.unwrap();
+        assert_eq!(anchor.submit_seq, 1);
+        assert_eq!(chat.lookup_observation(batch).await.unwrap(), anchor);
+        assert_eq!(
+            super::read_meta(&meta)
+                .unwrap()
+                .unwrap()
+                .observations
+                .unwrap()
+                .high_water,
+            1
+        );
+        chat.shutdown_history().await.unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]
