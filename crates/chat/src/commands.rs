@@ -42,7 +42,28 @@ struct ObservedResultRowStorage {
     _claim: Option<protocol::ContentReservation>,
 }
 
+fn mapped(map: &[Option<usize>], row: usize) -> ChatResult<Option<usize>> {
+    map.get(row)
+        .copied()
+        .ok_or(crate::ChatError::PreconditionRejected)
+}
+
 impl ObservedResultRows {
+    pub fn remap(
+        &self,
+        map: &[Option<usize>],
+        budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Self> {
+        let mut rows = Vec::new();
+        for &row in self.as_slice() {
+            if let Some(new) = mapped(map, row)? {
+                rows.push(new);
+            }
+        }
+        rows.sort_unstable();
+        Self::collect(rows, budget)
+    }
+
     pub(crate) fn collect(
         rows: Vec<usize>,
         budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
@@ -86,6 +107,28 @@ struct LiveRequestRowStorage {
 }
 
 impl LiveRequestRows {
+    pub fn remap(
+        &self,
+        map: &[Option<usize>],
+        budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Self> {
+        let mut rows = Vec::new();
+        for (row, marker) in self.as_slice() {
+            let Some(new) = mapped(map, *row)? else {
+                continue;
+            };
+            let mut marker = marker.clone();
+            if let crate::LiveRequestRow::RepeatedRead { source_row, .. } = &mut marker {
+                *source_row = mapped(map, *source_row)?
+                    .filter(|source| *source < new)
+                    .ok_or(crate::ChatError::PreconditionRejected)?;
+            }
+            rows.push((new, marker));
+        }
+        rows.sort_by_key(|r| r.0);
+        Self::collect(rows.into_iter(), budget)
+    }
+
     pub(crate) fn collect(
         rows: impl Iterator<Item = (usize, crate::LiveRequestRow)> + Clone,
         budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
@@ -287,6 +330,13 @@ pub(crate) enum ChatCommand {
     },
     RestoreAfterRewindRollback {
         reply: oneshot::Sender<ChatResult<()>>,
+    },
+    RecordObservation {
+        batch: tools::ObservationBatch,
+        lookup_only: bool,
+        #[cfg(any(test, feature = "test-support"))]
+        gate: Option<oneshot::Receiver<bool>>,
+        reply: oneshot::Sender<ChatResult<tools::SubmissionAnchor>>,
     },
     LookupBackgroundTaskNotice {
         delivery_id: String,

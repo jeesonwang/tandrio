@@ -302,6 +302,36 @@ impl RequestBuilder {
             );
         }
     }
+    /// Replace a request-only projection, transferring the existing claim
+    /// and admitting the net growth before publishing the new layout.
+    pub fn replace_projected_items(
+        &mut self,
+        items: Vec<ConversationItem>,
+    ) -> Result<(), BudgetExceeded> {
+        let size = |rows: &Vec<ConversationItem>| {
+            rows.capacity()
+                .saturating_mul(size_of::<ConversationItem>())
+                .saturating_add(
+                    rows.iter()
+                        .map(|i| crate::item_heap_bytes(i, false))
+                        .sum::<usize>(),
+                )
+        };
+        let old = size(&self.items);
+        let new = size(&items);
+        let n = self.items.len();
+        let count = items.len();
+        self.admit(count.saturating_sub(n), new.saturating_sub(old))?;
+        self.allocation.request.items = items;
+        if let Some(claim) = &mut self.allocation.claim {
+            drop(
+                claim
+                    .split(n.saturating_sub(count), old.saturating_sub(new))
+                    .expect("prior request rows were admitted"),
+            );
+        }
+        Ok(())
+    }
     pub fn append_user_attachments(
         &mut self,
         prompt_index: u64,

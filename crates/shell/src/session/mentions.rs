@@ -945,6 +945,125 @@ mod tests {
         assert!(request_evidence(&items, *row, marker).is_none());
     }
 
+    #[tokio::test]
+    async fn bg_contract_request_layout() {
+        use protocol::{ConversationItem as Item, ToolCall};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("data"), "data").unwrap();
+        std::fs::write(dir.path().join("extra"), "extra").unwrap();
+        let ordinary = attach_mentions(dir.path(), &allow_policy(), "@data");
+        let steer = attach_mentions(dir.path(), &allow_policy(), "@extra");
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("@data".into(), 1)
+            .await
+            .unwrap();
+        let mut user = Item::user(steer.blocks[0].clone());
+        if let Item::User(u) = &mut user {
+            u.interjection = true;
+            u.created_at = Some("2026-01-01T00:00:00Z".into());
+        }
+        chat.push_items_batch_with_steer_reads(vec![user], steer.reads.clone())
+            .await
+            .unwrap();
+        use tools::implementations::read_file::{ReadFileArgs, ReadFileTool};
+        use tools::Tool;
+        std::fs::write(dir.path().join("third"), "read by tool").unwrap();
+        let ctx = tools::ToolContext::new(dir.path().into(), CancellationToken::new())
+            .with_file_reads(Default::default(), Default::default());
+        let args = serde_json::json!({"file_path":"third"});
+        let output = ReadFileTool
+            .run(&ctx, ReadFileArgs::deserialize(&args).unwrap())
+            .await;
+        let proof = output.file_read_evidence.unwrap();
+        let mut display = serde_json::to_value(output.display.unwrap()).unwrap();
+        display["file_read_evidence"] = serde_json::to_value(&proof).unwrap();
+        display["file_read_evidence"]["version"] = 1.into();
+        display["executed_tool"] =
+            serde_json::json!({"version":1,"origin":"builtin","name":"read_file"});
+        let calls = ["read_file", "tool_search"].map(|name| ToolCall {
+            id: name.into(),
+            name: name.into(),
+            arguments: if name == "read_file" {
+                args.to_string()
+            } else {
+                "{}".into()
+            },
+        });
+        chat.push_item(Item::assistant("", calls.to_vec()))
+            .await
+            .unwrap();
+        chat.push_item(Item::BackgroundTaskNotice(
+            protocol::BackgroundTaskNoticeItem {
+                delivery_id: "old".into(),
+                notice_seq: 1,
+                entries: vec![],
+                summary: "old".into(),
+                remaining_pending: 0,
+            },
+        ))
+        .await
+        .unwrap();
+        for call in calls {
+            chat.push_tool_result_with_visibility(
+                protocol::ToolResultItem {
+                    tool_call_id: call.id,
+                    content: if call.name == "read_file" {
+                        output.prompt_text.clone()
+                    } else {
+                        call.name.clone()
+                    },
+                    images: vec![],
+                    display: (call.name == "read_file").then(|| display.clone()),
+                    control: None,
+                    ok: Some(true),
+                    outcome: Some(protocol::InvocationOutcome::Succeeded),
+                },
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        let scope = protocol::ProviderScope::new(protocol::ApiBackend::Responses, "test", "model");
+        let request = chat.build_request(vec![], scope).await.unwrap();
+        let mut req = request.request.into_builder().unwrap();
+        let row = req
+            .append_user_attachments(1, &ordinary.blocks)
+            .unwrap()
+            .unwrap();
+        let layout = crate::session::tasks::layout_task_evidence(&mut req, &[], |_| true).unwrap();
+        assert!(matches!(
+            req.items.last(),
+            Some(Item::BackgroundTaskNotice(_))
+        ));
+        let live = request.live_rows.remap(&layout.map, None).unwrap();
+        let search = request
+            .observed_tool_search_rows
+            .remap(&layout.map, None)
+            .unwrap();
+        assert_eq!(search.as_slice().len(), 1);
+        assert!(
+            matches!(&req.items[search.as_slice()[0]],Item::ToolResult(t) if t.tool_call_id=="tool_search")
+        );
+        assert!(live
+            .as_slice()
+            .iter()
+            .all(|(i, _)| !req.items[*i].is_notice()));
+        assert!(request.live_rows.remap(&[], None).is_err());
+        let reads = request_reads(
+            &FileReadState::default(),
+            &req.items,
+            live.as_slice(),
+            Some((layout.map[row].unwrap(), &ordinary.reads)),
+        );
+        assert!(reads.get(proof.key()).is_some());
+        for attached in [ordinary, steer] {
+            assert!(reads.get(attached.reads[0].evidence.key()).is_some());
+        }
+    }
+
     fn deny_env_policy() -> SessionPolicy {
         SessionPolicy {
             policy: PermissionPolicy::compile(&[PermissionRule {

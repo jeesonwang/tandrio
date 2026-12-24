@@ -132,6 +132,8 @@ impl Drop for ChatRewindGuard {
 
 #[derive(Clone)]
 pub struct ChatStateHandle {
+    #[cfg(any(test, feature = "test-support"))]
+    observation_gate: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
     task_delivery: Arc<tokio::sync::Mutex<()>>,
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
     path: PathBuf,
@@ -762,6 +764,8 @@ impl ChatStateHandle {
             }
         };
         Ok(Self {
+            #[cfg(any(test, feature = "test-support"))]
+            observation_gate: Arc::default(),
             task_delivery: Arc::default(),
             cmd_tx,
             path,
@@ -1341,6 +1345,48 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn gate_next_observation(&self) -> oneshot::Sender<bool> {
+        let (release, gate) = oneshot::channel();
+        *self.observation_gate.lock().unwrap() = Some(gate);
+        release
+    }
+
+    // Enqueue synchronously. Even a ready response must not overtake this command.
+    pub fn record_observation(
+        &self,
+        batch: tools::ObservationBatch,
+    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
+        self.observation_command(batch, false)
+    }
+
+    pub fn lookup_observation(
+        &self,
+        batch: tools::ObservationBatch,
+    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
+        self.observation_command(batch, true)
+    }
+
+    fn observation_command(
+        &self,
+        batch: tools::ObservationBatch,
+        lookup_only: bool,
+    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ChatCommand::RecordObservation {
+            batch,
+            lookup_only,
+            reply,
+            #[cfg(any(test, feature = "test-support"))]
+            gate: if lookup_only {
+                None
+            } else {
+                self.observation_gate.lock().unwrap().take()
+            },
+        });
+        async move { rx.await.map_err(|_| ChatError::ActorClosed)? }
+    }
+
     /// Serialize competing terminal tool and notice writes through receipt settlement.
     pub async fn lock_task_delivery(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.task_delivery.lock().await
@@ -1792,7 +1838,7 @@ async fn reconcile_prompt_index(
         if let Err(error) = usage::write_meta_atomic(
             &usage::meta_path_for(path),
             &usage::SessionMeta::new(next, items.len() as u64, ledger.clone())
-                .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone())
+                .with_book(history_epoch, notices)
                 .with_cache_lineage(cache_lineage.clone()),
         ) {
             tracing::warn!(error = %error, "failed to persist reconciled prompt index");

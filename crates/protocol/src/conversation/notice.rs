@@ -268,6 +268,28 @@ fn tool_call_ids(item: &ConversationItem) -> Vec<String> {
 
 /// Delay in-group notices until after that parallel tool group's results.
 /// JSONL order of non-notices, and the relative order of notices, stay unchanged.
+/// New row -> original row, using the same tool group boundaries as all
+/// three encoders. Equal rows remain distinguishable by their positions.
+pub fn notice_order(items: &[ConversationItem]) -> Result<Vec<usize>, ProviderStateError> {
+    let mut order: Vec<_> = (0..items.len()).collect();
+    let mut index = 0;
+    while index < items.len() {
+        if let Some(at) = group_assistant_at(items, index) {
+            let end = tool_group_end(items, at)?;
+            order[index..end].sort_by_key(|&i| {
+                matches!(
+                    items[i],
+                    ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_)
+                )
+            });
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(order)
+}
+
 pub fn normalize_notices(
     items: &[ConversationItem],
 ) -> Result<Cow<'_, [ConversationItem]>, ProviderStateError> {
@@ -280,29 +302,13 @@ pub fn normalize_notices(
         return Ok(Cow::Borrowed(items));
     }
 
-    let mut output = Vec::with_capacity(items.len());
-    let mut index = 0;
-    let mut changed = false;
-    while index < items.len() {
-        let assistant_at = group_assistant_at(items, index);
-        let Some(assistant_at) = assistant_at else {
-            output.push(items[index].clone());
-            index += 1;
-            continue;
-        };
-        let end = tool_group_end(items, assistant_at)?;
-        let reordered = delay_notices(&items[index..end]);
-        if reordered.as_slice() != &items[index..end] {
-            changed = true;
-        }
-        output.extend(reordered);
-        index = end;
+    let order = notice_order(items)?;
+    if order.iter().copied().eq(0..items.len()) {
+        return Ok(Cow::Borrowed(items));
     }
-    if changed {
-        Ok(Cow::Owned(output))
-    } else {
-        Ok(Cow::Borrowed(items))
-    }
+    Ok(Cow::Owned(
+        order.into_iter().map(|row| items[row].clone()).collect(),
+    ))
 }
 
 fn group_assistant_at(items: &[ConversationItem], index: usize) -> Option<usize> {
@@ -361,21 +367,4 @@ fn tool_group_end(
         missing_call_ids.sort();
         Err(ProviderStateError::UnfinishedToolGroup { missing_call_ids })
     }
-}
-
-fn delay_notices(group: &[ConversationItem]) -> Vec<ConversationItem> {
-    let mut kept = Vec::with_capacity(group.len());
-    let mut notices = Vec::new();
-    for item in group {
-        if matches!(
-            item,
-            ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_)
-        ) {
-            notices.push(item.clone());
-        } else {
-            kept.push(item.clone());
-        }
-    }
-    kept.extend(notices);
-    kept
 }

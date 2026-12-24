@@ -1548,12 +1548,75 @@ async fn process_conversation_turn_inner(
             Ok(req) => req,
             Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
         };
-        let attachment_row = match append_attachments(&mut req) {
+        let mut attachment_row = match append_attachments(&mut req) {
             Ok(row) => row,
             Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
         };
-        let observed_search_results: Vec<&protocol::ToolResultItem> = chat_request
-            .observed_tool_search_rows
+        let evidence = ctx
+            .tasks_coordinator
+            .lock()
+            .unwrap()
+            .prepare_task_evidence(&ctx.bridge.tasks);
+        let mut live_rows = chat_request.live_rows;
+        let mut search_rows = chat_request.observed_tool_search_rows;
+        let images_omitted = match req.filter_images(ctx.accepts_images) {
+            Ok(omitted) => omitted,
+            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+        };
+        if !evidence.is_empty() {
+            let valid = turn_usage_matches(
+                &ctx.context_state,
+                &sample_projection,
+                attachment_anchor.as_ref(),
+                attachment_row.is_some(),
+            );
+            let layout =
+                match super::tasks::layout_task_evidence(&mut req, &evidence, |candidate| {
+                    binding.window().is_none_or(|w| {
+                        super::context::occupancy(
+                            &chat_request.ledger,
+                            valid,
+                            ctx.accepts_images,
+                            estimate_request_token_budget(candidate),
+                        )
+                        .decision
+                            <= w
+                    })
+                }) {
+                    Ok(layout) => layout,
+                    Err(error) => return persistence_outcome(&ctx.events, error),
+                };
+            if layout.deferred > 0 {
+                let _ = ctx.events.send(SessionEvent::Error {
+                    message: format!(
+                        "Request budget deferred {} detached task results",
+                        layout.deferred
+                    ),
+                });
+            }
+            if !layout
+                .map
+                .iter()
+                .copied()
+                .eq((0..layout.map.len()).map(Some))
+            {
+                let budget = ctx.events.budget();
+                let mapped = live_rows
+                    .remap(&layout.map, budget.as_ref())
+                    .and_then(|live| Ok((live, search_rows.remap(&layout.map, budget.as_ref())?)));
+                (live_rows, search_rows) = match mapped {
+                    Ok(rows) => rows,
+                    Err(error) => return persistence_outcome(&ctx.events, error),
+                };
+                if let Some(old) = attachment_row {
+                    let Some(new) = layout.map.get(old) else {
+                        return persistence_outcome(&ctx.events, ChatError::PreconditionRejected);
+                    };
+                    attachment_row = *new;
+                }
+            }
+        }
+        let observed_search_results: Vec<&protocol::ToolResultItem> = search_rows
             .as_slice()
             .iter()
             .filter_map(|&row| match req.items.get(row) {
@@ -1565,13 +1628,7 @@ async fn process_conversation_turn_inner(
         ctx.bridge
             .reviewed_declarations()
             .sync_from_tool_search_results(observed_search_results);
-        let (token_estimate, images_omitted) =
-            match budget_filtered_request(&mut req, ctx.accepts_images) {
-                Ok(estimate) => estimate,
-                Err(_) => {
-                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
-                }
-            };
+        let token_estimate = estimate_request_token_budget(&req);
         #[cfg(test)]
         {
             let (estimate, breakdown) = super::context::breakdown::collect(&req, &[], &exec.tools);
@@ -1684,6 +1741,11 @@ async fn process_conversation_turn_inner(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
+        if !evidence.is_empty() && binding.window().is_some_and(|w| estimated_input_tokens > w) {
+            return TurnOutcome::Error {
+                message: "Background task results exceed the context window".into(),
+            };
+        }
         let request_uuid = uuid::Uuid::now_v7();
         let request_id = request_uuid.to_string();
         let _current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
@@ -1759,7 +1821,12 @@ async fn process_conversation_turn_inner(
         } else {
             preparation!(debug);
         }
+        let submission_turn = trace
+            .turn_id
+            .clone()
+            .unwrap_or_else(|| target.prompt_id.clone());
         let outgoing = outgoing.with_trace_context(trace);
+        let visible = super::tasks::visible_task_proofs(&evidence, &outgoing.items);
         ctx.events
             .turn_stop_log()
             .request(target.generation, request_uuid);
@@ -1776,10 +1843,24 @@ async fn process_conversation_turn_inner(
                 message: error.to_string(),
             };
         }
+        let observation = ctx
+            .tasks_coordinator
+            .lock()
+            .unwrap()
+            .begin_observation(
+                &ctx.executor_session_id,
+                &submission_turn,
+                &request_id,
+                visible,
+            )
+            .map(|batch| {
+                let receipt = ctx.chat.record_observation(batch.clone());
+                (batch, receipt)
+            });
         let reads = request_reads(
             ctx.bridge.file_reads(),
             &req.items,
-            chat_request.live_rows.as_slice(),
+            live_rows.as_slice(),
             attachment_row.map(|row| (row, attached.reads.as_slice())),
         );
         drop(req);
@@ -1790,24 +1871,72 @@ async fn process_conversation_turn_inner(
         let surface_batch_guard = super::ActiveSurfaceBatchGuard::enter(&ctx.request_surfaces);
         let batch_id = surface_batch_guard.batch_id();
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
-        let stream_dispatch =
-            (!ctx.events.is_reliable()).then_some((&ctx, &exec, &reads, &mut stream_dispatcher));
-        let (mut response, opened_text) = match drain_sample(
+        let stream_dispatch = (observation.is_none() && !ctx.events.is_reliable()).then_some((
+            &ctx,
+            &exec,
+            &reads,
+            &mut stream_dispatcher,
+        ));
+        let sample_cancel = if observation.is_some() {
+            cancel.child_token()
+        } else {
+            cancel.clone()
+        };
+        let drain = drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
             &ctx.events,
-            &cancel,
+            &sample_cancel,
             &request_id,
             Some(MainSampleStreams {
+                drain_cancel: observation.is_some(),
                 stream_dispatch,
                 root_text: ctx
                     .inbox_drainer
                     .as_ref()
                     .and_then(|d| d.start_root_sample(&target.prompt_id)),
             }),
-        )
-        .await
-        {
+        );
+        let sample = if let Some((batch, receipt)) = observation {
+            let confirm = async {
+                let anchor = observation_receipt(&ctx.chat, &batch, receipt, &cancel).await?;
+                let confirmed = ctx.tasks_coordinator.lock().unwrap().settle_observation(
+                    &batch,
+                    anchor,
+                    &ctx.bridge.tasks,
+                );
+                if confirmed.len() != batch.deliveries.len() {
+                    return Err(ChatError::PreconditionRejected);
+                }
+                if let Some(store) = ctx.bridge.tasks.log_store() {
+                    tokio::spawn(async move {
+                        if let Err(error) = store.sync_meta().await {
+                            tracing::warn!(%error,"failed to mirror task observation");
+                        }
+                    });
+                }
+                Ok(())
+            };
+            let (sample, ack) = drain_with_observation(drain, confirm, &sample_cancel).await;
+            if let Err(error) = ack {
+                ctx.tasks_coordinator
+                    .lock()
+                    .unwrap()
+                    .abandon_observation(&batch);
+                ctx.sampler.cancel(&request_id);
+                if cancel.is_cancelled() {
+                    return TurnOutcome::Cancelled;
+                }
+                return persistence_outcome(&ctx.events, error);
+            }
+            if cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
+            }
+            sample
+        } else {
+            drain.await
+        };
+        let (mut response, opened_text) = match sample {
             SampleOut::Response {
                 response,
                 opened_text,
@@ -2508,8 +2637,50 @@ impl RootSampleText {
 
 #[derive(Default)]
 pub(crate) struct MainSampleStreams<'a> {
+    drain_cancel: bool,
     stream_dispatch: Option<StreamDispatchCtx<'a>>,
     root_text: Option<Arc<Mutex<RootSampleText>>>,
+}
+
+async fn observation_receipt(
+    chat: &chat::ChatStateHandle,
+    batch: &tools::ObservationBatch,
+    receipt: impl std::future::Future<Output = chat::ChatResult<tools::SubmissionAnchor>>,
+    cancel: &CancellationToken,
+) -> chat::ChatResult<tools::SubmissionAnchor> {
+    use std::time::Duration;
+    tokio::pin!(receipt);
+    let error = tokio::select! {
+        biased;
+        result=&mut receipt=>match result{Ok(anchor)=>return Ok(anchor),Err(error)=>error},
+        _=cancel.cancelled()=>ChatError::PersistenceFailed("task observation interrupted".into()),
+        _=tokio::time::sleep(Duration::from_secs(5))=>ChatError::PersistenceFailed("task observation timed out".into()),
+    };
+    // Reconcile uncertain completion using the original identity only.
+    match tokio::time::timeout(
+        Duration::from_millis(250),
+        chat.lookup_observation(batch.clone()),
+    )
+    .await
+    {
+        Ok(Ok(anchor)) => Ok(anchor),
+        _ => Err(error),
+    }
+}
+
+async fn drain_with_observation<T>(
+    drain: impl std::future::Future<Output = T>,
+    confirm: impl std::future::Future<Output = chat::ChatResult<()>>,
+    sample_cancel: &CancellationToken,
+) -> (T, chat::ChatResult<()>) {
+    let ack = async {
+        let result = confirm.await;
+        if result.is_err() {
+            sample_cancel.cancel();
+        }
+        result
+    };
+    tokio::join!(drain, ack)
 }
 
 pub(crate) async fn drain_sample(
@@ -2523,6 +2694,7 @@ pub(crate) async fn drain_sample(
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
     let MainSampleStreams {
+        drain_cancel,
         mut stream_dispatch,
         root_text,
     } = main_streams.unwrap_or_default();
@@ -2548,6 +2720,25 @@ pub(crate) async fn drain_sample(
                     return SampleOut::Outcome(outcome);
                 }
                 sampler.cancel(request_id);
+                if drain_cancel {
+                    // A cancelled producer can still enqueue its terminal event.
+                    // Finish this FIFO before a later request acquires the receiver.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                        loop {
+                            match rx.recv().await {
+                                Ok(event) => {
+                                    drop(sampler.take_delivered());
+                                    if sampling_request_id(&event) == request_id &&
+                                        matches!(event,SamplingEvent::Completed{..}|SamplingEvent::Error{..}) {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(n))=>sampler.release_lagged(n),
+                                Err(broadcast::error::RecvError::Closed)=>break,
+                            }
+                        }
+                    }).await;
+                }
                 if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                     if let Some(d) = dispatcher.take() {
                         d.abort_discard().await;
@@ -6879,4 +7070,23 @@ mod tests {
         let tools_out = exec.request_tools(&ctx);
         assert_eq!(tools_out, vec![spawn_spec]);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bg_contract_observation_stream() {
+    let token = CancellationToken::new();
+    let (tx, rx) = oneshot::channel();
+    let confirm = async {
+        rx.await.unwrap();
+        Err(ChatError::PreconditionRejected)
+    };
+    let drain = async {
+        tx.send(()).unwrap();
+        token.cancelled().await;
+        42
+    };
+    let (result, ack) = drain_with_observation(drain, confirm, &token).await;
+    assert_eq!(result, 42);
+    assert!(ack.is_err());
 }

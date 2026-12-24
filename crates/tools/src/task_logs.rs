@@ -377,12 +377,23 @@ struct TaskEntry {
     total_stream_bytes: u64,
     log_availability: LogAvailability,
     delivered: bool,
+    protected: bool,
+    waiters: Option<Arc<std::sync::atomic::AtomicUsize>>,
     terminal: bool,
     termination_reason: Option<TerminationReason>,
     writer_stopped: bool,
 }
 
 impl TaskEntry {
+    fn evictable(&self) -> bool {
+        self.terminal
+            && self.delivered
+            && !self.protected
+            && self
+                .waiters
+                .as_ref()
+                .is_none_or(|w| w.load(Ordering::Acquire) == 0)
+    }
     fn new(task_id: &str, snapshot: Option<TaskRecordSnapshot>) -> Self {
         let delivered = snapshot.as_ref().is_some_and(|s| !s.needs_model_delivery);
         let finished_at_ms = snapshot.as_ref().and_then(|s| s.finished_at_ms);
@@ -396,6 +407,8 @@ impl TaskEntry {
             (LogAvailability::Available, false, None)
         };
         Self {
+            protected: snapshot.as_ref().is_some_and(|s| s.origin_branch_active),
+            waiters: None,
             _task_id: task_id.to_string(),
             local_group: None,
             snapshot,
@@ -770,11 +783,9 @@ impl TaskLogStore {
         if ledger.order.len() > MAX_DELIVERED_HISTORY {
             let expired = expired_ids(ledger.order.iter().filter_map(|id| {
                 let entry = &ledger.tasks[id];
-                (entry.terminal && entry.delivered).then_some((
-                    id,
-                    entry.finished_at_ms,
-                    entry.foreground,
-                ))
+                entry
+                    .evictable()
+                    .then_some((id, entry.finished_at_ms, entry.foreground))
             }));
             for id in expired {
                 let task = ledger.tasks.remove(&id).unwrap();
@@ -1178,6 +1189,7 @@ impl TaskLogStore {
                             log_availability: entry.log_availability.clone(),
                             output_bytes: entry.total_log_bytes,
                             tail_preview: String::new(),
+                            observed: None,
                             needs_model_delivery: false,
                             origin_branch_active: true,
                         }
@@ -1265,6 +1277,27 @@ impl TaskLogStore {
         false
     }
 
+    pub(crate) fn settle_observation(
+        &self,
+        id: &str,
+        proof: Option<crate::ObservationProof>,
+        waiters: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) {
+        let mut ledger = self.ledger.lock().unwrap();
+        if let Some(task) = ledger.tasks.get_mut(id) {
+            task.delivered = true;
+            task.protected = false;
+            task.waiters = waiters;
+            if let Some(snapshot) = &mut task.snapshot {
+                snapshot.needs_model_delivery = false;
+                if proof.is_some() {
+                    snapshot.observed = proof;
+                }
+            }
+            self.prune_history(&mut ledger);
+        }
+    }
+
     pub fn set_delivery_pending(&self, task_id: &str, pending: bool) -> bool {
         let mut ledger = self.ledger.lock().unwrap();
         let Some(task) = ledger.tasks.get_mut(task_id) else {
@@ -1272,8 +1305,14 @@ impl TaskLogStore {
         };
         let changed = task.delivered == pending;
         task.delivered = !pending;
+        if pending {
+            task.protected = true;
+        }
         if let Some(snapshot) = &mut task.snapshot {
             snapshot.needs_model_delivery = pending;
+            if pending {
+                snapshot.observed = None;
+            }
         }
         self.prune_history(&mut ledger);
         changed
@@ -1295,7 +1334,7 @@ impl TaskLogStore {
         let Some(task) = ledger.tasks.get_mut(task_id) else {
             return false;
         };
-        if !task.delivered || !task.terminal {
+        if !task.evictable() {
             return false;
         }
         if task.log_availability == LogAvailability::Evicted {
@@ -1334,10 +1373,7 @@ impl TaskLogStore {
                 .iter()
                 .filter_map(|id| {
                     let task = ledger.tasks.get(id)?;
-                    if !task.delivered
-                        || !task.terminal
-                        || task.log_availability == LogAvailability::Evicted
-                    {
+                    if !task.evictable() || task.log_availability == LogAvailability::Evicted {
                         return None;
                     }
                     let completed = task
@@ -1729,7 +1765,7 @@ impl TaskLogStore {
         let expired: std::collections::HashSet<_> = expired_ids(
             tasks
                 .iter()
-                .filter(|task| !task.needs_model_delivery)
+                .filter(|task| !task.origin_branch_active)
                 .map(|task| (&task.id, task.finished_at_ms, false)),
         )
         .into_iter()
@@ -2449,6 +2485,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 0,
                 tail_preview: String::new(),
+                observed: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             }),

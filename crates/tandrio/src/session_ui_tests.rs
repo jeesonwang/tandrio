@@ -12102,6 +12102,7 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
         log_availability: tools::LogAvailability::Available,
         output_bytes: 100,
         tail_preview: String::new(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -12333,6 +12334,7 @@ async fn tasks_overlay_inspects_and_kills_background_task() {
                         log_availability: tools::LogAvailability::Available,
                         output_bytes: 128,
                         tail_preview: "running...".into(),
+                        observed: None,
                         needs_model_delivery: false,
                         origin_branch_active: true,
                     }]));
@@ -17390,6 +17392,7 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
             log_availability: tools::LogAvailability::Unavailable,
             output_bytes: 0,
             tail_preview: String::new(),
+            observed: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }]))

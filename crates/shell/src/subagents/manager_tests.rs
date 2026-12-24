@@ -9015,6 +9015,7 @@ async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
             log_availability: tools::LogAvailability::Available,
             output_bytes: 0,
             tail_preview: String::new(),
+            observed: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }],

@@ -1750,6 +1750,34 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::RecordObservation {
+                batch,
+                lookup_only,
+                mut reply,
+                #[cfg(any(test, feature = "test-support"))]
+                gate,
+            } => {
+                let state = rewind_blocked(&rewind_pause).and_then(|()| snapshot(&failed, || ()));
+                let result = match state {
+                    Err(error) => Err(error),
+                    Ok(()) => {
+                        record_observation(
+                            persistence.session_path().map(meta_path_for),
+                            &mut notices,
+                            &mut meta_state,
+                            SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone()),
+                            history_epoch,
+                            batch,
+                            lookup_only,
+                            &mut reply,
+                            #[cfg(any(test, feature = "test-support"))]
+                            gate,
+                        )
+                        .await
+                    }
+                };
+                let _ = reply.send(result);
+            }
             ChatCommand::LookupBackgroundTaskNotice {
                 delivery_id,
                 task_ids,
@@ -3275,7 +3303,7 @@ async fn prepare_rewind(
         new_items.len() as u64,
         new_ledger.clone(),
     )
-    .with_notice_state(next_epoch, notices.high_water, notices.receipts.clone())
+    .with_book(next_epoch, notices)
     .with_cache_lineage(cache_lineage.clone());
     crate::usage::write_meta_file(&meta_tmp, &meta).map_err(ChatError::from)?;
     let history_tmp = sidecar_suffix(
@@ -3622,7 +3650,7 @@ impl MetaWriteState {
         if let Some(path) = persistence.session_path() {
             let lineage = new_lineage.as_ref().unwrap_or(&self.cache_lineage);
             let meta = SessionMeta::new(next_prompt_index, item_count, ledger.clone())
-                .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone())
+                .with_book(history_epoch, notices)
                 .with_cache_lineage(lineage.clone());
             if let Err(error) = write_meta_atomic(&meta_path_for(path), &meta) {
                 tracing::error!(
@@ -3930,6 +3958,111 @@ async fn snapshot_for_compact(
         is_v4: persistence.is_v4() || items.has_v4_metadata(),
         notice_seq,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_observation(
+    path: Option<std::path::PathBuf>,
+    notices: &mut NoticeBook,
+    meta_state: &mut MetaWriteState,
+    meta: SessionMeta,
+    history_epoch: u64,
+    mut batch: tools::ObservationBatch,
+    lookup_only: bool,
+    reply: &mut tokio::sync::oneshot::Sender<ChatResult<tools::SubmissionAnchor>>,
+    #[cfg(any(test, feature = "test-support"))] gate: Option<tokio::sync::oneshot::Receiver<bool>>,
+) -> ChatResult<tools::SubmissionAnchor> {
+    let id = &batch.anchor.request_id;
+    if let Some(old) = notices
+        .observations
+        .as_ref()
+        .and_then(|book| book.submissions.get(id))
+    {
+        batch.anchor.submit_seq = old.anchor.submit_seq;
+        if old != &batch || old.anchor.submit_seq == 0 {
+            return Err(ChatError::PreconditionRejected);
+        }
+        return Ok(old.anchor.clone());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if lookup_only
+        || id.is_empty()
+        || batch.anchor.turn_id.is_empty()
+        || batch.anchor.session_id.is_empty()
+        || batch.deliveries.is_empty()
+        || batch.deliveries.iter().any(|p| {
+            p.task_id.is_empty()
+                || !seen.insert(&p.task_id)
+                || p.owner_session_id
+                    .as_ref()
+                    .is_some_and(|owner| owner != &batch.anchor.session_id)
+                || match &p.kind {
+                    tools::DeliveryProofKind::Notice {
+                        delivery_id,
+                        notice_seq,
+                    } => {
+                        *notice_seq == 0
+                            || notices.receipts.get(&bg_task_notice_key(delivery_id))
+                                != Some(notice_seq)
+                    }
+                    tools::DeliveryProofKind::Builtin {
+                        batch_id,
+                        result_id,
+                        ..
+                    } => batch_id.is_empty() || result_id.is_empty(),
+                    _ => true,
+                }
+        })
+    {
+        return Err(ChatError::PreconditionRejected);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(gate) = gate {
+        let proceed = tokio::select! {
+            result=gate=>result.unwrap_or(false),
+            _=reply.closed()=>false,
+        };
+        if !proceed {
+            return Err(ChatError::PersistenceFailed(
+                "injected observation failure".into(),
+            ));
+        }
+    }
+
+    let mut candidate = notices.clone();
+    let book = candidate.observations.get_or_insert_default();
+    book.high_water = book
+        .high_water
+        .checked_add(1)
+        .ok_or(ChatError::PreconditionRejected)?;
+    batch.anchor.submit_seq = book.high_water;
+    let anchor = batch.anchor.clone();
+    book.submissions.insert(id.clone(), batch);
+    if let Some(path) = path {
+        let meta = meta
+            .with_book(history_epoch, &candidate)
+            .with_cache_lineage(meta_state.cache_lineage.clone());
+        // A late blocking worker may finish staging but cannot publish over
+        // another turn. The actor alone owns the commit and its sequence.
+        let dest = path.clone();
+        let prepare = tokio::task::spawn_blocking(move || {
+            crate::usage::StagedObservation::prepare(&dest, &meta)
+        });
+        let staged = tokio::select! {
+            biased;
+            _=reply.closed()=>return Err(ChatError::ActorClosed),
+            result=prepare=>result.map_err(|e|ChatError::PersistenceFailed(e.to_string()))??,
+        };
+        if let Err(error) = staged.publish(&path) {
+            if !matches!(read_meta(&path),Ok(Some(saved)) if saved.observations==candidate.observations)
+            {
+                return Err(error.into());
+            }
+        }
+        meta_state.dirty = false;
+    }
+    *notices = candidate;
+    Ok(anchor)
 }
 
 fn lookup_background_task_notice(

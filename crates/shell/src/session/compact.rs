@@ -3799,6 +3799,7 @@ mod tests {
             log_availability: tools::LogAvailability::Available,
             output_bytes: 0,
             tail_preview: String::new(),
+            observed: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }];
@@ -3837,6 +3838,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 10,
                 tail_preview: String::new(),
+                observed: None,
                 needs_model_delivery: false,
                 origin_branch_active: true,
             });
@@ -3862,6 +3864,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 0,
                 tail_preview: String::new(),
+                observed: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             });
@@ -3887,6 +3890,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 10,
                 tail_preview: String::new(),
+                observed: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             });
@@ -3911,6 +3915,7 @@ mod tests {
             log_availability: LogAvailability::Available,
             output_bytes: 10,
             tail_preview: String::new(),
+            observed: None,
             needs_model_delivery: true,
             origin_branch_active: false,
         });

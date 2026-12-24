@@ -1432,6 +1432,8 @@ fn item7_capacity_limits_active_32_and_undelivered_256() {
     ));
 
     registry2.mark_delivered(&tasks[0]);
+    assert_eq!(registry2.undelivered_count(), 256);
+    registry2.release_undelivered_slot(&tasks[0]);
     assert_eq!(registry2.undelivered_count(), 255);
     assert!(registry2.reserve_capacity().is_ok());
 }
@@ -2357,4 +2359,376 @@ async fn bg_contract_service_backlog_one_input() {
         let service_reminders = s._probe.captured_requests().len().checked_sub(1).unwrap();
         assert_eq!((service_wakes, service_reminders), (0, 0));
     }
+}
+
+#[tokio::test]
+async fn bg_contract_submit_observation_stream() {
+    for mode in [
+        "success",
+        "failure",
+        "cancel",
+        "timeout",
+        "confirmed_cancel",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let gate = chat.gate_next_observation();
+        let mut prefix = vec![];
+        for _ in 0..1200 {
+            prefix.push(SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "x".into(),
+            });
+        }
+        let release = Arc::new(Notify::new());
+        let script = if mode == "success" {
+            prefix.push(completed_event("fast"));
+            ScriptedResponse::Events(prefix)
+        } else {
+            ScriptedResponse::PrefixGated {
+                prefix,
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                suffix: vec![completed_event("late")],
+            }
+        };
+        let started = Arc::new(Notify::new());
+        let run = Arc::new(Notify::new());
+        let script = ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: run.clone(),
+            response: Box::new(script),
+        };
+        let (sampler, probe) = scripted_handle(vec![script, completed_text("next")]);
+        let h = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler.clone(),
+            chat.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring().with_background_task_auto_wake(false),
+        );
+        let mut events = h.subscribe().unwrap();
+        let tasks = h.tasks().unwrap();
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "exit 7".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+        let prompt = prompt_and_wait(&h, "turn-17", "check");
+        tokio::pin!(prompt);
+        let event_budget = protocol::ContentBudget::new(4096, 16 * 1024 * 1024);
+        let progress = async {
+            started.notified().await;
+            sampler.set_content_budget(Some(event_budget.clone()));
+            run.notify_one();
+            let mut seen = 0;
+            while seen < 1200 {
+                if let SessionEvent::TextDelta { text } = events.recv().await.unwrap() {
+                    seen += text.len();
+                }
+            }
+        };
+        tokio::select! {
+            out=&mut prompt=>panic!("finished before receipt: {out:?}"),
+            advanced=timeout(Duration::from_secs(3),progress)=>advanced.unwrap(),
+        }
+        assert_eq!(tasks.undelivered_count(), 1);
+        assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+        let confirmed = matches!(mode, "success" | "confirmed_cancel");
+        let late = if mode == "timeout" || mode == "cancel" {
+            Some(gate)
+        } else {
+            gate.send(confirmed).unwrap();
+            None
+        };
+        if mode == "confirmed_cancel" {
+            timeout(Duration::from_secs(2), async {
+                while tasks.undelivered_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        if matches!(mode, "cancel" | "confirmed_cancel") {
+            let (respond_to, _rx) = oneshot::channel();
+            h.send(SessionCommand::Cancel {
+                drop_queue: true,
+                quiet_drop: false,
+                respond_to,
+            });
+        }
+        let out = prompt.await;
+        if let Some(gate) = late {
+            let _ = gate.send(true);
+        }
+        match mode {
+            "success" => assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}"),
+            "cancel" | "confirmed_cancel" => assert_eq!(out, TurnOutcome::Cancelled),
+            _ => assert!(matches!(out, TurnOutcome::Error { .. }), "{out:?}"),
+        }
+        timeout(Duration::from_secs(1), probe.wait_until_idle())
+            .await
+            .unwrap();
+        assert_eq!(event_budget.snapshot().items, 0);
+        assert_eq!(event_budget.snapshot().bytes, 0);
+        sampler.set_content_budget(None);
+        assert_eq!(tasks.undelivered_count(), usize::from(!confirmed));
+        assert!(matches!(
+            prompt_and_wait(&h, "next", "retry").await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(tasks.undelivered_count(), 0);
+        let snapshot = tasks.record_snapshot(&id).unwrap();
+        assert_eq!(snapshot.termination, Some(TerminationReason::Exited(7)));
+        let proof = snapshot.observed.unwrap();
+        assert_eq!(
+            proof.anchor.turn_id,
+            if confirmed { "turn-17" } else { "next" }
+        );
+        let book = chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+            .unwrap()
+            .unwrap()
+            .observations
+            .unwrap();
+        let batch = &book.submissions[&proof.anchor.request_id];
+        assert_eq!(book.high_water, 1);
+        assert_eq!(book.submissions.len(), 1);
+        assert_eq!(batch.anchor.submit_seq, 1);
+        assert_eq!(batch.anchor.branch_id, 0);
+        assert_eq!(
+            Some(batch.anchor.session_id.clone()),
+            tasks.owner_session_id()
+        );
+        assert!(!batch.anchor.request_id.is_empty());
+        assert_eq!(batch.anchor, proof.anchor);
+        assert_eq!(batch.deliveries, vec![proof.delivery]);
+        assert_eq!(
+            chat.record_observation(batch.clone()).await.unwrap(),
+            proof.anchor
+        );
+        assert_eq!(
+            h.items()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+                .count(),
+            1
+        );
+        let mut conflict = batch.clone();
+        conflict.anchor.turn_id = "unrelated".into();
+        assert!(chat.record_observation(conflict).await.is_err());
+        assert!(sampler.take_delivered().is_none());
+        h.shutdown().await.unwrap();
+        h.shutdown_history().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_submit_observation_failed_submit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![completed_text("next")]);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler.clone(),
+        chat.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let tasks = h.tasks().unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..18 {
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "exit 7".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+        ids.push(id);
+    }
+    // A budget from another connection is rejected by submit_bound_turn.
+    sampler.set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
+    let out = prompt_and_wait(&h, "rejected", "check").await;
+    assert!(matches!(out, TurnOutcome::Error { .. }), "{out:?}");
+    assert!(probe.captured_requests().is_empty());
+    assert_eq!(tasks.undelivered_count(), 18);
+    for id in &ids {
+        let snap = tasks.record_snapshot(id).unwrap();
+        assert!(!snap.needs_model_delivery && snap.observed.is_none());
+    }
+    assert!(chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+        .unwrap()
+        .unwrap()
+        .observations
+        .is_none());
+    sampler.set_content_budget(None);
+    let out = prompt_and_wait(&h, "retry", "again").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    let requests = probe.captured_requests();
+    let visible = requests
+        .last()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::BackgroundTaskNotice(n) => Some(&n.entries),
+            _ => None,
+        })
+        .flatten()
+        .filter(|e| e.exit_code == Some(7))
+        .map(|e| e.task_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ids);
+    let book = chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+        .unwrap()
+        .unwrap()
+        .observations
+        .unwrap();
+    assert_eq!(book.high_water, 1);
+    let batch = book.submissions.values().next().unwrap();
+    assert_eq!(
+        batch
+            .deliveries
+            .iter()
+            .map(|d| d.task_id.clone())
+            .collect::<Vec<_>>(),
+        visible
+    );
+    assert_eq!(
+        chat.items()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+            .count(),
+        2
+    );
+    assert_eq!(tasks.undelivered_count(), 0);
+    h.shutdown().await.unwrap();
+    h.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_submit_observation_builtin() {
+    let (send, events) = oneshot::channel();
+    let started = Arc::new(Notify::new());
+    let s = spawn_session_with_wiring(
+        vec![
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events,
+            },
+            completed_text("exit 7"),
+        ],
+        test_wiring().with_background_task_auto_wake(false),
+    )
+    .await;
+    let tasks = s.handle.tasks().unwrap();
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "exit 7".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let provide = async {
+        started.notified().await;
+        tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+        send.send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    "get",
+                    "get_task_output",
+                    &serde_json::json!({"task_id":id}).to_string(),
+                )],
+            ),
+        }])
+        .unwrap();
+    };
+    let (out, _) = tokio::join!(prompt_and_wait(&s.handle, "tool", "check"), provide);
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    let requests = s._probe.captured_requests();
+    let request = requests.last().unwrap();
+    assert!(request.items.iter().any(|i|matches!(i,ConversationItem::ToolResult(r) if r.content.contains(&format!("{id} termination_reason: exited (7)")))),"{:?}",request.items);
+    assert!(!request
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_))));
+    let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
+    assert!(matches!(
+        proof.delivery.kind,
+        tools::DeliveryProofKind::Builtin { .. }
+    ));
+    assert_eq!(proof.anchor.turn_id, "tool");
+    assert_eq!(tasks.undelivered_count(), 0);
+}
+
+#[tokio::test]
+async fn bg_contract_submit_observation_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let mut batch = tools::ObservationBatch {
+        anchor: tools::SubmissionAnchor {
+            session_id: "s".into(),
+            branch_id: 0,
+            turn_id: "turn".into(),
+            request_id: "first".into(),
+            submit_seq: 0,
+        },
+        deliveries: vec![tools::DeliveryProof {
+            owner_session_id: Some("s".into()),
+            task_id: "b-42".into(),
+            branch: 0,
+            prompt_index: None,
+            kind: tools::DeliveryProofKind::Builtin {
+                operation: tools::TaskOperation::GetTaskOutput,
+                bridged: false,
+                batch_id: "batch".into(),
+                assistant_offset: 0,
+                raw_index: 0,
+                tool_call_id: "get".into(),
+                result_id: "row".into(),
+            },
+        }],
+    };
+    let memory = ChatStateHandle::spawn_with_writer(path.clone(), tokio::io::sink(), "sys".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        memory
+            .record_observation(batch.clone())
+            .await
+            .unwrap()
+            .submit_seq,
+        1
+    );
+    assert!(!chat::usage::meta_path_for(&path).exists());
+    memory.shutdown_history().await.unwrap();
+    let disk = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    assert!(disk.lookup_observation(batch.clone()).await.is_err());
+    let first = disk.record_observation(batch.clone()).await.unwrap();
+    disk.shutdown_history().await.unwrap();
+    let disk = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert_eq!(disk.lookup_observation(batch.clone()).await.unwrap(), first);
+    assert_eq!(disk.record_observation(batch.clone()).await.unwrap(), first);
+    batch.anchor.request_id = "second".into();
+    assert_eq!(disk.record_observation(batch).await.unwrap().submit_seq, 2);
+    disk.shutdown_history().await.unwrap();
 }

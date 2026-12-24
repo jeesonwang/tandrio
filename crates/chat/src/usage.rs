@@ -414,8 +414,16 @@ impl CacheLineage {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationBook {
+    pub high_water: u64,
+    pub submissions: BTreeMap<String, tools::ObservationBatch>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observations: Option<ObservationBook>,
     pub schema_version: u32,
     #[serde(default)]
     pub next_prompt_index: u64,
@@ -436,6 +444,7 @@ pub struct SessionMeta {
 impl SessionMeta {
     pub fn new(next_prompt_index: u64, jsonl_item_count: u64, usage: TokenLedger) -> Self {
         Self {
+            observations: None,
             schema_version: persist::META_SCHEMA_VERSION,
             next_prompt_index,
             jsonl_item_count,
@@ -450,6 +459,11 @@ impl SessionMeta {
     pub(crate) fn with_cache_lineage(mut self, cache_lineage: CacheLineage) -> Self {
         self.cache_lineage = cache_lineage;
         self
+    }
+
+    pub(crate) fn with_book(mut self, epoch: u64, book: &NoticeBook) -> Self {
+        self.observations = book.observations.clone();
+        self.with_notice_state(epoch, book.high_water, book.receipts.clone())
     }
 
     pub fn with_notice_state(
@@ -508,6 +522,7 @@ pub(crate) fn agent_message_dedup_key(
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoticeBook {
+    pub observations: Option<ObservationBook>,
     pub high_water: u64,
     pub receipts: BTreeMap<String, u64>,
 }
@@ -517,6 +532,7 @@ pub struct NoticeBook {
 /// for the same key invalidates the authoritative usage baseline.
 pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> (NoticeBook, bool) {
     let mut book = NoticeBook {
+        observations: meta.observations.clone(),
         high_water: meta.notice_seq_high_water,
         receipts: meta.notice_receipts.clone(),
     };
@@ -580,6 +596,35 @@ pub fn write_meta_file(path: &std::path::Path, meta: &SessionMeta) -> std::io::R
     }
     let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
     persist::write_private_bytes(path, &bytes)
+}
+
+/// Preparation may outlive a dropped receiver. Only the serial actor
+/// can publish the staged file, never the blocking worker.
+pub(crate) struct StagedObservation(std::path::PathBuf);
+
+impl Drop for StagedObservation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl StagedObservation {
+    pub(crate) fn prepare(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<Self> {
+        let tmp = Self(path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7())));
+        let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+        if bytes.len() > MAX_META_FILE_BYTES {
+            return Err(std::io::Error::other(
+                "observation exceeds session meta limit",
+            ));
+        }
+        persist::write_private_bytes(&tmp.0, &bytes)?;
+        Ok(tmp)
+    }
+
+    pub(crate) fn publish(self, path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::rename(&self.0, path)?;
+        persist::sync_parent_dir(path)
+    }
 }
 
 pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {

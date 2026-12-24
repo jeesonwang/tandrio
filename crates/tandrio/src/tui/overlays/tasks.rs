@@ -977,6 +977,7 @@ mod regression_tests {
             log_availability: LogAvailability::Available,
             output_bytes: 128,
             tail_preview: String::new(),
+            observed: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }
