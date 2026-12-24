@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 mod actor;
+mod background_finish;
 mod changes;
 mod client_prompt;
 mod commands;

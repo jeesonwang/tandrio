@@ -1008,6 +1008,43 @@ fn is_root_primary_session(ctx: &TurnCtx) -> bool {
             .is_some_and(|c| c.parent_session_id.is_none())
 }
 
+impl super::background_finish::CheckCause<'static> {
+    /// Classify the settled tool group against the cut taken before dispatch.
+    pub(super) fn after_batch(
+        before: &super::background_finish::TaskCheckSnapshot,
+        batch: &[tools::TaskObservation],
+    ) -> Self {
+        use tools::{TaskOperation, WaitReason};
+        let mut deadline = false;
+        for item in batch {
+            if item.detached
+                || !(before.actions.contains_key(&item.task_id)
+                    || before.observed.contains_key(&item.task_id))
+            {
+                continue;
+            }
+            deadline |= item.operation == TaskOperation::GetTaskOutput
+                && item.timeout_ms > 0
+                && item.wait_timed_out
+                && item.reason == WaitReason::Deadline;
+            if matches!(item.reason, WaitReason::Completed | WaitReason::Snapshot)
+                && item.visible_proof.is_some()
+                && !item.cleanup_unconfirmed
+                && !matches!(
+                    item.terminal,
+                    None | Some(tools::TerminationReason::Unknown)
+                )
+                && !before.observed.contains_key(&item.task_id)
+            {
+                return Self::Batch { no_progress: false };
+            }
+        }
+        Self::Batch {
+            no_progress: deadline,
+        }
+    }
+}
+
 pub(super) fn active_turn_id(ctx: &TurnCtx) -> Option<String> {
     let change_turn_id = ctx
         .change_turn

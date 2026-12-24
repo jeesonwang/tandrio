@@ -1036,6 +1036,33 @@ impl SessionTaskCoordinator {
         self.last_committed_prompt_index = index;
     }
 
+    /// Project one registry cut, including registrations whose events are in flight.
+    pub(super) fn check_snapshot(
+        &self,
+        owner: Option<&str>,
+        records: &[tools::TaskRecordSnapshot],
+    ) -> super::background_finish::TaskCheckSnapshot {
+        let mut snapshot = super::background_finish::TaskCheckSnapshot::default();
+        snapshot.branch = self.branch;
+        for task in records {
+            if task.origin != tools::TaskOrigin::Background
+                || !task.origin_branch_active
+                || task.owner_session_id.as_deref() != owner
+                || self.quarantined.contains(&task.id)
+            {
+                continue;
+            }
+            let local = self.tasks.get(&task.id);
+            if local.is_some_and(|r| {
+                !r.origin_branch_active || r.delivery == DeliveryState::DiscardedBranch
+            }) {
+                continue;
+            }
+            snapshot.push(task, local);
+        }
+        snapshot
+    }
+
     pub fn get_task(&self, task_id: &str) -> Option<&SessionTaskRecord> {
         self.tasks.get(task_id)
     }
@@ -1327,7 +1354,7 @@ pub fn completion_to_notice_entry(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use tools::{TaskPhase, TaskRecordSnapshot, TaskRegistry};
 
@@ -1382,7 +1409,10 @@ mod tests {
         ));
     }
 
-    pub(super) fn dummy_snapshot(id: &str, termination: TerminationReason) -> TaskRecordSnapshot {
+    pub(in crate::session) fn dummy_snapshot(
+        id: &str,
+        termination: TerminationReason,
+    ) -> TaskRecordSnapshot {
         TaskRecordSnapshot {
             origin: tools::TaskOrigin::Background,
             detached: false,
