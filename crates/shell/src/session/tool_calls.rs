@@ -7429,6 +7429,15 @@ async fn persist_slots_with_stats(
             }
         }
         drop(publication);
+        if !visible {
+            // Excluded turns retain display history, but cannot prove delivery
+            // to the model. Preserve the actual wait and termination facts.
+            for observation in &mut observations {
+                observation.visible_proof = None;
+            }
+            task_observations.extend(observations);
+            continue;
+        }
         let terminal_ids: Vec<_> = observations
             .iter()
             .filter(|o| o.visible_proof.is_some())
@@ -9262,6 +9271,48 @@ pub(super) mod tests {
             ),
             ("failed to read missing.rs: not found", false)
         );
+    }
+
+    #[tokio::test]
+    async fn bg_contract_wait_evidence_excluded_prompt_keeps_terminal_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().to_path_buf(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        let index = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("excluded".into(), index)
+            .await
+            .unwrap();
+        chat.associate_prompt_id("excluded", index).await.unwrap();
+        chat.exclude_turn_from_model_context("excluded")
+            .await
+            .unwrap();
+
+        let tasks = &ctx.bridge.tasks;
+        let id = tasks.insert_test_task("done", Default::default(), tools::TaskStatus::Exited(7));
+        tasks.force_reclaim_undelivered_slot(&id);
+        let cancel = CancellationToken::new();
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+        let args = serde_json::json!({"task_id":id}).to_string();
+        let calls = vec![
+            tool_call("get", "get_task_output", &args),
+            tool_call("stop", "kill_task", &args),
+        ];
+        for call in &calls {
+            dispatcher.push(call.clone());
+        }
+        let execution = dispatcher.finish_native_batch(calls, None).await;
+        assert!(matches!(execution.batch, ToolBatch::Continue));
+        assert_eq!(tool_results(&chat.items().await.unwrap()).len(), 2);
+        assert_eq!(execution.task_observations.len(), 2);
+        for observation in execution.task_observations {
+            assert_eq!(observation.exit_code, Some(7));
+            assert!(observation.visible_proof.is_none());
+        }
+        assert!(tasks.record_snapshot(&id).unwrap().needs_model_delivery);
     }
 
     #[tokio::test]
