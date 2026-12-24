@@ -21272,6 +21272,15 @@ async fn bg_contract_parent_budget() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bg_contract_parent_budget_blocked_json_and_release() {
+    blocked_json_and_release(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_parent_budget_blocked_json_after_interrupted_drain() {
+    blocked_json_and_release(true).await;
+}
+
+async fn blocked_json_and_release(interrupt: bool) {
     let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
     let dir = tempfile::tempdir().unwrap();
     let budget = protocol::ContentBudget::new(256, 128 * 1024);
@@ -21333,6 +21342,19 @@ async fn bg_contract_parent_budget_blocked_json_and_release() {
         1
     );
     assert!(chat.pending_results().await.unwrap().is_empty());
+    if interrupt {
+        let turn = "interrupted-parent";
+        {
+            let mut tree = h.manager.shared.tree.lock().unwrap();
+            tree.record_turn_started(&h.root_id, generation, turn, None, None, None)
+                .unwrap();
+            tree.interrupt_followups(&h.root_id, Some(turn));
+            assert!(tree.interrupt_requested(&h.root_id, turn));
+        }
+        assert_eq!(drainer.drain_ready(true, false, turn).await.unwrap(), 0);
+        assert_eq!(h.manager.shared.store.pending_mail().unwrap(), held);
+    }
+    // Budget relief alone must deliver the parked report, without a new turn.
     drop(reserve);
     tokio::time::timeout(Duration::from_secs(5), async {
         while !h.manager.shared.store.pending_mail().unwrap().is_empty() {
@@ -21402,7 +21424,7 @@ async fn bg_contract_mail_identity_terminal_race_and_reboot() {
     assert!(!saved);
     std::fs::remove_dir(&marks).unwrap();
     std::fs::rename(&old_marks, &marks).unwrap();
-    let second = super::journal_terminal(
+    let (second, saved) = super::journal_terminal(
         &manager.shared,
         &sid,
         generation,
@@ -21411,9 +21433,17 @@ async fn bg_contract_mail_identity_terminal_race_and_reboot() {
         false,
         None,
     )
-    .unwrap()
-    .0;
+    .unwrap();
     assert_eq!(first, second);
+    assert!(
+        saved,
+        "the recovered journal must persist the original reservation"
+    );
+    assert_eq!(store.pending_mail().unwrap(), [first.clone()]);
+    assert_eq!(
+        store.mail_high_water().unwrap()[root],
+        first.identity.inbox_seq
+    );
     let (_, ()) = tokio::join!(
         manager.route_turn_terminal_with_report(
             &sid,
@@ -21449,7 +21479,7 @@ async fn bg_contract_mail_identity_terminal_race_and_reboot() {
             1
         );
     }
-    store.save_mail(&first).unwrap();
+    assert_eq!(store.pending_mail().unwrap(), [first.clone()]);
     let reboot = h.reboot_manager().await;
     let drainer = reboot.drainer_for_session(root);
     drainer.retry_reports().await;

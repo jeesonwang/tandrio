@@ -2409,13 +2409,14 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             }
         }
 
+        // Keep the weak budget subscription alive across interrupted or cancelled
+        // drains. A new watch replaces it, or the last delivery retires it.
         let cleanup = {
-            let mut tree = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let tree = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let node = tree
                 .nodes_by_session
-                .get_mut(&session_id)
+                .get(&session_id)
                 .ok_or("agent node not found")?;
-            node.inbox.waiting = None;
             node.inbox.cleanup.clone()
         };
         for id in cleanup {
@@ -2482,6 +2483,9 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                         if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
                             node.inbox.commit_delivered(&[env.seq]);
+                            if node.inbox.reports.is_empty() {
+                                node.inbox.waiting = None;
+                            }
                         }
                         drop(state);
                         retire_mail(&shared, &session_id, mail.identity.uuid);
@@ -9947,13 +9951,17 @@ fn journal_terminal(
         .with_background_tasks(report);
         state.terminal_mail_slot(session_id, generation, turn_id, draft, role_json)?
     };
-    let saved = slot.persisted.get_or_init(|| match shared.store.save_mail(&slot.mail) {
-        Ok(())=>true,
-        Err(error)=>{
-            tracing::warn!(id=%slot.mail.identity.uuid,%error,"could not persist terminal notification");
-            false
+    // Serialize competing producers on the reservation, not the whole tree.
+    // A failed write leaves the original identity available for the next attempt.
+    let mut saved = slot.persisted.lock().unwrap_or_else(|p| p.into_inner());
+    if !*saved {
+        match shared.store.save_mail(&slot.mail) {
+            Ok(()) => *saved = true,
+            Err(error) => {
+                tracing::warn!(id = %slot.mail.identity.uuid, %error, "could not persist terminal notification");
+            }
         }
-    });
+    }
     Some((slot.mail.clone(), *saved))
 }
 

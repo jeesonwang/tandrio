@@ -1185,7 +1185,7 @@ pub(super) type ClaimedWake = (
 #[derive(Debug)]
 pub(super) struct TerminalMailSlot {
     pub mail: super::store::PendingResultMail,
-    pub persisted: std::sync::OnceLock<bool>,
+    pub persisted: Mutex<bool>,
 }
 
 /// Shared in-memory state of one agent tree; mutations hold `std::sync::Mutex<TreeState>` briefly
