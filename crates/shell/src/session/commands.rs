@@ -95,6 +95,11 @@ pub trait AgentInboxDrainer: Send + Sync {
         });
         true
     }
+    /// Serialize an exiting worker with admission even when the turn was
+    /// interrupted. Never visit a different runtime or a successor turn.
+    fn with_turn_exit(&self, id: &str, visit: &mut dyn FnMut(InboxProbe)) -> bool {
+        self.with_turn_input(id, visit)
+    }
     /// Validate once, before any event, local reply or terminal routing.
     fn finalize_background_turn(
         &self,

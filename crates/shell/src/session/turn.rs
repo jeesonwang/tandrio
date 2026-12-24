@@ -1181,7 +1181,7 @@ pub(crate) struct PreparedTurnInput {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct SafePointInjection {
+pub(super) struct SafePointInjection {
     user_steer: bool,
     agent_message: bool,
 }
@@ -1194,7 +1194,7 @@ impl SafePointInjection {
 
 /// Called only once continuation has been selected. None asks the worker to
 /// recheck without charging a reminder or changing the repeated-call counter.
-async fn continue_background_input(
+pub(super) async fn continue_background_input(
     ctx: &TurnCtx,
     input: super::background_finish::InputTicket,
     cancel: &CancellationToken,

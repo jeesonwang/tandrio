@@ -942,6 +942,7 @@ pub struct RunningTurn {
     /// Set once the worker has taken the last inject. A later steer starts its own segment.
     pub injection_closed: bool,
     pub(crate) frozen: Option<Arc<FrozenTurn>>,
+    pub(crate) runtime_generation: u64,
     pub(crate) vetoed_through: Option<u64>,
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,

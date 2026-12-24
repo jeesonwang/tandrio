@@ -21777,3 +21777,83 @@ async fn bg_contract_finalize_once_plain_preview_waits_for_inbox() {
     wait_for_published_result(manager, &sid, "full reply").await;
     manager.shutdown_descendants().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_abnormal_exit_inbox_guard_survives_interrupt_only_for_original_runtime() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
+    let manager = &h.manager;
+    let slot = AgentInboxDrainerSlot::default();
+    slot.bind(manager.drainer_for_session(&sid));
+    let generation = slot.runtime_generation();
+    let turn = "failed-worker";
+    let permit = {
+        let mut tree = manager.shared.tree.lock().unwrap();
+        let permit = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(
+            &sid,
+            generation,
+            turn,
+            Some(h.root_id.clone()),
+            Some(&permit),
+            None,
+        )
+        .unwrap();
+        tree.interrupt_followups(&sid, Some(turn));
+        permit
+    };
+    assert!(!slot.with_turn_input(turn, &mut |_| panic!("cancelled worker admitted input")));
+    let gate = std::sync::Barrier::new(2);
+    let mut version = None;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            gate.wait();
+            // Admission cannot get between checking the version and freezing.
+            let blocked = manager.shared.tree.try_lock().is_err();
+            gate.wait();
+            let mut tree = manager.shared.tree.lock().unwrap();
+            let node = tree.nodes_by_session.get_mut(&sid).unwrap();
+            node.inbox.enqueue(
+                protocol::AgentMessageDraft {
+                    message_id: "later".into(),
+                    sender_session_id: h.root_id.clone(),
+                    sender_path: "/root".into(),
+                    recipient_session_id: sid.clone(),
+                    recipient_path: node.canonical_path.clone(),
+                    kind: AgentMessageKind::Followup,
+                    turn_id: None,
+                    status: None,
+                    body: "later".into(),
+                    truncated: false,
+                    background_tasks: None,
+                },
+                DeliveryTiming::Steer,
+            );
+            blocked
+        });
+        let visited = slot.with_turn_exit(turn, &mut |p| {
+            gate.wait();
+            version = Some(p);
+            gate.wait();
+        });
+        if !visited {
+            gate.wait();
+            gate.wait();
+        }
+        assert!(writer.join().unwrap());
+        assert!(visited);
+    });
+    let before = version.unwrap();
+    assert_eq!(before.generation, generation);
+    assert!(!before.steer);
+    assert!(slot.with_turn_exit(turn, &mut |p| {
+        assert!(p.steer);
+        assert_ne!(p.version, before.version);
+    }));
+    assert!(!slot.with_turn_exit("other", &mut |_| panic!("wrong turn")));
+    let stale = super::NodeInboxDrainer::for_session(&manager.shared, sid.clone(), generation - 1);
+    assert!(!stale.with_turn_exit(turn, &mut |_| panic!("wrong generation")));
+    assert_eq!(manager.shared.tree.lock().unwrap().active_turn_count(), 1);
+    slot.on_turn_finished_and_claim_next(turn, &crate::TurnOutcome::Cancelled, false, true);
+    drop(permit);
+    manager.shutdown_descendants().await.unwrap();
+}

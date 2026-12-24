@@ -2206,7 +2206,6 @@ impl SessionActor {
         if self.probe_turn_input(&input.key) != input.local {
             return CommitAnswer::Retry;
         }
-        let registry = self.turn_ctx.bridge.tasks.clone();
         let mut result = CommitAnswer::Interrupted;
         let drainer = self.turn_ctx.inbox_drainer.clone();
         with_inbox(&drainer, &input.key, |current| {
@@ -2214,25 +2213,16 @@ impl SessionActor {
                 result = CommitAnswer::Retry;
                 return;
             }
-            let coordinator = self.coordinator.lock().unwrap_or_else(|p| p.into_inner());
-            if !coordinator.matches_version(&observation) {
-                result = CommitAnswer::Retry;
-                return;
+            if let Some(run) = self.running.as_mut() {
+                result = Self::freeze_at_revision(
+                    &self.turn_ctx,
+                    run,
+                    revision,
+                    &observation,
+                    &frozen,
+                    false,
+                );
             }
-            result = registry
-                .if_revision(revision, || {
-                    let Some(run) = self.running.as_mut() else {
-                        return CommitAnswer::Interrupted;
-                    };
-                    if run.turn_cancel.is_cancelled() || run.frozen.is_some() {
-                        return CommitAnswer::Interrupted;
-                    }
-                    run.injection_closed = true;
-                    run.admission_open = false;
-                    run.frozen = Some(frozen.clone());
-                    CommitAnswer::Committed(frozen.clone())
-                })
-                .unwrap_or(CommitAnswer::Retry);
         });
         if matches!(result, CommitAnswer::Committed(_)) {
             self.publish_queue_state();
@@ -3677,6 +3667,11 @@ impl SessionActor {
             admission_open: true,
             injection_closed: false,
             frozen: None,
+            runtime_generation: self
+                .turn_ctx
+                .inbox_drainer
+                .as_ref()
+                .map_or(0, |d| d.runtime_generation()),
             vetoed_through: None,
             pending: None,
             finished_outcome: None,
@@ -4920,35 +4915,104 @@ impl SessionActor {
         self.cancel_resources_reload(false);
     }
 
-    // The worker can die before asking for a ticket. Seal once without
-    // requesting another sample, retaining its original failure or interruption.
-    fn fallback_frozen(&self, key: &TurnKey, candidate: TurnOutcome) -> Arc<FrozenTurn> {
-        let report = if self.turn_ctx.background_task_auto_wake {
-            None
-        } else {
-            let owner = self
-                .turn_ctx
-                .inbox_drainer
-                .as_ref()
-                .and_then(|d| d.background_owner_path())
-                .unwrap_or_else(|| "/root".into());
-            task_cut(&self.turn_ctx)
-                .1
-                .report
-                .for_owner(&owner)
-                .map(Arc::new)
+    /// Called under the generation-bound inbox lock (or by the sole root
+    /// actor). The actor owns local admission exclusively throughout this
+    /// synchronous operation. Never enter the tree from either inner lock.
+    fn freeze_at_revision(
+        ctx: &TurnCtx,
+        run: &mut RunningTurn,
+        revision: u64,
+        observation: &super::tasks::CheckVersion,
+        frozen: &Arc<FrozenTurn>,
+        exiting: bool,
+    ) -> CommitAnswer {
+        let coordinator = ctx
+            .tasks_coordinator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !coordinator.matches_version(observation) {
+            return CommitAnswer::Retry;
+        }
+        ctx.bridge
+            .tasks
+            .if_revision(revision, || {
+                if run.key != frozen.key
+                    || run.frozen.is_some()
+                    || (!exiting && run.turn_cancel.is_cancelled())
+                {
+                    return CommitAnswer::Interrupted;
+                }
+                run.injection_closed = true;
+                run.admission_open = false;
+                run.frozen = Some(frozen.clone());
+                CommitAnswer::Committed(frozen.clone())
+            })
+            .unwrap_or(CommitAnswer::Retry)
+    }
+
+    /// An exiting worker cannot consume input. Rebuild only the host snapshot
+    /// on conflict. Even an interrupted turn must serialize with its own inbox.
+    fn freeze_worker_exit(
+        ctx: &TurnCtx,
+        run: &mut RunningTurn,
+        candidate: TurnOutcome,
+    ) -> Arc<FrozenTurn> {
+        if let Some(frozen) = &run.frozen {
+            return frozen.clone();
+        }
+        let key = run.key.clone();
+        let visit = |callback: &mut dyn FnMut(InboxProbe)| {
+            if let Some(drainer) = &ctx.inbox_drainer {
+                drainer.with_turn_exit(&key.prompt_id, callback);
+            } else {
+                callback(InboxProbe {
+                    owner: "/root".into(),
+                    ..Default::default()
+                });
+            }
         };
-        Arc::new(FrozenTurn {
-            key: key.clone(),
-            candidate,
-            report,
-            vetoed_through: self
-                .running
-                .as_ref()
-                .filter(|r| r.key == *key)
-                .and_then(|r| r.vetoed_through),
-            original_stop: None,
-        })
+        loop {
+            let mut probe = None;
+            visit(&mut |p| probe = Some(p));
+            // A retired generation has no inbox left to arbitrate. Seal only
+            // local input in that case, never consult a successor's task list.
+            let Some(expected) = probe.filter(|p| p.generation == run.runtime_generation) else {
+                let frozen = Arc::new(FrozenTurn {
+                    key,
+                    candidate,
+                    report: None,
+                    vetoed_through: run.vetoed_through,
+                    original_stop: None,
+                });
+                run.admission_open = false;
+                run.injection_closed = true;
+                run.frozen = Some(frozen.clone());
+                return frozen;
+            };
+            let (revision, cut, observation) = task_cut(ctx);
+            let report = if ctx.background_task_auto_wake {
+                None
+            } else {
+                cut.report.for_owner(&expected.owner).map(Arc::new)
+            };
+            let frozen = Arc::new(FrozenTurn {
+                key: key.clone(),
+                candidate: candidate.clone(),
+                report,
+                vetoed_through: run.vetoed_through,
+                original_stop: None,
+            });
+            let mut result = CommitAnswer::Retry;
+            visit(&mut |current| {
+                if current == expected {
+                    result =
+                        Self::freeze_at_revision(ctx, run, revision, &observation, &frozen, true);
+                }
+            });
+            if let CommitAnswer::Committed(frozen) = result {
+                return frozen;
+            }
+        }
     }
 
     fn finalize_turn(&self, frozen: Arc<FrozenTurn>, outcome: TurnOutcome) -> Arc<FinalizedTurn> {
@@ -4976,10 +5040,16 @@ impl SessionActor {
         if run.key != key || run.finished_outcome.is_some() {
             return false;
         }
-        let frozen = run
-            .frozen
-            .clone()
-            .unwrap_or_else(|| self.fallback_frozen(&key, outcome));
+        self.drain_task_events();
+        let run = self
+            .running
+            .as_mut()
+            .expect("matching running turn checked above");
+        let was_open = run.admission_open;
+        let frozen = Self::freeze_worker_exit(&self.turn_ctx, run, outcome);
+        if was_open {
+            self.publish_queue_state();
+        }
         let mut outcome = frozen.candidate.clone();
         for error in worker_error.into_iter().chain(checkpoint_error) {
             match &mut outcome {
@@ -4993,11 +5063,6 @@ impl SessionActor {
                 _ => tracing::warn!(%error,"turn cleanup diagnostic"),
             }
         }
-        if let Some(run) = self.running.as_mut() {
-            run.frozen = Some(frozen);
-            run.injection_closed = true;
-        }
-        self.close_admission();
         let kind = if matches!(
             outcome,
             TurnOutcome::Error { .. } | TurnOutcome::RejectedInteraction { .. }
@@ -5357,7 +5422,7 @@ impl SessionActor {
         let frozen = run
             .frozen
             .take()
-            .unwrap_or_else(|| self.fallback_frozen(&run.key, outcome.clone()));
+            .expect("finished outcome always follows turn closure");
         let finalized = self.finalize_turn(frozen, outcome);
         let outcome = finalized.outcome.clone();
         if !run.is_synthetic_wake {
@@ -5745,10 +5810,7 @@ impl SessionActor {
         let outcome = TurnOutcome::Error {
             message: super::SHUTDOWN_TURN_ERROR.into(),
         };
-        let frozen = run
-            .frozen
-            .take()
-            .unwrap_or_else(|| self.fallback_frozen(&run.key, outcome.clone()));
+        let frozen = Self::freeze_worker_exit(&self.turn_ctx, &mut run, outcome.clone());
         let finalized = self.finalize_turn(frozen, outcome);
         let outcome = finalized.outcome.clone();
         self.turn_ctx.emit_usage().await;
@@ -12123,12 +12185,11 @@ impl Drop for SessionActor {
             let failure = TurnOutcome::Error {
                 message: "session actor exited mid-turn".into(),
             };
-            let finalized = self.running.as_ref().map(|run| {
+            let frozen = self.running.as_mut().map(|run| {
                 run.worker_abort.abort();
-                let frozen = run
-                    .frozen
-                    .clone()
-                    .unwrap_or_else(|| self.fallback_frozen(&run.key, failure.clone()));
+                Self::freeze_worker_exit(&self.turn_ctx, run, failure.clone())
+            });
+            let finalized = frozen.map(|frozen| {
                 let outcome = match &frozen.candidate {
                     TurnOutcome::Completed { .. } | TurnOutcome::Empty => failure.clone(),
                     original => original.clone(),
@@ -12274,49 +12335,331 @@ mod tests {
         assert!(actor.running.as_ref().unwrap().frozen.is_none());
     }
 
+    #[derive(Default)]
+    struct RaceInbox {
+        probe: Mutex<InboxProbe>,
+        visits: std::sync::atomic::AtomicUsize,
+        before_recheck: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentInboxDrainer for RaceInbox {
+        fn runtime_generation(&self) -> u64 {
+            self.probe.lock().unwrap().generation
+        }
+        fn with_turn_input(&self, _: &str, visit: &mut dyn FnMut(InboxProbe)) -> bool {
+            if self.visits.fetch_add(1, Ordering::SeqCst) == 1 {
+                if let Some(hook) = self.before_recheck.lock().unwrap().take() {
+                    hook();
+                }
+            }
+            let probe = self.probe.lock().unwrap();
+            visit(probe.clone());
+            true
+        }
+        async fn drain_ready(&self, _: bool, _: bool, _: &str) -> Result<usize, String> {
+            panic!("a probe must not drain")
+        }
+        fn on_sampling_submitted(&self, _: &[String]) {}
+        fn on_turn_finished_and_claim_next(
+            &self,
+            _: &str,
+            _: &TurnOutcome,
+            _: bool,
+            _: bool,
+        ) -> Option<super::super::NextAgentTurn> {
+            None
+        }
+    }
+    // Stop immediately before acquiring the inbox lock for the second time.
+    // The competing thread can commit an exit even with task events stalled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bg_contract_commit_races_inbox_versions() {
-        #[derive(Default)]
-        struct Inbox(Mutex<InboxProbe>);
-        #[async_trait::async_trait]
-        impl AgentInboxDrainer for Inbox {
-            fn runtime_generation(&self) -> u64 {
-                self.0.lock().unwrap().generation
+    async fn bg_contract_abnormal_exit_rechecks_inbox_and_terminal() {
+        for (steer, exit) in [(true, false), (false, true), (true, true)] {
+            race_worker_exit(steer, exit).await;
+        }
+    }
+
+    async fn race_worker_exit(steer: bool, exit: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, key, reply, _events) = bg_actor(&dir).await;
+        let tasks = actor.turn_ctx.bridge.tasks.clone();
+        let id = tasks.register_reserved_full(
+            tasks.reserve_capacity().unwrap(),
+            "service".into(),
+            0,
+            Default::default(),
+            None,
+            None,
+            None,
+            tools::TaskRegistration::background(true),
+        );
+        let inbox = Arc::new(RaceInbox::default());
+        inbox.probe.lock().unwrap().owner = "/root/worker".into();
+        actor.turn_ctx.inbox_drainer = Some(inbox.clone());
+        let (entered, ready) = std::sync::mpsc::channel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let release = barrier.clone();
+        *inbox.before_recheck.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            release.wait();
+        }));
+        let competing = inbox.clone();
+        let thread = std::thread::spawn(move || {
+            if ready
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err()
+            {
+                return false;
             }
-            fn with_turn_input(&self, _: &str, visit: &mut dyn FnMut(InboxProbe)) -> bool {
-                let probe = self.0.lock().unwrap();
-                visit(probe.clone());
-                true
+            if steer {
+                let mut probe = competing.probe.lock().unwrap();
+                probe.version += 1;
+                probe.steer = true;
             }
-            async fn drain_ready(&self, _: bool, _: bool, _: &str) -> Result<usize, String> {
-                panic!("a probe must not drain")
-            }
-            fn on_sampling_submitted(&self, _: &[String]) {}
-            fn on_turn_finished_and_claim_next(
-                &self,
-                _: &str,
-                _: &TurnOutcome,
-                _: bool,
-                _: bool,
-            ) -> Option<super::super::NextAgentTurn> {
-                None
+            let completed = !exit
+                || tasks
+                    .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+                    .is_some();
+            barrier.wait();
+            completed
+        });
+        let (tx, report) = oneshot::channel();
+        actor
+            .turn_ctx
+            .events
+            .downgrade()
+            .subscribe_report(&key.prompt_id, tx);
+        actor.running.as_ref().unwrap().turn_cancel.cancel();
+        let error = TurnOutcome::Error {
+            message: "worker panic".into(),
+        };
+        actor
+            .handle_turn_finished(TurnFinished {
+                key,
+                outcome: error.clone(),
+                worker_error: Some("worker panic".into()),
+                checkpoint_error: None,
+            })
+            .await;
+        drop(inbox.before_recheck.lock().unwrap().take());
+        assert!(thread.join().unwrap(), "exit skipped inbox revalidation");
+        assert_eq!(reply.await.unwrap(), error);
+        let report = report.await.unwrap().unwrap();
+        assert_eq!(report.owner_agent_path, "/root/worker");
+        assert!(
+            inbox.visits.load(Ordering::SeqCst) >= 3,
+            "conflict must trigger revalidation"
+        );
+        if exit {
+            assert_eq!(report.detached_finished[0].exit_code, Some(7));
+            assert!(report.detached_running.is_empty());
+        } else {
+            assert_eq!(report.detached_running.len(), 1);
+            assert!(report.detached_finished.is_empty());
+        }
+        assert_eq!(inbox.probe.lock().unwrap().steer, steer);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_contract_commit_races_barrier_matrix() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Point {
+            AfterProbe,
+            BeforeCommit,
+            AfterCommit,
+        }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Change {
+            User,
+            Agent,
+            Queue,
+            Passive,
+            Exit,
+            Cancel,
+            Stale,
+        }
+        use Change::*;
+        use Point::*;
+        for point in [AfterProbe, BeforeCommit, AfterCommit] {
+            for change in [User, Agent, Queue, Passive, Exit, Cancel, Stale] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
+                let inbox = Arc::new(RaceInbox::default());
+                actor.turn_ctx.inbox_drainer = Some(inbox.clone());
+                let tasks = actor.turn_ctx.bridge.tasks.clone();
+                let id = tasks.register_reserved_full(
+                    tasks.reserve_capacity().unwrap(),
+                    "service".into(),
+                    0,
+                    Default::default(),
+                    None,
+                    None,
+                    None,
+                    tools::TaskRegistration::background(true),
+                );
+                let cancel = actor.running.as_ref().unwrap().turn_cancel.clone();
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let gate = barrier.clone();
+                let remote = inbox.clone();
+                let target = key.clone();
+                let writer = tokio::spawn(async move {
+                    gate.wait().await;
+                    let mut command = None;
+                    match change {
+                        Agent | Passive => {
+                            let mut p = remote.probe.lock().unwrap();
+                            p.version += 1;
+                            p.steer = change == Agent;
+                        }
+                        Exit => {
+                            tasks
+                                .commit_terminal(
+                                    &id,
+                                    tools::TerminationReason::Exited(7),
+                                    false,
+                                    false,
+                                    None,
+                                )
+                                .unwrap();
+                        }
+                        Cancel => cancel.cancel(),
+                        Queue | User => {
+                            let (respond_to, rx) = oneshot::channel();
+                            let route = if change == Queue {
+                                FollowUpRoute::Queue
+                            } else {
+                                FollowUpRoute::SteerCurrent {
+                                    expected_target: target,
+                                }
+                            };
+                            command = Some((
+                                PromptRequest {
+                                    prompt_id: "other".into(),
+                                    text: "accepted".into(),
+                                    image_spans: vec![],
+                                    route,
+                                    respond_to,
+                                    accepted_to: None,
+                                    client_submission: None,
+                                    start_if_idle: true,
+                                },
+                                rx,
+                            ));
+                        }
+                        Stale => {}
+                    }
+                    command
+                });
+                let state = BackgroundTurnState::new(key.clone());
+                let before = state.clone();
+                assert_eq!(actor.probe_turn_input(&key).state, InputState::Empty);
+                let mut ticket = (point != AfterProbe).then(|| bg_ticket(&mut actor, &key));
+                let mut commits = 0;
+                if point == AfterCommit {
+                    assert!(matches!(
+                        actor.commit_background_turn(ticket.take().unwrap()),
+                        CommitAnswer::Committed(_)
+                    ));
+                    commits += 1;
+                }
+                barrier.wait().await;
+                let mut pending = None;
+                if let Some((cmd, rx)) = writer.await.unwrap() {
+                    actor.handle_prompt(cmd).await;
+                    pending = Some(rx);
+                }
+                if change == Stale {
+                    let stale = TurnKey {
+                        prompt_id: key.prompt_id.clone(),
+                        generation: key.generation - 1,
+                    };
+                    actor
+                        .handle_turn_finished(TurnFinished {
+                            key: stale,
+                            outcome: TurnOutcome::Empty,
+                            worker_error: None,
+                            checkpoint_error: None,
+                        })
+                        .await;
+                }
+                if let Some(ticket) = ticket {
+                    match (change, actor.commit_background_turn(ticket)) {
+                        (Cancel, CommitAnswer::Interrupted) => {}
+                        (Stale, CommitAnswer::Committed(_)) => commits += 1,
+                        (Agent | Passive | User | Queue | Exit, CommitAnswer::Retry) => {}
+                        _ => panic!("unexpected decision for {change:?} at {point:?}"),
+                    }
+                }
+                if commits == 0 {
+                    let check = BackgroundCheck::finish(
+                        &actor.turn_ctx,
+                        state.clone(),
+                        1,
+                        TurnOutcome::Empty,
+                        None,
+                    );
+                    match (change, actor.check_background_turn(check)) {
+                        (Cancel, BackgroundAnswer::Interrupted) => {}
+                        (Agent | User, BackgroundAnswer::ContinueInput(_)) => {}
+                        (Queue | Passive | Exit | Stale, BackgroundAnswer::Ready(ticket)) => {
+                            assert!(matches!(
+                                actor.commit_background_turn(ticket),
+                                CommitAnswer::Committed(_)
+                            ));
+                            commits += 1;
+                        }
+                        _ => panic!("unexpected recheck for {change:?} at {point:?}"),
+                    }
+                }
+                let run = actor.running.as_ref().unwrap();
+                assert_eq!(run.key, key);
+                assert_eq!(state, before);
+                assert_eq!(
+                    commits,
+                    usize::from(point == AfterCommit || !matches!(change, Cancel | Agent | User))
+                );
+                assert_eq!(run.injection_closed, commits == 1);
+                if let Some(frozen) = &run.frozen {
+                    let report = frozen.report.as_ref().unwrap();
+                    if change == Exit && point != AfterCommit {
+                        assert_eq!(report.detached_finished[0].exit_code, Some(7));
+                    } else {
+                        assert_eq!(report.detached_running.len(), 1);
+                    }
+                }
+                if let Some(mut rx) = pending {
+                    assert_eq!(actor.queued.len(), 1, "{point:?} {change:?}");
+                    assert_eq!(
+                        actor.queued[0].inject_target.is_some(),
+                        change == User && point != AfterCommit
+                    );
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                }
+                assert_eq!(inbox.probe.lock().unwrap().steer, change == Agent);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_contract_commit_races_inbox_versions() {
         let dir = tempfile::tempdir().unwrap();
         let (mut actor, key, _rx, _events) = bg_actor(&dir).await;
-        let inbox = Arc::new(Inbox::default());
+        let inbox = Arc::new(RaceInbox::default());
         actor.turn_ctx.inbox_drainer = Some(inbox.clone());
         let mut turn = BackgroundTurnState::new(key.clone());
         let before = turn.clone();
         let passive = bg_ticket(&mut actor, &key);
-        inbox.0.lock().unwrap().version += 1;
+        inbox.probe.lock().unwrap().version += 1;
         assert!(matches!(
             actor.commit_background_turn(passive),
             CommitAnswer::Retry
         ));
         let active = bg_ticket(&mut actor, &key);
         {
-            let mut probe = inbox.0.lock().unwrap();
+            let mut probe = inbox.probe.lock().unwrap();
             probe.steer = true;
             probe.version += 1;
         }
@@ -12329,16 +12672,16 @@ mod tests {
         let BackgroundAnswer::ContinueInput(input) = actor.check_background_turn(request) else {
             panic!()
         };
-        inbox.0.lock().unwrap().version += 1;
+        inbox.probe.lock().unwrap().version += 1;
         assert!(matches!(
             actor.claim_background_input(input),
             InputClaim::Retry
         ));
         assert_eq!(turn, before);
-        inbox.0.lock().unwrap().steer = false;
+        inbox.probe.lock().unwrap().steer = false;
         let stale =
             BackgroundCheck::finish(&actor.turn_ctx, turn.clone(), 1, TurnOutcome::Empty, None);
-        inbox.0.lock().unwrap().generation += 1;
+        inbox.probe.lock().unwrap().generation += 1;
         assert!(matches!(
             actor.check_background_turn(stale),
             BackgroundAnswer::Interrupted
@@ -12351,7 +12694,7 @@ mod tests {
         let CommitAnswer::Committed(frozen) = actor.commit_background_turn(ticket) else {
             panic!()
         };
-        inbox.0.lock().unwrap().steer = true;
+        inbox.probe.lock().unwrap().steer = true;
         assert_eq!(
             frozen.report.as_ref().unwrap().reason,
             Some(protocol::BackgroundReportReason::MissingReport)
@@ -12387,6 +12730,7 @@ mod tests {
             vec![],
         );
         actor.turn_ctx.background_task_auto_wake = false;
+        actor.next_turn_generation = 2; // Leave a prior generation for stale receipts.
         let (reply, rx) = oneshot::channel();
         assert!(actor.start_turn("t1".into(), bg_prompt(), reply).await);
         let key = actor.running.as_ref().unwrap().key.clone();
@@ -12416,13 +12760,87 @@ mod tests {
                 a.running.as_ref().unwrap().injection_closed,
             )
         };
+        // Stop the fixture worker before taking an exact history baseline.
+        actor.running.as_ref().unwrap().worker_abort.abort();
+        let _ = actor.finished_rx.recv().await.unwrap();
+        let chat = actor.turn_ctx.chat.clone();
+        chat.push_item(protocol::ConversationItem::system_reminder(
+            "probe sentinel",
+        ))
+        .await
+        .unwrap();
+        let history =
+            serde_json::to_value(chat.items().await.unwrap().iter().collect::<Vec<_>>()).unwrap();
+        let persisted = tokio::fs::read(chat.path()).await.unwrap();
+        let mut repeated = super::super::stationarity::IdenticalToolCallRun::default();
+        for _ in 0..8 {
+            repeated.observe("same", "bash", false);
+        }
+        assert!(repeated.take_nudge());
         let before = state(&actor);
         let probe = actor.probe_turn_input(&key);
         assert_eq!(probe.state, InputState::Ready);
         assert_eq!(actor.probe_turn_input(&key), probe);
         assert_eq!(state(&actor), before);
-        actor.queue_begin_edit("steer".into());
-        assert_eq!(actor.probe_turn_input(&key).state, InputState::Editing);
+        // Drive the actual worker claim with a ticket invalidated by an edit.
+        // Retry must leave both the previous signature and its nudge intact.
+        let mut ctx = actor.turn_ctx.clone();
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        ctx.cmd_tx = tx;
+        let cancel = CancellationToken::new();
+        let request = BackgroundCheck::finish(
+            &ctx,
+            BackgroundTurnState::new(key.clone()),
+            1,
+            TurnOutcome::Empty,
+            None,
+        );
+        let worker = async {
+            let BackgroundAnswer::ContinueInput(input) =
+                ctx.check_background_turn(request, &cancel).await
+            else {
+                panic!("expected steer")
+            };
+            super::super::turn::continue_background_input(
+                &ctx,
+                input,
+                &cancel,
+                &mut repeated,
+                &mut crate::subagents::ModelDirectives::default(),
+            )
+            .await
+        };
+        let control = async {
+            let Some(SessionCommand::CheckBackgroundTurn {
+                request,
+                respond_to,
+            }) = commands.recv().await
+            else {
+                panic!("missing check")
+            };
+            assert!(respond_to
+                .send(actor.check_background_turn(*request))
+                .is_ok());
+            actor.queue_begin_edit("steer".into());
+            assert_eq!(actor.probe_turn_input(&key).state, InputState::Editing);
+            let Some(SessionCommand::ClaimBackgroundInput { input, respond_to }) =
+                commands.recv().await
+            else {
+                panic!("missing claim")
+            };
+            assert!(respond_to.send(actor.claim_background_input(input)).is_ok());
+        };
+        let (retry, ()) = tokio::join!(worker, control);
+        assert!(retry.unwrap().is_none());
+        assert_eq!(state(&actor), before);
+        assert_eq!(
+            history,
+            serde_json::to_value(chat.items().await.unwrap().iter().collect::<Vec<_>>()).unwrap()
+        );
+        assert_eq!(persisted, tokio::fs::read(chat.path()).await.unwrap());
+        assert_eq!(repeated.run_len, 8);
+        assert_eq!(repeated.observe("same", "bash", false), 9);
+        assert!(!repeated.take_nudge());
         actor.queue_abort_edit(false).await;
         assert_ne!(actor.probe_turn_input(&key).version, probe.version);
         let request = BackgroundCheck::finish(

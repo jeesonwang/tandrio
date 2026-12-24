@@ -556,6 +556,9 @@ impl AgentInboxDrainer for AgentInboxDrainerSlot {
     fn with_turn_input(&self, id: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
         self.bound().is_some_and(|d| d.with_turn_input(id, visit))
     }
+    fn with_turn_exit(&self, id: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
+        self.bound().is_some_and(|d| d.with_turn_exit(id, visit))
+    }
     fn finalize_background_turn(
         &self,
         frozen: Arc<crate::FrozenTurn>,
@@ -2088,6 +2091,40 @@ struct NodeInboxDrainer {
 }
 
 impl NodeInboxDrainer {
+    fn visit_turn_input(
+        &self,
+        id: &str,
+        exiting: bool,
+        visit: &mut dyn FnMut(crate::InboxProbe),
+    ) -> bool {
+        let (Some(shared), Some(sid)) = (self.shared.upgrade(), self.resolve_session_id()) else {
+            return false;
+        };
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(node) = state.nodes_by_session.get(&sid) else {
+            return false;
+        };
+        if !exiting
+            && (state.admission_mode() != AdmissionMode::Open
+                || shared.fence.is_closed()
+                || state.interrupt_requested(&sid, id))
+            || state
+                .runtimes_by_session
+                .get(&sid)
+                .is_some_and(|rt| rt.runtime_gen != self.runtime_gen || (!exiting && rt.stopping))
+            || sid != shared.root_session_id && !state.can_finish_turn(&sid, self.runtime_gen, id)
+        {
+            return false;
+        }
+        visit(crate::InboxProbe {
+            generation: self.runtime_gen,
+            version: node.inbox.revision,
+            steer: node.inbox.has_pending_steer(),
+            owner: node.canonical_path.clone(),
+        });
+        true
+    }
+
     fn for_session(shared: &Arc<SharedTree>, session_id: String, runtime_gen: u64) -> Arc<Self> {
         Arc::new(Self {
             shared: Arc::downgrade(shared),
@@ -2397,31 +2434,11 @@ impl AgentInboxDrainer for NodeInboxDrainer {
     }
 
     fn with_turn_input(&self, id: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
-        let (Some(shared), Some(sid)) = (self.shared.upgrade(), self.resolve_session_id()) else {
-            return false;
-        };
-        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(node) = state.nodes_by_session.get(&sid) else {
-            return false;
-        };
-        if state.admission_mode() != AdmissionMode::Open
-            || shared.fence.is_closed()
-            || state.interrupt_requested(&sid, id)
-            || state
-                .runtimes_by_session
-                .get(&sid)
-                .is_some_and(|rt| rt.runtime_gen != self.runtime_gen || rt.stopping)
-            || sid != shared.root_session_id && !state.can_finish_turn(&sid, self.runtime_gen, id)
-        {
-            return false;
-        }
-        visit(crate::InboxProbe {
-            generation: self.runtime_gen,
-            version: node.inbox.revision,
-            steer: node.inbox.has_pending_steer(),
-            owner: node.canonical_path.clone(),
-        });
-        true
+        self.visit_turn_input(id, false, visit)
+    }
+
+    fn with_turn_exit(&self, id: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
+        self.visit_turn_input(id, true, visit)
     }
 
     fn finalize_background_turn(
