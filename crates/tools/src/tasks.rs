@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::backends::CommandHandle;
 use crate::presentation::ToolDisplayStatus;
@@ -160,6 +161,17 @@ pub struct TaskRecordSnapshot {
     pub needs_model_delivery: bool,
     #[serde(default = "default_true")]
     pub origin_branch_active: bool,
+}
+
+impl TaskRecordSnapshot {
+    pub(crate) fn confirmed_termination(&self) -> Option<&TerminationReason> {
+        if self.phase != TaskPhase::Terminal || self.cleanup_unconfirmed {
+            return None;
+        }
+        self.termination
+            .as_ref()
+            .filter(|reason| !matches!(reason, TerminationReason::Unknown))
+    }
 }
 
 fn default_true() -> bool {
@@ -332,6 +344,30 @@ pub struct TaskSnapshot {
     pub command: String,
     pub status: TaskStatus,
     pub output: String,
+}
+
+/// The disposition at the batch decision point. Deadline applies only to pending IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaitReason {
+    Snapshot,
+    Completed,
+    Deadline,
+    Cancelled,
+    NotFound,
+    Unconfirmed,
+}
+
+#[derive(Debug)]
+pub struct WaitItem {
+    pub task_id: String,
+    pub snapshot: Option<TaskSnapshot>,
+    pub record: Option<TaskRecordSnapshot>,
+    pub reason: WaitReason,
+}
+
+#[derive(Debug)]
+pub struct WaitBatch {
+    pub items: Vec<WaitItem>,
 }
 
 /// Live background command, without status or output.
@@ -1199,6 +1235,10 @@ impl TaskRegistry {
 
     pub fn snapshot(&self, id: &str) -> Option<TaskSnapshot> {
         let inner = self.inner.lock().expect("task registry");
+        self.snapshot_in(&inner, id)
+    }
+
+    fn snapshot_in(&self, inner: &RegistryInner, id: &str) -> Option<TaskSnapshot> {
         let Some(task) = inner.tasks.get(id) else {
             let saved = inner.log_store.as_ref()?.record_snapshot(id)?;
             let status = match saved.termination {
@@ -1283,6 +1323,10 @@ impl TaskRegistry {
 
     pub fn record_snapshot(&self, id: &str) -> Option<TaskRecordSnapshot> {
         let inner = self.inner.lock().expect("task registry");
+        self.record_snapshot_in(&inner, id)
+    }
+
+    fn record_snapshot_in(&self, inner: &RegistryInner, id: &str) -> Option<TaskRecordSnapshot> {
         let stored = inner
             .log_store
             .as_ref()
@@ -1410,32 +1454,105 @@ impl TaskRegistry {
         ids: &[String],
         timeout_ms: u64,
     ) -> Vec<(String, Option<TaskSnapshot>)> {
-        let snapshots = || {
-            ids.iter()
-                .map(|id| (id.clone(), self.snapshot(id)))
-                .collect::<Vec<_>>()
-        };
-        if timeout_ms == 0 {
-            return snapshots();
-        }
+        self.wait_all_with_reason(ids, timeout_ms, &CancellationToken::new())
+            .await
+            .items
+            .into_iter()
+            .map(|item| (item.task_id, item.snapshot))
+            .collect()
+    }
+
+    /// Pin the requested tasks through the final sample. The registry lock also
+    /// serializes terminal publication, so log flushing cannot upgrade a poll.
+    pub async fn wait_all_with_reason(
+        &self,
+        ids: &[String],
+        timeout_ms: u64,
+        cancel: &CancellationToken,
+    ) -> WaitBatch {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        loop {
-            let pending: Vec<String> = ids
-                .iter()
-                .filter(|id| {
-                    self.snapshot(id)
-                        .is_some_and(|snap| snap.status.is_waiting_for_completion())
+        let _waiters: Vec<_> = {
+            let inner = self.inner.lock().expect("task registry");
+            ids.iter()
+                .filter_map(|id| inner.tasks.get(id))
+                .map(|task| {
+                    task.active_waiters.fetch_add(1, Ordering::AcqRel);
+                    ActiveWaiter {
+                        active_waiters: task.active_waiters.clone(),
+                        tasks: self.clone(),
+                    }
                 })
-                .cloned()
-                .collect();
-            if pending.is_empty() {
-                return snapshots();
+                .collect()
+        };
+        loop {
+            let notified = {
+                let inner = self.inner.lock().expect("task registry");
+                let pending = if timeout_ms == 0 {
+                    Some(WaitReason::Snapshot)
+                } else if cancel.is_cancelled() {
+                    Some(WaitReason::Cancelled)
+                } else if tokio::time::Instant::now() >= deadline {
+                    Some(WaitReason::Deadline)
+                } else {
+                    None
+                };
+                let mut items = Vec::with_capacity(ids.len());
+                let mut next = None;
+                for id in ids {
+                    // CleanupAttempt can publish Unconfirmed under the status
+                    // mutex alone. Subscribe before reading that status.
+                    let notification =
+                        inner
+                            .tasks
+                            .get(id)
+                            .filter(|_| pending.is_none())
+                            .map(|task| {
+                                let mut notified = Box::pin(task.notify.clone().notified_owned());
+                                notified.as_mut().enable();
+                                notified
+                            });
+                    let snapshot = self.snapshot_in(&inner, id);
+                    let record = self.record_snapshot_in(&inner, id);
+                    let reason = match (&snapshot, &record) {
+                        (None, _) => WaitReason::NotFound,
+                        (_, Some(r)) if r.phase == TaskPhase::Terminal => {
+                            if r.confirmed_termination().is_none() {
+                                WaitReason::Unconfirmed
+                            } else if timeout_ms == 0 {
+                                WaitReason::Snapshot
+                            } else {
+                                WaitReason::Completed
+                            }
+                        }
+                        (Some(s), _) if s.status.is_waiting_for_completion() => {
+                            if let Some(reason) = pending {
+                                reason
+                            } else if let Some(notified) = notification {
+                                next = Some(notified);
+                                break;
+                            } else {
+                                WaitReason::Unconfirmed
+                            }
+                        }
+                        _ => WaitReason::Unconfirmed,
+                    };
+                    items.push(WaitItem {
+                        task_id: id.clone(),
+                        snapshot,
+                        record,
+                        reason,
+                    });
+                }
+                match next {
+                    Some(n) => n,
+                    None => return WaitBatch { items },
+                }
+            };
+            tokio::select! {
+                _ = notified => {},
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::sleep_until(deadline) => {},
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return snapshots();
-            }
-            let _ = self.wait(&pending[0], remaining.as_millis() as u64).await;
         }
     }
 

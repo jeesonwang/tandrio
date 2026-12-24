@@ -3481,3 +3481,152 @@ async fn untrusted_parallel_bash_skips_later_calls_after_rejection() {
     assert_eq!(perm.once_count(), 1);
     chat.shutdown_history().await.unwrap();
 }
+
+#[tokio::test]
+async fn bg_contract_wait_evidence_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Arc::new(ToolBridge::mvp());
+    let id =
+        bridge
+            .tasks
+            .insert_test_task("exit 7", Default::default(), tools::TaskStatus::Running);
+    bridge
+        .tasks
+        .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+        .unwrap();
+    let (ctx, chat, _rx) = turn_ctx(
+        dir.path().to_owned(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        bridge,
+    )
+    .await;
+    let args = serde_json::json!({"task_id":id}).to_string();
+    run_tool_calls(
+        vec![
+            tool_call("stop", "kill_task", &args),
+            tool_call("get", "get_task_output", &args),
+        ],
+        &ctx,
+        &CancellationToken::new(),
+    )
+    .await;
+    let rows = persisted_results(&chat).await;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(
+            row.3
+                .contains(&format!("{id} termination_reason: exited (7)")),
+            "{row:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_wait_evidence_writer_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Arc::new(ToolBridge::mvp());
+    let tasks = bridge.tasks.clone();
+    let id = tasks.insert_test_task("exit 7", Default::default(), tools::TaskStatus::Running);
+    let (ctx, chat, _rx) = turn_ctx(
+        dir.path().to_owned(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        bridge,
+    )
+    .await;
+    tasks.force_reclaim_undelivered_slot(&id);
+    let gate = chat::arm_writer_pause_for_test(&chat.path(), chat::WriterPause::HistoryStreamWrite);
+    let args = serde_json::json!({"task_id":id,"timeout_ms":5}).to_string();
+    let handle = tokio::spawn(async move {
+        run_tool_calls(
+            vec![tool_call("wait", "get_task_output", &args)],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    let entered = timeout(Duration::from_secs(5), gate.wait_entered()).await;
+    tasks
+        .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+        .unwrap();
+    gate.release();
+    entered.unwrap();
+    assert!(matches!(handle.await.unwrap(), ToolBatch::Continue));
+    let items = chat.items().await.unwrap();
+    let ConversationItem::ToolResult(row) = items.last().unwrap() else {
+        panic!("missing result")
+    };
+    assert!(!row.content.contains("exited (7)"));
+    let obs = &row.display.as_ref().unwrap()["task_observations"][0];
+    assert_eq!(obs["wait_timed_out"], true);
+    assert!(obs["visible_proof"].is_null());
+    assert!(tasks.record_snapshot(&id).unwrap().needs_model_delivery);
+}
+
+#[tokio::test]
+async fn bg_contract_wait_evidence_deferred_stream() {
+    use shell::session::tool_calls::StreamToolDispatcher;
+    let dir = tempfile::tempdir().unwrap();
+    let bridge =
+        Arc::new(ToolBridge::mvp().with_tools_config(
+            tools::ToolsConfig::default().with_mode(tools::ToolsLoadMode::Catalog),
+        ));
+    let id =
+        bridge
+            .tasks
+            .insert_test_task("exit 7", Default::default(), tools::TaskStatus::Exited(7));
+    let (ctx, chat, _rx) = turn_ctx(
+        dir.path().to_owned(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        bridge,
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    run_tool_calls(
+        vec![tool_call(
+            "search",
+            "tool_search",
+            r#"{"query":"select:get_task_output, kill_task"}"#,
+        )],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+    let calls: Vec<_> = ["get_task_output", "kill_task"]
+        .into_iter()
+        .map(|name| {
+            let call = tool_call(
+                name,
+                "tool_call",
+                &serde_json::json!({"name":name,"arguments":{"task_id":id}}).to_string(),
+            );
+            dispatcher.push(call.clone());
+            call
+        })
+        .collect();
+    assert!(matches!(
+        dispatcher.finish_batch(calls).await,
+        ToolBatch::Continue
+    ));
+    let items = chat.items().await.unwrap();
+    let mut count = 0;
+    for item in items.iter() {
+        let ConversationItem::ToolResult(row) = item else {
+            continue;
+        };
+        if row.tool_call_id == "search" {
+            continue;
+        }
+        let obs = &row.display.as_ref().unwrap()["task_observations"][0];
+        assert_eq!(obs["bridged"], true, "{row:?}");
+        assert_eq!(obs["tool_call_id"], row.tool_call_id);
+        assert_eq!(obs["task_id"], id);
+        assert_eq!(obs["exit_code"], 7);
+        assert!(obs["visible_proof"].is_object());
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}

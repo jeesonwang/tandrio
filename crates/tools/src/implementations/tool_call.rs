@@ -188,6 +188,18 @@ pub fn resolve_deferred_tool_call(
     })
 }
 
+impl crate::TaskOperation {
+    /// Validate typed results against the authorized target, including the
+    /// registered origin returned by resolve_deferred_tool_call.
+    pub fn matches_execution(self, name: &str, origin: &crate::ToolOrigin) -> bool {
+        matches!(origin, crate::ToolOrigin::Builtin)
+            && matches!(
+                (self, name),
+                (Self::GetTaskOutput, "get_task_output") | (Self::KillTask, "kill_task")
+            )
+    }
+}
+
 pub struct ToolCallTool;
 
 #[async_trait]

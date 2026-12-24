@@ -48,13 +48,13 @@ impl Tool for KillTaskTool {
         "kill stop cancel terminate background task bash"
     }
 
-    async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
+    async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let id = args.task_id.as_str();
-        match self
+        let outcome = self
             .tasks
             .kill_with_origin(id, crate::tasks::StopOrigin::Model)
-            .await
-        {
+            .await;
+        let mut result = match outcome {
             KillOutcome::Killed => with_kill_display(
                 ToolRunResult::new(
                     true,
@@ -94,7 +94,41 @@ impl Tool for KillTaskTool {
                     message,
                 )
             }
+        };
+        use crate::WaitReason;
+        let record = self.tasks.record_snapshot(id);
+        let reason = match outcome {
+            KillOutcome::NotFound => WaitReason::NotFound,
+            KillOutcome::Unconfirmed => WaitReason::Unconfirmed,
+            _ if record
+                .as_ref()
+                .and_then(crate::TaskRecordSnapshot::confirmed_termination)
+                .is_some() =>
+            {
+                WaitReason::Completed
+            }
+            _ => WaitReason::Unconfirmed,
+        };
+        let mut observation = crate::TaskObservation::new(
+            ctx,
+            crate::TaskOperation::KillTask,
+            id,
+            0,
+            reason,
+            record.as_ref(),
+        );
+        if outcome != KillOutcome::NotFound {
+            result.prompt_text.push('\n');
+            let budget = MAX_DISPLAY_BYTES.saturating_sub(result.prompt_text.len());
+            crate::presentation::append_terminal_line(
+                &mut result.prompt_text,
+                &mut observation,
+                record.as_ref(),
+                budget,
+            );
         }
+        result.task_observations.push(observation);
+        result
     }
 }
 

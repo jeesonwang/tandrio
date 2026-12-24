@@ -2404,6 +2404,7 @@ async fn process_conversation_turn_inner(
                 batch: ToolBatch::Continue,
                 any_succeeded,
                 succeeded_call_ids,
+                task_observations: _task_observations,
             } => {
                 for (call_id, taken) in consumed_ordered.into_iter().rev() {
                     if !succeeded_call_ids.contains(&call_id) {

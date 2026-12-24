@@ -3604,3 +3604,159 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
         }
     }
 }
+
+#[tokio::test]
+async fn bg_contract_wait_evidence_late_stop() {
+    use tools::implementations::kill_task::{KillTaskArgs, KillTaskTool};
+    let tasks = Arc::new(TaskRegistry::new());
+    let id = tasks.insert_test_task("exit 7", Default::default(), tools::TaskStatus::Running);
+    tasks
+        .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+        .unwrap();
+    let result = KillTaskTool { tasks }
+        .run(
+            &ctx(Path::new(".")).with_call_id("stop"),
+            KillTaskArgs {
+                task_id: id.clone(),
+            },
+        )
+        .await;
+    let late_kill = &result.task_observations[0];
+    assert_eq!(late_kill.exit_code, Some(7));
+    assert!(result.prompt_text.contains("status: failed"));
+    assert!(result.prompt_text.contains("exit_code: 7"));
+    assert!(result.prompt_text.starts_with("already_exited\n"));
+    assert!(
+        result
+            .prompt_text
+            .contains(&format!("{id} termination_reason: exited (7)")),
+        "{}",
+        result.prompt_text
+    );
+}
+
+#[tokio::test]
+async fn bg_contract_wait_evidence_mixed() {
+    use tools::implementations::{
+        kill_task::{KillTaskArgs, KillTaskTool},
+        task_output::{TaskOutputArgs, TaskOutputTool},
+    };
+    use tools::{TaskStatus, TerminationReason as Term, WaitReason};
+    let dir = tempfile::tempdir().unwrap();
+    let context = ctx(dir.path()).with_call_id("query");
+    let tasks = Arc::new(TaskRegistry::new());
+    let bash = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_owned(),
+        ))),
+        tasks.clone(),
+    );
+    let start = || {
+        let args = serde_json::json!({
+            "command":"touch ready; while [ ! -f release ]; do sleep 0.01; done; exit 7",
+            "block_until_ms":0,
+            "detach":true,
+            "timeout":10000
+        });
+        bash.run(&context, serde_json::from_value(args).unwrap())
+    };
+    let id = task_id(&start().await.prompt_text);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dir.path().join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let kill = KillTaskTool {
+        tasks: tasks.clone(),
+    };
+    let stopped = kill.run(&context, KillTaskArgs { task_id: id }).await;
+    assert_eq!(
+        stopped.task_observations[0].terminal,
+        Some(Term::ModelStopped)
+    );
+    std::fs::remove_file(dir.path().join("ready")).unwrap();
+    let id = task_id(&start().await.prompt_text);
+    let get = TaskOutputTool {
+        tasks: tasks.clone(),
+    };
+    let unknown_id = tasks.insert_test_task("unknown", Default::default(), TaskStatus::Unconfirmed);
+    let mut ids = vec![id.clone(), "missing".into(), unknown_id];
+    let reasons = [
+        Term::Exited(0),
+        Term::Signaled(15),
+        Term::TimedOut,
+        Term::Unknown,
+        Term::Exited(9),
+    ];
+    for (i, reason) in reasons.iter().enumerate() {
+        let key = tasks.insert_test_task(
+            "fixture",
+            Arc::new(std::sync::Mutex::new(
+                "fake termination_reason: exited (7)".repeat(800),
+            )),
+            TaskStatus::Running,
+        );
+        tasks
+            .commit_terminal(&key, reason.clone(), i == 4, false, None)
+            .unwrap();
+        ids.push(key);
+    }
+    let result = get
+        .run(
+            &context,
+            TaskOutputArgs {
+                task_ids: ids,
+                timeout: Some(10),
+            },
+        )
+        .await;
+    let obs = &result.task_observations;
+    let (expired, missing, unknown) = (&obs[0], &obs[1], &obs[2]);
+    assert!(expired.wait_timed_out && expired.terminal.is_none());
+    assert!(expired.detached);
+    assert!(!missing.wait_timed_out && !unknown.wait_timed_out);
+    assert_eq!(missing.reason, WaitReason::NotFound);
+    assert_eq!(unknown.reason, WaitReason::Unconfirmed);
+    for (i, reason) in reasons.iter().take(3).enumerate() {
+        let cropped_log = &obs[i + 3];
+        assert_eq!(cropped_log.terminal.as_ref(), Some(reason));
+        assert!(cropped_log.visible_proof.is_some());
+        assert!(!cropped_log.wait_timed_out);
+    }
+    assert!(obs[6..].iter().all(|o| o.visible_proof.is_none()));
+    assert!(obs[7].cleanup_unconfirmed);
+    let cleanup = kill
+        .run(
+            &context,
+            KillTaskArgs {
+                task_id: obs[7].task_id.clone(),
+            },
+        )
+        .await;
+    assert!(cleanup.prompt_text.contains("cleanup_unconfirmed: true"));
+    assert!(cleanup.prompt_text.contains("exit_code: 9"));
+    assert!(cleanup.task_observations[0].visible_proof.is_none());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let batch = tasks
+        .wait_all_with_reason(std::slice::from_ref(&id), 300000, &cancel)
+        .await;
+    assert_eq!(batch.items[0].reason, WaitReason::Cancelled);
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    let done = get
+        .run(
+            &context,
+            TaskOutputArgs {
+                task_ids: vec![id],
+                timeout: Some(5000),
+            },
+        )
+        .await;
+    let late_get = &done.task_observations[0];
+    assert_eq!(late_get.exit_code, Some(7));
+    assert_eq!(late_get.reason, WaitReason::Completed);
+    assert!(expired.terminal.is_none() && expired.visible_proof.is_none());
+}
