@@ -3174,3 +3174,125 @@ async fn bg_contract_end_paths_budget_rejection_preserves_diagnostic() {
         )
     ));
 }
+
+fn refusal(text: Option<&str>) -> ScriptedResponse {
+    let mut response = match text {
+        Some(text) => ConversationResponse::assistant(text, vec![]),
+        None => ConversationResponse::with_items(vec![]),
+    };
+    response.stop_reason = Some(protocol::StopReason::ProviderRefusal);
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
+async fn assert_refusal_with_blocker(text: Option<&str>) {
+    let s = spawn_session_with_wiring(
+        vec![refusal(text), completed_text("unexpected correction")],
+        test_wiring().with_background_task_auto_wake(false),
+    )
+    .await;
+    let id = ordinary_running(&s.handle);
+    let receipt = s.handle.subscribe_turn_report("refused");
+    let outcome = prompt_and_wait(&s.handle, "refused", "verify").await;
+    assert_eq!(s._probe.captured_requests().len(), 1);
+    assert!(
+        matches!(&outcome, TurnOutcome::Error {message} if message.contains("后台任务验证未完成") && message.contains("拒绝")),
+        "{outcome:?}"
+    );
+    let report = s
+        .handle
+        .receive_turn_report(receipt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.unresolved.len(), 1);
+    assert_eq!(report.unresolved[0].task_id, id);
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_empty_with_blocker() {
+    assert_refusal_with_blocker(None).await;
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_text_with_blocker() {
+    assert_refusal_with_blocker(Some("cannot continue")).await;
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_after_veto_and_observation() {
+    for text in [None, Some("cannot continue")] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let s = spawn_session_with_wiring(
+            vec![
+                ScriptedResponse::Gated {
+                    started: started.clone(),
+                    release: release.clone(),
+                    events: vec![completed_event("已修复")],
+                },
+                refusal(text),
+                completed_text("unexpected correction"),
+            ],
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let receipt = s.handle.subscribe_turn_report("refused");
+        let exit = async {
+            started.notified().await;
+            s.handle
+                .tasks()
+                .unwrap()
+                .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            release.notify_one();
+        };
+        let (outcome, ()) = tokio::join!(prompt_and_wait(&s.handle, "refused", "verify"), exit);
+        assert_eq!(s._probe.captured_requests().len(), 2);
+        assert!(s
+            .handle
+            .tasks()
+            .unwrap()
+            .record_snapshot(&id)
+            .unwrap()
+            .observed
+            .is_some());
+        assert!(
+            matches!(&outcome,TurnOutcome::Error {message} if !message.contains("已修复")),
+            "{outcome:?}"
+        );
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(report.unresolved.is_empty());
+        assert_eq!(
+            report.reason,
+            Some(protocol::BackgroundReportReason::MissingReport)
+        );
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_without_background_work_preserves_outcome() {
+    for text in [None, Some("cannot continue")] {
+        let s = spawn_session_with_wiring(
+            vec![refusal(text)],
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let outcome = prompt_and_wait(&s.handle, "refused", "verify").await;
+        assert_eq!(
+            outcome,
+            text.map_or(TurnOutcome::Empty, |t| TurnOutcome::Completed {
+                final_text: t.into()
+            })
+        );
+        assert_eq!(s._probe.captured_requests().len(), 1);
+    }
+}

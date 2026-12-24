@@ -1373,7 +1373,7 @@ pub(crate) async fn process_conversation_turn(
 
 use super::background_finish::{
     BackgroundAnswer, BackgroundCheck, BackgroundTurnState, CheckCause, CommitAnswer, Reminder,
-    TaskAction, TaskCheckSnapshot,
+    ReportChannel, TaskAction, TaskCheckSnapshot,
 };
 use protocol::BackgroundReportReason as Stop;
 
@@ -1385,12 +1385,21 @@ struct BackgroundWorker {
 
 struct Boundary {
     candidate: TurnOutcome,
-    final_channel: bool,
+    channel: ReportChannel,
     batch: Option<bool>,
     hard_stop: Option<Stop>,
 }
 
 impl Boundary {
+    fn refusal(candidate: TurnOutcome) -> Self {
+        Self {
+            candidate,
+            channel: ReportChannel::Refusal,
+            batch: None,
+            hard_stop: None,
+        }
+    }
+
     fn failure(candidate: TurnOutcome, reason: Stop) -> Self {
         Self {
             candidate,
@@ -1402,7 +1411,7 @@ impl Boundary {
     fn continuing() -> Self {
         Self {
             candidate: TurnOutcome::Empty,
-            final_channel: false,
+            channel: ReportChannel::Fallback,
             batch: Some(false),
             hard_stop: None,
         }
@@ -1435,7 +1444,7 @@ impl BackgroundWorker {
                 boundary.hard_stop,
             );
             request.batch = boundary.batch;
-            request.final_channel = boundary.final_channel;
+            request.channel = boundary.channel;
             let (input, reminder, cut) = match ctx.check_background_turn(request, cancel).await {
                 BackgroundAnswer::ContinueInput(input) => (input, None, None),
                 BackgroundAnswer::ContinueWithEvidence(e) => (e.input, e.reminder, Some(e.cut)),
@@ -2361,7 +2370,7 @@ async fn process_conversation_turn_inner(
                 {
                     boundary = Boundary {
                         candidate: outcome,
-                        final_channel: false,
+                        channel: ReportChannel::Fallback,
                         batch: None,
                         hard_stop: at_limit.then_some(Stop::MaxTurns),
                     };
@@ -2532,10 +2541,11 @@ async fn process_conversation_turn_inner(
         // completion whose input already exceeds the window, or a length stop that
         // produced no output after filling at least 99% of it. Cached tokens are
         // already inside input_tokens. Compact before persisting either case.
+        let refused = checking && stop_reason == Some(StopReason::ProviderRefusal);
         let pause_turn_capped = stop_reason == Some(StopReason::PauseTurn)
             && (paused_turn_continuations >= MAX_PAUSED_TURN_CONTINUATIONS
                 || total_paused_turn_continuations >= MAX_TOTAL_PAUSED_TURN_CONTINUATIONS);
-        if !pause_turn_capped {
+        if !pause_turn_capped && !refused {
             if let Some(input) = window.and_then(|w| reported_overflow_input(&response, w)) {
                 if turn.allow(CompactTrigger::Hard, ctx.compact.load_for(window), input) {
                     if let Some(d) = stream_dispatcher.take() {
@@ -2581,8 +2591,9 @@ async fn process_conversation_turn_inner(
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
-            if checking && stop_reason == Some(StopReason::ProviderRefusal) {
-                return TurnOutcome::Empty;
+            if refused {
+                boundary = Boundary::refusal(TurnOutcome::Empty);
+                continue;
             }
             if checking
                 && (stop_reason != Some(StopReason::PauseTurn) || pause_turn_capped || at_limit)
@@ -2592,7 +2603,7 @@ async fn process_conversation_turn_inner(
                 }
                 boundary = Boundary {
                     candidate: empty_or_last_paused(&last_paused_text),
-                    final_channel: false,
+                    channel: ReportChannel::Fallback,
                     batch: None,
                     hard_stop: finish_limit,
                 };
@@ -2715,8 +2726,9 @@ async fn process_conversation_turn_inner(
                     }
                 }
             };
-            if checking && stop_reason == Some(StopReason::ProviderRefusal) {
-                return terminal_outcome(&None);
+            if refused {
+                boundary = Boundary::refusal(terminal_outcome(&None));
+                continue;
             }
             if stop_reason != Some(StopReason::PauseTurn) {
                 let post_revision = ctx.context_state.revision();
@@ -2813,7 +2825,11 @@ async fn process_conversation_turn_inner(
                                 if checking {
                                     boundary = Boundary {
                                         candidate: fallback,
-                                        final_channel: has_visible_answer,
+                                        channel: if has_visible_answer {
+                                            ReportChannel::Final
+                                        } else {
+                                            ReportChannel::Fallback
+                                        },
                                         batch: None,
                                         hard_stop: Some(Stop::MaxTurns),
                                     };
@@ -2851,7 +2867,11 @@ async fn process_conversation_turn_inner(
                 }
                 boundary = Boundary {
                     candidate: terminal_outcome(&last_paused_text),
-                    final_channel: has_visible_answer && stop_reason != Some(StopReason::PauseTurn),
+                    channel: if has_visible_answer && stop_reason != Some(StopReason::PauseTurn) {
+                        ReportChannel::Final
+                    } else {
+                        ReportChannel::Fallback
+                    },
                     batch: None,
                     hard_stop: finish_limit,
                 };
@@ -3070,6 +3090,12 @@ async fn process_conversation_turn_inner(
                         },
                     }
                 }
+                if refused {
+                    // Even a refusal carrying tool calls must settle the whole
+                    // group before closure, without sampling a follow-up.
+                    boundary = Boundary::refusal(TurnOutcome::Empty);
+                    continue;
+                }
                 if let Some(before) = &submitted_cut {
                     boundary.batch = Some(matches!(
                         CheckCause::after_batch(before, &task_observations),
@@ -3100,7 +3126,7 @@ async fn process_conversation_turn_inner(
                 {
                     boundary = Boundary {
                         candidate: outcome,
-                        final_channel: false,
+                        channel: ReportChannel::Fallback,
                         batch: None,
                         hard_stop: at_limit.then_some(Stop::MaxTurns),
                     };

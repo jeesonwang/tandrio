@@ -716,8 +716,14 @@ impl TranscriptModel {
                 });
                 self.apply_turn_ended(outcome, tick);
                 if let Some(report) = report.as_deref().filter(|r| r.owner_agent_path == "/root") {
-                    if report.reason.is_some() {
-                        if let TurnOutcome::Error { message } = outcome {
+                    // A provider refusal carries its own stop cause. Its frozen
+                    // report can have blockers without a background reason.
+                    if let TurnOutcome::Error { message } = outcome {
+                        let already_shown = matches!(self.entries.last(),
+                            Some(TranscriptEntry::System { text, kind: SystemKind::Error, .. }) if text == message);
+                        if !already_shown
+                            && (report.reason.is_some() || !report.unresolved.is_empty())
+                        {
                             self.system(message, SystemKind::Error);
                         }
                     }
@@ -4503,6 +4509,39 @@ mod tests {
             tick(),
         );
         assert!(t.entries().is_empty());
+    }
+
+    #[test]
+    fn bg_contract_refusal_shows_unresolved_error_once() {
+        let report: protocol::BackgroundTaskReport = serde_json::from_value(serde_json::json!({
+            "owner_agent_path": "/root",
+            "unresolved": [{"task_id":"b-42","status":"running"}]
+        }))
+        .unwrap();
+        let message = "后台任务验证未完成，模型拒绝继续。";
+        let mut t = TranscriptModel::default();
+        t.begin_turn(tick());
+        t.apply_event(
+            &SessionEvent::TurnEnded {
+                report: Some(std::sync::Arc::new(report)),
+                prompt_id: "original".into(),
+                outcome: TurnOutcome::Error {
+                    message: message.into(),
+                },
+            },
+            now(),
+            tick(),
+        );
+        assert_eq!(
+            t.entries()
+                .iter()
+                .filter(|entry| matches!(entry,TranscriptEntry::System{text,..} if text==message))
+                .count(),
+            1
+        );
+        assert!(t.entries().iter().any(
+            |entry| matches!(entry,TranscriptEntry::System{text,..} if text.contains("b-42"))
+        ));
     }
 
     #[test]

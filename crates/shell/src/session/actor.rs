@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use super::background_finish::BackgroundTurnState;
 use super::background_finish::{
     evaluate, BackgroundAnswer, BackgroundCheck, CheckCause, CheckDecision, CommitAnswer,
-    EndTicket, Evidence, InputClaim, InputProbe, InputState, InputTicket, TaskCheckSnapshot,
-    TurnLimits,
+    EndTicket, Evidence, InputClaim, InputProbe, InputState, InputTicket, ReportChannel,
+    TaskCheckSnapshot, TurnLimits,
 };
 use super::client_prompt::ClientSubmission;
 use super::commands::{
@@ -2095,7 +2095,9 @@ impl SessionActor {
             request.candidate,
             TurnOutcome::Completed { .. } | TurnOutcome::Empty
         );
+        let refused = request.channel == ReportChannel::Refusal;
         if successful
+            && !refused
             && request.hard_stop.is_none()
             && (matches!(input.local.state, InputState::Ready | InputState::Leased)
                 || input.inbox.steer && input.local.state != InputState::Ineligible)
@@ -2110,30 +2112,36 @@ impl SessionActor {
             (None, _) => CheckCause::Finish {
                 sample: request.sample,
                 final_text: match &request.candidate {
-                    TurnOutcome::Completed { final_text } if request.final_channel => {
+                    TurnOutcome::Completed { final_text }
+                        if request.channel == ReportChannel::Final =>
+                    {
                         Some(final_text)
                     }
                     _ => None,
                 },
             },
         };
-        let decision =
-            if matches!(request.candidate, TurnOutcome::Error { .. }) && cut.actions.is_empty() {
-                CheckDecision::Allow
-            } else if successful || request.hard_stop.is_some() {
-                evaluate(
-                    &request.turn,
-                    &cut,
-                    &cause,
-                    &TurnLimits {
-                        background_task_auto_wake: self.turn_ctx.background_task_auto_wake,
-                        intervening: false,
-                        hard_stop: request.hard_stop,
-                    },
-                )
-            } else {
-                CheckDecision::Allow
-            };
+        // Refusal is an independent provider stop, not a delivery failure or
+        // an exhausted reminder budget. Use the same cut as the end ticket.
+        let refusal_blocked = refused && !cut.actions.is_empty();
+        let decision = if refusal_blocked
+            || (matches!(request.candidate, TurnOutcome::Error { .. }) && cut.actions.is_empty())
+        {
+            CheckDecision::Allow
+        } else if successful || request.hard_stop.is_some() {
+            evaluate(
+                &request.turn,
+                &cut,
+                &cause,
+                &TurnLimits {
+                    background_task_auto_wake: self.turn_ctx.background_task_auto_wake,
+                    intervening: false,
+                    hard_stop: request.hard_stop,
+                },
+            )
+        } else {
+            CheckDecision::Allow
+        };
         let reason = match decision {
             CheckDecision::Continue | CheckDecision::Remind(_) => {
                 let reminder = if let CheckDecision::Remind(r) = decision {
@@ -2155,7 +2163,11 @@ impl SessionActor {
         };
         let mut report = cut.report;
         report.reason = reason;
-        let candidate = if let Some(reason) = reason {
+        let candidate = if refusal_blocked {
+            TurnOutcome::Error {
+                message: "后台任务验证未完成，模型拒绝继续。".into(),
+            }
+        } else if let Some(reason) = reason {
             let detail = match reason {
                 protocol::BackgroundReportReason::ReminderLimit => "已用完本回合 3 次提醒。",
                 protocol::BackgroundReportReason::MissingReport => "缺少重新评估后的报告。",
@@ -2187,7 +2199,7 @@ impl SessionActor {
                 .then(|| report.for_owner(&input.inbox.owner))
                 .flatten()
                 .map(Arc::new),
-            vetoed_through: if reason.is_some() {
+            vetoed_through: if refusal_blocked || reason.is_some() {
                 Some(request.sample)
             } else {
                 request.turn.vetoed

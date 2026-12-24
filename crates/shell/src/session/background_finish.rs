@@ -378,6 +378,15 @@ pub enum InputClaim {
     Failed(String),
 }
 
+/// Refusal closes the turn without admitting input or requesting a correction.
+/// Like a paused fallback, it cannot supply a fresh report after a veto.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReportChannel {
+    Final,
+    Fallback,
+    Refusal,
+}
+
 pub struct BackgroundCheck {
     pub(super) session: String,
     pub(super) generation: u64,
@@ -386,7 +395,7 @@ pub struct BackgroundCheck {
     pub(super) candidate: TurnOutcome,
     pub(super) hard_stop: Option<BackgroundReportReason>,
     pub(super) batch: Option<bool>,
-    pub(super) final_channel: bool,
+    pub(super) channel: ReportChannel,
 }
 
 impl BackgroundCheck {
@@ -408,7 +417,7 @@ impl BackgroundCheck {
             candidate,
             hard_stop,
             batch: None,
-            final_channel: true,
+            channel: ReportChannel::Final,
         }
     }
 }
