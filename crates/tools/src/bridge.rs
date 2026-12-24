@@ -314,6 +314,13 @@ impl ToolBridge {
         self
     }
 
+    /// Bind once during child assembly, before publishing the bridge.
+    pub fn bind_inherited_task_specs(&mut self, specs: Vec<ToolSpec>) {
+        let mut registry = self.registry.write().expect("tool registry");
+        assert!(registry.inherited_task_specs.is_empty());
+        registry.inherited_task_specs = specs.into();
+    }
+
     pub fn reviewed_declarations(&self) -> &ReviewedDeclarations {
         &self.reviewed_declarations
     }

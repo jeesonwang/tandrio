@@ -1972,6 +1972,11 @@ pub(crate) async fn load_child_chat(
         model_grades,
         overrides,
     );
+    if config.background_policy().can_background_bash && !bridge.can_background_bash() {
+        return Err(HostError::Resume(
+            "missing_fork_surface: inherited deferred task declaration mismatch".into(),
+        ));
+    }
     let reload = matches!(&startup, ChildChatStartup::Reload { .. });
     let id = session_path
         .file_stem()

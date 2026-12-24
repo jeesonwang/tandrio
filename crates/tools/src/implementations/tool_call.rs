@@ -142,6 +142,12 @@ pub fn resolve_deferred_tool_call(
     }
 
     let Some(target) = snapshot.get(&target_name) else {
+        if !snapshot.matches_inherited_tasks(&target_name) {
+            return Err(bridge_refusal(
+                InvocationOutcome::Denied,
+                "The deferred task declaration no longer matches the inherited fork.",
+            ));
+        }
         return Err(unregistered_target(snapshot, &parsed.name));
     };
 

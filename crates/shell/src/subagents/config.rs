@@ -286,6 +286,76 @@ impl ForkRequestSurface {
             })
     }
 
+    /// Resolve the complete declaration before exposing background arguments.
+    /// A parent may have either wake mode. Compare against both exact host
+    /// renderings for this backend, then pin only the child's own rendering.
+    pub(crate) fn verified_deferred_tasks(
+        &self,
+        child_tools: &tools::ToolSnapshot,
+    ) -> Option<Vec<protocol::ToolSpec>> {
+        let mut verified = Vec::new();
+        for name in ["bash", "get_task_output", "kill_task"] {
+            if self.tool_specs.iter().any(|spec| spec.name == name) {
+                continue;
+            }
+            let expected = match &self.origins {
+                Some(table) => table
+                    .entries
+                    .iter()
+                    .find(|e| e.deferred && e.name == name && e.origin == OriginClass::Builtin)?
+                    .digest
+                    .as_str(),
+                None => legacy_digest(name)?,
+            };
+            let registration = child_tools.get(name)?;
+            if registration.origin != tools::ToolOrigin::Builtin {
+                return None;
+            }
+            let spec = registration.tool.definition();
+            if declaration_digest(&spec) != expected {
+                if name != "bash" {
+                    return None;
+                }
+                let child = tools::BackgroundTaskPolicy {
+                    can_background_bash: true,
+                    auto_wake: false,
+                };
+                let mut parent = spec.clone();
+                if Some(expected) == legacy_digest(name) {
+                    // Undo only the host's known migration, then check every
+                    // remaining byte against the original native declaration.
+                    parent.parameters["properties"]
+                        .as_object_mut()?
+                        .remove("detach")?;
+                    for key in ["if", "then"] {
+                        parent.parameters.as_object_mut()?.remove(key)?;
+                    }
+                    let guidance = child.guidance();
+                    parent.description = parent.description.replacen(
+                        &format!("For long or unpredictable commands set block_until_ms to 30000 (30 seconds). {guidance} "),
+                        "", 1);
+                    if !tools::matches_legacy_bash(&parent) {
+                        return None;
+                    }
+                } else {
+                    let enabled = tools::BackgroundTaskPolicy {
+                        auto_wake: true,
+                        ..child
+                    };
+                    parent.description =
+                        parent
+                            .description
+                            .replacen(&child.guidance(), &enabled.guidance(), 1);
+                }
+                if declaration_digest(&parent) != expected {
+                    return None;
+                }
+            }
+            verified.push(spec);
+        }
+        Some(verified)
+    }
+
     pub(crate) fn migrate(&mut self, snapshot: &tools::ToolSnapshot, allowed: bool) {
         if self.origins.is_none() {
             // Bind the original evidence before changing the request copy. Version
@@ -416,7 +486,11 @@ impl ForkRequestSurface {
                                         .is_some()
                                 && declaration_digest(spec) == e.digest
                         }
-                        None => e.deferred && e.digest.len() == 64,
+                        None => {
+                            e.deferred
+                                && e.digest.len() == 64
+                                && e.digest.bytes().all(|b| b.is_ascii_hexdigit())
+                        }
                     }
             })
     }

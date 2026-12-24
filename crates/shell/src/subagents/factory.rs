@@ -1625,6 +1625,184 @@ mod tests {
         }
     }
 
+    fn child_for_surface(dir: &Path, surface: ForkRequestSurface) -> Arc<tools::ToolBridge> {
+        let mut config = parent_config(dir, test_route("model", 256000));
+        config.reload_spec.tools_config =
+            tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]);
+        config.fork_surface = Some(surface);
+        super::super::fork::build_child_tool_bridge_and_prompt_with(
+            &config,
+            FileOpLock::new(),
+            "/root/a",
+            &RoleCatalog::builtin(),
+            None,
+            false,
+            None,
+        )
+        .1
+    }
+
+    // Reseal after editing so the test reaches declaration validation instead
+    // of failing at the outer table checksum.
+    fn edit_origin(surface: &mut ForkRequestSurface, name: &str, field: &str, value: &str) {
+        let mut table = serde_json::to_value(surface.origins.as_ref().unwrap()).unwrap();
+        let entry = table["entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == name)
+            .unwrap();
+        entry[field] = value.into();
+        surface.origins = Some(serde_json::from_value(table).unwrap());
+        surface.origins.as_mut().unwrap().bind("nested", 3, "host");
+    }
+
+    #[tokio::test]
+    async fn bg_contract_fork_origin_external_namesake() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut surface: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let before = surface
+            .tool_specs
+            .iter()
+            .find(|s| s.name == "bash")
+            .unwrap()
+            .clone();
+        let snapshot = tools::ToolBridge::mvp().snapshot();
+        surface.capture_origins(&snapshot, None);
+        // Even byte-identical legacy Bash must not override explicit external provenance.
+        edit_origin(&mut surface, "bash", "origin", "mcp");
+        assert!(!surface.valid_origins("nested"), "unqualified MCP name");
+        surface.migrate(&snapshot, true);
+        assert_eq!(
+            surface.tool_specs.iter().find(|s| s.name == "bash"),
+            Some(&before)
+        );
+        let bridge = child_for_surface(dir.path(), surface);
+        assert!(!bridge.can_background_bash());
+        let result = bridge
+            .call(
+                tools::ToolContext::new(
+                    dir.path().into(),
+                    tokio_util::sync::CancellationToken::new(),
+                ),
+                "bash",
+                serde_json::json!({"command":"true","block_until_ms":0,"detach":true}),
+                "external",
+            )
+            .await;
+        assert!(!result.ok && bridge.tasks.record_snapshots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bg_contract_fork_origin_deferred_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut surface: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let parent = tools::ToolBridge::mvp().with_tools_config(
+            tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]),
+        );
+        let source = parent.snapshot();
+        surface.tool_specs = source.definitions();
+        surface.capture_origins(&source, None);
+        surface.origins.as_mut().unwrap().bind("nested", 3, "host");
+        assert!(surface.valid_origins("nested"));
+        let args = serde_json::json!({"name":"bash","arguments":{"command":"true","block_until_ms":0,"detach":true}});
+        for changed in [
+            None,
+            Some("bash"),
+            Some("get_task_output"),
+            Some("kill_task"),
+        ] {
+            let mut inherited = surface.clone();
+            if let Some(name) = changed {
+                edit_origin(&mut inherited, name, "digest", &"a".repeat(64));
+            }
+            assert!(inherited.valid_origins("nested"));
+            if changed.is_some() {
+                let mut config = parent_config(dir.path(), test_route("model", 256000));
+                config.fork_surface = Some(inherited.clone());
+                config.reload_spec.tools_config = source.tools_config().clone();
+                let result = load_child_chat(
+                    &mut config,
+                    dir.path().join("nested.jsonl"),
+                    FileOpLock::new(),
+                    ChildChatStartup::Reload { retained: None },
+                    "/root/a",
+                    &RoleCatalog::builtin(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    Default::default(),
+                )
+                .await;
+                assert!(matches!(result,Err(HostError::Resume(message))
+                    if message.contains("missing_fork_surface: inherited deferred task declaration mismatch")));
+            }
+            let bridge = child_for_surface(dir.path(), inherited);
+            let snapshot = bridge.snapshot();
+            let ctx = tools::ToolContext::new(
+                dir.path().into(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .with_tool_snapshot(snapshot.clone());
+            let search = bridge
+                .call(
+                    ctx.clone(),
+                    "tool_search",
+                    serde_json::json!({"query":"select:bash"}),
+                    "review",
+                )
+                .await;
+            assert_eq!(
+                search.prompt_text.contains("detach"),
+                changed.is_none(),
+                "{changed:?}"
+            );
+            let resolved =
+                tools::resolve_deferred_tool_call(&snapshot, bridge.reviewed_declarations(), &args);
+            let started = match resolved {
+                Ok(call) => {
+                    call.registered
+                        .tool
+                        .call(ctx.with_call_id("deferred"), call.arguments)
+                        .await
+                        .ok
+                }
+                Err(_) => false,
+            };
+            assert_eq!(started, changed.is_none(), "{changed:?}");
+            assert_eq!(
+                bridge.tasks.record_snapshots().len(),
+                usize::from(changed.is_none())
+            );
+            bridge.kill_all_background().await;
+        }
+        let mut malformed = surface.clone();
+        edit_origin(&mut malformed, "bash", "digest", &"z".repeat(64));
+        assert!(!malformed.valid_origins("nested"));
+        // Replacing only the wake description leaves the ordinary schema
+        // review fingerprint unchanged. The verified child expansion must hold.
+        let child = Arc::try_unwrap(child_for_surface(dir.path(), surface))
+            .ok()
+            .unwrap();
+        let replaced = child.with_background_policy(parent.background_policy());
+        replaced
+            .reviewed_declarations()
+            .record(&source.get("bash").unwrap());
+        assert!(tools::resolve_deferred_tool_call(
+            &replaced.snapshot(),
+            replaced.reviewed_declarations(),
+            &args
+        )
+        .is_err());
+    }
+
     #[tokio::test]
     async fn bg_contract_fork_origin_rederive_and_reject() {
         use crate::subagents::fork::{build_child_tool_bridge_and_prompt_with, verified_boundary};

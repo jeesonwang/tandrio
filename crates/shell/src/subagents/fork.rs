@@ -654,11 +654,6 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
     overrides: Option<ChildBridgeOverrides>,
 ) -> (PromptBundle, Arc<ToolBridge>) {
     let policy = config.background_policy();
-    let effective_can_bg = policy.can_background_bash;
-    let effective_scope = tighten_scope_for_max_resident(
-        tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
-        config.reload_spec.max_resident_subagents,
-    );
     let ChildBridgeOverrides {
         files,
         native_shell_files,
@@ -678,7 +673,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
         agent_paths: None,
         interaction: None,
     });
-    let mut bridge = if files.is_some() || commands.is_some() {
+    let bridge = if files.is_some() || commands.is_some() {
         let commands = commands.unwrap_or_else(|| {
             Arc::new(tools::NativeCommandBackend::new()) as Arc<dyn tools::CommandBackend>
         });
@@ -686,10 +681,29 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
             .with_native_shell_files(native_shell_files)
     } else {
         ToolBridge::mvp().with_file_op_lock(file_op_lock)
+    };
+    let mut bridge = bridge.with_background_policy(policy);
+    if let Some(surface) = config
+        .fork_surface
+        .as_ref()
+        .filter(|_| policy.can_background_bash)
+    {
+        match surface.verified_deferred_tasks(&bridge.snapshot()) {
+            Some(specs) => bridge.bind_inherited_task_specs(specs),
+            None => {
+                tracing::warn!("inherited deferred task declaration mismatch");
+                bridge = bridge.with_can_background_bash(false);
+            }
+        }
     }
-    .with_background_policy(policy)
-    .with_tool_scope(effective_scope.clone())
-    .with_tools_config(config.reload_spec.tools_config.clone());
+    let effective_can_bg = bridge.can_background_bash();
+    let effective_scope = tighten_scope_for_max_resident(
+        tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
+        config.reload_spec.max_resident_subagents,
+    );
+    bridge = bridge
+        .with_tool_scope(effective_scope.clone())
+        .with_tools_config(config.reload_spec.tools_config.clone());
     if let Some(ref surface) = config.fork_surface {
         let declared = surface
             .tool_specs

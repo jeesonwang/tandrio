@@ -221,6 +221,9 @@ pub struct ToolSnapshot {
     scope: ToolScope,
     tools_config: ToolsConfig,
     inherited_declared_names: Option<Arc<BTreeSet<String>>>,
+    // Only the three built-in task declarations can be pinned here. Preserve
+    // the verified child projection across registry and review refreshes.
+    pub(crate) inherited_task_specs: Arc<[ToolSpec]>,
     surface_cache: Arc<OnceLock<ToolSurfacePlan>>,
 }
 
@@ -267,6 +270,7 @@ impl ToolSnapshot {
             scope: self.scope.clone(),
             tools_config: config.normalized(),
             inherited_declared_names: self.inherited_declared_names.clone(),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
     }
@@ -278,6 +282,7 @@ impl ToolSnapshot {
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
             inherited_declared_names: names.map(Arc::new),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
     }
@@ -401,8 +406,20 @@ impl ToolSnapshot {
         render_deferred_tools_reminder(self)
     }
 
+    /// A fresh tool_search review cannot authorize a different inherited tool.
+    /// Bash also depends on both management tools retaining their declarations.
+    pub(crate) fn matches_inherited_tasks(&self, name: &str) -> bool {
+        !matches!(name, "bash" | "get_task_output" | "kill_task")
+            || self.inherited_task_specs.iter().all(|spec| {
+                self.tools.get(&spec.name).is_some_and(|registered| {
+                    registered.origin == ToolOrigin::Builtin
+                        && registered.tool.definition() == *spec
+                })
+            })
+    }
+
     pub fn get(&self, name: &str) -> Option<RegisteredTool> {
-        if !self.scope.allows(name) {
+        if !self.scope.allows(name) || !self.matches_inherited_tasks(name) {
             return None;
         }
         self.tools.get(name).cloned()
@@ -442,6 +459,9 @@ impl ToolSnapshot {
             return Err(ToolLookupError::Unknown {
                 name: name.to_string(),
             });
+        }
+        if !self.matches_inherited_tasks(name) {
+            return Err(ToolLookupError::Disallowed { name: name.into() });
         }
         match self.tools.get(name) {
             Some(registered) => Ok(registered.clone()),
@@ -517,6 +537,7 @@ impl ToolSnapshot {
             scope,
             tools_config: self.tools_config.clone(),
             inherited_declared_names: self.inherited_declared_names.clone(),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
     }
@@ -559,6 +580,7 @@ impl ToolSnapshot {
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
             inherited_declared_names: self.inherited_declared_names.clone(),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         })
     }
@@ -581,6 +603,7 @@ impl ToolSnapshot {
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
             inherited_declared_names: self.inherited_declared_names.clone(),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         })
     }
@@ -594,6 +617,7 @@ impl ToolSnapshot {
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
             inherited_declared_names: self.inherited_declared_names.clone(),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
     }
@@ -637,6 +661,7 @@ impl ToolSnapshot {
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
             inherited_declared_names: self.inherited_declared_names.clone(),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         })
     }
@@ -659,6 +684,7 @@ impl ToolSnapshot {
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
             inherited_declared_names: self.inherited_declared_names.clone(),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         })
     }
@@ -677,6 +703,7 @@ impl ToolSnapshot {
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
             inherited_declared_names: self.inherited_declared_names.clone(),
+            inherited_task_specs: self.inherited_task_specs.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
     }
