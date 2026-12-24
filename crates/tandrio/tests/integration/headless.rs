@@ -587,6 +587,15 @@ async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unc
 
 #[tokio::test]
 async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout() {
+    headless_verification(false).await;
+}
+
+#[tokio::test]
+async fn bg_contract_e2e_headless() {
+    headless_verification(true).await;
+}
+
+async fn headless_verification(missing: bool) {
     let cwd = cwd();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
@@ -607,16 +616,29 @@ async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout()
             started: started.clone(),
             events,
         },
-        completed_text("verification failed, exit 7"),
+        completed_text(if missing {
+            ""
+        } else {
+            "verification failed, exit 7"
+        }),
     ]);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
         sampler,
         chat,
         Arc::new(HeadlessPermission::new(true)),
-        test_wiring().with_background_task_auto_wake(false),
+        tandrio::headless_session_wiring(test_wiring().with_background_task_auto_wake(true)),
     );
 
+    if missing {
+        let release = Arc::new(tokio::sync::Notify::new());
+        release.notify_one();
+        handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release,
+            fail_with: Some("cleanup failed too".into()),
+        }));
+    }
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let tasks = handle.tasks().unwrap();
@@ -652,11 +674,23 @@ async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout()
     })
     .await
     .unwrap();
-    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
-    assert_eq!(
-        String::from_utf8_lossy(&stdout),
-        "verification failed, exit 7\n"
-    );
+    if missing {
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        let err = String::from_utf8_lossy(&stderr);
+        assert!(
+            err.contains("缺少重新评估后的报告") && err.contains("cleanup failed too"),
+            "{err}"
+        );
+        assert!(!err.contains("已修复"));
+    } else {
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "verification failed, exit 7\n"
+        );
+    }
+    assert_eq!(probe.captured_requests().len(), 4);
     let requests = probe.captured_requests();
     assert!(requests.last().unwrap().items.iter().any(|item|matches!(item,protocol::ConversationItem::ToolResult(r) if r.content.contains("exited (7)"))));
     assert_eq!(requests.iter().filter(|r|r.items.iter().any(|item|matches!(item,protocol::ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3")))).count(),1);
@@ -1394,7 +1428,7 @@ async fn headless_log_file_writes_redacted_traces_with_debug_level() {
     std::fs::write(
         config_dir.join("config.toml"),
         format!(
-            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='{secret}'\nmodel_discovery=false\nsupports_prompt_cache_key=true\nprompt_cache_key='{secret}'\n",
+            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='{secret}'\nmodel_discovery=false\nbackground_task_auto_wake=true\nsupports_prompt_cache_key=true\nprompt_cache_key='{secret}'\n",
             server.uri()
         ),
     )
@@ -1421,6 +1455,14 @@ async fn headless_log_file_writes_redacted_traces_with_debug_level() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert_eq!(out.stdout, b"logged-ok\n");
+    // Check the actual -p assembly, including its override of explicit config.
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(request["messages"]
+        .to_string()
+        .contains("Completion will not wake this session"));
+    assert!(request["tools"].to_string().contains("detach=true"));
     assert!(!stderr.contains("tandrio::prompt_cache"), "{stderr}");
 
     #[cfg(unix)]
@@ -1454,14 +1496,12 @@ async fn bg_contract_headless() {
         .unwrap();
     let mut scripts = vec![completed_with_calls(
         "",
-        vec![tool_call(
-            "c",
-            "bash",
-            r#"{"command":"sleep 60","block_until_ms":0}"#,
-        )],
+        ["c", "d"]
+            .map(|id| tool_call(id, "bash", r#"{"command":"sleep 60","block_until_ms":0}"#))
+            .to_vec(),
     )];
     scripts.extend((0..4).map(|_| completed_text("已修复")));
-    let (sampler, _) = scripted_handle(scripts);
+    let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
         sampler,
@@ -1469,6 +1509,7 @@ async fn bg_contract_headless() {
         Arc::new(HeadlessPermission::new(true)),
         test_wiring().with_background_task_auto_wake(false),
     );
+    let tasks = handle.tasks().unwrap();
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let code = run_headless(
         handle,
@@ -1480,7 +1521,25 @@ async fn bg_contract_headless() {
     .await;
     assert_eq!(code, 1);
     assert!(stdout.is_empty() && String::from_utf8_lossy(&stderr).contains("后台任务验证未完成"));
-    assert!(String::from_utf8_lossy(&stderr).contains("sleep 60"));
+    let err = String::from_utf8_lossy(&stderr);
+    assert!(
+        err.contains("sleep 60") && err.contains("reminder_limit"),
+        "{err}"
+    );
+    assert_eq!(probe.captured_requests().len(), 5);
+    let records = tasks.record_snapshots();
+    assert_eq!(records.len(), 2);
+    for task in records {
+        assert_eq!(
+            err.lines()
+                .filter(|line| line.contains("Unresolved")
+                    && line.contains(&task.id)
+                    && line.contains("Running"))
+                .count(),
+            1,
+            "{err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1498,7 +1557,7 @@ async fn bg_contract_headless_detached_running_and_finished() {
                 tool_call(
                     "a",
                     "bash",
-                    r#"{"command":"sleep 60","block_until_ms":0,"detach":true}"#,
+                    r#"{"command":"echo $$ > leader; touch ready; exec sleep 60","block_until_ms":0,"detach":true}"#,
                 ),
                 tool_call(
                     "b",
@@ -1526,6 +1585,9 @@ async fn bg_contract_headless_detached_running_and_finished() {
     let tasks = handle.tasks().unwrap();
     let finish = async {
         started.notified().await;
+        while !cwd.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         std::fs::write(cwd.join("release"), "").unwrap();
         while !tasks
             .record_snapshots()
@@ -1558,4 +1620,18 @@ async fn bg_contract_headless_detached_running_and_finished() {
     );
     assert_eq!(probe.captured_requests().len(), 2);
     assert!(tasks.running_snapshots().is_empty());
+    #[cfg(unix)]
+    {
+        let leader: i32 = std::fs::read_to_string(cwd.join("leader"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(leader > 1);
+        // SAFETY: signal zero probes the recorded process group without sending a signal.
+        let found = unsafe { libc::kill(-leader, 0) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!(found, -1);
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    }
 }

@@ -896,12 +896,34 @@ impl HostFixture {
         permission: Arc<dyn PermissionHandle>,
         wiring_fn: impl FnOnce(SessionWiring, &Path) -> SessionWiring,
     ) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::open(
+            tempfile::tempdir().unwrap(),
+            root_scripts,
+            child_batches,
+            permission,
+            wiring_fn,
+        )
+        .await
+    }
+
+    async fn open(
+        dir: tempfile::TempDir,
+        root_scripts: Vec<ScriptedResponse>,
+        child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
+        permission: Arc<dyn PermissionHandle>,
+        wiring_fn: impl FnOnce(SessionWiring, &Path) -> SessionWiring,
+    ) -> Self {
         let cwd = dir.path().to_path_buf();
         let root_path = cwd.join("root.jsonl");
-        let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
-            .await
-            .unwrap();
+        let root_chat = if root_path.exists() {
+            ChatStateHandle::load(root_path.clone(), "sys".into())
+                .await
+                .unwrap()
+        } else {
+            ChatStateHandle::spawn(root_path.clone(), "sys".into())
+                .await
+                .unwrap()
+        };
         let (root_sampler, root_probe) = scripted_handle(root_scripts);
 
         let queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
@@ -11652,4 +11674,1051 @@ async fn bg_contract_invalidated_report_child_exhausted() {
     assert_eq!(row.last_turn_id.as_ref(), Some(&id));
     assert!(!row.last_message.unwrap_or_default().contains("已修复"));
     f.root_handle.shutdown().await.unwrap();
+}
+
+const WORKER: &str = "/root/worker";
+
+fn barrier_bash(dir: &Path, name: &str, code: u8, detached: bool) -> ScriptedResponse {
+    let command = format!(
+        r#"sh -c 'touch "$1.ready"; while [ ! -f "$1.release" ]; do sleep 0.02; done; exit {code}' sh '{}/{name}'"#,
+        dir.display()
+    );
+    let mut args = json!({"command":command, "block_until_ms":0});
+    if detached {
+        args["detach"] = json!(true);
+    }
+    calls_response(vec![tool_call(name, "bash", args)])
+}
+
+async fn background_worker(script: Vec<ScriptedResponse>) -> HostFixture {
+    let f = HostFixture::new(
+        vec![completed("reviewed")],
+        vec![("default", vec![script])],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| {
+            w.with_wait_bounds(WaitBounds {
+                min_ms: 20,
+                default_ms: 100,
+                max_ms: 1000,
+            })
+        },
+    )
+    .await;
+    f.root_handle.begin_idle_checkpoint_for_test(1);
+    f.control()
+        .spawn_agent(
+            "worker",
+            "verify".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            None,
+            "spawn-worker",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    f
+}
+
+async fn worker_result(f: &HostFixture, body: &str) -> AgentMessageItem {
+    let snap =
+        wait_for_settled_message(f.control().as_ref(), WORKER, AgentStatus::Completed, body).await;
+    let turn = snap.last_turn_id.unwrap();
+    let matches_turn = |m: &&AgentMessageItem| {
+        m.sender_session_id == snap.session_id && m.turn_id.as_ref() == Some(&turn)
+    };
+    wait_until_async("parent history", || async {
+        f.read_agent_messages_on_root()
+            .await
+            .iter()
+            .any(|m| matches_turn(&m))
+    })
+    .await;
+    let mail = f.read_agent_messages_on_root().await;
+    let results: Vec<_> = mail.iter().filter(matches_turn).collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].body, body);
+    assert_eq!(
+        results[0].status,
+        Some(protocol::AgentTurnStatus::Completed)
+    );
+    results[0].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_service_exit_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = background_worker(vec![
+        barrier_bash(dir.path(), "verify", 7, true),
+        completed("已启动"),
+        completed("read exit"),
+    ])
+    .await;
+    wait_until("ready", || dir.path().join("verify.ready").exists()).await;
+    let ctrl = f.control();
+    let snap = snap_by_path(ctrl.as_ref(), WORKER).await;
+    let tasks = f.observed(&snap.session_id).tasks.unwrap();
+    let id = tasks.running_snapshots()[0].id.clone();
+    assert!(tasks.record_snapshot(&id).unwrap().detached);
+    let first = worker_result(&f, "已启动").await;
+    let report = first.background_tasks.as_ref().unwrap();
+    assert_eq!(report.detached_running[0].task_id, id);
+    let cancel = CancellationToken::new();
+    assert!(!ctrl.wait_agent(500, &cancel).await.unwrap().timed_out);
+    let wait = ctrl.wait_agent(150, &cancel);
+    tokio::pin!(wait);
+    tokio::select! { biased; early=&mut wait=>panic!("stale activity {early:?}"), _=tokio::task::yield_now()=>{} }
+    std::fs::write(dir.path().join("verify.release"), "").unwrap();
+    wait_until("terminal", || {
+        tasks
+            .snapshot(&id)
+            .is_some_and(|s| matches!(s.status, TaskStatus::Exited(7)))
+    })
+    .await;
+    assert!(wait.await.unwrap().timed_out);
+    assert_eq!(f.read_agent_messages_on_root().await, [first]);
+    let probe = f.child_probes.lock().unwrap()["default"][0].clone();
+    assert_eq!(probe.captured_requests().len(), 2);
+    ctrl.send_agent_message(
+        WORKER,
+        "inspect".into(),
+        AgentMessageMode::Steer,
+        None,
+        "inspect",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let next = worker_result(&f, "read exit").await;
+    assert!(next.background_tasks.is_none());
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].items.iter().any(|i|matches!(i,ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e| e.task_id==id && e.exit_code==Some(7)))));
+    f.root_handle.shutdown().await.unwrap();
+}
+
+fn deferred_call() -> (
+    ScriptedResponse,
+    Arc<Notify>,
+    oneshot::Sender<Vec<SamplingEvent>>,
+) {
+    let started = Arc::new(Notify::new());
+    let (tx, events) = oneshot::channel();
+    (
+        ScriptedResponse::DeferredEvents {
+            started: started.clone(),
+            events,
+        },
+        started,
+        tx,
+    )
+}
+
+fn answer_call(tx: oneshot::Sender<Vec<SamplingEvent>>, call: ToolCall) {
+    tx.send(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant("", vec![call]),
+    }])
+    .unwrap();
+}
+
+async fn parent_reads_once(f: &HostFixture, result: &AgentMessageItem) {
+    assert!(matches!(
+        prompt_outcome(&f.root_handle, "review", "review").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = f.root_probe.captured_requests();
+    assert_eq!(requests.len(), 1);
+    let matching: Vec<_> = requests[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m) if m.message_id == result.message_id => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(matching, [result]);
+    assert!(f.root_chat.pending_results().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_verification_gate() {
+    for code in [7, 0] {
+        let dir = tempfile::tempdir().unwrap();
+        let (wait, started, tx) = deferred_call();
+        let answer = format!("verification exit {code}");
+        let f = background_worker(vec![
+            barrier_bash(dir.path(), "verify", code, false),
+            completed("已修复"),
+            wait,
+            completed(&answer),
+        ])
+        .await;
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        wait_until("ready", || dir.path().join("verify.ready").exists()).await;
+        let ctrl = f.control();
+        let snap = snap_by_path(ctrl.as_ref(), WORKER).await;
+        assert_eq!(snap.status, AgentStatus::Running);
+        assert!(f.read_agent_messages_on_root().await.is_empty());
+        let child = f.observed(&snap.session_id);
+        let tasks = child.tasks.unwrap();
+        let id = tasks.running_snapshots()[0].id.clone();
+        assert!(!tasks.record_snapshot(&id).unwrap().detached);
+        let probe = f.child_probes.lock().unwrap()["default"][0].clone();
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].items.iter().any(|i|matches!(i,ConversationItem::SystemReminder(r) if r.content.contains(&id)&&r.content.contains("Reminder 1/3"))));
+        answer_call(
+            tx,
+            tool_call(
+                "wait",
+                "get_task_output",
+                json!({"task_ids":[id],"timeout":5000}),
+            ),
+        );
+        wait_until("positive wait registered", || tasks.has_active_waiters(&id)).await;
+        std::fs::write(dir.path().join("verify.release"), "").unwrap();
+        let result = worker_result(&f, &answer).await;
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[3].items.iter().any(|i|matches!(i,ConversationItem::ToolResult(r) if r.tool_call_id=="wait" && r.content.contains(&format!("exited ({code})")))));
+        let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
+        assert_eq!(snap.active_turn_id, result.turn_id);
+        assert_eq!(proof.anchor.session_id, snap.session_id);
+        assert_eq!(Some(proof.anchor.turn_id), result.turn_id);
+        assert!(!proof.anchor.request_id.is_empty());
+        assert!(result.background_tasks.is_none());
+        parent_reads_once(&f, &result).await;
+        assert!(!format!("{:?}", f.root_probe.captured_requests()[0].items).contains("已修复"));
+        f.root_handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_owned_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kill, started, tx) = deferred_call();
+    let f = background_worker(vec![
+        barrier_bash(dir.path(), "verify", 7, true),
+        completed("已启动"),
+        barrier_bash(dir.path(), "second", 0, true),
+        completed("both"),
+        kill,
+        completed("stopped"),
+    ])
+    .await;
+    let first = worker_result(&f, "已启动").await;
+    let ctrl = f.control();
+    let cancel = CancellationToken::new();
+    ctrl.send_agent_message(
+        WORKER,
+        "start second".into(),
+        AgentMessageMode::Queue,
+        None,
+        "start",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let both = worker_result(&f, "both").await;
+    wait_until("services ready", || {
+        ["verify", "second"]
+            .iter()
+            .all(|n| dir.path().join(format!("{n}.ready")).exists())
+    })
+    .await;
+    parent_reads_once(&f, &both).await;
+    let requests = f.root_probe.captured_requests();
+    let report = requests[0]
+        .items
+        .iter()
+        .find_map(|i| match i {
+            ConversationItem::AgentMessage(m) if m.message_id == both.message_id => {
+                m.background_tasks.as_ref()
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(report.owner_agent_path, WORKER);
+    assert_eq!(report.detached_running.len(), 2);
+    let tasks = f.observed(&first.sender_session_id).tasks.unwrap();
+    for entry in &report.detached_running {
+        let snap = tasks.record_snapshot(&entry.task_id).unwrap();
+        assert!(snap.detached && snap.termination.is_none());
+        assert_eq!(entry.command_summary.as_deref(), Some("sh"));
+    }
+    let id = &first.background_tasks.unwrap().detached_running[0].task_id;
+    let other = report
+        .detached_running
+        .iter()
+        .find(|e| e.task_id != *id)
+        .unwrap();
+    assert!(report.detached_running.iter().any(|e| e.task_id == *id));
+    f.root_handle.begin_idle_checkpoint_for_test(2);
+    ctrl.send_agent_message(
+        &report.owner_agent_path,
+        format!("stop {id}"),
+        AgentMessageMode::Steer,
+        None,
+        "stop",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    answer_call(
+        tx,
+        tool_call("stop-service", "kill_task", json!({"task_id":id})),
+    );
+    let stopped = worker_result(&f, "stopped").await;
+    assert_eq!(
+        stopped.background_tasks.unwrap().detached_running,
+        [other.clone()]
+    );
+    assert_eq!(
+        tasks.record_snapshot(id).unwrap().termination,
+        Some(tools::TerminationReason::ModelStopped)
+    );
+    assert_eq!(tasks.running_snapshots().len(), 1);
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_service_backlog() {
+    let f = background_worker(vec![completed("ready"), completed("processed")]).await;
+    let first = worker_result(&f, "ready").await;
+    let tasks = f.observed(&first.sender_session_id).tasks.unwrap();
+    let mut expected = BTreeSet::new();
+    for i in 0..32 {
+        let id = tasks.register_reserved_full(
+            tasks.reserve_capacity().unwrap(),
+            format!("service {i}"),
+            1,
+            Default::default(),
+            None,
+            None,
+            None,
+            tools::TaskRegistration::background(true),
+        );
+        tasks
+            .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+            .unwrap();
+        assert!(expected.insert(id));
+    }
+    assert_eq!(tasks.undelivered_count(), 32);
+    f.control()
+        .send_agent_message(
+            WORKER,
+            "inspect".into(),
+            AgentMessageMode::Queue,
+            None,
+            "inspect",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let second = worker_result(&f, "processed").await;
+    let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+    assert_eq!(requests.len(), 2);
+    let mut visible = BTreeSet::new();
+    for item in &requests[1].items {
+        if let ConversationItem::BackgroundTaskNotice(n) = item {
+            assert!(n.entries.len() <= 16 && serde_json::to_vec(n).unwrap().len() <= 16384);
+            for e in &n.entries {
+                assert_eq!(e.exit_code, Some(7));
+                assert!(visible.insert(e.task_id.clone()));
+                let proof = tasks.record_snapshot(&e.task_id).unwrap().observed.unwrap();
+                assert_eq!(Some(proof.anchor.turn_id), second.turn_id);
+            }
+        }
+    }
+    assert_eq!(visible, expected);
+    assert_eq!(tasks.undelivered_count(), 0);
+    assert!(second.background_tasks.is_none());
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_delivery_pressure() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let f = background_worker(vec![gated_text(started.clone(), release.clone(), "已启动")]).await;
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let snap = snap_by_path(f.control().as_ref(), WORKER).await;
+    let tasks = f.observed(&snap.session_id).tasks.unwrap();
+    let mut finished = BTreeSet::new();
+    let mut running = BTreeSet::new();
+    for i in 0..256 {
+        let id = tasks.register_reserved_full(
+            tasks.reserve_capacity().unwrap(),
+            format!("service {i}"),
+            1,
+            Default::default(),
+            None,
+            None,
+            None,
+            tools::TaskRegistration::background(true),
+        );
+        if i < 224 {
+            tasks
+                .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            assert!(finished.insert(id));
+        } else {
+            assert!(running.insert(id));
+        }
+    }
+    assert_eq!(tasks.undelivered_count(), 256);
+    assert_eq!(tasks.running_snapshots().len(), 32);
+    assert!(tasks.reserve_capacity().is_err());
+    release.notify_one();
+    let result = worker_result(&f, "已启动").await;
+    let report = result.background_tasks.as_ref().unwrap();
+    assert_eq!(report.detached_finished.len(), 224);
+    assert_eq!(report.detached_running.len(), 32);
+    for e in &report.detached_finished {
+        assert!(finished.remove(&e.task_id));
+        assert_eq!(e.exit_code, Some(7));
+    }
+    for e in &report.detached_running {
+        assert!(running.remove(&e.task_id));
+    }
+    parent_reads_once(&f, &result).await;
+    assert_eq!(tasks.undelivered_count(), 256);
+    f.root_handle.shutdown().await.unwrap();
+}
+
+// Run the real effort router, including response validation, before the work
+// sampler. A rejected main submit leaves a clean boundary for checking proofs.
+struct DifficultyCapture(Arc<Mutex<Vec<ConversationRequest>>>);
+
+#[async_trait]
+impl shell::AuxLlmClient for DifficultyCapture {
+    async fn complete(
+        &self,
+        route: &RouteSnapshot,
+        request: ConversationRequest,
+        options: &shell::AuxCallOptions,
+        cancel: &CancellationToken,
+    ) -> Result<sampler::OneShotCompletion, shell::AuxLlmFailure> {
+        if options.role == shell::AuxModelRole::DifficultyClassify {
+            self.0.lock().unwrap().push(request.clone());
+        }
+        ComplexDifficultyAuxClient
+            .complete(route, request, options, cancel)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_e2e_stream_and_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let aux = Arc::new(Mutex::new(Vec::new()));
+    let route = plain_route("startup", "startup-model", 64000, true);
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route.clone()], ThinkingLevel::Medium)
+    .with_small_model(shell::SmallModelRoute::Available(route))
+    .with_aux_llm_client(Arc::new(DifficultyCapture(aux.clone())))
+    .with_background_task_auto_wake(false);
+    let (sampler, probe) =
+        scripted_handle(vec![compact_summary("summarized"), completed("reviewed")]);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler.clone(),
+        chat.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        wiring,
+    );
+    let tasks = h.tasks().unwrap();
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "exit 7".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    tasks
+        .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+        .unwrap();
+    h.set_effort_auto(true).await.unwrap();
+    sampler.set_content_budget(Some(ContentBudget::new(4096, 64 * 1024 * 1024)));
+    let out = prompt_outcome(
+        &h,
+        "rejected",
+        &format!("Review task {id} exit 7 and explain the failure"),
+    )
+    .await;
+    assert!(matches!(out, TurnOutcome::Error { .. }), "{out:?}");
+    assert!(probe.captured_requests().is_empty());
+    assert!(aux
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|request| format!("{:?}", request.items).contains(&id)));
+    let pending = || {
+        let snap = tasks.record_snapshot(&id).unwrap();
+        assert!(!snap.needs_model_delivery && snap.observed.is_none());
+        assert_eq!(tasks.undelivered_count(), 1);
+        assert_eq!(
+            read_meta(&meta_path_for(&path))
+                .unwrap()
+                .unwrap()
+                .observations
+                .unwrap()
+                .high_water,
+            0
+        );
+    };
+    pending();
+    sampler.set_content_budget(None);
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(10), rx).await.unwrap().unwrap(),
+        Ok(true)
+    );
+    pending();
+    assert_eq!(probe.captured_requests().len(), 1);
+    assert!(matches!(
+        prompt_outcome(&h, "work", "retry").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(request.items.iter().any(|i|matches!(i,ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e|e.task_id==id&&e.exit_code==Some(7)))));
+    }
+    let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
+    assert_eq!(proof.anchor.turn_id, "work");
+    assert_eq!(proof.anchor.submit_seq, 1);
+    assert_eq!(tasks.undelivered_count(), 0);
+    h.shutdown().await.unwrap();
+    h.shutdown_history().await.unwrap();
+}
+
+async fn close_root(f: HostFixture) -> tempfile::TempDir {
+    f.root_handle.shutdown().await.unwrap();
+    f.root_handle.shutdown_history().await.unwrap();
+    f._dir
+}
+
+async fn cold_root(dir: tempfile::TempDir, script: Vec<ScriptedResponse>) -> HostFixture {
+    HostFixture::open(
+        dir,
+        script,
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| {
+            w.with_background_task_auto_wake(false)
+                .with_tools_config(
+                    tools::ToolsConfig::default()
+                        .with_mode(tools::ToolsLoadMode::Catalog)
+                        .with_eager(["read_file"]),
+                )
+                .with_wait_bounds(WaitBounds {
+                    min_ms: 20,
+                    default_ms: 100,
+                    max_ms: 1000,
+                })
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_mail_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let child = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call(
+                "spawn",
+                "spawn_agent",
+                json!({"task_name":"worker","message":"start","fork_turns":"none"}),
+            )]),
+            gated_text(parent.clone(), release.clone(), "busy"),
+        ],
+        vec![(
+            "default",
+            vec![vec![
+                barrier_bash(dir.path(), "verify", 7, true),
+                gated_text(child.clone(), finish.clone(), "已启动"),
+            ]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    let turn = begin_prompt(&f.root_handle, "parent", "start");
+    timeout(Duration::from_secs(8), async {
+        parent.notified().await;
+        child.notified().await;
+    })
+    .await
+    .unwrap();
+    finish.notify_one();
+    let snap = wait_for_settled_message(
+        f.control().as_ref(),
+        WORKER,
+        AgentStatus::Completed,
+        "已启动",
+    )
+    .await;
+    let store = f.store();
+    let pending = || {
+        std::fs::read_dir(store.directory())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "mail"))
+    };
+    wait_until("journal while parent busy", || pending().is_some()).await;
+    let path = pending().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mail: Value = serde_json::from_slice(&bytes).unwrap();
+    let uuid = mail["identity"]["uuid"].as_str().unwrap();
+    assert_eq!(path, store.directory().join(format!("pending-{uuid}.mail")));
+    let marks = store.directory().join("inbox-sequences.json");
+    let high = std::fs::read(&marks).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&high).unwrap()[&f.root_handle.session_id()],
+        mail["identity"]["inbox_seq"]
+    );
+    let root = f.root_path.clone();
+    let meta = meta_path_for(&root);
+    let pre_history = std::fs::read(&root).unwrap();
+    let pre_meta = std::fs::read(&meta).unwrap();
+    assert!(f.read_agent_messages_on_root().await.is_empty());
+    release.notify_one();
+    assert!(matches!(turn.await.unwrap(), TurnOutcome::Completed { .. }));
+    let original = worker_result(&f, "已启动").await;
+    assert_eq!(mail["identity"]["message_id"], original.message_id);
+    assert_eq!(original.turn_id, snap.last_turn_id);
+    wait_until("mail ack", || !path.exists()).await;
+    let receipt = original.result_receipt().unwrap();
+    // Replay the crash before append, then the one after append but before
+    // recording the typed receipt. Each boot owns a new chat, registry and tree.
+    let mut directory = close_root(f).await;
+    for before_append in [true, false] {
+        if before_append {
+            std::fs::write(&root, &pre_history).unwrap();
+            std::fs::write(&meta, &pre_meta).unwrap();
+        } else {
+            let mut saved = read_meta(&meta).unwrap().unwrap();
+            assert_eq!(
+                saved.result_receipts.remove(&original.message_id),
+                Some(receipt.clone())
+            );
+            assert_eq!(
+                saved.pending_results.remove(&original.message_id),
+                Some(original.clone())
+            );
+            chat::usage::write_meta_atomic(&meta, &saved).unwrap();
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let reopened = cold_root(directory, vec![]).await;
+        wait_until("cold journal acknowledgement", || !path.exists()).await;
+        assert_eq!(std::fs::read(&marks).unwrap(), high);
+        assert_eq!(
+            reopened.read_agent_messages_on_root().await,
+            [original.clone()]
+        );
+        assert_eq!(
+            reopened.root_chat.pending_results().await.unwrap(),
+            [original.clone()]
+        );
+        assert_eq!(
+            read_meta(&meta).unwrap().unwrap().result_receipts[&original.message_id],
+            receipt
+        );
+        assert!(reopened.root_probe.captured_requests().is_empty());
+        assert!(
+            reopened
+                .control()
+                .wait_agent(100, &CancellationToken::new())
+                .await
+                .unwrap()
+                .timed_out
+        );
+        directory = close_root(reopened).await;
+    }
+    let f = cold_root(directory, vec![]).await;
+    let snapshot = f.root_chat.snapshot_for_compact().await.unwrap();
+    let mut candidate = f.root_chat.items().await.unwrap().to_vec();
+    candidate.retain(|i| !matches!(i, ConversationItem::AgentMessage(_)));
+    f.root_chat
+        .commit_compact(
+            snapshot,
+            candidate,
+            chat::CompactCommitBudget {
+                context_window: u64::MAX,
+                estimate: Arc::new(|_| 1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.root_chat.pending_results().await.unwrap(),
+        [original.clone()]
+    );
+    let directory = close_root(f).await;
+    let saved = std::fs::read(&root).unwrap();
+    // Reappear after unlink as on a lost directory sync. Preserve the
+    // original identity, payload and sequence, including the UUID filename.
+    std::fs::write(&path, &bytes).unwrap();
+    let f = cold_root(
+        directory,
+        vec![
+            calls_response(vec![
+                tool_call("read", "read_file", json!({"file_path":"source.txt"})),
+                tool_call(
+                    "search",
+                    "tool_search",
+                    json!({"query":"select:get_task_output"}),
+                ),
+            ]),
+            completed("read"),
+        ],
+    )
+    .await;
+    wait_until("deduplicated journal", || !path.exists()).await;
+    assert_eq!(std::fs::read(&marks).unwrap(), high);
+    assert_eq!(std::fs::read(&f.root_path).unwrap(), saved);
+    assert_eq!(
+        read_meta(&meta_path_for(&f.root_path))
+            .unwrap()
+            .unwrap()
+            .result_receipts[&original.message_id],
+        receipt
+    );
+    assert_eq!(
+        f.root_chat.pending_results().await.unwrap(),
+        [original.clone()]
+    );
+    assert!(
+        f.control()
+            .wait_agent(100, &CancellationToken::new())
+            .await
+            .unwrap()
+            .timed_out
+    );
+    std::fs::write(f.cwd.join("source.txt"), "verified read marker").unwrap();
+    std::fs::write(f.cwd.join("attachment.txt"), "user attachment marker").unwrap();
+    let tasks = f.root_handle.tasks().unwrap();
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "exit 7".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    tasks
+        .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+        .unwrap();
+    assert!(matches!(
+        prompt_outcome(&f.root_handle, "review", "review @attachment.txt").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = f.root_probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    let request = &requests[0];
+    assert_eq!(
+        request
+            .items
+            .iter()
+            .filter(|i| matches!(i,ConversationItem::AgentMessage(m) if m==&original))
+            .count(),
+        1
+    );
+    assert!(request
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::BackgroundTaskNotice(n)
+        if n.entries.iter().any(|e| e.task_id==id && e.exit_code==Some(7)))));
+    assert!(format!("{:?}", request.items).contains("user attachment marker"));
+    assert_eq!(
+        tasks
+            .record_snapshot(&id)
+            .unwrap()
+            .observed
+            .unwrap()
+            .anchor
+            .turn_id,
+        "review"
+    );
+    let next = &requests[1];
+    assert_tool_pairing(next);
+    for call in ["read", "search"] {
+        assert!(next
+            .items
+            .iter()
+            .any(|i| matches!(i,ConversationItem::ToolResult(r)
+            if r.tool_call_id==call && r.ok==Some(true))));
+    }
+    assert!(format!("{:?}", next.items).contains("verified read marker"));
+    assert!(!next.tools.iter().any(|t| t.name == "get_task_output"));
+    assert!(f.root_chat.pending_results().await.unwrap().is_empty());
+    let f = cold_root(close_root(f).await, vec![]).await;
+    assert!(f.root_chat.pending_results().await.unwrap().is_empty());
+    assert!(f.root_probe.captured_requests().is_empty());
+    assert_eq!(
+        read_meta(&meta_path_for(&f.root_path))
+            .unwrap()
+            .unwrap()
+            .result_receipts[&original.message_id],
+        receipt
+    );
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_input_finalize() {
+    for code in [0, 7] {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let second = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let f = background_worker(vec![
+            barrier_bash(dir.path(), "verify", code, true),
+            gated_text(started.clone(), finish.clone(), "已启动"),
+            gated_text(second.clone(), release.clone(), "read exit"),
+        ])
+        .await;
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        wait_until("ready", || dir.path().join("verify.ready").exists()).await;
+        let ctrl = f.control();
+        let first = snap_by_path(ctrl.as_ref(), WORKER).await;
+        let tasks = f.observed(&first.session_id).tasks.unwrap();
+        let id = tasks.running_snapshots()[0].id.clone();
+        let queued = ctrl
+            .send_agent_message(
+                WORKER,
+                "inspect".into(),
+                AgentMessageMode::Queue,
+                None,
+                "queue",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("verify.release"), "").unwrap();
+        wait_until("exit before candidate", || {
+            tasks.record_snapshot(&id).unwrap().termination
+                == Some(tools::TerminationReason::Exited(i32::from(code)))
+        })
+        .await;
+        assert!(f.read_agent_messages_on_root().await.is_empty());
+        assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+        finish.notify_one();
+        timeout(Duration::from_secs(5), second.notified())
+            .await
+            .unwrap();
+        wait_until_async("only first published", || async {
+            !f.read_agent_messages_on_root().await.is_empty()
+        })
+        .await;
+        let mail = f.read_agent_messages_on_root().await;
+        assert_eq!(mail.len(), 1);
+        assert_eq!(mail[0].turn_id, first.active_turn_id);
+        let report = mail[0].background_tasks.as_ref().unwrap();
+        assert!(report.detached_running.is_empty());
+        assert_eq!(report.detached_finished.len(), 1);
+        assert_eq!(report.detached_finished[0].task_id, id);
+        assert_eq!(report.detached_finished[0].exit_code, Some(i32::from(code)));
+        let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].items.iter().filter(|i|matches!(i,ConversationItem::AgentMessage(m) if m.message_id==queued.message_id)).count(),1);
+        release.notify_one();
+        let next = worker_result(&f, "read exit").await;
+        assert_ne!(next.turn_id, mail[0].turn_id);
+        assert_eq!(
+            Some(
+                tasks
+                    .record_snapshot(&id)
+                    .unwrap()
+                    .observed
+                    .unwrap()
+                    .anchor
+                    .turn_id
+            ),
+            next.turn_id
+        );
+        assert!(next.background_tasks.is_none());
+        assert_eq!(
+            f.read_agent_messages_on_root().await,
+            [mail[0].clone(), next]
+        );
+        f.root_handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_report_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = vec![barrier_bash(dir.path(), "verify", 7, false)];
+    script.extend(["已修复", "", "已修复", ""].map(completed));
+    let f = background_worker(script).await;
+    let snap = wait_for_status(f.control().as_ref(), WORKER, AgentStatus::Errored).await;
+    let child = f.observed(&snap.session_id);
+    let id = child.tasks.unwrap().running_snapshots()[0].id.clone();
+    let probe = f.child_probes.lock().unwrap()["default"][0].clone();
+    assert_eq!(probe.captured_requests().len(), 5);
+    assert!(probe
+        .captured_requests()
+        .iter()
+        .any(|r| format!("{:?}", r.items).contains("已修复")));
+    wait_until_async("error delivered", || async {
+        !f.read_agent_messages_on_root().await.is_empty()
+    })
+    .await;
+    let mail = f.read_agent_messages_on_root().await;
+    assert_eq!(mail.len(), 1);
+    let result = &mail[0];
+    assert_eq!(result.status, Some(protocol::AgentTurnStatus::Errored));
+    assert_eq!(result.turn_id, snap.last_turn_id);
+    assert_eq!(
+        result.background_tasks.as_ref().unwrap().unresolved[0].task_id,
+        id
+    );
+    assert!(!result.body.contains("已修复"));
+    let wait = f
+        .control()
+        .wait_agent(500, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!wait.timed_out && !wait.message.contains("已修复"));
+    let row = f
+        .control()
+        .list_agents(Some(WORKER))
+        .await
+        .unwrap()
+        .agents
+        .remove(0);
+    assert_eq!(row.last_turn_id, result.turn_id);
+    assert!(!row.last_message.unwrap_or_default().contains("已修复"));
+    let f = cold_root(close_root(f).await, vec![completed("reviewed")]).await;
+    let restored = snap_by_path(f.control().as_ref(), WORKER).await;
+    assert_eq!(restored.last_turn_id, result.turn_id);
+    assert_eq!(restored.status, AgentStatus::Errored);
+    assert!(!restored.message.unwrap_or_default().contains("已修复"));
+    assert!(!restored.resident);
+    assert!(f
+        .control()
+        .list_agents(Some(WORKER))
+        .await
+        .unwrap()
+        .agents
+        .is_empty());
+    parent_reads_once(&f, result).await;
+    f.root_handle.shutdown().await.unwrap();
+}
+
+// On the single-thread runtime the registry publishes the ID before Bash
+// awaits its metadata acknowledgement. Stop polling that tool future here,
+// leaving the independent process waiter free to publish the terminal state.
+#[tokio::test]
+async fn bg_contract_e2e_service_exit_boundary_before_tool_return() {
+    for stop in [false, true] {
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let f =
+            background_worker(vec![gated_text(started.clone(), finish.clone(), "已启动")]).await;
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let snap = snap_by_path(f.control().as_ref(), WORKER).await;
+        let tasks = f.observed(&snap.session_id).tasks.unwrap();
+        let mut bash = tools::implementations::bash::BashTool::new(
+            Arc::new(tools::BashRegistry::new()),
+            Arc::new(Mutex::new(tools::ShellState::new(f.cwd.clone()))),
+            tasks.clone(),
+        );
+        bash.auto_wake = false;
+        let ctx = tools::ToolContext::new(f.cwd.clone(), CancellationToken::new());
+        let run = tools::Tool::run(
+            &bash,
+            &ctx,
+            tools::implementations::bash::BashArgs {
+                command: "touch ready; while [ ! -f release ]; do sleep 0.02; done; exit 7".into(),
+                timeout: None,
+                description: None,
+                detach: true,
+                block_until_ms: Some(0),
+            },
+        );
+        tokio::pin!(run);
+        timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(
+                    std::future::Future::poll(run.as_mut(), cx).is_pending(),
+                    "Bash returned before registration barrier"
+                );
+                if tasks.running_snapshots().is_empty() {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let id = tasks.running_snapshots()[0].id.clone();
+        wait_until("ready", || f.cwd.join("ready").exists()).await;
+        if stop {
+            assert_eq!(
+                tasks.kill_with_origin(&id, tools::StopOrigin::User).await,
+                tools::KillOutcome::Killed
+            );
+        } else {
+            std::fs::write(f.cwd.join("release"), "").unwrap();
+        }
+        wait_until("terminal while tool pending", || {
+            tasks.record_snapshot(&id).unwrap().termination.is_some()
+        })
+        .await;
+        let returned = timeout(Duration::from_secs(5), run).await.unwrap();
+        assert!(returned.ok && returned.prompt_text.contains(&id));
+        finish.notify_one();
+        let report = worker_result(&f, "已启动").await.background_tasks.unwrap();
+        assert!(report.detached_running.is_empty());
+        assert_eq!(report.detached_finished.len(), 1);
+        let e = &report.detached_finished[0];
+        assert_eq!(e.task_id, id);
+        if stop {
+            assert_eq!(
+                e.termination_reason,
+                Some(protocol::BackgroundReportTermination::UserStopped)
+            );
+        } else {
+            assert_eq!(e.exit_code, Some(7));
+        }
+        f.root_handle.shutdown().await.unwrap();
+    }
 }

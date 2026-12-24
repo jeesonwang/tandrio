@@ -9402,3 +9402,54 @@ fn subagent_view_ctrl_c_with_open_question_cancels_question_not_root_turn() {
         })
     );
 }
+
+#[test]
+fn bg_contract_e2e_input_and_cleanup_live_views() {
+    use crate::tui::test_support::key_mod;
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.begin_turn();
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    for child in [false, true] {
+        for index in 0..2 {
+            let started = SessionEvent::ToolStarted {
+                call_id: format!("bash-{child}-{index}"),
+                name: "bash".into(),
+                summary: "sleep 60".into(),
+                display: None,
+            };
+            v.apply_event(&if child {
+                child_stream_event(started)
+            } else {
+                started
+            });
+        }
+    }
+    v.draw().unwrap();
+    for child in [false, true] {
+        if child {
+            open_selected_row(&mut v, OPEN_AGENT);
+            assert!(v.active_subagent_path().is_some());
+            if v.focus == Focus::Scrollback {
+                assert_eq!(v.handle_crossterm(key_code(KeyCode::Tab)), None);
+            }
+        }
+        assert_eq!(v.focus, Focus::Input);
+        for key in [
+            key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            key_mod(KeyCode::Char('B'), KeyModifiers::CONTROL),
+            key_code(KeyCode::Char('\u{0002}')),
+        ] {
+            v.input.set_text("hello");
+            assert_eq!(v.handle_crossterm(key.clone()), None);
+            assert_eq!(v.input.cursor(), 4, "child={child} key={key:?}");
+            v.clear_input();
+            assert_eq!(v.handle_crossterm(key), None);
+            assert_eq!(v.input.cursor(), 0);
+            assert!(v.toast.is_none());
+        }
+    }
+}
