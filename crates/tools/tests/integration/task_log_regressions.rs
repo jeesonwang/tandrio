@@ -226,3 +226,124 @@ async fn bg_contract_submit_observation_sidecar() {
     assert_eq!(registry.undelivered_count(), 0);
     restored.quiesce_for_delete().await;
 }
+
+#[tokio::test]
+async fn bg_contract_recovery_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let tasks = tools::TaskRegistry::new();
+    tasks.set_owner_session_id("s");
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "exit 7".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+    let mut snap = tasks.record_snapshot(&id).unwrap();
+    snap.needs_model_delivery = false;
+    let mut records = vec![snap.clone()];
+    for i in 0..256 {
+        snap.id = format!("seen-{i}");
+        snap.observed = Some(observation(&snap.id));
+        records.push(snap.clone());
+    }
+    for i in 0..257 {
+        snap.id = format!("old-{i}");
+        snap.origin_branch_active = false;
+        snap.observed = None;
+        records.push(snap.clone());
+    }
+    std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
+    let meta = tools::task_dir_for(&path).join("tasks.meta.json");
+    let bytes = serde_json::to_vec(&records).unwrap();
+    std::fs::write(&meta, &bytes).unwrap();
+    let all = TaskLogStore::recover_persisted_tasks(&path).unwrap();
+    assert_eq!(std::fs::read(&meta).unwrap(), bytes);
+    assert_eq!(all.len(), records.len());
+    let store = TaskLogStore::new_persistent(&path, config()).unwrap();
+    assert_eq!(store.recovered_snapshots().len(), records.len());
+    assert!(store.record_snapshot(&id).is_some());
+    store.quiesce_for_delete().await;
+
+    // Interrupted reconciliation must leave the full input for a second owner.
+    let store = std::sync::Arc::new(TaskLogStore::new_persistent(&path, config()).unwrap());
+    let registry = tools::TaskRegistry::new().with_log_store(store.clone());
+    assert_eq!(store.recovered_snapshots().len(), 514);
+    assert_eq!(registry.undelivered_count(), 257);
+    assert!(registry.reserve_capacity().is_err());
+    let mut eligible = std::collections::HashSet::new();
+    for r in records.iter().skip(1) {
+        if let Some(proof) = r.observed.clone() {
+            registry.mark_observed(proof);
+        } else {
+            registry.release_undelivered_slot(&r.id);
+        }
+        eligible.insert(r.id.clone());
+    }
+    assert_eq!(store.recovered_snapshots().len(), 514);
+    store.finish_recovery(&eligible);
+    assert_eq!(registry.undelivered_count(), 1);
+    assert_eq!(store.recovered_snapshots().len(), 257);
+    assert!(registry.record_snapshot(&id).is_some());
+    assert!(registry.reserve_capacity().is_ok());
+    store.sync_meta().await.unwrap();
+    store.quiesce_for_delete().await;
+    let recovered = TaskLogStore::recover_persisted_tasks(&path).unwrap();
+    assert_eq!(recovered.len(), 257);
+    assert!(recovered.iter().any(|t| t.id == id));
+}
+
+#[tokio::test]
+async fn bg_contract_recovery_pruning_waiter_and_missing_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let tasks = tools::TaskRegistry::new();
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "job".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let ids = vec![id.clone()];
+    let mut waiter = Box::pin(tasks.wait_all(&ids, 300000));
+    tokio::select! {biased; _=&mut waiter=>panic!("still running"),_=tokio::task::yield_now()=>{}}
+    assert!(tasks.has_active_waiters(&id));
+    tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+    let mut snap = tasks.record_snapshot(&id).unwrap();
+    snap.output_bytes = 9;
+    snap.log_availability = LogAvailability::Available;
+    snap.needs_model_delivery = false;
+    let mut records = vec![snap.clone()];
+    for i in 0..256 {
+        snap.id = format!("b-{i}");
+        records.push(snap.clone());
+    }
+    std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
+    std::fs::write(
+        tools::tasks_meta_path_for(&path),
+        serde_json::to_vec(&records).unwrap(),
+    )
+    .unwrap();
+    let store = std::sync::Arc::new(TaskLogStore::new_persistent(&path, config()).unwrap());
+    tasks.set_log_store(store.clone());
+    let mut eligible = std::collections::HashSet::new();
+    for r in records {
+        tasks.mark_observed(observation(&r.id));
+        eligible.insert(r.id);
+    }
+    assert!(tasks.reserve_capacity().is_err());
+    store.finish_recovery(&eligible);
+    assert_eq!(store.recovered_snapshots().len(), 257);
+    assert_eq!(
+        store.record_snapshot(&id).unwrap().log_availability,
+        LogAvailability::Incomplete("missing_log".into())
+    );
+    assert!(waiter.await[0].1.is_some());
+    store.sync_meta().await.unwrap();
+    assert_eq!(store.recovered_snapshots().len(), 256);
+    assert!(store.record_snapshot(&id).is_none());
+    store.quiesce_for_delete().await;
+}

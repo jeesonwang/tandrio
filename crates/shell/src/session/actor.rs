@@ -10189,18 +10189,30 @@ impl SessionActor {
             .log_store()
             .map(|store| store.recovered_snapshots())
             .unwrap_or_default();
-        if !snapshots.is_empty() {
-            match self.turn_ctx.chat.rewind_history().await {
-                Ok(items) => self.coordinator.lock().unwrap().restore_from_history(
-                    &snapshots,
-                    &items,
-                    &self.turn_ctx.bridge.tasks,
-                ),
-                Err(error) => {
-                    let _ = self.turn_ctx.events.send(SessionEvent::Error {
-                        message: format!("failed to restore background task history: {error}"),
-                    });
+        match self.turn_ctx.chat.task_history().await {
+            Ok((items, view)) => {
+                let registry = &self.turn_ctx.bridge.tasks;
+                self.coordinator
+                    .lock()
+                    .unwrap()
+                    .restore_with_view(&snapshots, &items, registry, &view);
+                if !snapshots.is_empty() {
+                    if let Some(store) = registry.log_store() {
+                        if let Err(error) = store.sync_meta().await {
+                            let _ = self.turn_ctx.events.send(SessionEvent::Error {
+                                message: format!(
+                                    "failed to persist restored background tasks: {error}"
+                                ),
+                            });
+                        }
+                    }
                 }
+            }
+            Err(error) => {
+                self.turn_ctx.bridge.tasks.close_admissions();
+                let _ = self.turn_ctx.events.send(SessionEvent::Error {
+                    message: format!("failed to restore background task history: {error}"),
+                });
             }
         }
         // Resume restores the ledger from sidecar; header/status only paint after Usage.

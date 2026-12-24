@@ -161,6 +161,7 @@ impl LiveRequestRows {
 
 #[derive(Debug, Clone)]
 pub struct RewindPrepareInfo {
+    pub observations: crate::usage::ObservationBook,
     pub conversation_tmp: PathBuf,
     pub meta_tmp: PathBuf,
     pub history_tmp: PathBuf,
@@ -236,6 +237,9 @@ pub(crate) enum ChatCommand {
     },
     Items {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
+    },
+    TaskHistory {
+        reply: oneshot::Sender<ChatResult<(crate::HistorySnapshot, crate::usage::ObservationBook)>>,
     },
     RewindHistory {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
@@ -316,6 +320,7 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<u64>>,
     },
     PrepareRewind {
+        task_origins: Vec<(String, String)>,
         items: Vec<ConversationItem>,
         txn_id: String,
         reply: oneshot::Sender<ChatResult<RewindPrepareInfo>>,

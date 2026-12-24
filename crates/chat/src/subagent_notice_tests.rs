@@ -2969,3 +2969,123 @@ async fn bg_contract_delivery_proof_compacted_membership() {
         .iter()
         .any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(_))));
 }
+
+#[tokio::test]
+async fn bg_contract_submit_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.append_background_task_notice(bg_draft("d", "b", "ok"))
+        .await
+        .unwrap();
+    let batch = |id: &str| tools::ObservationBatch {
+        anchor: tools::SubmissionAnchor {
+            session_id: "s".into(),
+            branch_id: 0,
+            turn_id: "synthetic".into(),
+            request_id: id.into(),
+            submit_seq: 0,
+        },
+        deliveries: vec![tools::DeliveryProof {
+            owner_session_id: Some("s".into()),
+            task_id: "b".into(),
+            branch: 0,
+            prompt_index: None,
+            kind: tools::DeliveryProofKind::Notice {
+                delivery_id: "d".into(),
+                notice_seq: 1,
+            },
+        }],
+    };
+    let first = chat.record_observation(batch("a")).await.unwrap();
+    let second = chat.record_observation(batch("b")).await.unwrap();
+    assert_ne!(first.submit_seq, second.submit_seq);
+    let prefix = chat.rewind_history().await.unwrap().to_vec();
+    let mut steer = ConversationItem::indexed_user("steer", 1);
+    if let ConversationItem::User(user) = &mut steer {
+        user.interjection = true;
+    }
+    chat.push_items_batch(vec![steer]).await.unwrap();
+    chat.record_observation(batch("c")).await.unwrap();
+    let later = chat.rewind_history().await.unwrap().to_vec();
+    chat.push_indexed_user_message("next".into(), 2)
+        .await
+        .unwrap();
+    chat.record_observation(batch("d")).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    for (items, n) in [(prefix, 2), (later, 3)] {
+        let guard = chat.prepare_rewind(items, format!("cut{n}")).await.unwrap();
+        let view = crate::usage::read_meta(guard.meta_tmp())
+            .unwrap()
+            .unwrap()
+            .observations
+            .unwrap();
+        assert_eq!(view.high_water, 4);
+        assert_eq!(view.submissions.len(), n);
+        guard.abort().await.unwrap();
+        assert!(chat.lookup_observation(batch("d")).await.is_ok());
+    }
+    let (history, book) = chat.task_history().await.unwrap();
+    assert_eq!(book.cuts.len(), 2);
+    let cut = history
+        .iter()
+        .position(|i| matches!(i, ConversationItem::User(_)))
+        .unwrap();
+    let guard = chat
+        .prepare_rewind(history[..cut].to_vec(), "branch".into())
+        .await
+        .unwrap();
+    let mut txn = crate::rewind::prepare_rewind_transaction(
+        &path,
+        dir.path(),
+        "branch".into(),
+        1,
+        &[],
+        &[],
+        guard.conversation_tmp().into(),
+        guard.meta_tmp().into(),
+        guard.history_tmp().into(),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    txn.set_phase(crate::rewind::RewindPhase::Applying)
+        .await
+        .unwrap();
+    guard.commit().await.unwrap();
+    txn.note_session_artifacts_applied();
+    txn.finish_committed().await.unwrap();
+    assert!(chat.record_observation(batch("stale")).await.is_err());
+    let mut next = batch("new");
+    next.anchor.branch_id = 1;
+    assert_eq!(chat.record_observation(next).await.unwrap().submit_seq, 5);
+    chat.shutdown_history().await.unwrap();
+}
+
+#[test]
+fn bg_contract_rewind_proofs_partial_compaction() {
+    let notice = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+        notice_seq: 1,
+        delivery_id: "d".into(),
+        entries: (0..16)
+            .map(|i| bg_draft("d", &format!("b-{i}"), "done").entries.remove(0))
+            .collect(),
+        remaining_pending: 0,
+        summary: String::new(),
+    });
+    let live = crate::fit_conversation_to_budget(vec![notice.clone()], 64);
+    assert!(
+        matches!(live.first(),Some(ConversationItem::BackgroundTaskNotice(n)) if n.entries.len()<16)
+    );
+    for mut archive in [vec![], vec![ConversationItem::indexed_user("first", 1)]] {
+        archive.push(notice.clone());
+        let merged = merge_rewind_history(&archive, &live);
+        assert_eq!(merged, archive);
+    }
+}

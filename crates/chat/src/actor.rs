@@ -257,6 +257,7 @@ struct MetaWriteState {
 }
 
 pub(crate) struct WriterInitialState {
+    pub(crate) archive_failed: bool,
     pub(crate) items: HistoryItems,
     pub(crate) rewind_history: HistoryItems,
     pub(crate) ledger: TokenLedger,
@@ -346,6 +347,7 @@ pub(crate) enum ChatPersistence {
 }
 
 struct RewindPause {
+    notices: NoticeBook,
     txn_id: String,
     conversation_tmp: PathBuf,
     meta_tmp: PathBuf,
@@ -691,6 +693,7 @@ pub(crate) async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
 ) {
     let WriterInitialState {
+        archive_failed,
         mut items,
         mut rewind_history,
         mut ledger,
@@ -729,6 +732,7 @@ pub(crate) async fn run(
             drop(cmd);
             continue;
         }
+        let append_start = items.len();
         match cmd {
             ChatCommand::FreezeForFork {
                 budget,
@@ -972,22 +976,41 @@ pub(crate) async fn run(
                 if let Some(path) = persistence.session_path() {
                     crate::lease::pause_native_append_result(path).await;
                 }
+                record_user_cuts(
+                    append_start,
+                    &persistence,
+                    &items,
+                    &ledger,
+                    next_prompt_index,
+                    &mut meta_state,
+                    history_epoch,
+                    &mut notices,
+                );
                 drop(original);
                 drop(request);
                 let _ = reply.send(result);
             }
             ChatCommand::Push { item, reply } => {
-                let _ = reply.send(
-                    push(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut failed,
-                        &rewind_pause,
-                        item,
-                    )
-                    .await,
+                let result = push(
+                    &mut persistence,
+                    &mut items,
+                    &mut ledger,
+                    &mut failed,
+                    &rewind_pause,
+                    item,
+                )
+                .await;
+                record_user_cuts(
+                    append_start,
+                    &persistence,
+                    &items,
+                    &ledger,
+                    next_prompt_index,
+                    &mut meta_state,
+                    history_epoch,
+                    &mut notices,
                 );
+                let _ = reply.send(result);
             }
             ChatCommand::PushAutoTitleIfUnset {
                 title,
@@ -1060,23 +1083,32 @@ pub(crate) async fn run(
                 // returning its metadata reservation to the same budget.
                 let item = *item;
                 drop(allocation_hold);
-                let _ = reply.send(
-                    append_client_user(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut failed,
-                        &rewind_pause,
-                        &mut next_prompt_index,
-                        history_epoch,
-                        &notices,
-                        &mut meta_state,
-                        item,
-                        prepared,
-                        meta,
-                    )
-                    .await,
+                let result = append_client_user(
+                    &mut persistence,
+                    &mut items,
+                    &mut ledger,
+                    &mut failed,
+                    &rewind_pause,
+                    &mut next_prompt_index,
+                    history_epoch,
+                    &notices,
+                    &mut meta_state,
+                    item,
+                    prepared,
+                    meta,
+                )
+                .await;
+                record_user_cuts(
+                    append_start,
+                    &persistence,
+                    &items,
+                    &ledger,
+                    next_prompt_index,
+                    &mut meta_state,
+                    history_epoch,
+                    &mut notices,
                 );
+                let _ = reply.send(result);
             }
             ChatCommand::SealUncertainReceipt { reply } => {
                 if failed.is_none() {
@@ -1152,24 +1184,33 @@ pub(crate) async fn run(
                     None
                 };
                 let before = items.len();
-                let _ = reply.send(
-                    push_batch(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut failed,
-                        &rewind_pause,
-                        batch,
-                    )
-                    .await
-                    .map(|()| {
-                        if items.len() > before {
-                            if let Some(row) = steer {
-                                items.mark_last_live_row(row);
-                            }
+                let result = push_batch(
+                    &mut persistence,
+                    &mut items,
+                    &mut ledger,
+                    &mut failed,
+                    &rewind_pause,
+                    batch,
+                )
+                .await
+                .map(|()| {
+                    if items.len() > before {
+                        if let Some(row) = steer {
+                            items.mark_last_live_row(row);
                         }
-                    }),
+                    }
+                });
+                record_user_cuts(
+                    append_start,
+                    &persistence,
+                    &items,
+                    &ledger,
+                    next_prompt_index,
+                    &mut meta_state,
+                    history_epoch,
+                    &mut notices,
                 );
+                let _ = reply.send(result);
             }
             ChatCommand::BuildRequest {
                 tools,
@@ -1305,6 +1346,18 @@ pub(crate) async fn run(
             }
             ChatCommand::Items { reply } => {
                 let _ = reply.send(snapshot(&failed, || ()).and_then(|()| items.snapshot()));
+            }
+            ChatCommand::TaskHistory { reply } => {
+                if archive_failed {
+                    let _ = reply.send(Err(ChatError::PersistenceFailed(
+                        "rewind archive unavailable for task recovery".into(),
+                    )));
+                    continue;
+                }
+                let result = snapshot(&failed, || ())
+                    .and_then(|()| rewind_history.merged_snapshot(&items))
+                    .map(|history| (history, notices.observations.clone().unwrap_or_default()));
+                let _ = reply.send(result);
             }
             ChatCommand::RewindHistory { reply } => {
                 let result =
@@ -1693,6 +1746,7 @@ pub(crate) async fn run(
                 ));
             }
             ChatCommand::PrepareRewind {
+                task_origins,
                 items: next,
                 txn_id,
                 reply,
@@ -1711,6 +1765,7 @@ pub(crate) async fn run(
                         &meta_state.cache_lineage,
                         next,
                         txn_id,
+                        task_origins,
                     )
                     .await,
                 );
@@ -1724,6 +1779,7 @@ pub(crate) async fn run(
                     &mut failed,
                     &mut rewind_pause,
                     &mut history_epoch,
+                    &mut notices,
                     txn_id,
                 )
                 .await;
@@ -1764,6 +1820,7 @@ pub(crate) async fn run(
                         record_observation(
                             persistence.session_path().map(meta_path_for),
                             &mut notices,
+                            (&items, &rewind_history),
                             &mut meta_state,
                             SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone()),
                             history_epoch,
@@ -1918,6 +1975,44 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
         }
+    }
+}
+
+// Called on the serial writer before acknowledging a real user append.
+// Failed writes keep the dirty flag. A missing cut on disk revokes observations.
+#[allow(clippy::too_many_arguments)]
+fn record_user_cuts(
+    start: usize,
+    persistence: &ChatPersistence,
+    items: &HistoryItems,
+    ledger: &TokenLedger,
+    next_prompt_index: u64,
+    meta_state: &mut MetaWriteState,
+    history_epoch: u64,
+    notices: &mut NoticeBook,
+) {
+    let mut changed = false;
+    for user_id in items.iter().skip(start).filter_map(user_identity) {
+        let book = notices.observations.get_or_insert_default();
+        let cut = crate::usage::ObservationCut {
+            branch_id: book.branch_id,
+            user_id: user_id.clone(),
+            submit_seq: book.high_water,
+        };
+        // Identical legacy rows are ambiguous. Never advance a cut on a collision.
+        book.cuts.entry(user_id).or_insert(cut);
+        changed = true;
+    }
+    if changed {
+        let _ = persist_meta(
+            persistence,
+            items,
+            ledger,
+            next_prompt_index,
+            meta_state,
+            history_epoch,
+            notices,
+        );
     }
 }
 
@@ -3227,6 +3322,150 @@ fn sanitize_identities(dest: &mut HistoryItems) -> ChatResult<()> {
     Ok(())
 }
 
+fn user_identity(item: &ConversationItem) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !starts_prompt_user(item) {
+        return None;
+    }
+    // Include the persisted timestamp and client identity, not the row's position.
+    Some(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(item).ok()?)
+    ))
+}
+
+fn launch_calls(
+    items: &[ConversationItem],
+) -> (
+    std::collections::HashSet<&str>,
+    std::collections::HashSet<String>,
+) {
+    let mut tasks = std::collections::HashSet::new();
+    let mut calls = std::collections::HashSet::new();
+    for item in items {
+        match item {
+            ConversationItem::Assistant(a) => calls.extend(
+                a.tool_calls
+                    .iter()
+                    .filter(|c| matches!(c.name.as_str(), "bash" | "tool_call"))
+                    .map(|c| c.id.as_str()),
+            ),
+            ConversationItem::ToolResult(r) => {
+                if let Some(id) = crate::usage::background_launch(r).and_then(|d| d.task_id) {
+                    tasks.insert(id);
+                }
+            }
+            ConversationItem::BackendToolCall(c) => {
+                calls.insert(c.id.as_str());
+            }
+            _ => {}
+        }
+    }
+    (calls, tasks)
+}
+
+fn legacy_delivery(item: &ConversationItem, id: &str, task: &str) -> bool {
+    matches!(item,ConversationItem::ToolResult(r) if r.tool_call_id==id && crate::usage::legacy_task_exit(r).is_some_and(|(found,_)|found==task))
+}
+
+fn rewind_notices(
+    current: &NoticeBook,
+    history: &[ConversationItem],
+    kept: &[ConversationItem],
+    origins: Vec<(String, String)>,
+) -> ChatResult<NoticeBook> {
+    let mut next = current.clone();
+    let book = next.observations.get_or_insert_default();
+    let mut users = history.iter().filter_map(user_identity);
+    let mut retained = std::collections::HashSet::new();
+    let prefix = kept
+        .iter()
+        .filter_map(user_identity)
+        .all(|id| users.next().as_ref() == Some(&id) && retained.insert(id));
+    let cut = users.next().and_then(|id| {
+        book.cuts
+            .get(&id)
+            .filter(|cut| {
+                prefix
+                    && cut.user_id == id
+                    && cut.branch_id <= book.branch_id
+                    && cut.submit_seq <= book.high_water
+            })
+            .map(|c| c.submit_seq)
+    });
+    if cut.is_none() && !book.submissions.is_empty() {
+        tracing::warn!("missing trustworthy rewind cut, revoking task observations");
+    }
+    book.cuts.retain(|id, _| retained.contains(id));
+    let (before, launched) = launch_calls(history);
+    let (after, surviving) = launch_calls(kept);
+    book.discarded_tasks
+        .extend(launched.difference(&surviving).cloned());
+    for (id, call) in origins {
+        if !surviving.contains(&id)
+            && !call.is_empty()
+            && before.contains(call.as_str())
+            && !after.contains(call.as_str())
+        {
+            book.discarded_tasks.insert(id);
+        }
+    }
+    let mut notices = std::collections::HashSet::new();
+    let mut builtins = Vec::new();
+    for item in kept {
+        match item {
+            ConversationItem::BackgroundTaskNotice(n) => {
+                for entry in &n.entries {
+                    notices.insert((&n.delivery_id, n.notice_seq, &entry.task_id));
+                }
+            }
+            ConversationItem::ToolResult(r) => {
+                if let Some(rows) = r.display.as_ref().and_then(|v| v.get("task_delivery")) {
+                    builtins.extend(
+                        serde_json::from_value::<Vec<tools::DeliveryProof>>(rows.clone())
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    book.submissions.retain(|id, batch| {
+        let a = &batch.anchor;
+        if a.request_id != *id
+            || a.branch_id > book.branch_id
+            || a.submit_seq == 0
+            || a.submit_seq > cut.unwrap_or(0)
+        {
+            return false;
+        }
+        batch.deliveries.retain(|p| {
+            !book.discarded_tasks.contains(&p.task_id)
+                && match &p.kind {
+                    tools::DeliveryProofKind::Notice {
+                        delivery_id,
+                        notice_seq,
+                    } => notices.contains(&(delivery_id, *notice_seq, &p.task_id)),
+                    tools::DeliveryProofKind::Builtin { .. } => builtins.contains(p),
+                    tools::DeliveryProofKind::ToolResultCallId(id) => {
+                        kept.iter().any(|i| legacy_delivery(i, id, &p.task_id))
+                    }
+                    _ => false,
+                }
+        });
+        !batch.deliveries.is_empty()
+    });
+    book.branch_id = book
+        .branch_id
+        .checked_add(1)
+        .ok_or(ChatError::PreconditionRejected)?;
+    next.receipts.retain(|key, seq| {
+        !(key.starts_with("bg_task\0") || key.starts_with("bg_members\0"))
+            || notices.iter().any(|(_, s, _)| s == seq)
+    });
+    Ok(next)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_rewind(
     persistence: &mut ChatPersistence,
@@ -3241,6 +3480,7 @@ async fn prepare_rewind(
     cache_lineage: &CacheLineage,
     new_items: Vec<ConversationItem>,
     txn_id: String,
+    task_origins: Vec<(String, String)>,
 ) -> ChatResult<RewindPrepareInfo> {
     snapshot(failed, || ())?;
     rewind_blocked(rewind_pause)?;
@@ -3250,8 +3490,9 @@ async fn prepare_rewind(
         ));
     };
     let mut new_items = HistoryItems::adopt(new_items, items.budget())?;
+    let merged = rewind_history.merged(items, true)?;
+    let retained = rewind_notices(notices, &merged, &new_items, task_origins)?;
     if items.has_v4_metadata() || rewind_history.has_v4_metadata() {
-        let merged = rewind_history.merged(items, true)?;
         if new_items.len() <= items.len() && new_items[..] == items[..new_items.len()] {
             attach_prefix_identities(items, &mut new_items)?;
         } else {
@@ -3303,7 +3544,7 @@ async fn prepare_rewind(
         new_items.len() as u64,
         new_ledger.clone(),
     )
-    .with_book(next_epoch, notices)
+    .with_book(next_epoch, &retained)
     .with_cache_lineage(cache_lineage.clone());
     crate::usage::write_meta_file(&meta_tmp, &meta).map_err(ChatError::from)?;
     let history_tmp = sidecar_suffix(
@@ -3318,7 +3559,9 @@ async fn prepare_rewind(
         Some(&v4_view),
     )
     .await?;
+    let observations = retained.observations.clone().unwrap_or_default();
     *rewind_pause = Some(RewindPause {
+        notices: retained,
         txn_id,
         conversation_tmp: conversation_tmp.clone(),
         meta_tmp: meta_tmp.clone(),
@@ -3328,6 +3571,7 @@ async fn prepare_rewind(
         malformed_tail: rewritten_tail,
     });
     Ok(RewindPrepareInfo {
+        observations,
         conversation_tmp,
         meta_tmp,
         history_tmp,
@@ -3343,6 +3587,7 @@ async fn commit_rewind(
     failed: &mut Option<String>,
     rewind_pause: &mut Option<RewindPause>,
     history_epoch: &mut u64,
+    notices: &mut NoticeBook,
     txn_id: String,
 ) -> ChatResult<()> {
     snapshot(failed, || ())?;
@@ -3458,6 +3703,7 @@ async fn commit_rewind(
     }
     persist::tighten_file_mode(&history_path)?;
     persist::sync_parent_dir(&session_path)?;
+    *notices = pause.notices;
     *items = pause.new_items;
     *ledger = pause.new_ledger;
     *history_epoch = history_epoch.saturating_add(1);
@@ -3964,6 +4210,7 @@ async fn snapshot_for_compact(
 async fn record_observation(
     path: Option<std::path::PathBuf>,
     notices: &mut NoticeBook,
+    history: (&HistoryItems, &HistoryItems),
     meta_state: &mut MetaWriteState,
     meta: SessionMeta,
     history_epoch: u64,
@@ -3986,12 +4233,22 @@ async fn record_observation(
     }
     let mut seen = std::collections::HashSet::new();
     if lookup_only
+        || batch.anchor.branch_id
+            != notices
+                .observations
+                .as_ref()
+                .map_or(0, |book| book.branch_id)
         || id.is_empty()
         || batch.anchor.turn_id.is_empty()
         || batch.anchor.session_id.is_empty()
         || batch.deliveries.is_empty()
         || batch.deliveries.iter().any(|p| {
             p.task_id.is_empty()
+                || p.branch > batch.anchor.branch_id
+                || notices
+                    .observations
+                    .as_ref()
+                    .is_some_and(|b| b.discarded_tasks.contains(&p.task_id))
                 || !seen.insert(&p.task_id)
                 || p.owner_session_id
                     .as_ref()
@@ -4010,6 +4267,11 @@ async fn record_observation(
                         result_id,
                         ..
                     } => batch_id.is_empty() || result_id.is_empty(),
+                    tools::DeliveryProofKind::ToolResultCallId(id) => !history
+                        .0
+                        .iter()
+                        .chain(history.1.iter())
+                        .any(|item| legacy_delivery(item, id, &p.task_id)),
                     _ => true,
                 }
         })

@@ -1494,7 +1494,7 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
     let h1 = AgentHost::new_session_with_handles(
         cwd.clone(),
         sampler1,
-        chat1,
+        chat1.clone(),
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(),
     );
@@ -1507,7 +1507,29 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
         Arc::new(Mutex::new(String::new())),
         TaskStatus::Running,
     );
-    store1.register_task(&task_id, None);
+    // Persist an actual launch identity. Unattributed handles are isolated.
+    chat1
+        .push_item(ConversationItem::assistant(
+            "",
+            vec![tool_call(
+                "long-call",
+                "bash",
+                r#"{"command":"long-job","block_until_ms":0}"#,
+            )],
+        ))
+        .await
+        .unwrap();
+    chat1
+        .push_item(ConversationItem::tool_result(
+            "long-call",
+            format!("task_id: {task_id}"),
+        ))
+        .await
+        .unwrap();
+    let mut snap = tasks1.record_snapshot(&task_id).unwrap();
+    snap.tool_call_id = Some("long-call".into());
+    snap.owner_session_id = tasks1.owner_session_id();
+    store1.register_task(&task_id, Some(snap));
     store1.append_chunk(&task_id, b"partial logs before crash\n");
     store1.sync_meta().await.unwrap();
     h1.shutdown().await.unwrap();
@@ -2281,6 +2303,7 @@ async fn corrupt_task_meta_emits_notice_and_falls_back_to_in_memory() {
         "corrupt tasks.meta.json must emit visible fallback Notice"
     );
     assert!(handle.list_tasks().await.unwrap().is_empty());
+    assert!(handle.tasks().unwrap().reserve_capacity().is_err());
     handle.shutdown().await.unwrap();
 
     // 2. Non-persistent injected-writer sessions never touch disk sidecars or emit fallback notices.
@@ -2573,7 +2596,9 @@ async fn bg_contract_submit_observation_failed_submit() {
         .unwrap()
         .unwrap()
         .observations
-        .is_none());
+        .is_some_and(|book| book.high_water == 0
+            && book.submissions.is_empty()
+            && !book.cuts.is_empty()));
     sampler.set_content_budget(None);
     let out = prompt_and_wait(&h, "retry", "again").await;
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
@@ -2731,4 +2756,63 @@ async fn bg_contract_submit_observation_sequence() {
     batch.anchor.request_id = "second".into();
     assert_eq!(disk.record_observation(batch).await.unwrap().submit_seq, 2);
     disk.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_rewind_proofs_recovered_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let tasks = TaskRegistry::new();
+    tasks.set_owner_session_id("s");
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "exit 7".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+    let mut snap = tasks.record_snapshot(&id).unwrap();
+    snap.needs_model_delivery = false;
+    let mut records = Vec::new();
+    let mut calls = Vec::new();
+    for i in 0..257 {
+        snap.id = format!("b-{i}");
+        snap.tool_call_id = Some(format!("c-{i}"));
+        calls.push(tool_call(
+            &format!("c-{i}"),
+            "bash",
+            r#"{"command":"exit 7","block_until_ms":0}"#,
+        ));
+        records.push(snap.clone());
+    }
+    chat.push_item(ConversationItem::assistant("", calls))
+        .await
+        .unwrap();
+    std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
+    std::fs::write(
+        tools::tasks_meta_path_for(&path),
+        serde_json::to_vec(&records).unwrap(),
+    )
+    .unwrap();
+    let (sampler, probe) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+    assert_eq!(handle.list_tasks().await.unwrap().len(), 257);
+    let registry = handle.tasks().unwrap();
+    assert_eq!(registry.undelivered_count(), 257);
+    assert!(registry.reserve_capacity().is_err() && registry.snapshot("b-0").is_some());
+    let coordinator = handle.tasks_coordinator();
+    assert_eq!(coordinator.lock().unwrap().pending_count(), 257);
+    assert!(!coordinator.lock().unwrap().has_pending_for_wake());
+    assert_eq!(probe.captured_requests().len(), 0);
+    handle.shutdown().await.unwrap();
 }

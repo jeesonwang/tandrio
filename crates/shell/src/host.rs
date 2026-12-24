@@ -1067,6 +1067,7 @@ fn open_changes_blocking(resume: bool, cwd: &Path, session_path: &Path) -> Arc<C
 }
 
 fn open_task_log_store(
+    tasks: &tools::TaskRegistry,
     chat: &ChatStateHandle,
     log_config: tools::TaskLogConfig,
     event_tx: &SessionEventSender,
@@ -1078,9 +1079,10 @@ fn open_task_log_store(
                 Err(err) => {
                     let _ = event_tx.send(SessionEvent::Notice {
                         text: format!(
-                            "background task storage unavailable, falling back to in-memory: {err}"
+                            "background task storage unavailable, new background tasks disabled: {err}"
                         ),
                     });
+                    tasks.close_admissions();
                     Arc::new(tools::TaskLogStore::in_memory(log_config))
                 }
             }
@@ -1622,7 +1624,7 @@ impl SessionRuntimeAssembler {
             session_limit_bytes: session_limit_bytes.unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
             writer_queue_capacity: tools::DEFAULT_WRITER_QUEUE_CAPACITY,
         };
-        let store = open_task_log_store(chat, log_config, event_tx);
+        let store = open_task_log_store(&bridge.tasks, chat, log_config, event_tx);
         bridge.tasks.set_log_store(store);
         bridge.bind_owner_session_id(executor_session_id.to_owned());
     }

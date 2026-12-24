@@ -415,7 +415,20 @@ impl CacheLineage {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationCut {
+    pub branch_id: u64,
+    pub user_id: String,
+    pub submit_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationBook {
+    #[serde(default)]
+    pub branch_id: u64,
+    #[serde(default)]
+    pub cuts: BTreeMap<String, ObservationCut>,
+    #[serde(default)]
+    pub discarded_tasks: std::collections::BTreeSet<String>,
     pub high_water: u64,
     pub submissions: BTreeMap<String, tools::ObservationBatch>,
 }
@@ -477,6 +490,60 @@ impl SessionMeta {
         self.notice_receipts = notice_receipts;
         self
     }
+}
+
+/// Durable launch identity, independent of provider call-ID reuse.
+pub fn background_launch(result: &protocol::ToolResultItem) -> Option<tools::ExecuteDisplay> {
+    let meta = tools::parse_executed_tool_metadata(result.display.as_ref())?;
+    if meta.origin != tools::ExecutedToolOrigin::Builtin
+        || meta.name != "bash"
+        || result.ok != Some(true)
+    {
+        return None;
+    }
+    let tools::ToolDisplayData::Execute(display) =
+        serde_json::from_value(result.display.clone()?).ok()?
+    else {
+        return None;
+    };
+    let id = display.task_id.as_ref()?;
+    let line = format!("task_id: {id}");
+    (!id.is_empty() && result.content.lines().any(|l| l == line)).then_some(display)
+}
+
+/// Pre-proof history can establish delivery only from a confirmed builtin
+/// with one matching terminal status line. Display hints alone are insufficient.
+pub fn legacy_task_exit(result: &protocol::ToolResultItem) -> Option<(String, i32)> {
+    let meta = tools::parse_executed_tool_metadata(result.display.as_ref())?;
+    if result.ok == Some(false)
+        || meta.origin != tools::ExecutedToolOrigin::Builtin
+        || !matches!(meta.name.as_str(), "get_task_output" | "kill_task")
+    {
+        return None;
+    }
+    let display = result.display.as_ref()?;
+    if display.get("task_delivery").is_some() {
+        return None;
+    }
+    let tools::ToolDisplayData::Task(display) = serde_json::from_value(display.clone()).ok()?
+    else {
+        return None;
+    };
+    let [task] = display.tasks.as_slice() else {
+        return None;
+    };
+    let code = match task.status {
+        tools::ToolDisplayStatus::Completed { exit_code: Some(0) } => 0,
+        tools::ToolDisplayStatus::Failed { exit_code: Some(c) } if c != 0 => c,
+        _ => return None,
+    };
+    let status = format!("exit: {code}");
+    let terminal = result
+        .content
+        .lines()
+        .rev()
+        .find(|l| !l.starts_with("log_availability: ") && !l.starts_with("output_file: "))?;
+    (terminal == status).then(|| (task.id.clone(), code))
 }
 
 pub fn bg_task_notice_key(delivery_id: &str) -> String {
@@ -590,11 +657,19 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<Option<SessionMeta>>
     Ok(Some(meta))
 }
 
+fn encoded_meta(meta: &SessionMeta) -> std::io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    if bytes.len() > MAX_META_FILE_BYTES {
+        return Err(std::io::Error::other("session meta exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
 pub fn write_meta_file(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    let bytes = encoded_meta(meta)?;
     persist::write_private_bytes(path, &bytes)
 }
 
@@ -611,12 +686,7 @@ impl Drop for StagedObservation {
 impl StagedObservation {
     pub(crate) fn prepare(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<Self> {
         let tmp = Self(path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7())));
-        let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
-        if bytes.len() > MAX_META_FILE_BYTES {
-            return Err(std::io::Error::other(
-                "observation exceeds session meta limit",
-            ));
-        }
+        let bytes = encoded_meta(meta)?;
         persist::write_private_bytes(&tmp.0, &bytes)?;
         Ok(tmp)
     }
@@ -638,7 +708,7 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
         name.push(".tmp");
         path.with_file_name(name)
     };
-    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    let bytes = encoded_meta(meta)?;
     let staged = {
         use std::io::Write;
         let mut file = persist::open_private_create_sync(&tmp)?;

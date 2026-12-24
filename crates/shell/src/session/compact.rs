@@ -2359,8 +2359,11 @@ fn task_snapshot_line(task: &TaskRecordSnapshot) -> String {
         ""
     };
     format!(
-        "- `{}` {status_str}{annotation} (`{}`)",
-        task.id, task.command
+        "- `{}` {status_str}{annotation} (`{}`) detached={} observed={}",
+        task.id,
+        super::tasks::task_summary(&task.command),
+        task.detached,
+        task.observed.is_some(),
     )
 }
 
@@ -2368,7 +2371,7 @@ fn task_compaction_priority(task: &TaskRecordSnapshot) -> u8 {
     match task.phase {
         tools::TaskPhase::Starting | tools::TaskPhase::Running | tools::TaskPhase::Draining => 0,
         tools::TaskPhase::Terminal => {
-            if task.needs_model_delivery {
+            if task.observed.is_none() {
                 1
             } else {
                 2
@@ -3807,6 +3810,13 @@ mod tests {
             format_runtime_compaction_reminder(&tasks, &["src/main.rs".into()]).expect("reminder");
         assert!(reminder.starts_with(RUNTIME_COMPACTION_PREFIX));
         assert!(reminder.contains("`b-1` running (`sleep 8`)"));
+        assert!(reminder.contains("detached=false observed=false"));
+        let mut long = tasks[0].clone();
+        long.detached = true;
+        long.command = "界".repeat(200);
+        let summary = task_snapshot_line(&long);
+        assert!(summary.contains("detached=true observed=false"));
+        assert!(summary.contains("…") && !summary.contains(&"界".repeat(43)));
         assert!(reminder.contains("- src/main.rs"));
         assert!(format_runtime_compaction_reminder(&[], &[]).is_none());
     }

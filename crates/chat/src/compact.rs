@@ -402,34 +402,17 @@ fn truncate_background_task_notice(
         return;
     }
 
-    for idx in (0..item.entries.len()).rev() {
-        let frag_len = protocol::background_task_notice_fragment(item).len();
-        if frag_len <= max_bytes {
-            break;
-        }
-        if item.entries[idx].output_note.is_some() {
-            let excess = frag_len.saturating_sub(max_bytes);
-            if let Some(note) = item.entries[idx].output_note.as_mut() {
-                if note.len() <= excess {
-                    note.clear();
-                } else {
-                    let keep = note.len().saturating_sub(excess);
-                    truncate_notice_field(note, keep);
-                }
+    // Drop optional log notes and labels across the whole batch before
+    // moving even one terminal row out of the working tail.
+    for logs in [true, false] {
+        for idx in (0..item.entries.len()).rev() {
+            if protocol::background_task_notice_fragment(item).len() <= max_bytes {
+                return;
             }
-        }
-        let frag_len = protocol::background_task_notice_fragment(item).len();
-        if frag_len <= max_bytes {
-            break;
-        }
-        if !item.entries[idx].label.is_empty() {
-            let excess = frag_len.saturating_sub(max_bytes);
-            let label = &mut item.entries[idx].label;
-            if label.len() <= excess {
-                label.clear();
+            if logs {
+                item.entries[idx].output_note = None;
             } else {
-                let keep = label.len().saturating_sub(excess);
-                truncate_notice_field(label, keep);
+                item.entries[idx].label.clear();
             }
         }
     }
@@ -866,6 +849,13 @@ fn rewind_positions_by_agent_message(
             .iter()
             .rposition(|item| rewind_user_index(item).is_some())
         else {
+            if archive.iter().any(task_history_item) {
+                let mut out = Vec::with_capacity(archive.len() + live.len() + 2);
+                let tail = collect_filtered_positions(archive, false, 0, archive.len());
+                let current = collect_filtered_positions(live, true, live_after_fork, live.len());
+                extend_merged_rewind_tail_positions(archive, live, &mut out, tail, current);
+                return out;
+            }
             return (0..live.len())
                 .map(|index| HistoryPosition {
                     live: true,
@@ -974,6 +964,21 @@ fn rewind_positions_by_agent_message(
     out
 }
 
+fn task_history_item(item: &ConversationItem) -> bool {
+    match item {
+        ConversationItem::BackgroundTaskNotice(_) => true,
+        ConversationItem::Assistant(a) => a
+            .tool_calls
+            .iter()
+            .any(|c| matches!(c.name.as_str(), "bash" | "tool_call")),
+        ConversationItem::ToolResult(r) => r
+            .display
+            .as_ref()
+            .is_some_and(|d| d.get("task_delivery").is_some()),
+        _ => false,
+    }
+}
+
 pub(crate) fn rewind_positions(
     archive: &[ConversationItem],
     live: &[ConversationItem],
@@ -1029,7 +1034,20 @@ pub(crate) fn rewind_positions(
                     index,
                     environment: false,
                 }));
-                out.extend(archive_tail);
+                // Synthetic work may land after compaction but before the next
+                // user. Keep those rows at their actual side of the user cut.
+                if live[live_after_fork..start].iter().any(task_history_item) {
+                    let current = collect_filtered_positions(live, true, live_after_fork, start);
+                    extend_merged_rewind_tail_positions(
+                        archive,
+                        live,
+                        &mut out,
+                        archive_tail,
+                        current,
+                    );
+                } else {
+                    out.extend(archive_tail);
+                }
                 // No temporary third tail buffer: push directly into the fixed output.
                 for (index, item) in live.iter().enumerate().skip(start) {
                     if !skip_rewind_history_item(item) {
@@ -1048,6 +1066,14 @@ pub(crate) fn rewind_positions(
                 .any(|item| rewind_agent_message_id(item).is_some())
             {
                 out = rewind_positions_by_agent_message(archive, live);
+            } else if live[live_after_fork..].iter().any(task_history_item) {
+                out.extend((0..=a).map(|index| HistoryPosition {
+                    live: false,
+                    index,
+                    environment: false,
+                }));
+                let current = collect_filtered_positions(live, true, live_after_fork, live.len());
+                extend_merged_rewind_tail_positions(archive, live, &mut out, archive_tail, current);
             } else {
                 out.extend((0..archive.len()).map(|index| HistoryPosition {
                     live: false,
@@ -1058,6 +1084,16 @@ pub(crate) fn rewind_positions(
         }
     } else {
         out = rewind_positions_by_agent_message(archive, live);
+    }
+    // A shortened copy is not a second delivery. Preserve the original
+    // entries and their positions in the archive, even for synthetic turns.
+    if !archive.is_empty() {
+        out.retain(|p| {
+            let ConversationItem::BackgroundTaskNotice(n)=at(*p) else {return true;};
+            !p.live || !archive.iter().any(|item|{
+                matches!(item,ConversationItem::BackgroundTaskNotice(a) if a.delivery_id==n.delivery_id && a.notice_seq==n.notice_seq && a!=n)
+            })
+        });
     }
     if overlay {
         if let Some(index) = live

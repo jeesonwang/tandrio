@@ -120,7 +120,16 @@ pub(crate) async fn run_rewind(
     let txn_id = uuid::Uuid::now_v7().to_string();
     let chat_guard = match ctx
         .chat
-        .prepare_rewind(new_items.clone(), txn_id.clone())
+        .prepare_task_rewind(
+            new_items.clone(),
+            txn_id.clone(),
+            ctx.bridge
+                .tasks
+                .record_snapshots()
+                .into_iter()
+                .filter_map(|s| Some((s.id, s.tool_call_id?)))
+                .collect(),
+        )
         .await
     {
         Ok(guard) => guard,
@@ -349,14 +358,33 @@ async fn apply_rewind(
     if let Err(error) = txn.apply_points().await {
         return rollback_report(chat, txn, guard, error).await;
     }
+    let view = guard.observations().clone();
+    // Drain any writer which already owns a reservation. New reservations
+    // are blocked by the generation barrier until the outcome is installed.
+    let writer = chat.lock_task_delivery().await;
+    tasks_coordinator
+        .lock()
+        .expect("tasks coordinator")
+        .begin_rewind();
+    drop(writer);
     if let Err(error) = guard.commit().await {
-        return rollback_live_report(chat, txn, error).await;
+        let result = rollback_live_report(chat, txn, error).await;
+        tasks_coordinator
+            .lock()
+            .expect("tasks coordinator")
+            .replay_deferred();
+        return result;
     }
     tasks_coordinator
         .lock()
         .expect("tasks coordinator")
-        .on_rewind_committed(target, surviving_items, tasks);
+        .commit_rewind_view(target, surviving_items, tasks, &view);
     txn.note_session_artifacts_applied();
+    if let Some(store) = tasks.log_store() {
+        if let Err(error) = store.sync_meta().await {
+            tracing::warn!(%error,"rewind committed, failed to sync background task mirror");
+        }
+    }
     if let Err(error) = txn.finish_committed().await {
         return (
             RewindReport::error(format!("rewind recovery required: {error}")),
@@ -484,6 +512,210 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bg_contract_rewind_proofs() {
+        use super::super::tasks::{DeliveryState, SessionTaskCoordinator};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
+            dir.path().into(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            tools::SessionPolicy::default(),
+        )
+        .await;
+        let path = chat.path();
+        let registry = &ctx.bridge.tasks;
+        registry.set_owner_session_id("s");
+        let store =
+            Arc::new(tools::TaskLogStore::new_persistent(&path, Default::default()).unwrap());
+        registry.set_log_store(store.clone());
+        chat.push_indexed_user_message("start".into(), 1)
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "bash".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"exit 7","block_until_ms":0}"#.into(),
+            }],
+        ))
+        .await
+        .unwrap();
+        let id = registry.register_reserved_full(
+            registry.reserve_capacity().unwrap(),
+            "exit 7".into(),
+            1,
+            Default::default(),
+            None,
+            Some("bash".into()),
+            None,
+            tools::TaskRegistration::background(false),
+        );
+        chat.push_item(ConversationItem::tool_result(
+            "bash",
+            format!("task_id: {id}"),
+        ))
+        .await
+        .unwrap();
+        registry.commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None);
+        chat.push_indexed_user_message("delivery".into(), 2)
+            .await
+            .unwrap();
+        let coord = &ctx.tasks_coordinator;
+        let items = chat.rewind_history().await.unwrap();
+        let (draft, ids) = {
+            let mut c = coord.lock().unwrap();
+            c.restore_from_history(&registry.record_snapshots(), &items, registry);
+            c.reserve_next_batch(16, 16384).unwrap()
+        };
+        let delivery_id = draft.delivery_id.clone();
+        let receipt = chat.append_background_task_notice(draft).await.unwrap();
+        coord.lock().unwrap().commit_batch_delivered(
+            &ids,
+            &delivery_id,
+            receipt.notice_seq,
+            Some(2),
+            registry,
+        );
+        chat.push_indexed_user_message("observe".into(), 3)
+            .await
+            .unwrap();
+        let batch = {
+            let mut c = coord.lock().unwrap();
+            let DeliveryState::Delivered { proof } = c.get_task(&id).unwrap().delivery.clone()
+            else {
+                panic!()
+            };
+            c.begin_observation("s", "synthetic", "first", vec![proof])
+                .unwrap()
+        };
+        let anchor = chat.record_observation(batch.clone()).await.unwrap();
+        assert_eq!(
+            coord
+                .lock()
+                .unwrap()
+                .settle_observation(&batch, anchor, registry),
+            ids
+        );
+        store.sync_meta().await.unwrap();
+        let stale = std::fs::read(tools::tasks_meta_path_for(&path)).unwrap();
+        chat.push_indexed_user_message("after".into(), 4)
+            .await
+            .unwrap();
+        let live = chat.items().await.unwrap();
+        chat.capture_rewind_history(&live).await.unwrap();
+        chat.replace_items(chat::assemble_compacted_history(&live, "summary").unwrap())
+            .await
+            .unwrap();
+        std::fs::write(chat::rewind::rewind_points_path(&path), b"").unwrap();
+        // Fail after conversation and meta installation, before the archive
+        // rename. Both the actor and the task mirror must keep the old proof.
+        let before = chat.task_history().await.unwrap();
+        let cut = before
+            .0
+            .iter()
+            .take_while(|i| !matches!(i,ConversationItem::User(u) if u.prompt_index==Some(3)))
+            .cloned()
+            .collect::<Vec<_>>();
+        let txn_id = uuid::Uuid::now_v7().to_string();
+        let guard = chat
+            .prepare_rewind(cut.clone(), txn_id.clone())
+            .await
+            .unwrap();
+        let txn = prepare_rewind_transaction(
+            &path,
+            dir.path(),
+            txn_id,
+            3,
+            &[],
+            &[],
+            guard.conversation_tmp().into(),
+            guard.meta_tmp().into(),
+            guard.history_tmp().into(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(guard.history_tmp()).unwrap();
+        let failure = commit_rewind(&ctx, txn, guard, &cut, &CancellationToken::new()).await;
+        assert!(failure.message.contains("rolled back"), "{failure:?}");
+        assert_eq!(chat.task_history().await.unwrap(), before);
+        assert_eq!(registry.undelivered_count(), 0);
+        assert!(coord
+            .lock()
+            .unwrap()
+            .get_task(&id)
+            .unwrap()
+            .observed
+            .is_some());
+        for target in [4, 3, 2, 1] {
+            if target == 3 {
+                for i in 0..256 {
+                    registry.force_reclaim_undelivered_slot(&format!("existing-{i}"));
+                }
+            }
+            let report = run_rewind(&ctx, Some(target), &CancellationToken::new()).await;
+            assert_eq!(report.target, Some(target), "{report:?}");
+            let (items, view) = chat.task_history().await.unwrap();
+            assert_eq!(view.high_water, 1);
+            assert_eq!(view.branch_id, 5 - target);
+            assert_eq!(
+                chat.lookup_observation(batch.clone()).await.is_ok(),
+                target == 4
+            );
+            let record = coord.lock().unwrap().get_task(&id).unwrap().clone();
+            assert_eq!(record.observed.is_some(), target == 4);
+            match target {
+                4 | 3 => assert!(matches!(record.delivery, DeliveryState::Delivered { .. })),
+                2 => assert_eq!(record.delivery, DeliveryState::Pending),
+                _ => assert_eq!(record.delivery, DeliveryState::DiscardedBranch),
+            }
+            if target == 3 {
+                assert_eq!(registry.undelivered_count(), 257);
+                assert!(registry.reserve_capacity().is_err() && registry.snapshot(&id).is_some());
+                registry.release_undelivered_slot("existing-0");
+                assert!(registry.reserve_capacity().is_err());
+                registry.release_undelivered_slot("existing-1");
+                assert!(registry.reserve_capacity().is_ok());
+                for i in 2..256 {
+                    registry.release_undelivered_slot(&format!("existing-{i}"));
+                }
+            }
+            let count = usize::from(matches!(target, 2 | 3));
+            assert_eq!(registry.undelivered_count(), count);
+            // Simulate a crash before updating the task mirror, using the committed disk meta.
+            let disk = chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+                .unwrap()
+                .unwrap()
+                .observations
+                .unwrap();
+            assert_eq!(disk, view);
+            let copy = dir.path().join(format!("stale-{target}.jsonl"));
+            std::fs::create_dir(tools::task_dir_for(&copy)).unwrap();
+            std::fs::write(tools::tasks_meta_path_for(&copy), &stale).unwrap();
+            let logs =
+                Arc::new(tools::TaskLogStore::new_persistent(copy, Default::default()).unwrap());
+            let fresh = tools::TaskRegistry::new().with_log_store(logs.clone());
+            fresh.set_owner_session_id("s");
+            let mut restored = SessionTaskCoordinator::new();
+            restored.restore_with_view(&logs.recovered_snapshots(), &items, &fresh, &disk);
+            assert_eq!(fresh.undelivered_count(), count);
+            assert_eq!(
+                fresh.record_snapshot(&id).unwrap().observed,
+                record.observed
+            );
+            assert!(!restored.has_pending_for_wake());
+            assert_eq!(restored.pending_count(), usize::from(target == 2));
+            if target == 3 {
+                assert_eq!(restored.prepare_task_evidence(&fresh).len(), 1);
+            }
+            logs.quiesce_for_delete().await;
+        }
+        chat.shutdown_history().await.unwrap();
+        store.quiesce_for_delete().await;
     }
 
     #[tokio::test]

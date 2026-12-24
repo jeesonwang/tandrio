@@ -132,7 +132,7 @@ pub(crate) fn load_rewind_history_transcript(
         Err(ChatError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
             tracing::warn!(error = %error, "failed to load rewind history sidecar");
-            Ok(None)
+            Err(error)
         }
     }
 }

@@ -52,6 +52,7 @@ impl RouteUsageAdmission {
 pub use crate::commands::ChatRequest;
 
 pub struct ChatRewindGuard {
+    observations: crate::usage::ObservationBook,
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
     /// Keeps the history lease until rewind abort/commit finishes.
     #[allow(dead_code)]
@@ -64,6 +65,9 @@ pub struct ChatRewindGuard {
 }
 
 impl ChatRewindGuard {
+    pub fn observations(&self) -> &crate::usage::ObservationBook {
+        &self.observations
+    }
     pub fn conversation_tmp(&self) -> &Path {
         &self.conversation_tmp
     }
@@ -734,9 +738,16 @@ impl ChatStateHandle {
             tool_result_bindings,
             budget.as_ref(),
         )?;
-        let rewind = persistent_path
+        let archive = persistent_path
             .as_deref()
-            .and_then(|p| persist::load_rewind_history_transcript(p).ok().flatten());
+            .map(persist::load_rewind_history_transcript)
+            .transpose();
+        let archive_failed = archive.is_err();
+        let rewind = archive.ok().flatten().flatten();
+        let archive_failed = archive_failed
+            || rewind
+                .as_ref()
+                .is_some_and(|r| r.skipped_terminated_line || r.malformed_tail.is_some());
         let rewind_history = match rewind {
             Some(r) => crate::history_items::HistoryItems::adopt_with_identities(
                 r.items,
@@ -748,6 +759,7 @@ impl ChatStateHandle {
         };
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let state = actor::WriterInitialState {
+            archive_failed,
             items,
             rewind_history,
             ledger,
@@ -1249,6 +1261,16 @@ impl ChatStateHandle {
         self.items().await
     }
 
+    pub async fn task_history(
+        &self,
+    ) -> ChatResult<(crate::HistorySnapshot, crate::usage::ObservationBook)> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::TaskHistory { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn rewind_history(&self) -> ChatResult<crate::HistorySnapshot> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -1670,9 +1692,19 @@ impl ChatStateHandle {
         new_items: Vec<protocol::ConversationItem>,
         txn_id: String,
     ) -> ChatResult<ChatRewindGuard> {
+        self.prepare_task_rewind(new_items, txn_id, vec![]).await
+    }
+
+    pub async fn prepare_task_rewind(
+        &self,
+        new_items: Vec<protocol::ConversationItem>,
+        txn_id: String,
+        task_origins: Vec<(String, String)>,
+    ) -> ChatResult<ChatRewindGuard> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::PrepareRewind {
+                task_origins,
                 items: new_items,
                 txn_id: txn_id.clone(),
                 reply,
@@ -1680,6 +1712,7 @@ impl ChatStateHandle {
             .map_err(|_| ChatError::ActorClosed)?;
         let info = rx.await.map_err(|_| ChatError::ActorClosed)??;
         Ok(ChatRewindGuard {
+            observations: info.observations,
             cmd_tx: self.cmd_tx.clone(),
             supervisor: self.supervisor.clone(),
             txn_id,
