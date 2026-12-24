@@ -141,6 +141,8 @@ pub trait AgentInboxDrainer: Send + Sync {
     }
     async fn retry_reports(&self) {}
     fn on_sampling_submitted(&self, message_ids: &[String]);
+    /// Discard report fallbacks through this work sample, retaining transcript events.
+    fn invalidate_background_report(&self, _turn_id: &str, _through: u64) {}
     /// Opens a fresh capture for a main sample of the active root turn.
     fn start_root_sample(&self, _turn_id: &str) -> Option<Arc<Mutex<super::turn::RootSampleText>>> {
         None

@@ -11713,3 +11713,140 @@ async fn unknown_bare_http_413_posts_once() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     h.send(SessionCommand::Shutdown);
 }
+
+#[tokio::test]
+async fn bg_contract_end_paths_hard_limits() {
+    use protocol::BackgroundReportReason::{MaxTurns, Stationarity};
+    for (steps, scripts, reason) in [
+        (1, vec![identical_read("once")], MaxTurns),
+        (1, vec![completed_text("已修复")], MaxTurns),
+        (
+            2,
+            vec![
+                paused_text("已修复", Some(AssistantPhase::PartialAnswer)),
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![]),
+                }]),
+            ],
+            MaxTurns,
+        ),
+        (
+            9,
+            (0..9)
+                .map(|_| paused_text("已修复", Some(AssistantPhase::PartialAnswer)))
+                .collect(),
+            MaxTurns,
+        ),
+        (
+            16,
+            (0..16)
+                .map(|i| identical_read(&format!("read{i}")))
+                .collect(),
+            Stationarity,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+        let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle(scripts);
+        let h = AgentHost::new_session_with_handles_and_max_turns(
+            cwd,
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring().with_background_task_auto_wake(false),
+            Some(if reason == Stationarity { 20 } else { steps }),
+        );
+        let tasks = h.tasks().unwrap();
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "verify".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        let receipt = h.subscribe_turn_report("limit");
+        let out = prompt_and_wait(&h, "limit", "test").await;
+        assert!(
+            matches!(&out,TurnOutcome::Error{message} if message.contains("后台任务验证未完成")),
+            "{out:?}"
+        );
+        let report = h.receive_turn_report(receipt).await.unwrap().unwrap();
+        assert_eq!(report.reason, Some(reason));
+        assert_eq!(report.unresolved[0].task_id, id);
+        assert_eq!(probe.captured_requests().len(), steps as usize);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_steer_precedes_first_reminder() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut scripts = vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![completed_event("early")],
+    }];
+    scripts.extend((0..4).map(|_| completed_text("again")));
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let tasks = h.tasks().unwrap();
+    tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "verify".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let mut ev = h.subscribe().unwrap();
+    let original = send_prompt(&h, "original", "verify", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let key = wait_running_key(&mut ev, "original").await;
+    let steer = send_prompt(
+        &h,
+        "s1",
+        "focus",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key,
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].inject).await;
+    release.notify_one();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), original)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Error { .. }
+    ));
+    assert_eq!(
+        steer.await.unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "original".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 5);
+    assert!(!requests[1].items.iter().any(
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+    ));
+    assert!(requests[2].items.iter().any(
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+    ));
+}

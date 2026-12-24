@@ -67,12 +67,21 @@ pub async fn run_headless_with_event_observer_exit(
     interrupt: CancellationToken,
     mut on_event: impl FnMut(&SessionEvent),
 ) -> HeadlessExit {
-    let mut events = handle.subscribe().expect("subscribe once");
+    let Ok(mut events) = handle.subscribe() else {
+        let _ = writeln!(stderr, "session event stream unavailable");
+        if let Err(error) = handle.retire().await {
+            let _ = writeln!(stderr, "session shutdown failed: {error}");
+        }
+        return HeadlessExit::Code(1);
+    };
+    let prompt_id = Uuid::now_v7().to_string();
+    let receipt = handle.subscribe_turn_report(&prompt_id);
+    let mut events_closed = false;
     let (reply_tx, mut reply_rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
         accepted_to: None,
         client_submission: None,
-        prompt_id: Uuid::now_v7().to_string(),
+        prompt_id: prompt_id.clone(),
         text: prompt,
         image_spans: Vec::new(),
         route: FollowUpRoute::Queue,
@@ -107,6 +116,7 @@ pub async fn run_headless_with_event_observer_exit(
                 cancel_ack = None;
             }
             reply = &mut reply_rx, if outcome.is_none() => {
+                if reply.is_err() { saw_turn_end = true; }
                 outcome = Some(reply.unwrap_or_else(|_| TurnOutcome::Error {
                     message: "session actor dropped prompt reply. Reopen the session and check the last response before retrying.".into(),
                 }));
@@ -114,7 +124,7 @@ pub async fn run_headless_with_event_observer_exit(
             event = events.recv(), if !saw_turn_end => match event {
                 Some(event) => {
                     on_event(&event);
-                    if matches!(event, SessionEvent::TurnEnded { .. }) {
+                    if matches!(&event, SessionEvent::TurnEnded { prompt_id: id, .. } if id == &prompt_id) {
                         saw_turn_end = true;
                     }
                     let _ = write_headless_event(
@@ -126,12 +136,33 @@ pub async fn run_headless_with_event_observer_exit(
                     );
                     events.finish_write();
                 }
-                None => saw_turn_end = true,
+                None => { events_closed = true; saw_turn_end = true; }
             }
         }
     }
 
-    let outcome = outcome.expect("loop exits only with outcome");
+    let mut outcome = outcome.expect("loop exits only with outcome");
+    let receipt_error = match handle.receive_turn_report(receipt).await {
+        Ok(report) => {
+            if let Some(report) = report {
+                for line in background_report_lines(&report, true) {
+                    let _ = writeln!(stderr, "{line}");
+                }
+            }
+            events_closed.then(|| "session event stream closed before turn end".to_owned())
+        }
+        Err(error) => Some(error),
+    };
+    if let Some(message) = receipt_error {
+        if matches!(
+            outcome,
+            TurnOutcome::Completed { .. } | TurnOutcome::Empty | TurnOutcome::WaitingUser { .. }
+        ) {
+            outcome = TurnOutcome::Error { message };
+        } else {
+            let _ = writeln!(stderr, "{message}");
+        }
+    }
     let pending_exit = match outcome {
         TurnOutcome::Completed { final_text } => write_headless_stdout(stdout, stderr, &final_text),
         TurnOutcome::Empty => HeadlessExit::Code(0),
@@ -225,6 +256,58 @@ pub async fn run_headless_with_event_observer_exit(
         }
     }
     exit
+}
+
+pub(crate) fn background_report_lines(
+    report: &protocol::BackgroundTaskReport,
+    closing: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(reason) = report.reason {
+        lines.push(format!(
+            "Background verification: {}",
+            serde_json::json!(reason).as_str().unwrap_or("unknown")
+        ));
+    }
+    for (label, tasks) in [
+        ("Unresolved", &report.unresolved),
+        (
+            if closing {
+                "Detached, will stop when this session closes"
+            } else {
+                "Detached, still running"
+            },
+            &report.detached_running,
+        ),
+        (
+            "Detached, finished but not yet observed",
+            &report.detached_finished,
+        ),
+    ] {
+        for task in tasks {
+            let mut line = format!("{label} · {} · {:?}", task.task_id, task.status);
+            if let Some(reason) = task.termination_reason {
+                line.push_str(&format!(" ({reason:?})"));
+            }
+            if let Some(code) = task.exit_code {
+                line.push_str(&format!(" exit {code}"));
+            }
+            if let Some(signal) = task.signal {
+                line.push_str(&format!(" signal {signal}"));
+            }
+            if task.cleanup_unconfirmed {
+                line.push_str(" · cleanup unconfirmed");
+            }
+            if task.output_drain_incomplete {
+                line.push_str(" · output drain incomplete");
+            }
+            if let Some(summary) = &task.command_summary {
+                line.push_str(&format!(" · {summary}"));
+            }
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 fn write_headless_stdout(
@@ -743,6 +826,7 @@ mod tests {
         let bash = serde_json::json!({
             "command": "sleep 30",
             "block_until_ms": 0,
+            "detach": true,
         })
         .to_string();
         vec![

@@ -21857,3 +21857,24 @@ async fn bg_contract_abnormal_exit_inbox_guard_survives_interrupt_only_for_origi
     drop(permit);
     manager.shutdown_descendants().await.unwrap();
 }
+
+#[test]
+fn bg_contract_invalidated_report_late_stream() {
+    let mut state = super::EventTurnState::default();
+    state.invalidated = Some(("old".to_string(), 2));
+    state.on_text_delta("已修复");
+    assert_eq!(
+        state.resolve_turn_capture("old", false),
+        (String::new(), None)
+    );
+    state.on_prompt_started();
+    state.on_text_delta("new");
+    assert_eq!(
+        state.resolve_turn_capture("old", true),
+        (String::new(), None)
+    );
+    assert_eq!(
+        state.resolve_turn_capture("next", false).1.as_deref(),
+        Some("new")
+    );
+}

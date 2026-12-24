@@ -629,6 +629,12 @@ impl AgentInboxDrainer for AgentInboxDrainerSlot {
         }
     }
 
+    fn invalidate_background_report(&self, turn_id: &str, through: u64) {
+        if let Some(d) = self.bound() {
+            d.invalidate_background_report(turn_id, through);
+        }
+    }
+
     fn start_root_sample(&self, turn_id: &str) -> Option<Arc<Mutex<RootSampleText>>> {
         self.bound()?.start_root_sample(turn_id)
     }
@@ -703,6 +709,7 @@ struct EndedTurnCapture {
 
 #[derive(Default)]
 struct EventTurnState {
+    invalidated: Option<(String, u64)>,
     stream_partial: String,
     current_assistant_segment: String,
     last_assistant_text: Option<String>,
@@ -749,6 +756,16 @@ impl EventTurnState {
     }
 
     fn resolve_turn_capture(&mut self, turn_id: &str, remove: bool) -> (String, Option<String>) {
+        if self
+            .invalidated
+            .as_ref()
+            .is_some_and(|(id, _)| id == turn_id)
+        {
+            if remove {
+                self.ended_turns.remove(turn_id);
+            }
+            return (String::new(), None);
+        }
         if remove {
             if let Some(capture) = self.ended_turns.remove(turn_id) {
                 return (capture.partial, capture.last_assistant_text);
@@ -2768,6 +2785,32 @@ impl AgentInboxDrainer for NodeInboxDrainer {
     }
     fn on_sampling_submitted(&self, message_ids: &[String]) {
         self.record_observed_messages(message_ids);
+    }
+
+    fn invalidate_background_report(&self, turn_id: &str, through: u64) {
+        let (Some(shared), Some(sid)) = (self.shared.upgrade(), self.resolve_session_id()) else {
+            return;
+        };
+        if !shared
+            .tree
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate_report(&sid, self.runtime_gen, turn_id)
+        {
+            return;
+        }
+        let capture = shared
+            .live_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&sid)
+            .filter(|h| h.runtime_gen == self.runtime_gen)
+            .map(|h| Arc::clone(&h.partial_text));
+        if let Some(capture) = capture {
+            let mut state = capture.lock().unwrap_or_else(|p| p.into_inner());
+            state.on_prompt_started();
+            state.invalidated = Some((turn_id.to_owned(), through));
+        }
     }
 
     fn start_root_sample(&self, turn_id: &str) -> Option<Arc<Mutex<RootSampleText>>> {
@@ -9967,6 +10010,13 @@ fn settled_output(
     partial: &str,
     stopping: bool,
 ) -> ResolvedTerminalOutput {
+    // Stream events can arrive after a veto. The sealed outcome alone may
+    // supply a body, including when cancellation overtakes a correction.
+    let partial = if result.frozen.vetoed_through.is_some() {
+        ""
+    } else {
+        partial
+    };
     let (status, body) = turn_status_and_body_from_outcome(&result.outcome, partial, stopping);
     if let Some(role) = &result.role_output {
         return ResolvedTerminalOutput {
@@ -11430,10 +11480,20 @@ async fn handle_child_event(
                 prompt_id: prompt_id.clone(),
                 outcome: outcome.clone(),
             };
-            let (partial, streamed_last_assistant_text) = partial_text
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take_active_on_turn_ended();
+            let (partial, streamed_last_assistant_text) = {
+                let mut state = partial_text.lock().unwrap_or_else(|p| p.into_inner());
+                let captured = state.take_active_on_turn_ended();
+                if state
+                    .invalidated
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &prompt_id)
+                {
+                    state.invalidated = None;
+                    (String::new(), None)
+                } else {
+                    captured
+                }
+            };
             let stopping_or_closed = {
                 let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 state.admission_mode() != AdmissionMode::Open

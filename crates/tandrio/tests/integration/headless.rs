@@ -591,16 +591,23 @@ async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout()
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (send, events) = tokio::sync::oneshot::channel();
     let (sampler, probe) = scripted_handle(vec![
         completed_with_calls(
             "",
             vec![tool_call(
                 "c1",
                 "bash",
-                r#"{"command":"printf 'headless-bg-done\n'","block_until_ms":0}"#,
+                r#"{"command":"touch ready; while [ ! -f release ]; do sleep 0.02; done; exit 7","block_until_ms":0}"#,
             )],
         ),
-        completed_text("background task launched successfully"),
+        completed_text("已修复"),
+        ScriptedResponse::DeferredEvents {
+            started: started.clone(),
+            events,
+        },
+        completed_text("verification failed, exit 7"),
     ]);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
@@ -612,26 +619,47 @@ async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout()
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = run_headless(
+    let tasks = handle.tasks().unwrap();
+    let release = async {
+        started.notified().await;
+        while !cwd.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = tasks.running_snapshots()[0].id.clone();
+        std::fs::write(cwd.join("release"), "").unwrap();
+        send.send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    "wait",
+                    "get_task_output",
+                    &serde_json::json!({"task_id":id,"timeout":5000}).to_string(),
+                )],
+            ),
+        }])
+        .unwrap();
+    };
+    let run = run_headless(
         handle,
         "launch background".into(),
         &mut stdout,
         &mut stderr,
         CancellationToken::new(),
-    )
-    .await;
-
-    assert_eq!(code, 0, "headless run should exit 0");
+    );
+    let (code, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(run, release)
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
     assert_eq!(
         String::from_utf8_lossy(&stdout),
-        "background task launched successfully\n",
-        "stdout must contain exactly the model's text without wake turns or extra text"
+        "verification failed, exit 7\n"
     );
-    assert_eq!(
-        probe.submits.load(Ordering::SeqCst),
-        2,
-        "only 2 submits (prompt -> tool, tool result -> text); auto_wake=false must not start follow-up wake turns"
-    );
+    let requests = probe.captured_requests();
+    assert!(requests.last().unwrap().items.iter().any(|item|matches!(item,protocol::ConversationItem::ToolResult(r) if r.content.contains("exited (7)"))));
+    assert_eq!(requests.iter().filter(|r|r.items.iter().any(|item|matches!(item,protocol::ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3")))).count(),1);
 }
 
 #[tokio::test]
@@ -1416,4 +1444,118 @@ async fn headless_log_file_writes_redacted_traces_with_debug_level() {
     assert!(stops[0].contains("needs_investigation=false"));
     assert!(!stops[0].contains("logged-ok"));
     assert!(!log_text.contains(secret), "{log_text}");
+}
+
+#[tokio::test]
+async fn bg_contract_headless() {
+    let cwd = cwd();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let mut scripts = vec![completed_with_calls(
+        "",
+        vec![tool_call(
+            "c",
+            "bash",
+            r#"{"command":"sleep 60","block_until_ms":0}"#,
+        )],
+    )];
+    scripts.extend((0..4).map(|_| completed_text("已修复")));
+    let (sampler, _) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        sampler,
+        chat,
+        Arc::new(HeadlessPermission::new(true)),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let code = run_headless(
+        handle,
+        "test".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty() && String::from_utf8_lossy(&stderr).contains("后台任务验证未完成"));
+    assert!(String::from_utf8_lossy(&stderr).contains("sleep 60"));
+}
+
+#[tokio::test]
+async fn bg_contract_headless_detached_running_and_finished() {
+    let cwd = cwd();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (sampler, probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![
+                tool_call(
+                    "a",
+                    "bash",
+                    r#"{"command":"sleep 60","block_until_ms":0,"detach":true}"#,
+                ),
+                tool_call(
+                    "b",
+                    "bash",
+                    r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; exit 7","block_until_ms":0,"detach":true}"#,
+                ),
+            ],
+        ),
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("answer", vec![]),
+            }],
+        },
+    ]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        sampler,
+        chat,
+        Arc::new(HeadlessPermission::new(true)),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let tasks = handle.tasks().unwrap();
+    let finish = async {
+        started.notified().await;
+        std::fs::write(cwd.join("release"), "").unwrap();
+        while !tasks
+            .record_snapshots()
+            .iter()
+            .any(|t| t.termination == Some(tools::TerminationReason::Exited(7)))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        release.notify_one();
+    };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let run = run_headless(
+        handle,
+        "test".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    );
+    let (code, ()) = timeout(Duration::from_secs(10), async { tokio::join!(run, finish) })
+        .await
+        .unwrap();
+    let err = String::from_utf8_lossy(&stderr);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(stdout, b"answer\n");
+    assert!(
+        err.contains("will stop when this session closes")
+            && err.contains("finished but not yet observed")
+            && err.contains("exit 7"),
+        "{err}"
+    );
+    assert_eq!(probe.captured_requests().len(), 2);
+    assert!(tasks.running_snapshots().is_empty());
 }

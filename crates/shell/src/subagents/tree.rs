@@ -2032,6 +2032,29 @@ impl TreeState {
             .and_then(|turn| turn.origin_message_id.as_deref())
     }
 
+    pub(super) fn invalidate_report(&mut self, sid: &str, generation: u64, turn: &str) -> bool {
+        if sid == self.root_session_id {
+            self.settle_root_report(turn, &crate::TurnOutcome::Empty);
+            return false;
+        }
+        if !self.turn_pending(sid, generation, turn)
+            || self.finalized_turn(sid, generation, turn).is_some()
+        {
+            return false;
+        }
+        if let Some(entry) = self.admitted_turns.get_mut(&(sid.into(), turn.into())) {
+            entry.committed_assistant_message = None;
+        }
+        if let Some(entry) = self
+            .pending_initial_turns
+            .get_mut(sid)
+            .filter(|t| t.turn_id == turn)
+        {
+            entry.committed_assistant_message = None;
+        }
+        true
+    }
+
     pub fn record_committed_assistant_message(
         &mut self,
         session_id: &str,

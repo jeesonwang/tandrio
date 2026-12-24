@@ -150,7 +150,7 @@ async fn persist_sample_response(
     cache_trace: &sampler::CacheTraceFields,
     request_id: &str,
     opened_text: bool,
-    turn_id: &str,
+    report_turn: Option<&str>,
 ) -> Result<Option<chat::ToolBatchRecord>, ChatError> {
     chat::validate_jsonl_items(&response.items)?;
     let display_content = ctx
@@ -190,7 +190,7 @@ async fn persist_sample_response(
     } else {
         ctx.extensions.extension_context(&ctx.bridge)
     };
-    let last_assistant_message = ctx.inbox_drainer.as_ref().and_then(|_| {
+    let last_assistant_message = ctx.inbox_drainer.as_ref().and(report_turn).and_then(|_| {
         response.items.iter().rev().find_map(|item| match item {
             ConversationItem::Assistant(assistant) if !assistant.content.is_empty() => {
                 Some(tools::cap_list_agent_message_tail(&assistant.content))
@@ -209,7 +209,7 @@ async fn persist_sample_response(
             batch_request,
         )
         .await?;
-    if let Some(drainer) = &ctx.inbox_drainer {
+    if let (Some(turn_id), Some(drainer)) = (report_turn, &ctx.inbox_drainer) {
         drainer.on_assistant_sample_committed(turn_id, last_assistant_message);
     }
     super::prompt_cache::record_completion(
@@ -1202,6 +1202,7 @@ pub(super) async fn continue_background_input(
     directives: &mut ModelDirectives,
 ) -> Result<Option<SafePointInjection>, TurnOutcome> {
     use super::background_finish::InputClaim;
+    let agent_steer = input.inbox.steer;
     let target = input.key.clone();
     let user_steer = match ctx.claim_background_input(input, cancel).await {
         InputClaim::Retry => return Ok(None),
@@ -1232,7 +1233,7 @@ pub(super) async fn continue_background_input(
         user_steer,
         agent_message,
     };
-    if injected.any() {
+    if user_steer || (agent_steer && agent_message) {
         identical_tool_calls.reset();
     }
     Ok(Some(injected))
@@ -1368,6 +1369,149 @@ pub(crate) async fn process_conversation_turn(
         maybe_spawn_auto_title(&ctx).await;
     }
     outcome
+}
+
+use super::background_finish::{
+    BackgroundAnswer, BackgroundCheck, BackgroundTurnState, CheckCause, CommitAnswer, Reminder,
+    TaskAction, TaskCheckSnapshot,
+};
+use protocol::BackgroundReportReason as Stop;
+
+struct BackgroundWorker {
+    turn: BackgroundTurnState,
+    sample: u64,
+    reminder: Option<Reminder>,
+}
+
+struct Boundary {
+    candidate: TurnOutcome,
+    final_channel: bool,
+    batch: Option<bool>,
+    hard_stop: Option<Stop>,
+}
+
+impl Boundary {
+    fn failure(candidate: TurnOutcome, reason: Stop) -> Self {
+        Self {
+            candidate,
+            hard_stop: Some(reason),
+            ..Self::continuing()
+        }
+    }
+
+    fn continuing() -> Self {
+        Self {
+            candidate: TurnOutcome::Empty,
+            final_channel: false,
+            batch: Some(false),
+            hard_stop: None,
+        }
+    }
+}
+
+fn worker_cut(ctx: &TurnCtx) -> TaskCheckSnapshot {
+    let coordinator = ctx.tasks_coordinator.lock().unwrap();
+    let (_, owner, records) = ctx.bridge.tasks.versioned_records();
+    coordinator.check_snapshot(owner.as_deref(), &records)
+}
+
+impl BackgroundWorker {
+    /// Retry only the read-only decision on conflicts. A claimed continuation
+    /// owns its input and reminder through any request rebuild.
+    async fn check_background_boundary(
+        &mut self,
+        ctx: &TurnCtx,
+        cancel: &CancellationToken,
+        mut boundary: Boundary,
+        repeated: &mut IdenticalToolCallRun,
+        directives: &mut ModelDirectives,
+    ) -> Result<SafePointInjection, TurnOutcome> {
+        loop {
+            let mut request = BackgroundCheck::finish(
+                ctx,
+                self.turn.clone(),
+                self.sample,
+                boundary.candidate.clone(),
+                boundary.hard_stop,
+            );
+            request.batch = boundary.batch;
+            request.final_channel = boundary.final_channel;
+            let (input, reminder, cut) = match ctx.check_background_turn(request, cancel).await {
+                BackgroundAnswer::ContinueInput(input) => (input, None, None),
+                BackgroundAnswer::ContinueWithEvidence(e) => (e.input, e.reminder, Some(e.cut)),
+                BackgroundAnswer::Interrupted => return Err(TurnOutcome::Cancelled),
+                BackgroundAnswer::Failed(message) => return Err(TurnOutcome::Error { message }),
+                BackgroundAnswer::Ready(ticket) => match ctx
+                    .commit_background_turn(ticket, cancel)
+                    .await
+                {
+                    CommitAnswer::Retry => continue,
+                    CommitAnswer::Committed(frozen) => return Err(frozen.candidate.clone()),
+                    CommitAnswer::Interrupted => return Err(TurnOutcome::Cancelled),
+                    CommitAnswer::Failed(message) => return Err(TurnOutcome::Error { message }),
+                },
+            };
+            let intervention = cut.is_none();
+            let veto = input.veto;
+            let injected =
+                match continue_background_input(ctx, input, cancel, repeated, directives).await {
+                    Ok(Some(injected)) => injected,
+                    Ok(None) => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    Err(error @ TurnOutcome::Error { .. }) => {
+                        if let Some(sample) = veto {
+                            self.turn.veto(sample);
+                        }
+                        boundary = Boundary::failure(error, Stop::DeliveryError);
+                        continue;
+                    }
+                    Err(other) => return Err(other),
+                };
+            if intervention && !injected.any() {
+                continue;
+            }
+            if let Some(sample) = veto {
+                self.turn.veto(sample);
+            }
+            if let Some(reminder) = reminder {
+                if !self.turn.reserve(&reminder.id) {
+                    return Err(TurnOutcome::Error {
+                        message: "invalid background reminder reservation".into(),
+                    });
+                }
+                self.reminder = Some(reminder);
+            }
+            // Registry completion can precede the lifecycle event. Only
+            // reconcile IDs already selected on this branch by the actor.
+            let cut = cut.unwrap_or_else(|| worker_cut(ctx));
+            let mut required = Vec::new();
+            {
+                let mut c = ctx.tasks_coordinator.lock().unwrap();
+                for (id, action) in &cut.actions {
+                    if matches!(action, TaskAction::Deliver | TaskAction::AwaitDelivery) {
+                        if c.get_task(id).is_none_or(|r| r.completion.is_none()) {
+                            if let Some(snapshot) = ctx.bridge.tasks.record_snapshot(id) {
+                                c.on_task_completed(tools::TaskCompleteEvent {
+                                    id: id.clone(),
+                                    snapshot,
+                                });
+                            }
+                        }
+                        required.push(id.clone());
+                    }
+                }
+            }
+            if !required.is_empty() {
+                if let Err(error) = super::actor::flush_required_notices(ctx, required).await {
+                    boundary = Boundary::failure(error, Stop::DeliveryError);
+                    continue;
+                }
+            }
+            return Ok(injected);
+        }
+    }
 }
 
 async fn process_conversation_turn_inner(
@@ -1562,17 +1706,76 @@ async fn process_conversation_turn_inner(
         last_after: 0,
     };
     let images_omitted_emitted = AtomicBool::new(false);
-    loop {
-        match inject_at_safe_point(
-            &ctx,
-            &target,
-            &cancel,
-            &mut identical_tool_calls,
-            &mut directives,
-            false,
-        )
-        .await
-        {
+    let checking = !ctx.background_task_auto_wake;
+    let mut background = BackgroundWorker {
+        turn: BackgroundTurnState::new(target.clone()),
+        sample: 0,
+        reminder: None,
+    };
+    let mut boundary = Boundary::continuing();
+    'work: loop {
+        // Carry the actual error through the same atomic close. No lease or
+        // additional model request is permitted on this path.
+        macro_rules! stop_with {
+            ($outcome:expr, $reason:expr) => {{
+                let outcome = $outcome;
+                if !checking
+                    || !matches!(outcome, TurnOutcome::Error { .. })
+                    || cancel.is_cancelled()
+                {
+                    return outcome;
+                }
+                boundary = Boundary::failure(outcome, $reason);
+                continue 'work;
+            }};
+        }
+        macro_rules! request_failure {
+            ($error:expr) => {{
+                let error = $error;
+                let reason = if matches!(error, ChatError::ContentBudgetExceeded) {
+                    Stop::ContextLimit
+                } else {
+                    Stop::DeliveryError
+                };
+                stop_with!(persistence_outcome(&ctx.events, error), reason)
+            }};
+        }
+        let stationary = identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold();
+        let injection = if checking {
+            if stationary && boundary.hard_stop.is_none() {
+                boundary.candidate = TurnOutcome::StationarityEnded;
+                boundary.hard_stop = Some(Stop::Stationarity);
+            }
+            let finishing = boundary.batch.is_none();
+            let next = std::mem::replace(&mut boundary, Boundary::continuing());
+            let result = background
+                .check_background_boundary(
+                    &ctx,
+                    &cancel,
+                    next,
+                    &mut identical_tool_calls,
+                    &mut directives,
+                )
+                .await;
+            if finishing && result.is_ok() {
+                loop_turn_count += 1;
+                if background.turn.vetoed.is_some() {
+                    last_paused_text = None;
+                }
+            }
+            result
+        } else {
+            inject_at_safe_point(
+                &ctx,
+                &target,
+                &cancel,
+                &mut identical_tool_calls,
+                &mut directives,
+                false,
+            )
+            .await
+        };
+        match injection {
             Ok(injection) if injection.user_steer => {
                 paused_turn_continuations = 0;
                 last_paused_text = None;
@@ -1580,7 +1783,7 @@ async fn process_conversation_turn_inner(
             Ok(_) => {}
             Err(outcome) => return outcome,
         }
-        if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
+        if !checking && identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
             return TurnOutcome::StationarityEnded;
         }
         if identical_tool_calls.take_nudge() {
@@ -1592,7 +1795,7 @@ async fn process_conversation_turn_inner(
                 ))
                 .await
             {
-                return persistence_outcome(&ctx.events, error);
+                request_failure!(error);
             }
         }
 
@@ -1626,16 +1829,23 @@ async fn process_conversation_turn_inner(
             .await
         {
             Ok(chat_request) => chat_request,
-            Err(error) => return persistence_outcome(&ctx.events, error),
+            Err(error) => request_failure!(error),
         };
         let sample_anchor = chat_request.anchor.clone();
         let mut req = match chat_request.request.into_builder() {
             Ok(req) => req,
-            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
         };
+        if let Some(reminder) = &background.reminder {
+            let mut rows = req.items.clone();
+            rows.push(ConversationItem::system_reminder(reminder.content.clone()));
+            if req.replace_projected_items(rows).is_err() {
+                request_failure!(ChatError::ContentBudgetExceeded);
+            }
+        }
         let mut attachment_row = match append_attachments(&mut req) {
             Ok(row) => row,
-            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
         };
         let evidence = ctx
             .tasks_coordinator
@@ -1646,18 +1856,18 @@ async fn process_conversation_turn_inner(
         let mut search_rows = chat_request.observed_tool_search_rows;
         let images_omitted = match req.filter_images(ctx.accepts_images) {
             Ok(omitted) => omitted,
-            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
         };
         let protected = match ctx.chat.pending_results().await {
             Ok(rows) => rows,
-            Err(error) => return persistence_outcome(&ctx.events, error),
+            Err(error) => request_failure!(error),
         };
-        let mut restored_reports = false;
+        let mut restored_reports = background.reminder.is_some();
         if !protected.is_empty() {
             let mut rows = req.items.clone();
             for report in &protected {
                 if report.recipient_session_id != ctx.executor_session_id {
-                    return persistence_outcome(&ctx.events, ChatError::PreconditionRejected);
+                    request_failure!(ChatError::PreconditionRejected);
                 }
                 let existing = rows.iter_mut().find(|item| match item {
                     ConversationItem::AgentMessage(m) => m.message_id == report.message_id,
@@ -1669,12 +1879,13 @@ async fn process_conversation_turn_inner(
                     rows.push(ConversationItem::AgentMessage(report.clone()));
                 }
             }
-            restored_reports = rows != req.items;
+            restored_reports |= rows != req.items;
             if restored_reports && req.replace_projected_items(rows).is_err() {
-                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+                request_failure!(ChatError::ContentBudgetExceeded);
             }
         }
-        let has_evidence = !evidence.is_empty() || !protected.is_empty();
+        let has_evidence =
+            !evidence.is_empty() || !protected.is_empty() || background.reminder.is_some();
         if has_evidence {
             let valid = !restored_reports
                 && turn_usage_matches(
@@ -1697,7 +1908,7 @@ async fn process_conversation_turn_inner(
                     })
                 }) {
                     Ok(layout) => layout,
-                    Err(error) => return persistence_outcome(&ctx.events, error),
+                    Err(error) => request_failure!(error),
                 };
             if layout.deferred > 0 {
                 let _ = ctx.events.send(SessionEvent::Error {
@@ -1719,11 +1930,11 @@ async fn process_conversation_turn_inner(
                     .and_then(|live| Ok((live, search_rows.remap(&layout.map, budget.as_ref())?)));
                 (live_rows, search_rows) = match mapped {
                     Ok(rows) => rows,
-                    Err(error) => return persistence_outcome(&ctx.events, error),
+                    Err(error) => request_failure!(error),
                 };
                 if let Some(old) = attachment_row {
                     let Some(new) = layout.map.get(old) else {
-                        return persistence_outcome(&ctx.events, ChatError::PreconditionRejected);
+                        request_failure!(ChatError::PreconditionRejected);
                     };
                     attachment_row = *new;
                 }
@@ -1846,7 +2057,7 @@ async fn process_conversation_turn_inner(
                     }
                     ctx.compact.suppress_turn();
                 }
-                Err(error) => return persistence_outcome(&ctx.events, error),
+                Err(error) => request_failure!(error),
             }
         }
         if let Some(outcome) = budget_turn_outcome(&ctx.events) {
@@ -1856,9 +2067,12 @@ async fn process_conversation_turn_inner(
             return TurnOutcome::Cancelled;
         }
         if has_evidence && binding.window().is_some_and(|w| estimated_input_tokens > w) {
-            return TurnOutcome::Error {
-                message: "Background task results exceed the context window".into(),
-            };
+            stop_with!(
+                TurnOutcome::Error {
+                    message: "Background task results exceed the context window".into(),
+                },
+                Stop::ContextLimit
+            );
         }
         let request_uuid = uuid::Uuid::now_v7();
         let request_id = request_uuid.to_string();
@@ -1872,16 +2086,16 @@ async fn process_conversation_turn_inner(
             .then_some(turn_thinking_override)
             .flatten();
         if stamp_reasoning(&mut req, &ctx, effective_override).is_err() {
-            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            request_failure!(ChatError::ContentBudgetExceeded);
         }
         stamp_parallel_tool_calls(&mut req, &ctx);
         if req.set_route(binding.scope()).is_err() {
-            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            request_failure!(ChatError::ContentBudgetExceeded);
         }
         let cache_trace =
             match stamp_prompt_cache(&ctx, &mut req, &binding, CacheRequestKind::Main).await {
                 Ok(trace) => trace,
-                Err(error) => return persistence_outcome(&ctx.events, error),
+                Err(error) => request_failure!(error),
             };
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
@@ -1932,6 +2146,11 @@ async fn process_conversation_turn_inner(
             .clone()
             .unwrap_or_else(|| target.prompt_id.clone());
         let outgoing = outgoing.with_trace_context(trace);
+        if let Some(reminder) = &background.reminder {
+            if !outgoing.items.iter().any(|row|matches!(row,ConversationItem::SystemReminder(r) if r.content==reminder.content)) {
+                request_failure!(ChatError::PreconditionRejected);
+            }
+        }
         let visible = super::tasks::visible_task_proofs(&evidence, &outgoing.items);
         let mut receipts = Vec::new();
         for report in &protected {
@@ -1940,10 +2159,10 @@ async fn process_conversation_turn_inner(
                 _ => None,
             });
             if matching.next() != Some(report) || matching.next().is_some() {
-                return persistence_outcome(&ctx.events, ChatError::PreconditionRejected);
+                request_failure!(ChatError::PreconditionRejected);
             }
             let Some(receipt) = report.result_receipt() else {
-                return persistence_outcome(&ctx.events, ChatError::PreconditionRejected);
+                request_failure!(ChatError::PreconditionRejected);
             };
             receipts.push(receipt);
         }
@@ -1963,19 +2182,34 @@ async fn process_conversation_turn_inner(
         ctx.events
             .turn_stop_log()
             .request(target.generation, request_uuid);
+        // Snapshot before streaming can dispatch tools. Merge only evidence
+        // actually acknowledged for this request into this submission cut.
+        let mut submitted_cut = checking.then(|| worker_cut(&ctx));
         if let Err(error) = binding.submit(
             &ctx.sampler,
             request_id.clone(),
             outgoing,
             Some(token_estimate),
         ) {
+            if let Some(reminder) = background.reminder.take() {
+                background.turn.release(&reminder.id);
+            }
             if error == sampler::SamplingAccessError::ContentBudgetExceeded {
                 fail_content_budget(&ctx, &compact_cancel);
             }
-            return TurnOutcome::Error {
-                message: error.to_string(),
+            let reason = if error == sampler::SamplingAccessError::ContentBudgetExceeded {
+                Stop::ContextLimit
+            } else {
+                Stop::DeliveryError
             };
+            stop_with!(
+                TurnOutcome::Error {
+                    message: error.to_string()
+                },
+                reason
+            );
         }
+        background.sample += 1;
         let observation = ctx
             .tasks_coordinator
             .lock()
@@ -2030,6 +2264,7 @@ async fn process_conversation_turn_inner(
                 root_text: ctx
                     .inbox_drainer
                     .as_ref()
+                    .filter(|_| background.turn.vetoed.is_none())
                     .and_then(|d| d.start_root_sample(&target.prompt_id)),
             }),
         );
@@ -2040,11 +2275,25 @@ async fn process_conversation_turn_inner(
                     let anchor = observation_receipt(&ctx.chat, &batch, receipt, &cancel).await?;
                     let confirmed = ctx.tasks_coordinator.lock().unwrap().settle_observation(
                         &batch,
-                        anchor,
+                        anchor.clone(),
                         &ctx.bridge.tasks,
                     );
                     if confirmed.len() != batch.deliveries.len() {
                         return Err(ChatError::PreconditionRejected);
+                    }
+                    if let Some(cut) = &mut submitted_cut {
+                        for proof in &batch.deliveries {
+                            if cut.actions.get(&proof.task_id) == Some(&TaskAction::Show) {
+                                cut.actions.remove(&proof.task_id);
+                                cut.observed.insert(
+                                    proof.task_id.clone(),
+                                    tools::ObservationProof {
+                                        delivery: proof.clone(),
+                                        anchor: anchor.clone(),
+                                    },
+                                );
+                            }
+                        }
                     }
                     if let Some(store) = ctx.bridge.tasks.log_store() {
                         tokio::spawn(async move {
@@ -2083,7 +2332,7 @@ async fn process_conversation_turn_inner(
                 if cancel.is_cancelled() {
                     return TurnOutcome::Cancelled;
                 }
-                return persistence_outcome(&ctx.events, error);
+                request_failure!(error);
             }
             if cancel.is_cancelled() {
                 return TurnOutcome::Cancelled;
@@ -2092,6 +2341,13 @@ async fn process_conversation_turn_inner(
         } else {
             drain.await
         };
+        if let Some(cut) = &submitted_cut {
+            let included = background.reminder.take();
+            background
+                .turn
+                .submitted(background.sample, included.as_ref().map(|r| &r.id), cut);
+        }
+        let at_limit = ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit);
         let (mut response, opened_text) = match sample {
             SampleOut::Response {
                 response,
@@ -2100,6 +2356,16 @@ async fn process_conversation_turn_inner(
             SampleOut::Outcome(outcome) => {
                 if let Some(d) = stream_dispatcher.take() {
                     d.abort_discard().await;
+                }
+                if checking && matches!(outcome, TurnOutcome::Completed { .. } | TurnOutcome::Empty)
+                {
+                    boundary = Boundary {
+                        candidate: outcome,
+                        final_channel: false,
+                        batch: None,
+                        hard_stop: at_limit.then_some(Stop::MaxTurns),
+                    };
+                    continue;
                 }
                 return outcome;
             }
@@ -2128,9 +2394,12 @@ async fn process_conversation_turn_inner(
                 }
                 if matches!(error, SamplingError::BudgetExceeded { .. }) {
                     fail_content_budget(&ctx, &compact_cancel);
-                    return TurnOutcome::Error {
-                        message: error.to_string(),
-                    };
+                    stop_with!(
+                        TurnOutcome::Error {
+                            message: error.to_string()
+                        },
+                        Stop::ContextLimit
+                    );
                 }
                 if error.is_context_overflow_hint()
                     && turn.allow(
@@ -2160,21 +2429,52 @@ async fn process_conversation_turn_inner(
                             last_paused_text = None;
                             continue;
                         }
-                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::Return(outcome) => {
+                            stop_with!(outcome, Stop::ContextLimit)
+                        }
                         HardCompactAction::FallThrough => {
                             if cancel.is_cancelled() {
                                 return TurnOutcome::Cancelled;
                             }
-                            return bound_sample_error(&ctx, &binding, error).into_outcome();
+                            stop_with!(
+                                bound_sample_error(&ctx, &binding, error).into_outcome(),
+                                Stop::ContextLimit
+                            );
                         }
                     }
+                }
+                if error.is_context_overflow_hint() {
+                    stop_with!(
+                        bound_sample_error(&ctx, &binding, error).into_outcome(),
+                        Stop::ContextLimit
+                    );
                 }
                 return bound_sample_error(&ctx, &binding, error).into_outcome();
             }
         };
         drop(_current);
 
-        let answer_text = response.answer_text();
+        let answer_text = if background.turn.vetoed.is_some() {
+            // Only the new final channel (or a provider without phases)
+            // qualifies after a veto. Keep all phases in the transcript.
+            response
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::Assistant(a)
+                        if matches!(
+                            a.phase,
+                            None | Some(protocol::AssistantPhase::FinalAnswer)
+                        ) =>
+                    {
+                        Some(a.content.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<String>()
+        } else {
+            response.answer_text()
+        };
         let has_visible_answer = !answer_text.trim().is_empty();
         let is_commentary_only = !has_visible_answer
             && response.items.iter().any(|item| {
@@ -2190,6 +2490,13 @@ async fn process_conversation_turn_inner(
         repair_assistant_tool_arguments(&mut response.items);
         let tool_calls = response.tool_calls();
         let stop_reason = response.stop_reason;
+        let finish_limit = if at_limit {
+            Some(Stop::MaxTurns)
+        } else if stop_reason == Some(StopReason::ModelContextWindowExceeded) {
+            Some(Stop::ContextLimit)
+        } else {
+            None
+        };
         if tool_calls.is_empty() {
             ctx.events
                 .turn_stop_log()
@@ -2205,7 +2512,7 @@ async fn process_conversation_turn_inner(
             )
             .await
             {
-                return persistence_outcome(&ctx.events, error);
+                request_failure!(error);
             }
         } else if stop_reason == Some(StopReason::MaxTokens) && tool_calls.is_empty() {
             ctx.events
@@ -2255,7 +2562,9 @@ async fn process_conversation_turn_inner(
                             last_paused_text = None;
                             continue;
                         }
-                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::Return(outcome) => {
+                            stop_with!(outcome, Stop::ContextLimit)
+                        }
                         HardCompactAction::FallThrough => {
                             if cancel.is_cancelled() {
                                 return TurnOutcome::Cancelled;
@@ -2271,6 +2580,23 @@ async fn process_conversation_turn_inner(
         if response.items.is_empty() {
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
+            }
+            if checking && stop_reason == Some(StopReason::ProviderRefusal) {
+                return TurnOutcome::Empty;
+            }
+            if checking
+                && (stop_reason != Some(StopReason::PauseTurn) || pause_turn_capped || at_limit)
+            {
+                if pause_turn_capped {
+                    emit_pause_turn_cap_notice(&ctx);
+                }
+                boundary = Boundary {
+                    candidate: empty_or_last_paused(&last_paused_text),
+                    final_channel: false,
+                    batch: None,
+                    hard_stop: finish_limit,
+                };
+                continue;
             }
             if stop_reason == Some(StopReason::PauseTurn) && !pause_turn_capped {
                 if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
@@ -2332,7 +2658,11 @@ async fn process_conversation_turn_inner(
             &cache_trace,
             &request_id,
             opened_text,
-            &target.prompt_id,
+            background
+                .turn
+                .vetoed
+                .is_none()
+                .then_some(target.prompt_id.as_str()),
         )
         .await
         {
@@ -2349,7 +2679,7 @@ async fn process_conversation_turn_inner(
                 if let Some(d) = stream_dispatcher.take() {
                     d.abort_discard().await;
                 }
-                return persistence_outcome(&ctx.events, error);
+                request_failure!(error);
             }
         };
         if tool_calls.is_empty() {
@@ -2385,6 +2715,9 @@ async fn process_conversation_turn_inner(
                     }
                 }
             };
+            if checking && stop_reason == Some(StopReason::ProviderRefusal) {
+                return terminal_outcome(&None);
+            }
             if stop_reason != Some(StopReason::PauseTurn) {
                 let post_revision = ctx.context_state.revision();
                 let chat_request = match ctx
@@ -2398,28 +2731,25 @@ async fn process_conversation_turn_inner(
                     .await
                 {
                     Ok(chat_request) => chat_request,
-                    Err(error) => return persistence_outcome(&ctx.events, error),
+                    Err(error) => request_failure!(error),
                 };
                 let mut req = match chat_request.request.into_builder() {
                     Ok(req) => req,
                     Err(_) => {
-                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                        request_failure!(ChatError::ContentBudgetExceeded)
                     }
                 };
                 let post_attachment_row = match append_attachments(&mut req) {
                     Ok(row) => row,
                     Err(_) => {
-                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                        request_failure!(ChatError::ContentBudgetExceeded)
                     }
                 };
                 let (token_estimate, _images_omitted) =
                     match budget_filtered_request(&mut req, ctx.accepts_images) {
                         Ok(estimate) => estimate,
                         Err(_) => {
-                            return persistence_outcome(
-                                &ctx.events,
-                                ChatError::ContentBudgetExceeded,
-                            )
+                            request_failure!(ChatError::ContentBudgetExceeded)
                         }
                     };
                 let post_projection = Projection {
@@ -2480,12 +2810,23 @@ async fn process_conversation_turn_inner(
                             let fallback = terminal_outcome(&last_paused_text);
                             last_paused_text = None;
                             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                                if checking {
+                                    boundary = Boundary {
+                                        candidate: fallback,
+                                        final_channel: has_visible_answer,
+                                        batch: None,
+                                        hard_stop: Some(Stop::MaxTurns),
+                                    };
+                                    continue;
+                                }
                                 return fallback;
                             }
                             loop_turn_count += 1;
                             continue;
                         }
-                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::Return(outcome) => {
+                            stop_with!(outcome, Stop::ContextLimit)
+                        }
                         HardCompactAction::FallThrough => {
                             if cancel.is_cancelled() {
                                 return TurnOutcome::Cancelled;
@@ -2503,6 +2844,18 @@ async fn process_conversation_turn_inner(
                 && is_root_primary_session(&ctx)
             {
                 ctx.sampler.note_primary_success(binding.attempt());
+            }
+            if checking {
+                if pause_turn_capped {
+                    emit_pause_turn_cap_notice(&ctx);
+                }
+                boundary = Boundary {
+                    candidate: terminal_outcome(&last_paused_text),
+                    final_channel: has_visible_answer && stop_reason != Some(StopReason::PauseTurn),
+                    batch: None,
+                    hard_stop: finish_limit,
+                };
+                continue;
             }
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
                 if pause_turn_capped {
@@ -2689,7 +3042,7 @@ async fn process_conversation_turn_inner(
                 batch: ToolBatch::Continue,
                 any_succeeded,
                 succeeded_call_ids,
-                task_observations: _task_observations,
+                task_observations,
             } => {
                 for (call_id, taken) in consumed_ordered.into_iter().rev() {
                     if !succeeded_call_ids.contains(&call_id) {
@@ -2717,6 +3070,17 @@ async fn process_conversation_turn_inner(
                         },
                     }
                 }
+                if let Some(before) = &submitted_cut {
+                    boundary.batch = Some(matches!(
+                        CheckCause::after_batch(before, &task_observations),
+                        CheckCause::Batch { no_progress: true }
+                    ));
+                    if let Some(limit) = ctx.max_turns.filter(|_| at_limit) {
+                        boundary.candidate = TurnOutcome::MaxTurnsReached { limit };
+                        boundary.hard_stop = Some(Stop::MaxTurns);
+                        continue;
+                    }
+                }
                 let next_turn = loop_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
                     if next_turn > limit {
@@ -2731,6 +3095,16 @@ async fn process_conversation_turn_inner(
             } => {
                 if let Some(outcome) = budget_turn_outcome(&ctx.events) {
                     return outcome;
+                }
+                if checking && matches!(outcome, TurnOutcome::Completed { .. } | TurnOutcome::Empty)
+                {
+                    boundary = Boundary {
+                        candidate: outcome,
+                        final_channel: false,
+                        batch: None,
+                        hard_stop: at_limit.then_some(Stop::MaxTurns),
+                    };
+                    continue;
                 }
                 return outcome;
             }
@@ -5189,8 +5563,90 @@ mod tests {
             }
         }
 
+        // Direct worker fixtures have no SessionActor. Model its no-user,
+        // no-blocker mailbox while keeping the real inbox timing and limits.
+        impl MockDrainer {
+            pub(super) fn worker_mailbox(
+                self: &Arc<Self>,
+            ) -> tokio::sync::mpsc::UnboundedSender<crate::SessionCommand> {
+                use crate::session::{
+                    background_finish::*, SessionCommand, SessionTaskCoordinator,
+                };
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let drainer = Arc::clone(self);
+                tokio::spawn(async move {
+                    while let Some(cmd) = rx.recv().await {
+                        match cmd {
+                            SessionCommand::CheckBackgroundTurn {
+                                request,
+                                respond_to,
+                            } => {
+                                let key = request.turn.key;
+                                let mut inbox = crate::InboxProbe::default();
+                                drainer.with_turn_input(&key.prompt_id, &mut |probe| inbox = probe);
+                                let input = InputTicket {
+                                    key: key.clone(),
+                                    session: request.session,
+                                    local: InputProbe {
+                                        version: 0,
+                                        state: InputState::Empty,
+                                    },
+                                    inbox,
+                                    veto: None,
+                                };
+                                let answer = if request.hard_stop.is_none() && input.inbox.steer {
+                                    BackgroundAnswer::ContinueInput(input)
+                                } else if request.hard_stop.is_none() && request.batch.is_some() {
+                                    BackgroundAnswer::ContinueWithEvidence(Box::new(Evidence {
+                                        input,
+                                        cut: TaskCheckSnapshot::default(),
+                                        reminder: None,
+                                    }))
+                                } else {
+                                    BackgroundAnswer::Ready(EndTicket {
+                                        input,
+                                        revision: 0,
+                                        observation: SessionTaskCoordinator::new()
+                                            .check_version(None, &[]),
+                                        frozen: Arc::new(crate::FrozenTurn {
+                                            key,
+                                            candidate: request.candidate,
+                                            report: None,
+                                            vetoed_through: None,
+                                            original_stop: request.hard_stop,
+                                        }),
+                                    })
+                                };
+                                let _ = respond_to.send(answer);
+                            }
+                            SessionCommand::ClaimBackgroundInput { respond_to, .. } => {
+                                let _ = respond_to.send(InputClaim::AgentOnly);
+                            }
+                            SessionCommand::CommitBackgroundTurn { ticket, respond_to } => {
+                                let _ = respond_to.send(CommitAnswer::Committed(ticket.frozen));
+                            }
+                            SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                                let _ = respond_to.send(None);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                tx
+            }
+        }
+
         #[async_trait::async_trait]
         impl AgentInboxDrainer for MockDrainer {
+            fn with_turn_input(&self, _: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
+                let inbox = self.inbox.lock().unwrap();
+                visit(crate::InboxProbe {
+                    steer: inbox.iter().any(|e| e.timing == MockTiming::Steer),
+                    owner: "/root/worker".into(),
+                    ..Default::default()
+                });
+                true
+            }
             async fn drain_ready(
                 &self,
                 for_running_turn: bool,
@@ -5307,14 +5763,7 @@ mod tests {
         let rewind = Arc::new(crate::session::RewindState::new(jsonl.clone()));
         let current_turn_id = Arc::new(Mutex::new(None));
         let change_turn = crate::session::TurnCtx::idle_change_turn();
-        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                if let crate::session::SessionCommand::LeasePendingSteers { respond_to, .. } = cmd {
-                    let _ = respond_to.send(None);
-                }
-            }
-        });
+        let cmd_tx = drainer.worker_mailbox();
         let ctx = crate::session::TurnCtx {
             sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
             sampler,
@@ -5834,6 +6283,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actor_drain_inbox_nested_guards_user_steer_priority_fork_snapshot_and_bash_policy() {
+        check_nested_inbox(true).await;
+        check_nested_inbox(false).await;
+    }
+
+    async fn check_nested_inbox(background_task_auto_wake: bool) {
         use mock_inbox::{MockDrainer, MockTiming};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Mutex, RwLock};
@@ -5907,7 +6361,7 @@ mod tests {
             changes: None,
             executor_session_id: "sess-actor-2".into(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
-            background_task_auto_wake: false,
+            background_task_auto_wake,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
@@ -5995,7 +6449,7 @@ mod tests {
 
         // Queue a user steer AND push a Note + Queue into MockDrainer.
         // User steer must run BEFORE agent Note, leaving run.injection_closed false;
-        // then after step 2 only Queue remains -> empty lease fires ONCE to close cleanly.
+        // Only Queue remains at close. Checked turns probe it without a lease.
         let (steer_tx, steer_rx) = oneshot::channel();
         handle.send(crate::session::SessionCommand::Prompt {
             prompt_id: "steer-1".into(),
@@ -6035,11 +6489,19 @@ mod tests {
                 target_prompt_id: "p1".into()
             }
         );
-        assert_eq!(
-            empty_lease_count.load(Ordering::SeqCst),
-            3,
-            "after_empty_lease must fire exactly once per empty inject_at_safe_point (step 1 pre-sample, step 2 pre-sample, step 2 closing — never double-paused)"
-        );
+        if background_task_auto_wake {
+            assert_eq!(
+                empty_lease_count.load(Ordering::SeqCst),
+                3,
+                "one empty lease before each of two samples and one at close"
+            );
+        } else {
+            assert_eq!(
+                empty_lease_count.load(Ordering::SeqCst),
+                0,
+                "read-only background probes must never take empty leases"
+            );
+        }
         assert_eq!(drainer.remaining_ids(), vec!["m-queue-stay"]);
 
         // Check transcript ordering: user steer precedes agent Note
@@ -6200,17 +6662,7 @@ mod tests {
             drainer.auto_steer_on_submit.store(true, Ordering::SeqCst);
             let (sampler, probe) = scripted_handle(scripts);
             let (events, _ev_rx) = crate::session::session_event_channel();
-            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Some(cmd) = cmd_rx.recv().await {
-                    if let crate::session::SessionCommand::LeasePendingSteers {
-                        respond_to, ..
-                    } = cmd
-                    {
-                        let _ = respond_to.send(None);
-                    }
-                }
-            });
+            let cmd_tx = drainer.worker_mailbox();
             let ctx = crate::session::TurnCtx {
                 sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
                 sampler,
@@ -7072,14 +7524,7 @@ mod tests {
         let rewind = Arc::new(crate::session::RewindState::new(jsonl.clone()));
         let current_turn_id = Arc::new(Mutex::new(None));
         let change_turn = crate::session::TurnCtx::idle_change_turn();
-        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                if let crate::session::SessionCommand::LeasePendingSteers { respond_to, .. } = cmd {
-                    let _ = respond_to.send(None);
-                }
-            }
-        });
+        let cmd_tx = drainer.worker_mailbox();
         let ctx = crate::session::TurnCtx {
             sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
             sampler,

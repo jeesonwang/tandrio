@@ -356,6 +356,7 @@ fn item1_mode_matrix_schema_omits_background_and_is_background() {
 
 #[tokio::test]
 async fn item2_all_terminal_reasons_exited_zero() {
+    let release = Arc::new(Notify::new());
     let wiring = test_wiring().with_background_task_auto_wake(false);
     let s = spawn_session_with_wiring(
         vec![
@@ -367,31 +368,48 @@ async fn item2_all_terminal_reasons_exited_zero() {
                     r#"{"command":"exit 0","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("t1 started"),
+            ScriptedResponse::Gated {
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                events: vec![completed_event("t1 started")],
+            },
+            completed_text("verified"),
         ],
         wiring,
     )
     .await;
 
     let mut ev = s.handle.subscribe().unwrap();
-    prompt_and_wait(&s.handle, "p1", "run exit 0").await;
-
-    let mut saw_t1 = false;
-    let _ = timeout(Duration::from_secs(5), async {
-        while let Some(event) = ev.recv().await {
-            if let SessionEvent::TaskCompleted { termination, .. } = event {
-                assert_eq!(termination, TerminationReason::Exited(0));
-                saw_t1 = true;
-                break;
+    let prompt = prompt_and_wait(&s.handle, "p1", "run exit 0");
+    let terminal = async {
+        let mut saw_t1 = false;
+        let _ = timeout(Duration::from_secs(5), async {
+            while let Some(event) = ev.recv().await {
+                if let SessionEvent::TaskCompleted { termination, .. } = event {
+                    assert_eq!(termination, TerminationReason::Exited(0));
+                    saw_t1 = true;
+                    break;
+                }
             }
-        }
-    })
-    .await;
-    assert!(saw_t1);
+        })
+        .await;
+        assert!(saw_t1);
+        release.notify_one();
+    };
+    let (out, ()) = tokio::join!(prompt, terminal);
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert!(s
+        .handle
+        .tasks()
+        .unwrap()
+        .record_snapshots()
+        .iter()
+        .any(|r| r.observed.is_some()));
 }
 
 #[tokio::test]
 async fn item2_all_terminal_reasons_exited_nonzero() {
+    let release = Arc::new(Notify::new());
     let wiring = test_wiring().with_background_task_auto_wake(false);
     let s = spawn_session_with_wiring(
         vec![
@@ -403,31 +421,48 @@ async fn item2_all_terminal_reasons_exited_nonzero() {
                     r#"{"command":"exit 42","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("t2 started"),
+            ScriptedResponse::Gated {
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                events: vec![completed_event("t2 started")],
+            },
+            completed_text("verified"),
         ],
         wiring,
     )
     .await;
 
     let mut ev = s.handle.subscribe().unwrap();
-    prompt_and_wait(&s.handle, "p2", "run exit 42").await;
-
-    let mut saw_t2 = false;
-    let _ = timeout(Duration::from_secs(5), async {
-        while let Some(event) = ev.recv().await {
-            if let SessionEvent::TaskCompleted { termination, .. } = event {
-                assert_eq!(termination, TerminationReason::Exited(42));
-                saw_t2 = true;
-                break;
+    let prompt = prompt_and_wait(&s.handle, "p2", "run exit 42");
+    let terminal = async {
+        let mut saw_t2 = false;
+        let _ = timeout(Duration::from_secs(5), async {
+            while let Some(event) = ev.recv().await {
+                if let SessionEvent::TaskCompleted { termination, .. } = event {
+                    assert_eq!(termination, TerminationReason::Exited(42));
+                    saw_t2 = true;
+                    break;
+                }
             }
-        }
-    })
-    .await;
-    assert!(saw_t2);
+        })
+        .await;
+        assert!(saw_t2);
+        release.notify_one();
+    };
+    let (out, ()) = tokio::join!(prompt, terminal);
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert!(s
+        .handle
+        .tasks()
+        .unwrap()
+        .record_snapshots()
+        .iter()
+        .any(|r| r.observed.is_some()));
 }
 
 #[tokio::test]
 async fn item2_all_terminal_reasons_signaled() {
+    let release = Arc::new(Notify::new());
     let wiring = test_wiring().with_background_task_auto_wake(false);
     let s = spawn_session_with_wiring(
         vec![
@@ -439,27 +474,43 @@ async fn item2_all_terminal_reasons_signaled() {
                     r#"{"command":"kill -9 $$","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("sig started"),
+            ScriptedResponse::Gated {
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                events: vec![completed_event("sig started")],
+            },
+            completed_text("verified"),
         ],
         wiring,
     )
     .await;
 
     let mut ev = s.handle.subscribe().unwrap();
-    prompt_and_wait(&s.handle, "p_sig", "run kill self").await;
-
-    let mut saw_sig = false;
-    let _ = timeout(Duration::from_secs(5), async {
-        while let Some(event) = ev.recv().await {
-            if let SessionEvent::TaskCompleted { termination, .. } = event {
-                assert_eq!(termination, TerminationReason::Signaled(libc::SIGKILL));
-                saw_sig = true;
-                break;
+    let prompt = prompt_and_wait(&s.handle, "p_sig", "run kill self");
+    let terminal = async {
+        let mut saw_sig = false;
+        let _ = timeout(Duration::from_secs(5), async {
+            while let Some(event) = ev.recv().await {
+                if let SessionEvent::TaskCompleted { termination, .. } = event {
+                    assert_eq!(termination, TerminationReason::Signaled(libc::SIGKILL));
+                    saw_sig = true;
+                    break;
+                }
             }
-        }
-    })
-    .await;
-    assert!(saw_sig, "must observe Signaled(SIGKILL) completion");
+        })
+        .await;
+        assert!(saw_sig, "must observe Signaled(SIGKILL) completion");
+        release.notify_one();
+    };
+    let (out, ()) = tokio::join!(prompt, terminal);
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert!(s
+        .handle
+        .tasks()
+        .unwrap()
+        .record_snapshots()
+        .iter()
+        .any(|r| r.observed.is_some()));
 }
 
 #[tokio::test]
@@ -472,7 +523,7 @@ async fn item2_all_terminal_reasons_user_stopped() {
                 vec![tool_call(
                     "c3",
                     "bash",
-                    r#"{"command":"sleep 30","block_until_ms":0}"#,
+                    r#"{"command":"sleep 30","block_until_ms":0,"detach":true}"#,
                 )],
             ),
             completed_text("t3 started"),
@@ -2815,4 +2866,311 @@ async fn bg_contract_rewind_proofs_recovered_capacity() {
     assert!(!coordinator.lock().unwrap().has_pending_for_wake());
     assert_eq!(probe.captured_requests().len(), 0);
     handle.shutdown().await.unwrap();
+}
+
+fn ordinary_running(handle: &SessionHandle) -> String {
+    let tasks = handle.tasks().unwrap();
+    tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "verification".into(),
+        1,
+        Default::default(),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths() {
+    for answer in ["已修复", ""] {
+        let s = spawn_session_with_wiring(
+            (0..4).map(|_| completed_text(answer)).collect(),
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let receipt = s.handle.subscribe_turn_report("original");
+        let outcome = prompt_and_wait(&s.handle, "original", "verify").await;
+        assert!(
+            matches!(&outcome, TurnOutcome::Error {message} if message.contains("后台任务验证未完成")),
+            "{outcome:?}"
+        );
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.reason,
+            Some(protocol::BackgroundReportReason::ReminderLimit)
+        );
+        assert_eq!(report.unresolved[0].task_id, id);
+        let requests = s._probe.captured_requests();
+        assert_eq!(requests.len(), 4);
+        for (i, request) in requests.iter().enumerate().skip(1) {
+            assert!(request.items.iter().any(|item| matches!(item, ConversationItem::SystemReminder(r) if r.content.contains(&format!("Reminder {i}/3")) && r.content.contains(&id))));
+            assert_eq!(
+                request
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, ConversationItem::User(_)))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_invalidated_report() {
+    for phase in [
+        None,
+        Some(protocol::AssistantPhase::Commentary),
+        Some(protocol::AssistantPhase::PartialAnswer),
+    ] {
+        let mut pause = ConversationResponse::assistant("已修复", vec![]);
+        pause.stop_reason = Some(protocol::StopReason::PauseTurn);
+        let last = if phase.is_some() {
+            ConversationResponse::with_items(vec![ConversationItem::assistant_with_phase(
+                "progress",
+                vec![],
+                phase,
+            )])
+        } else {
+            ConversationResponse::with_items(vec![])
+        };
+        let (send, events) = oneshot::channel();
+        let started = Arc::new(Notify::new());
+        let s = spawn_session_with_wiring(
+            vec![
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: pause,
+                }]),
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![]),
+                }]),
+                ScriptedResponse::DeferredEvents {
+                    started: started.clone(),
+                    events,
+                },
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: last,
+                }]),
+            ],
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let receipt = s.handle.subscribe_turn_report("original");
+        let provide = async {
+            started.notified().await;
+            s.handle
+                .tasks()
+                .unwrap()
+                .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            send.send(vec![completed_event("")]).unwrap();
+            std::future::pending::<()>().await;
+        };
+        let out = tokio::select! {
+            out = prompt_and_wait(&s.handle,"original","verify") => out,
+            _ = provide => unreachable!(),
+        };
+        assert!(
+            matches!(&out,TurnOutcome::Error{message} if !message.contains("已修复")),
+            "{out:?}"
+        );
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.reason,
+            Some(protocol::BackgroundReportReason::MissingReport)
+        );
+        assert_eq!(s._probe.captured_requests().len(), 4);
+        assert!(s
+            .handle
+            .tasks()
+            .unwrap()
+            .record_snapshot(&id)
+            .unwrap()
+            .observed
+            .is_some());
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_third_reminder_then_exit_seven() {
+    let (send, events) = oneshot::channel();
+    let started = Arc::new(Notify::new());
+    let s = spawn_session_with_wiring(
+        vec![
+            completed_text("已修复"),
+            completed_text("again"),
+            completed_text("not checked"),
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events,
+            },
+            completed_text("verification failed, exit 7"),
+        ],
+        test_wiring().with_background_task_auto_wake(false),
+    )
+    .await;
+    let id = ordinary_running(&s.handle);
+    let mut ev = s.handle.subscribe().unwrap();
+    let provide = async {
+        started.notified().await;
+        let mut ended_count_before_commit = 0;
+        let mut ordinary_turn_ids = Vec::new();
+        let mut synthetic_wakes = 0;
+        while let Ok(e) = ev.try_recv() {
+            match e {
+                SessionEvent::PromptStarted { prompt_id, .. } => ordinary_turn_ids.push(prompt_id),
+                SessionEvent::TurnEnded { .. } => ended_count_before_commit += 1,
+                SessionEvent::BackgroundWakeStarted { .. } => synthetic_wakes += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(ordinary_turn_ids.len(), 1);
+        assert_eq!(ordinary_turn_ids[0], "original");
+        let added_user_items = s
+            .handle
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::User(_)))
+            .count()
+            - 1;
+        assert_eq!((synthetic_wakes, added_user_items), (0, 0));
+        assert_eq!(ended_count_before_commit, 0);
+        s.handle
+            .tasks()
+            .unwrap()
+            .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+            .unwrap();
+        send.send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    "wait",
+                    "get_task_output",
+                    &serde_json::json!({"task_id":id,"timeout":1000}).to_string(),
+                )],
+            ),
+        }])
+        .unwrap();
+        std::future::pending::<()>().await;
+    };
+    let out = tokio::select! {
+        out = prompt_and_wait(&s.handle,"original","verify") => out,
+        _ = provide => unreachable!(),
+    };
+    assert_eq!(
+        out,
+        TurnOutcome::Completed {
+            final_text: "verification failed, exit 7".into()
+        }
+    );
+    let requests = s._probe.captured_requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].items.iter().any(
+        |item| matches!(item,ConversationItem::ToolResult(r) if r.content.contains("exited (7)"))
+    ));
+    assert_eq!(
+        s.handle
+            .tasks()
+            .unwrap()
+            .record_snapshot(&id)
+            .unwrap()
+            .observed
+            .unwrap()
+            .anchor
+            .turn_id,
+        "original"
+    );
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_wait_deadline() {
+    let (send, events) = oneshot::channel();
+    let started = Arc::new(Notify::new());
+    let s = spawn_session_with_wiring(
+        vec![
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events,
+            },
+            completed_text("again"),
+            completed_text("again"),
+            completed_text("again"),
+        ],
+        test_wiring().with_background_task_auto_wake(false),
+    )
+    .await;
+    let id = ordinary_running(&s.handle);
+    let provide = async {
+        started.notified().await;
+        send.send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    "wait",
+                    "get_task_output",
+                    &serde_json::json!({"task_id":id,"timeout":10}).to_string(),
+                )],
+            ),
+        }])
+        .unwrap();
+    };
+    let (out, ()) = tokio::join!(prompt_and_wait(&s.handle, "deadline", "check"), provide);
+    assert!(matches!(out, TurnOutcome::Error { .. }));
+    let requests = s._probe.captured_requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].items.iter().any(
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+    ));
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_budget_rejection_preserves_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![completed_text("should never submit")]);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler.clone(),
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let id = ordinary_running(&h);
+    let receipt = h.subscribe_turn_report("budget");
+    sampler.set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
+    let out = prompt_and_wait(&h, "budget", "check").await;
+    assert!(
+        matches!(&out,TurnOutcome::Error{message} if message.contains("后台任务验证未完成") && message.contains("budget")),
+        "{out:?}"
+    );
+    assert!(probe.captured_requests().is_empty());
+    let report = h.receive_turn_report(receipt).await.unwrap().unwrap();
+    assert_eq!(report.unresolved[0].task_id, id);
+    assert!(matches!(
+        report.reason,
+        Some(
+            protocol::BackgroundReportReason::ContextLimit
+                | protocol::BackgroundReportReason::DeliveryError
+        )
+    ));
 }

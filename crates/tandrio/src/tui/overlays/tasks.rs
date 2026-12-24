@@ -730,6 +730,27 @@ fn render_list_view(
         }
     }
 
+    let mut content = content;
+    if content.height >= 4 {
+        if let Some(task) = state.selected_task() {
+            let exemption = if task.detached {
+                "detached"
+            } else {
+                "verification required"
+            };
+            let observation = if task.observed.is_some() {
+                "observed"
+            } else {
+                "unobserved"
+            };
+            content.height -= 2;
+            let mut footer = Rect::new(content.x, content.bottom(), content.width, 1);
+            Line::from(format!("{:?} · {exemption} · {observation}", task.phase))
+                .render(footer, buf);
+            footer.y += 1;
+            Line::from("Wait for completion before relying on task writes.").render(footer, buf);
+        }
+    }
     let visible_rows = content.height as usize;
     let mut scroll = if state.selected == 0 {
         0
@@ -1043,12 +1064,17 @@ mod regression_tests {
             .map(|c| c.symbol())
             .collect();
         assert!(screen.contains("x stop"), "{screen}");
+        assert!(
+            screen.contains("verification required") && screen.contains("unobserved"),
+            "{screen}"
+        );
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].0, 0);
         assert_eq!(hits[1].0, 1);
 
         // Select Terminal -> hides "x stop".
         state.selected = 1;
+        state.tasks[1].detached = true;
         terminal
             .draw(|f| render(ThemePreference::Oscura, f, &mut chrome, &mut hits, &state))
             .unwrap();
@@ -1060,5 +1086,9 @@ mod regression_tests {
             .map(|c| c.symbol())
             .collect();
         assert!(!screen.contains("x stop"), "{screen}");
+        assert!(
+            screen.contains("detached") && screen.contains("Wait for completion"),
+            "{screen}"
+        );
     }
 }

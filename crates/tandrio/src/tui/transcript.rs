@@ -705,7 +705,9 @@ impl TranscriptModel {
             SessionEvent::Error { message } => {
                 self.system(message, SystemKind::Error);
             }
-            SessionEvent::TurnEnded { outcome, .. } => {
+            SessionEvent::TurnEnded {
+                outcome, report, ..
+            } => {
                 self.finish_thought(tick);
                 self.finish_assistant();
                 self.settle_unfinished_tools(match outcome {
@@ -713,6 +715,16 @@ impl TranscriptModel {
                     _ => InvocationOutcome::Failed,
                 });
                 self.apply_turn_ended(outcome, tick);
+                if let Some(report) = report.as_deref().filter(|r| r.owner_agent_path == "/root") {
+                    if report.reason.is_some() {
+                        if let TurnOutcome::Error { message } = outcome {
+                            self.system(message, SystemKind::Error);
+                        }
+                    }
+                    for line in crate::headless::background_report_lines(report, false) {
+                        self.system(&line, SystemKind::Info);
+                    }
+                }
                 self.turn_started = None;
                 self.live_tool_start = EntryId(self.next_entry_id);
                 self.replay_tools_in_active_turn.clear();
@@ -4491,6 +4503,33 @@ mod tests {
             tick(),
         );
         assert!(t.entries().is_empty());
+    }
+
+    #[test]
+    fn bg_contract_headless_and_root_report_use_same_frozen_reason() {
+        let mut t = TranscriptModel::default();
+        t.begin_turn(tick());
+        let report = protocol::BackgroundTaskReport {
+            owner_agent_path: "/root".into(),
+            reason: Some(protocol::BackgroundReportReason::MissingReport),
+            ..Default::default()
+        };
+        t.apply_event(
+            &SessionEvent::TurnEnded {
+                report: Some(std::sync::Arc::new(report)),
+                prompt_id: "original".into(),
+                outcome: TurnOutcome::Error {
+                    message: "后台任务验证未完成，缺少重新评估后的报告。".into(),
+                },
+            },
+            now(),
+            tick(),
+        );
+        let count = |needle: &str| {
+            t.entries().iter().filter(|entry| matches!(entry,TranscriptEntry::System{text,..} if text.contains(needle))).count()
+        };
+        assert_eq!(count("missing_report"), 1);
+        assert_eq!(count("后台任务验证未完成"), 1);
     }
 
     #[test]

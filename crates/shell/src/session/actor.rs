@@ -2084,7 +2084,8 @@ impl SessionActor {
             run.vetoed_through = run.vetoed_through.max(request.turn.vetoed);
         }
         let local = self.probe_turn_input(&key);
-        let input = InputTicket {
+        let mut input = InputTicket {
+            veto: None,
             key: key.clone(),
             session: request.session,
             local,
@@ -2103,9 +2104,10 @@ impl SessionActor {
         }
         self.drain_task_events();
         let (revision, cut, observation) = task_cut(&self.turn_ctx);
-        let cause = match request.batch {
-            Some(no_progress) => CheckCause::Batch { no_progress },
-            None => CheckCause::Finish {
+        let cause = match (request.batch, request.hard_stop) {
+            (Some(_), Some(reason)) => CheckCause::HardLimit(reason),
+            (Some(no_progress), None) => CheckCause::Batch { no_progress },
+            (None, _) => CheckCause::Finish {
                 sample: request.sample,
                 final_text: match &request.candidate {
                     TurnOutcome::Completed { final_text } if request.final_channel => {
@@ -2115,20 +2117,23 @@ impl SessionActor {
                 },
             },
         };
-        let decision = if successful || request.hard_stop.is_some() {
-            evaluate(
-                &request.turn,
-                &cut,
-                &cause,
-                &TurnLimits {
-                    background_task_auto_wake: self.turn_ctx.background_task_auto_wake,
-                    intervening: false,
-                    hard_stop: request.hard_stop,
-                },
-            )
-        } else {
-            CheckDecision::Allow
-        };
+        let decision =
+            if matches!(request.candidate, TurnOutcome::Error { .. }) && cut.actions.is_empty() {
+                CheckDecision::Allow
+            } else if successful || request.hard_stop.is_some() {
+                evaluate(
+                    &request.turn,
+                    &cut,
+                    &cause,
+                    &TurnLimits {
+                        background_task_auto_wake: self.turn_ctx.background_task_auto_wake,
+                        intervening: false,
+                        hard_stop: request.hard_stop,
+                    },
+                )
+            } else {
+                CheckDecision::Allow
+            };
         let reason = match decision {
             CheckDecision::Continue | CheckDecision::Remind(_) => {
                 let reminder = if let CheckDecision::Remind(r) = decision {
@@ -2136,6 +2141,9 @@ impl SessionActor {
                 } else {
                     None
                 };
+                if reminder.is_some() && request.batch.is_none() {
+                    input.veto = Some(request.sample);
+                }
                 return BackgroundAnswer::ContinueWithEvidence(Box::new(Evidence {
                     cut,
                     reminder,
@@ -2147,32 +2155,30 @@ impl SessionActor {
         };
         let mut report = cut.report;
         report.reason = reason;
-        let candidate = match reason {
-            Some(reason)
-                if successful
-                    || matches!(
-                        request.candidate,
-                        TurnOutcome::MaxTurnsReached { .. } | TurnOutcome::StationarityEnded
-                    ) =>
-            {
-                TurnOutcome::Error {
-                    message: format!(
-                        "后台任务验证未完成，{}",
-                        match reason {
-                            protocol::BackgroundReportReason::ReminderLimit =>
-                                "已用完本回合 3 次提醒。",
-                            protocol::BackgroundReportReason::MissingReport =>
-                                "缺少重新评估后的报告。",
-                            protocol::BackgroundReportReason::MaxTurns => "已达到本回合步数上限。",
-                            protocol::BackgroundReportReason::Stationarity =>
-                                "重复调用已达到上限。",
-                            protocol::BackgroundReportReason::ContextLimit => "上下文空间不足。",
-                            protocol::BackgroundReportReason::DeliveryError => "任务结果投递失败。",
-                        }
-                    ),
-                }
+        let candidate = if let Some(reason) = reason {
+            let detail = match reason {
+                protocol::BackgroundReportReason::ReminderLimit => "已用完本回合 3 次提醒。",
+                protocol::BackgroundReportReason::MissingReport => "缺少重新评估后的报告。",
+                protocol::BackgroundReportReason::MaxTurns => "已达到本回合步数上限。",
+                protocol::BackgroundReportReason::Stationarity => "重复调用已达到上限。",
+                protocol::BackgroundReportReason::ContextLimit => "上下文空间不足。",
+                protocol::BackgroundReportReason::DeliveryError => "任务结果投递失败。",
+            };
+            let diagnostic = format!("后台任务验证未完成，{detail}");
+            match request.candidate {
+                TurnOutcome::Error { message } => TurnOutcome::Error {
+                    message: format!("{message}\n{diagnostic}"),
+                },
+                TurnOutcome::Completed { .. }
+                | TurnOutcome::Empty
+                | TurnOutcome::MaxTurnsReached { .. }
+                | TurnOutcome::StationarityEnded => TurnOutcome::Error {
+                    message: diagnostic,
+                },
+                other => other,
             }
-            _ => request.candidate,
+        } else {
+            request.candidate
         };
         let frozen = Arc::new(FrozenTurn {
             key,
@@ -2181,7 +2187,11 @@ impl SessionActor {
                 .then(|| report.for_owner(&input.inbox.owner))
                 .flatten()
                 .map(Arc::new),
-            vetoed_through: request.turn.vetoed,
+            vetoed_through: if reason.is_some() {
+                Some(request.sample)
+            } else {
+                request.turn.vetoed
+            },
             original_stop: request.hard_stop,
         });
         BackgroundAnswer::Ready(EndTicket {
@@ -2249,6 +2259,14 @@ impl SessionActor {
         }
         if !self.background_active(&input.key, &input.session) {
             return InputClaim::Interrupted;
+        }
+        if let Some(sample) = input.veto {
+            if let Some(run) = self.running.as_mut() {
+                run.vetoed_through = run.vetoed_through.max(Some(sample));
+            }
+            if let Some(d) = &self.turn_ctx.inbox_drainer {
+                d.invalidate_background_report(&input.key.prompt_id, sample);
+            }
         }
         if input.local.state != InputState::Ready {
             return InputClaim::AgentOnly;
@@ -4990,14 +5008,22 @@ impl SessionActor {
                 return frozen;
             };
             let (revision, cut, observation) = task_cut(ctx);
+            let mut candidate = candidate.clone();
             let report = if ctx.background_task_auto_wake {
                 None
             } else {
-                cut.report.for_owner(&expected.owner).map(Arc::new)
+                let mut report = cut.report;
+                if ctx.events.budget_failed() && !report.unresolved.is_empty() {
+                    if let TurnOutcome::Error { message } = &mut candidate {
+                        message.push_str("\n后台任务验证未完成，上下文空间不足。");
+                        report.reason = Some(protocol::BackgroundReportReason::ContextLimit);
+                    }
+                }
+                report.for_owner(&expected.owner).map(Arc::new)
             };
             let frozen = Arc::new(FrozenTurn {
                 key: key.clone(),
-                candidate: candidate.clone(),
+                candidate,
                 report,
                 vetoed_through: run.vetoed_through,
                 original_stop: None,
@@ -5527,7 +5553,11 @@ impl SessionActor {
             &outcome,
             finalized.frozen.report.clone(),
         );
-        if matches!(outcome, TurnOutcome::MaxTurnsReached { .. }) {
+        if matches!(outcome, TurnOutcome::MaxTurnsReached { .. })
+            || matches!(outcome, TurnOutcome::Error { .. })
+                && finalized.frozen.original_stop
+                    == Some(protocol::BackgroundReportReason::MaxTurns)
+        {
             self.max_turns_exhausted = true;
         }
         if let Some(reply) = run.prompt_reply.take() {
@@ -11986,6 +12016,34 @@ pub(super) async fn flush_turn_notices(ctx: &super::TurnCtx) {
             report.undelivered.len()
         ),
     });
+}
+
+pub(super) async fn flush_required_notices(
+    ctx: &TurnCtx,
+    ids: Vec<String>,
+) -> Result<(), TurnOutcome> {
+    let budget = ctx.events.budget().map_or(usize::MAX, |b| {
+        let s = b.snapshot();
+        s.max_bytes.saturating_sub(s.bytes)
+    });
+    let report = flush_input_notices(
+        &ctx.tasks_coordinator,
+        &ctx.chat,
+        &ctx.bridge.tasks,
+        ids,
+        budget,
+        false,
+    )
+    .await;
+    match report.stop {
+        NoticeFlush::WriteFailed { error, .. } => Err(TurnOutcome::Error {
+            message: format!("failed to append background task notice: {error}"),
+        }),
+        _ if !report.undelivered.is_empty() => Err(TurnOutcome::Error {
+            message: "background task notice budget exhausted".into(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 pub(super) async fn flush_input_notices(

@@ -362,6 +362,7 @@ pub(super) struct InputProbe {
 
 #[derive(Clone)]
 pub struct InputTicket {
+    pub(super) veto: Option<u64>,
     pub(super) key: TurnKey,
     pub(super) session: String,
     pub(super) local: InputProbe,

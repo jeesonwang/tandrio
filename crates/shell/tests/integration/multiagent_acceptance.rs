@@ -4591,7 +4591,7 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
                 calls_response(vec![tool_call(
                     "d-bg",
                     "bash",
-                    json!({"command": bg_cmd, "block_until_ms": 0}),
+                    json!({"command": bg_cmd, "block_until_ms": 0, "detach": true}),
                 )]),
                 completed("d-bg-started"),
             ],
@@ -4928,7 +4928,7 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
                     calls_response(vec![tool_call(
                         "w-start-bg",
                         "bash",
-                        json!({"command": bg_cmd, "block_until_ms": 0}),
+                        json!({"command": bg_cmd, "block_until_ms": 0, "detach": true}),
                     )]),
                     completed("worker-bg-launched"),
                     gated_text(working.clone(), Arc::new(Notify::new()), "discarded turn"),
@@ -5219,7 +5219,7 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
                     calls_response(vec![tool_call(
                         "iw-bg",
                         "bash",
-                        json!({"command": bg_keep_cmd, "block_until_ms": 0}),
+                        json!({"command": bg_keep_cmd, "block_until_ms": 0, "detach": true}),
                     )]),
                     calls_response(vec![tool_call("iw-fg", "bash", json!({"command": fg_cmd}))]),
                     calls_response(vec![tool_call(
@@ -5234,7 +5234,7 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
                     calls_response(vec![tool_call(
                         "sk-bg",
                         "bash",
-                        json!({"command": sib_cmd, "block_until_ms": 0}),
+                        json!({"command": sib_cmd, "block_until_ms": 0, "detach": true}),
                     )]),
                     completed("sib-bg-ready"),
                 ],
@@ -11488,5 +11488,168 @@ async fn bg_contract_parent_receipt_sampling() {
         original.result_receipt().unwrap()
     );
     assert!(meta.observations.unwrap_or_default().submissions.is_empty());
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_invalidated_report_child_interrupt() {
+    let started = Arc::new(Notify::new());
+    let f = HostFixture::new(
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                calls_response(vec![tool_call(
+                    "start",
+                    "bash",
+                    json!({"command":"sleep 60","block_until_ms":0}),
+                )]),
+                ScriptedResponse::Events(vec![
+                    SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "已修复".into(),
+                    },
+                    SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("已修复", vec![]),
+                    },
+                ]),
+                gated_text(started.clone(), Arc::new(Notify::new()), "discard"),
+            ]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    let ctrl = f.control();
+    let cancel = CancellationToken::new();
+    f.root_handle.begin_idle_checkpoint_for_test(1);
+    ctrl.spawn_agent(
+        "worker",
+        "verify".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "s-w",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("child published before correction");
+    ctrl.interrupt_agent("/root/worker", None, "stop", &cancel)
+        .await
+        .unwrap();
+    let row = ctrl
+        .list_agents(Some("/root/worker"))
+        .await
+        .unwrap()
+        .agents
+        .remove(0);
+    let last_message = row.last_message.unwrap_or_default();
+    assert!(!last_message.contains("已修复"));
+    wait_until_async("interrupted result", || async {
+        f.read_agent_messages_on_root()
+            .await
+            .iter()
+            .any(|m| m.turn_id == row.last_turn_id)
+    })
+    .await;
+    let msgs = f.read_agent_messages_on_root().await;
+    let matching: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.turn_id == row.last_turn_id)
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert!(!matching[0].body.contains("已修复"));
+    assert_eq!(
+        matching[0].status,
+        Some(protocol::AgentTurnStatus::Interrupted)
+    );
+    assert_eq!(
+        matching[0]
+            .background_tasks
+            .as_ref()
+            .unwrap()
+            .unresolved
+            .len(),
+        1
+    );
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_invalidated_report_child_exhausted() {
+    let mut scripts = vec![calls_response(vec![tool_call(
+        "verification",
+        "bash",
+        json!({"command":"sleep 60","block_until_ms":0}),
+    )])];
+    scripts.extend((0..4).map(|_| completed("已修复")));
+    let f = HostFixture::new(
+        vec![],
+        vec![("default", vec![scripts])],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    let ctrl = f.control();
+    let cancel = CancellationToken::new();
+    f.root_handle.begin_idle_checkpoint_for_test(1);
+    ctrl.spawn_agent(
+        "worker",
+        "verify".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "s-w",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let snapshot = wait_for_status(ctrl.as_ref(), "/root/worker", AgentStatus::Errored).await;
+    let id = snapshot.last_turn_id.unwrap();
+    wait_until_async("errored result", || async {
+        f.read_agent_messages_on_root()
+            .await
+            .iter()
+            .any(|m| m.turn_id.as_ref() == Some(&id))
+    })
+    .await;
+    let mail = f.read_agent_messages_on_root().await;
+    let results: Vec<_> = mail
+        .iter()
+        .filter(|m| m.turn_id.as_ref() == Some(&id))
+        .collect();
+    assert_eq!(results.len(), 1);
+    let result = results[0];
+    assert_eq!(result.status, Some(protocol::AgentTurnStatus::Errored));
+    assert!(result.body.contains("后台任务验证未完成") && !result.body.contains("已修复"));
+    let report = result.background_tasks.as_ref().unwrap();
+    assert_eq!(
+        report.reason,
+        Some(protocol::BackgroundReportReason::ReminderLimit)
+    );
+    assert_eq!(report.unresolved.len(), 1);
+    assert_eq!(report.owner_agent_path, "/root/worker");
+    let wait = ctrl.wait_agent(1000, &cancel).await.unwrap();
+    assert!(
+        wait.message.contains(&format!("turn {id} (errored)")),
+        "{}",
+        wait.message
+    );
+    let row = ctrl
+        .list_agents(Some("/root/worker"))
+        .await
+        .unwrap()
+        .agents
+        .remove(0);
+    assert_eq!(row.last_turn_id.as_ref(), Some(&id));
+    assert!(!row.last_message.unwrap_or_default().contains("已修复"));
     f.root_handle.shutdown().await.unwrap();
 }
