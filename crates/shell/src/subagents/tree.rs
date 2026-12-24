@@ -1207,6 +1207,7 @@ pub struct TreeState {
     pub runtimes_by_session: HashMap<String, ResidentRuntime>,
     pub(crate) pending_initial_turns: HashMap<String, PendingInitialTurn>,
     admitted_turns: HashMap<(String, String), AdmittedTurn>,
+    finalized: HashMap<(String, String), Arc<crate::FinalizedTurn>>,
     terminal_mail: HashMap<(String, String), Arc<TerminalMailSlot>>,
     ops_table: HashMap<IdempotencyKey, OpEntry>,
 }
@@ -1244,6 +1245,7 @@ impl TreeState {
             runtimes_by_session,
             pending_initial_turns: HashMap::new(),
             admitted_turns: HashMap::new(),
+            finalized: Default::default(),
             terminal_mail: HashMap::new(),
             ops_table: HashMap::new(),
         }
@@ -1304,6 +1306,26 @@ impl TreeState {
                 node.last_turn_full_message = Some(text);
                 node.last_turn_full_truncated = truncated;
             }
+        }
+    }
+
+    /// After a veto the active stream and earlier committed text can no
+    /// longer supply a fallback for a failed or interrupted root turn.
+    pub(super) fn settle_root_report(&mut self, id: &str, outcome: &TurnOutcome) {
+        if !self.is_active_root_turn(id) {
+            return;
+        }
+        self.root_sample_text = None;
+        if let Some(node) = self.nodes_by_session.get_mut(&self.root_session_id) {
+            let (message, truncated) = match outcome {
+                TurnOutcome::Completed { final_text } => {
+                    let (text, truncated) = tools::cap_list_agent_message_tail(final_text);
+                    (Some(text), truncated)
+                }
+                _ => (None, false),
+            };
+            node.last_turn_full_message = message;
+            node.last_turn_full_truncated = truncated;
         }
     }
 
@@ -1786,6 +1808,75 @@ impl TreeState {
         Ok(())
     }
 
+    /// The first worker may finish before the spawn transaction installs
+    /// ResidentRuntime. Its reserved identity is authoritative until then.
+    pub(super) fn can_finish_turn(&self, sid: &str, generation: u64, turn: &str) -> bool {
+        if let Some(initial) = self.pending_initial_turns.get(sid) {
+            return initial.runtime_gen == generation
+                && initial.turn_id == turn
+                && initial.early_terminal.is_none();
+        }
+        self.runtimes_by_session
+            .get(sid)
+            .is_some_and(|rt| rt.runtime_gen == generation)
+            && self
+                .admitted_turns
+                .get(&(sid.into(), turn.into()))
+                .is_some_and(|t| t.runtime_gen == generation && !t.claim_next_handled)
+    }
+
+    pub(super) fn turn_pending(&self, sid: &str, generation: u64, turn: &str) -> bool {
+        self.admitted_turns
+            .get(&(sid.into(), turn.into()))
+            .is_some_and(|t| t.runtime_gen == generation && !t.result_delivered)
+            || self
+                .pending_initial_turns
+                .get(sid)
+                .is_some_and(|t| t.runtime_gen == generation && t.turn_id == turn)
+    }
+
+    pub(super) fn finalized_turn(
+        &self,
+        sid: &str,
+        generation: u64,
+        turn: &str,
+    ) -> Option<Arc<crate::FinalizedTurn>> {
+        let key = (sid.into(), turn.into());
+        if self
+            .admitted_turns
+            .get(&key)
+            .is_some_and(|t| t.runtime_gen == generation)
+            || self.turn_pending(sid, generation, turn)
+        {
+            return self.finalized.get(&key).cloned();
+        }
+        None
+    }
+
+    pub(super) fn stage_finalized(
+        &mut self,
+        sid: &str,
+        generation: u64,
+        result: Arc<crate::FinalizedTurn>,
+    ) -> Arc<crate::FinalizedTurn> {
+        let turn = &result.frozen.key.prompt_id;
+        if !self.turn_pending(sid, generation, turn) {
+            return result;
+        }
+        let key = (sid.into(), turn.clone());
+        if result.frozen.vetoed_through.is_some()
+            || result.role_output.is_some() && matches!(result.outcome, TurnOutcome::Error { .. })
+        {
+            if let Some(entry) = self.admitted_turns.get_mut(&key) {
+                entry.committed_assistant_message = None;
+            }
+            if let Some(entry) = self.pending_initial_turns.get_mut(sid) {
+                entry.committed_assistant_message = None;
+            }
+        }
+        self.finalized.entry(key).or_insert(result).clone()
+    }
+
     pub(super) fn terminal_mail_slot(
         &mut self,
         sid: &str,
@@ -1948,6 +2039,12 @@ impl TreeState {
         turn_id: &str,
         message: (String, bool),
     ) {
+        if self
+            .finalized
+            .contains_key(&(session_id.into(), turn_id.into()))
+        {
+            return;
+        }
         if session_id == self.root_session_id {
             self.commit_root_sample(turn_id, Some(message));
         } else if let Some(turn) = self
@@ -1989,6 +2086,9 @@ impl TreeState {
             return TerminalDisposition::Duplicate;
         }
         admitted.result_delivered = true;
+        if admitted.claim_next_handled {
+            self.finalized.remove(&key);
+        }
         self.terminal_mail.remove(&key);
         let initiator_session_id = admitted.initiator_session_id.clone();
         let agent_status = agent_status_from_turn_status(status);
@@ -2124,6 +2224,9 @@ impl TreeState {
                 return None;
             }
             admitted.claim_next_handled = true;
+            if admitted.result_delivered {
+                self.finalized.remove(&turn_key);
+            }
             admitted.terminal_status.get_or_insert(settled_status);
             if admitted.admission == TurnAdmission::DroppedFollowup {
                 self.execution_pool
@@ -2326,6 +2429,7 @@ impl TreeState {
             admitted.claim_next_handled = true;
             admitted.terminal_status = Some(AgentStatus::Interrupted);
             admitted.result_delivered = true;
+            self.finalized.remove(&turn_key);
         }
         if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
             rt.active_turn_id = Some(next_turn_id.clone());

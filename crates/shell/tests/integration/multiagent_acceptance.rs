@@ -7014,7 +7014,7 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
                 SessionEvent::BackgroundWakeStarted { turn_id, .. } => {
                     wake_turn_id = Some(turn_id);
                 }
-                SessionEvent::TurnEnded { prompt_id, outcome }
+                SessionEvent::TurnEnded { prompt_id, outcome, .. }
                     if wake_turn_id.as_deref() == Some(prompt_id.as_str()) =>
                 {
                     assert!(

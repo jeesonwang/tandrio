@@ -2380,7 +2380,10 @@ impl SessionCell {
                     if packet.root_rejected {
                         return false;
                     }
-                    if let SessionEvent::TurnEnded { prompt_id, outcome } = &packet.event {
+                    if let SessionEvent::TurnEnded {
+                        prompt_id, outcome, ..
+                    } = &packet.event
+                    {
                         if let Some(waiter) = take_waiter(&inner, prompt_id) {
                             let (ack_tx, ack_rx) = oneshot::channel();
                             let done = TurnDone::Finished(TurnTickets {
@@ -3095,7 +3098,7 @@ impl SessionCell {
                             if result.is_ok() && !packet.root_rejected {
                                 match &packet.event {
                                     SessionEvent::Stopped { prompt_id: id, cause: stopped } if id == prompt_id => cause = Some(stopped.clone()),
-                                    SessionEvent::TurnEnded { prompt_id: id, outcome: turn } if id == prompt_id => ended = Some(turn.clone()),
+                                    SessionEvent::TurnEnded { prompt_id: id, outcome: turn, ..} if id == prompt_id => ended = Some(turn.clone()),
                                     _ => {}
                                 }
                             }
@@ -4704,7 +4707,10 @@ mod packet_layout_check {
 }
 impl DequeuedEvent {
     fn completed_background_wake(&self, inner: &SessionInner) -> Option<(&str, &TurnOutcome)> {
-        let SessionEvent::TurnEnded { prompt_id, outcome } = &self.event else {
+        let SessionEvent::TurnEnded {
+            prompt_id, outcome, ..
+        } = &self.event
+        else {
             return None;
         };
         if self.root_rejected {

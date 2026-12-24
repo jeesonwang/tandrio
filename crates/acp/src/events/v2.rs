@@ -1460,6 +1460,7 @@ mod tests {
             .is_err());
         let end = events
             .translate(&SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "running".into(),
                 outcome: TurnOutcome::Cancelled,
             })
@@ -1535,6 +1536,7 @@ mod tests {
         let mut events = V2Events::default();
         let ended = events
             .translate(&SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "u1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "done".into(),
@@ -1648,6 +1650,7 @@ mod tests {
         }));
         let _ = events
             .translate(&SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "u1".into(),
                 outcome: TurnOutcome::Empty,
             })

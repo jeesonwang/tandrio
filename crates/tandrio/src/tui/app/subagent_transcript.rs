@@ -72,9 +72,11 @@ impl ChildMirror {
             SessionEvent::TurnEnded {
                 prompt_id,
                 outcome: shell::TurnOutcome::Error { message },
+                report,
             } => {
                 self.failed_turns.insert(prompt_id.clone());
                 SessionEvent::TurnEnded {
+                    report: report.clone(),
                     prompt_id: prompt_id.clone(),
                     outcome: shell::TurnOutcome::Error {
                         message: child_failure_reason(message),
@@ -147,6 +149,7 @@ impl ChildMirror {
             SessionEvent::TurnEnded {
                 prompt_id,
                 outcome: shell::TurnOutcome::Completed { .. } | shell::TurnOutcome::Empty,
+                ..
             } if prompt_id == turn_id
         ) {
             return None;
@@ -3348,7 +3351,10 @@ fn check_turn_slice_persisted_with_end(
     same_prompt_count: usize,
     reserved_later_turn: bool,
 ) -> (TurnPersistMatch, Option<usize>) {
-    let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = turn_slice.last() else {
+    let Some(SessionEvent::TurnEnded {
+        prompt_id, outcome, ..
+    }) = turn_slice.last()
+    else {
         return (TurnPersistMatch::Unpersisted, None);
     };
 
@@ -3568,6 +3574,7 @@ mod tests {
         let elapsed = Duration::from_secs(64);
         let _ = mirror.push(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "p".into(),
                 outcome: shell::TurnOutcome::Empty,
             },

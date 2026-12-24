@@ -3468,6 +3468,7 @@ async fn background_root_terminal_prepays_its_old_long_turn_source() {
     drop(finish);
     let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
     old.send(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: old_turn.clone(),
         outcome: TurnOutcome::Completed {
             final_text: String::new(),
@@ -3726,6 +3727,7 @@ async fn root_actual_source_filters_late_and_mismatched_envelopes() {
             text: "LATE_TOOL_OUTPUT".into(),
         },
         SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "old".into(),
             outcome: TurnOutcome::Cancelled,
         },
@@ -4019,6 +4021,7 @@ async fn root_actual_cursor_commits_only_after_complete_outbound_admission() {
     }
     scoped
         .send(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "boundary".into(),
             outcome: TurnOutcome::Cancelled,
         })
@@ -4395,6 +4398,7 @@ async fn root_actual_operation_epoch_advance_keeps_original_completion_source() 
     drop(display);
     original
         .send(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "rewrite".into(),
             outcome: TurnOutcome::Cancelled,
         })
@@ -4450,6 +4454,7 @@ async fn root_actual_operation_epoch_advance_keeps_original_completion_source() 
     receiver.finish_write_token(new_start.token.unwrap());
     original
         .send(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "rewrite".into(),
             outcome: TurnOutcome::Cancelled,
         })
@@ -4832,6 +4837,7 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
         assert!(
             matches!(
                 sender.send(SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: turn.clone(),
                     outcome: TurnOutcome::Cancelled
                 }),

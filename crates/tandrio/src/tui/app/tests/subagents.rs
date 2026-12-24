@@ -477,6 +477,7 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
     );
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "parent".into(),
         outcome: TurnOutcome::Completed {
             final_text: "parent done".into(),
@@ -586,6 +587,7 @@ fn subagent_view_parent_permission_still_clears_on_turn_end() {
         },
     );
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "parent".into(),
         outcome: TurnOutcome::Completed {
             final_text: "done".into(),
@@ -1504,6 +1506,7 @@ fn spawn_approval_and_denial_have_exactly_one_outcome() {
             },
         ));
         v.apply_event(&SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "p".into(),
             outcome: if allowed {
                 TurnOutcome::Empty
@@ -4896,6 +4899,7 @@ fn reloaded_subagent_view_keeps_disk_history_and_decouples_frozen_view() {
         text: "RELOADED-DONE-REPLY".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "turn-done".into(),
         outcome: TurnOutcome::Completed {
             final_text: "RELOADED-DONE-REPLY".into(),
@@ -5012,6 +5016,7 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
         text: "WAKE-DONE-REPLY".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "wake-1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "WAKE-DONE-REPLY".into(),
@@ -5222,6 +5227,7 @@ fn inflight_subagent_tool_call_without_tool_result_stays_running_and_completed_s
         "DONE-OUTPUT",
     )));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "DONE-SUMMARY".into(),
@@ -5322,6 +5328,7 @@ fn multi_turn_prefix_replays_unpersisted_agent_wake_after_persisted_first_turn()
         text: "TURN-1-REPLY".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "t1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "TURN-1-REPLY".into(),
@@ -5336,6 +5343,7 @@ fn multi_turn_prefix_replays_unpersisted_agent_wake_after_persisted_first_turn()
         text: "TURN-2-LIVE".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "t2".into(),
         outcome: TurnOutcome::Completed {
             final_text: "TURN-2-LIVE".into(),
@@ -5720,6 +5728,7 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "Done.".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p-old".into(),
         outcome: TurnOutcome::Completed {
             final_text: "Done.".into(),
@@ -5736,6 +5745,7 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "SECOND-CONTINUE-REPLY".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p-dup-prompt".into(),
         outcome: TurnOutcome::Completed {
             final_text: "SECOND-CONTINUE-REPLY".into(),
@@ -5752,6 +5762,7 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "Done.".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p-dup-final".into(),
         outcome: TurnOutcome::Completed {
             final_text: "Done.".into(),
@@ -5779,6 +5790,7 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "STEP2-UNPERSISTED-TEXT".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p-cancel".into(),
         outcome: TurnOutcome::Cancelled,
     }));
@@ -5940,6 +5952,7 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "Done.".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "Done.".into(),
@@ -5960,6 +5973,7 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         "c-canc-1", "bash", true, "CANC-OUT",
     )));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p2".into(),
         outcome: TurnOutcome::Cancelled,
     }));
@@ -5977,6 +5991,7 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "FINAL-MULTISTEP-ONCE".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p3".into(),
         outcome: TurnOutcome::Completed {
             final_text: "FINAL-MULTISTEP-ONCE".into(),
@@ -5992,12 +6007,14 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "Done.".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p4-dup".into(),
         outcome: TurnOutcome::Completed {
             final_text: "Done.".into(),
         },
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p5-empty-wake".into(),
         outcome: TurnOutcome::Empty,
     }));
@@ -6120,6 +6137,7 @@ const CHILD_FAILURE: &str =
 
 fn child_failure_event(prompt_id: &str) -> SessionEvent {
     child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: prompt_id.into(),
         outcome: TurnOutcome::Error {
             message: CHILD_FAILURE.into(),
@@ -6433,6 +6451,7 @@ fn check_replayed_failure_order(with_tool: bool) {
         text: "recovered".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "next".into(),
         outcome: TurnOutcome::Completed {
             final_text: "recovered".into(),
@@ -6596,6 +6615,7 @@ fn subagent_detail_keeps_snapshot_failure_through_upgrade_retry_and_reopen() {
         text: "recovered".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "turn-2".into(),
         outcome: TurnOutcome::Completed {
             final_text: "recovered".into(),
@@ -6656,6 +6676,7 @@ fn subagent_detail_shows_validation_failure_once_without_repeating_raw_output() 
         );
         let update = SessionEvent::SubagentUpdated { snapshot: failed };
         let completed = child_stream_event(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "invalid-json".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "not-json".into(),
@@ -6850,6 +6871,7 @@ fn subagent_window_matches_turn_accepts_multi_phase_split_assistant_items() {
             text: "Ready.".into(),
         },
         SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "p-phase".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "Checking.Ready.".into(),
@@ -7359,6 +7381,7 @@ fn replay_keeps_same_text_prompt_steered_across_turn_end_and_unpersisted_new_tur
             text: "reply 1 pending tail".into(),
         },
         SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "p-1".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "reply 1 pending tail".into(),
@@ -7410,6 +7433,7 @@ fn replay_keeps_same_text_prompt_steered_across_turn_end_and_unpersisted_new_tur
             text: "reply 1".into(),
         },
         SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "p-1".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "reply 1".into(),
@@ -8729,6 +8753,7 @@ fn changes_panel_in_subagent_shows_parent_name_or_id_and_turn_scope() {
     assert!(!buffer_has(&v, "Loading turn changes"));
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "turn-1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "done".into(),

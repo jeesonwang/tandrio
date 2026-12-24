@@ -2444,6 +2444,7 @@ fn active_turn_shows_status_above_input_and_idle_hides_it() {
     );
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: String::new(),
@@ -3470,6 +3471,7 @@ fn streaming_cursor_paints_while_responding() {
     assert_ne!(bg, rgb(BG_RESET.unwrap_or(BACKGROUND)));
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "1".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: "Hi".into(),

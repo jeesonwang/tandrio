@@ -1180,6 +1180,27 @@ impl fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// Subscribe before submitting the prompt. The actor settles this before
+    /// the prompt reply, including a None receipt for an empty report.
+    pub fn subscribe_turn_report(
+        &self,
+        prompt_id: &str,
+    ) -> oneshot::Receiver<Option<Arc<protocol::BackgroundTaskReport>>> {
+        let (tx, rx) = oneshot::channel();
+        if let Some(events) = &self.events {
+            events.subscribe_report(prompt_id, tx);
+        }
+        rx
+    }
+
+    /// Call only after the prompt has settled. This timeout never limits sampling.
+    pub async fn receive_turn_report(
+        &self,
+        rx: oneshot::Receiver<Option<Arc<protocol::BackgroundTaskReport>>>,
+    ) -> Result<Option<Arc<protocol::BackgroundTaskReport>>, String> {
+        self.receipt(rx, "turn report", false).await
+    }
+
     pub fn from_parts(
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
         event_rx: SessionEventReceiver,

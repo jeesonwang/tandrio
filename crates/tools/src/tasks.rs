@@ -562,6 +562,7 @@ impl Drop for TaskReservation {
 }
 
 struct RegistryInner {
+    revision: u64,
     tasks: HashMap<String, BackgroundTask>,
     active_count: usize,
     undelivered_count: usize,
@@ -591,6 +592,7 @@ impl TaskRegistry {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RegistryInner {
+                revision: 0,
                 tasks: HashMap::new(),
                 active_count: 0,
                 undelivered_count: 0,
@@ -616,7 +618,9 @@ impl TaskRegistry {
     }
 
     pub fn set_owner_session_id(&self, session_id: impl Into<String>) {
-        self.inner.lock().expect("task registry").owner_session_id = Some(session_id.into());
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
+        inner.owner_session_id = Some(session_id.into());
     }
 
     pub fn owner_session_id(&self) -> Option<String> {
@@ -634,6 +638,7 @@ impl TaskRegistry {
 
     pub fn set_log_store(&self, store: Arc<TaskLogStore>) {
         let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         // A sidecar copy alone cannot establish observation after restart.
         for snap in store.record_snapshots() {
             if let Some(proof) = inner.observations.get(&snap.id) {
@@ -822,6 +827,7 @@ impl TaskRegistry {
 
         {
             let mut inner = self.inner.lock().expect("task registry");
+            inner.revision = inner.revision.wrapping_add(1);
             let snap = self.record_snapshot_locked(&id, &task);
             let local_group = (task.pgid > 1).then_some(task.pgid);
             if task.needs_model_delivery.load(Ordering::Acquire) {
@@ -866,6 +872,7 @@ impl TaskRegistry {
 
         {
             let mut inner = self.inner.lock().expect("task registry");
+            inner.revision = inner.revision.wrapping_add(1);
             if is_running {
                 inner.active_count += 1;
             } else if task.completed_seq.load(Ordering::Acquire) == 0 {
@@ -915,7 +922,8 @@ impl TaskRegistry {
         id: &str,
         candidate_natural_exit: TerminationReason,
     ) -> bool {
-        let inner = self.inner.lock().expect("task registry");
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         let Some(task) = inner.tasks.get(id) else {
             return false;
         };
@@ -958,6 +966,7 @@ impl TaskRegistry {
     ) -> Option<TaskRecordSnapshot> {
         let (snapshot, notify) = {
             let mut inner = self.inner.lock().expect("task registry");
+            inner.revision = inner.revision.wrapping_add(1);
             let (snap, terminal_tx, notify) = {
                 let task = inner.tasks.get(id)?;
                 let mut phase = task.phase.lock().expect("task phase");
@@ -1040,7 +1049,8 @@ impl TaskRegistry {
     }
 
     pub fn mark_cleanup_unconfirmed(&self, id: &str) {
-        let inner = self.inner.lock().expect("task registry");
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         if let Some(task) = inner.tasks.get(id) {
             task.cleanup_unconfirmed.store(true, Ordering::Release);
         }
@@ -1065,6 +1075,7 @@ impl TaskRegistry {
 
     pub fn mark_delivered(&self, id: &str) {
         let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         if let Some(task) = inner.tasks.get(id) {
             task.needs_model_delivery.store(false, Ordering::Release);
         }
@@ -1162,6 +1173,7 @@ impl TaskRegistry {
 
         {
             let mut inner = self.inner.lock().expect("task registry");
+            inner.revision = inner.revision.wrapping_add(1);
             let snap = self.record_snapshot_locked(&id, &task);
             let local_group = (task.pgid > 1).then_some(task.pgid);
             if task.needs_model_delivery.load(Ordering::Acquire) {
@@ -1403,7 +1415,8 @@ impl TaskRegistry {
     }
 
     pub fn set_origin_branch_active(&self, id: &str, active: bool) {
-        let inner = self.inner.lock().expect("task registry");
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         if let Some(task) = inner.tasks.get(id) {
             task.origin_branch_active.store(active, Ordering::Release);
         }
@@ -1435,6 +1448,12 @@ impl TaskRegistry {
     }
 
     pub fn record_snapshots(&self) -> Vec<TaskRecordSnapshot> {
+        self.versioned_records().2
+    }
+
+    /// Take a single lifecycle cut including recovered records. Output growth
+    /// alone never invalidates a pending turn decision.
+    pub fn versioned_records(&self) -> (u64, Option<String>, Vec<TaskRecordSnapshot>) {
         let inner = self.inner.lock().expect("task registry");
         let mut records: HashMap<String, TaskRecordSnapshot> = inner
             .log_store
@@ -1458,11 +1477,19 @@ impl TaskRegistry {
         }
         let mut records: Vec<_> = records.into_values().collect();
         records.sort_by(|a, b| a.id.cmp(&b.id));
-        records
+        (inner.revision, inner.owner_session_id.clone(), records)
+    }
+
+    /// Serialize a synchronous, non-reentrant close with registration and exit.
+    /// The closure must not access this registry, the agent tree or perform I/O.
+    pub fn if_revision<R>(&self, revision: u64, close: impl FnOnce() -> R) -> Option<R> {
+        let inner = self.inner.lock().expect("task registry");
+        (inner.revision == revision).then(close)
     }
 
     pub fn close_admissions(&self) {
         let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         inner.shutting_down = true;
     }
 
@@ -1472,6 +1499,7 @@ impl TaskRegistry {
 
     pub fn reclaim_delivery(&self, id: &str, delivered: bool) {
         let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         if inner.unobserved.insert(id.to_owned()) {
             inner.undelivered_count += 1;
         }
@@ -1499,6 +1527,7 @@ impl TaskRegistry {
 
     fn settle_slot(&self, id: &str, proof: Option<ObservationProof>) {
         let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         if inner.unobserved.remove(id) {
             inner.undelivered_count -= 1;
         }
@@ -1680,7 +1709,8 @@ impl TaskRegistry {
     }
 
     pub(crate) fn mark_external_unconfirmed(&self, id: &str) {
-        let inner = self.inner.lock().expect("task registry");
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         if let Some(task) = inner.tasks.get(id) {
             *task.status.lock().expect("task status") = TaskStatus::Unconfirmed;
             task.cleanup_unconfirmed.store(true, Ordering::Release);
@@ -1689,7 +1719,8 @@ impl TaskRegistry {
     }
 
     pub(crate) fn mark_external_cleanup_unconfirmed(&self, id: &str, status: TaskStatus) {
-        let inner = self.inner.lock().expect("task registry");
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
         if let Some(task) = inner.tasks.get(id) {
             *task.status.lock().expect("task status") = status;
             task.cleanup_unconfirmed.store(true, Ordering::Release);
@@ -1884,6 +1915,7 @@ impl TaskRegistry {
     pub async fn shutdown_all_bounded(&self, budget: Duration) -> ShutdownCleanupReport {
         let (mut pending, standalone_external) = {
             let mut inner = self.inner.lock().expect("task registry");
+            inner.revision = inner.revision.wrapping_add(1);
             inner.shutting_down = true;
             let mut pending = Vec::new();
             let mut external = Vec::new();
@@ -2138,6 +2170,9 @@ fn prune_completed_locked(inner: &mut RegistryInner) {
         eligible.sort_unstable_by_key(|(_, seq)| *seq);
     }
     let remove_count = eligible.len().saturating_sub(MAX_COMPLETED_TASKS);
+    if remove_count > 0 {
+        inner.revision = inner.revision.wrapping_add(1);
+    }
     for (id, _) in eligible.into_iter().take(remove_count) {
         inner.tasks.remove(&id);
     }

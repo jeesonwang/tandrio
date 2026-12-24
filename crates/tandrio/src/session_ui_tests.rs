@@ -2451,6 +2451,7 @@ fn queued_turn_clock_starts_on_prompt_started_not_turn_ended() {
     });
     rt.apply_prompt_lifecycle(
         &SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "prior".into(),
             outcome: TurnOutcome::Cancelled,
         },
@@ -3007,6 +3008,7 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 SessionCommand::Cancel { respond_to, .. } if !delayed_restore => {
                     delayed_restore = true;
                     let _ = event_tx.send(SessionEvent::TurnEnded {
+                        report: None,
                         prompt_id: "C".into(),
                         outcome: TurnOutcome::Cancelled,
                     });
@@ -3798,6 +3800,7 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
         preview: "ignored".into(),
     });
     queue.apply(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "B".into(),
         outcome: TurnOutcome::Cancelled,
     });
@@ -8651,6 +8654,7 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
 
     inject
         .send(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "late".into(),
             outcome: TurnOutcome::Completed {
                 final_text: String::new(),
@@ -23188,6 +23192,7 @@ mod resume_live_source_tests {
         assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
 
         view.apply_event(&SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "turn-1".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "done".into(),

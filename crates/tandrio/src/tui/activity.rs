@@ -450,6 +450,7 @@ mod tests {
         start_tool(&mut worked, "b", "read_file");
         worked.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),

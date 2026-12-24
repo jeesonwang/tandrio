@@ -60,6 +60,7 @@ async fn background_failure_keeps_streaming_code_and_tables_in_one_reply() {
         assert!(buffer_has(&v, "joinedvalue"), "{}", v.test_backend());
 
         v.apply_event(&SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "turn".into(),
             outcome: shell::TurnOutcome::Completed { final_text: reply },
         });

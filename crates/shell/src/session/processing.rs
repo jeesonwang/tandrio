@@ -63,6 +63,7 @@ fn completion_peak(prompt_id: &str, mut estimate: impl FnMut(SessionEvent) -> us
                 }
             } else {
                 SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: prompt_id.to_owned(),
                     outcome,
                 }
@@ -928,6 +929,7 @@ impl ChildCompletionAdmission {
             .try_reserve(0, source_bytes)
             .map_err(|_| ())?;
         let event = SessionEvent::TurnEnded {
+            report: None,
             prompt_id: prompt_id.to_owned(),
             outcome: super::TurnOutcome::WaitingUser {
                 question_id: "q".repeat(COMPLETION_QUESTION_ID_BYTES),

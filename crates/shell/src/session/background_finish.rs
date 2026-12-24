@@ -1,7 +1,11 @@
 //! Pure decisions for a logical turn. The actor rechecks snapshot equality before
 //! accepting a decision. Only the worker knows which request actually submitted.
+use super::{FrozenTurn, InboxProbe, SessionCommand, SteerLease, TurnCtx, TurnOutcome};
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::sync::Arc;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     tasks::{DeliveryState, SessionTaskRecord},
@@ -180,10 +184,10 @@ pub(super) struct Reminder {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BackgroundTurnState {
-    key: TurnKey,
+    pub(super) key: TurnKey,
     committed: u8,
     pending: Option<ReminderId>,
-    vetoed: Option<u64>,
+    pub(super) vetoed: Option<u64>,
     latest: Option<WorkSubmission>,
 }
 
@@ -339,6 +343,176 @@ pub(super) fn evaluate(
     }
     // Preserve the caller's original outcome (including hard stops).
     Allow
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputState {
+    Empty,
+    Ready,
+    Leased,
+    Editing,
+    Ineligible,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InputProbe {
+    pub version: u64,
+    pub state: InputState,
+}
+
+#[derive(Clone)]
+pub struct InputTicket {
+    pub(super) key: TurnKey,
+    pub(super) session: String,
+    pub(super) local: InputProbe,
+    pub(super) inbox: InboxProbe,
+}
+
+pub enum InputClaim {
+    Granted(SteerLease),
+    AgentOnly,
+    BudgetDenied,
+    Retry,
+    Interrupted,
+    Failed(String),
+}
+
+pub struct BackgroundCheck {
+    pub(super) session: String,
+    pub(super) generation: u64,
+    pub(super) turn: BackgroundTurnState,
+    pub(super) sample: u64,
+    pub(super) candidate: TurnOutcome,
+    pub(super) hard_stop: Option<BackgroundReportReason>,
+    pub(super) batch: Option<bool>,
+    pub(super) final_channel: bool,
+}
+
+impl BackgroundCheck {
+    pub(super) fn finish(
+        ctx: &TurnCtx,
+        turn: BackgroundTurnState,
+        sample: u64,
+        candidate: TurnOutcome,
+        hard_stop: Option<BackgroundReportReason>,
+    ) -> Self {
+        Self {
+            session: ctx.executor_session_id.clone(),
+            generation: ctx
+                .inbox_drainer
+                .as_ref()
+                .map_or(0, |d| d.runtime_generation()),
+            turn,
+            sample,
+            candidate,
+            hard_stop,
+            batch: None,
+            final_channel: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct EndTicket {
+    pub(super) input: InputTicket,
+    pub(super) revision: u64,
+    pub(super) observation: super::tasks::CheckVersion,
+    pub(super) frozen: Arc<FrozenTurn>,
+}
+
+pub enum BackgroundAnswer {
+    ContinueInput(InputTicket),
+    ContinueWithEvidence(Box<Evidence>),
+    Ready(EndTicket),
+    Interrupted,
+    Failed(String),
+}
+
+pub struct Evidence {
+    pub(super) cut: TaskCheckSnapshot,
+    pub(super) reminder: Option<Reminder>,
+    pub(super) input: InputTicket,
+}
+
+pub enum CommitAnswer {
+    Retry,
+    Interrupted,
+    Committed(Arc<FrozenTurn>),
+    Failed(String),
+}
+
+async fn exchange<T>(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    command: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
+    interrupted: T,
+    failed: impl FnOnce(String) -> T,
+) -> T {
+    if cancel.is_cancelled() {
+        return interrupted;
+    }
+    let (tx, rx) = oneshot::channel();
+    if ctx.cmd_tx.send(command(tx)).is_err() {
+        return failed("session actor closed".into());
+    }
+    tokio::select! {
+        biased;
+        reply=rx=>reply.unwrap_or_else(|_|failed("session actor dropped background receipt".into())),
+        _=cancel.cancelled()=>interrupted,
+    }
+}
+
+impl TurnCtx {
+    pub(super) async fn check_background_turn(
+        &self,
+        request: BackgroundCheck,
+        cancel: &CancellationToken,
+    ) -> BackgroundAnswer {
+        exchange(
+            self,
+            cancel,
+            |respond_to| SessionCommand::CheckBackgroundTurn {
+                request: Box::new(request),
+                respond_to,
+            },
+            BackgroundAnswer::Interrupted,
+            BackgroundAnswer::Failed,
+        )
+        .await
+    }
+
+    pub(super) async fn commit_background_turn(
+        &self,
+        ticket: EndTicket,
+        cancel: &CancellationToken,
+    ) -> CommitAnswer {
+        exchange(
+            self,
+            cancel,
+            |respond_to| SessionCommand::CommitBackgroundTurn {
+                ticket: Box::new(ticket),
+                respond_to,
+            },
+            CommitAnswer::Interrupted,
+            CommitAnswer::Failed,
+        )
+        .await
+    }
+
+    pub(super) async fn claim_background_input(
+        &self,
+        input: InputTicket,
+        cancel: &CancellationToken,
+    ) -> InputClaim {
+        exchange(
+            self,
+            cancel,
+            |respond_to| SessionCommand::ClaimBackgroundInput { input, respond_to },
+            InputClaim::Interrupted,
+            InputClaim::Failed,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

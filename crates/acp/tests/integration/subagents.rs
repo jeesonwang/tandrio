@@ -5676,6 +5676,7 @@ async fn task3b_generic_completion_retry_closes_cursor_and_discards_new_token_re
             agent_id: child.agent_id.clone(),
             correlation: test_correlation(&child.agent_id),
             event: Box::new(shell::SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: source.owner.turn_id.clone().unwrap(),
                 outcome: shell::TurnOutcome::Completed {
                     final_text: String::new(),

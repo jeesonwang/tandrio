@@ -7427,6 +7427,7 @@ fn changes_panel_formats_sorted_rows_states_scroll_and_esc() {
     assert!(!buffer_has(&v, "Turn changes unavailable"));
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "turn-1".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: "done".into(),

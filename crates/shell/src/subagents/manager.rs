@@ -310,7 +310,9 @@ pub(crate) fn supervisor_storage_bound(event: &SessionEvent) -> usize {
 
 pub(crate) fn supervisor_notice_bound(event: &SessionEvent, agent: &str) -> usize {
     let (prompt, outcome) = match event {
-        SessionEvent::TurnEnded { prompt_id, outcome }
+        SessionEvent::TurnEnded {
+            prompt_id, outcome, ..
+        }
         | SessionEvent::PromptCompletedBeforeStart {
             prompt_id, outcome, ..
         } => (prompt_id, outcome),
@@ -545,6 +547,30 @@ impl AgentInboxDrainerSlot {
 
 #[async_trait]
 impl AgentInboxDrainer for AgentInboxDrainerSlot {
+    fn background_owner_path(&self) -> Option<String> {
+        self.bound()?.background_owner_path()
+    }
+    fn runtime_generation(&self) -> u64 {
+        self.bound().map_or(0, |d| d.runtime_generation())
+    }
+    fn with_turn_input(&self, id: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
+        self.bound().is_some_and(|d| d.with_turn_input(id, visit))
+    }
+    fn finalize_background_turn(
+        &self,
+        frozen: Arc<crate::FrozenTurn>,
+        outcome: TurnOutcome,
+    ) -> Arc<crate::FinalizedTurn> {
+        if let Some(d) = self.bound() {
+            d.finalize_background_turn(frozen, outcome)
+        } else {
+            Arc::new(crate::FinalizedTurn {
+                frozen,
+                outcome,
+                role_output: None,
+            })
+        }
+    }
     async fn drain_ready(
         &self,
         for_running_turn: bool,
@@ -2360,6 +2386,103 @@ async fn settle_result_budget_failure(
 
 #[async_trait]
 impl AgentInboxDrainer for NodeInboxDrainer {
+    fn background_owner_path(&self) -> Option<String> {
+        let shared = self.shared.upgrade()?;
+        let sid = self.resolve_session_id()?;
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        Some(state.nodes_by_session.get(&sid)?.canonical_path.clone())
+    }
+    fn runtime_generation(&self) -> u64 {
+        self.runtime_gen
+    }
+
+    fn with_turn_input(&self, id: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
+        let (Some(shared), Some(sid)) = (self.shared.upgrade(), self.resolve_session_id()) else {
+            return false;
+        };
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(node) = state.nodes_by_session.get(&sid) else {
+            return false;
+        };
+        if state.admission_mode() != AdmissionMode::Open
+            || shared.fence.is_closed()
+            || state.interrupt_requested(&sid, id)
+            || state
+                .runtimes_by_session
+                .get(&sid)
+                .is_some_and(|rt| rt.runtime_gen != self.runtime_gen || rt.stopping)
+            || sid != shared.root_session_id && !state.can_finish_turn(&sid, self.runtime_gen, id)
+        {
+            return false;
+        }
+        visit(crate::InboxProbe {
+            generation: self.runtime_gen,
+            version: node.inbox.revision,
+            steer: node.inbox.has_pending_steer(),
+            owner: node.canonical_path.clone(),
+        });
+        true
+    }
+
+    fn finalize_background_turn(
+        &self,
+        frozen: Arc<crate::FrozenTurn>,
+        mut outcome: TurnOutcome,
+    ) -> Arc<crate::FinalizedTurn> {
+        let (Some(shared), Some(sid)) = (self.shared.upgrade(), self.resolve_session_id()) else {
+            return Arc::new(crate::FinalizedTurn {
+                frozen,
+                outcome,
+                role_output: None,
+            });
+        };
+        let id = &frozen.key.prompt_id;
+        {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if sid == shared.root_session_id && frozen.vetoed_through.is_some() {
+                state.settle_root_report(id, &outcome);
+            }
+            if let Some(existing) = state.finalized_turn(&sid, self.runtime_gen, id) {
+                return existing;
+            }
+            if sid == shared.root_session_id || !state.turn_pending(&sid, self.runtime_gen, id) {
+                return Arc::new(crate::FinalizedTurn {
+                    frozen,
+                    outcome,
+                    role_output: None,
+                });
+            }
+        }
+        let role_output = completed_turn_text(&outcome).and_then(|text| {
+            let (resolved, structured) = resolve_turn_output(
+                &shared,
+                &sid,
+                AgentTurnStatus::Completed,
+                Some(text.into()),
+                false,
+            );
+            structured.then_some((
+                resolved.status,
+                crate::RoleOutput {
+                    preview: resolved.preview,
+                    truncated: resolved.preview_truncated,
+                    full: resolved.full_result,
+                },
+            ))
+        });
+        if let Some((AgentTurnStatus::Errored, role)) = &role_output {
+            outcome = TurnOutcome::Error {
+                message: role.full.as_ref().unwrap_or(&role.preview).clone(),
+            };
+        }
+        let result = Arc::new(crate::FinalizedTurn {
+            frozen,
+            outcome,
+            role_output: role_output.map(|(_, r)| r),
+        });
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        state.stage_finalized(&sid, self.runtime_gen, result)
+    }
     async fn drain_ready(
         &self,
         for_running_turn: bool,
@@ -2709,6 +2832,14 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             return None;
         }
 
+        if !shared
+            .tree
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .can_finish_turn(&session_id, self.runtime_gen, finished_turn_id)
+        {
+            return None;
+        }
         let (partial_text, event_done) = {
             let handles = shared
                 .live_handles
@@ -2751,7 +2882,21 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                     .is_some_and(|rt| rt.stopping)
         };
         let (status, body) = turn_status_and_body_from_outcome(outcome, &partial, stopping);
-        let (output, structured) = resolve_turn_output(&shared, &session_id, status, body, false);
+        let finalized = shared
+            .tree
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finalized_turn(&session_id, self.runtime_gen, finished_turn_id);
+        let (output, structured) = if let Some(result) = &finalized {
+            // Plain previews become visible atomically with parent inbox
+            // routing. Only role validation requires an earlier preview.
+            (
+                settled_output(result, &partial, stopping),
+                result.role_output.is_some(),
+            )
+        } else {
+            resolve_turn_output(&shared, &session_id, status, body, false)
+        };
         let _ = journal_terminal(
             &shared,
             &session_id,
@@ -2759,7 +2904,9 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             finished_turn_id,
             &output,
             false,
-            None,
+            finalized
+                .as_ref()
+                .and_then(|r| r.frozen.report.as_deref().cloned()),
         );
         let resolved_terminal = structured.then_some((
             output.status,
@@ -2778,6 +2925,9 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             // The stop command and a delayed handoff rollback can both observe
             // the same cancelled claim. Only the first may schedule a successor.
             if state.dropped_wake_settled(&session_id, finished_turn_id) {
+                return None;
+            }
+            if !state.can_finish_turn(&session_id, self.runtime_gen, finished_turn_id) {
                 return None;
             }
             let next = state.finish_turn_and_claim_next_with_terminal(
@@ -9793,6 +9943,32 @@ async fn try_evict_one_resident(
     }
 }
 
+// Both terminal producers read the same full actor result. Event previews
+// are useful only for legacy/unstarted paths without an actor settlement.
+fn settled_output(
+    result: &crate::FinalizedTurn,
+    partial: &str,
+    stopping: bool,
+) -> ResolvedTerminalOutput {
+    let (status, body) = turn_status_and_body_from_outcome(&result.outcome, partial, stopping);
+    if let Some(role) = &result.role_output {
+        return ResolvedTerminalOutput {
+            status,
+            preview: role.preview.clone(),
+            preview_truncated: role.truncated,
+            full_result: role.full.clone(),
+        };
+    }
+    let body = body.unwrap_or_default();
+    let (preview, preview_truncated) = cap_notice(&body);
+    ResolvedTerminalOutput {
+        status,
+        preview,
+        preview_truncated,
+        full_result: result.frozen.report.is_some().then_some(body),
+    }
+}
+
 struct ResolvedTerminalOutput {
     status: AgentTurnStatus,
     preview: String,
@@ -9980,9 +10156,32 @@ async fn route_turn_terminal_shared(
     last_assistant_message: Option<String>,
     report: Option<protocol::BackgroundTaskReport>,
 ) {
+    let finalized = {
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.turn_pending(session_id, runtime_gen, turn_id) {
+            return;
+        }
+        state.finalized_turn(session_id, runtime_gen, turn_id)
+    };
+    let mut report = report;
+    let mut last_assistant_message = last_assistant_message;
     let original = report.as_ref().and(message.as_ref()).cloned();
-    let (mut output, structured) =
-        resolve_turn_output(shared, session_id, status, message, truncated);
+    let (mut output, structured) = if let Some(result) = finalized {
+        report = result.frozen.report.as_deref().cloned();
+        if result.frozen.vetoed_through.is_some() || result.role_output.is_some() {
+            last_assistant_message = completed_turn_text(&result.outcome).map(str::to_owned);
+        }
+        (
+            settled_output(
+                &result,
+                message.as_deref().unwrap_or_default(),
+                status == AgentTurnStatus::Interrupted,
+            ),
+            true,
+        )
+    } else {
+        resolve_turn_output(shared, session_id, status, message, truncated)
+    };
     // Ordinary snapshots keep the established preview cap. A carrying mail
     // chooses its transport body later, against the recipient's actual budget.
     if !structured && original.is_some() {
@@ -10327,8 +10526,18 @@ async fn commit_accepted_spawn_parts(
                 });
                 let mut early_dispatch = None;
                 if let Some((outcome, _allow_chain, drop_followups)) = early {
-                    let resolved_terminal = if let Some(final_text) = completed_turn_text(&outcome)
+                    let resolved_terminal = if let Some(result) =
+                        state.finalized_turn(&ctx.child_session_id, ctx.runtime_gen, &ctx.turn_id)
                     {
+                        result.role_output.as_ref().map(|_| {
+                            let output = settled_output(&result, "", false);
+                            (
+                                output.status,
+                                Some(output.preview),
+                                output.preview_truncated,
+                            )
+                        })
+                    } else if let Some(final_text) = completed_turn_text(&outcome) {
                         state
                             .nodes_by_session
                             .get(&ctx.child_session_id)
@@ -11192,10 +11401,15 @@ async fn handle_child_event(
             )
             .await
         }
-        SessionEvent::TurnEnded { prompt_id, outcome } => {
+        SessionEvent::TurnEnded {
+            prompt_id,
+            outcome,
+            report,
+        } => {
             let prompt_id = prompt_id.clone();
             let outcome = outcome.clone();
             let transcript_ev = SessionEvent::TurnEnded {
+                report: report.clone(),
                 prompt_id: prompt_id.clone(),
                 outcome: outcome.clone(),
             };

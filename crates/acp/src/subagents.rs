@@ -2682,7 +2682,9 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
                 sum.saturating_add(B::fields(&(&server.name, &server.last_error), limit))
             }),
         SessionEvent::ToolCallWriting { name, .. } => B::fields(name, limit),
-        SessionEvent::TurnEnded { prompt_id, outcome }
+        SessionEvent::TurnEnded {
+            prompt_id, outcome, ..
+        }
         | SessionEvent::PromptCompletedBeforeStart {
             prompt_id, outcome, ..
         } => {
@@ -4283,6 +4285,7 @@ mod tests {
                 bytes: vec![0xff; 4096],
             },
             SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "shape-turn".into(),
                 outcome: shell::TurnOutcome::RejectedInteraction {
                     code: i32::MIN,
@@ -4373,6 +4376,7 @@ mod tests {
                 &start_source,
                 7,
                 &SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: "turn".into(),
                     outcome: shell::TurnOutcome::Completed {
                         final_text: String::new()
@@ -4403,6 +4407,7 @@ mod tests {
             &a,
             1,
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "a".into(),
                 outcome: shell::TurnOutcome::Completed {
                     final_text: String::new()

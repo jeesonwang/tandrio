@@ -556,6 +556,7 @@ fn turn_end_requests_a_branch_refresh_without_painting_a_guess() {
     let status = buffer_row(&v, status_footer_row(&v));
     assert!(!status.contains('⎇'), "{status}");
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: String::new(),

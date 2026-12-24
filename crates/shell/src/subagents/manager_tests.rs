@@ -21580,3 +21580,200 @@ async fn bg_contract_parent_budget_minimum_and_failed_delete() {
     assert!(shared.store.pending_mail().unwrap().is_empty());
     assert_eq!(chat.pending_results().await.unwrap(), rows);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_finalize_once_role_and_queued_successor() {
+    use crate::{FrozenTurn, TurnKey, TurnOutcome};
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
+    let manager = &h.manager;
+    let root = &h.root_id;
+    manager
+        .drainer_for_session(root)
+        .drain_ready(false, false, "")
+        .await
+        .unwrap();
+    manager.record_root_status(AgentStatus::Running);
+    let drainer = manager.drainer_for_session(&sid);
+    let slot = AgentInboxDrainerSlot::default();
+    slot.bind(drainer);
+    let generation = slot.runtime_generation();
+    let turn = "t1";
+    let permit = {
+        let mut tree = manager.shared.tree.lock().unwrap();
+        let permit = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(
+            &sid,
+            generation,
+            turn,
+            Some(root.clone()),
+            Some(&permit),
+            None,
+        )
+        .unwrap();
+        let node = tree.nodes_by_session.get_mut(&sid).unwrap();
+        node.creation_config.as_mut().unwrap().output=Some(agent::RoleOutputSchema::from_json(serde_json::json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})).unwrap());
+        permit
+    };
+    let probe = || {
+        let mut result = None;
+        assert!(slot.with_turn_input(turn, &mut |p| result = Some(p)));
+        result.unwrap()
+    };
+    let enqueue = |id: &str, timing| {
+        let mut tree = manager.shared.tree.lock().unwrap();
+        let node = tree.nodes_by_session.get_mut(&sid).unwrap();
+        node.inbox.enqueue(
+            protocol::AgentMessageDraft {
+                sender_session_id: root.clone(),
+                sender_path: "/root".into(),
+                recipient_session_id: sid.clone(),
+                recipient_path: node.canonical_path.clone(),
+                message_id: id.into(),
+                kind: if timing == DeliveryTiming::Note {
+                    AgentMessageKind::Message
+                } else {
+                    AgentMessageKind::Followup
+                },
+                turn_id: None,
+                status: None,
+                body: id.into(),
+                truncated: false,
+                background_tasks: None,
+            },
+            timing,
+        )
+    };
+    let initial = probe();
+    assert_eq!(probe(), initial);
+    enqueue("note", DeliveryTiming::Note);
+    enqueue("t2", DeliveryTiming::Queue);
+    assert!(!probe().steer);
+    let seq = enqueue("active", DeliveryTiming::Steer);
+    assert!(probe().steer);
+    assert_ne!(probe().version, initial.version);
+    {
+        let mut tree = manager.shared.tree.lock().unwrap();
+        assert_eq!(tree.active_turn_count(), 1);
+        tree.nodes_by_session
+            .get_mut(&sid)
+            .unwrap()
+            .inbox
+            .commit_delivered(&[seq]);
+    }
+    let report = protocol::BackgroundTaskReport {
+        owner_agent_path: initial.owner,
+        reason: Some(protocol::BackgroundReportReason::DeliveryError),
+        ..Default::default()
+    };
+    let candidate = TurnOutcome::Completed {
+        final_text: "not JSON".into(),
+    };
+    let frozen = Arc::new(FrozenTurn {
+        key: TurnKey {
+            prompt_id: turn.into(),
+            generation: 3,
+        },
+        candidate: candidate.clone(),
+        report: Some(Arc::new(report.clone())),
+        original_stop: None,
+        vetoed_through: Some(1),
+    });
+    let settled = slot.finalize_background_turn(frozen.clone(), candidate.clone());
+    assert!(
+        matches!(&settled.outcome,TurnOutcome::Error{message} if message.contains("Structured output validation failed"))
+    );
+    assert!(Arc::ptr_eq(
+        &settled,
+        &slot.finalize_background_turn(frozen, candidate)
+    ));
+    assert_eq!(manager.shared.tree.lock().unwrap().active_turn_count(), 1);
+    let next = slot
+        .on_turn_finished_and_claim_next(turn, &settled.outcome, true, false)
+        .unwrap();
+    manager
+        .route_turn_terminal(
+            &sid,
+            generation,
+            turn,
+            protocol::AgentTurnStatus::Completed,
+            Some("stale preview".into()),
+            false,
+            Some("stale".into()),
+        )
+        .await;
+    {
+        let tree = manager.shared.tree.lock().unwrap();
+        let node = &tree.nodes_by_session[root];
+        let mail = node
+            .inbox
+            .reports
+            .values()
+            .find(|m| m.original.turn_id.as_deref() == Some(turn))
+            .unwrap();
+        assert_eq!(mail.original.background_tasks.as_ref(), Some(&report));
+        assert_eq!(
+            mail.original.status,
+            Some(protocol::AgentTurnStatus::Errored)
+        );
+        assert!(mail
+            .original
+            .body
+            .contains("Structured output validation failed"));
+        assert_eq!(
+            node.activity_log
+                .peek_unobserved()
+                .iter()
+                .filter(|e| e.turn_id.as_deref() == Some(turn))
+                .count(),
+            1
+        );
+        assert_eq!(tree.nodes_by_session[&sid].status, AgentStatus::Running);
+        assert_eq!(tree.active_turn_count(), 1);
+        assert!(tree.finalized_turn(&sid, generation, turn).is_none());
+    }
+    drop(permit);
+    slot.on_turn_finished_and_claim_next(&next.turn_id, &TurnOutcome::Cancelled, false, true);
+    manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_finalize_once_plain_preview_waits_for_inbox() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
+    let manager = &h.manager;
+    let generation = manager.runtime_gen_for_test(&sid).unwrap();
+    let drainer = manager.drainer_for_session(&sid);
+    let turn = "plain";
+    manager
+        .shared
+        .tree
+        .lock()
+        .unwrap()
+        .record_turn_started(&sid, generation, turn, Some(h.root_id.clone()), None, None)
+        .unwrap();
+    let gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    manager.set_terminal_route_gate(Some(gate.clone()));
+    let outcome = crate::TurnOutcome::Completed {
+        final_text: "full reply".into(),
+    };
+    let frozen = Arc::new(crate::FrozenTurn {
+        key: crate::TurnKey {
+            prompt_id: turn.into(),
+            generation: 2,
+        },
+        candidate: outcome.clone(),
+        report: None,
+        original_stop: None,
+        vetoed_through: None,
+    });
+    let settled = drainer.finalize_background_turn(frozen, outcome);
+    drainer.on_turn_finished_and_claim_next(turn, &settled.outcome, false, false);
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let snapshot = manager.snapshot(&sid).unwrap();
+    manager.set_terminal_route_gate(None);
+    gate.release.notify_waiters();
+    assert_ne!(snapshot.message.as_deref(), Some("full reply"));
+    wait_for_published_result(manager, &sid, "full reply").await;
+    manager.shutdown_descendants().await.unwrap();
+}

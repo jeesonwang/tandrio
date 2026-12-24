@@ -170,12 +170,23 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
         .map_err(|_| TurnOutcome::Error {
             message: "session actor closed".into(),
         })?;
-    let Some(mut lease) = rx.await.map_err(|_| TurnOutcome::Error {
+    let Some(lease) = rx.await.map_err(|_| TurnOutcome::Error {
         message: "session actor closed".into(),
     })?
     else {
         return Ok(false);
     };
+    inject_steer_lease(ctx, lease, cancel, fire_empty_pause, directives).await
+}
+
+/// Consume an already granted lease without asking the actor a second time.
+pub(super) async fn inject_steer_lease(
+    ctx: &TurnCtx,
+    mut lease: super::SteerLease,
+    cancel: &CancellationToken,
+    fire_empty_pause: bool,
+    directives: &mut crate::subagents::ModelDirectives,
+) -> Result<bool, TurnOutcome> {
     if lease.items.is_empty() {
         if fire_empty_pause {
             await_inject_pause(ctx, InjectPausePoint::EmptyLease).await;

@@ -514,7 +514,8 @@ async fn plain_text_returns_full_final_text() {
         event,
         SessionEvent::TurnEnded {
             prompt_id,
-            outcome: TurnOutcome::Completed { final_text }
+            outcome: TurnOutcome::Completed { final_text },
+            ..
         } if prompt_id == "p1" && final_text == "Hello"
     )));
 }
@@ -780,7 +781,8 @@ async fn sixteenth_identical_tool_call_stops_without_seventeenth_sample() {
         event,
         SessionEvent::TurnEnded {
             prompt_id,
-            outcome: TurnOutcome::StationarityEnded
+            outcome: TurnOutcome::StationarityEnded,
+            ..
         } if prompt_id == "p1"
     )));
 }
@@ -2834,7 +2836,8 @@ async fn second_prompt_queues_and_runs_after_first() {
             &event,
             SessionEvent::TurnEnded {
                 prompt_id,
-                outcome: TurnOutcome::Completed { final_text }
+                outcome: TurnOutcome::Completed { final_text },
+                ..
             } if prompt_id == "B" && final_text == "two"
         );
         events.push(event);
@@ -9207,9 +9210,9 @@ async fn synthetic_wake_writes_background_task_notice_with_no_user_item_or_promp
     let wake_ended = timeout(Duration::from_secs(5), async {
         loop {
             match ev.recv().await {
-                Some(SessionEvent::TurnEnded { prompt_id, outcome })
-                    if prompt_id == wake_started.0 =>
-                {
+                Some(SessionEvent::TurnEnded {
+                    prompt_id, outcome, ..
+                }) if prompt_id == wake_started.0 => {
                     break outcome;
                 }
                 Some(_) => {}

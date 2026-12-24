@@ -53,11 +53,12 @@ pub use client_prompt::ClientSubmission;
 #[cfg(feature = "test-local-accepted")]
 pub use commands::LocalAcceptedSnapshot;
 pub use commands::{
-    merge_pending_transition, AgentInboxDrainer, ExtensionOperationKind, FollowUpRoute,
-    ForkSnapshot, GuidanceHandoff, LiveRouteConfig, NextAgentTurn, PendingTurnTransition,
-    RestoredQueueItem, RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding,
-    RouteSnapshot, SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey,
-    TurnOutcome, TurnPreparation, TurnRequest,
+    merge_pending_transition, AgentInboxDrainer, ExtensionOperationKind, FinalizedTurn,
+    FollowUpRoute, ForkSnapshot, FrozenTurn, GuidanceHandoff, InboxProbe, LiveRouteConfig,
+    NextAgentTurn, PendingTurnTransition, RestoredQueueItem, RewindReport, RoleOutput,
+    RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand,
+    SteerLease, SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation,
+    TurnRequest,
 };
 pub(crate) use commands::{HostSubagentSkillMeta, STEER_TARGET_ENDED};
 #[cfg(any(test, feature = "test-support"))]
@@ -940,6 +941,8 @@ pub struct RunningTurn {
     pub admission_open: bool,
     /// Set once the worker has taken the last inject. A later steer starts its own segment.
     pub injection_closed: bool,
+    pub(crate) frozen: Option<Arc<FrozenTurn>>,
+    pub(crate) vetoed_through: Option<u64>,
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,
     pub is_synthetic_wake: bool,

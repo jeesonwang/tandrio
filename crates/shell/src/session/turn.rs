@@ -111,7 +111,9 @@ pub enum CoreTurnPhase {
 }
 
 pub(crate) struct TurnFinished {
-    pub prompt_id: String,
+    pub key: TurnKey,
+    pub worker_error: Option<String>,
+    pub checkpoint_error: Option<String>,
     pub outcome: TurnOutcome,
 }
 
@@ -1188,6 +1190,52 @@ impl SafePointInjection {
     fn any(self) -> bool {
         self.user_steer || self.agent_message
     }
+}
+
+/// Called only once continuation has been selected. None asks the worker to
+/// recheck without charging a reminder or changing the repeated-call counter.
+async fn continue_background_input(
+    ctx: &TurnCtx,
+    input: super::background_finish::InputTicket,
+    cancel: &CancellationToken,
+    identical_tool_calls: &mut IdenticalToolCallRun,
+    directives: &mut ModelDirectives,
+) -> Result<Option<SafePointInjection>, TurnOutcome> {
+    use super::background_finish::InputClaim;
+    let target = input.key.clone();
+    let user_steer = match ctx.claim_background_input(input, cancel).await {
+        InputClaim::Retry => return Ok(None),
+        InputClaim::Interrupted => return Err(TurnOutcome::Cancelled),
+        InputClaim::BudgetDenied => {
+            return Err(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            })
+        }
+        InputClaim::Failed(message) => return Err(TurnOutcome::Error { message }),
+        InputClaim::Granted(lease) => {
+            super::steer::inject_steer_lease(ctx, lease, cancel, false, directives).await?
+        }
+        InputClaim::AgentOnly => false,
+    };
+    if cancel.is_cancelled() {
+        return Err(TurnOutcome::Cancelled);
+    }
+    let agent_message = if let Some(d) = &ctx.inbox_drainer {
+        d.drain_ready(true, false, &target.prompt_id)
+            .await
+            .map_err(|message| TurnOutcome::Error { message })?
+            > 0
+    } else {
+        false
+    };
+    let injected = SafePointInjection {
+        user_steer,
+        agent_message,
+    };
+    if injected.any() {
+        identical_tool_calls.reset();
+    }
+    Ok(Some(injected))
 }
 
 async fn inject_at_safe_point(
@@ -3345,15 +3393,22 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
 }
 
 struct FinishGuard {
-    prompt_id: String,
+    key: TurnKey,
     tx: mpsc::UnboundedSender<TurnFinished>,
     finished: bool,
 }
 
 impl FinishGuard {
-    fn finish(mut self, outcome: TurnOutcome) {
+    fn finish(
+        mut self,
+        outcome: TurnOutcome,
+        worker_error: Option<String>,
+        checkpoint_error: Option<String>,
+    ) {
         let _ = self.tx.send(TurnFinished {
-            prompt_id: self.prompt_id.clone(),
+            key: self.key.clone(),
+            worker_error,
+            checkpoint_error,
             outcome,
         });
         self.finished = true;
@@ -3364,7 +3419,9 @@ impl Drop for FinishGuard {
     fn drop(&mut self) {
         if !self.finished {
             let _ = self.tx.send(TurnFinished {
-                prompt_id: self.prompt_id.clone(),
+                key: self.key.clone(),
+                worker_error: Some("turn completion supervisor exited".into()),
+                checkpoint_error: None,
                 outcome: TurnOutcome::Error {
                     message: "turn completion supervisor exited".into(),
                 },
@@ -3456,6 +3513,11 @@ pub(crate) fn spawn_turn_supervisor(
     let tasks = ctx.bridge.tasks.clone();
     let worker_events = ctx.events.downgrade();
     let generation = key.generation;
+    let guard = FinishGuard {
+        key: key.clone(),
+        tx: finished_tx,
+        finished: false,
+    };
     let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
         let _execution_permit = match &request {
@@ -3631,20 +3693,16 @@ pub(crate) fn spawn_turn_supervisor(
     });
     let worker_abort = worker.abort_handle();
     let supervisor = tokio::spawn(async move {
-        let guard = FinishGuard {
-            prompt_id: prompt_id.clone(),
-            tx: finished_tx,
-            finished: false,
-        };
+        let mut worker_error = None;
         let outcome = match worker.await {
             Ok(outcome) => outcome,
             Err(error) => {
                 if error.is_panic() {
                     worker_events.note_worker_panic(generation);
                 }
-                TurnOutcome::Error {
-                    message: format!("turn task exited: {error}"),
-                }
+                let message = format!("turn task exited: {error}");
+                worker_error = Some(message.clone());
+                TurnOutcome::Error { message }
             }
         };
         if !tasks.running_snapshots().is_empty() {
@@ -3655,13 +3713,12 @@ pub(crate) fn spawn_turn_supervisor(
                 reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
             });
         }
-        let outcome = match rewind.finalize().await {
-            Ok(()) => outcome,
-            Err(error) => TurnOutcome::Error {
-                message: format!("failed to persist rewind checkpoint: {error}"),
-            },
-        };
-        guard.finish(outcome);
+        let checkpoint_error = rewind
+            .finalize()
+            .await
+            .err()
+            .map(|error| format!("failed to persist rewind checkpoint: {error}"));
+        guard.finish(outcome, worker_error, checkpoint_error);
     });
     (supervisor, worker_abort)
 }
@@ -3919,6 +3976,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_finalize_once_guard_drop_and_root_receipts() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let key = super::TurnKey {
+            prompt_id: "same-id".into(),
+            generation: 42,
+        };
+        drop(super::FinishGuard {
+            key: key.clone(),
+            tx,
+            finished: false,
+        });
+        let failed = rx.recv().await.unwrap();
+        assert_eq!(failed.key, key);
+        assert!(failed.worker_error.is_some());
+        assert!(rx.recv().await.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text("hi")]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let _events = handle.subscribe().unwrap();
+        for (id, route) in [
+            (
+                "stale",
+                FollowUpRoute::StrictSteer {
+                    expected_target: key,
+                },
+            ),
+            ("panic", FollowUpRoute::Queue),
+        ] {
+            drop(handle.subscribe_turn_report(id));
+            let mut receipt = handle.subscribe_turn_report(id);
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
+                prompt_id: id.into(),
+                text: "__panic__".into(),
+                route,
+                respond_to: tx,
+                image_spans: vec![],
+            });
+            assert!(matches!(
+                timeout(Duration::from_secs(5), rx).await.unwrap().unwrap(),
+                TurnOutcome::Error { .. }
+            ));
+            assert!(receipt.try_recv().unwrap().is_none());
+        }
+        handle.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -5558,7 +5675,10 @@ mod tests {
         let mut ended = Vec::new();
         timeout(Duration::from_secs(5), async {
             while ended.len() < 2 {
-                if let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = ev2.recv().await {
+                if let Some(SessionEvent::TurnEnded {
+                    prompt_id, outcome, ..
+                }) = ev2.recv().await
+                {
                     ended.push((prompt_id, outcome));
                 }
             }
@@ -5694,9 +5814,9 @@ mod tests {
         let budget_end = timeout(Duration::from_secs(30), async {
             loop {
                 match ev3.recv().await {
-                    Some(SessionEvent::TurnEnded { prompt_id, outcome })
-                        if prompt_id == "turn-budget" =>
-                    {
+                    Some(SessionEvent::TurnEnded {
+                        prompt_id, outcome, ..
+                    }) if prompt_id == "turn-budget" => {
                         break outcome;
                     }
                     Some(_) => {}
@@ -6489,6 +6609,7 @@ mod tests {
                 SessionEvent::TurnEnded {
                     ref prompt_id,
                     outcome: TurnOutcome::Cancelled,
+                    ..
                 } if prompt_id == "t-queued"
             ) {
                 saw_turn_ended = true;

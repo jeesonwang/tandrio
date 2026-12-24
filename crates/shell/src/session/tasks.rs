@@ -30,6 +30,13 @@ pub struct SessionTaskRecord {
     pub failed_delivery_id: Option<String>,
 }
 
+type ObservationVersion = (bool, DeliveryState, Option<ObservationProof>);
+#[derive(Clone)]
+pub(super) struct CheckVersion {
+    branch: u64,
+    rows: Vec<(String, bool, Option<ObservationVersion>)>,
+}
+
 pub struct SessionTaskCoordinator {
     owner_session_id: Option<String>,
     branch: u64,
@@ -1034,6 +1041,57 @@ impl SessionTaskCoordinator {
 
     pub fn set_last_committed_prompt_index(&mut self, index: Option<u64>) {
         self.last_committed_prompt_index = index;
+    }
+
+    // The registry revision protects immutable task data. Retain only the
+    // coordinator fields needed for a cheap, allocation-free commit check.
+    pub(super) fn check_version(
+        &self,
+        owner: Option<&str>,
+        records: &[tools::TaskRecordSnapshot],
+    ) -> CheckVersion {
+        let rows = records
+            .iter()
+            .filter(|t| {
+                t.origin == tools::TaskOrigin::Background
+                    && t.origin_branch_active
+                    && t.owner_session_id.as_deref() == owner
+            })
+            .map(|t| {
+                let local = self.tasks.get(&t.id);
+                (
+                    t.id.clone(),
+                    self.quarantined.contains(&t.id),
+                    local.map(|r| {
+                        (
+                            r.origin_branch_active,
+                            r.delivery.clone(),
+                            r.observed.clone(),
+                        )
+                    }),
+                )
+            })
+            .collect();
+        CheckVersion {
+            branch: self.branch,
+            rows,
+        }
+    }
+
+    pub(super) fn matches_version(&self, version: &CheckVersion) -> bool {
+        self.branch == version.branch
+            && version.rows.iter().all(|(id, quarantined, row)| {
+                self.quarantined.contains(id) == *quarantined
+                    && match (row, self.tasks.get(id)) {
+                        (None, None) => true,
+                        (Some((active, delivery, observed)), Some(now)) => {
+                            *active == now.origin_branch_active
+                                && *delivery == now.delivery
+                                && *observed == now.observed
+                        }
+                        _ => false,
+                    }
+            })
     }
 
     /// Project one registry cut, including registrations whose events are in flight.

@@ -4127,6 +4127,7 @@ mod tests {
         );
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "Hi".into(),
@@ -4499,6 +4500,7 @@ mod tests {
         t.echo_user("hi", now());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),
@@ -4517,6 +4519,7 @@ mod tests {
         t.echo_user("hi", now());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Cancelled,
             },
@@ -5048,6 +5051,7 @@ mod tests {
         t.echo_user("queued", now());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),
@@ -5589,6 +5593,7 @@ mod tests {
         t.begin_turn(start);
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),
@@ -5620,6 +5625,7 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::StationarityEnded,
             },
@@ -5635,6 +5641,7 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::MaxTurnsReached { limit: 3 },
             },
@@ -5649,6 +5656,7 @@ mod tests {
         t.begin_turn(tick());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Error {
                     message: "nope".into(),
@@ -5723,6 +5731,7 @@ mod tests {
         t.begin_turn(tick());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Empty,
             },
@@ -5737,6 +5746,7 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),
@@ -6985,6 +6995,7 @@ mod tests {
             ),
             (
                 SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: "p".into(),
                     outcome: TurnOutcome::Cancelled,
                 },
@@ -6992,6 +7003,7 @@ mod tests {
             ),
             (
                 SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: "p".into(),
                     outcome: TurnOutcome::Empty,
                 },

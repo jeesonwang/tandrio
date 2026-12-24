@@ -5856,6 +5856,7 @@ diff --git a/script.sql b/script.sql
         );
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: shell::TurnOutcome::Completed {
                     final_text: text.into(),

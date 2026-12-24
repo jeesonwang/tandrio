@@ -2812,7 +2812,7 @@ async fn accepted_prompt_keeps_completion_funding_when_content_is_full() {
         );
         let terminal = timeout(Duration::from_millis(300), async {
         while let Some(event) = events.recv().await {
-            let done = matches!(event, SessionEvent::TurnEnded { ref prompt_id, outcome: TurnOutcome::Cancelled } if prompt_id == "prepaid");
+            let done = matches!(event, SessionEvent::TurnEnded { ref prompt_id, outcome: TurnOutcome::Cancelled, .. } if prompt_id == "prepaid");
             events.finish_write();
             if done { return true; }
         }
@@ -3078,7 +3078,9 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
                     assert_eq!(outcome, TurnOutcome::Cancelled);
                     before_start.push(prompt_id);
                 }
-                SessionEvent::TurnEnded { prompt_id, outcome } if prompt_id == parent_id => {
+                SessionEvent::TurnEnded {
+                    prompt_id, outcome, ..
+                } if prompt_id == parent_id => {
                     assert_eq!(outcome, TurnOutcome::Cancelled);
                     parent_terminal = true;
                 }

@@ -494,6 +494,11 @@ impl RewindState {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) async fn hold_persistence(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.persist_lock.lock().await
+    }
+
     pub async fn finalize(&self) -> Result<(), RewindPersistError> {
         let (merge_existing, point) = {
             let mut active = self.active.lock().expect("rewind point");

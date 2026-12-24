@@ -54,6 +54,7 @@ impl std::fmt::Debug for BudgetWake {
 /// Per-node in-memory inbox that survives runtime eviction and reload within a process.
 #[derive(Debug, Clone)]
 pub struct NodeInbox {
+    pub(super) revision: u64,
     next_seq: u64,
     pending: VecDeque<AgentEnvelope>,
     pub(super) reports: std::collections::BTreeMap<u64, PendingResultMail>,
@@ -65,6 +66,7 @@ pub struct NodeInbox {
 impl Default for NodeInbox {
     fn default() -> Self {
         Self {
+            revision: 0,
             next_seq: 1,
             pending: VecDeque::new(),
             reports: Default::default(),
@@ -117,6 +119,7 @@ impl NodeInbox {
         if self.pending.get(pos).is_some_and(|e| e.seq == seq) {
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         self.pending.insert(
             pos,
             AgentEnvelope {
@@ -147,6 +150,7 @@ impl NodeInbox {
 
     pub(super) fn park_report(&mut self, mail: PendingResultMail) {
         let seq = mail.identity.inbox_seq;
+        self.revision = self.revision.wrapping_add(1);
         self.pending.retain(|env| env.seq != seq);
         self.reports.insert(seq, mail);
     }
@@ -210,6 +214,7 @@ impl NodeInbox {
             return;
         }
         let delivered: HashSet<u64> = delivered_seqs.iter().copied().collect();
+        self.revision = self.revision.wrapping_add(1);
         self.pending.retain(|env| !delivered.contains(&env.seq));
         for seq in delivered_seqs {
             self.reports.remove(seq);
@@ -290,6 +295,7 @@ impl NodeInbox {
         {
             self.task_preview = None;
         }
+        self.revision = self.revision.wrapping_add(1);
         self.pending.retain(|env| {
             env.draft.kind != AgentMessageKind::Followup || env.draft.message_id != message_id
         });
@@ -307,6 +313,7 @@ impl NodeInbox {
                 mail.push_back(env);
             }
         }
+        self.revision = self.revision.wrapping_add(1);
         self.pending = mail;
         tasks
     }
