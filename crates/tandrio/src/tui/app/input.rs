@@ -92,7 +92,7 @@ impl TuiView {
     ) -> Option<InputEvent> {
         if self.permission.is_some()
             || self.question.is_some()
-            || self.overlays.delete.is_some()
+            || self.overlays.session_confirm.is_some()
             || self.overlays.rewind.is_some()
         {
             self.overlays.reset_detail_scroll_on_input();

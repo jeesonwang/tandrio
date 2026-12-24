@@ -476,7 +476,12 @@ impl TuiView {
                     "Enter choose · Esc",
                 )
             }
-        } else if self.overlays.delete.is_some() {
+        } else if self.overlays.is_open(OverlayKind::NewSessionConfirm) {
+            ActionHints::new(
+                "↑/↓ select · Enter choose · y stop and continue · n/Esc cancel",
+                "y stop · Esc",
+            )
+        } else if self.overlays.session_confirm.is_some() {
             ActionHints::new(
                 "↑/↓ select · Enter choose · y delete · n/Esc cancel",
                 "y delete · Esc",

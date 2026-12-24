@@ -9,6 +9,7 @@ use super::store::{valid_session_id, AgentRecord, SubagentStore, AGENT_RECORD_VE
 pub struct SubagentBoot {
     pub store: SubagentStore,
     pub records: Vec<AgentRecord>,
+    pub(super) pending_mail: Vec<(uuid::Uuid, protocol::AgentMessageDraft)>,
 }
 
 impl SubagentBoot {
@@ -16,6 +17,7 @@ impl SubagentBoot {
         Self {
             store,
             records: Vec::new(),
+            pending_mail: Vec::new(),
         }
     }
 
@@ -118,7 +120,12 @@ impl SubagentBoot {
             }
         }
 
-        Ok(Self { store, records })
+        let pending_mail = store.pending_mail()?;
+        Ok(Self {
+            store,
+            records,
+            pending_mail,
+        })
     }
 }
 

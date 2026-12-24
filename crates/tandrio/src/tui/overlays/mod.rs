@@ -1,7 +1,6 @@
 pub(crate) mod changes;
 pub(crate) mod context;
 pub(crate) mod copy;
-pub(crate) mod delete;
 pub(crate) mod detail_list;
 pub(crate) mod effort;
 pub(crate) mod fork;
@@ -17,6 +16,7 @@ pub(crate) mod rename;
 pub(crate) mod resume;
 pub(crate) mod rewind;
 pub(crate) mod roles;
+pub(crate) mod session_confirm;
 pub(crate) mod settings;
 mod setup;
 pub(crate) mod skills;
@@ -44,7 +44,6 @@ use shell::QueuedPromptView;
 pub(crate) use changes::ChangesState;
 pub(crate) use context::ContextPanel;
 pub(crate) use copy::CopyState;
-pub(crate) use delete::DeleteState;
 pub(crate) use detail_list::{DetailListKind, DetailListState};
 pub(crate) use effort::EffortState;
 pub(crate) use fork::ForkState;
@@ -56,6 +55,7 @@ pub(crate) use queue::QueueState;
 pub(crate) use rename::RenameState;
 pub(crate) use resume::ResumeState;
 pub(crate) use rewind::RewindState;
+use session_confirm::{SessionAction, SessionConfirmState};
 pub(crate) use skills::SkillsState;
 pub(crate) use subagents::SubagentsState;
 pub(crate) use tasks::TasksState;
@@ -136,7 +136,7 @@ pub(crate) struct OverlayLayout {
     pub fork_rows: usize,
     pub rename_rows: usize,
     pub rewind_rows: usize,
-    pub delete_rows: usize,
+    pub session_confirm_rows: usize,
 }
 
 pub(crate) struct OverlayHost {
@@ -162,7 +162,7 @@ pub(crate) struct OverlayHost {
     pub queue_prev_len: usize,
     pub rewind: Option<RewindState>,
     pub rewind_preview: shell::RewindPreview,
-    pub delete: Option<DeleteState>,
+    pub session_confirm: Option<SessionConfirmState>,
     pub settings: Option<std::sync::Arc<SettingsSnapshot>>,
     pub tasks: Option<TasksState>,
     pub changes: Option<ChangesState>,
@@ -196,7 +196,7 @@ impl Default for OverlayHost {
             queue_prev_len: 0,
             rewind: None,
             rewind_preview: Default::default(),
-            delete: None,
+            session_confirm: None,
             settings: None,
             tasks: None,
             changes: None,
@@ -378,7 +378,11 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Delete => {
-                self.delete = Some(DeleteState::confirm());
+                self.session_confirm = Some(SessionConfirmState::new(SessionAction::Delete));
+                OverlayAck::Hosted
+            }
+            OverlayOpen::NewSessionConfirm(choice) => {
+                self.session_confirm = Some(SessionConfirmState::new(SessionAction::New(choice)));
                 OverlayAck::Hosted
             }
             OverlayOpen::Settings { snapshot } => {
@@ -536,7 +540,11 @@ impl OverlayHost {
                 self.rewind = None;
                 self.rewind_preview = Default::default();
             }
-            OverlayKind::Delete => self.delete = None,
+            OverlayKind::Delete | OverlayKind::NewSessionConfirm => {
+                if self.is_open(kind) {
+                    self.session_confirm = None;
+                }
+            }
             OverlayKind::Settings => self.settings = None,
             OverlayKind::Tasks => self.tasks = None,
             OverlayKind::Changes => self.changes = None,
@@ -579,7 +587,7 @@ impl OverlayHost {
         self.hide_queue();
         self.rewind = None;
         self.rewind_preview = Default::default();
-        self.delete = None;
+        self.session_confirm = None;
         self.settings = None;
         self.tasks = None;
         self.changes = None;
@@ -672,7 +680,10 @@ impl OverlayHost {
             OverlayKind::Rename => self.rename.is_some(),
             OverlayKind::Queue => self.queue.is_some(),
             OverlayKind::Rewind => self.rewind.is_some(),
-            OverlayKind::Delete => self.delete.is_some(),
+            OverlayKind::Delete | OverlayKind::NewSessionConfirm => self
+                .session_confirm
+                .as_ref()
+                .is_some_and(|s| s.kind() == kind),
             OverlayKind::Settings => self.settings.is_some(),
             OverlayKind::Tasks => self.tasks.is_some(),
             OverlayKind::Changes => self.changes.is_some(),
@@ -680,13 +691,10 @@ impl OverlayHost {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
-        if self.delete.is_some() {
-            let event = delete::handle_key(self.delete.as_mut().unwrap(), key, ctx);
-            if matches!(
-                event,
-                Some(InputEvent::DeleteConfirm | InputEvent::DeleteCancel)
-            ) {
-                self.delete = None;
+        if let Some(confirm) = self.session_confirm.as_mut() {
+            let event = session_confirm::handle_key(confirm, key, ctx);
+            if event.is_some() {
+                self.session_confirm = None;
             }
             return event;
         }
@@ -1130,7 +1138,7 @@ impl OverlayHost {
                         )
                 })
                 .unwrap_or(0),
-            delete_rows: self.delete.as_ref().map(|_| 2).unwrap_or(0),
+            session_confirm_rows: self.session_confirm.as_ref().map(|_| 2).unwrap_or(0),
         }
     }
 

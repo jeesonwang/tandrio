@@ -29,6 +29,7 @@ pub struct AgentEnvelope {
     pub seq: u64,
     pub timing: DeliveryTiming,
     pub draft: AgentMessageDraft,
+    pub(super) mail_id: Option<uuid::Uuid>,
 }
 
 impl AgentEnvelope {
@@ -63,9 +64,23 @@ impl NodeInbox {
     }
 
     pub fn enqueue(&mut self, draft: AgentMessageDraft, timing: DeliveryTiming) -> u64 {
+        self.enqueue_with_receipt(draft, timing, None)
+    }
+
+    pub(super) fn enqueue_with_receipt(
+        &mut self,
+        draft: AgentMessageDraft,
+        timing: DeliveryTiming,
+        mail_id: Option<uuid::Uuid>,
+    ) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        self.pending.push_back(AgentEnvelope { seq, timing, draft });
+        self.pending.push_back(AgentEnvelope {
+            seq,
+            timing,
+            draft,
+            mail_id,
+        });
         seq
     }
 

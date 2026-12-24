@@ -31,7 +31,7 @@ impl AgentControlView {
         caller_path: AgentPath,
     ) -> Self {
         Self {
-            manager,
+            manager: manager.for_tool_calls(),
             caller_session_id: caller_session_id.into(),
             caller_path,
         }

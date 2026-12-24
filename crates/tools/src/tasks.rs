@@ -665,10 +665,11 @@ impl TaskRegistry {
         {
             let mut inner = self.inner.lock().expect("task registry");
             let snap = self.record_snapshot_locked(&id, &task);
+            let local_group = (task.pgid > 1).then_some(task.pgid);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
             if let Some(store) = inner.log_store.clone() {
-                store.register_task(&id, snap);
+                store.register_task_with_group(&id, snap, local_group);
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
                         let _ = store.sync_meta().await;
@@ -709,10 +710,11 @@ impl TaskRegistry {
                 inner.undelivered_count += 1;
             }
             let snap = self.record_snapshot_locked(&id, &task);
+            let local_group = (task.pgid > 1).then_some(task.pgid);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
             if let Some(store) = inner.log_store.clone() {
-                store.register_task(&id, snap);
+                store.register_task_with_group(&id, snap, local_group);
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
                         let _ = store.sync_meta().await;
@@ -949,6 +951,7 @@ impl TaskRegistry {
             .owner_session_id
             .clone();
 
+        let pgid = handle.local_process_group().unwrap_or_default();
         let task = BackgroundTask {
             command: command.clone(),
             handle: Some(handle),
@@ -958,7 +961,7 @@ impl TaskRegistry {
             cwd: cwd.clone(),
             started_at_ms,
             finished_at_ms: Mutex::new(None),
-            pgid: 0,
+            pgid,
             output,
             status: Arc::new(Mutex::new(TaskStatus::Running)),
             notify: Arc::new(Notify::new()),
@@ -993,10 +996,11 @@ impl TaskRegistry {
         {
             let mut inner = self.inner.lock().expect("task registry");
             let snap = self.record_snapshot_locked(&id, &task);
+            let local_group = (task.pgid > 1).then_some(task.pgid);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
             if let Some(store) = inner.log_store.clone() {
-                store.register_task(&id, snap);
+                store.register_task_with_group(&id, snap, local_group);
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
                         let _ = store.sync_meta().await;

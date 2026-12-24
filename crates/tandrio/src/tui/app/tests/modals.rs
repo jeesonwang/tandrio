@@ -284,6 +284,55 @@ fn delete_confirm_card_shows_permanent_delete_and_return_home_action() {
 }
 
 #[test]
+fn new_session_warning_requires_painted_consequences_and_defaults_to_cancel() {
+    let choice = crate::ui::NewSessionChoice {
+        source_session_id: "current".into(),
+        worktree: true,
+        remember: Some(crate::config::WorktreePreference::Always),
+    };
+    let open = OverlayCommand::Open(OverlayOpen::NewSessionConfirm(choice.clone()));
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(open.clone());
+    assert!(v.handle_crossterm(key('y')).is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Start a new session?"));
+    assert!(buffer_has(&v, "Stop agents and background tasks"));
+    assert!(buffer_has(&v, "(●) Cancel"));
+    assert!(!buffer_has(&v, "y delete"));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::NewSessionDecision(None))
+    );
+    for event in [
+        key('n'),
+        key_code(KeyCode::Esc),
+        key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    ] {
+        v.overlay(open.clone());
+        v.draw().unwrap();
+        assert_eq!(
+            v.handle_crossterm(event),
+            Some(InputEvent::NewSessionDecision(None))
+        );
+        assert!(!v.overlay_open(OverlayKind::NewSessionConfirm));
+    }
+    v.overlay(open.clone());
+    v.draw().unwrap();
+    assert_eq!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::NewSessionDecision(Some(choice)))
+    );
+    let mut narrow = TuiView::headless_for_test(22, 12);
+    narrow.overlay(open);
+    narrow.draw().unwrap();
+    assert!(narrow.handle_crossterm(key('y')).is_none());
+    assert_eq!(
+        narrow.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::NewSessionDecision(None))
+    );
+}
+
+#[test]
 fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Fork {

@@ -83,15 +83,14 @@ use super::file_mentions::{
 use super::input_box::{image_paths_from_paste, input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
 use super::overlays::{
-    changes as changes_overlay, copy as copy_overlay, delete as delete_overlay,
-    detail_list as detail_list_overlay, effort as effort_overlay, fork as fork_overlay,
-    help as help_overlay, mcps as mcps_overlay, model as model_overlay,
-    overlay_blocks_modified_char, permission as permission_overlay,
+    changes as changes_overlay, copy as copy_overlay, detail_list as detail_list_overlay,
+    effort as effort_overlay, fork as fork_overlay, help as help_overlay, mcps as mcps_overlay,
+    model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
     permissions as permissions_overlay, prompt_history as prompt_history_overlay,
     question as question_overlay, queue as queue_overlay, rename as rename_overlay,
-    resume as resume_overlay, rewind as rewind_overlay, settings as settings_overlay,
-    skills as skills_overlay, subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx,
-    OverlayHost, OverlayLayout, QueueState, RewindState,
+    resume as resume_overlay, rewind as rewind_overlay, session_confirm as session_confirm_overlay,
+    settings as settings_overlay, skills as skills_overlay, subagents as subagents_overlay,
+    tasks as tasks_overlay, OverlayCtx, OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{Edge, TextHit, TextPoint, TextSelection};
@@ -864,7 +863,7 @@ impl TuiView {
 
     fn tool_animation_active(&self) -> bool {
         if self.permission.is_some()
-            || self.overlays.delete.is_some()
+            || self.overlays.session_confirm.is_some()
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
             || self.overlays.prompt_history.is_some()

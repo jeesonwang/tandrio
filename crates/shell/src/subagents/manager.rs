@@ -788,6 +788,9 @@ type ChildControlFactory = Arc<dyn Fn(&str) -> Arc<dyn AgentControl> + Send + Sy
 #[derive(Clone)]
 pub struct AgentTreeManager {
     shared: Arc<SharedTree>,
+    // Host callers observe their own cancellation. Model tools must instead
+    // record the durable effect once an operation has committed.
+    report_committed_on_cancel: bool,
 }
 
 #[derive(Clone)]
@@ -2268,13 +2271,21 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             match session_ref.append_agent_message(env.draft).await {
                 Ok(_) => {}
                 Err(chat::ChatError::ContentBudgetExceeded) if is_result => {
-                    count += usize::from(
+                    let stored =
                         settle_result_budget_failure(&shared, &session_id, env.seq, &session_ref)
-                            .await?,
-                    );
+                            .await?;
+                    if stored {
+                        if let Some(id) = env.mail_id {
+                            shared.store.acknowledge_mail(id);
+                        }
+                        count += 1;
+                    }
                     continue;
                 }
                 Err(error) => return Err(error.to_string()),
+            }
+            if let Some(id) = env.mail_id {
+                shared.store.acknowledge_mail(id);
             }
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
@@ -2454,33 +2465,42 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                 })
         };
 
-        let resolved_terminal = if let Some(final_text) = completed_turn_text(outcome) {
-            let schema_and_role = {
-                let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                state.nodes_by_session.get(&session_id).and_then(|node| {
-                    node.creation_config.as_ref().and_then(|cfg| {
-                        cfg.output
-                            .as_ref()
-                            .map(|s| (node.role_name.clone(), s.clone()))
-                    })
-                })
-            };
-            schema_and_role.map(|(role_name, schema)| {
-                let resolved = resolve_terminal_output(
-                    AgentTurnStatus::Completed,
-                    final_text.to_owned(),
-                    false,
-                    Some((&role_name, &schema)),
-                );
-                (
-                    resolved.status,
-                    Some(resolved.preview),
-                    resolved.preview_truncated,
-                )
-            })
+        // Persist the parent receipt before publishing the settled status,
+        // handing off to a successor or deferring terminal routing. The event
+        // stream can arrive first and shares this turn's journal slot.
+        let partial = if matches!(outcome, TurnOutcome::Cancelled) {
+            partial_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .resolve_turn_capture(finished_turn_id, false)
+                .0
         } else {
-            None
+            String::new()
         };
+        let stopping = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state.admission_mode() != AdmissionMode::Open
+                || shared.fence.is_closed()
+                || state
+                    .runtimes_by_session
+                    .get(&session_id)
+                    .is_some_and(|rt| rt.stopping)
+        };
+        let (status, body) = turn_status_and_body_from_outcome(outcome, &partial, stopping);
+        let (output, structured) = resolve_turn_output(&shared, &session_id, status, body, false);
+        let _ = journal_terminal(
+            &shared,
+            &session_id,
+            self.runtime_gen,
+            finished_turn_id,
+            &output,
+            false,
+        );
+        let resolved_terminal = structured.then_some((
+            output.status,
+            Some(output.preview),
+            output.preview_truncated,
+        ));
 
         let (next, stopping_or_closed, claimed_record, should_emit_claim, later_wakes) = {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -2675,7 +2695,70 @@ impl AgentInboxDrainer for NodeInboxDrainer {
     }
 }
 
+/// Restore only passive mail to the original live tree. Never turn a
+/// recovered notification into a new turn or copy it into a history-only fork.
+fn restore_mail(state: &mut TreeState, id: uuid::Uuid, draft: AgentMessageDraft) -> bool {
+    let Some(sender) = state.nodes_by_session.get(&draft.sender_session_id) else {
+        return false;
+    };
+    if sender.history_only || sender.canonical_path != draft.sender_path {
+        return false;
+    }
+    let summary = match (draft.kind, &draft.turn_id, draft.status) {
+        (AgentMessageKind::TurnResult, Some(turn), Some(status))
+            if sender.parent_session_id.as_ref() == Some(&draft.recipient_session_id)
+                && draft.message_id
+                    == format!("turn-result:{}:{turn}", draft.sender_session_id) =>
+        {
+            format!(
+                "turn {turn} ({})",
+                status_label(super::tree::agent_status_from_turn_status(status))
+            )
+        }
+        (AgentMessageKind::Message, None, None) => "note received".to_owned(),
+        _ => return false,
+    };
+    let Some(node) = state.nodes_by_session.get_mut(&draft.recipient_session_id) else {
+        return false;
+    };
+    if node.history_only
+        || node.canonical_path != draft.recipient_path
+        || node.status == AgentStatus::Shutdown
+    {
+        return false;
+    }
+    let seq = node
+        .inbox
+        .enqueue_with_receipt(draft.clone(), DeliveryTiming::Note, Some(id));
+    node.activity_log.push(
+        Some(seq),
+        Some(draft.message_id),
+        draft.sender_path,
+        draft.kind,
+        draft.turn_id,
+        summary,
+    );
+    true
+}
+
 impl AgentTreeManager {
+    pub(super) fn for_tool_calls(mut self) -> Self {
+        self.report_committed_on_cancel = true;
+        self
+    }
+
+    fn committed_receipt<T>(
+        &self,
+        receipt: T,
+        error: Option<SubagentError>,
+    ) -> Result<T, SubagentError> {
+        match error {
+            None => Ok(receipt),
+            Some(SubagentError::Cancelled) if self.report_committed_on_cancel => Ok(receipt),
+            Some(error) => Err(error),
+        }
+    }
+
     pub fn new(
         root: &SessionHandle,
         factory: ChildSessionFactory,
@@ -2697,6 +2780,12 @@ impl AgentTreeManager {
                 record.canonical_path.clone(),
                 PathEntry::Committed(record.session_id.clone()),
             );
+        }
+
+        for (id, draft) in boot.pending_mail {
+            if !restore_mail(&mut tree_state, id, draft) {
+                tracing::warn!(%id, "skipping stale or invalid pending agent message");
+            }
         }
 
         let root_taint = root_ref
@@ -2876,7 +2965,10 @@ impl AgentTreeManager {
             }
         }
 
-        let manager = Self { shared };
+        let manager = Self {
+            shared,
+            report_committed_on_cancel: false,
+        };
         root.cleanup_coordinator().bind_manager(manager.clone());
         manager
     }
@@ -4233,10 +4325,7 @@ impl AgentTreeManager {
             }
         };
 
-        match post_accept_err {
-            Some(err) => Err(err),
-            None => Ok(result),
-        }
+        self.committed_receipt(result, post_accept_err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4662,8 +4751,7 @@ impl AgentTreeManager {
                                 summary,
                             );
                             pending.set_accepted_before_commit(true, send_result);
-                            let _ = pending.commit_now().await;
-                            return Err(err);
+                            return self.committed_receipt(pending.commit_now().await, Some(err));
                         }
                         AcceptProbeVerdict::Rejected { actor_closed, .. } => {
                             pending.rollback_now(err.clone(), actor_closed).await;
@@ -4787,12 +4875,7 @@ impl AgentTreeManager {
 
                 self.park_gate_uninterruptible(ManagerPausePoint::AfterAcceptBeforeCommit)
                     .await;
-                let committed = pending.commit_now().await;
-                if let Some(err) = post_accept_err {
-                    Err(err)
-                } else {
-                    Ok(committed)
-                }
+                self.committed_receipt(pending.commit_now().await, post_accept_err)
             }
         }
     }
@@ -4889,6 +4972,16 @@ impl AgentTreeManager {
             }
         };
 
+        // An unloaded recipient has no actor that could persist this note.
+        // Finish the durable write before returning an accepted receipt.
+        let mail_id = pin.is_none().then(uuid::Uuid::now_v7);
+        if let Some(id) = mail_id {
+            if let Err(err) = self.shared.store.save_mail(id, &draft) {
+                let _ = taint_guard.rollback_pre_accept().await;
+                op_guard.rollback(err.clone());
+                return Err(err);
+            }
+        }
         let enqueue_res: Result<(u64, Option<SessionRef>), SubagentError> = (|| {
             let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             ensure_open(&state)?;
@@ -4919,7 +5012,9 @@ impl AgentTreeManager {
             }
 
             let node = state.nodes_by_session.get_mut(target_sid).expect("checked");
-            let seq = node.inbox.enqueue(draft, DeliveryTiming::Note);
+            let seq = node
+                .inbox
+                .enqueue_with_receipt(draft, DeliveryTiming::Note, mail_id);
             if is_idle_resident {
                 node.in_flight_delivery_count += 1;
                 node.in_flight_message_ids.insert(message_id.clone());
@@ -4949,6 +5044,9 @@ impl AgentTreeManager {
         let (inbox_seq, idle_flush_ref) = match enqueue_res {
             Ok(v) => v,
             Err(err) => {
+                if let Some(id) = mail_id {
+                    self.shared.store.acknowledge_mail(id);
+                }
                 drop(pin);
                 let _ = taint_guard.rollback_pre_accept().await;
                 op_guard.rollback(err.clone());
@@ -4988,7 +5086,10 @@ impl AgentTreeManager {
                 )
                 .await
             {
-                let _ = pending.resolve_idle_note_now(err.clone(), false).await;
+                let delivered = pending.resolve_idle_note_now(err.clone(), false).await;
+                if delivered {
+                    return self.committed_receipt(send_result, Some(err));
+                }
                 return Err(err);
             }
 
@@ -5036,16 +5137,18 @@ impl AgentTreeManager {
                             "note received",
                         );
                         pending.set_accepted_before_commit(true, send_result);
-                        let _ = pending.commit_now().await;
-                        return Err(err);
+                        return self.committed_receipt(pending.commit_now().await, Some(err));
                     }
                     AcceptProbeVerdict::Rejected {
                         err: probe_err,
                         actor_closed: true,
                     } => {
-                        let _ = pending
+                        let delivered = pending
                             .resolve_idle_note_now(probe_err, !is_target_root)
                             .await;
+                        if delivered {
+                            return self.committed_receipt(send_result, Some(err));
+                        }
                         return Err(err);
                     }
                     AcceptProbeVerdict::Rejected {
@@ -5053,7 +5156,10 @@ impl AgentTreeManager {
                         ..
                     }
                     | AcceptProbeVerdict::CheckPendingOnly => {
-                        let _ = pending.resolve_idle_note_now(err.clone(), false).await;
+                        let delivered = pending.resolve_idle_note_now(err.clone(), false).await;
+                        if delivered {
+                            return self.committed_receipt(send_result, Some(err));
+                        }
                         return Err(err);
                     }
                 }
@@ -5124,18 +5230,24 @@ impl AgentTreeManager {
                     Err(cancel_err) => match pending.probe_and_mark_accept(!is_target_root) {
                         AcceptProbeVerdict::Accepted => Some(cancel_err),
                         AcceptProbeVerdict::Rejected { actor_closed, .. } => {
-                            let _ = pending
+                            let delivered = pending
                                 .resolve_idle_note_now(
                                     cancel_err.clone(),
                                     actor_closed && !is_target_root,
                                 )
                                 .await;
+                            if delivered {
+                                return self.committed_receipt(send_result, Some(cancel_err));
+                            }
                             return Err(cancel_err);
                         }
                         AcceptProbeVerdict::CheckPendingOnly => {
-                            let _ = pending
+                            let delivered = pending
                                 .resolve_idle_note_now(cancel_err.clone(), false)
                                 .await;
+                            if delivered {
+                                return self.committed_receipt(send_result, Some(cancel_err));
+                            }
                             return Err(cancel_err);
                         }
                     },
@@ -5154,8 +5266,7 @@ impl AgentTreeManager {
             );
             pending.set_accepted_before_commit(true, send_result.clone());
             if let Some(err) = post_accept_err {
-                let _ = pending.commit_now().await;
-                return Err(err);
+                return self.committed_receipt(pending.commit_now().await, Some(err));
             }
             pending
         } else {
@@ -6064,6 +6175,7 @@ impl AgentTreeManager {
         // if the tool future is dropped before the actor acknowledges the turn.
         let shared = Arc::clone(&self.shared);
         let cancel = cancel.clone();
+        let report_committed = self.report_committed_on_cancel;
         let (reply, response) = oneshot::channel();
         tokio::spawn(async move {
             let _fence = fence_token;
@@ -6072,8 +6184,8 @@ impl AgentTreeManager {
             let outcome = if let Some(running) = running {
                 tokio::select! {
                     biased;
+                    _ = cancel.cancelled(), if !report_committed => Err(SubagentError::Cancelled),
                     _ = reply.closed() => Err(SubagentError::Cancelled),
-                    _ = cancel.cancelled() => Err(SubagentError::Cancelled),
                     _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                     _ = shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                     settled = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, running.settle(&shared, &target_sid)) => {
@@ -9022,6 +9134,92 @@ async fn reserve_residency_slot_with_eviction(
     }
 }
 
+fn notify_eviction_stop(
+    shared: &SharedTree,
+    victim: &str,
+    unloaded: bool,
+    stopped: &[String],
+    uncertain: &[String],
+) {
+    if stopped.is_empty() && uncertain.is_empty() {
+        return;
+    }
+    let id = uuid::Uuid::now_v7();
+    let draft = {
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(child) = state.nodes_by_session.get(victim) else {
+            return;
+        };
+        let Some(parent_id) = &child.parent_session_id else {
+            return;
+        };
+        let Some(parent) = state.nodes_by_session.get(parent_id) else {
+            return;
+        };
+        if parent.status == AgentStatus::Shutdown {
+            return;
+        }
+        let sender_path = &child.canonical_path;
+        let mut body = if unloaded {
+            format!("Tandrio unloaded {sender_path} to make room at the resident limit.")
+        } else {
+            format!("Tandrio could not finish unloading {sender_path} at the resident limit.")
+        };
+        if !stopped.is_empty() {
+            body.push_str(&format!(
+                " Background Bash tasks stopped: {}.",
+                stopped.join(", ")
+            ));
+        }
+        if !uncertain.is_empty() {
+            body.push_str(&format!(
+                " Cleanup unconfirmed for {}. Check before retrying.",
+                uncertain.join(", ")
+            ));
+        }
+        AgentMessageDraft {
+            message_id: id.to_string(),
+            sender_session_id: victim.to_string(),
+            sender_path: sender_path.clone(),
+            recipient_session_id: parent_id.clone(),
+            recipient_path: parent.canonical_path.clone(),
+            kind: AgentMessageKind::Message,
+            turn_id: None,
+            status: None,
+            body,
+            truncated: false,
+        }
+    };
+    // Publish only after the durable write. A concurrent drain can then
+    // acknowledge the entry without racing a late writer.
+    if let Err(error) = shared.store.save_mail(id, &draft) {
+        tracing::warn!(%id, %error, "eviction notification is only in memory");
+    }
+    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+    let recipient = &draft.recipient_session_id;
+    let Some(parent) = state
+        .nodes_by_session
+        .get_mut(recipient)
+        .filter(|node| node.status != AgentStatus::Shutdown)
+    else {
+        drop(state);
+        shared.store.acknowledge_mail(id);
+        return;
+    };
+    let seq = parent
+        .inbox
+        .enqueue_with_receipt(draft.clone(), DeliveryTiming::Note, Some(id));
+    parent.activity_log.push(
+        Some(seq),
+        Some(draft.message_id),
+        draft.sender_path,
+        draft.kind,
+        None,
+        draft.body,
+    );
+    flush_idle_recipient(shared, &state, recipient);
+}
+
 async fn try_evict_one_resident(
     shared: &Arc<SharedTree>,
     excluded: &mut HashSet<String>,
@@ -9147,6 +9345,7 @@ async fn try_evict_one_resident(
             let _reload_guard = reload_guard;
             let _write_guard = write_guard;
 
+            let running = victim_handle.running_tasks();
             let shutdown_res = victim_handle.shutdown_with_report().await;
             let cleanup_ok = match shutdown_res {
                 Ok(report) => {
@@ -9161,6 +9360,30 @@ async fn try_evict_one_resident(
                 Err(msg) => Err(msg),
             };
 
+            // Shutdown can stop some commands even if another misses the
+            // deadline. Never attribute a concurrent natural exit to eviction.
+            let mut stopped = Vec::new();
+            let mut uncertain = Vec::new();
+            let tasks = victim_handle.tasks();
+            for task in running {
+                match tasks
+                    .as_ref()
+                    .and_then(|tasks| tasks.record_snapshot(&task.id))
+                {
+                    Some(snap)
+                        if snap.cleanup_unconfirmed || snap.phase != tools::TaskPhase::Terminal =>
+                    {
+                        uncertain.push(task.id)
+                    }
+                    Some(snap)
+                        if snap.termination == Some(tools::TerminationReason::SessionClosed) =>
+                    {
+                        stopped.push(task.id)
+                    }
+                    None if cleanup_ok.is_err() => uncertain.push(task.id),
+                    _ => {}
+                }
+            }
             match cleanup_ok {
                 Ok(()) => {
                     let _ = victim_handle.shutdown_history().await;
@@ -9197,6 +9420,13 @@ async fn try_evict_one_resident(
                     if let Some(rec) = rec {
                         let _ = shared_task.store.write_record(&rec);
                     }
+                    notify_eviction_stop(
+                        &shared_task,
+                        &victim_sid_task,
+                        true,
+                        &stopped,
+                        &uncertain,
+                    );
                     emit_subagent_updated(&shared_task, &victim_sid_task);
                     shared_task.turn_settled.notify_waiters();
                     let _ = tx.send(Ok(()));
@@ -9223,6 +9453,13 @@ async fn try_evict_one_resident(
                             }
                         }
                     }
+                    notify_eviction_stop(
+                        &shared_task,
+                        &victim_sid_task,
+                        false,
+                        &stopped,
+                        &uncertain,
+                    );
                     let _ = tx.send(Err(SubagentError::Runtime(msg)));
                 }
             }
@@ -9313,6 +9550,99 @@ fn resolve_terminal_output(
     }
 }
 
+fn resolve_turn_output(
+    shared: &SharedTree,
+    session_id: &str,
+    status: AgentTurnStatus,
+    message: Option<String>,
+    truncated: bool,
+) -> (ResolvedTerminalOutput, bool) {
+    let schema_and_role = if status == AgentTurnStatus::Completed {
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        state.nodes_by_session.get(session_id).and_then(|node| {
+            node.creation_config.as_ref().and_then(|cfg| {
+                cfg.output
+                    .as_ref()
+                    .map(|s| (node.role_name.clone(), s.clone()))
+            })
+        })
+    } else {
+        None
+    };
+    let resolved = resolve_terminal_output(
+        status,
+        message.unwrap_or_default(),
+        truncated,
+        schema_and_role
+            .as_ref()
+            .map(|(name, schema)| (name.as_str(), schema)),
+    );
+    (resolved, schema_and_role.is_some())
+}
+
+/// Return the same durable receipt to both terminal producers. Only the
+/// winner of record_turn_terminal publishes it to the parent's inbox.
+fn journal_terminal(
+    shared: &SharedTree,
+    session_id: &str,
+    generation: u64,
+    turn_id: &str,
+    output: &ResolvedTerminalOutput,
+    truncated: bool,
+) -> Option<(AgentMessageDraft, Option<uuid::Uuid>)> {
+    let (slot, draft) = {
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        if state.admission_mode() == AdmissionMode::Closed {
+            return None;
+        }
+        let slot = state.terminal_mail_slot(session_id, generation, turn_id)?;
+        let sender = state.nodes_by_session.get(session_id)?;
+        let parent_id = sender.parent_session_id.as_ref()?;
+        let parent = state.nodes_by_session.get(parent_id)?;
+        if parent.status == AgentStatus::Shutdown
+            || (!parent.is_root()
+                && !state.runtimes_by_session.contains_key(parent_id)
+                && !parent.resumable)
+        {
+            return None;
+        }
+        let (body, truncated) = if let Some(id) = state.dropped_origin(session_id, turn_id) {
+            (
+                format!("turn {turn_id} (follow-up {id} cancelled)"),
+                truncated,
+            )
+        } else if let Some(full) = &output.full_result {
+            (full.clone(), truncated)
+        } else {
+            (output.preview.clone(), output.preview_truncated)
+        };
+        (
+            slot,
+            AgentMessageDraft {
+                message_id: format!("turn-result:{session_id}:{turn_id}"),
+                sender_session_id: session_id.into(),
+                sender_path: sender.canonical_path.clone(),
+                recipient_session_id: parent_id.clone(),
+                recipient_path: parent.canonical_path.clone(),
+                kind: AgentMessageKind::TurnResult,
+                turn_id: Some(turn_id.to_owned()),
+                status: Some(output.status),
+                body,
+                truncated,
+            },
+        )
+    };
+    let mut saved = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if saved.is_none() {
+        let id = uuid::Uuid::now_v7();
+        match shared.store.save_mail(id, &draft) {
+            Ok(()) => *saved = Some(id),
+            Err(error) => tracing::warn!(%id, %error, "could not persist terminal notification"),
+        }
+    }
+    Some((draft, *saved))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "The turn identity, parent preview, and last assistant message are distinct routing inputs"
@@ -9327,34 +9657,15 @@ async fn route_turn_terminal_shared(
     truncated: bool,
     last_assistant_message: Option<String>,
 ) {
+    let (output, _) = resolve_turn_output(shared, session_id, status, message, truncated);
+    let mail = journal_terminal(shared, session_id, runtime_gen, turn_id, &output, truncated);
     park_terminal_route_gate(shared).await;
-    let raw_text = message.unwrap_or_default();
-    let schema_and_role = if status == AgentTurnStatus::Completed {
-        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        state.nodes_by_session.get(session_id).and_then(|node| {
-            node.creation_config.as_ref().and_then(|cfg| {
-                cfg.output
-                    .as_ref()
-                    .map(|s| (node.role_name.clone(), s.clone()))
-            })
-        })
-    } else {
-        None
-    };
     let ResolvedTerminalOutput {
         status,
         preview,
         preview_truncated,
-        full_result,
-    } = resolve_terminal_output(
-        status,
-        raw_text,
-        truncated,
-        schema_and_role
-            .as_ref()
-            .map(|(role_name, schema)| (role_name.as_str(), schema)),
-    );
-
+        ..
+    } = output;
     let (sender_record, parent_session_id, parent_pin, parent_gen, parent_idle_flush) = {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
         let disp = state.record_turn_terminal(
@@ -9392,9 +9703,6 @@ async fn route_turn_terminal_shared(
             Some(id) => format!("turn {turn_id} (follow-up {id} cancelled)"),
             None => format!("turn {} ({})", turn_id, status_label(agent_status)),
         };
-        let full_result = dropped_origin
-            .map(|_| summary_label.clone())
-            .or(full_result);
         let mut undelivered_reason_str: Option<&'static str> = None;
         let mut parent_pin = None;
         let mut parent_gen = None;
@@ -9442,29 +9750,20 @@ async fn route_turn_terminal_shared(
                             .get(parent_id)
                             .is_some_and(|pnode| pnode.status != AgentStatus::Running);
 
-                    let msg_id = format!("turn-result:{session_id}:{turn_id}");
-                    let (body, message_truncated) = match full_result {
-                        Some(body) => (body, truncated),
-                        None => (preview, preview_truncated),
-                    };
-                    let draft = AgentMessageDraft {
-                        message_id: msg_id.clone(),
-                        sender_session_id: session_id.to_string(),
-                        sender_path: sender_path.clone(),
-                        recipient_session_id: parent_id.clone(),
-                        recipient_path: state
+                    if let Some((draft, mail_id)) = mail {
+                        if mail_id.is_none() {
+                            undelivered_reason_str =
+                                Some("could not persist terminal notification");
+                        }
+                        let msg_id = draft.message_id.clone();
+                        let pnode = state
                             .nodes_by_session
-                            .get(parent_id)
-                            .map(|n| n.canonical_path.clone())
-                            .unwrap_or_default(),
-                        kind: AgentMessageKind::TurnResult,
-                        turn_id: Some(turn_id.to_string()),
-                        status: Some(status),
-                        body,
-                        truncated: message_truncated,
-                    };
-                    if let Some(pnode) = state.nodes_by_session.get_mut(parent_id) {
-                        let inbox_seq = pnode.inbox.enqueue(draft, DeliveryTiming::Note);
+                            .get_mut(parent_id)
+                            .expect("validated parent");
+                        let inbox_seq =
+                            pnode
+                                .inbox
+                                .enqueue_with_receipt(draft, DeliveryTiming::Note, mail_id);
                         pnode.activity_log.push(
                             Some(inbox_seq),
                             Some(msg_id),

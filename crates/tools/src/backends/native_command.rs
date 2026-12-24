@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::ExitStatus;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::process_group::{
+    group_is_gone, pgid_has_live_members, reap_leader, spawn_pgid_leader_with_pipes, stop_leader,
+    terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard, LeaderExit,
+};
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -25,8 +28,6 @@ use super::{BackendError, BackendResult};
 
 const OUTPUT_BUDGET: usize = 32 * 1024;
 const STREAM_FLUSH: usize = 512;
-const SIGTERM_GRACE: Duration = Duration::from_millis(200);
-const WAIT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 pub struct NativeCommandBackend {
     creates: AtomicUsize,
@@ -128,12 +129,16 @@ struct Shared {
     kill: CancellationToken,
     output_failure: CancellationToken,
     output_failed: AtomicBool,
+    cleanup_unconfirmed: AtomicBool,
+    drain_incomplete: AtomicBool,
     dump: Mutex<Option<OwnedStateDump>>,
     owner: protocol::ExecutionOwner,
     live: Option<Arc<Mutex<String>>>,
 }
 
 struct NativeHandle {
+    reaped: CancellationToken,
+    pgid: i32,
     shared: Arc<Shared>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
 }
@@ -217,7 +222,7 @@ impl NativeCommandBackend {
             Some(dump) => append_shell_state_capture(&spec.command, dump.path()),
             None => spec.command.clone(),
         };
-        let mut command = shell_command(
+        let command = shell_command(
             &command,
             &spec.cwd,
             &spec.env,
@@ -228,14 +233,9 @@ impl NativeCommandBackend {
             return Err(BackendError::cancelled().into());
         }
         before_spawn()?;
-        let mut child = command
-            .spawn()
+        let (child, stdout, stderr) = spawn_pgid_leader_with_pipes(command)
             .map_err(|err| BackendError::io(err.to_string()))?;
-        let Some(pid) = child.id() else {
-            return Err(BackendError::io("no pid").into());
-        };
         self.spawns.fetch_add(1, Ordering::SeqCst);
-        let pgid = pid as i32;
         let deadline = if spec.deadline == Duration::MAX {
             None
         } else {
@@ -249,13 +249,15 @@ impl NativeCommandBackend {
             kill: CancellationToken::new(),
             output_failure: CancellationToken::new(),
             output_failed: AtomicBool::new(false),
+            cleanup_unconfirmed: AtomicBool::new(false),
+            drain_incomplete: AtomicBool::new(false),
             dump: Mutex::new(dump),
             owner: spec.owner,
             live: spec.live_output,
         });
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let drain_expired = CancellationToken::new();
         let sinks = StreamSinks {
+            drain_expired: drain_expired.clone(),
             text: spec.stream,
             bytes: spec.byte_stream,
             raw_log_sink: spec.raw_log_sink,
@@ -268,9 +270,11 @@ impl NativeCommandBackend {
         let stdout_task =
             tokio::spawn(read_pipe(stdout, Arc::clone(&shared), false, sinks.clone()));
         let stderr_task = tokio::spawn(read_pipe(stderr, Arc::clone(&shared), true, sinks));
+        let pgid = child.pgid();
+        let reaped = child.reap_notification();
         let supervisor = tokio::spawn(supervise(
             child,
-            pgid,
+            drain_expired,
             stdout_task,
             stderr_task,
             deadline,
@@ -278,6 +282,8 @@ impl NativeCommandBackend {
             Arc::clone(&shared),
         ));
         Ok(Arc::new(NativeHandle {
+            reaped,
+            pgid,
             shared,
             supervisor: Mutex::new(Some(supervisor)),
         }))
@@ -286,6 +292,10 @@ impl NativeCommandBackend {
 
 #[async_trait]
 impl CommandHandle for NativeHandle {
+    fn local_process_group(&self) -> Option<i32> {
+        Some(self.pgid)
+    }
+
     async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput> {
         Ok(snapshot_output(&self.shared, cursor))
     }
@@ -328,6 +338,16 @@ impl CommandHandle for NativeHandle {
         if !finished {
             return Err(BackendError::io("command completion is not confirmed"));
         }
+        if self.shared.cleanup_unconfirmed.load(Ordering::Acquire) {
+            // A delayed reaper may have finished since the previous attempt.
+            // Never send a terminating signal after releasing ownership.
+            if !self.reaped.is_cancelled() || !group_is_gone(self.pgid) {
+                return Err(BackendError::io("process group cleanup unconfirmed"));
+            }
+            self.shared
+                .cleanup_unconfirmed
+                .store(false, Ordering::Release);
+        }
         let mut slot = self.shared.dump.lock().expect("state dump");
         if let Some(dump) = slot.as_mut() {
             dump.cleanup(&self.shared.owner)
@@ -350,11 +370,7 @@ fn shell_command(
     cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
+        .stdin(std::process::Stdio::null());
     if let Some(inherited) =
         approved_environment.and_then(ShellEnvironmentEvidence::native_inherited)
     {
@@ -380,67 +396,91 @@ fn shell_command(
 }
 
 async fn supervise(
-    mut child: Child,
-    pgid: i32,
+    mut child: ChildOwnershipGuard,
+    drain_expired: CancellationToken,
     stdout_task: JoinHandle<Option<StreamStop>>,
     stderr_task: JoinHandle<Option<StreamStop>>,
     deadline: Option<tokio::time::Instant>,
     cancel: CancellationToken,
     shared: Arc<Shared>,
 ) {
-    enum Stop {
-        Exited(ExitStatus),
-        Timeout(ExitStatus),
-        Cancelled(ExitStatus),
-        Killed(ExitStatus),
-        OutputFailed(ExitStatus),
-    }
     let stop = tokio::select! {
         biased;
-        waited = child.wait() => Stop::Exited(match waited {
-            Ok(status) => status,
-            Err(_) => wait_until_reaped(&mut child).await,
-        }),
+        status = wait_leader_unreaped(&mut child, None) => Ok(status),
         _ = async {
-            if let Some(at) = deadline {
-                tokio::time::sleep_until(at).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {
-            signal_group(pgid, libc::SIGTERM);
-            Stop::Timeout(reap_after_signal(&mut child, pgid).await)
-        }
-        _ = cancel.cancelled() => {
-            signal_group(pgid, libc::SIGTERM);
-            Stop::Cancelled(reap_after_signal(&mut child, pgid).await)
-        }
-        _ = shared.kill.cancelled() => {
-            signal_group(pgid, libc::SIGTERM);
-            Stop::Killed(reap_after_signal(&mut child, pgid).await)
-        }
-        _ = shared.output_failure.cancelled() => {
-            signal_group(pgid, libc::SIGTERM);
-            Stop::OutputFailed(reap_after_signal(&mut child, pgid).await)
+            if let Some(at) = deadline { tokio::time::sleep_until(at).await; }
+            else { std::future::pending::<()>().await; }
+        } => Err(StreamStop::TimedOut),
+        _ = cancel.cancelled() => Err(StreamStop::Cancelled),
+        _ = shared.kill.cancelled() => Err(StreamStop::Killed),
+        _ = shared.output_failure.cancelled() => Err(StreamStop::PeerFailed),
+    };
+    let timed_out = matches!(stop, Err(StreamStop::TimedOut));
+    let cancelled = matches!(stop, Err(StreamStop::Cancelled));
+    let stopping = stop.is_err();
+    let status = match stop {
+        Ok(status) => status,
+        Err(_) => stop_leader(&mut child).await,
+    };
+
+    // Pin the PGID with the unreaped leader while descendants can still
+    // inherit pipes. Never signal a group after releasing its leader PID.
+    let cleanup = child.ownership_valid()
+        && !matches!(
+            pgid_has_live_members(child.pgid(), child.leader_pid()),
+            Ok(false)
+        );
+    let mut unconfirmed = !matches!(status, LeaderExit::Exited(_) | LeaderExit::Signaled(_));
+    if !cleanup {
+        unconfirmed |= reap_leader(&mut child).is_err();
+    }
+    let readers = async { tokio::join!(stdout_task, stderr_task) };
+    tokio::pin!(readers);
+    // Bound inherited pipe reads, not admission of bytes already read. A
+    // reliable output observer has its own budget and cancellation deadline.
+    let drained = tokio::select! {
+        result = &mut readers => Some(result),
+        _ = tokio::time::sleep(crate::tasks::DEFAULT_PIPE_DRAIN) => {
+            drain_expired.cancel();
+            None
         }
     };
-    let stdout_stop = stdout_task.await.ok().flatten();
-    let stderr_stop = stderr_task.await.ok().flatten();
+    if cleanup {
+        let urgent = stopping
+            || cancel.is_cancelled()
+            || shared.kill.is_cancelled()
+            || deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+        unconfirmed |= terminate_controlled_pgid(&mut child, urgent)
+            .await
+            .cleanup_unconfirmed;
+        unconfirmed |= reap_leader(&mut child).is_err();
+    }
+    let (stdout, stderr) = match drained {
+        Some(result) => result,
+        None => readers.await,
+    };
+    let stdout_stop = stdout.ok().flatten();
+    let stderr_stop = stderr.ok().flatten();
+    shared
+        .cleanup_unconfirmed
+        .store(unconfirmed, Ordering::Release);
     publish_live(&shared);
     let shell = {
         let dump = shared.dump.lock().expect("state dump");
         dump.as_ref().and_then(OwnedStateDump::read_snapshot)
     };
-    let (status, timed_out, cancelled) = match stop {
-        Stop::Exited(status) | Stop::Killed(status) | Stop::OutputFailed(status) => {
-            (status, false, false)
-        }
-        Stop::Timeout(status) => (status, true, false),
-        Stop::Cancelled(status) => (status, false, true),
+    let (code, signal) = match status {
+        LeaderExit::Exited(code) => (Some(code), None),
+        LeaderExit::Signaled(sig) => (None, Some(sig)),
+        LeaderExit::OwnershipLost | LeaderExit::WaitError(_) => (None, None),
     };
-    let mut exit = exit_from_status(status);
-    exit.timed_out = timed_out;
-    exit.cancelled = cancelled;
+    let mut exit = CommandExit {
+        code,
+        signal,
+        timed_out,
+        cancelled,
+        shell,
+    };
     let stream_stops = [stdout_stop, stderr_stop];
     if !exit.timed_out && !exit.cancelled && !shared.output_failed.load(Ordering::Acquire) {
         if stream_stops.contains(&Some(StreamStop::TimedOut)) {
@@ -452,65 +492,8 @@ async fn supervise(
             exit.cancelled = true;
         }
     }
-    exit.shell = shell;
     *shared.exit.lock().expect("exit") = Some(exit);
     shared.notify.notify_waiters();
-}
-
-fn exit_from_status(status: ExitStatus) -> CommandExit {
-    if let Some(code) = status.code() {
-        return CommandExit {
-            code: Some(code),
-            signal: None,
-            timed_out: false,
-            cancelled: false,
-            shell: None,
-        };
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return CommandExit {
-                code: None,
-                signal: Some(signal),
-                timed_out: false,
-                cancelled: false,
-                shell: None,
-            };
-        }
-    }
-    CommandExit {
-        code: None,
-        signal: Some(0),
-        timed_out: false,
-        cancelled: false,
-        shell: None,
-    }
-}
-
-async fn reap_after_signal(child: &mut Child, pgid: i32) -> ExitStatus {
-    // Keep the group leader unreaped during the grace period. Its PID cannot
-    // then be reused while descendants still need the final group signal.
-    tokio::time::sleep(SIGTERM_GRACE).await;
-    signal_group(pgid, libc::SIGKILL);
-    wait_until_reaped(child).await
-}
-
-async fn wait_until_reaped(child: &mut Child) -> ExitStatus {
-    loop {
-        match child.wait().await {
-            Ok(status) => return status,
-            Err(_) => tokio::time::sleep(WAIT_RETRY_DELAY).await,
-        }
-    }
-}
-
-fn signal_group(pgid: i32, sig: i32) {
-    if pgid <= 0 {
-        return;
-    }
-    let _ = unsafe { libc::kill(-pgid, sig) };
 }
 
 struct ProjectedStream {
@@ -613,7 +596,9 @@ fn snapshot_output(shared: &Shared, cursor: Option<OutputCursor>) -> CommandOutp
         let acc = shared.stderr.lock().expect("stderr");
         project_stream(&acc, cursor.map(|cursor| cursor.stderr))
     };
-    let truncated = stdout.total > stdout.budget || stderr.total > stderr.budget;
+    let truncated = shared.drain_incomplete.load(Ordering::Acquire)
+        || stdout.total > stdout.budget
+        || stderr.total > stderr.budget;
     CommandOutput {
         stdout: stdout.head,
         stderr: stderr.head,
@@ -651,6 +636,7 @@ fn publish_live(shared: &Shared) {
 
 #[derive(Clone)]
 struct StreamSinks {
+    drain_expired: CancellationToken,
     text: Option<Arc<dyn Fn(String) + Send + Sync>>,
     bytes: Option<ByteStream>,
     raw_log_sink: Option<RawLogSink>,
@@ -708,7 +694,7 @@ impl Drop for ReaderGuard {
 }
 
 async fn read_pipe(
-    pipe: Option<impl AsyncRead + Unpin>,
+    pipe: impl AsyncRead + Unpin,
     shared: Arc<Shared>,
     is_stderr: bool,
     sinks: StreamSinks,
@@ -726,23 +712,35 @@ async fn read_pipe(
 }
 
 async fn read_pipe_inner(
-    pipe: Option<impl AsyncRead + Unpin>,
+    pipe: impl AsyncRead + Unpin,
     shared: Arc<Shared>,
     is_stderr: bool,
     sinks: StreamSinks,
 ) -> Option<StreamStop> {
-    let mut reader = pipe?;
+    let mut reader = pipe;
     let mut buf = vec![0u8; 8192];
     let mut pending = Vec::new();
+    // A slow observer can hold the reader past the drain deadline while
+    // the command has already written its last bytes and closed the pipe.
+    // Prefer immediately available data and EOF, with a finite allowance
+    // for escaped writers that keep a pipe continuously readable.
+    let mut after_deadline = 0;
     loop {
         let read = tokio::select! {
             biased;
             reason = stream_interrupted(&sinks) => return Some(reason),
-            read = reader.read(&mut buf) => read,
+            read = reader.read(&mut buf), if after_deadline < 1024 * 1024 => read,
+            _ = sinks.drain_expired.cancelled() => {
+                shared.drain_incomplete.store(true, Ordering::Release);
+                break;
+            },
         };
         match read {
             Ok(0) => break,
             Ok(n) => {
+                if sinks.drain_expired.is_cancelled() {
+                    after_deadline += n;
+                }
                 {
                     let mut acc = if is_stderr {
                         shared.stderr.lock().expect("stderr")
@@ -850,6 +848,68 @@ async fn push_stream(
 mod release_tests {
     use super::*;
 
+    fn finished_handle(
+        pgid: i32,
+        owner: protocol::ExecutionOwner,
+        dump: Option<OwnedStateDump>,
+    ) -> Arc<NativeHandle> {
+        Arc::new(NativeHandle {
+            reaped: CancellationToken::new(),
+            pgid,
+            shared: Arc::new(Shared {
+                stdout: Mutex::new(CappedAcc::new(0)),
+                stderr: Mutex::new(CappedAcc::new(0)),
+                exit: Mutex::new(Some(CommandExit {
+                    code: Some(0),
+                    signal: None,
+                    timed_out: false,
+                    cancelled: false,
+                    shell: None,
+                })),
+                notify: Notify::new(),
+                kill: CancellationToken::new(),
+                output_failure: CancellationToken::new(),
+                output_failed: AtomicBool::new(false),
+                cleanup_unconfirmed: AtomicBool::new(false),
+                drain_incomplete: AtomicBool::new(false),
+                dump: Mutex::new(dump),
+                owner,
+                live: None,
+            }),
+            supervisor: Mutex::new(None),
+        })
+    }
+
+    #[tokio::test]
+    async fn native_release_retries_only_after_reap_and_group_exit() {
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let handle = finished_handle(
+            child.id() as i32,
+            protocol::ExecutionOwner {
+                session_id: "reap-test".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            None,
+        );
+        handle
+            .shared
+            .cleanup_unconfirmed
+            .store(true, Ordering::Release);
+        assert!(handle.release().await.is_err());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(handle.release().await.is_err());
+        handle.reaped.cancel();
+        handle.release().await.unwrap();
+        handle.release().await.unwrap();
+    }
+
     #[tokio::test]
     async fn native_release_does_not_confirm_failed_state_file_cleanup() {
         struct RemoveBlocker(std::path::PathBuf);
@@ -869,28 +929,7 @@ mod release_tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let _blocker = RemoveBlocker(path.clone());
-        let handle = Arc::new(NativeHandle {
-            shared: Arc::new(Shared {
-                stdout: Mutex::new(CappedAcc::new(0)),
-                stderr: Mutex::new(CappedAcc::new(0)),
-                exit: Mutex::new(Some(CommandExit {
-                    code: Some(0),
-                    signal: None,
-                    timed_out: false,
-                    cancelled: false,
-                    shell: None,
-                })),
-                notify: Notify::new(),
-                kill: CancellationToken::new(),
-                output_failure: CancellationToken::new(),
-                output_failed: AtomicBool::new(false),
-                dump: Mutex::new(Some(dump)),
-                owner,
-                live: None,
-            }),
-            supervisor: Mutex::new(None),
-        });
-
+        let handle = finished_handle(0, owner, Some(dump));
         assert!(handle.release().await.is_err());
         assert!(
             handle.release().await.is_err(),

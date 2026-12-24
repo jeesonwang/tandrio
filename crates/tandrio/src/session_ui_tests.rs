@@ -2682,54 +2682,41 @@ async fn idle_ctrl_c_restores_queue_without_ack() {
 }
 
 #[tokio::test]
-async fn manual_compact_ctrl_c_drops_without_restore() {
-    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
-    let (_tx, rx) = oneshot::channel();
-    rt.compact_rx = Some(rx);
-    rt.queue.queued = vec![wait_item("A", "a")];
-    let mut view = RecordingView::new();
-    view.set_input("D");
-    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
-        .await;
-    assert_eq!(view.input_text(), "D");
-    assert!(matches!(
-        cmd_rx.try_recv(),
-        Ok(SessionCommand::Cancel {
-            drop_queue: true,
-            quiet_drop: false,
-            ..
-        })
-    ));
-    assert!(rt
-        .cancel_wait
-        .as_ref()
-        .is_some_and(|wait| wait.restore.is_none() && wait.exit_ack));
-}
-
-#[tokio::test]
-async fn manual_compact_ctrl_c_editing_restores_stash_then_drops() {
-    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
-    let (_tx, rx) = oneshot::channel();
-    rt.compact_rx = Some(rx);
-    rt.queue.queued = vec![wait_item("A", "saved-a"), wait_item("B", "b")];
-    let mut view = RecordingView::new();
-    view.set_input("A2");
-    rt.dispatch_input(ctrl_c(true, Some("A"), Some("D")), &mut view)
-        .await;
-    assert_eq!(view.input_text(), "D");
-    assert!(matches!(
-        cmd_rx.try_recv(),
-        Ok(SessionCommand::Cancel {
-            drop_queue: true,
-            quiet_drop: false,
-            ..
-        })
-    ));
-    assert!(cmd_rx.try_recv().is_err());
-    assert!(rt
-        .cancel_wait
-        .as_ref()
-        .is_some_and(|wait| wait.restore.is_none()));
+async fn manual_compact_ctrl_c_restores_queued_text_and_unsaved_edits() {
+    for editing in [false, true] {
+        let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+        let (_tx, rx) = oneshot::channel();
+        rt.compact_rx = Some(rx);
+        rt.queue.queued = vec![wait_item("A", "a"), wait_item("B", "b")];
+        let mut view = RecordingView::new();
+        view.set_input(if editing { "A2" } else { "D" });
+        let event = if editing {
+            ctrl_c(true, Some("A"), Some("D"))
+        } else {
+            ctrl_c(false, None, None)
+        };
+        rt.dispatch_input(event, &mut view).await;
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(SessionCommand::Cancel {
+                drop_queue: true,
+                quiet_drop: true,
+                ..
+            })
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(rt.cancel_wait.as_ref().unwrap().exit_ack);
+        let rows = [("A", "a"), ("B", "b")].map(|(id, text)| shell::RestoredQueueItem {
+            prompt_id: id.into(),
+            text: text.into(),
+            image_spans: vec![],
+        });
+        apply_restore_rows_from_wait(&mut rt.cancel_wait, &mut view, rows.into());
+        assert_eq!(
+            view.input_text(),
+            if editing { "A2\nb\nD" } else { "a\nb\nD" }
+        );
+    }
 }
 
 #[tokio::test]
@@ -14442,6 +14429,23 @@ async fn fork_rejects_running_background_task() {
         "background task fork rejection",
     )
     .await;
+    // This view cannot show the /new confirmation. It must keep the
+    // session and its running command intact instead of assuming consent.
+    h.input_tx
+        .send(InputEvent::Line("/new --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("Starting a new session would stop"))
+        },
+        "active background task prevented an unconfirmed session switch",
+    )
+    .await;
+    assert!(h.tasks.has_active_tasks());
     assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
 
     finish_fork_harness(h).await;
@@ -18066,6 +18070,76 @@ impl tools::AgentControl for MockSubagentControl {
                 })
             })
     }
+}
+
+#[tokio::test]
+async fn new_session_does_not_cancel_active_work_before_confirmation() {
+    use crate::tui::test_support::{key, key_enter};
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("original.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().to_path_buf(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    );
+    handle
+        .push_item(ConversationItem::user("earlier question"))
+        .await
+        .unwrap();
+    let control = Arc::new(MockSubagentControl::new(vec![test_subagent_snapshot(
+        &handle.session_id(),
+        "worker",
+        "/root/worker",
+        tools::AgentStatus::Running,
+        Some("turn"),
+    )]));
+    let mut rt = runtime_with_handle(handle.with_test_agent_control(control));
+    let mut view = TuiView::headless_for_test(80, 24);
+    rt.queue.running_prompt_id = Some("busy".into());
+    rt.dispatch_input(InputEvent::Line("/new --no-worktree".into()), &mut view)
+        .await;
+    assert!(rt.replace_phase.is_none() && rt.cancel_wait.is_none());
+    view.draw().unwrap();
+    let cancel = view.handle_crossterm(key_enter()).unwrap();
+    assert_eq!(cancel, InputEvent::NewSessionDecision(None));
+    rt.dispatch_input(cancel, &mut view).await;
+    assert!(rt.replace_phase.is_none() && rt.cancel_wait.is_none());
+
+    // The worktree picker must reach the same guard. A delayed confirmation
+    // from a different session cannot apply to this one.
+    rt.dispatch_input(
+        InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::New,
+            worktree: false,
+            remember: Some(crate::config::WorktreePreference::Never),
+            title: None,
+        },
+        &mut view,
+    )
+    .await;
+    assert!(rt.replace_phase.is_none() && rt.cancel_wait.is_none());
+    view.draw().unwrap();
+    let Some(InputEvent::NewSessionDecision(Some(choice))) = view.handle_crossterm(key('y')) else {
+        panic!("missing new session confirmation")
+    };
+    assert_eq!(
+        choice.remember,
+        Some(crate::config::WorktreePreference::Never)
+    );
+    let mut stale = choice.clone();
+    stale.source_session_id = "old".into();
+    rt.dispatch_input(InputEvent::NewSessionDecision(Some(stale)), &mut view)
+        .await;
+    assert!(rt.replace_phase.is_none() && rt.cancel_wait.is_none());
+    rt.dispatch_input(InputEvent::NewSessionDecision(Some(choice)), &mut view)
+        .await;
+    assert!(rt.replace_phase.is_some() && rt.cancel_wait.is_some());
+    rt.handle.retire().await.unwrap();
 }
 
 fn test_subagent_snapshot(

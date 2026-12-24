@@ -142,19 +142,19 @@ impl TuiView {
             card_layout = Some(layout);
         } else if let Some(overlay) = self
             .overlays
-            .delete
+            .session_confirm
             .as_ref()
             .filter(|_| screen.card.height > 0)
         {
             let selected = overlay.selected;
-            card_title = delete_overlay::title().to_string();
-            card_body_lines = delete_overlay::render(self.theme, overlay, inner_w);
+            card_title = overlay.title().to_string();
+            card_body_lines = session_confirm_overlay::render(self.theme, overlay, inner_w);
             let vis = layout_card(screen.card, 0, card_body_lines.len(), 0, 0)
                 .body
                 .height as usize;
             let scroll = selected.saturating_add(1).saturating_sub(vis.max(1));
             let mut layout = layout_card(screen.card, 0, card_body_lines.len(), 0, scroll);
-            require_action_label(&mut layout, inner_w, delete_overlay::ACTION_LABEL);
+            require_action_label(&mut layout, inner_w, overlay.label());
             card_layout = Some(layout);
             card_selected = Some(selected);
         } else if let Some(overlay) = self

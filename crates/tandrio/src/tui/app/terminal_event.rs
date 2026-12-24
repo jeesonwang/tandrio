@@ -120,7 +120,7 @@ impl TuiView {
     }
 
     fn stale_confirmation_input(&self, event: &Event, captured_at: Instant) -> bool {
-        let (selected, paint) = if let Some(state) = &self.overlays.delete {
+        let (selected, paint) = if let Some(state) = &self.overlays.session_confirm {
             (state.selected, state.paint)
         } else if let Some(RewindState::Confirm {
             selected,
@@ -196,7 +196,8 @@ impl TuiView {
                 KeyEventKind::Repeat => {
                     // A press can have just changed focus from history or completion to the draft.
                     if norm == KeyCode::Enter
-                        || ((self.overlays.delete.is_some() || self.overlays.rewind.is_some())
+                        || ((self.overlays.session_confirm.is_some()
+                            || self.overlays.rewind.is_some())
                             && norm == KeyCode::Char('y'))
                         || self.suppressed_permission_repeats.contains(&norm)
                         || self.permission.as_ref().is_some_and(|state| {
@@ -415,11 +416,20 @@ impl TuiView {
                 if self.question.is_none() && self.dismiss_completion() {
                     return None;
                 }
+                if self.permission.is_none()
+                    && self.question.is_none()
+                    && self.overlays.is_open(OverlayKind::NewSessionConfirm)
+                {
+                    self.cancel_esc_arm();
+                    self.overlays.close(OverlayKind::NewSessionConfirm);
+                    self.dirty = true;
+                    return Some(InputEvent::NewSessionDecision(None));
+                }
                 // Dismiss informational overlays before interrupting a running turn.
                 // Permission, delete and rewind have their own runtime cancellation paths.
                 if self.permission.is_none()
                     && self.question.is_none()
-                    && self.overlays.delete.is_none()
+                    && self.overlays.session_confirm.is_none()
                     && self.overlays.rewind.is_none()
                     && self.modal_card_open()
                 {
@@ -438,7 +448,7 @@ impl TuiView {
                                 action: crate::ui::QuestionAction::Cancel,
                             });
                         }
-                        if self.overlays.delete.is_some() {
+                        if self.overlays.session_confirm.is_some() {
                             self.overlays.close(OverlayKind::Delete);
                             return Some(InputEvent::DeleteCancel);
                         }
@@ -498,7 +508,7 @@ impl TuiView {
             Event::Key(key) if ctrl_char(&key, '.') => {
                 if self.permission.is_some()
                     || self.question.is_some()
-                    || self.overlays.delete.is_some()
+                    || self.overlays.session_confirm.is_some()
                     || self.overlays.rewind.is_some()
                 {
                     return None;
@@ -554,7 +564,9 @@ impl TuiView {
                 None
             }
             Event::Paste(_) if self.modal_input_hidden() => None,
-            Event::Paste(_) if self.overlays.delete.is_some() || self.overlays.rewind.is_some() => {
+            Event::Paste(_)
+                if self.overlays.session_confirm.is_some() || self.overlays.rewind.is_some() =>
+            {
                 None
             }
             Event::Paste(text) if self.overlays.prompt_history.is_some() => {
@@ -595,7 +607,7 @@ impl TuiView {
                 None
             }
             Event::Paste(_)
-                if self.overlays.delete.is_some()
+                if self.overlays.session_confirm.is_some()
                     || self.overlays.rewind.is_some()
                     || self.overlays.resume.is_some()
                     || self.overlays.copy.is_some()

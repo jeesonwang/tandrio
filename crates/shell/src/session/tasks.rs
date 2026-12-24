@@ -11,8 +11,7 @@ pub enum DeliveryProofKind {
     NoticeSeq(u64),
     ToolResultCallId(String),
     /// Settled before restart without an inline proof in live history
-    /// (e.g. `InterruptedOnRestart` or already absorbed into a compaction
-    /// summary); must not be re-queued on rewind.
+    /// (e.g. already absorbed into a compaction summary). Do not requeue on rewind.
     RestoredSettled,
 }
 

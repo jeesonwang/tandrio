@@ -137,6 +137,14 @@ src/
 
 Permission preflight parses and previews calls, evaluates rules, and requests approval. Automatically allowed reads (`read_file`, `list_dir`, `grep`) in the same batch can overlap. Same-path writes are serialized, and mutating `bash` calls run under an exclusive lock.
 
+The `edit_file` preview and write paths use the same matching routine. LF and CRLF match interchangeably. Replacement lines follow the ending at the match, and text outside the match keeps its original bytes.
+
+Local Bash commands start in a new Unix session with no controlling terminal. The shell leads its own process group so Tandrio can stop its descendants on exit, cancellation or timeout. This also applies to the local native ACP backend. When a killed process does not exit within two seconds, a separate thread waits for it. A cleanup retry checks for both a completed reap and an absent process group.
+
+In sessions with persistent task storage, Bash waits for the task metadata write before confirming a background launch. If the write fails, Tandrio attempts to stop the command and reports the failure. On restart, Tandrio probes saved local process groups without sending termination signals.
+
+A child records its pending result before publishing completion. The actor and event stream share a single journal entry for the turn. An acknowledgement follows a successful history append, including an abbreviated notice when the full result exceeds the content budget. If both writes fail, the journal entry remains available for recovery.
+
 Bash preflight evaluates Read and Edit rules for statically identifiable accesses and checks known writes against the configured workspace boundary. Rules use `deny > ask > allow`. The default sensitive rules cover paths such as `**/.env`, `**/*.pem`, and `**/.ssh/**`. Explicit Deny and verified write-boundary violations apply in all permission modes. AUTO requires a one-time host confirmation for dangerous operations or incomplete analysis.
 
 Bash runs without an OS sandbox, so arbitrary subprocess access can extend beyond the paths identified during preflight. Set `[workspace] bash_requires_sandbox = true` to deny Bash when a sandbox is unavailable, including under `--bypass`. The `write_file` and `edit_file` tools enforce the workspace and `writable_roots` boundary. `/rewind` restores conversation history only.

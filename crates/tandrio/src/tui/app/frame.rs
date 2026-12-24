@@ -91,7 +91,7 @@ impl TuiView {
         self.consume_subagent_open_request();
         let hide_modals = self.permission.is_some()
             || self.question.is_some()
-            || self.overlays.delete.is_some()
+            || self.overlays.session_confirm.is_some()
             || self.overlays.rewind.is_some();
         // All painters, including history and the footer, read the same palette.
         // Restore the saved theme even when the terminal resizes or drawing fails.
@@ -157,7 +157,7 @@ impl TuiView {
             fork_rows,
             rename_rows,
             rewind_rows,
-            delete_rows,
+            session_confirm_rows,
         } = self.overlays.layout();
         let buffer = self.input.buffer();
         let cursor = self.input.cursor().min(buffer.len());
@@ -178,7 +178,7 @@ impl TuiView {
             .min(completion_limit)
             .max(prompt_history_rows)
             .max(rewind_rows)
-            .max(delete_rows)
+            .max(session_confirm_rows)
             .max(copy_rows)
             .max(effort_rows)
             .max(permissions_rows)
@@ -405,7 +405,7 @@ impl TuiView {
             .map(|view| view.agent_path.clone());
         let subagent_cancel_status = self.subagent_cancel_status_line();
         let confirming = self.permission.is_none()
-            && (self.overlays.delete.is_some()
+            && (self.overlays.session_confirm.is_some()
                 || matches!(self.overlays.rewind, Some(RewindState::Confirm { .. })));
         let confirmation_visible = confirming
             && card.layout.as_ref().is_some_and(|layout| {

@@ -104,6 +104,7 @@ pub enum InputEvent {
     RewindCancel,
     DeleteConfirm,
     DeleteCancel,
+    NewSessionDecision(Option<super::overlay::NewSessionChoice>),
     ForkConfirm {
         kind: super::overlay::WorktreeChoiceKind,
         worktree: bool,

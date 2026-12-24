@@ -1728,57 +1728,55 @@ async fn native_timeout_keeps_the_reaped_process_status() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cancellation_after_shell_reap_interrupts_inherited_pipe_without_signalling_descendant() {
-    struct Cleanup(i32);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            unsafe {
-                libc::kill(self.0, libc::SIGKILL);
-            }
-        }
+async fn native_exit_cleans_up_descendants_with_or_without_inherited_pipes() {
+    for command in [
+        "sleep 9 >/dev/null 2>&1 & echo $! > child.pid; exit 0",
+        "sleep 9 & echo $! > child.pid; exit 0",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = required_spec(dir.path(), command);
+        spec.sandbox = SandboxRequirement::NotRequired;
+        let handle = NativeCommandBackend::new()
+            .spawn(spec, CancellationToken::new())
+            .await
+            .unwrap();
+        let pid = wait_for_pid(&dir.path().join("child.pid")).await;
+        let exit = tokio::time::timeout(Duration::from_secs(4), handle.wait())
+            .await
+            .expect("pipe drain must be bounded independently of the command deadline")
+            .unwrap();
+        assert_eq!(exit.code, Some(0));
+        assert!(!exit.timed_out && !exit.cancelled);
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "descendant survived command completion"
+        );
+        handle.release().await.unwrap();
     }
+}
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_during_inherited_pipe_drain_cleans_up_the_group() {
     let dir = tempfile::tempdir().unwrap();
-    let shell_pid = dir.path().join("shell.pid");
-    let descendant_pid = dir.path().join("descendant.pid");
-    let mut spec = CommandSpec::new(
-        format!(
-            "echo $$ > '{}'; sleep 30 & echo $! > '{}'",
-            shell_pid.display(),
-            descendant_pid.display()
-        ),
-        dir.path().to_path_buf(),
-        Default::default(),
-        Duration::from_secs(5),
-        owner(),
-        SandboxRequirement::NotRequired,
-    );
-    spec.capture_shell_state = false;
+    let mut spec = required_spec(dir.path(), "sleep 9 & echo $! > child.pid; exit 0");
+    spec.sandbox = SandboxRequirement::NotRequired;
     let cancel = CancellationToken::new();
     let handle = NativeCommandBackend::new()
         .spawn(spec, cancel.clone())
         .await
         .unwrap();
-    let descendant = wait_for_pid(&descendant_pid).await;
-    let _cleanup = Cleanup(descendant);
-    wait_for_reaped_shell(&shell_pid).await;
-    assert_eq!(
-        unsafe { libc::kill(descendant, 0) },
-        0,
-        "descendant should retain the pipe"
-    );
+    let pid = wait_for_pid(&dir.path().join("child.pid")).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     cancel.cancel();
     let exit = tokio::time::timeout(Duration::from_secs(2), handle.wait())
         .await
-        .expect("cancel must interrupt the inherited pipe read")
-        .expect("confirmed exit");
+        .unwrap()
+        .unwrap();
     assert!(exit.cancelled);
     assert_eq!(exit.code, Some(0));
-    assert_eq!(
-        unsafe { libc::kill(descendant, 0) },
-        0,
-        "do not signal the old process group after reaping its leader"
-    );
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
     handle.release().await.unwrap();
 }
 
@@ -2227,4 +2225,93 @@ async fn read_only_bash_sets_capture_shell_state_false_on_external_backend() {
     assert_eq!(shell_snapshot(&state).exports, "export FOO='baz'\n");
 
     assert_eq!(*captured_flags.lock().unwrap(), vec![false, true]);
+}
+
+#[tokio::test]
+async fn background_receipt_requires_durable_registration() {
+    for fail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let store =
+            Arc::new(tools::TaskLogStore::new_persistent(&path, Default::default()).unwrap());
+        let tasks = Arc::new(TaskRegistry::new().with_log_store(store.clone()));
+        let tool = BashTool::new(
+            Arc::new(BashRegistry::new()),
+            Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+            tasks.clone(),
+        );
+        let meta = tools::tasks_meta_path_for(&path);
+        if fail {
+            std::fs::create_dir(&meta).unwrap();
+        }
+        let result = tool
+            .run(
+                &ctx(dir.path()),
+                BashArgs {
+                    command: "sleep 8".into(),
+                    description: Some("durability probe".into()),
+                    timeout: None,
+                    block_until_ms: Some(0),
+                },
+            )
+            .await;
+        if fail {
+            assert!(
+                !result.ok
+                    && result
+                        .prompt_text
+                        .contains("Failed to save background task"),
+                "{result:?}"
+            );
+            assert!(!tasks.has_active_tasks());
+        } else {
+            // No yield or explicit sync before taking a crash snapshot.
+            let saved = std::fs::read(&meta).unwrap();
+            let id = tasks.running_snapshots()[0].id.clone();
+            assert!(result.ok && result.prompt_text.contains(&id));
+            tasks.kill_all().await;
+            let copy = dir.path().join("crash.jsonl");
+            let copy_meta = tools::tasks_meta_path_for(&copy);
+            std::fs::create_dir(copy_meta.parent().unwrap()).unwrap();
+            std::fs::write(copy_meta, saved).unwrap();
+            let recovered = tools::TaskLogStore::recover_persisted_tasks(&copy).unwrap();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].id, id);
+            assert!(recovered[0].needs_model_delivery);
+        }
+        store.quiesce_for_delete().await;
+    }
+}
+
+#[tokio::test]
+async fn native_drain_keeps_buffered_output_behind_slow_observer() {
+    #[derive(Default)]
+    struct Slow(Mutex<String>);
+    #[async_trait::async_trait]
+    impl tools::ToolOutputObserver for Slow {
+        async fn send(&self, delta: tools::ToolOutputDelta) -> bool {
+            if delta.text.contains("FIRST") {
+                tokio::time::sleep(Duration::from_millis(2700)).await;
+            }
+            self.0.lock().unwrap().push_str(&delta.text);
+            true
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let observer = Arc::new(Slow::default());
+    let mut spec = required_spec(dir.path(), "printf 'FIRST\\n'; sleep 0.2; printf 'LAST\\n'");
+    spec.sandbox = SandboxRequirement::NotRequired;
+    spec.capture_shell_state = false;
+    spec.output_observer = Some(observer.clone());
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    let exit = handle.wait().await.unwrap();
+    assert_eq!(exit.code, Some(0));
+    let output = handle.output(None).await.unwrap();
+    assert_eq!(output.stdout, b"FIRST\nLAST\n");
+    assert_eq!(observer.0.lock().unwrap().as_str(), "FIRST\nLAST\n");
+    assert!(!output.truncated);
+    handle.release().await.unwrap();
 }

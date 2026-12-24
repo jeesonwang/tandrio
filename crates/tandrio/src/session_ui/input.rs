@@ -236,6 +236,44 @@ impl SessionRuntime {
         }
     }
 
+    async fn apply_new_session_choice(
+        &mut self,
+        worktree: bool,
+        remember: Option<crate::config::WorktreePreference>,
+        confirmed: bool,
+        view: &mut dyn SessionView,
+    ) {
+        if self.replace_phase.is_some() || delete_pending(&self.delete_rx, &self.after_cancel) {
+            session_operation_error(
+                view,
+                "session operation in progress. Wait for it to finish and try again.",
+            );
+            return;
+        }
+        if self.reload_rx.is_some() {
+            session_operation_error(
+                view,
+                "cannot start a new session while reload is running. Wait for it to finish and try again.",
+            );
+            return;
+        }
+        let dirty = if worktree {
+            let (in_git, dirty) = SessionRuntime::probe_git_state(self.handle.cwd()).await;
+            if !in_git {
+                session_operation_error(
+                    view,
+                    "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.",
+                );
+                return;
+            }
+            dirty
+        } else {
+            false
+        };
+        self.new_session_with_preference(worktree, dirty, remember, confirmed, view)
+            .await;
+    }
+
     pub(crate) async fn dispatch_input(
         &mut self,
         input: InputEvent,
@@ -576,6 +614,15 @@ impl SessionRuntime {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
                 None
             }
+            InputEvent::NewSessionDecision(choice) => {
+                if let Some(choice) = choice {
+                    if choice.source_session_id == self.handle.session_id() {
+                        self.apply_new_session_choice(choice.worktree, choice.remember, true, view)
+                            .await;
+                    }
+                }
+                None
+            }
             InputEvent::ForkCancel => {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
                 None
@@ -623,34 +670,7 @@ impl SessionRuntime {
                         }
                     }
                     crate::ui::WorktreeChoiceKind::New => {
-                        if self.replace_phase.is_some()
-                            || delete_pending(&self.delete_rx, &self.after_cancel)
-                        {
-                            session_operation_error(view, "session operation in progress. Wait for it to finish and try again.");
-                            return None;
-                        }
-                        if self.reload_rx.is_some() {
-                            session_operation_error(
-                                view,
-                                "cannot start a new session while reload is running. Wait for it to finish and try again.",
-                            );
-                            return None;
-                        }
-                        let dirty = if worktree {
-                            let (in_git, dirty) =
-                                SessionRuntime::probe_git_state(self.handle.cwd()).await;
-                            if !in_git {
-                                session_operation_error(
-                                    view,
-                                    "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.",
-                                );
-                                return None;
-                            }
-                            dirty
-                        } else {
-                            false
-                        };
-                        self.new_session_with_preference(worktree, dirty, remember, view)
+                        self.apply_new_session_choice(worktree, remember, false, view)
                             .await;
                     }
                 }
@@ -1134,21 +1154,6 @@ impl SessionRuntime {
                     || self.active_question.is_some()
                     || !self.queued_questions.is_empty();
                 self.cancel_route_input_replay(view);
-                if self.compact_rx.is_some() {
-                    self.queue.clear_unconfirmed();
-                    if queue_edit_aborted {
-                        restore_edit_stash(view, &edit_stash);
-                    }
-                    drop_root_permission_asks(self, view);
-                    cancel_all_question_asks(self, view);
-                    if let Some(code) =
-                        handle_ctrl_c(&self.handle, &mut self.cancel_wait, true, true, false, None)
-                    {
-                        return Some(code);
-                    }
-                    view.set_cancelling();
-                    return None;
-                }
                 let connecting = self.handle.extension_snapshot().in_flight.is_some();
                 let extension_busy = connecting
                     || self.mcp_rx.is_some()

@@ -350,6 +350,26 @@ impl TreeHarness {
         }
     }
 
+    async fn reboot_manager(&self) -> AgentTreeManager {
+        let boot = SubagentBoot::load(self.root_handle.session_path(), self.resolver.as_ref())
+            .await
+            .unwrap();
+        AgentTreeManager::new(
+            &self.root_handle,
+            self.factory.clone(),
+            boot,
+            self.resolver.clone(),
+            AgentTreeManagerConfig {
+                wait_bounds: WaitBounds {
+                    min_ms: 1,
+                    default_ms: 50,
+                    max_ms: 500,
+                },
+                ..Default::default()
+            },
+        )
+    }
+
     fn pending_op(&self, call_id: &str) -> Option<OpWaiter> {
         self.manager
             .shared
@@ -1263,6 +1283,30 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
     root_input.set_pending(false);
     assert!(!h_a.manager.snapshot(&build_sid).unwrap().resident);
     assert_eq!(h_a.manager.pending_inbox_len(&build_sid), 1);
+
+    let receipt = h_a
+        .manager
+        .send_agent_message(
+            &h_a.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "cold note".into(),
+            Some("t1"),
+            "cold-note",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(receipt.accepted);
+    let reboot = h_a.reboot_manager().await;
+    let pending = reboot.shared.tree.lock().unwrap().nodes_by_session[&build_sid]
+        .inbox
+        .pending_envelopes();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].draft.body, "recovery-grandchild-result");
+    assert_eq!(pending[1].draft.message_id, receipt.message_id);
+    assert_eq!(pending[1].draft.body, "cold note");
+    assert!(!reboot.snapshot(&build_sid).unwrap().resident);
 
     // 6. Reload /root/build via send_agent_message(Queue) -> sees grandchild TurnResult BEFORE new queued message!
     h_a.manager
@@ -6359,6 +6403,280 @@ fn root_sample_error() -> SamplingEvent {
 }
 
 #[tokio::test]
+async fn terminal_mail_survives_crash_before_routing_and_failed_budget_fallback() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("pre-route result")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_terminal_route_gate(Some(gate.clone()));
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "work".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("t"),
+            "spawn",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    assert_eq!(h.manager.pending_inbox_len(&h.root_id), 0);
+    let reboot = h.reboot_manager().await;
+    assert_eq!(reboot.pending_inbox_len(&h.root_id), 1);
+
+    // Remove the envelope from memory without committing either the original
+    // result or the fallback. Neither operation may acknowledge the journal.
+    let dir = tempfile::tempdir().unwrap();
+    let budget = protocol::ContentBudget::new(256, 32 * 1024);
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        dir.path().join("full.jsonl"),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
+    reboot
+        .shared
+        .live_handles
+        .lock()
+        .unwrap()
+        .get_mut(&h.root_id)
+        .unwrap()
+        .session_ref
+        .set_chat_for_test(Some(chat));
+    let usage = budget.snapshot();
+    let reserved = budget
+        .try_reserve(0, usage.max_bytes - usage.bytes)
+        .unwrap();
+    let drainer = reboot.drainer_for_session(&h.root_id);
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 0);
+    assert_eq!(reboot.pending_inbox_len(&h.root_id), 0);
+    drop(reserved);
+    let retry = h.reboot_manager().await;
+    assert_eq!(retry.pending_inbox_len(&h.root_id), 1);
+    assert_eq!(
+        retry
+            .drainer_for_session(&h.root_id)
+            .drain_ready(false, false, "")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(h
+        .root_handle
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .any(|row| matches!(row,
+        ConversationItem::AgentMessage(m) if m.body == "pre-route result")));
+    assert!(h.manager.shared.store.pending_mail().unwrap().is_empty());
+    h.manager.set_terminal_route_gate(None);
+    gate.release.notify_waiters();
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_eviction_reports_stopped_and_uncertain_tasks_separately() {
+    let h = TreeHarness::new(
+        1,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "work".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("t"),
+            "spawn",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    let tasks = h.manager.shared.live_handles.lock().unwrap()[&sid]
+        .handle
+        .as_ref()
+        .unwrap()
+        .tasks()
+        .unwrap();
+    let start = || {
+        tasks.insert_test_task(
+            "cmd",
+            Arc::new(Mutex::new(String::new())),
+            tools::TaskStatus::Running,
+        )
+    };
+    let stopped = start();
+    let uncertain = start();
+    let natural = start();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    h.manager.set_child_shutdown_test_hold(
+        &sid,
+        Some(crate::session::ShutdownTestHold {
+            started: started.clone(),
+            release: release.clone(),
+            fail_with: Some("partial failure".into()),
+        }),
+    );
+    let mgr = h.manager.clone();
+    let evict = tokio::spawn(async move {
+        mgr.evict_lru_victim(&Default::default(), &CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    tasks.commit_terminal(
+        &stopped,
+        tools::TerminationReason::SessionClosed,
+        false,
+        false,
+        None,
+    );
+    tasks.commit_terminal(
+        &natural,
+        tools::TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    );
+    release.notify_one();
+    assert!(evict.await.unwrap().is_err());
+    assert!(h.manager.snapshot(&sid).unwrap().resident);
+    h.manager.set_child_shutdown_test_hold(&sid, None);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            for row in h.root_handle.items().await.unwrap().iter() {
+                if let ConversationItem::AgentMessage(m) = row {
+                    if m.kind == AgentMessageKind::Message && m.sender_path == "/root/worker" {
+                        assert!(m.body.contains("could not finish unloading"));
+                        assert!(m.body.contains(&format!("stopped: {stopped}.")));
+                        assert!(m.body.contains(&format!("unconfirmed for {uncertain}.")));
+                        assert!(!m.body.contains(&natural));
+                        return;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tasks.commit_terminal(
+        &uncertain,
+        tools::TerminationReason::SessionClosed,
+        false,
+        false,
+        None,
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test]
+async fn reboot_redelivers_unsaved_result_and_deduplicates_committed_history() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("durable-result")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
+    h.manager.set_drain_gate_for(&h.root_id, Some(gate.clone()));
+    let cancel = CancellationToken::new();
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "work".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("t"),
+            "spawn",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    // Snapshot two crash points: before history append, and after append but
+    // before the persisted mailbox entry was removed.
+    let reboot = h.reboot_manager().await;
+    let retry = h.reboot_manager().await;
+    assert_eq!(reboot.pending_inbox_len(&h.root_id), 1);
+    let control = reboot.control_for_session(&h.root_id).unwrap();
+    let summary = control.wait_agent(100, &cancel).await.unwrap();
+    assert!(
+        summary.message.contains("/root/worker turn_result"),
+        "{summary:?}"
+    );
+    for manager in [&reboot, &retry] {
+        let drainer = manager.drainer_for_session(&h.root_id);
+        drainer.drain_ready(false, false, "").await.unwrap();
+        assert_eq!(manager.pending_inbox_len(&h.root_id), 0);
+    }
+    h.manager.set_drain_gate(None);
+    gate.release.notify_one();
+    assert_eq!(h.reboot_manager().await.pending_inbox_len(&h.root_id), 0);
+    let history = h.root_handle.items().await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(
+                |item| matches!(item, ConversationItem::AgentMessage(m) if m.body=="durable-result")
+            )
+            .count(),
+        1
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn root_list_agents_cancelled_sample_replaces_earlier_commit() {
     let first = ConversationResponse {
         stop_reason: Some(protocol::StopReason::PauseTurn),
@@ -10498,6 +10816,7 @@ async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
         .unwrap();
     h.manager.set_terminal_route_gate(None);
     // Turn 1 finished turn execution and settled node to Completed; TurnEnded handler is STILL blocked before partial_text.clear()!
+    let mut events = h.root_handle.subscribe().unwrap();
     // Start Turn 2 which emits TextDelta("turn2-partial").
     h.manager
         .send_agent_message(
@@ -10518,7 +10837,18 @@ async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
     // Release Turn 1's route_turn_terminal_shared AFTER Turn 2 already emitted TextDelta("turn2-partial"),
     // then cancel Turn 2. Turn 2's interrupted result MUST still preserve "turn2-partial"!
     route_gate.release.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The sampler gate only confirms that it queued the delta. Wait for
+    // the child event task to capture it before interrupting the turn.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = events.recv().await {
+            if let crate::SessionEvent::SubagentTranscript { event, .. } = ev {
+                if matches!(*event, crate::SessionEvent::TextDelta { ref text } if text == "turn2-partial") {
+                    return;
+                }
+            }
+        }
+        panic!("child transcript closed before the second turn's delta");
+    }).await.expect("turn 2 partial text must reach the child event task");
     h.manager
         .interrupt_agent(&h.root_id, "/root/worker", Some("u2"), "c-t2-int", &cancel)
         .await
@@ -11438,6 +11768,15 @@ async fn uncommitted_and_shutdown_callers_rejected_in_send_and_interrupt() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_note_cancel_when_concurrent_drain_already_flushed_commits_taint() {
+    check_idle_note_cancel_after_delivery(false).await;
+}
+
+#[tokio::test]
+async fn tool_note_cancel_after_concurrent_delivery_keeps_accepted_receipt() {
+    check_idle_note_cancel_after_delivery(true).await;
+}
+
+async fn check_idle_note_cancel_after_delivery(tool: bool) {
     let cancel2 = CancellationToken::new();
     let build2_path = "/root/build2";
     let h2 = TreeHarness::new_with_actor_batches(
@@ -11475,9 +11814,17 @@ async fn idle_note_cancel_when_concurrent_drain_already_flushed_commits_taint() 
     // Open prompt 9 and keep root taint clean before sending Note from /root to /root/build2.
     h2.begin_root_checkpoint(9);
     let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-    h2.manager.set_test_gate(Some(gate.clone()));
+    if tool {
+        h2.manager.set_drain_gate_for(&b2_sid, Some(gate.clone()));
+    } else {
+        h2.manager.set_test_gate(Some(gate.clone()));
+    }
     let c_note = CancellationToken::new();
-    let mgr_c = h2.manager.clone();
+    let mgr_c = if tool {
+        h2.manager.clone().for_tool_calls()
+    } else {
+        h2.manager.clone()
+    };
     let root_c = h2.root_id.clone();
     let cc = c_note.clone();
     let note_task = tokio::spawn(async move {
@@ -11497,30 +11844,49 @@ async fn idle_note_cancel_when_concurrent_drain_already_flushed_commits_taint() 
         .await
         .unwrap();
 
-    // Before Note's DrainAgentInbox runs, trigger a concurrent direct drain on /root/build2 so
-    // the Note envelope is already flushed and persisted to .jsonl!
-    let b2_ref = h2.child_handles.lock().unwrap()[&b2_sid].clone();
-    let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
-    b2_ref
-        .command_sender()
-        .send(SessionCommand::DrainAgentInbox {
-            wake_if_idle: false,
-            turn_id: None,
-            origin_message_id: None,
-            execution_permit: None,
-            accept: acc_tx,
-        })
-        .unwrap();
-    acc_rx.await.unwrap().unwrap();
-    assert_eq!(h2.manager.pending_inbox_len(&b2_sid), 0);
+    if tool {
+        // The actor owns the drain lock, but has not sent its receipt yet.
+        // Cancel and wait for the actual pending-only resolution path.
+        let checking = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+        h2.manager.set_pending_check_gate(Some(checking.clone()));
+        c_note.cancel();
+        tokio::time::timeout(Duration::from_secs(3), checking.entered.notified())
+            .await
+            .unwrap();
+        h2.manager.set_drain_gate(None);
+        gate.release.notify_one();
+        h2.manager.set_pending_check_gate(None);
+        checking.release.notify_one();
+    } else {
+        // Before Note's DrainAgentInbox runs, trigger a concurrent direct drain on /root/build2 so
+        // the Note envelope is already flushed and persisted to .jsonl!
+        let b2_ref = h2.child_handles.lock().unwrap()[&b2_sid].clone();
+        let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
+        b2_ref
+            .command_sender()
+            .send(SessionCommand::DrainAgentInbox {
+                wake_if_idle: false,
+                turn_id: None,
+                origin_message_id: None,
+                execution_permit: None,
+                accept: acc_tx,
+            })
+            .unwrap();
+        acc_rx.await.unwrap().unwrap();
+        assert_eq!(h2.manager.pending_inbox_len(&b2_sid), 0);
 
-    // Cancel Note at BeforeInitialSubmit -> try_cancel_uncommitted_idle_note sees it was already
-    // delivered, commits acceptance + taint, and does NOT clear prompt 9 taint!
-    c_note.cancel();
-    h2.manager.set_test_gate(None);
-    gate.release.notify_waiters();
+        // Cancel Note at BeforeInitialSubmit -> try_cancel_uncommitted_idle_note sees it was already
+        // delivered, commits acceptance + taint, and does NOT clear prompt 9 taint!
+        c_note.cancel();
+        h2.manager.set_test_gate(None);
+        gate.release.notify_waiters();
+    }
     let res = note_task.await.unwrap();
-    assert!(res.is_err());
+    if tool {
+        assert!(res.unwrap().accepted);
+    } else {
+        assert!(res.is_err());
+    }
     assert!(
         h2.root_handle
             .rewind_state()

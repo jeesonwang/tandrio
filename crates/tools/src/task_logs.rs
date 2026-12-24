@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::process_group::group_is_gone;
 use crate::tasks::{LogAvailability, TaskPhase, TaskRecordSnapshot, TerminationReason};
 
 pub const MAX_LOG_PAGE_BYTES: usize = 64 * 1024;
@@ -325,7 +326,11 @@ pub struct PersistedTasksMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum PersistedTasksFormat {
-    Wrapped { tasks: Vec<TaskRecordSnapshot> },
+    Wrapped {
+        tasks: Vec<TaskRecordSnapshot>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        local_groups: HashMap<String, i32>,
+    },
     Map(HashMap<String, TaskRecordSnapshot>),
     List(Vec<TaskRecordSnapshot>),
 }
@@ -358,6 +363,7 @@ enum WriterMsg {
 #[derive(Debug, Clone)]
 struct TaskEntry {
     _task_id: String,
+    local_group: Option<i32>,
     snapshot: Option<TaskRecordSnapshot>,
     foreground: bool,
     finished_at_ms: Option<u64>,
@@ -385,6 +391,7 @@ impl TaskEntry {
         };
         Self {
             _task_id: task_id.to_string(),
+            local_group: None,
             snapshot,
             foreground: false,
             finished_at_ms,
@@ -463,11 +470,7 @@ impl TaskLogStore {
             order: Vec::new(),
         };
         let mut restored_bytes = 0u64;
-        for mut snapshot in recovered {
-            // Interrupted processes are not automatically retried or delivered.
-            if snapshot.termination == Some(TerminationReason::InterruptedOnRestart) {
-                snapshot.needs_model_delivery = false;
-            }
+        for snapshot in recovered {
             let id = snapshot.id.clone();
             let total_stream_bytes = snapshot.output_bytes;
             let delivered = !snapshot.needs_model_delivery;
@@ -853,9 +856,19 @@ impl TaskLogStore {
     }
 
     pub fn register_task(&self, task_id: &str, snapshot: Option<TaskRecordSnapshot>) {
+        self.register_task_with_group(task_id, snapshot, None);
+    }
+
+    pub(crate) fn register_task_with_group(
+        &self,
+        task_id: &str,
+        snapshot: Option<TaskRecordSnapshot>,
+        local_group: Option<i32>,
+    ) {
         let mut ledger = self.ledger.lock().unwrap();
         if !ledger.tasks.contains_key(task_id) {
             let mut entry = TaskEntry::new(task_id, snapshot);
+            entry.local_group = local_group;
             if matches!(self.backend, StoreBackend::InMemory) {
                 entry.log_availability = LogAvailability::Unavailable;
             }
@@ -1053,9 +1066,10 @@ impl TaskLogStore {
 
     pub async fn sync_meta(&self) -> io::Result<()> {
         let _sync = self.meta_sync_lock.lock().await;
-        let snapshots = {
+        let meta = {
             let ledger = self.ledger.lock().unwrap();
             let mut list = Vec::new();
+            let mut local_groups = HashMap::new();
             for task_id in &ledger.order {
                 if let Some(entry) = ledger.tasks.get(task_id) {
                     if entry.foreground {
@@ -1092,13 +1106,19 @@ impl TaskLogStore {
                             origin_branch_active: true,
                         }
                     };
+                    if snap.phase != TaskPhase::Terminal {
+                        if let Some(group) = entry.local_group {
+                            local_groups.insert(task_id.clone(), group);
+                        }
+                    }
                     list.push(snap);
                 }
             }
-            list
+            PersistedTasksFormat::Wrapped {
+                tasks: list,
+                local_groups,
+            }
         };
-
-        let meta = PersistedTasksMeta { tasks: snapshots };
         let content = serde_json::to_vec_pretty(&meta)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -1551,10 +1571,13 @@ impl TaskLogStore {
         let parsed: PersistedTasksFormat = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut tasks = match parsed {
-            PersistedTasksFormat::Wrapped { tasks } => tasks,
-            PersistedTasksFormat::List(tasks) => tasks,
-            PersistedTasksFormat::Map(map) => map.into_values().collect(),
+        let (mut tasks, local_groups) = match parsed {
+            PersistedTasksFormat::Wrapped {
+                tasks,
+                local_groups,
+            } => (tasks, local_groups),
+            PersistedTasksFormat::List(tasks) => (tasks, HashMap::new()),
+            PersistedTasksFormat::Map(map) => (map.into_values().collect(), HashMap::new()),
         };
 
         let mut modified = false;
@@ -1562,7 +1585,12 @@ impl TaskLogStore {
             if task.phase != TaskPhase::Terminal {
                 task.phase = TaskPhase::Terminal;
                 task.termination = Some(TerminationReason::InterruptedOnRestart);
-                task.needs_model_delivery = false;
+                // Only the supervisor is known to have stopped. Its process group
+                // may still be writing, so notify the original active branch once.
+                task.cleanup_unconfirmed |= !local_groups
+                    .get(&task.id)
+                    .is_some_and(|&pgid| group_is_gone(pgid));
+                task.needs_model_delivery = task.origin_branch_active;
                 modified = true;
             }
         }
@@ -1815,6 +1843,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_probes_local_groups_without_terminating_their_processes() {
+        use std::os::unix::process::CommandExt;
+        async fn recover(path: PathBuf, pgid: i32) -> TaskRecordSnapshot {
+            let store = TaskLogStore::new_persistent(&path, TaskLogConfig::default()).unwrap();
+            store.register_task_with_group("job", None, Some(pgid));
+            store.sync_meta().await.unwrap();
+            store.quiesce_for_delete().await;
+            TaskLogStore::recover_persisted_tasks(&path)
+                .unwrap()
+                .remove(0)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("9")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        let live = recover(dir.path().join("live.jsonl"), pgid).await;
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let gone = recover(dir.path().join("gone.jsonl"), pgid).await;
+        assert!(live.needs_model_delivery && live.cleanup_unconfirmed);
+        assert!(gone.needs_model_delivery && !gone.cleanup_unconfirmed);
+        assert!(!group_is_gone(0));
+        assert!(!group_is_gone(i32::MIN));
+    }
+
+    #[tokio::test]
     async fn quiesce_for_delete_drains_writer_and_restart_marks_interrupted() {
         let dir = tempfile::tempdir().unwrap();
         let session_path = dir.path().join("session_quiesce.jsonl");
@@ -1848,6 +1907,13 @@ mod tests {
 
         let recovered_store =
             TaskLogStore::new_persistent(&session_restart, TaskLogConfig::default()).unwrap();
+        assert!(task.needs_model_delivery && task.cleanup_unconfirmed);
+        assert!(
+            recovered_store
+                .record_snapshot("task-interrupted")
+                .unwrap()
+                .needs_model_delivery
+        );
         recovered_store.register_task("task-interrupted", Some(task.clone()));
         let page = recovered_store
             .read_log_page("task-interrupted", 0, 1024)

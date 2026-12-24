@@ -209,7 +209,12 @@ fn format_task_entry_row(entry: &BackgroundTaskNoticeEntry) -> String {
         );
     }
     if entry.cleanup_unconfirmed {
-        parts.push("warning: cleanup unconfirmed; child processes may remain".to_string());
+        let warning = if entry.status == BackgroundTaskNoticeStatus::InterruptedOnRestart {
+            "warning: the original process may still be running"
+        } else {
+            "warning: cleanup unconfirmed; child processes may remain"
+        };
+        parts.push(warning.to_string());
     }
     parts.join(" | ")
 }
@@ -224,7 +229,9 @@ fn format_task_status(status: &BackgroundTaskNoticeStatus) -> &'static str {
         }
         BackgroundTaskNoticeStatus::StoppedByModel => "stopped by model",
         BackgroundTaskNoticeStatus::SessionClosed => "session closed",
-        BackgroundTaskNoticeStatus::InterruptedOnRestart => "interrupted on restart",
+        BackgroundTaskNoticeStatus::InterruptedOnRestart => {
+            "interrupted on restart. Check the command’s effects before retrying"
+        }
         BackgroundTaskNoticeStatus::Unknown => "unknown",
     }
 }

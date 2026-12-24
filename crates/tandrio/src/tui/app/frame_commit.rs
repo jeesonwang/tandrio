@@ -27,8 +27,8 @@ impl TuiView {
     /// A confirmation belongs to the exact card that was painted, including
     /// the target chosen in the rewind picker.
     pub(super) fn note_confirmation_frame(&mut self, card_visible: bool, action_visible: bool) {
-        let (selected, paint) = if let Some(delete) = self.overlays.delete.as_mut() {
-            (delete.selected, &mut delete.paint)
+        let (selected, paint) = if let Some(confirm) = self.overlays.session_confirm.as_mut() {
+            (confirm.selected, &mut confirm.paint)
         } else if let Some(RewindState::Confirm {
             selected, paint, ..
         }) = self.overlays.rewind.as_mut()
@@ -119,7 +119,7 @@ impl TuiView {
         if let Some(skills) = self.overlays.skills.as_mut() {
             let chrome = &self.overlays.modal_chrome;
             if self.permission.is_none()
-                && self.overlays.delete.is_none()
+                && self.overlays.session_confirm.is_none()
                 && self.overlays.rewind.is_none()
                 && chrome.popup_area.is_some()
                 && (skills.items.is_empty() || chrome.search_bar_rect.is_some())
@@ -130,7 +130,7 @@ impl TuiView {
         if self.overlays.settings.is_some() {
             let chrome = &self.overlays.modal_chrome;
             let visible = self.permission.is_none()
-                && self.overlays.delete.is_none()
+                && self.overlays.session_confirm.is_none()
                 && self.overlays.rewind.is_none()
                 && chrome.popup_area.is_some();
             let list = &mut self.overlays.modal_list;

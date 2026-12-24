@@ -215,7 +215,7 @@ impl TuiView {
                 OverlayOpen::RewindPicker { points } => {
                     self.cancel_esc_arm();
                     if !points.is_empty() {
-                        self.overlays.delete = None;
+                        self.overlays.session_confirm = None;
                         self.dismiss_rewind_delete_card_peers();
                     }
                     let ack = self.overlays.open(OverlayOpen::RewindPicker { points });
@@ -224,7 +224,7 @@ impl TuiView {
                 }
                 OverlayOpen::RewindConfirm { target, preview } => {
                     self.cancel_esc_arm();
-                    self.overlays.delete = None;
+                    self.overlays.session_confirm = None;
                     self.dismiss_rewind_delete_card_peers();
                     let ack = self
                         .overlays
@@ -232,12 +232,12 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
-                OverlayOpen::Delete => {
+                confirm @ (OverlayOpen::Delete | OverlayOpen::NewSessionConfirm(_)) => {
                     self.cancel_esc_arm();
                     self.overlays.rewind = None;
                     self.overlays.rewind_preview = Default::default();
                     self.dismiss_rewind_delete_card_peers();
-                    let ack = self.overlays.open(OverlayOpen::Delete);
+                    let ack = self.overlays.open(confirm);
                     self.dirty = true;
                     ack
                 }
@@ -399,9 +399,9 @@ impl TuiView {
                         self.overlays.close(OverlayKind::Rewind);
                         self.dirty = true;
                     }
-                    OverlayKind::Delete => {
+                    OverlayKind::Delete | OverlayKind::NewSessionConfirm => {
                         self.cancel_esc_arm();
-                        self.overlays.close(OverlayKind::Delete);
+                        self.overlays.close(kind);
                         self.dirty = true;
                     }
                     OverlayKind::Settings => {

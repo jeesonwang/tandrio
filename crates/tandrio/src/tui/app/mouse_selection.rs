@@ -231,7 +231,7 @@ impl TuiView {
                 return;
             }
         }
-        if self.overlays.delete.is_some()
+        if self.overlays.session_confirm.is_some()
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
             || self.overlays.help.is_some()

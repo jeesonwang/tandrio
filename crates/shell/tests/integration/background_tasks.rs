@@ -1492,6 +1492,7 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
         test_wiring(),
     );
 
+    prompt_and_wait(&h1, "origin", "first").await;
     let tasks1 = h1.tasks().unwrap();
     let store1 = tasks1.log_store().unwrap();
     let task_id = tasks1.insert_test_task(
@@ -1514,6 +1515,30 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
         snap.termination,
         Some(TerminationReason::InterruptedOnRestart)
     );
+    assert!(snap.needs_model_delivery && snap.cleanup_unconfirmed);
+    h1.shutdown_history().await.unwrap();
+    for round in 1..=2 {
+        let chat = ChatStateHandle::load(session_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle(vec![completed_text("ok")]);
+        let h = AgentHost::new_session_with_handles(
+            cwd.clone(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring(),
+        );
+        prompt_and_wait(&h, &format!("resume-{round}"), "continue").await;
+        let reqs = probe.captured_requests();
+        assert_eq!(reqs.len(), 1);
+        let notices = reqs[0].items.iter().filter(|i| matches!(i,
+            ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|entry|
+                entry.task_id == task_id && entry.status == BackgroundTaskNoticeStatus::InterruptedOnRestart
+                    && entry.cleanup_unconfirmed))).count();
+        assert_eq!(notices, 1, "exactly one notice across repeated restarts");
+        h.retire().await.unwrap();
+    }
 }
 
 #[tokio::test]

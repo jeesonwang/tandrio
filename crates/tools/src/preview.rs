@@ -541,18 +541,13 @@ async fn edit_file_edit(
     checked: Option<&EditPrecondition>,
     approved_target: Option<&std::path::Path>,
 ) -> Result<EditDisplay, String> {
-    let EditFileArgs {
-        file_path,
-        old_string,
-        new_string,
-        replace_all,
-    } = match serde_json::from_value(args.clone()) {
-        Ok(args) => args,
-        Err(_) => return Err("invalid arguments".to_string()),
-    };
+    let edit: EditFileArgs =
+        serde_json::from_value(args.clone()).map_err(|_| "invalid arguments".to_string())?;
     let path = approved_target
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &file_path));
+        .unwrap_or_else(|| {
+            resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &edit.file_path)
+        });
     let display_path = ctx.format_display_path(&path);
     if ctx
         .read_guard
@@ -561,7 +556,7 @@ async fn edit_file_edit(
     {
         return Err(format!("{display_path}: permission denied"));
     }
-    if old_string.is_empty() {
+    if edit.old_string.is_empty() {
         return Err(format!(
             "{display_path}: old_string must not be empty; use write_file to replace the whole file"
         ));
@@ -590,27 +585,9 @@ async fn edit_file_edit(
             }
         },
     };
-    let count = src.matches(&old_string).count();
-    if count == 0 {
-        return Err(format!(
-            "{display_path}: {}",
-            crate::implementations::edit_file::format_zero_match_error(
-                &src,
-                &old_string,
-                &display_path
-            )
-        ));
-    }
-    if !replace_all && count > 1 {
-        return Err(format!(
-            "{display_path}: old_string matched {count} times; pass replace_all=true or provide a larger unique string"
-        ));
-    }
-    let next = if replace_all {
-        src.replace(&old_string, &new_string)
-    } else {
-        src.replacen(&old_string, &new_string, 1)
-    };
+    let next = edit
+        .apply_exact_with_display(&src, &display_path)
+        .map_err(|message| format!("{display_path}: {message}"))?;
     let (hunks, additions, deletions) = structured_edit(&src, &next);
     Ok(EditDisplay {
         path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
@@ -768,6 +745,32 @@ mod permission_preview_tests {
             .iter()
             .flat_map(|h| &h.lines)
             .any(|l| l.kind == DiffLineKind::Insert && l.new_line == Some(2) && l.text == "new"));
+    }
+
+    #[tokio::test]
+    async fn crlf_edit_preview_and_actual_write_agree() {
+        use crate::implementations::edit_file::EditFileTool;
+        use crate::Tool;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "keep\r\none\r\ntwo\r\n").unwrap();
+        let args = serde_json::json!({"file_path":"a.txt","old_string":"one\ntwo","new_string":"three\nfour"});
+        let ctx = context(dir.path());
+        let preview = permission_preview(&ctx, "c", "edit_file", &args).await;
+        assert!(matches!(preview.display, Some(ToolDisplayData::Edit(_))));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "keep\r\none\r\ntwo\r\n"
+        );
+        let result = EditFileTool
+            .run(&ctx, serde_json::from_value(args).unwrap())
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        assert_eq!(preview.display, result.display);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "keep\r\nthree\r\nfour\r\n"
+        );
     }
 
     #[tokio::test]
