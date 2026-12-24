@@ -37,6 +37,7 @@ mod steer;
 pub mod tasks;
 pub mod tool_calls;
 pub mod turn;
+mod turn_stop;
 
 pub use changes::{ChangesError, ChangesLedger};
 

@@ -3016,6 +3016,7 @@ impl SessionActor {
             let _ = respond_to.send(outcome);
             return false;
         }
+        self.turn_ctx.events.turn_stop_log().start(generation);
         self.hub.admission.note_prompt_started(mirror_hold);
         if let Some(hook) = self
             .hub
@@ -3157,6 +3158,7 @@ impl SessionActor {
                 return false;
             }
         }
+        self.turn_ctx.events.turn_stop_log().start(generation);
         let is_synthetic_wake = matches!(
             request,
             TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. }
@@ -3252,6 +3254,7 @@ impl SessionActor {
                 let outcome = TurnOutcome::Error {
                     message: "content budget exceeded".into(),
                 };
+                self.finish_turn_diagnostics(&prompt_id, &outcome);
                 let _ = self.turn_ctx.events.send_turn_ended(&prompt_id, &outcome);
                 drop(execution_permit);
                 self.notify_unspawned_admitted_turn_end(
@@ -3463,12 +3466,17 @@ impl SessionActor {
         }
     }
 
+    fn finish_turn_diagnostics(&self, prompt_id: &str, outcome: &TurnOutcome) -> StopCause {
+        self.turn_ctx.events.turn_stop_log().finish(
+            &self.turn_ctx.executor_session_id,
+            prompt_id,
+            outcome,
+        )
+    }
+
     fn emit_stopped(&self, prompt_id: &str, outcome: &TurnOutcome) {
-        let cause = self
-            .turn_ctx
-            .events
-            .take_stop_cause()
-            .unwrap_or_else(|| stop_cause_from_outcome(outcome));
+        let fallback = self.finish_turn_diagnostics(prompt_id, outcome);
+        let cause = self.turn_ctx.events.take_stop_cause().unwrap_or(fallback);
         let _ = self.turn_ctx.events.send(SessionEvent::Stopped {
             prompt_id: prompt_id.to_string(),
             cause,
@@ -11234,21 +11242,6 @@ mod waiting_record_tests {
     }
 }
 
-fn stop_cause_from_outcome(outcome: &TurnOutcome) -> StopCause {
-    match outcome {
-        TurnOutcome::Completed { .. }
-        | TurnOutcome::Empty
-        | TurnOutcome::PermissionDenied
-        | TurnOutcome::Steered { .. } => StopCause::Normal,
-        TurnOutcome::Cancelled => StopCause::Cancel,
-        TurnOutcome::Error { .. } => StopCause::Error,
-        TurnOutcome::StationarityEnded => StopCause::Stationarity,
-        TurnOutcome::MaxTurnsReached { .. } => StopCause::RequestLimit,
-        TurnOutcome::WaitingUser { .. } => StopCause::Normal,
-        TurnOutcome::RejectedInteraction { .. } => StopCause::Error,
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
     let hold = ctx
@@ -11516,6 +11509,7 @@ impl Drop for SessionActor {
             let outcome = TurnOutcome::Error {
                 message: "session actor exited mid-turn".into(),
             };
+            self.finish_turn_diagnostics(&turn_id, &outcome);
             let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
                 prompt_id: turn_id.clone(),
                 outcome: outcome.clone(),
@@ -13138,7 +13132,7 @@ mod tests {
         fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
             matches!(
                 meta.target(),
-                "tandrio::compaction" | "tandrio::catalog" | "tandrio::session"
+                "tandrio::compaction" | "tandrio::catalog" | "tandrio::session" | "tandrio::turn"
             )
         }
         fn register_callsite(
@@ -13166,6 +13160,175 @@ mod tests {
             );
             self.0.lock().unwrap().push(row);
         }
+    }
+
+    #[tokio::test]
+    async fn turn_stop_logs_once_per_turn_preserving_outcomes_and_final_evidence() {
+        use protocol::{ConversationResponse, StopReason};
+        use sampler::{SamplingError, SamplingEvent, ScriptedResponse};
+
+        let completed = |mut response: ConversationResponse, stop_reason| {
+            response.stop_reason = stop_reason;
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            }])
+        };
+        let answer = || ConversationResponse::assistant("private answer", vec![]);
+        let mut scripts = vec![
+            completed(answer(), Some(StopReason::Stop)),
+            completed(answer(), None),
+            completed(ConversationResponse::default(), None),
+        ];
+        for _ in 0..=super::super::turn::MAX_PAUSED_TURN_CONTINUATIONS {
+            scripts.push(completed(answer(), Some(StopReason::PauseTurn)));
+        }
+        scripts.push(completed(answer(), Some(StopReason::PauseTurn)));
+        scripts.push(completed(answer(), None));
+        scripts.push(completed(
+            ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "tool".into(),
+                    name: "write_file".into(),
+                    arguments: r#"{"file_path":"denied","content":"private tool data"}"#.into(),
+                }],
+            ),
+            Some(StopReason::ToolCalls),
+        ));
+        scripts.push(completed(answer(), Some(StopReason::MaxTokens)));
+        scripts.push(ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ProviderRefusal {
+                message: "private refusal".into(),
+            },
+        }]));
+        scripts.push(ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::Transport {
+                message: "private provider error".into(),
+            },
+        }]));
+        let capture = DiagnosticCapture::default();
+        // Keep two dispatchers live so a parallel test registering TURN_STOP
+        // first cannot cache its own disabled subscriber for this test.
+        let _registrar = tracing::Dispatch::new(capture.clone());
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        tracing::callsite::rebuild_interest_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let expected_submits = scripts.len();
+        let (sampler, probe) = sampler::scripted_handle(scripts);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_owned(),
+            sampler,
+            chat,
+            Arc::new(tools::AtomicPermission::deny_by_default()),
+            crate::SessionWiring::new(protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "gpt-5",
+            )),
+        );
+        let mut events = handle.subscribe().unwrap();
+        for (id, reason, outcome) in [
+            ("ok", "normal", "completed"),
+            ("missing", "unknown", "completed"),
+            ("empty", "unknown", "empty"),
+            ("capped", "limit", "completed"),
+            ("continued", "unknown", "completed"),
+            ("denied", "interrupted", "permission_denied"),
+            ("tokens", "limit", "completed"),
+            ("refused", "guardrail", "error"),
+            ("transport", "failure", "error"),
+            ("panic", "crash", "error"),
+        ] {
+            let (respond_to, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                prompt_id: id.into(),
+                text: if id == "panic" {
+                    "__panic__"
+                } else {
+                    "private prompt"
+                }
+                .into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to,
+                accepted_to: None,
+                client_submission: None,
+            });
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            match outcome {
+                "completed" => assert_eq!(
+                    result,
+                    TurnOutcome::Completed {
+                        final_text: "private answer".into()
+                    }
+                ),
+                "empty" => assert_eq!(result, TurnOutcome::Empty),
+                "permission_denied" => assert_eq!(result, TurnOutcome::PermissionDenied),
+                _ => assert!(matches!(result, TurnOutcome::Error { .. })),
+            }
+            let mut causes = Vec::new();
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    SessionEvent::Stopped { cause, .. } => causes.push(cause),
+                    SessionEvent::TurnEnded { outcome, .. } => {
+                        assert_eq!(outcome, result);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let rows = capture.0.lock().unwrap();
+            let records = rows
+                .iter()
+                .filter(|row| {
+                    row.get("kind").is_some_and(|kind| kind == "TURN_STOP")
+                        && row.get("turn_id").is_some_and(|turn| turn == id)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(records.len(), 1, "{id}: {rows:?}");
+            let row = records[0];
+            assert_eq!(row["reason"], reason, "{id}");
+            assert_eq!(row["outcome"], outcome);
+            assert_eq!(
+                row["needs_investigation"],
+                (!matches!(reason, "normal" | "interrupted")).to_string()
+            );
+            assert!(row["elapsed_ms"].parse::<u64>().is_ok());
+            assert!(!format!("{row:?}").contains("private"));
+            assert_eq!(causes.len(), 1);
+            match id {
+                "missing" | "continued" | "empty" => {
+                    assert_eq!(causes[0], StopCause::Unknown);
+                    assert!(!row.contains_key("stop_reason"));
+                }
+                "capped" => {
+                    assert_eq!(row["stop_reason"], "pause_turn");
+                    assert_eq!(causes[0], StopCause::Normal);
+                }
+                "tokens" => assert_eq!(causes[0], StopCause::TokenLimit),
+                "refused" => assert_eq!(causes[0], StopCause::ProviderRefusal),
+                "panic" | "transport" => assert_eq!(causes[0], StopCause::Error),
+                _ => assert_eq!(causes[0], StopCause::Normal),
+            }
+        }
+        assert_eq!(
+            probe.submits.load(Ordering::SeqCst) as usize,
+            expected_submits
+        );
+        assert!(!dir.path().join("denied").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -8,6 +8,29 @@ The default level is INFO. Use `RUST_LOG=off` to disable logging. To include pre
 RUST_LOG=tandrio::request=debug,tandrio::prompt_cache=debug,sampler::request=debug tandrio
 ```
 
+## Find turns that need investigation
+
+The shell emits one `TURN_STOP` when a started turn ends. Use `session_id` and `turn_id` for the whole turn and `request_id`, when present, for its last main sampling request. `elapsed_ms` covers the whole turn including retries, tool calls and waits. `outcome` names the shell result. The optional `stop_reason` contains only a recognized provider label.
+
+```sh
+# Default rolling JSON logs
+rg '"event":"TURN_STOP"' "${TANDRIO_HOME:-$HOME/.tandrio}/logs" | rg '"needs_investigation":true'
+# Text logs from --log-file
+grep TURN_STOP tandrio.log | grep needs_investigation=true
+```
+
+| reason | needs_investigation | Interpretation |
+| --- | --- | --- |
+| `normal` | false | The final response explicitly reported a normal stop. |
+| `interrupted` | false | Cancellation, denied tool permission or a pause for user input. Check `outcome` for the distinction. |
+| `failure` | true | A turn error, including an unrecovered stream disconnect. |
+| `crash` | true | The supervisor caught a turn worker panic. |
+| `limit` | true | Token, request, repetition or continuation limit. A capped `pause_turn` can still return `completed` with partial text or `empty`. |
+| `guardrail` | true | Provider refusal. |
+| `unknown` | true | A completed or empty turn lacks conclusive final provider evidence. A Chat Completions `[DONE]` alone gives no finish reason. |
+
+Only the last main response counts. A tool call or earlier pause cannot establish normal completion. Check `stream_interrupted` and `request_failed` for transport details. A normal provider stop does not guarantee that the answer fulfilled the task.
+
 ## Follow one request
 
 Find a warning and copy its `request_id`. The second command finds related events across rotated files.

@@ -960,6 +960,18 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
                 .expect("completion for the cache policy request");
             assert_eq!(completed["target"], "sampler::request");
             assert_eq!(completed["request_kind"], "main");
+            let stops: Vec<_> = rows
+                .iter()
+                .filter(|row| row["event"] == "TURN_STOP")
+                .collect();
+            assert_eq!(stops.len(), 1, "{text}");
+            let stop = stops[0];
+            assert_eq!(stop["reason"], "normal");
+            assert_eq!(stop["needs_investigation"], false);
+            assert!(stop["elapsed_ms"].is_u64());
+            for key in ["session_id", "turn_id", "request_id"] {
+                assert_eq!(stop[key], completed[key], "{key}");
+            }
             assert_eq!(completed["session_id"], usage["session_id"]);
             assert!(completed["session_id"]
                 .as_str()
@@ -1179,6 +1191,40 @@ async fn headless_broken_pipe_terminates_via_sigpipe_after_cleanup() {
         sh_output.status,
         String::from_utf8_lossy(&sh_output.stderr)
     );
+
+    // 3. A broken diagnostic pipe must leave stdout and the rolling log intact.
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = write_cfg(home.path());
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_tandrio"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("TANDRIO_HOME", &config_dir)
+            .env("RUST_LOG", "tandrio::turn=info")
+            .current_dir(workspace.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(writer)
+            .args(["-p", "hi"])
+            .spawn()
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"final broken-pipe reply\n");
+    let stops = std::fs::read_dir(config_dir.join("logs"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .map(|log| log.matches(r#""event":"TURN_STOP""#).count())
+        .sum::<usize>();
+    assert_eq!(stops, 1);
 }
 
 #[test]
@@ -1215,6 +1261,80 @@ fn headless_empty_prompt_exits_2_and_bounded_stdin_rejects_oversized() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[tokio::test]
+async fn headless_turn_stop_distinguishes_missing_reason_from_transport_failure() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    for (terminal, reason, exit) in [
+        ("data: [DONE]\n\n", Some("unknown"), 0),
+        ("", Some("failure"), 1),
+        ("data: [DONE]\n\n", None, 0),
+    ] {
+        server.reset().await;
+        let chunk = serde_json::json!({"choices":[{"delta":{"content":"private-output"}}]});
+        Mock::given(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(format!("data: {chunk}\n\n{terminal}"), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".tandrio");
+        std::fs::create_dir(&config).unwrap();
+        if reason.is_none() {
+            // Make the rolling log directory unavailable even as a privileged user.
+            std::fs::write(config.join("logs"), b"blocked").unwrap();
+        }
+        std::fs::write(config.join("config.toml"), format!(
+            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='private-credential'\nmodel_discovery=false\n",
+            server.uri()
+        )).unwrap();
+        let out = timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_tandrio"))
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", home.path())
+                .env("TANDRIO_HOME", &config)
+                .current_dir(home.path())
+                .stdin(std::process::Stdio::null())
+                .args(["-p", "private-prompt"])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        if exit == 0 {
+            assert_eq!(out.stdout, b"private-output\n");
+        }
+        let Some(reason) = reason else {
+            assert_eq!(std::fs::read(config.join("logs")).unwrap(), b"blocked");
+            continue;
+        };
+        let path = std::fs::read_dir(config.join("logs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let logs = std::fs::read_to_string(path).unwrap();
+        let stops = logs
+            .lines()
+            .filter(|line| line.contains("TURN_STOP"))
+            .collect::<Vec<_>>();
+        assert_eq!(stops.len(), 1, "{logs}");
+        assert!(!stops[0].contains("private-"));
+        let stop: serde_json::Value = serde_json::from_str(stops[0]).unwrap();
+        assert_eq!(stop["reason"], reason);
+        assert_eq!(stop["needs_investigation"], true);
+        assert_eq!(stop["level"], "WARN");
+    }
 }
 
 #[tokio::test]
@@ -1287,5 +1407,13 @@ async fn headless_log_file_writes_redacted_traces_with_debug_level() {
         line.contains(" tandrio_trace INFO tandrio::prompt_cache ")
             && line.contains("kind=request_policy")
     }));
+    let stops: Vec<_> = log_text
+        .lines()
+        .filter(|line| line.contains("TURN_STOP"))
+        .collect();
+    assert_eq!(stops.len(), 1);
+    assert!(stops[0].contains("reason=normal"));
+    assert!(stops[0].contains("needs_investigation=false"));
+    assert!(!stops[0].contains("logged-ok"));
     assert!(!log_text.contains(secret), "{log_text}");
 }

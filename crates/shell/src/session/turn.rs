@@ -39,6 +39,7 @@ use super::tool_calls::{
     execute_batch_with_reads, fail_truncated_tool_calls_with_batch,
     fail_truncated_tool_calls_with_prepared, BatchFileReads, StreamToolDispatcher, ToolBatch,
 };
+use super::turn_stop::Evidence;
 use super::{
     SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey, TurnOutcome,
     TurnPreparation, TurnRequest,
@@ -1683,7 +1684,8 @@ async fn process_conversation_turn_inner(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
-        let request_id = uuid::Uuid::now_v7().to_string();
+        let request_uuid = uuid::Uuid::now_v7();
+        let request_id = request_uuid.to_string();
         let _current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
         if images_omitted && !images_omitted_emitted.swap(true, Ordering::Relaxed) {
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
@@ -1758,6 +1760,9 @@ async fn process_conversation_turn_inner(
             preparation!(debug);
         }
         let outgoing = outgoing.with_trace_context(trace);
+        ctx.events
+            .turn_stop_log()
+            .request(target.generation, request_uuid);
         if let Err(error) = binding.submit(
             &ctx.sampler,
             request_id.clone(),
@@ -1814,6 +1819,9 @@ async fn process_conversation_turn_inner(
                 return outcome;
             }
             SampleOut::Error(error) => {
+                ctx.events
+                    .turn_stop_log()
+                    .observe(target.generation, Evidence::from_error(&error));
                 if let Some(d) = stream_dispatcher.take() {
                     d.abort_discard().await;
                 }
@@ -1897,6 +1905,11 @@ async fn process_conversation_turn_inner(
         repair_assistant_tool_arguments(&mut response.items);
         let tool_calls = response.tool_calls();
         let stop_reason = response.stop_reason;
+        if tool_calls.is_empty() {
+            ctx.events
+                .turn_stop_log()
+                .observe(target.generation, Evidence::from_response(stop_reason));
+        }
         if stop_reason == Some(StopReason::ProviderRefusal) {
             ctx.events
                 .set_stop_cause(super::events::StopCause::ProviderRefusal);
@@ -3141,6 +3154,8 @@ pub(crate) fn spawn_turn_supervisor(
     } = start_input;
     let rewind = ctx.rewind.clone();
     let tasks = ctx.bridge.tasks.clone();
+    let worker_events = ctx.events.downgrade();
+    let generation = key.generation;
     let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
         let _execution_permit = match &request {
@@ -3329,9 +3344,14 @@ pub(crate) fn spawn_turn_supervisor(
         };
         let outcome = match worker.await {
             Ok(outcome) => outcome,
-            Err(error) => TurnOutcome::Error {
-                message: format!("turn task exited: {error}"),
-            },
+            Err(error) => {
+                if error.is_panic() {
+                    worker_events.note_worker_panic(generation);
+                }
+                TurnOutcome::Error {
+                    message: format!("turn task exited: {error}"),
+                }
+            }
         };
         if !tasks.running_snapshots().is_empty() {
             rewind.mark_taint(CheckpointTaint::BackgroundTask);

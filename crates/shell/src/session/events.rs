@@ -216,6 +216,8 @@ impl EventDeliveryPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopCause {
     Normal,
+    /// A successful turn had no conclusive provider stop reason.
+    Unknown,
     TokenLimit,
     RequestLimit,
     ProviderRefusal,
@@ -1278,6 +1280,7 @@ struct DeliveryShared {
     inflight: Mutex<InflightQueue>,
     outbox: Mutex<Outbox>,
     stop_cause: Mutex<Option<StopCause>>,
+    turn_stop_log: super::turn_stop::TurnStopLog,
     identity: Mutex<EventIdentity>,
     budget_failed: AtomicBool,
     effective_permission: Mutex<Option<EffectivePermissionSnapshot>>,
@@ -1534,6 +1537,7 @@ fn session_event_channel_with_limit(
         inflight: Mutex::new(InflightQueue::default()),
         outbox: Mutex::new(Outbox { items: 0, bytes: 0 }),
         stop_cause: Mutex::new(None),
+        turn_stop_log: Default::default(),
         identity: Mutex::new(EventIdentity::new(String::new(), String::new())),
         budget_failed: AtomicBool::new(false),
         effective_permission: Mutex::new(None),
@@ -2488,6 +2492,10 @@ impl SessionEventSender {
             return Ok(None);
         };
         budget.try_reserve(items, bytes).map(Some).map_err(|_| ())
+    }
+
+    pub(super) fn turn_stop_log(&self) -> &super::turn_stop::TurnStopLog {
+        &self.shared.turn_stop_log
     }
 
     pub fn set_stop_cause(&self, cause: StopCause) {
@@ -3644,6 +3652,12 @@ impl SessionEventSender {
 }
 
 impl WeakSessionEventSender {
+    pub(super) fn note_worker_panic(&self, generation: u64) {
+        self.shared
+            .turn_stop_log
+            .observe(generation, super::turn_stop::Evidence::Panic);
+    }
+
     pub(crate) fn publish_effective_permission_if_changed(
         &self,
         executor_session_id: &str,

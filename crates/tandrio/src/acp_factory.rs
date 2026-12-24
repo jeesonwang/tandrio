@@ -1522,8 +1522,13 @@ impl Subscriber for StderrTracing {
                 visitor.fields
             )
         };
+        // A closed diagnostic pipe must not unwind the turn or skip the file sink.
+        let write_stderr = || {
+            let line = plain_text();
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        };
         match &self.sink {
-            LogSink::Stderr => eprintln!("{}", plain_text()),
+            LogSink::Stderr => write_stderr(),
             LogSink::File(file) => {
                 let line = plain_text();
                 let ts = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1535,7 +1540,7 @@ impl Subscriber for StderrTracing {
                     .as_ref()
                     .is_some_and(|filter| filter.enabled(event.metadata()))
                 {
-                    eprintln!("{}", plain_text());
+                    write_stderr();
                 }
                 let Some(line) = json_log_line(event, now, &self.secrets) else {
                     return;
@@ -1631,6 +1636,7 @@ impl JsonVisit<'_> {
                 self.target,
                 "sampler::request"
                     | CACHE_TRACE_TARGET
+                    | "tandrio::turn"
                     | "tandrio::compaction"
                     | "tandrio::catalog"
             ),
