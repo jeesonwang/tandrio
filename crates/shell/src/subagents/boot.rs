@@ -665,6 +665,7 @@ mod tests {
 
     fn write_test_fork_surface(store: &SubagentStore, record: &AgentRecord) {
         let surface = crate::subagents::config::ForkRequestSurface {
+            origins: None,
             effective_system_prompt: "SYSTEM".to_string(),
             system_spans: Vec::new(),
             tool_specs: Vec::new(),

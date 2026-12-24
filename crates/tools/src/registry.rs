@@ -224,7 +224,38 @@ pub struct ToolSnapshot {
     surface_cache: Arc<OnceLock<ToolSurfacePlan>>,
 }
 
+/// Exact standard native Bash declaration before detach was introduced.
+/// The historical registry reserved unqualified names for host tools.
+pub fn matches_legacy_bash(spec: &ToolSpec) -> bool {
+    static LEGACY: OnceLock<ToolSpec> = OnceLock::new();
+    let legacy = LEGACY.get_or_init(|| {
+        serde_json::from_str(include_str!("bash-2e2d3051.json")).expect("pinned Bash declaration")
+    });
+    spec == legacy && is_host_tool_name(&spec.name) && !is_valid_mcp_qualified_tool_name(&spec.name)
+}
+
 impl ToolSnapshot {
+    /// Caller has checked declaration provenance and the saved execution ceiling.
+    pub fn migrate_verified_bash(&self, spec: &mut ToolSpec) {
+        let props = &spec.parameters["properties"];
+        if spec.name != "bash"
+            || props.get("block_until_ms").is_none()
+            || props.get("detach").is_some()
+        {
+            return;
+        }
+        let Some(entry) = self.get("bash").filter(|e| e.origin == ToolOrigin::Builtin) else {
+            return;
+        };
+        let current = entry.tool.definition();
+        if let Some(detach) = current.parameters["properties"].get("detach") {
+            spec.parameters["properties"]["detach"] = detach.clone();
+            for key in ["if", "then"] {
+                spec.parameters[key] = current.parameters[key].clone();
+            }
+        }
+    }
+
     pub fn tools_config(&self) -> &ToolsConfig {
         &self.tools_config
     }

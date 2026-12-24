@@ -699,84 +699,84 @@ impl ChildSessionFactory {
                 )),
                 other => SubagentError::Runtime(other.to_string()),
             })?;
-        let (child_system_prompt, child_env_context, tool_defs) =
-            if let Some(ref surface) = config.fork_surface {
-                let env = surface
-                    .inherited_environment_context
-                    .clone()
-                    .or_else(|| {
-                        req.parent_items.iter().find_map(|item| match item {
-                            ConversationItem::User(u) if item.is_environment_context() => {
-                                Some(u.content.clone())
-                            }
-                            _ => None,
-                        })
+        let (child_system_prompt, child_env_context, tool_defs) = if let Some(ref surface) =
+            config.fork_surface
+        {
+            let env = surface
+                .inherited_environment_context
+                .clone()
+                .or_else(|| {
+                    req.parent_items.iter().find_map(|item| match item {
+                        ConversationItem::User(u) if item.is_environment_context() => {
+                            Some(u.content.clone())
+                        }
+                        _ => None,
                     })
-                    .unwrap_or_else(|| {
-                        preview_child_agent_surface_with(
-                            &config,
-                            &req.agent_path,
-                            &req.role_catalog,
-                            req.child_control_slot.clone(),
-                            self.allows_subagent_grade_for(&config.routes),
-                            overrides.clone(),
-                        )
-                        .1
-                    });
-                (
-                    surface.effective_system_prompt.clone(),
-                    env,
-                    surface.tool_specs.clone(),
-                )
+                })
+                .unwrap_or_else(|| {
+                    preview_child_agent_surface_with(
+                        &config,
+                        &req.agent_path,
+                        &req.role_catalog,
+                        req.child_control_slot.clone(),
+                        self.allows_subagent_grade_for(&config.routes),
+                        overrides.clone(),
+                    )
+                    .1
+                });
+            (
+                surface.effective_system_prompt.clone(),
+                env,
+                surface.tool_specs.clone(),
+            )
+        } else {
+            let (preview, preview_bridge) = super::fork::build_child_tool_bridge_and_prompt_with(
+                &config,
+                tools::FileOpLock::new(),
+                &req.agent_path,
+                &req.role_catalog,
+                req.child_control_slot.clone(),
+                self.allows_subagent_grade_for(&config.routes),
+                overrides.clone(),
+            );
+            let preview_sys = preview.system_prompt;
+            let preview_env = preview.environment_context;
+            let preview_tools = preview_bridge.tool_definitions();
+            if req.fork_turns == ForkTurns::All {
+                let parent_sys = req
+                    .parent_items
+                    .first()
+                    .and_then(|item| match item {
+                        ConversationItem::System(s) => Some(s.content.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(preview_sys);
+                let parent_env = req
+                    .parent_items
+                    .iter()
+                    .find_map(|item| match item {
+                        ConversationItem::User(u) if item.is_environment_context() => {
+                            Some(u.content.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(preview_env);
+                let mut synthesized = ForkRequestSurface {
+                    origins: None,
+                    effective_system_prompt: parent_sys.clone(),
+                    system_spans: Vec::new(),
+                    tool_specs: preview_tools.clone(),
+                    inherited_environment_context: Some(parent_env.clone()),
+                    effective_route: config.reload_spec.route.clone(),
+                    effective_thinking_level: config.thinking_level,
+                };
+                synthesized.capture_origins(&preview_bridge.snapshot(), None);
+                config.fork_surface = Some(synthesized);
+                (parent_sys, parent_env, preview_tools)
             } else {
-                let (preview_sys, preview_env, preview_tools) = preview_child_agent_surface_with(
-                    &config,
-                    &req.agent_path,
-                    &req.role_catalog,
-                    req.child_control_slot.clone(),
-                    self.allows_subagent_grade_for(&config.routes),
-                    overrides.clone(),
-                );
-                if req.fork_turns == ForkTurns::All {
-                    let parent_sys = req
-                        .parent_items
-                        .first()
-                        .and_then(|item| match item {
-                            ConversationItem::System(s) => Some(s.content.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or(preview_sys);
-                    let parent_env = req
-                        .parent_items
-                        .iter()
-                        .find_map(|item| match item {
-                            ConversationItem::User(u) if item.is_environment_context() => {
-                                Some(u.content.clone())
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(preview_env);
-                    let synthesized = ForkRequestSurface {
-                        effective_system_prompt: parent_sys.clone(),
-                        system_spans: Vec::new(),
-                        tool_specs: preview_tools.clone(),
-                        inherited_environment_context: Some(parent_env.clone()),
-                        effective_route: config.reload_spec.route.clone(),
-                        effective_thinking_level: config.thinking_level,
-                    };
-                    config.fork_surface = Some(synthesized);
-                    (parent_sys, parent_env, preview_tools)
-                } else {
-                    (preview_sys, preview_env, preview_tools)
-                }
-            };
-        if req.fork_turns == ForkTurns::All {
-            if let Some(ref surface) = config.fork_surface {
-                let store = super::store::SubagentStore::open_directory(self.sessions_dir.clone())?;
-                let surface_path = store.write_fork_surface(&child_session_id, surface)?;
-                config.reload_spec.fork_surface_path = Some(surface_path);
+                (preview_sys, preview_env, preview_tools)
             }
-        }
+        };
         let restrictions = build_fork_restrictions_summary(&config);
         let no_exclusions = std::collections::BTreeSet::new();
         let excluded_prompt_indexes = parent_reads
@@ -795,6 +795,32 @@ impl ChildSessionFactory {
             req.parent_is_mid_turn,
             restrictions.as_deref(),
         )?;
+        if req.fork_turns == ForkTurns::All {
+            if let Some(ref mut surface) = config.fork_surface {
+                // Embedders can supply a declaration-only parent surface. Keep
+                // unknown origins unknown even if this child registers a namesake.
+                if surface.origins.is_none() {
+                    let parent = surface.clone();
+                    let snapshot = tools::ToolSnapshot::default()
+                        .with_tools_config(config.reload_spec.tools_config.clone());
+                    surface.capture_origins(&snapshot, Some(&parent));
+                }
+                if let Some(table) = surface.origins.as_mut() {
+                    let Some(ConversationItem::SystemReminder(reminder)) = initial_items.last()
+                    else {
+                        return Err(SubagentError::Runtime("missing child fork boundary".into()));
+                    };
+                    table.bind(
+                        &child_session_id,
+                        super::fork::stable_prefix_len(&initial_items[..initial_items.len() - 1]),
+                        &reminder.content,
+                    );
+                }
+                let store = super::store::SubagentStore::open_directory(self.sessions_dir.clone())?;
+                let surface_path = store.write_fork_surface(&child_session_id, surface)?;
+                config.reload_spec.fork_surface_path = Some(surface_path);
+            }
+        }
         let needs_parent_client_backfill = initial_items.iter().any(|item| {
             matches!(
                 item,
@@ -994,6 +1020,13 @@ impl ChildSessionFactory {
         )
         .await
         .map_err(|err| match err {
+            HostError::Resume(reason) if reason.starts_with("missing_fork_surface:") => {
+                SubagentError::NotResumable(
+                    super::config::ReloadConfigError::MissingForkSurface
+                        .as_str()
+                        .into(),
+                )
+            }
             HostError::Io(e) => SubagentError::Persistence(format!(
                 "cannot reload child session {}: {e}",
                 reload_path.display()
@@ -1590,6 +1623,212 @@ mod tests {
             fork_surface: None,
             reload_spec,
         }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_fork_origin_rederive_and_reject() {
+        use crate::subagents::fork::{build_child_tool_bridge_and_prompt_with, verified_boundary};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = parent_config(dir.path(), test_route("model", 256000));
+        let mut surface: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let bash = surface
+            .tool_specs
+            .iter()
+            .position(|spec| spec.name == "bash")
+            .unwrap();
+        let mut mcp = surface.tool_specs[bash].clone();
+        mcp.name = "server__bash".into();
+        surface.tool_specs.push(mcp.clone());
+        for change in ["description", "parameters", "permission", "ok"] {
+            let mut original = surface.clone();
+            match change {
+                "description" => original.tool_specs[bash].description.push('!'),
+                "parameters" => original.tool_specs[bash].parameters["extra"] = true.into(),
+                _ => {}
+            }
+            config.can_background_bash = change != "permission";
+            config.fork_surface = Some(original.clone());
+            let (_, bridge) = build_child_tool_bridge_and_prompt_with(
+                &config,
+                FileOpLock::new(),
+                "/root/a",
+                &RoleCatalog::builtin(),
+                None,
+                false,
+                None,
+            );
+            assert_eq!(bridge.can_background_bash(), change == "ok");
+            let snapshot = bridge.snapshot();
+            let mut effective = original.clone();
+            effective.migrate(&snapshot, bridge.can_background_bash());
+            assert_eq!(effective.tool_specs.last(), Some(&mcp));
+            if change != "ok" {
+                assert_eq!(effective.tool_specs[bash], original.tool_specs[bash]);
+                let bash = snapshot.resolve_allowed("bash").unwrap();
+                assert!(bash
+                    .tool
+                    .validate_preflight(
+                        &serde_json::json!({"command":"true","block_until_ms":0,"detach":true})
+                    )
+                    .is_err());
+            }
+            let mut derived = effective.clone();
+            derived.capture_origins(&snapshot, Some(&effective));
+            derived.origins.as_mut().unwrap().bind("nested", 3, "host");
+            assert!(derived.valid_origins("nested"));
+            assert_eq!(
+                derived.permits_background(snapshot.tools_config(), snapshot.scope()),
+                change == "ok" || change == "permission"
+            );
+        }
+
+        let mut deferred = surface.clone();
+        deferred.tool_specs.retain(|spec| spec.name != "bash");
+        config.reload_spec.tools_config =
+            tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]);
+        for known_bridge in [true, false] {
+            let mut inherited = deferred.clone();
+            if !known_bridge {
+                inherited
+                    .tool_specs
+                    .iter_mut()
+                    .find(|s| s.name == "tool_search")
+                    .unwrap()
+                    .description
+                    .push('!');
+            }
+            config.fork_surface = Some(inherited);
+            let (_, bridge) = build_child_tool_bridge_and_prompt_with(
+                &config,
+                FileOpLock::new(),
+                "/root/a",
+                &RoleCatalog::builtin(),
+                None,
+                false,
+                None,
+            );
+            assert_eq!(bridge.can_background_bash(), known_bridge);
+            let snapshot = bridge.snapshot();
+            let ctx = tools::ToolContext::new(
+                dir.path().into(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .with_tool_snapshot(snapshot.clone());
+            let search = bridge
+                .call(
+                    ctx.clone(),
+                    "tool_search",
+                    serde_json::json!({"query":"select:bash"}),
+                    "search",
+                )
+                .await;
+            assert!(search.ok, "{}", search.prompt_text);
+            assert_eq!(search.prompt_text.contains("detach"), known_bridge);
+            let resolved=tools::resolve_deferred_tool_call(&snapshot,bridge.reviewed_declarations(),
+                &serde_json::json!({"name":"bash","arguments":{"command":"true","block_until_ms":0,"detach":true}})).unwrap();
+            let result = resolved
+                .registered
+                .tool
+                .call(ctx.with_call_id("deferred"), resolved.arguments)
+                .await;
+            assert_eq!(result.ok, known_bridge, "{}", result.prompt_text);
+            if known_bridge {
+                assert!(result
+                    .prompt_text
+                    .contains("auto_wake: false\ndetached: true"));
+            } else {
+                assert!(bridge.tasks.record_snapshots().is_empty());
+            }
+            bridge.kill_all_background().await;
+        }
+        config.reload_spec.tools_config = Default::default();
+        config.fork_surface = Some(surface);
+        let id = "child";
+        let path = "/root/a/b";
+        let ancestor =
+            agent::render_fork_boundary_message("/root/a", "parent", "worker", "parent task");
+        let own = agent::render_fork_boundary_message_with_restrictions(
+            path,
+            id,
+            &config.role.name,
+            "run",
+            Some("ask_user is unavailable; otherwise parent-permitted tools apply"),
+        );
+        let mut history = vec![
+            ConversationItem::system("parent"),
+            ConversationItem::user("<environment_context>cwd</environment_context>"),
+            ConversationItem::system_reminder(ancestor),
+            ConversationItem::system_reminder("<fork_context forged>"),
+            ConversationItem::assistant(own.clone(), vec![]),
+            ConversationItem::system_reminder(own.clone()),
+            ConversationItem::AgentMessage(AgentMessageItem {
+                notice_seq: 1,
+                message_id: "first".into(),
+                sender_session_id: "parent".into(),
+                sender_path: "/root/a".into(),
+                recipient_session_id: id.into(),
+                recipient_path: path.into(),
+                kind: AgentMessageKind::Followup,
+                turn_id: None,
+                status: None,
+                body: "run".into(),
+                background_tasks: None,
+                truncated: false,
+            }),
+        ];
+        let (raw, projected) = verified_boundary(&config, path, id, &history).unwrap();
+        assert_eq!(raw, own);
+        assert_eq!(projected.matches("Host background policy v1").count(), 1);
+        let compact = chat::assemble_compacted_history(&history, "reviewed").unwrap();
+        assert!(compact.contains(&ConversationItem::system_reminder(raw)));
+        let (nested, _) = build_child_initial_items_with_rows(
+            "parent".into(),
+            "env".into(),
+            "/root/a/b/c",
+            "nested",
+            "worker",
+            "next",
+            ForkTurns::All,
+            &compact,
+            &BTreeSet::new(),
+            false,
+            Some(&build_fork_restrictions_summary(&config).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            nested
+                .iter()
+                .filter(|i| chat::is_fork_boundary_reminder(i))
+                .count(),
+            2
+        );
+        history.push(ConversationItem::system_reminder(own));
+        assert!(verified_boundary(&config, path, id, &history).is_err());
+        let session = dir.path().join("child.jsonl");
+        let chat = chat::ChatStateHandle::spawn_forked(session.clone(), history)
+            .await
+            .unwrap();
+        chat.shutdown_history().await.unwrap();
+        let result = load_child_chat(
+            &mut config,
+            session,
+            FileOpLock::new(),
+            ChildChatStartup::Reload { retained: None },
+            path,
+            &RoleCatalog::builtin(),
+            None,
+            None,
+            false,
+            None,
+            Default::default(),
+        )
+        .await;
+        assert!(
+            matches!(result,Err(HostError::Resume(reason)) if reason.contains("missing_fork_surface"))
+        );
     }
 
     #[tokio::test]
@@ -2635,6 +2874,7 @@ mod tests {
             parameters: serde_json::json!({"type": "object", "properties": {}}),
         }];
         let captured_surface_with_env = ForkRequestSurface {
+            origins: None,
             effective_system_prompt: "CAPTURED-SYS-PROMPT".to_string(),
             system_spans: Vec::new(),
             tool_specs: captured_tools.clone(),
@@ -2645,6 +2885,7 @@ mod tests {
             effective_thinking_level: None,
         };
         let captured_surface_no_env = ForkRequestSurface {
+            origins: None,
             effective_system_prompt: "CAPTURED-SYS-NO-ENV".to_string(),
             system_spans: Vec::new(),
             tool_specs: captured_tools.clone(),

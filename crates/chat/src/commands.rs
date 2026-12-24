@@ -228,6 +228,10 @@ pub(crate) enum ChatCommand {
         steer_reads: Vec<crate::AttachedFileRead>,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    BindForkBoundary {
+        boundary: crate::compact::ForkBoundary,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     BuildRequest {
         tools: Vec<ToolSpec>,
         provider_scope: ProviderScope,

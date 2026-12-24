@@ -23,7 +23,7 @@ fn prompt_tool_surface(bridge: &ToolBridge) -> PromptToolSurface {
             .collect(),
         hidden_deferred_names: snapshot.hidden_deferred_names(),
         callable_names: snapshot.callable_tool_names(),
-        can_background_bash: bridge.can_background_bash(),
+        background_policy: bridge.background_policy(),
     }
 }
 
@@ -1749,6 +1749,7 @@ fn prompt_v1_render_matrix() {
                 "wait_agent".to_string(),
             ]),
             deferred_tools: BTreeSet::from(["spawn_agent".to_string()]),
+            auto_wake: true,
             can_background_bash: true,
             max_resident_subagents: 4,
             wait_bounds: tools::WaitBounds::DEFAULT,
@@ -1848,7 +1849,7 @@ fn prompt_v1_render_matrix() {
     {
         let profile = PromptProfile::default().with_interaction_mode(InteractionMode::Headless);
         let bridge = ToolBridge::mvp()
-            .with_can_background_bash(false)
+            .with_background_policy(Default::default())
             .with_tools_config(
                 tools::ToolsConfig::default()
                     .with_mode(tools::ToolsLoadMode::Catalog)
@@ -2037,7 +2038,7 @@ fn prompt_v1_render_matrix() {
         });
     }
 
-    let subagent_bridge = ToolBridge::mvp().with_can_background_bash(false);
+    let subagent_bridge = ToolBridge::mvp().with_background_policy(Default::default());
     let base_subagent_caps = agent::AgentCapabilities {
         self_path: "/root/worker".to_string(),
         role_name: "custom_sub".to_string(),
@@ -2121,12 +2122,13 @@ fn prompt_v1_render_matrix() {
         let profile = PromptProfile::default()
             .with_interaction_mode(InteractionMode::Headless)
             .with_agents_md(false);
-        let mvp_bridge = ToolBridge::mvp();
+        let mvp_bridge = ToolBridge::mvp().with_background_policy(Default::default());
         let caps = agent::AgentCapabilities {
             self_path: "/root/lead".to_string(),
             role_name: "lead".to_string(),
             role_instructions: "Lead subagents.".to_string(),
             role_output: Some(reviewer_schema),
+            auto_wake: false,
             registered_tools: BTreeSet::from([
                 "read_file".to_string(),
                 "bash".to_string(),
@@ -2318,6 +2320,7 @@ fn prompt_compiler_capabilities_only_matches_mvp_bridge() {
         role_name: "default".to_string(),
         registered_tools,
         deferred_tools: BTreeSet::from(["read_file".to_string()]),
+        auto_wake: true,
         can_background_bash: true,
         max_resident_subagents: 2,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -2372,4 +2375,25 @@ fn agent_role_prompt_base_derives_custom_only_for_none_and_full() {
     role.prompt_mode = None;
     assert_eq!(role.prompt_base(ForkTurns::None), SystemPromptBase::Builtin);
     assert_eq!(role.prompt_base(ForkTurns::All), SystemPromptBase::Builtin);
+}
+
+#[test]
+fn bg_contract_prompt_surface() {
+    let bash = ToolBridge::mvp()
+        .tool_definitions()
+        .into_iter()
+        .find(|s| s.name == "bash")
+        .unwrap();
+    assert!(bash
+        .description
+        .contains("may wake an eligible idle session"));
+    assert!(bash.description.contains("detach=true"));
+    assert!(bash.description.contains("30000"));
+    let fg = ToolBridge::mvp().with_can_background_bash(false);
+    let spec = fg
+        .tool_definitions()
+        .into_iter()
+        .find(|s| s.name == "bash")
+        .unwrap();
+    assert!(!spec.description.contains("detach"));
 }

@@ -1,0 +1,35 @@
+{
+  "name": "bash",
+  "description": "Run a shell command in a stateful session and return its output.\n\nUsage notes:\n- Prefer built-in tools for reading, searching and editing files. Use simple commands with explicit workspace paths and avoid redundant cd or shell wrappers.\n- Runs non-interactively via /bin/bash -c with stdin closed (use non-interactive flags like -y / --no-pager; never launch interactive TUIs or prompts such as `git rebase -i`).\n- Timeout: optional ms up to 300000. Foreground defaults to 120000ms; commands using block_until_ms default to 10 hours total when timeout is omitted (explicit positive timeout caps total runtime end-to-end).\n- Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n- Model-visible foreground output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit).\n- block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. If available, check status with get_task_output and inspect the reported output_file with read_file.\n- Concurrency: AST-verified read-only commands without unsafe startup env overrides (such as BASH_ENV/ENV) may run concurrently without mutating persisted shell state; background tasks release the execution lock.",
+  "parameters": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "required": [
+      "command"
+    ],
+    "type": "object",
+    "properties": {
+      "command": {
+        "description": "The bash command to run (stdin is closed; use non-interactive flags such as -y or --no-pager).",
+        "type": "string"
+      },
+      "timeout": {
+        "description": "Optional timeout in milliseconds (max 300000). Foreground defaults to 120000 (2 min). Commands started with block_until_ms default to a 10 hour limit when timeout is omitted; any positive timeout governs total runtime across foreground, background, and pipe drain.",
+        "type": "integer",
+        "default": null
+      },
+      "description": {
+        "description": "One sentence explanation as to why this command needs to be run and how it contributes to the goal.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "block_until_ms": {
+        "description": "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command.",
+        "type": "integer",
+        "default": null
+      }
+    },
+    "additionalProperties": false
+  }
+}

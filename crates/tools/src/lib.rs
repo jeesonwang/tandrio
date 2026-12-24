@@ -72,7 +72,7 @@ pub use backends::{
     TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_START, TOOL_STATE,
     TOOL_STATUS,
 };
-pub use bridge::{BashRegistry, FileReadInitialization, ToolBridge};
+pub use bridge::{BackgroundTaskPolicy, BashRegistry, FileReadInitialization, ToolBridge};
 #[cfg(any(test, feature = "test-support"))]
 pub use changes::inject_write_fault;
 pub use changes::{
@@ -152,9 +152,9 @@ pub use process_group::{
 };
 pub use protocol::{ExecutionOwner, WorkspaceError, WorkspaceIdentity};
 pub use registry::{
-    is_valid_mcp_qualified_tool_name, PrepareError, PreparedAccess, PreparedInvocation,
-    RegisteredTool, RegistrationAccess, RegistrationError, ToolLookupError, ToolOrigin,
-    ToolSnapshot,
+    is_valid_mcp_qualified_tool_name, matches_legacy_bash, PrepareError, PreparedAccess,
+    PreparedInvocation, RegisteredTool, RegistrationAccess, RegistrationError, ToolLookupError,
+    ToolOrigin, ToolSnapshot,
 };
 pub use rules::shell_policy::{
     materialize_shell_accesses, LocalShellPathEvidence, ResolvedShellAccess,

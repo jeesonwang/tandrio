@@ -6145,6 +6145,14 @@ impl AgentTreeManager {
             Ok(handle) => handle,
             Err(err) => {
                 reload_guard.rollback_now().await;
+                if matches!(&err,SubagentError::NotResumable(reason) if reason==ReloadConfigError::MissingForkSurface.as_str())
+                {
+                    mark_reload_failed(
+                        &self.shared,
+                        target_sid,
+                        ReloadConfigError::MissingForkSurface,
+                    );
+                }
                 return Err(err);
             }
         };

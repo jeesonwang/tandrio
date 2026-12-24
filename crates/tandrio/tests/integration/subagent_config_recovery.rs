@@ -1923,6 +1923,10 @@ fork_turns = "all"
     }
 
     pub async fn run_seed(raw_dir: &Path) {
+        seed(raw_dir, PROBE_CONFIG_TOML).await
+    }
+
+    async fn seed(raw_dir: &Path, config: &str) {
         let (
             ws,
             isolated_home,
@@ -1939,7 +1943,7 @@ fork_turns = "all"
         std::fs::create_dir_all(&isolated_user_dir).unwrap();
         std::fs::create_dir_all(&isolated_config_dir).unwrap();
         std::fs::create_dir_all(&sessions_dir).unwrap();
-        std::fs::write(&config_path, PROBE_CONFIG_TOML).unwrap();
+        std::fs::write(&config_path, config).unwrap();
 
         let (wiring, sampler_cfg) = build_probe_wiring(
             &config_path,
@@ -2338,7 +2342,158 @@ fork_turns = "all"
         std::fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_contract_prompt_surface_headless_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, home, user, config_dir, sessions, path, _) = probe_dirs(dir.path());
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            &path,
+            format!("background_task_auto_wake = true\n{PROBE_CONFIG_TOML}"),
+        )
+        .unwrap();
+        let (wiring, cfg) = build_probe_wiring(&path, &ws, &sessions, &user, &home, &config_dir);
+        assert!(wiring.runtime().background_task_auto_wake);
+        let (sampler, probe) = scripted_handle(vec![completed_text_response("ok")]);
+        let handle = AgentHost::new_session(
+            ws,
+            cfg,
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            tandrio::headless_session_wiring(wiring).with_sampler_override(sampler),
+        )
+        .await
+        .unwrap();
+        let turn = handle.submit_prompt("check".into()).unwrap();
+        assert!(matches!(
+            turn.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+        let requests = probe.captured_requests();
+        let (system, _, _) = extract_surface(&requests[0]);
+        let bash = requests[0].tools.iter().find(|s| s.name == "bash").unwrap();
+        for text in [&system, &bash.description] {
+            assert!(
+                text.contains("Completion will not wake this session")
+                    && text.contains("detach=true")
+                    && text.contains("30000"),
+                "{text}"
+            );
+        }
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_contract_legacy_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let (prefix, role) = PROBE_CONFIG_TOML
+            .split_once("[subagents.roles.probe_full_all]")
+            .unwrap();
+        let role = role
+            .replace(
+                r#"["read_file", "grep"]"#,
+                r#"["bash", "get_task_output", "kill_task"]"#,
+            )
+            .replace("can_background_bash = false", "can_background_bash = true");
+        let config = format!("{prefix}[subagents.roles.probe_full_all]{role}");
+        seed(dir.path(), &config).await;
+        let state: ProbeState =
+            serde_json::from_slice(&std::fs::read(probe_dirs(dir.path()).6).unwrap()).unwrap();
+        let store = SubagentStore::open(&state.root_session_path).unwrap();
+        let id = &state.nodes["/root/live_all_full"];
+        let path = store.fork_surface_path(id).unwrap();
+        let before = include_bytes!("../fixtures/fork-2e2d3051.json").to_vec();
+        let transcript = store.directory().join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&transcript).unwrap();
+        let start = raw.find(". Host background policy v1.").unwrap();
+        let end = start
+            + raw[start..]
+                .find(r"\n\nNote: Inherited tool calls")
+                .unwrap();
+        let legacy = format!("{}{}", &raw[..start], &raw[end..]);
+        let old: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let current: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut legacy = legacy;
+        for field in ["effective_system_prompt", "inherited_environment_context"] {
+            legacy = legacy.replacen(&current[field].to_string(), &old[field].to_string(), 1);
+        }
+        std::fs::write(&transcript, &legacy).unwrap();
+        std::fs::write(&path, &before).unwrap();
+        for pass in 0..2 {
+            verify(dir.path(), true).await;
+            let persisted = std::fs::read_to_string(&transcript).unwrap();
+            assert!(!persisted.contains("Host background policy v1."));
+            if pass == 0 {
+                let chat = chat::ChatStateHandle::load(
+                    transcript.clone(),
+                    old["effective_system_prompt"].as_str().unwrap().into(),
+                )
+                .await
+                .unwrap();
+                let snapshot = chat.snapshot_for_compact().await.unwrap();
+                chat.capture_rewind_history(&snapshot.items).await.unwrap();
+                let candidate = chat::overlay_live_envelope(
+                    chat::assemble_compacted_history(&snapshot.items, "reviewed").unwrap(),
+                    &snapshot.items,
+                );
+                let receipt = chat
+                    .commit_compact(
+                        snapshot,
+                        candidate,
+                        chat::CompactCommitBudget {
+                            context_window: 256000,
+                            estimate: Arc::new(|_| 1),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(receipt.applied);
+                chat.shutdown_history().await.unwrap();
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_contract_fork_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        run_seed(dir.path()).await;
+        let state: ProbeState =
+            serde_json::from_slice(&std::fs::read(probe_dirs(dir.path()).6).unwrap()).unwrap();
+        let store = SubagentStore::open(&state.root_session_path).unwrap();
+        let id = &state.nodes["/root/live_all_full"];
+        let path = store.fork_surface_path(id).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["origins"]["session_id"], **id);
+        for field in [
+            "description",
+            "parameters",
+            "origin",
+            "position",
+            "version",
+            "order",
+        ] {
+            let mut bad = raw.clone();
+            match field {
+                "origin" => bad["origins"]["entries"][0]["origin"] = "mcp".into(),
+                "version" => bad["origins"]["version"] = 999.into(),
+                "position" => bad["origins"]["entries"][0]["position"] = 99.into(),
+                "order" => bad["tool_specs"].as_array_mut().unwrap().swap(0, 1),
+                key => bad["tool_specs"][0][key] = "changed".into(),
+            }
+            std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(store.read_fork_surface(id).is_err(), "{field}");
+        }
+    }
+
     pub async fn run_verify(raw_dir: &Path) {
+        verify(raw_dir, false).await
+    }
+
+    async fn verify(raw_dir: &Path, legacy_fork: bool) {
         let (
             ws,
             isolated_home,
@@ -2617,7 +2772,66 @@ fork_turns = "all"
                 !reqs.is_empty(),
                 "expected captured request for woken child {path}"
             );
-            surfaces.push((case_name, extract_surface(&reqs[0])));
+            if case_name.ends_with("_all_full") {
+                let bash = reqs[0].tools.iter().find(|s| s.name == "bash").unwrap();
+                assert_eq!(bash.parameters["properties"]["detach"]["type"], "boolean");
+                let contracts = reqs[0].items.iter().filter(|item| {
+                    matches!(item, ConversationItem::SystemReminder(r)
+                        if r.content.contains("Completion will not wake this session")
+                        && r.content.contains(&state.nodes[path]))
+                });
+                assert_eq!(contracts.count(), 1);
+            }
+            let surface = extract_surface(&reqs[0]);
+            if case_name == "live_all_full" && legacy_fork {
+                assert!(reqs[0].items.iter().any(|item| {
+                    matches!(item, ConversationItem::SystemReminder(r)
+                        if r.content.contains("detach=true") && r.content.contains("Parent task IDs"))
+                }));
+                let legacy: serde_json::Value =
+                    serde_json::from_slice(include_bytes!("../fixtures/fork-2e2d3051.json"))
+                        .unwrap();
+                assert_eq!(
+                    surface.0,
+                    legacy["effective_system_prompt"].as_str().unwrap()
+                );
+                assert_eq!(
+                    surface.1,
+                    legacy["inherited_environment_context"].as_str().unwrap()
+                );
+                let tools = legacy["tool_specs"].as_array().unwrap();
+                assert_eq!(
+                    surface.2,
+                    tools
+                        .iter()
+                        .map(|s| s["name"].as_str().unwrap())
+                        .collect::<Vec<_>>()
+                );
+                let mut bash = reqs[0]
+                    .tools
+                    .iter()
+                    .find(|s| s.name == "bash")
+                    .unwrap()
+                    .clone();
+                bash.parameters["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("detach");
+                for key in ["if", "then"] {
+                    assert!(bash
+                        .parameters
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .is_some());
+                }
+                assert_eq!(
+                    serde_json::to_value(bash).unwrap(),
+                    *tools.iter().find(|s| s["name"] == "bash").unwrap()
+                );
+                continue;
+            }
+            surfaces.push((case_name, surface));
         }
 
         fn pinned_v1_fixture(name: &str) -> (&'static str, &'static str, &'static str) {

@@ -48,7 +48,7 @@ pub struct PromptToolSurface {
     pub active_names: BTreeSet<String>,
     pub hidden_deferred_names: BTreeSet<String>,
     pub callable_names: BTreeSet<String>,
-    pub can_background_bash: bool,
+    pub background_policy: tools::BackgroundTaskPolicy,
 }
 
 /// Stateless compiler that turns a [`PromptProfile`] and [`PromptEnvironment`] into a [`PromptBundle`].
@@ -112,8 +112,9 @@ impl<'a> PromptCompiler<'a> {
                     .intersection(&surface.hidden_deferred_names)
                     .cloned()
                     .collect();
+                caps.auto_wake = surface.background_policy.auto_wake;
                 caps.can_background_bash = caps.can_background_bash
-                    && surface.can_background_bash
+                    && surface.background_policy.can_background_bash
                     && caps.registered_tools.contains("bash");
             } else {
                 // The default MVP bridge exposes its tools eagerly and supports background Bash.

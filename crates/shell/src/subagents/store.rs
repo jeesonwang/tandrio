@@ -553,12 +553,19 @@ impl SubagentStore {
         self.verify_store_dirs_no_symlinks()?;
         let path = self.fork_surface_path(session_id)?;
         let bytes = read_file_nofollow(&self.directory, &path)?;
-        serde_json::from_slice(&bytes).map_err(|err| {
-            SubagentError::Persistence(format!(
-                "cannot parse fork surface {}: {err}",
-                path.display()
-            ))
-        })
+        let surface: super::config::ForkRequestSurface =
+            serde_json::from_slice(&bytes).map_err(|err| {
+                SubagentError::Persistence(format!(
+                    "cannot parse fork surface {}: {err}",
+                    path.display()
+                ))
+            })?;
+        if !surface.valid_origins(session_id) {
+            return Err(SubagentError::Persistence(
+                "invalid fork declaration provenance".into(),
+            ));
+        }
+        Ok(surface)
     }
 
     pub fn remove_fork_surface(&self, session_id: &str) -> Result<(), SubagentError> {
@@ -1553,6 +1560,7 @@ mod tests {
         let sid = "0193a2b4-1234-7000-8000-000000000103";
 
         let make_surface = |prompt: String| super::super::config::ForkRequestSurface {
+            origins: None,
             effective_system_prompt: prompt,
             system_spans: Vec::new(),
             tool_specs: Vec::new(),

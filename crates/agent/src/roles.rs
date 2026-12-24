@@ -544,6 +544,7 @@ pub struct AgentCapabilities {
     pub role_output: Option<RoleOutputSchema>,
     pub registered_tools: BTreeSet<String>,
     pub deferred_tools: BTreeSet<String>,
+    pub auto_wake: bool,
     pub can_background_bash: bool,
     pub max_resident_subagents: usize,
     pub wait_bounds: WaitBounds,

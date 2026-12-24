@@ -715,6 +715,7 @@ pub(crate) async fn run(
     let mut rewind_pause: Option<RewindPause> = None;
     let mut extension_context = RequestExtension::default();
     let mut compact_revision = 0u64;
+    let mut fork_boundary: Option<crate::compact::ForkBoundary> = None;
     let mut boundary = persistence
         .session_path()
         .map(crate::model_context::ModelContextBoundary::load)
@@ -1216,6 +1217,15 @@ pub(crate) async fn run(
                 );
                 let _ = reply.send(result);
             }
+            ChatCommand::BindForkBoundary { boundary, reply } => {
+                let result = if fork_boundary.is_some() || boundary.locate(&items).is_none() {
+                    Err(ChatError::PreconditionRejected)
+                } else {
+                    fork_boundary = Some(boundary);
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
             ChatCommand::BuildRequest {
                 tools,
                 provider_scope,
@@ -1249,6 +1259,7 @@ pub(crate) async fn run(
                         provider_scope,
                         context,
                         &boundary,
+                        fork_boundary.as_ref(),
                     )
                     .await,
                 );
@@ -1980,6 +1991,13 @@ pub(crate) async fn run(
                 budget,
                 reply,
             } => {
+                if fork_boundary
+                    .as_ref()
+                    .is_some_and(|fork| fork.locate(&candidate).is_none())
+                {
+                    let _ = reply.send(Err(ChatError::PreconditionRejected));
+                    continue;
+                }
                 // A crash after the row append but before the receipt leaves the
                 // live row as the only authoritative copy until mail reconciliation.
                 if items.iter().any(|item| match item {
@@ -3132,6 +3150,7 @@ async fn repair_and_build(
     provider_scope: protocol::ProviderScope,
     extension_context: String,
     boundary: &crate::model_context::ModelContextBoundary,
+    fork_boundary: Option<&crate::compact::ForkBoundary>,
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -3169,6 +3188,21 @@ async fn repair_and_build(
         items.budget(),
     )
     .map_err(|_| ChatError::ContentBudgetExceeded)?;
+    if let Some(fork) = fork_boundary {
+        let row = fork
+            .locate(&request.items)
+            .ok_or(ChatError::PreconditionRejected)?;
+        if fork.original != fork.projected {
+            let mut projected = request.items.clone();
+            let ConversationItem::SystemReminder(reminder) = &mut projected[row] else {
+                unreachable!()
+            };
+            reminder.content.clone_from(&fork.projected);
+            request
+                .replace_projected_items(projected)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        }
+    }
     let insert = usize::from(insert);
     let mut projection = RequestProjection::new(
         items,

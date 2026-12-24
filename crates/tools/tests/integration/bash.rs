@@ -27,6 +27,7 @@ fn fg_tool() -> BashTool {
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        auto_wake: true,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
 }
@@ -65,6 +66,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        auto_wake: true,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     tool.run(
@@ -111,6 +113,7 @@ async fn cancel_kills_process_group() {
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        auto_wake: true,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     let bridge = Arc::new(bridge);
@@ -289,6 +292,7 @@ async fn second_call_sees_cd_and_exported_var() {
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        auto_wake: true,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
@@ -1698,6 +1702,7 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: Duration::from_millis(100),
         can_background_bash: true,
+        auto_wake: true,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
 
@@ -1819,6 +1824,7 @@ async fn get_task_output_reports_output_file_and_read_file_recovers_full_output(
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        auto_wake: true,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -2818,6 +2824,7 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        auto_wake: true,
         defaults_seeded: AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -3076,6 +3083,7 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        auto_wake: true,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let read_tool = tools::implementations::read_file::ReadFileTool;
@@ -3100,6 +3108,7 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: false,
+        auto_wake: true,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
     .dynamic_description();
@@ -3285,6 +3294,10 @@ async fn delayed_background_preserves_full_output_log() {
     assert!(result.ok, "{}", result.prompt_text);
     assert!(result.prompt_text.len() <= tools::MAX_DISPLAY_BYTES);
     let id = task_id(&result.prompt_text);
+    assert!(result
+        .prompt_text
+        .contains(&format!("task_id: {id}\nauto_wake: true\ndetached: false")));
+    assert!(result.prompt_text.contains("300000") && result.prompt_text.contains("timeout:0"));
     assert!(registry.active_calls().is_empty());
 
     // A foreground interrupt must leave the background process and its output intact.
@@ -3541,6 +3554,7 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                         .await;
                     let registered_ids = tasks.known_ids();
                     assert!(fast_foreground.ok && registered_ids.is_empty());
+                    assert!(!fast_foreground.prompt_text.contains("auto_wake:"));
                     assert!(!tasks.has_active_tasks() && tasks.undelivered_count() == 0);
                     assert!(events.try_recv().is_err());
                 }
@@ -3571,6 +3585,13 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 assert_eq!(recovered.owner_session_id, started.owner_session_id);
                 assert_eq!(running.origin, TaskOrigin::Background);
                 assert_eq!(running.detached, detach.unwrap_or(false));
+                assert!(result.prompt_text.contains(&format!(
+                    "task_id: {id}\nauto_wake: true\ndetached: {}",
+                    running.detached
+                )));
+                assert!(
+                    result.prompt_text.contains("timeout") && result.prompt_text.contains("300000")
+                );
                 if detach == Some(true) {
                     assert!(running.detached && running.origin == TaskOrigin::Background);
                 }

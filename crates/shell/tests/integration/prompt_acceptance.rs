@@ -423,6 +423,15 @@ async fn wait_queued_steer(events: &mut shell::SessionEventReceiver, prompt_id: 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prompt_v1_request_surface() {
+    check_prompt_requests().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_prompt_surface() {
+    check_prompt_requests().await
+}
+
+async fn check_prompt_requests() {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -944,6 +953,13 @@ async fn prompt_v1_request_surface() {
         );
         assert_eq!(all_extract.env.as_bytes(), root_extract.env.as_bytes());
         assert_eq!(all_extract.tools, root_extract.tools);
+        assert!(root_extract
+            .system
+            .contains("may wake an eligible idle session"));
+        assert!(none_extract
+            .system
+            .contains("Completion will not wake this session"));
+        assert_eq!(all_reqs[0].items.iter().filter(|item| matches!(item, ConversationItem::SystemReminder(r) if r.content.contains("Completion will not wake this session") && r.content.contains("Parent task IDs"))).count(),1);
 
         // Persisted record for `all` child with `PromptMode::Full` role writes `extend` and omits custom body.
         let store = SubagentStore::open(&root_path).unwrap();
@@ -1004,6 +1020,7 @@ async fn prompt_v1_request_surface() {
             )
             .with_subagents(false)
             .with_interaction_mode(InteractionMode::Headless)
+            .with_background_task_auto_wake(false)
             .with_agents_md(false)
             .with_tools_config(
                 ToolsConfig::default()
@@ -1039,6 +1056,15 @@ async fn prompt_v1_request_surface() {
         let reqs = probe.captured_requests();
         let extract = extract_request_surface(&reqs[0]);
         assert_eq!(extract.user_tasks, vec!["headless catalog task"]);
+        for hint in [
+            "Completion will not wake this session",
+            "tool_search",
+            "tool_call",
+            "get_task_output",
+            "detach=true",
+        ] {
+            assert!(extract.system.contains(hint), "{hint}");
+        }
         captured_cases.push(SurfaceCase {
             name: "root_headless_catalog",
             extract,

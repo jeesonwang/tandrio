@@ -1198,6 +1198,21 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Install a verified, request-only projection without editing the JSONL.
+    pub async fn bind_fork_boundary(&self, original: String, projected: String) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::BindForkBoundary {
+                boundary: crate::compact::ForkBoundary {
+                    original,
+                    projected,
+                },
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn build_request(
         &self,
         tools: Vec<ToolSpec>,

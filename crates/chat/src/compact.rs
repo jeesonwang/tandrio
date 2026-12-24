@@ -33,8 +33,40 @@ pub enum CompactAssembleError {
 pub fn is_fork_boundary_reminder(item: &ConversationItem) -> bool {
     matches!(
         item,
-        ConversationItem::SystemReminder(r) if r.content.starts_with("<fork_context")
+        ConversationItem::SystemReminder(r) if !r.compaction_summary && (
+            (r.content.strip_prefix("<fork_context agent_path=\"").is_some()
+             && r.content.ends_with("\n</fork_context>")
+             && r.content.contains(">\nInherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.")
+             && extract_fork_context_attr(&r.content,"session_id").is_some()
+             && extract_fork_context_attr(&r.content,"role").is_some())
+            || (r.content.strip_prefix("<fork_context source=\"").is_some() && r.content.ends_with("</fork_context>"))
+        )
     )
+}
+
+/// Bound after the host verifies the original transcript and retained row.
+pub(crate) struct ForkBoundary {
+    pub original: String,
+    pub projected: String,
+}
+
+impl ForkBoundary {
+    pub fn locate(&self, items: &[ConversationItem]) -> Option<usize> {
+        let mut matches = items
+            .iter()
+            .enumerate()
+            .filter_map(|(row, item)| match item {
+                ConversationItem::SystemReminder(r)
+                    if !r.compaction_summary && r.content == self.original =>
+                {
+                    Some(row)
+                }
+                _ => None,
+            });
+        let row = matches.next()?;
+        (matches.next().is_none() && items.iter().rposition(is_fork_boundary_reminder) == Some(row))
+            .then_some(row)
+    }
 }
 
 fn is_fork_boundary_turn_aborted(item: &ConversationItem) -> bool {
@@ -80,7 +112,7 @@ pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
 
 pub fn last_turn_anchor_index(items: &[ConversationItem]) -> Option<usize> {
     let own_fork_boundary = items.iter().rev().find_map(|item| match item {
-        ConversationItem::SystemReminder(r) if r.content.starts_with("<fork_context") => {
+        ConversationItem::SystemReminder(r) if is_fork_boundary_reminder(item) => {
             Some(r.content.as_str())
         }
         _ => None,

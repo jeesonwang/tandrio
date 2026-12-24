@@ -848,7 +848,7 @@ pub(crate) fn prompt_tool_surface(
         active_names,
         hidden_deferred_names: snapshot.hidden_deferred_names(),
         callable_names: snapshot.callable_tool_names(),
-        can_background_bash: bridge.can_background_bash(),
+        background_policy: bridge.background_policy(),
     }
 }
 
@@ -923,7 +923,10 @@ fn build_prompt_and_bridge(
         }
         bridge
     }
-    .with_can_background_bash(effective_can_bg)
+    .with_background_policy(tools::BackgroundTaskPolicy {
+        can_background_bash: effective_can_bg,
+        auto_wake: wiring.runtime.background_task_auto_wake,
+    })
     .with_tool_scope(effective_scope.clone())
     .with_tools_config(wiring.workspace_config.tools_config.clone());
     if let Some(interaction) = wiring.workspace_config.interaction.clone() {
@@ -1013,6 +1016,7 @@ fn build_prompt_and_bridge(
         role_name: "default".to_string(),
         role_instructions: String::new(),
         can_background_bash: effective_can_bg && registered_tools.contains("bash"),
+        auto_wake: bridge.background_policy().auto_wake,
         max_resident_subagents: wiring.subagents.max_resident_subagents,
         wait_bounds: wiring.subagents.wait_bounds,
         available_roles,
@@ -1969,11 +1973,19 @@ pub(crate) async fn load_child_chat(
         overrides,
     );
     let reload = matches!(&startup, ChildChatStartup::Reload { .. });
+    let id = session_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_owned();
     if reload {
         if let Some(surface) = config.fork_surface.as_mut() {
-            bridge
-                .snapshot()
-                .migrate_inherited_declarations(&mut surface.tool_specs);
+            if !surface.valid_origins(&id) {
+                return Err(HostError::Resume(
+                    "missing_fork_surface: invalid origins".into(),
+                ));
+            }
+            surface.migrate(&bridge.snapshot(), bridge.can_background_bash());
         }
         *bridge
             .file_read_initialization()
@@ -2007,6 +2019,19 @@ pub(crate) async fn load_child_chat(
         )
         .await?
     };
+    if config.fork_surface.is_some() {
+        let original = match chat.archived_replay_bundle().await? {
+            Some(archive) => archive.items,
+            None => chat.items().await?,
+        };
+        let (raw, projected) = subagent_fork::verified_boundary(config, agent_path, &id, &original)
+            .map_err(HostError::Resume)?;
+        chat.bind_fork_boundary(raw, projected).await.map_err(|_| {
+            HostError::Resume(
+                "missing_fork_surface: retained child boundary missing or ambiguous".into(),
+            )
+        })?;
+    }
     match startup {
         ChildChatStartup::Create {
             inherited,

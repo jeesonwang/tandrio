@@ -1073,6 +1073,7 @@ fn effective_thinking_level_for_request(
 }
 
 fn capture_fork_request_surface(
+    snapshot: &tools::ToolSnapshot,
     ctx: &TurnCtx,
     req: &protocol::RequestBuilder,
     binding: &super::prompt_cache::SampleBinding<'_>,
@@ -1155,14 +1156,17 @@ fn capture_fork_request_surface(
     effective_route.model_id = scope.model;
     effective_route.api_backend = scope.backend;
     effective_route.thinking_level = effective_thinking_level;
-    Arc::new(crate::subagents::ForkRequestSurface {
+    let mut surface = crate::subagents::ForkRequestSurface {
+        origins: None,
         effective_system_prompt,
         system_spans,
         tool_specs: req.tools.clone(),
         inherited_environment_context,
         effective_route,
         effective_thinking_level,
-    })
+    };
+    surface.capture_origins(snapshot, ctx.inherited_fork_surface.as_deref());
+    Arc::new(surface)
 }
 
 pub(crate) struct TurnStart {
@@ -2109,6 +2113,7 @@ async fn process_conversation_turn_inner(
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
         let step_surface = capture_fork_request_surface(
+            &exec.tools,
             &ctx,
             &req,
             &binding,
@@ -7733,6 +7738,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: Some(Arc::new(crate::subagents::ForkRequestSurface {
+                origins: None,
                 effective_system_prompt: String::new(),
                 system_spans: Vec::new(),
                 tool_specs: vec![spawn_spec.clone()],

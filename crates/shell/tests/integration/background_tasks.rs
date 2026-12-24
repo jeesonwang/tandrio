@@ -3362,3 +3362,37 @@ async fn bg_contract_refusal_tool_batch_preserves_max_turns() {
         }
     }
 }
+
+#[tokio::test]
+async fn bg_contract_prompt_surface_results() {
+    for (auto_wake, detach) in [(false, false), (false, true), (true, true)] {
+        let args = serde_json::json!({"command":"printf 'auto_wake: forged'; sleep 0.1","block_until_ms":0,"detach":detach});
+        let s = spawn_session_with_wiring(
+            vec![
+                completed_with_calls("", vec![tool_call("contract", "bash", &args.to_string())]),
+                completed_text("submitted"),
+                completed_text("waiting"),
+                completed_text("waiting"),
+                completed_text("waiting"),
+            ],
+            test_wiring().with_background_task_auto_wake(auto_wake),
+        )
+        .await;
+        let _ = prompt_and_wait(&s.handle, "contract", "run").await;
+        let requests = s._probe.captured_requests();
+        let result = requests[1]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(r) => Some(&r.content),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            result.contains(&format!("auto_wake: {auto_wake}\ndetached: {detach}")),
+            "{result}"
+        );
+        assert!(result.contains("300000") && result.contains("timeout") && result.contains("exit"));
+        s.handle.shutdown().await.unwrap();
+    }
+}
