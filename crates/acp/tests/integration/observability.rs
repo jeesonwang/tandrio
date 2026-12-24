@@ -423,7 +423,14 @@ async fn cancelled_compaction_is_a_terminal() {
         ended.get("result").is_some() || ended.get("error").is_some(),
         "{ended}"
     );
-    let _ = rig.collect().await;
+    // A v2 prompt response acknowledges acceptance. The cancellation terminal
+    // is a separate update and can arrive after the first quiet read interval.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_update(&mut rig, "compaction_update", "cancelled"),
+    )
+    .await
+    .expect("missing compaction cancellation update");
     let statuses: Vec<_> = kind(&updates(&rig), "compaction_update")
         .into_iter()
         .map(|update| update["status"].as_str().unwrap_or_default().to_string())
@@ -483,7 +490,9 @@ async fn auto_compact_uses_a_fresh_id() {
         acp::ServerLimits::default(),
         limited_factory(
             &root,
-            4_800,
+            // Leave room for the model tools, system and summary (~5k),
+            // while the seeded conversation (~7.7k) still triggers compaction.
+            6_500,
             vec![
                 completed(summary_text("SAFE_SUMMARY_AUTO")),
                 completed("after auto"),

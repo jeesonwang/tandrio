@@ -21,7 +21,8 @@ const IMAGE_TOO_LARGE: &str = "image is too large";
 pub const MAX_RAW_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 2048;
 const MAX_IMAGE_PIXELS: u64 = 48 * 1024 * 1024;
-const MAX_FITTED_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum encoded size of one image returned by the fitter.
+pub const MAX_FITTED_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FittedImage {

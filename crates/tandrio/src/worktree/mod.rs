@@ -22,16 +22,84 @@ pub(crate) struct CreatedWorktree {
     pub(crate) setup: WorktreeSetupReport,
 }
 
+tokio::task_local! {
+    // Scoped to the exit cleanup worker. Other Git operations, including
+    // explicit prune and worktree creation, keep their existing timeouts.
+    static EXIT_DEADLINE: tokio::time::Instant;
+}
+
+pub(crate) fn cleanup_on_exit(
+    session: &Path,
+    cwd: &Path,
+    deadline: tokio::time::Instant,
+) -> ManagedWorktreeCleanup {
+    EXIT_DEADLINE.sync_scope(deadline, || {
+        cleanup_managed_worktree_for_deleted_session(session, cwd)
+    })
+}
+
+async fn git_until(
+    command: Command,
+    deadline: tokio::time::Instant,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let timed_out = || std::io::Error::new(ErrorKind::TimedOut, "worktree cleanup timed out");
+    if tokio::time::Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    let mut command = tokio::process::Command::from(command);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut out = child.stdout.take().expect("stdout was piped");
+    let mut err = child.stderr.take().expect("stderr was piped");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = tokio::time::timeout_at(deadline, async {
+        // Keep the child unreaped while draining. A helper inheriting either
+        // pipe must not outlive the deadline or let its process group be reused.
+        tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
+        child.wait().await
+    })
+    .await;
+    match result {
+        Ok(status) => Ok(std::process::Output {
+            status: status?,
+            stdout,
+            stderr,
+        }),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                // SAFETY: this unreaped child leads the private group created above.
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            Err(timed_out())
+        }
+    }
+}
+
 pub(super) fn git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|err| {
-            format!("failed to run git: {err}. Check that Git is installed and on PATH.")
-        })?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let output = match EXIT_DEADLINE.try_with(|deadline| *deadline) {
+        Ok(deadline) => tokio::runtime::Handle::current().block_on(git_until(command, deadline)),
+        Err(_) => command.output(),
+    }
+    .map_err(|err| format!("failed to run git: {err}. Check that Git is installed and on PATH."))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -359,6 +427,65 @@ fn find_worktree_admin_dirs(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CleanRemoval {
+    Removed,
+    RetainedDirty,
+}
+
+// Automatic cleanup must respect a last-minute Git refusal. Force and the
+// recursive fallback are reserved for rolling back newly created worktrees.
+fn remove_clean_worktree(source_root: &Path, root: &Path) -> Result<CleanRemoval, String> {
+    let arg = root.to_str().ok_or("worktree path is not valid UTF-8")?;
+    let base = root
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("invalid worktree bucket")?;
+    // Move within the same storage volume, outside the managed bucket scan.
+    // Git moves the registration too. Never use a TempDir here: on any error
+    // the checkout must survive, even if the original path has been reused.
+    let isolated = base.join(format!(".tandrio-removing-{}", uuid::Uuid::now_v7()));
+    let isolated_arg = isolated
+        .to_str()
+        .ok_or("worktree path is not valid UTF-8")?;
+    git_stdout(source_root, &["worktree", "move", "--", arg, isolated_arg])
+        .map_err(|error| format!("failed to isolate worktree at {isolated_arg}: {error}"))?;
+    let removal = (|| {
+        let safety = manage::inspect_verified_worktree_safety(&isolated)?;
+        if safety.source_root != source_root
+            || safety.locked.is_some()
+            || !matches!(safety.head_ref, manage::HeadRefStatus::Referenced { .. })
+        {
+            return Err("worktree changed during cleanup".to_owned());
+        }
+        // Without exclusion flags ls-files reports ignored files as well.
+        // Git's own worktree remove check only protects ordinary changes.
+        if safety.dirty
+            || !git_stdout(&isolated, &["ls-files", "--others", "--directory", "-z"])?.is_empty()
+        {
+            return Ok(CleanRemoval::RetainedDirty);
+        }
+        git_stdout(source_root, &["worktree", "remove", "--", isolated_arg])?;
+        Ok(CleanRemoval::Removed)
+    })();
+    if matches!(removal, Ok(CleanRemoval::Removed)) {
+        remove_empty_bucket(root);
+        return removal;
+    }
+    // Git interprets an existing destination directory as a parent.
+    if matches!(fs::symlink_metadata(root), Err(e) if e.kind() == ErrorKind::NotFound)
+        && git_stdout(source_root, &["worktree", "move", "--", isolated_arg, arg]).is_ok()
+    {
+        return removal;
+    }
+    let reason = removal
+        .err()
+        .unwrap_or_else(|| "worktree changed during cleanup".into());
+    Err(format!(
+        "{reason}. Could not restore worktree from {isolated_arg}"
+    ))
+}
+
 pub(crate) fn remove_worktree(source_root: &Path, worktree_root: &Path) -> Result<(), String> {
     let git_remove_result = match worktree_root.to_str() {
         Some(root_arg) => {
@@ -593,8 +720,12 @@ pub(crate) fn cleanup_managed_worktree_for_deleted_session(
             };
         }
     }
-    match remove_worktree(&safety.source_root, &loc.worktree_root) {
-        Ok(()) => ManagedWorktreeCleanup::Removed(loc.worktree_root),
+    match remove_clean_worktree(&safety.source_root, &loc.worktree_root) {
+        Ok(CleanRemoval::Removed) => ManagedWorktreeCleanup::Removed(loc.worktree_root),
+        Ok(CleanRemoval::RetainedDirty) => ManagedWorktreeCleanup::RetainedDirty {
+            root: loc.worktree_root,
+            unreferenced_head_sha: None,
+        },
         Err(error) => ManagedWorktreeCleanup::RemoveFailed {
             root: loc.worktree_root,
             error,
@@ -1135,5 +1266,82 @@ mod tests {
             ManagedWorktreeCleanup::Removed(wt4.root.clone())
         );
         assert!(!wt4.root.exists());
+    }
+
+    #[test]
+    fn cleanup_rechecks_ignored_files_after_isolating_the_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("source");
+        fs::create_dir(&repo).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join(".gitignore"), ".env.local\n").unwrap();
+        git_stdout(&repo, &["add", ".gitignore"]).unwrap();
+        git_stdout(&repo, &["commit", "-m", "init"]).unwrap();
+        let wt = create_detached_worktree(&temp.path().join("worktrees"), &repo).unwrap();
+        assert!(
+            !manage::inspect_verified_worktree_safety(&wt.root)
+                .unwrap()
+                .dirty
+        );
+        // A writer finishes after the caller's last safety check.
+        fs::write(wt.root.join(".env.local"), "late").unwrap();
+        assert_eq!(
+            remove_clean_worktree(&wt.source_root, &wt.root).unwrap(),
+            CleanRemoval::RetainedDirty
+        );
+        assert_eq!(fs::read(wt.root.join(".env.local")).unwrap(), b"late");
+        assert!(
+            manage::inspect_verified_worktree_safety(&wt.root)
+                .unwrap()
+                .dirty
+        );
+        fs::remove_file(wt.root.join(".env.local")).unwrap();
+        remove_clean_worktree(&wt.source_root, &wt.root).unwrap();
+        assert!(!wt.root.exists());
+    }
+
+    #[test]
+    fn cleanup_managed_worktree_retains_ignored_local_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage_root = temp.path().join("storage");
+        let repo = temp.path().join("my-repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join(".gitignore"), ".env.local\ndata/\n").unwrap();
+        fs::write(repo.join("tracked.txt"), "tracked\n").unwrap();
+        git_stdout(&repo, &["add", "."]).unwrap();
+        git_stdout(&repo, &["commit", "-m", "init"]).unwrap();
+
+        let worktrees_base = storage_root.join(".tandrio").join("worktrees");
+        let worktree = create_detached_worktree(&worktrees_base, &repo).unwrap();
+        fs::write(worktree.root.join(".env.local"), "secret\n").unwrap();
+        fs::create_dir_all(worktree.root.join("data")).unwrap();
+        fs::write(worktree.root.join("data/local.db"), "database\n").unwrap();
+        let session_dir = storage_root.join(".tandrio").join("sessions").join("hash");
+        fs::create_dir_all(&session_dir).unwrap();
+        let session = session_dir.join("session.jsonl");
+
+        let outcome = cleanup_managed_worktree_for_deleted_session(&session, &worktree.cwd);
+
+        assert_eq!(
+            outcome,
+            ManagedWorktreeCleanup::RetainedDirty {
+                root: worktree.root.clone(),
+                unreferenced_head_sha: None,
+            }
+        );
+        assert!(worktree.root.join(".env.local").is_file());
+        assert!(worktree.root.join("data/local.db").is_file());
+        fs::remove_file(worktree.root.join(".env.local")).unwrap();
+        for dry_run in [true, false] {
+            let report = prune_managed_worktrees(&storage_root.join(".tandrio"), dry_run).unwrap();
+            assert_eq!(report.retained.len(), 1);
+            assert!(report.would_remove.is_empty() && report.removed.is_empty());
+            assert_eq!(
+                fs::read(worktree.root.join("data/local.db")).unwrap(),
+                b"database\n"
+            );
+        }
+        remove_worktree(&worktree.source_root, &worktree.root).unwrap();
     }
 }

@@ -23,8 +23,8 @@ use super::session_ops::{
     ctrl_c_work_outstanding, delete_pending, dismiss_delete_overlay, drop_root_permission_asks,
     handle_ctrl_c, handle_exit_with_warnings, promote_question_ask, reject_rewind_message,
     remember_exit_after_cancel, request_cancel, request_session_replace, session_busy,
-    session_is_empty, settle_idle_permissions, settle_idle_questions, start_fork_replace,
-    start_rewind, SessionReplacePhase, SessionReplaceRequest,
+    session_is_empty, settle_idle_permissions, settle_idle_questions, shutdown_exit_with_warnings,
+    start_fork_replace, start_rewind, SessionReplacePhase, SessionReplaceRequest,
 };
 use super::UiOperation;
 
@@ -1120,6 +1120,11 @@ impl SessionRuntime {
                 if let Some(wait) = self.cancel_wait.as_mut() {
                     if wait.exit_ack {
                         wait.restore = None;
+                        // The first interrupt already sent Cancel. Start retiring
+                        // immediately so the full exit budget is available for cleanup.
+                        view.add_exit_warnings(
+                            shutdown_exit_with_warnings(&self.handle, false).await,
+                        );
                         return Some(1);
                     }
                     return None;
@@ -1141,11 +1146,7 @@ impl SessionRuntime {
                     }
                     drop_root_permission_asks(self, view);
                     cancel_all_question_asks(self, view);
-                    if let Some(code) =
-                        handle_ctrl_c(&self.handle, &mut self.cancel_wait, true, true, false, None)
-                    {
-                        return Some(code);
-                    }
+                    handle_ctrl_c(&self.handle, &mut self.cancel_wait, true, true, false, None);
                     view.set_cancelling();
                     return None;
                 }
@@ -1171,16 +1172,14 @@ impl SessionRuntime {
                         editing_prompt_id,
                         edit_stash,
                     };
-                    if let Some(code) = handle_ctrl_c(
+                    handle_ctrl_c(
                         &self.handle,
                         &mut self.cancel_wait,
                         root_outstanding,
                         true,
                         true,
                         Some(capture),
-                    ) {
-                        return Some(code);
-                    }
+                    );
                     if root_outstanding {
                         view.set_cancelling();
                     }

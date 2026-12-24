@@ -975,6 +975,35 @@ async fn read_note(ctx: &ToolContext, offset: Option<i64>, limit: Option<usize>)
     )
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn edit_and_write_preserve_executable_and_refuse_read_only_or_linked_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx_at(&dir);
+    let path = dir.path().join("note");
+    fs::write(&path, "old").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(replace_note(&ctx, "old", "next").await.ok);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(overwrite(&ctx, "note", "new").await.ok);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let link = dir.path().join("alias");
+    symlink(&path, &link).unwrap();
+    assert!(!overwrite(&ctx, "alias", "unexpected").await.ok);
+    assert!(link.is_symlink());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(!replace_note(&ctx, "new", "changed").await.ok);
+    assert!(!overwrite(&ctx, "note", "changed").await.ok);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+}
+
 #[tokio::test]
 async fn first_edit_records_version_without_authorizing_overwrite() {
     let dir = tempfile::tempdir().unwrap();

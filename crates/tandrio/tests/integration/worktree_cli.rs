@@ -245,7 +245,7 @@ async fn cli_worktree_headless_e2e_subdir_list_and_prune() {
         PathBuf::from(entry["status"]["source_root"].as_str().unwrap()),
         repo
     );
-    assert_eq!(entry["status"]["dirty"], false);
+    assert_eq!(entry["status"]["dirty"], true);
     assert_eq!(entry["status"]["head_ref"]["kind"], "referenced");
     assert!(
         !entry["owner_session_ids"].as_array().unwrap().is_empty(),
@@ -279,6 +279,11 @@ async fn cli_worktree_headless_e2e_subdir_list_and_prune() {
         "expected owner session retention reason: {dry_json:?}"
     );
 
+    // Explicitly discard the fixture copies before testing clean removal.
+    std::fs::remove_file(wt_root.join(".env")).unwrap();
+    if wt_root.join("node_modules").exists() {
+        std::fs::remove_dir_all(wt_root.join("node_modules")).unwrap();
+    }
     // Delete stored session files, then `tandrio worktree prune --json` removes the clean worktree.
     std::fs::remove_dir_all(home.join(".tandrio/sessions")).unwrap();
     let prune_out = Command::new(env!("CARGO_BIN_EXE_tandrio"))
@@ -374,7 +379,7 @@ async fn cli_worktree_custom_tandrio_home_e2e() {
         PathBuf::from(entry["status"]["source_root"].as_str().unwrap()),
         repo
     );
-    assert_eq!(entry["status"]["dirty"], false);
+    assert_eq!(entry["status"]["dirty"], true);
     assert_eq!(entry["status"]["head_ref"]["kind"], "referenced");
     assert!(
         !entry["owner_session_ids"].as_array().unwrap().is_empty(),
@@ -403,6 +408,7 @@ async fn cli_worktree_custom_tandrio_home_e2e() {
         "expected owner session retention reason: {dry_json:?}"
     );
 
+    std::fs::remove_file(wt_root.join(".env")).unwrap();
     std::fs::remove_dir_all(tandrio_home.join("sessions")).unwrap();
     let prune_out = Command::new(env!("CARGO_BIN_EXE_tandrio"))
         .env("HOME", &home)

@@ -12,53 +12,229 @@ const MAX_FITTED_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IMAGE_REQUEST_JSON_BYTES: usize = 24 * 1024 * 1024;
 const IMAGE_REQUEST_TOO_LARGE: &str = "image request is too large";
 
+fn images(item: &ConversationItem) -> &[ImageRef] {
+    match item {
+        ConversationItem::User(user) => &user.images,
+        ConversationItem::ToolResult(tool) => &tool.images,
+        _ => &[],
+    }
+}
+
+fn remote(image: &ImageRef) -> bool {
+    matches!(image, ImageRef::Url {url} if url.starts_with("https:") || url.starts_with("http:"))
+}
+
+/// Fitted byte costs for the bounded suffix. Reuse these for all candidate
+/// histories, including the synchronous recheck under the chat actor's lock.
+#[derive(Default)]
+pub struct ImageBudget {
+    sizes: std::collections::HashMap<[u8; 32], usize>,
+}
+
+fn image_key(image: &ImageRef) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    match image {
+        ImageRef::Path { path } => {
+            hash.update([0]);
+            hash.update(path.as_bytes());
+        }
+        ImageRef::Url { url } => {
+            hash.update([1]);
+            hash.update(url.as_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+impl ImageBudget {
+    /// Three fitted images (each at most 5 MiB) always fit.
+    pub fn needs_measurement(items: &[ConversationItem]) -> bool {
+        items
+            .iter()
+            .flat_map(images)
+            .rev()
+            .take(MAX_IMAGE_PARTS)
+            .filter(|image| !remote(image))
+            .nth(MAX_FITTED_REQUEST_BYTES / protocol::MAX_FITTED_IMAGE_BYTES)
+            .is_some()
+    }
+
+    /// Run on a blocking worker. Session snapshots already contain fitted
+    /// bytes. Arbitrary files and legacy data URLs need the encoder's fitter.
+    pub fn measure(items: &[ConversationItem], root: Option<&Path>) -> Self {
+        let mut result = Self::default();
+        let mut left = MAX_FITTED_REQUEST_BYTES;
+        for image in items.iter().flat_map(images).rev().take(MAX_IMAGE_PARTS) {
+            if remote(image) {
+                continue;
+            }
+            let size = *result.sizes.entry(image_key(image)).or_insert_with(|| {
+                if let (Some(root), ImageRef::Path { path }) = (root, image) {
+                    if let Some(leaf) = snapshot_leaf(root, Path::new(path)) {
+                        if let Ok(meta) = open_snapshot(root, leaf).and_then(|f| f.metadata()) {
+                            if meta.len() <= protocol::MAX_FITTED_IMAGE_BYTES as u64 {
+                                return meta.len() as usize;
+                            }
+                        }
+                    }
+                }
+                // Leave unreadable inputs for the encoder's normal image error.
+                load_image(image, root).map_or(0, |fitted| fitted.bytes.len())
+            });
+            let Some(next) = left.checked_sub(size) else {
+                break;
+            };
+            left = next;
+        }
+        result
+    }
+
+    pub(crate) fn omitted(&self, items: &[ConversationItem]) -> usize {
+        let total: usize = items.iter().map(|item| images(item).len()).sum();
+        if self.sizes.is_empty() {
+            return total.saturating_sub(MAX_IMAGE_PARTS);
+        }
+        let mut left = MAX_FITTED_REQUEST_BYTES;
+        let kept = items
+            .iter()
+            .flat_map(images)
+            .rev()
+            .take(MAX_IMAGE_PARTS)
+            .take_while(|image| {
+                if remote(image) {
+                    return true;
+                }
+                let size = self.sizes.get(&image_key(image)).copied().unwrap_or(0);
+                if let Some(next) = left.checked_sub(size) {
+                    left = next;
+                    true
+                } else {
+                    false
+                }
+            })
+            .count();
+        total - kept
+    }
+
+    /// Clip a temporary summarizer projection before its stage budgets are applied.
+    pub fn trim_history(&self, items: &mut [ConversationItem]) -> bool {
+        let mut left = self.omitted(items);
+        if left == 0 {
+            return false;
+        }
+        for item in items {
+            let (content, images) = match item {
+                ConversationItem::User(u) => (&mut u.content, &mut u.images),
+                ConversationItem::ToolResult(t) => (&mut t.content, &mut t.images),
+                _ => continue,
+            };
+            let count = left.min(images.len());
+            if count == 0 {
+                continue;
+            }
+            images.drain(..count);
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(protocol::RequestBuilder::IMAGE_OMISSION);
+            left -= count;
+            if left == 0 {
+                break;
+            }
+        }
+        true
+    }
+
+    /// Price only the attachments the encoder will send.
+    pub fn estimate(&self, request: &ConversationRequest) -> crate::RequestTokenEstimate {
+        crate::budget::estimate_projected(request, self.omitted(&request.items), |_, _| {})
+    }
+
+    pub(crate) async fn for_payload(request: &RequestPayload) -> Self {
+        if !Self::needs_measurement(&request.items) {
+            return Self::default();
+        }
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::measure(&request.items, request.image_root.as_deref())
+        })
+        .await
+        .unwrap_or_default()
+    }
+}
+
+/// Apply both limits to the owned model-facing copy before turn preflight.
+pub async fn limit_request_images(
+    request: protocol::RequestBuilder,
+) -> Result<protocol::RequestBuilder, protocol::BudgetExceeded> {
+    if !request_has_images(&request) {
+        return Ok(request);
+    }
+    let payload = request.freeze();
+    let budget = ImageBudget::for_payload(&payload).await;
+    let mut left = budget.omitted(&payload.items);
+    let mut request = payload.into_builder()?;
+    for row in 0..request.items.len() {
+        if left == 0 {
+            break;
+        }
+        let count = left.min(images(&request.items[row]).len());
+        if count > 0 {
+            request.omit_image_prefix(row, count)?;
+            left -= count;
+        }
+    }
+    Ok(request)
+}
+
 #[cfg(test)]
 fn prepare_images(request: &ConversationRequest) -> Result<RequestPayload, String> {
     prepare_images_owned(&RequestPayload::from(request.clone()))
 }
 
 pub(crate) fn prepare_images_owned(request: &RequestPayload) -> Result<RequestPayload, String> {
-    if !request_has_images(request) {
-        return Ok(request.clone());
-    }
-    let mut prepared: Option<protocol::RequestBuilder> = None;
-    let root = request.image_root.as_deref();
-    let mut parts = 0usize;
-    let mut fitted_bytes = 0usize;
-    for (item_index, item) in request.items.iter().enumerate() {
+    let mut prepared = None;
+    let mut remaining = MAX_IMAGE_PARTS;
+    let mut bytes = MAX_FITTED_REQUEST_BYTES;
+    // Keep a contiguous suffix. Once a limit is reached, older files don't
+    // need to exist or be decoded. Only one fitted image is live at a time.
+    for (row, item) in request.items.iter().enumerate().rev() {
         let images = match item {
-            ConversationItem::User(user) => &user.images,
-            ConversationItem::ToolResult(tool) => &tool.images,
+            ConversationItem::User(u) => &u.images,
+            ConversationItem::ToolResult(t) => &t.images,
             _ => continue,
         };
-        for (image_index, image) in images.iter().enumerate() {
-            if parts >= MAX_IMAGE_PARTS {
-                return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+        for (index, image) in images.iter().enumerate().rev() {
+            if remaining > 0 && remote(image) {
+                remaining -= 1;
+                continue;
             }
-            // The independent DTO copy is prepaid before image decoding starts.
-            // Pure remote references and no-image requests share their actual data.
-            let remote = matches!(image, ImageRef::Url {url} if url.starts_with("https:") || url.starts_with("http:"));
-            if !remote && prepared.is_none() {
-                prepared = Some(
+            // Prepay the independent DTO before touching local files.
+            let builder = match &mut prepared {
+                Some(builder) => builder,
+                None => prepared.insert(
                     request
                         .try_to_builder()
-                        .map_err(|_| "content budget exceeded".to_string())?,
-                );
-            }
-            let loaded = load_image(image, root)?;
-            if let LoadedImage::Fitted(fitted) = loaded {
-                let next_bytes = fitted_bytes.saturating_add(fitted.bytes.len());
-                if next_bytes > MAX_FITTED_REQUEST_BYTES {
-                    return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+                        .map_err(|_| "content budget exceeded")?,
+                ),
+            };
+            if remaining > 0 {
+                let fitted = load_image(image, request.image_root.as_deref())?;
+                if let Some(left) = bytes.checked_sub(fitted.bytes.len()) {
+                    builder
+                        .set_fitted_image(row, index, &fitted)
+                        .map_err(|_| "content budget exceeded")?;
+                    bytes = left;
+                    remaining -= 1;
+                    continue;
                 }
-                prepared
-                    .as_mut()
-                    .expect("local image builder")
-                    .set_fitted_image(item_index, image_index, &fitted)
-                    .map_err(|_| "content budget exceeded".to_string())?;
-                fitted_bytes = next_bytes;
             }
-            parts += 1;
+            remaining = 0;
+            builder
+                .omit_image_prefix(row, index + 1)
+                .map_err(|_| "content budget exceeded")?;
+            break;
         }
     }
     Ok(prepared.map_or_else(|| request.clone(), protocol::RequestBuilder::freeze))
@@ -100,38 +276,28 @@ impl Write for JsonByteCount {
     }
 }
 
-enum LoadedImage {
-    Remote,
-    Fitted(FittedImage),
-}
-
-fn load_image(image: &ImageRef, root: Option<&Path>) -> Result<LoadedImage, String> {
+fn load_image(image: &ImageRef, root: Option<&Path>) -> Result<FittedImage, String> {
     match image {
         ImageRef::Url { url } => load_url(url),
         ImageRef::Path { path } => load_path(root, path),
     }
 }
 
-fn load_url(url: &str) -> Result<LoadedImage, String> {
-    if url.starts_with("https:") || url.starts_with("http:") {
-        return Ok(LoadedImage::Remote);
-    }
+fn load_url(url: &str) -> Result<FittedImage, String> {
     if url.starts_with("data:") {
         let raw = protocol::decode_data_url(url).map_err(str::to_string)?;
-        let fitted = protocol::fit_image(&raw).map_err(str::to_string)?;
-        return Ok(LoadedImage::Fitted(fitted));
+        return protocol::fit_image(&raw).map_err(str::to_string);
     }
     Err("unsupported image URL".to_string())
 }
 
-fn load_path(root: Option<&Path>, path: &str) -> Result<LoadedImage, String> {
+fn load_path(root: Option<&Path>, path: &str) -> Result<FittedImage, String> {
     let bytes = read_image_bytes(root, Path::new(path))
         .map_err(|_| format!("image file unavailable: {path}"))?;
     if bytes.len() > MAX_RAW_IMAGE_BYTES {
         return Err("image is too large".to_string());
     }
-    let fitted = protocol::fit_image(&bytes).map_err(str::to_string)?;
-    Ok(LoadedImage::Fitted(fitted))
+    protocol::fit_image(&bytes).map_err(str::to_string)
 }
 
 fn read_image_bytes(root: Option<&Path>, path: &Path) -> std::io::Result<Vec<u8>> {
@@ -517,14 +683,109 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn responses_sends_twenty_of_twenty_two_images_with_output_room() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = sampler_config();
+        config.base_url = format!("{}/v1", server.uri());
+        config.auth_scheme = AuthScheme::None;
+        config.context_window = 128_000;
+        config.context_window_overridden = true;
+        config.api_backend = ApiBackend::Responses;
+        config.provider_scope.backend = ApiBackend::Responses;
+        let mut request = request_with_n_remote_images(22);
+        request.provider_scope = config.provider_scope.clone();
+        let handle = SamplerHandle::spawn(config);
+        let mut events = handle.subscribe();
+        handle.submit("image-budget".into(), request);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let SamplingEvent::Error { error, .. } = events.recv().await.unwrap() {
+                    assert!(
+                        matches!(error, SamplingError::Api { status: 400, .. }),
+                        "{error:?}"
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let posts = server.received_requests().await.unwrap();
+        let body: serde_json::Value = posts[0].body_json().unwrap();
+        assert!(body["max_output_tokens"].as_u64().unwrap() >= 16);
+        let parts = body["input"][0]["content"].as_array().unwrap();
+        let images: Vec<_> = parts
+            .iter()
+            .filter(|part| part["type"] == "input_image")
+            .collect();
+        assert_eq!(images.len(), 20);
+        assert_eq!(images[0]["image_url"], "https://example.com/2.png");
+        assert_eq!(images[19]["image_url"], "https://example.com/21.png");
+    }
+
+    #[tokio::test]
+    async fn image_preflight_and_encoder_charge_the_same_retained_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.png");
+        std::fs::write(&path, padded_png(PADDED_PNG_LEN)).unwrap();
+        let image = ImageRef::path(path.to_str().unwrap());
+        for (request, window, expected) in [
+            (request_with_n_remote_images(22), 128_000, 20),
+            (request_with_user_images(vec![image; 4]), 22_000, 3),
+        ] {
+            let raw = protocol::RequestPayload::from(request.clone());
+            let budget = super::ImageBudget::for_payload(&raw).await;
+            let estimate = budget.estimate(&raw);
+            assert!(crate::resolve_output_budget(estimate, window, 4096, 16).is_ok());
+            let mut summary = request.clone();
+            assert!(budget.trim_history(&mut summary.items));
+            let clipped = super::limit_request_images(raw.into_builder().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(user_image_count(&clipped), expected);
+            assert_eq!(summary.items, clipped.items);
+            let wire = prepare_images(&request).unwrap();
+            assert_eq!(estimate, crate::estimate_request_token_budget(&wire));
+            assert_eq!(estimate, crate::estimate_request_token_budget(&clipped));
+            if expected == 20 {
+                assert_eq!(estimate, crate::estimate_request_token_budget(&request));
+            }
+        }
+    }
+
     #[test]
-    fn twenty_first_image_is_rejected_before_partial_send() {
+    fn twenty_first_image_evicts_oldest_before_send() {
         let request = request_with_n_remote_images(21);
-        assert_eq!(
-            prepare_images(&request).unwrap_err(),
-            "image request is too large"
-        );
+        let prepared = prepare_images(&request).unwrap();
+        assert_eq!(user_image_count(&prepared), 20);
+        assert_eq!(user_url(&prepared), "https://example.com/1.png");
+        assert!(matches!(
+            &prepared.items[0],
+            ConversationItem::User(user) if user.content.contains("image omitted")
+        ));
         assert_eq!(user_image_count(&request), 21);
+    }
+
+    #[test]
+    fn evicted_tool_image_is_not_opened_and_history_is_unchanged() {
+        let mut request = request_with_n_remote_images(20);
+        let mut tool = ConversationItem::tool_result("call", "old");
+        if let ConversationItem::ToolResult(t) = &mut tool {
+            t.images.push(ImageRef::path("missing.png"));
+        }
+        request.items.insert(0, tool.clone());
+        let prepared = prepare_images(&request).unwrap();
+        assert_eq!(request.items[0], tool);
+        assert!(matches!(&prepared.items[0], ConversationItem::ToolResult(t)
+            if t.images.is_empty() && t.content.starts_with("old") && t.content.contains("image omitted")));
+        assert_eq!(prepared.items[1], request.items[1]);
     }
 
     #[test]
@@ -559,10 +820,14 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let request = ConversationRequest::new(scope(), vec![user, tool], vec![]);
-        assert_eq!(
-            prepare_images(&request).unwrap_err(),
-            "image request is too large"
-        );
+        let prepared = prepare_images(&request).unwrap();
+        match &prepared.items[0] {
+            ConversationItem::User(item) => {
+                assert_eq!(item.images.len(), 9);
+                assert!(item.content.contains("image omitted"));
+            }
+            other => panic!("{other:?}"),
+        }
         match &request.items[1] {
             ConversationItem::ToolResult(item) => assert_eq!(item.images.len(), 11),
             other => panic!("{other:?}"),
@@ -593,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn fitted_bytes_over_16_mib_are_rejected_without_a_short_list() {
+    fn fitted_bytes_over_16_mib_omit_oldest_images_to_fit() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = padded_png(PADDED_PNG_LEN);
         let mut images = Vec::new();
@@ -603,10 +868,12 @@ mod tests {
             images.push(ImageRef::path(path.to_str().unwrap()));
         }
         let request = request_with_user_images(images);
-        assert_eq!(
-            prepare_images(&request).unwrap_err(),
-            "image request is too large"
-        );
+        let prepared = prepare_images(&request).unwrap();
+        assert_eq!(user_image_count(&prepared), 3);
+        assert!(matches!(
+            &prepared.items[0],
+            ConversationItem::User(user) if user.content.contains("image omitted")
+        ));
         assert_eq!(user_image_count(&request), 4);
     }
 
@@ -894,7 +1161,11 @@ mod tests {
     async fn actor_emits_image_request_too_large_without_a_prefix() {
         let handle = SamplerHandle::spawn(sampler_config());
         let mut events = handle.subscribe();
-        handle.submit("img-too-large".into(), request_with_n_remote_images(21));
+        let mut request = request_with_n_remote_images(21);
+        request.items.push(ConversationItem::user(
+            "x".repeat(super::MAX_IMAGE_REQUEST_JSON_BYTES),
+        ));
+        handle.submit("img-too-large".into(), request);
         let event = timeout(Duration::from_secs(5), async {
             loop {
                 match events.recv().await {

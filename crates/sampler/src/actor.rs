@@ -2016,46 +2016,60 @@ fn spawn_request(
         cancel.cancel();
     }
     let mut config = config.clone();
-    if !cancel.is_cancelled() {
-        let mut cap = attempt.max_output;
-        if let Some(req_cap) = request.max_output_tokens().filter(|&cap| cap > 0) {
-            cap = cap.min(req_cap);
-        }
-        match bound_output(
-            token_estimate,
-            attempt.known(),
-            cap,
-            minimum_output_tokens(config.api_backend),
-        ) {
-            Ok(output_tokens) => config.max_completion_tokens = output_tokens,
-            Err(short) => {
-                let error = SamplingError::OutputBudget {
-                    available: short.available,
-                    minimum: short.minimum,
-                    backend: config.api_backend,
-                };
-                RequestTrace::streaming(&config, &request, &request_id).fail(&error);
-                let _ = event_tx.send(SamplingEvent::Error { request_id, error });
-                return;
-            }
-        }
-    }
+    let window = attempt.known();
+    let max_output = attempt.max_output;
     tokens.insert(request_id.clone(), cancel.clone());
     let client = client.clone();
     let event_tx = event_tx.clone();
     let cmd_tx = cmd_tx.clone();
     let finished_id = request_id.clone();
     tokio::spawn(async move {
-        run_request(
-            config,
-            cache_limit,
-            client,
-            request_id,
-            request,
-            cancel,
-            event_tx,
-        )
-        .await;
+        let submit = async {
+            let token_estimate = if crate::ImageBudget::needs_measurement(&request.items) {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => token_estimate,
+                    budget = crate::ImageBudget::for_payload(&request) => budget.estimate(&request),
+                }
+            } else {
+                token_estimate
+            };
+            if !cancel.is_cancelled() {
+                let mut cap = max_output;
+                if let Some(req_cap) = request.max_output_tokens().filter(|&cap| cap > 0) {
+                    cap = cap.min(req_cap);
+                }
+                match bound_output(
+                    token_estimate,
+                    window,
+                    cap,
+                    minimum_output_tokens(config.api_backend),
+                ) {
+                    Ok(output_tokens) => config.max_completion_tokens = output_tokens,
+                    Err(short) => {
+                        let error = SamplingError::OutputBudget {
+                            available: short.available,
+                            minimum: short.minimum,
+                            backend: config.api_backend,
+                        };
+                        RequestTrace::streaming(&config, &request, &request_id).fail(&error);
+                        let _ = event_tx.send(SamplingEvent::Error { request_id, error });
+                        return;
+                    }
+                }
+            }
+            run_request(
+                config,
+                cache_limit,
+                client,
+                request_id,
+                request,
+                cancel,
+                event_tx,
+            )
+            .await;
+        };
+        submit.await;
         let _ = cmd_tx.send(SamplerCommand::RequestFinished {
             request_id: finished_id,
         });

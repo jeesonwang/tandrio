@@ -201,7 +201,7 @@ pub fn copy_nofollow(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
     let mut file = open_nofollow(root, from)?;
     let mut buf = Vec::new();
     io::Read::read_to_end(&mut file, &mut buf)?;
-    write_nofollow(root, to, &buf)
+    write_nofollow_with_mode(root, to, &buf, Some(0o600))
 }
 
 /// Available bytes on the filesystem that contains `path` (`statvfs`).
@@ -599,12 +599,18 @@ fn kind_from_stat(dirfd: i32, name: &std::ffi::CStr) -> io::Result<AnchoredDirKi
 
 #[cfg(unix)]
 fn file_type_from_stat(dirfd: i32, name: &std::ffi::CStr) -> io::Result<libc::mode_t> {
+    Ok(stat_nofollow(dirfd, name)?.st_mode & libc::S_IFMT)
+}
+
+#[cfg(unix)]
+fn stat_nofollow(dirfd: i32, name: &std::ffi::CStr) -> io::Result<libc::stat> {
+    // SAFETY: fstatat initializes the stat buffer on success and name is NUL-terminated.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(st.st_mode & libc::S_IFMT)
+    Ok(st)
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
@@ -1244,6 +1250,58 @@ fn is_hardlink_unsupported_error(err: &io::Error) -> bool {
 }
 
 #[cfg(unix)]
+fn writable_leaf(
+    parent: &File,
+    leaf: &std::ffi::CStr,
+) -> io::Result<Option<(libc::dev_t, libc::ino_t, u32)>> {
+    use std::os::unix::io::AsRawFd;
+    let fd = parent.as_raw_fd();
+    let stat = match stat_nofollow(fd, leaf) {
+        Ok(stat) => stat,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match stat.st_mode & libc::S_IFMT {
+        libc::S_IFLNK => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to overwrite a symlink",
+            ))
+        }
+        libc::S_IFREG => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to overwrite a non-regular file",
+            ))
+        }
+    }
+    if stat.st_mode & 0o222 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to overwrite a read-only file",
+        ));
+    }
+    // SAFETY: the parent descriptor and the NUL-terminated name live through this call.
+    if unsafe {
+        libc::faccessat(
+            fd,
+            leaf.as_ptr(),
+            libc::W_OK,
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_EACCESS,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some((
+        stat.st_dev,
+        stat.st_ino,
+        (stat.st_mode & 0o7777) as u32,
+    )))
+}
+
+#[cfg(unix)]
 fn write_via_temp(
     parent: &File,
     leaf: &std::ffi::CStr,
@@ -1252,6 +1310,15 @@ fn write_via_temp(
     create_only: bool,
 ) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    let existing = if create_only {
+        None
+    } else {
+        writable_leaf(parent, leaf)?
+    };
+    // Publish an initially absent destination exclusively, even for upsert.
+    let create_only = existing.is_none();
+    // Do not transfer setuid/setgid to a new inode with potentially different ownership.
+    let unix_mode = unix_mode.or_else(|| existing.map(|meta| meta.2 & 0o777));
     let tmp_name = format!(".tandrio-tmp-{}", uuid::Uuid::now_v7());
     let tmp_c = std::ffi::CString::new(tmp_name.into_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL"))?;
@@ -1259,10 +1326,10 @@ fn write_via_temp(
     let write_result = (|| {
         tmp.write_all(contents)?;
         tmp.flush()?;
-        tmp.sync_all()?;
         if let Some(mode) = unix_mode {
             fchmod(&tmp, mode)?;
         }
+        tmp.sync_all()?;
         if create_only {
             let dirfd = parent.as_raw_fd();
             // Same-directory linkat publishes the staged inode only if the leaf is absent.
@@ -1282,6 +1349,11 @@ fn write_via_temp(
                 }
             }
         } else {
+            if writable_leaf(parent, leaf)? != existing {
+                return Err(io::Error::other(
+                    "file changed while preparing an anchored write",
+                ));
+            }
             renameat(parent, &tmp_c, leaf)?;
         }
         Ok(())
@@ -1526,6 +1598,57 @@ mod tests {
         std::os::unix::fs::symlink(&outside_file, &leaf).unwrap();
         let result = open_nofollow(dir.path(), &leaf);
         assert!(result.is_err(), "anchored read must fail after leaf swap");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_preserves_existing_mode_bits() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("deploy.sh");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_nofollow(dir.path(), &file, b"new").unwrap();
+
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o755);
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_rejects_read_only_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("protected");
+        fs::write(&file, "keep").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let error = write_nofollow(dir.path(), &file, b"replace").unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_rejects_leaf_symlink_and_leaves_target_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        fs::write(&target, "target").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let error = write_nofollow(dir.path(), &link, b"replace").unwrap_err();
+
+        assert!(error.to_string().contains("symlink"));
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"target");
     }
 
     #[cfg(unix)]

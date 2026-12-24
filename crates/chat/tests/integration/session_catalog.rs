@@ -863,7 +863,7 @@ async fn resume_eligibility_matches_loader_for_legacy_malformed_and_v4_defects()
         .unwrap();
     loaded.shutdown_history().await.unwrap();
 
-    // 3. v4 malformed tail -> loader fails closed, scan is Unreadable.
+    // 3. An unterminated v4 fragment is recoverable. Only the writer seals it.
     let wm = br#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
     let v4_tail_bad = dir.path().join("v4_tail_bad.jsonl");
     write_raw_lines(
@@ -878,13 +878,27 @@ async fn resume_eligibility_matches_loader_for_legacy_malformed_and_v4_defects()
         b"\n",
         false,
     );
-    assert!(ChatStateHandle::load(v4_tail_bad.clone(), "sys".into())
-        .await
-        .is_err());
+    let before_bytes = fs::read(&v4_tail_bad).unwrap();
     assert!(matches!(
         inspect_resume_log(&v4_tail_bad),
-        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+        ResumeEligibility::Resumable(_)
     ));
+    assert_eq!(fs::read(&v4_tail_bad).unwrap(), before_bytes);
+    let loaded = ChatStateHandle::load(v4_tail_bad.clone(), "sys".into())
+        .await
+        .unwrap();
+    loaded
+        .push_user_message("after crash".into())
+        .await
+        .unwrap();
+    loaded.shutdown_history().await.unwrap();
+    assert!(matches!(
+        inspect_resume_log(&v4_tail_bad),
+        ResumeEligibility::Resumable(_)
+    ));
+    assert!(!fs::read_to_string(&v4_tail_bad)
+        .unwrap()
+        .contains("truncated"));
 
     // 4. Unsupported schema version -> loader fails with UnsupportedSchema, scan is Unreadable(UnsupportedSchema).
     let future_schema = dir.path().join("future.jsonl");

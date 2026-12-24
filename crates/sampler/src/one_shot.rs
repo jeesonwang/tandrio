@@ -14,9 +14,7 @@ use crate::actor::{
     diagnostic_provider_body, encode_body, encode_body_off_runtime, finish_session, header_bool,
     header_text, map_sse_error, AttemptOutcome, StreamSession,
 };
-use crate::budget::{
-    estimate_request_token_budget, minimum_output_tokens, REQUEST_TOKEN_SAFETY_MARGIN,
-};
+use crate::budget::{minimum_output_tokens, REQUEST_TOKEN_SAFETY_MARGIN};
 use crate::client::{
     apply_auth, apply_headers, blocked_redirect_error, endpoint_url, execute_tracked,
     untracked_redirect_client_message, RedirectOutcome, RedirectScope, SamplingHttpClient,
@@ -515,7 +513,7 @@ fn normalized_request_payload(
 }
 
 fn resolve_one_shot_output_budget(
-    request: &ConversationRequest,
+    estimate: crate::RequestTokenEstimate,
     config: &SamplerConfig,
     max_output_tokens: u32,
 ) -> Result<u32, OneShotSamplingError> {
@@ -536,7 +534,7 @@ fn resolve_one_shot_output_budget(
     }
     let available = config
         .context_window
-        .saturating_sub(estimate_request_token_budget(request).conservative_input_tokens())
+        .saturating_sub(estimate.conservative_input_tokens())
         .saturating_sub(REQUEST_TOKEN_SAFETY_MARGIN)
         .min(u64::from(u32::MAX)) as u32;
     if available < minimum {
@@ -573,7 +571,13 @@ async fn complete_once_inner_with_deadline(
         if tokio::time::Instant::now() >= deadline {
             return Err(OneShotSamplingError::Timeout);
         }
-        let tokens = resolve_one_shot_output_budget(request, config, max_output_tokens);
+        let images = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+            images = crate::ImageBudget::for_payload(request) => images,
+        };
+        let tokens = resolve_one_shot_output_budget(images.estimate(request), config, max_output_tokens);
         let output_tokens = match &tokens {
             Ok(tokens) => {
                 if config.context_window > 0 {

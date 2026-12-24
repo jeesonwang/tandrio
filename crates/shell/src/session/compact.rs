@@ -65,6 +65,8 @@ const MAX_RUNTIME_AGENTS: usize = 20;
 const MAX_RUNTIME_FILES: usize = 32;
 pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
 const MAX_SUMMARY_ATTEMPTS: usize = 3;
+// Limit the retained copy only. The original prompt remains in rewind history.
+const MAX_ANCHOR_TOKENS: u64 = 20_000;
 
 const SHORTER_SUMMARY_INSTRUCTION: &str = "The previous output hit the token limit. Write a shorter summary, keeping all five numbered sections in order. Keep the scratchpad brief and use concise bullets.";
 const TRUNCATED_SUMMARY_MARKER: &str = "[summary truncated: earlier detail may be missing]";
@@ -698,6 +700,9 @@ async fn estimated_context_tokens(
     request
         .filter_images(ctx.accepts_images)
         .map_err(|_| ChatError::ContentBudgetExceeded)?;
+    let request = sampler::limit_request_images(request)
+        .await
+        .map_err(|_| ChatError::ContentBudgetExceeded)?;
     let estimate = estimate_request_token_budget(&request);
     let valid = ctx.context_state.matches(&super::context::Projection {
         scope: ctx.provider_scope.clone(),
@@ -716,12 +721,16 @@ fn estimate_candidate_request_tokens(
     extension_context: &str,
     provider_scope: &ProviderScope,
     accepts_images: bool,
+    image_budget: &sampler::ImageBudget,
 ) -> u64 {
     chat::attach_extension_context(&mut items, extension_context);
     let filtered = protocol::filter_images_for_model(&items, accepts_images);
     let request =
         ConversationRequest::new(provider_scope.clone(), filtered.items, tool_defs.to_vec());
-    estimate_request_token_budget(&request).input_tokens()
+    let estimate = image_budget.estimate(&request);
+    estimate
+        .input_tokens()
+        .max(estimate.conservative_input_tokens())
 }
 
 #[derive(Clone, Copy)]
@@ -750,6 +759,21 @@ fn stage_limit(window: Option<u64>, stage: CompactInputStage) -> u64 {
                 CompactInputStage::Lossy => 8_192,
             }
     })
+}
+
+fn smaller_summary_cap(
+    rejected: u64,
+    current_cap: Option<u64>,
+    notices: &[ConversationItem],
+    prompt: &ConversationItem,
+) -> Option<u64> {
+    let fixed = estimate_items_tokens(notices)
+        .saturating_add(estimate_items_tokens(std::slice::from_ref(prompt)))
+        .saturating_add(COMPACT_SYSTEM_PROMPT.len().div_ceil(4) as u64);
+    // A stage can produce the same wire input despite a lower nominal cap.
+    // Decrease the cap as well as requiring each submitted estimate to shrink.
+    let cap = rejected.min(current_cap.unwrap_or(u64::MAX)) / 2;
+    (cap > fixed).then_some(cap)
 }
 
 fn with_prompt(
@@ -1056,6 +1080,7 @@ fn compact_stage_items(
         required_notices,
         true,
         false,
+        None,
     )
 }
 
@@ -1069,6 +1094,7 @@ fn compact_stage_items_with(
     required_notices: &[ConversationItem],
     allow_backend_placeholder: bool,
     preserve_target_text: bool,
+    retry_input_cap: Option<u64>,
 ) -> (Vec<ConversationItem>, bool) {
     if matches!(stage, CompactInputStage::Verbatim) {
         return (with_prompt(history.to_vec(), prompt), false);
@@ -1119,6 +1145,10 @@ fn compact_stage_items_with(
             )
         }
         CompactInputStage::Verbatim => unreachable!("handled above"),
+    };
+    let budget = match retry_input_cap {
+        Some(cap) => budget.min(cap.saturating_sub(reserved_tokens)),
+        None => budget,
     };
     let mut fitted = if bound_window.is_none() {
         let input_cap = stage_window.saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS);
@@ -1201,6 +1231,7 @@ struct CompactionEvalContext<'a> {
     tool_defs: &'a [protocol::ToolSpec],
     extension_context: &'a str,
     scope: &'a ProviderScope,
+    image_budget: &'a sampler::ImageBudget,
     accepts_images: bool,
     excluded: Option<&'a BTreeSet<u64>>,
 }
@@ -1214,6 +1245,7 @@ impl CompactionEvalContext<'_> {
             self.extension_context,
             self.scope,
             self.accepts_images,
+            self.image_budget,
         )
     }
 }
@@ -1250,7 +1282,27 @@ async fn compact_full_replace(
     let tool_defs = tool_defs.to_vec();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
     let live_environment = resolve_live_environment(ctx);
+    let image_root = ctx
+        .chat
+        .persistent_path()
+        .as_deref()
+        .map(chat::image_dir_for);
+    let image_budget = if ctx.accepts_images && sampler::ImageBudget::needs_measurement(&items) {
+        let source = items.clone();
+        let root = image_root.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(CompactOutcome::Cancelled),
+            result = tokio::task::spawn_blocking(move || {
+                sampler::ImageBudget::measure(&source, root.as_deref())
+            }) => result.unwrap_or_default(),
+        }
+    } else {
+        sampler::ImageBudget::default()
+    };
+    let image_budget = Arc::new(image_budget);
     let eval_ctx = CompactionEvalContext {
+        image_budget: &image_budget,
         budget: 0,
         snapshot: &snapshot,
         tool_defs: &tool_defs,
@@ -1269,7 +1321,7 @@ async fn compact_full_replace(
         .filter_map(|item| item_notice_seq(&item))
         .collect();
     let anchor_items = visible_items;
-    let (fitted, accepted_stage, bound_window) = loop {
+    let (fitted, commit_cap, bound_window) = loop {
         let required_notices: Vec<ConversationItem> = last_turn_anchor_index(anchor_items)
             .map(|index| &anchor_items[index + 1..])
             .unwrap_or_default()
@@ -1290,7 +1342,8 @@ async fn compact_full_replace(
         let summary_filter =
             protocol::filter_images_for_model(&prepared_summary_source, ctx.accepts_images);
         let summary_omitted = summary_filter.omitted;
-        let summary_history = summary_filter.items;
+        let mut summary_history = summary_filter.items;
+        image_budget.trim_history(&mut summary_history);
         let mut last_error: Option<String> = None;
         let mut last_failure_was_overflow = false;
         let mut last_bound_window: Option<u64> = None;
@@ -1298,6 +1351,7 @@ async fn compact_full_replace(
         let mut cleaned = None;
         let mut shorter_prompt = None;
         let mut stage = Some(CompactInputStage::Verbatim);
+        let mut retry_input_cap = None;
 
         trace.stage = "summary";
         'stages: while let Some(current) = stage {
@@ -1359,6 +1413,7 @@ async fn compact_full_replace(
                             &required_notices,
                             true,
                             false,
+                            retry_input_cap,
                         );
                         let mut request = compact_summarizer_request(
                             stage_scope,
@@ -1366,21 +1421,30 @@ async fn compact_full_replace(
                             request_items,
                             stage_tools,
                         );
-                        if let Some(path) = ctx.chat.persistent_path() {
-                            if let Some(file_name) = path.file_name().and_then(|name| name.to_str())
-                            {
-                                request.image_root =
-                                    Some(path.with_file_name(format!("{file_name}.images")));
-                            }
-                        }
+                        request.image_root.clone_from(&image_root);
                         let request_input_tokens =
                             estimate_request_token_budget(&request).input_tokens();
                         let exceeds_cap = request_input_tokens > stage_input_cap;
-                        let cannot_shrink = stage_bound_window.is_none()
+                        let cannot_shrink = (stage_bound_window.is_none()
+                            || retry_input_cap.is_some())
                             && last_overflow_input_tokens
                                 .is_some_and(|prev| request_input_tokens >= prev);
                         if exceeds_cap || cannot_shrink {
                             last_failure_was_overflow = true;
+                            if matches!(current, CompactInputStage::Lossy) {
+                                let rejected = last_overflow_input_tokens
+                                    .unwrap_or(stage_input_cap)
+                                    .min(stage_input_cap);
+                                if let Some(cap) = smaller_summary_cap(
+                                    rejected,
+                                    retry_input_cap,
+                                    &required_notices,
+                                    shorter_prompt.as_ref().unwrap_or(&prompt),
+                                ) {
+                                    retry_input_cap = Some(cap);
+                                    continue 'stages;
+                                }
+                            }
                             stage = current.next();
                             if stage.is_none() {
                                 let fallback = if cannot_shrink && !exceeds_cap {
@@ -1494,6 +1558,20 @@ async fn compact_full_replace(
                         ));
                         last_failure_was_overflow = true;
                         last_overflow_input_tokens = Some(request_input_tokens);
+                        if matches!(current, CompactInputStage::Lossy) {
+                            // Provider feedback beats the local estimate. Reduce the
+                            // actual rejected input, preserving the prompt and notices.
+                            // A strict decrease also bounds retries on a bad provider.
+                            if let Some(cap) = smaller_summary_cap(
+                                request_input_tokens,
+                                retry_input_cap,
+                                &required_notices,
+                                shorter_prompt.as_ref().unwrap_or(&prompt),
+                            ) {
+                                retry_input_cap = Some(cap);
+                                continue 'stages;
+                            }
+                        }
                         break;
                     }
                     SampleOut::Response { response, .. } => {
@@ -1636,10 +1714,26 @@ async fn compact_full_replace(
                 });
             }
         };
-        let stage_fit_budget = stage_limit(bound_window, accepted_stage);
+        // The next main request uses the main backend and its output floor.
+        // Unknown windows retain the fallback stage budget (already reserved).
+        let stage_fit_budget = match bound_window {
+            Some(window) => sampler::max_input_for_next_request(window, ctx.provider_scope.backend),
+            None => stage_limit(None, accepted_stage),
+        };
         let mut stage_eval_ctx = eval_ctx;
         stage_eval_ctx.budget = stage_fit_budget;
         let mut fitted = new_items;
+        let anchor = last_turn_anchor_index(&fitted);
+        if let Some(ConversationItem::User(user)) = anchor.map(|i| &mut fitted[i]) {
+            let mut limit = MAX_ANCHOR_TOKENS as usize * 4;
+            while sampler::conservative_text_tokens(&user.content) > MAX_ANCHOR_TOKENS {
+                limit = limit.min(user.content.len() - 1);
+                if let Some(shortened) = truncate_text_to_bytes(&user.content, limit) {
+                    user.content = shortened;
+                }
+                limit /= 2;
+            }
+        }
         let assembled_request_tokens = stage_eval_ctx.estimate_tokens(&fitted);
         if assembled_request_tokens > stage_fit_budget {
             fitted = shrink_assembled_history_excluding(
@@ -1659,6 +1753,22 @@ async fn compact_full_replace(
                 &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
             );
         }
+        // A small window can leave much less than 20k tokens for the anchor.
+        // Price the complete envelope on each reduction, including tool schemas.
+        if let Some(index) = last_turn_anchor_index(&fitted) {
+            while stage_eval_ctx.estimate_tokens(&fitted) > stage_fit_budget {
+                let ConversationItem::User(user) = &mut fitted[index] else {
+                    break;
+                };
+                let limit = user.content.len() / 2;
+                if limit < 128 {
+                    break;
+                }
+                if let Some(shortened) = truncate_text_to_bytes(&user.content, limit) {
+                    user.content = shortened;
+                }
+            }
+        }
         let lost_notices: BTreeSet<u64> = anchor_items
             .iter()
             .filter_map(|item| {
@@ -1672,21 +1782,17 @@ async fn compact_full_replace(
             retained_notices.retain(|sequence| !lost_notices.contains(sequence));
             continue;
         }
-        break (fitted, accepted_stage, bound_window);
+        break (fitted, stage_fit_budget, bound_window);
     };
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
     let candidate_tokens = eval_ctx.estimate_tokens(&fitted);
-    let commit_cap = match bound_window {
-        Some(w) => w.max(candidate_tokens),
-        None => stage_limit(None, accepted_stage),
-    };
-    if bound_window.is_none() && candidate_tokens > commit_cap {
+    if candidate_tokens > commit_cap {
         return Ok(CompactOutcome::Failed {
             message: "compaction failed: candidate exceeds working budget".into(),
             kind: CompactFailKind::Size,
-            bound_window: None,
+            bound_window,
         });
     }
     ctx.chat.capture_rewind_history(&items).await?;
@@ -1694,9 +1800,9 @@ async fn compact_full_replace(
     let extension_for_budget = extension_context.to_string();
     let scope = ctx.provider_scope.clone();
     let accepts_images = ctx.accepts_images;
-    // Known-window compaction may still commit an irreducible skeleton; unknown-window
-    // compaction enforces its independent cap above and again after merging notices.
+    // Enforce the same cap again after the actor merges concurrent notices.
     let budget_snapshot = snapshot.clone();
+    let commit_images = image_budget.clone();
     let budget = CompactCommitBudget {
         context_window: commit_cap,
         estimate: Arc::new(move |merged| {
@@ -1706,6 +1812,7 @@ async fn compact_full_replace(
                 &extension_for_budget,
                 &scope,
                 accepts_images,
+                &commit_images,
             )
         }),
     };
@@ -3334,6 +3441,7 @@ mod tests {
             &[],
             true,
             false,
+            None,
         );
         let request = compact_summarizer_request(
             &ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "gpt-5"),
@@ -4755,6 +4863,81 @@ mod tests {
             item,
             ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
         )));
+    }
+
+    #[tokio::test]
+    async fn manual_compact_halves_rejected_lossy_requests_and_caps_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let mut scripts: Vec<_> = (0..4)
+            .map(|_| {
+                ScriptedResponse::Events(vec![SamplingEvent::Error {
+                    request_id: String::new(),
+                    error: context_overflow_error(),
+                }])
+            })
+            .collect();
+        scripts.push(completed_text(&"valid summary ".repeat(50)));
+        let (sampler, probe) = scripted_handle_with_limits(scripts, 128_000, 4096);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&chat, 1, "previous work").await;
+        chat.push_user_message("0123456789abcdef".repeat(25_000))
+            .await
+            .unwrap();
+        assert!(cache_sample(&handle, true).await);
+        let sizes: Vec<_> = probe
+            .captured_requests()
+            .iter()
+            .map(|request| estimate_request_token_budget(request).input_tokens())
+            .collect();
+        assert_eq!(sizes.len(), 5, "{sizes:?}");
+        assert!(
+            sizes[3] <= sizes[2] / 2 + 4 && sizes[4] <= sizes[3] / 2 + 4,
+            "{sizes:?}"
+        );
+        let items = chat.items().await.unwrap();
+        let ConversationItem::User(anchor) = &items[last_turn_anchor_index(&items).unwrap()] else {
+            panic!("missing anchor");
+        };
+        assert!(anchor.content.contains("truncated"));
+        assert!(sampler::conservative_text_tokens(&anchor.content) <= MAX_ANCHOR_TOKENS);
+        assert!(items.iter().any(is_continuation_reminder));
+    }
+
+    #[tokio::test]
+    async fn over_window_skeleton_does_not_commit_or_rewrite_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "s".repeat(48_000))
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle_with_limits(
+            vec![completed_text(&"valid summary ".repeat(50))],
+            8_000,
+            1024,
+        );
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&chat, 2, "previous work").await;
+        let before = chat.items().await.unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!cache_sample(&handle, true).await);
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+        assert_eq!(chat.items().await.unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[tokio::test]

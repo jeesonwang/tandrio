@@ -37,6 +37,13 @@ use crate::ShellEnvironmentEvidence;
 
 pub const DEFAULT_BACKGROUND_MAX_RUNTIME: Duration = Duration::from_secs(36_000);
 
+pub(crate) const ANTI_HANG_DEFAULTS: [(&str, &str); 4] = [
+    ("TERM", "dumb"),
+    ("GIT_PAGER", "cat"),
+    ("PAGER", "cat"),
+    ("NO_COLOR", "1"),
+];
+
 const OUTPUT_BUDGET: usize = 32 * 1024;
 const STREAM_FLUSH: usize = 512;
 
@@ -107,12 +114,6 @@ impl BashTool {
         if self.defaults_seeded.load(Ordering::Acquire) {
             return Vec::new();
         }
-        const ANTI_HANG_DEFAULTS: [(&str, &str); 4] = [
-            ("TERM", "dumb"),
-            ("GIT_PAGER", "cat"),
-            ("PAGER", "cat"),
-            ("NO_COLOR", "1"),
-        ];
         if let Some(inherited) = evidence.and_then(ShellEnvironmentEvidence::native_inherited) {
             return ANTI_HANG_DEFAULTS
                 .into_iter()

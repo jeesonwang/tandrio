@@ -118,6 +118,7 @@ pub struct ShellEnvironmentEvidence {
     policy: ReadonlyEnvPolicy,
     issue: Option<ShellAnalysisIssue>,
     fingerprint: [u8; 32],
+    session_fingerprint: [u8; 32],
     native_inherited: Option<BTreeMap<OsString, OsString>>,
 }
 
@@ -152,6 +153,7 @@ impl ShellEnvironmentEvidence {
             }
             env
         });
+        let parsed = parse_shell_exports(exports);
         let verified = native_inherited.as_ref().is_some_and(|env| {
             policy == ReadonlyEnvPolicy::InheritsHostProcess
                 && accepts_shell_wrapper
@@ -162,10 +164,10 @@ impl ShellEnvironmentEvidence {
                 && !env
                     .values()
                     .any(|value| value.as_encoded_bytes().starts_with(b"() {"))
-                && parse_shell_exports(exports).is_some_and(|parsed| {
+                && parsed.as_ref().is_some_and(|parsed| {
                     !parsed.iter().any(|(_, value)| value.starts_with("() {"))
                         && !has_unsafe_shell_env_override_with(
-                            &parsed,
+                            parsed,
                             Some(|key: &str| env.get(OsStr::new(key)).cloned()),
                         )
                 })
@@ -186,17 +188,51 @@ impl ShellEnvironmentEvidence {
             BackendShell::Unknown => 2,
         }]);
         hash_env_part(&mut hash, shell.binary_path().as_bytes());
+        let mut session_hash = hash.clone();
         hash_env_part(&mut hash, exports.as_bytes());
         if let Some(env) = &native_inherited {
             for (key, value) in env {
                 hash_env_part(&mut hash, key.as_encoded_bytes());
                 hash_env_part(&mut hash, value.as_encoded_bytes());
+                hash_env_part(&mut session_hash, key.as_encoded_bytes());
+                hash_env_part(&mut session_hash, value.as_encoded_bytes());
             }
         }
+        let fingerprint = hash.finalize().into();
+        // The first native dump makes inherited variables and launch defaults
+        // explicit. Compare effective overrides, independent of env dump order.
+        // Keep opaque backends and malformed export scripts byte-exact.
+        let session_fingerprint = match (&native_inherited, parsed) {
+            (Some(env), Some(mut values)) => {
+                if exports.is_empty() {
+                    values.extend(
+                        crate::implementations::bash::ANTI_HANG_DEFAULTS
+                            .into_iter()
+                            .filter(|(key, _)| !env.contains_key(OsStr::new(key)))
+                            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+                    );
+                }
+                let overrides: BTreeMap<_, _> = values.into_iter().collect();
+                session_hash.update(b"effective exports");
+                for (key, value) in overrides {
+                    if env
+                        .get(OsStr::new(&key))
+                        .is_some_and(|v| v == OsStr::new(&value))
+                    {
+                        continue;
+                    }
+                    hash_env_part(&mut session_hash, key.as_bytes());
+                    hash_env_part(&mut session_hash, value.as_bytes());
+                }
+                session_hash.finalize().into()
+            }
+            _ => fingerprint,
+        };
         Self {
             policy,
             issue,
-            fingerprint: hash.finalize().into(),
+            fingerprint,
+            session_fingerprint,
             native_inherited,
         }
     }
@@ -216,6 +252,11 @@ impl ShellEnvironmentEvidence {
         self.fingerprint
     }
 
+    /// Stable reusable grant key. Never use it to validate a single dispatch.
+    pub fn session_fingerprint(&self) -> [u8; 32] {
+        self.session_fingerprint
+    }
+
     pub(crate) fn native_inherited(&self) -> Option<&BTreeMap<OsString, OsString>> {
         self.native_inherited.as_ref()
     }
@@ -227,6 +268,7 @@ impl ShellEnvironmentEvidence {
             policy,
             issue,
             fingerprint: [0; 32],
+            session_fingerprint: [0; 32],
             native_inherited: None,
         }
     }

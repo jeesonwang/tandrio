@@ -489,33 +489,23 @@ impl ChatStateHandle {
                         crate::rewind::recover_incomplete_rewind(&path).await?;
                         #[cfg(unix)]
                         crate::images::retry_rejected_images(&path)?;
-                        let transcript = persist::read_history_transcript(&path, true)?;
+                        let transcript = persist::read_history_for_append(&path)?;
                         let mut items = transcript.items;
                         let mut watermark = transcript.watermark;
                         let mut tool_batches = transcript.tool_batches;
                         let mut tool_result_bindings = transcript.tool_result_bindings;
                         let version = transcript.version;
                         let version_floor = version.max(persist::ROUTE_FREE_SCHEMA_VERSION);
-                        if version == persist::JSONL_SCHEMA_VERSION
-                            && (transcript.skipped_terminated_line
-                                || transcript.malformed_tail.is_some())
-                        {
-                            return Err(ChatError::PersistenceFailed(
-                                "v4 transcript failed integrity check".into(),
-                            ));
-                        }
                         crate::client_content::verify_and_sweep(
                             &path,
                             &items,
-                            transcript.skipped_terminated_line
-                                || transcript.malformed_tail.is_some(),
+                            transcript.has_malformed_rows,
                         )?;
                         #[cfg(unix)]
                         crate::images::recover_staged_images(
                             &path,
                             &items,
-                            transcript.skipped_terminated_line
-                                || transcript.malformed_tail.is_some(),
+                            transcript.has_malformed_rows,
                         )?;
                         let had_system = items
                             .iter()
@@ -638,7 +628,13 @@ impl ChatStateHandle {
                             watermark,
                             prepend_record_separator: !rewrite_items
                                 && (transcript.separate_next_record || source_tail.is_some()),
-                            skipped_raw_lines: transcript.skipped_raw_lines,
+                            skipped_raw_lines: if rewrite_items
+                                && effective_version == persist::JSONL_SCHEMA_VERSION
+                            {
+                                Vec::new()
+                            } else {
+                                transcript.skipped_raw_lines
+                            },
                         };
                         Self::start(
                             path.clone(),

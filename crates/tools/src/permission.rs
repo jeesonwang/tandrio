@@ -45,6 +45,12 @@ pub enum PermissionGrant {
     Command {
         command: String,
     },
+    /// Reusable Bash approval bound to the state checked for this dispatch.
+    CommandInShell {
+        command: String,
+        cwd: std::path::PathBuf,
+        environment: [u8; 32],
+    },
     McpTool {
         server: String,
         tool: String,
@@ -63,50 +69,16 @@ impl fmt::Debug for PermissionGrant {
             Self::Command { command } => {
                 f.debug_struct("Command").field("command", command).finish()
             }
+            Self::CommandInShell { command, cwd, .. } => f
+                .debug_struct("CommandInShell")
+                .field("command", command)
+                .field("cwd", cwd)
+                .finish_non_exhaustive(),
             Self::McpTool { server, tool, .. } => f
                 .debug_struct("McpTool")
                 .field("server", server)
                 .field("tool", tool)
                 .finish_non_exhaustive(),
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum GrantKey {
-    Path {
-        tool: String,
-        path: String,
-    },
-    Command {
-        command: String,
-    },
-    McpTool {
-        server: String,
-        tool: String,
-        config_fingerprint: String,
-    },
-}
-
-impl GrantKey {
-    fn from_grant(grant: &PermissionGrant) -> Self {
-        match grant {
-            PermissionGrant::Path { tool, path } => GrantKey::Path {
-                tool: tool.clone(),
-                path: path.clone(),
-            },
-            PermissionGrant::Command { command } => GrantKey::Command {
-                command: command.clone(),
-            },
-            PermissionGrant::McpTool {
-                server,
-                tool,
-                config_fingerprint,
-            } => GrantKey::McpTool {
-                server: server.clone(),
-                tool: tool.clone(),
-                config_fingerprint: config_fingerprint.clone(),
-            },
         }
     }
 }
@@ -228,7 +200,8 @@ pub fn access_range(grant: &PermissionGrant) -> Option<String> {
         PermissionGrant::Path { tool, path } if !tool.is_empty() && !path.is_empty() => {
             Some(format!("path:{tool}:{path}"))
         }
-        PermissionGrant::Command { command } => {
+        // The full scope is part of the key. Never display the environment digest.
+        PermissionGrant::Command { command } | PermissionGrant::CommandInShell { command, .. } => {
             let command = command.trim();
             if command.is_empty() {
                 None
@@ -695,7 +668,7 @@ enum HeadlessMode {
 
 pub struct AtomicPermission {
     mode_state: PermissionModeFlags,
-    grants: Mutex<HashSet<GrantKey>>,
+    grants: Mutex<HashSet<PermissionGrant>>,
     mode: HeadlessMode,
 }
 
@@ -760,17 +733,14 @@ impl PermissionHandle for AtomicPermission {
     }
 
     fn grant(&self, grant: PermissionGrant) {
-        self.grants
-            .lock()
-            .expect("permission grants")
-            .insert(GrantKey::from_grant(&grant));
+        self.grants.lock().expect("permission grants").insert(grant);
     }
 
     fn is_granted(&self, grant: &PermissionGrant) -> bool {
         self.grants
             .lock()
             .expect("permission grants")
-            .contains(&GrantKey::from_grant(grant))
+            .contains(grant)
     }
 }
 

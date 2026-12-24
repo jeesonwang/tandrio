@@ -13,6 +13,7 @@ use shell::{
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::{timeout, Duration};
 use tools::{AgentSnapshot, AgentStatus};
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
@@ -294,14 +295,8 @@ pub(crate) fn handle_ctrl_c(
     drop_queue: bool,
     quiet_drop: bool,
     restore: Option<RestoreCapture>,
-) -> Option<i32> {
-    if let Some(wait) = cancel_wait.as_mut() {
-        if wait.exit_ack {
-            wait.restore = None;
-            return Some(1);
-        }
-        return None;
-    }
+) {
+    debug_assert!(cancel_wait.is_none());
     if work_outstanding || quiet_drop {
         let exit_ack = !quiet_drop || work_outstanding;
         let (tx, rx) = oneshot::channel();
@@ -317,7 +312,6 @@ pub(crate) fn handle_ctrl_c(
             ack_clears_unconfirmed: drop_queue || quiet_drop,
         });
     }
-    None
 }
 
 pub(crate) fn apply_restore_rows(
@@ -1089,8 +1083,8 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<SessionHandle, HostError>>,
 {
-    if turn_running {
-        wait_cancel_ack(handle).await;
+    if turn_running && !wait_cancel_ack(handle).await {
+        return Err("session cancellation was not confirmed".into());
     }
     let new_handle = create_new().await.map_err(|err| err.to_string())?;
     let mut guard = UninstalledHandleGuard::capture(new_handle);
@@ -1130,9 +1124,57 @@ pub(crate) async fn handle_exit_with_warnings(
     handle: &SessionHandle,
     turn_running: bool,
 ) -> Vec<String> {
-    if turn_running {
-        wait_cancel_ack(handle).await;
-    }
+    bounded_exit(handle, turn_running, true).await
+}
+
+// Reserve part of the UI's two seconds for retirement even if the current
+// operation never acknowledges cancellation. Retirement owns its own worker.
+async fn bounded_exit(
+    handle: &SessionHandle,
+    turn_running: bool,
+    delete_empty: bool,
+) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let shutdown = async {
+        let acknowledged = !turn_running || wait_cancel_ack(handle).await;
+        if delete_empty && acknowledged {
+            // Give a timed-out Git process time to be reaped before runtime shutdown.
+            return retire_or_delete_empty(handle, deadline - Duration::from_millis(150)).await;
+        }
+        let mut warnings = retire_session_with_warnings(handle).await;
+        if !acknowledged {
+            warnings.push("session cancellation was not confirmed".into());
+        }
+        warnings
+    };
+    // A blocked actor cannot reach its own background task shutdown. Give it
+    // the first second, then signal the registry directly within the same deadline.
+    tokio::time::timeout_at(deadline, async {
+        tokio::pin!(shutdown);
+        if let Some(tasks) = handle.tasks() {
+            tokio::select! {
+                warnings = &mut shutdown => return warnings,
+                _ = async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tasks.shutdown_all_bounded(Duration::from_secs(1)).await
+                } => {}
+            }
+        }
+        shutdown.await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        format_tree_cleanup_warnings(&tools::TreeCleanupReport {
+            timed_out: true,
+            ..Default::default()
+        })
+    })
+}
+
+async fn retire_or_delete_empty(
+    handle: &SessionHandle,
+    deadline: tokio::time::Instant,
+) -> Vec<String> {
     if session_is_empty(handle).await {
         let deleted_path = handle.session_path();
         let deleted_cwd = handle.cwd();
@@ -1141,8 +1183,16 @@ pub(crate) async fn handle_exit_with_warnings(
                 let mut warnings = retire_session_with_warnings(handle).await;
                 // An empty session that is auto-deleted on exit is still a deletion:
                 // reclaim its managed worktree under the same safety rules.
-                warnings
-                    .extend(cleanup_worktree_after_session_delete(deleted_path, deleted_cwd).await);
+                match tokio::task::spawn_blocking(move || {
+                    crate::worktree::cleanup_on_exit(&deleted_path, &deleted_cwd, deadline)
+                })
+                .await
+                {
+                    Ok(outcome) => warnings.extend(
+                        crate::worktree::format_managed_worktree_cleanup_warning(&outcome),
+                    ),
+                    Err(error) => warnings.push(format!("worktree cleanup failed: {error}")),
+                }
                 return warnings;
             }
             Err(err) => {
@@ -1157,7 +1207,7 @@ pub(crate) async fn handle_exit_with_warnings(
             }
         }
     }
-    shutdown_exit_with_warnings(handle, false).await
+    retire_session_with_warnings(handle).await
 }
 
 /// Apply managed-worktree cleanup for a session that was just deleted and
@@ -1178,10 +1228,7 @@ pub(crate) async fn shutdown_exit_with_warnings(
     handle: &SessionHandle,
     turn_running: bool,
 ) -> Vec<String> {
-    if turn_running {
-        wait_cancel_ack(handle).await;
-    }
-    retire_session_with_warnings(handle).await
+    bounded_exit(handle, turn_running, false).await
 }
 
 async fn retire_session_with_warnings(handle: &SessionHandle) -> Vec<String> {
@@ -1228,14 +1275,15 @@ pub(crate) async fn session_is_empty(handle: &SessionHandle) -> bool {
         .is_some_and(|items| chat::conversation_is_unused(&items))
 }
 
-pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) {
+pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) -> bool {
+    const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(1);
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Cancel {
         drop_queue: true,
         quiet_drop: false,
         respond_to: tx,
     });
-    let _ = rx.await;
+    matches!(timeout(CANCEL_ACK_TIMEOUT, rx).await, Ok(Ok(_)))
 }
 
 pub(crate) fn request_cancel(handle: &SessionHandle, cancel_wait: &mut Option<CancelWait>) {
@@ -1339,7 +1387,10 @@ pub(crate) fn permission_grant_label(
             let display = tools::sanitize_display_text(&display);
             Some(format!("{tool} {display}"))
         }
-        tools::PermissionGrant::Command { command } => Some(tools::sanitize_display_text(command)),
+        tools::PermissionGrant::Command { command }
+        | tools::PermissionGrant::CommandInShell { command, .. } => {
+            Some(tools::sanitize_display_text(command))
+        }
         tools::PermissionGrant::McpTool { server, tool, .. } => Some(format!(
             "{} / {}",
             tools::sanitize_display_text(server),

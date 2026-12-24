@@ -3421,6 +3421,36 @@ struct CallAdmission {
     approved_target: Option<std::path::PathBuf>,
 }
 
+// Both preflight and the post-lock check must use the exact snapshot bound
+// to dispatch, including persisted exports and backend environment policy.
+fn shell_grant(
+    ctx: &TurnCtx,
+    command: &str,
+    evidence: &ShellApprovalEvidence,
+) -> Result<(Option<tools::PermissionGrant>, bool), Box<ExecutedCall>> {
+    let grant = tools::PermissionGrant::CommandInShell {
+        command: command.to_owned(),
+        cwd: evidence.state.cwd.clone(),
+        environment: evidence.environment.session_fingerprint(),
+    };
+    let scope = approval_scope(
+        &ctx.executor_session_id,
+        &ctx.cwd,
+        Some(&ctx.executor_session_id),
+        "bash",
+        grant.clone(),
+    );
+    let remembered = ctx.permission.remembered_decision(&scope);
+    if remembered == Some(PermissionDecision::Deny) {
+        return Err(Box::new(ExecutedCall::terminal(
+            "bash",
+            InvocationOutcome::Denied,
+            "permission denied: remembered rejection",
+        )));
+    }
+    Ok((Some(grant), remembered == Some(PermissionDecision::Allow)))
+}
+
 impl CallAdmission {
     fn automatic(&self, ctx: &TurnCtx, name: &str, trust: crate::host::WorkspaceTrust) -> bool {
         // Ahead-of-order execution requires a synchronous permission proof.
@@ -5058,6 +5088,14 @@ async fn preflight_one_with_trust(
             Err(outcome) => return *outcome,
         };
         trust = approval.trust;
+        (admission.grant, admission.remembered_allow) = match shell_grant(
+            ctx,
+            args["command"].as_str().expect("validated bash command"),
+            &approval.evidence,
+        ) {
+            Ok(value) => value,
+            Err(denied) => return Preflight::Ready(*denied),
+        };
         admission.evaluated = approval.evidence.evaluation.clone();
         if matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_)))
             || !admission.evaluated.ask_matches.is_empty()
@@ -6054,6 +6092,16 @@ async fn execute_prepared_attempt(
                 });
                 continue;
             }
+            (admission.grant, admission.remembered_allow) = match shell_grant(
+                ctx,
+                admission.args["command"]
+                    .as_str()
+                    .expect("validated bash command"),
+                &evidence,
+            ) {
+                Ok(value) => value,
+                Err(denied) => return ExecutionAttempt::finished(*denied),
+            };
             admission.evaluated = evidence.evaluation.clone();
             if batch_rejection.is_paused_for(call_seq) {
                 drop(guard);
@@ -9297,6 +9345,49 @@ pub(super) mod tests {
                 .iter()
                 .any(|stored| stored == grant)
         }
+    }
+
+    #[tokio::test]
+    async fn bash_allow_session_reprompts_after_cd_or_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let prod = cwd.join("prod");
+        std::fs::create_dir(&prod).unwrap();
+        let permission = Arc::new(ScriptedPermission::new(
+            [PermissionDecision::AllowSession; 3],
+        ));
+        let (ctx, _chat) = turn_ctx(cwd, permission.clone(), empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let reads = super::committed_reads(&ctx);
+        let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
+        let cancel = CancellationToken::new();
+        let call = tool_call("deploy", "bash", r#"{"command":"./deploy.sh"}"#);
+        let state = ctx.bridge.shell_state();
+        for (step, expected) in [1, 1, 2, 3, 3].into_iter().enumerate() {
+            if step == 2 {
+                state.lock().unwrap().cwd.clone_from(&prod);
+            }
+            if step == 3 {
+                state.lock().unwrap().exports = "export DATABASE_URL='secret-prod'\n".into();
+            }
+            let result = super::preflight_one(
+                super::CallApprovalState::new(),
+                &call,
+                "deploy",
+                &ctx,
+                &cancel,
+                &tools,
+                &reads,
+                &reviewed,
+                false,
+                super::AheadMutation::None,
+                None,
+            )
+            .await;
+            assert!(matches!(result, super::Preflight::Run(_)), "step {step}");
+            assert_eq!(permission.seen.lock().unwrap().len(), expected);
+        }
+        assert!(!format!("{:?}", permission.grants.lock().unwrap()).contains("secret-prod"));
     }
 
     #[tokio::test]
