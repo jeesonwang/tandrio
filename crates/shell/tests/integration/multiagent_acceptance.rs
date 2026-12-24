@@ -11402,3 +11402,91 @@ async fn cancel_parallel_spawn_preserves_accepted_child_receipt() {
     )));
     f.root_handle.retire().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_parent_receipt_sampling() {
+    let f = HostFixture::new(
+        vec![
+            completed("initial"),
+            compact_summary("summary"),
+            completed("received"),
+        ],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    assert!(matches!(
+        prompt_outcome(&f.root_handle, "initial", "initial").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let draft:protocol::AgentMessageDraft=serde_json::from_value(json!({
+        "message_id":"turn-result:worker:review","sender_session_id":"worker","sender_path":"/root/worker",
+        "recipient_session_id":f.root_handle.session_id(),"recipient_path":"/root","kind":"turn_result","turn_id":"review","status":"completed",
+        "body":json!({"result":"验证".repeat(3500)}).to_string(),
+        "background_tasks":{"owner_agent_path":"/root/worker","reason":"missing_report","unresolved":[{"task_id":"b-42","status":"running"}]}
+    })).unwrap();
+    let seq = f
+        .root_chat
+        .append_agent_message(draft.clone())
+        .await
+        .unwrap()
+        .notice_seq;
+    let original = draft.into_item(seq);
+    let (tx, rx) = oneshot::channel();
+    f.root_handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(10), rx).await.unwrap().unwrap(),
+        Ok(true)
+    );
+    // Force a summary-only working tail even when the first compact retained the last row.
+    let snapshot = f.root_chat.snapshot_for_compact().await.unwrap();
+    let mut candidate = f.root_chat.items().await.unwrap().to_vec();
+    candidate.retain(|i| !matches!(i, ConversationItem::AgentMessage(_)));
+    let compacted = f
+        .root_chat
+        .commit_compact(
+            snapshot,
+            candidate,
+            chat::CompactCommitBudget {
+                context_window: u64::MAX,
+                estimate: Arc::new(|_| 1),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!compacted
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::AgentMessage(_))));
+    assert_eq!(
+        f.root_chat.pending_results().await.unwrap(),
+        [original.clone()]
+    );
+    assert!(matches!(
+        prompt_outcome(&f.root_handle, "next", "next").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = f.root_probe.captured_requests();
+    assert_eq!(
+        requests
+            .last()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|i| matches!(i,ConversationItem::AgentMessage(m) if m==&original))
+            .count(),
+        1
+    );
+    assert!(f.root_chat.pending_results().await.unwrap().is_empty());
+    let meta = read_meta(&meta_path_for(&f.root_path)).unwrap().unwrap();
+    assert_eq!(
+        meta.result_receipts[&original.message_id],
+        original.result_receipt().unwrap()
+    );
+    assert!(meta.observations.unwrap_or_default().submissions.is_empty());
+    f.root_handle.shutdown().await.unwrap();
+}

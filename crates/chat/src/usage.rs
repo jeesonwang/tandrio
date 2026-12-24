@@ -435,6 +435,10 @@ pub struct ObservationBook {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_results: BTreeMap<String, protocol::AgentMessageItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub result_receipts: BTreeMap<String, protocol::ResultReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observations: Option<ObservationBook>,
     pub schema_version: u32,
@@ -457,6 +461,8 @@ pub struct SessionMeta {
 impl SessionMeta {
     pub fn new(next_prompt_index: u64, jsonl_item_count: u64, usage: TokenLedger) -> Self {
         Self {
+            result_receipts: BTreeMap::new(),
+            pending_results: BTreeMap::new(),
             observations: None,
             schema_version: persist::META_SCHEMA_VERSION,
             next_prompt_index,
@@ -475,6 +481,8 @@ impl SessionMeta {
     }
 
     pub(crate) fn with_book(mut self, epoch: u64, book: &NoticeBook) -> Self {
+        self.result_receipts = book.result_receipts.clone();
+        self.pending_results = book.pending_results.clone();
         self.observations = book.observations.clone();
         self.with_notice_state(epoch, book.high_water, book.receipts.clone())
     }
@@ -587,8 +595,17 @@ pub(crate) fn agent_message_dedup_key(
     agent_message_key(message_id)
 }
 
+/// The writer distinguishes an exact receipt from a legacy key requiring row repair.
+pub struct ResultInspection {
+    pub has_key: bool,
+    pub confirmed: bool,
+    pub budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoticeBook {
+    pub pending_results: BTreeMap<String, protocol::AgentMessageItem>,
+    pub result_receipts: BTreeMap<String, protocol::ResultReceipt>,
     pub observations: Option<ObservationBook>,
     pub high_water: u64,
     pub receipts: BTreeMap<String, u64>,
@@ -599,6 +616,8 @@ pub struct NoticeBook {
 /// for the same key invalidates the authoritative usage baseline.
 pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> (NoticeBook, bool) {
     let mut book = NoticeBook {
+        result_receipts: meta.result_receipts.clone(),
+        pending_results: meta.pending_results.clone(),
         observations: meta.observations.clone(),
         high_water: meta.notice_seq_high_water,
         receipts: meta.notice_receipts.clone(),
@@ -657,7 +676,7 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<Option<SessionMeta>>
     Ok(Some(meta))
 }
 
-fn encoded_meta(meta: &SessionMeta) -> std::io::Result<Vec<u8>> {
+pub(crate) fn encoded_meta(meta: &SessionMeta) -> std::io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
     if bytes.len() > MAX_META_FILE_BYTES {
         return Err(std::io::Error::other("session meta exceeds size limit"));

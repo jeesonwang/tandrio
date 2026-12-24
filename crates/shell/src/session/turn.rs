@@ -1563,13 +1563,41 @@ async fn process_conversation_turn_inner(
             Ok(omitted) => omitted,
             Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
         };
-        if !evidence.is_empty() {
-            let valid = turn_usage_matches(
-                &ctx.context_state,
-                &sample_projection,
-                attachment_anchor.as_ref(),
-                attachment_row.is_some(),
-            );
+        let protected = match ctx.chat.pending_results().await {
+            Ok(rows) => rows,
+            Err(error) => return persistence_outcome(&ctx.events, error),
+        };
+        let mut restored_reports = false;
+        if !protected.is_empty() {
+            let mut rows = req.items.clone();
+            for report in &protected {
+                if report.recipient_session_id != ctx.executor_session_id {
+                    return persistence_outcome(&ctx.events, ChatError::PreconditionRejected);
+                }
+                let existing = rows.iter_mut().find(|item| match item {
+                    ConversationItem::AgentMessage(m) => m.message_id == report.message_id,
+                    _ => false,
+                });
+                if let Some(existing) = existing {
+                    *existing = ConversationItem::AgentMessage(report.clone());
+                } else {
+                    rows.push(ConversationItem::AgentMessage(report.clone()));
+                }
+            }
+            restored_reports = rows != req.items;
+            if restored_reports && req.replace_projected_items(rows).is_err() {
+                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            }
+        }
+        let has_evidence = !evidence.is_empty() || !protected.is_empty();
+        if has_evidence {
+            let valid = !restored_reports
+                && turn_usage_matches(
+                    &ctx.context_state,
+                    &sample_projection,
+                    attachment_anchor.as_ref(),
+                    attachment_row.is_some(),
+                );
             let layout =
                 match super::tasks::layout_task_evidence(&mut req, &evidence, |candidate| {
                     binding.window().is_none_or(|w| {
@@ -1636,12 +1664,13 @@ async fn process_conversation_turn_inner(
             super::context::breakdown::check_totals(&breakdown, estimate);
         }
         let context_build_ms = context_start.elapsed().as_millis() as u64;
-        let valid = turn_usage_matches(
-            &ctx.context_state,
-            &sample_projection,
-            attachment_anchor.as_ref(),
-            attachment_row.is_some(),
-        );
+        let valid = !restored_reports
+            && turn_usage_matches(
+                &ctx.context_state,
+                &sample_projection,
+                attachment_anchor.as_ref(),
+                attachment_row.is_some(),
+            );
         let estimated_input_tokens = super::context::occupancy(
             &chat_request.ledger,
             valid,
@@ -1741,7 +1770,7 @@ async fn process_conversation_turn_inner(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
-        if !evidence.is_empty() && binding.window().is_some_and(|w| estimated_input_tokens > w) {
+        if has_evidence && binding.window().is_some_and(|w| estimated_input_tokens > w) {
             return TurnOutcome::Error {
                 message: "Background task results exceed the context window".into(),
             };
@@ -1785,14 +1814,6 @@ async fn process_conversation_turn_inner(
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         );
-        let agent_message_ids: Vec<String> = req
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                ConversationItem::AgentMessage(msg) => Some(msg.message_id.clone()),
-                _ => None,
-            })
-            .collect();
         let req = req.freeze();
         let mut trace = super::prompt_cache::trace_context(&ctx, &cache_trace, "main");
         trace
@@ -1827,6 +1848,33 @@ async fn process_conversation_turn_inner(
             .unwrap_or_else(|| target.prompt_id.clone());
         let outgoing = outgoing.with_trace_context(trace);
         let visible = super::tasks::visible_task_proofs(&evidence, &outgoing.items);
+        let mut receipts = Vec::new();
+        for report in &protected {
+            let mut matching = outgoing.items.iter().filter_map(|item| match item {
+                ConversationItem::AgentMessage(m) if m.message_id == report.message_id => Some(m),
+                _ => None,
+            });
+            if matching.next() != Some(report) || matching.next().is_some() {
+                return persistence_outcome(&ctx.events, ChatError::PreconditionRejected);
+            }
+            let Some(receipt) = report.result_receipt() else {
+                return persistence_outcome(&ctx.events, ChatError::PreconditionRejected);
+            };
+            receipts.push(receipt);
+        }
+        let agent_message_ids: Vec<_> = outgoing
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(m)
+                    if m.background_tasks.is_none()
+                        || receipts.iter().any(|r| r.message_id == m.message_id) =>
+                {
+                    Some(m.message_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
         ctx.events
             .turn_stop_log()
             .request(target.generation, request_uuid);
@@ -1864,20 +1912,23 @@ async fn process_conversation_turn_inner(
             attachment_row.map(|row| (row, attached.reads.as_slice())),
         );
         drop(req);
-        if let Some(drainer) = &ctx.inbox_drainer {
-            drainer.on_sampling_submitted(&agent_message_ids);
+        let require_ack = observation.is_some() || !receipts.is_empty();
+        if !require_ack {
+            if let Some(drainer) = &ctx.inbox_drainer {
+                drainer.on_sampling_submitted(&agent_message_ids);
+            }
         }
         let reads = BatchFileReads::new(&ctx, reads);
         let surface_batch_guard = super::ActiveSurfaceBatchGuard::enter(&ctx.request_surfaces);
         let batch_id = surface_batch_guard.batch_id();
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
-        let stream_dispatch = (observation.is_none() && !ctx.events.is_reliable()).then_some((
+        let stream_dispatch = (!require_ack && !ctx.events.is_reliable()).then_some((
             &ctx,
             &exec,
             &reads,
             &mut stream_dispatcher,
         ));
-        let sample_cancel = if observation.is_some() {
+        let sample_cancel = if require_ack {
             cancel.child_token()
         } else {
             cancel.clone()
@@ -1889,7 +1940,7 @@ async fn process_conversation_turn_inner(
             &sample_cancel,
             &request_id,
             Some(MainSampleStreams {
-                drain_cancel: observation.is_some(),
+                drain_cancel: require_ack,
                 stream_dispatch,
                 root_text: ctx
                     .inbox_drainer
@@ -1897,32 +1948,52 @@ async fn process_conversation_turn_inner(
                     .and_then(|d| d.start_root_sample(&target.prompt_id)),
             }),
         );
-        let sample = if let Some((batch, receipt)) = observation {
+        let sample = if require_ack {
+            let pending_batch = observation.as_ref().map(|(batch, _)| batch.clone());
             let confirm = async {
-                let anchor = observation_receipt(&ctx.chat, &batch, receipt, &cancel).await?;
-                let confirmed = ctx.tasks_coordinator.lock().unwrap().settle_observation(
-                    &batch,
-                    anchor,
-                    &ctx.bridge.tasks,
-                );
-                if confirmed.len() != batch.deliveries.len() {
-                    return Err(ChatError::PreconditionRejected);
+                if let Some((batch, receipt)) = observation {
+                    let anchor = observation_receipt(&ctx.chat, &batch, receipt, &cancel).await?;
+                    let confirmed = ctx.tasks_coordinator.lock().unwrap().settle_observation(
+                        &batch,
+                        anchor,
+                        &ctx.bridge.tasks,
+                    );
+                    if confirmed.len() != batch.deliveries.len() {
+                        return Err(ChatError::PreconditionRejected);
+                    }
+                    if let Some(store) = ctx.bridge.tasks.log_store() {
+                        tokio::spawn(async move {
+                            if let Err(error) = store.sync_meta().await {
+                                tracing::warn!(%error,"failed to mirror task observation");
+                            }
+                        });
+                    }
                 }
-                if let Some(store) = ctx.bridge.tasks.log_store() {
-                    tokio::spawn(async move {
-                        if let Err(error) = store.sync_meta().await {
-                            tracing::warn!(%error,"failed to mirror task observation");
-                        }
-                    });
+                if !receipts.is_empty() {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        ctx.chat.observe_results(receipts),
+                    )
+                    .await
+                    .map_err(|_| {
+                        ChatError::PersistenceFailed(
+                            "parent result acknowledgement timed out".into(),
+                        )
+                    })??;
+                }
+                if let Some(drainer) = &ctx.inbox_drainer {
+                    drainer.on_sampling_submitted(&agent_message_ids);
                 }
                 Ok(())
             };
             let (sample, ack) = drain_with_observation(drain, confirm, &sample_cancel).await;
             if let Err(error) = ack {
-                ctx.tasks_coordinator
-                    .lock()
-                    .unwrap()
-                    .abandon_observation(&batch);
+                if let Some(batch) = pending_batch {
+                    ctx.tasks_coordinator
+                        .lock()
+                        .unwrap()
+                        .abandon_observation(&batch);
+                }
                 ctx.sampler.cancel(&request_id);
                 if cancel.is_cancelled() {
                     return TurnOutcome::Cancelled;

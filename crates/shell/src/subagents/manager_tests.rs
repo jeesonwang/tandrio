@@ -20680,6 +20680,7 @@ async fn interrupt_agent_rolled_back_handoff_notifies_once_and_releases_slot() {
         None,
         false,
         None,
+        None,
     )
     .await;
     assert!(
@@ -21174,4 +21175,378 @@ async fn check_stop_before_dispatch(host: bool) {
     assert!(items.contains("new direction") && !items.contains("discard claimed"));
     drop(pin);
     h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_parent_budget() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let budget = protocol::ContentBudget::new(256, 128 * 1024);
+    let busy = budget.try_reserve(0, 96 * 1024).unwrap();
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        dir.path().join("limited-inbox.jsonl"),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
+    let root_gen = {
+        let mut handles = h.manager.shared.live_handles.lock().unwrap();
+        let live = handles.get_mut(&h.root_id).unwrap();
+        live.session_ref.set_chat_for_test(Some(chat.clone()));
+        live.runtime_gen
+    };
+    let output = serde_json::json!({"explanation":"Verified behavior. ".repeat(2_500)}).to_string();
+    assert!(output.len() > 32 * 1024 && output.len() < 64 * 1024);
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        let root = state.nodes_by_session.get_mut(&h.root_id).unwrap();
+        for (id, kind, body) in [
+            (
+                "turn-result:child-1:review-turn",
+                AgentMessageKind::TurnResult,
+                output,
+            ),
+            (
+                "next-note",
+                AgentMessageKind::Message,
+                "The tests are ready.".into(),
+            ),
+        ] {
+            let is_result = kind == AgentMessageKind::TurnResult;
+            root.inbox.enqueue(
+                protocol::AgentMessageDraft {
+                    message_id: id.into(),
+                    sender_session_id: "child-1".into(),
+                    sender_path: "/root/reviewer".into(),
+                    recipient_session_id: h.root_id.clone(),
+                    recipient_path: "/root".into(),
+                    kind,
+                    turn_id: is_result.then(|| "review-turn".to_owned()),
+                    status: is_result.then_some(protocol::AgentTurnStatus::Completed),
+                    body,
+                    background_tasks: is_result.then(|| {
+                        serde_json::from_value(serde_json::json!({
+                            "owner_agent_path":"/root/reviewer","reason":"missing_report"
+                        }))
+                        .unwrap()
+                    }),
+                    truncated: false,
+                },
+                DeliveryTiming::Note,
+            );
+        }
+    }
+    let drainer =
+        super::NodeInboxDrainer::for_session(&h.manager.shared, h.root_id.clone(), root_gen);
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 2);
+    // History fits, but the independent model request and history snapshot do not.
+    let used = budget.snapshot();
+    let rest = budget.try_reserve(0, used.max_bytes - used.bytes).unwrap();
+    let scope =
+        protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "model");
+    assert!(matches!(
+        chat.build_request(vec![], scope.clone()).await,
+        Err(chat::ChatError::ContentBudgetExceeded)
+    ));
+    assert_eq!(chat.pending_results().await.unwrap().len(), 1);
+    drop(rest);
+    drop(busy);
+    let request = chat.build_request(vec![], scope).await.unwrap();
+    assert!(request.request.items.iter().any(
+        |item| matches!(item,ConversationItem::AgentMessage(msg) if msg.background_tasks.is_some())
+    ));
+    drop(request);
+    let history = chat.items().await.unwrap();
+    assert!(history.iter().any(|item| matches!(
+        item, ConversationItem::AgentMessage(msg) if msg.message_id == "turn-result:child-1:review-turn"
+            && msg.status == Some(protocol::AgentTurnStatus::Completed) && msg.truncated
+            && msg.background_tasks.is_some() && !msg.body.is_empty()
+    )));
+    assert!(history.iter().any(|item| matches!(
+        item, ConversationItem::AgentMessage(msg) if msg.message_id == "next-note"
+    )));
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_parent_budget_blocked_json_and_release() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let budget = protocol::ContentBudget::new(256, 128 * 1024);
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        dir.path().join("limited.jsonl"),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
+    let generation = {
+        let mut handles = h.manager.shared.live_handles.lock().unwrap();
+        let live = handles.get_mut(&h.root_id).unwrap();
+        live.session_ref.set_chat_for_test(Some(chat.clone()));
+        live.runtime_gen
+    };
+    let reserve = budget.try_reserve(0, 106 * 1024).unwrap();
+    let draft:protocol::AgentMessageDraft=serde_json::from_value(serde_json::json!({
+        "message_id":"turn-result:c:t","sender_session_id":"c","sender_path":"/root/child",
+        "recipient_session_id":h.root_id,"recipient_path":"/root","kind":"turn_result","turn_id":"t","status":"completed",
+        "body":serde_json::json!({"text":"中\"".repeat(4000)}).to_string(),
+        "background_tasks":{"owner_agent_path":"/root/child","reason":"missing_report"}
+    })).unwrap();
+    let original = {
+        let mut tree = h.manager.shared.tree.lock().unwrap();
+        let inbox = &mut tree.nodes_by_session.get_mut(&h.root_id).unwrap().inbox;
+        let seq = inbox.reserve_seq();
+        let mail = super::PendingResultMail::new(uuid::Uuid::now_v7(), seq, draft.clone(), true);
+        inbox.accept_mail(mail.clone(), false);
+        let mut note = draft.clone();
+        note.kind = AgentMessageKind::Message;
+        note.message_id = "note".into();
+        note.status = None;
+        note.turn_id = None;
+        note.background_tasks = None;
+        note.body = "later".into();
+        inbox.enqueue(note, DeliveryTiming::Note);
+        mail
+    };
+    let drainer =
+        super::NodeInboxDrainer::for_session(&h.manager.shared, h.root_id.clone(), generation);
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 1);
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 0);
+    let held = h.manager.shared.store.pending_mail().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].identity, original.identity);
+    assert_eq!(held[0].original, draft);
+    assert!(held[0].diagnosed);
+    assert_eq!(held[0].phase, super::MailPhase::BudgetBlocked);
+    let events = h.manager.shared.tree.lock().unwrap().nodes_by_session[&h.root_id]
+        .activity_log
+        .peek_unobserved();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.message_id.as_deref() == Some("delivery-error:c:t"))
+            .count(),
+        1
+    );
+    assert!(chat.pending_results().await.unwrap().is_empty());
+    drop(reserve);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !h.manager.shared.store.pending_mail().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (a, b) = tokio::join!(
+        drainer.drain_ready(false, false, ""),
+        drainer.drain_ready(false, false, "")
+    );
+    assert_eq!((a.unwrap(), b.unwrap()), (0, 0));
+    let pending = chat.pending_results().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0], draft.into_item(pending[0].notice_seq));
+    assert_eq!(
+        chat.items()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::AgentMessage(_)))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_mail_identity_terminal_race_and_reboot() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
+    let generation = h.manager.runtime_gen_for_test(&sid).unwrap();
+    let root = &h.root_id;
+    let manager = &h.manager;
+    manager
+        .drainer_for_session(root)
+        .drain_ready(false, false, "")
+        .await
+        .unwrap();
+    manager.record_root_status(AgentStatus::Running);
+    let turn = "review";
+    let status = protocol::AgentTurnStatus::Completed;
+    {
+        let mut tree = manager.shared.tree.lock().unwrap();
+        tree.record_turn_started(&sid, generation, turn, Some(root.clone()), None, None)
+            .unwrap();
+    }
+    let report: protocol::BackgroundTaskReport = serde_json::from_value(
+        serde_json::json!({"owner_agent_path":"/root/worker","reason":"missing_report"}),
+    )
+    .unwrap();
+    let output = super::resolve_terminal_output(status, "original".into(), false, None);
+    let store = &manager.shared.store;
+    let marks = store.directory().join("inbox-sequences.json");
+    let old_marks = marks.with_extension("saved");
+    std::fs::rename(&marks, &old_marks).unwrap();
+    std::fs::create_dir(&marks).unwrap();
+    let (first, saved) = super::journal_terminal(
+        &manager.shared,
+        &sid,
+        generation,
+        turn,
+        &output,
+        false,
+        Some(report.clone()),
+    )
+    .unwrap();
+    assert!(!saved);
+    std::fs::remove_dir(&marks).unwrap();
+    std::fs::rename(&old_marks, &marks).unwrap();
+    let second = super::journal_terminal(
+        &manager.shared,
+        &sid,
+        generation,
+        turn,
+        &output,
+        false,
+        None,
+    )
+    .unwrap()
+    .0;
+    assert_eq!(first, second);
+    let (_, ()) = tokio::join!(
+        manager.route_turn_terminal_with_report(
+            &sid,
+            generation,
+            turn,
+            status,
+            Some("later".into()),
+            false,
+            None,
+            Some(report)
+        ),
+        manager.route_turn_terminal(
+            &sid,
+            generation,
+            turn,
+            status,
+            Some("another".into()),
+            false,
+            None
+        )
+    );
+    {
+        let tree = manager.shared.tree.lock().unwrap();
+        let node = &tree.nodes_by_session[root];
+        assert_eq!(node.inbox.reports.len(), 1);
+        assert_eq!(node.inbox.reports[&first.identity.inbox_seq], first);
+        assert_eq!(
+            node.activity_log
+                .peek_unobserved()
+                .iter()
+                .filter(|e| e.turn_id.as_deref() == Some(turn))
+                .count(),
+            1
+        );
+    }
+    store.save_mail(&first).unwrap();
+    let reboot = h.reboot_manager().await;
+    let drainer = reboot.drainer_for_session(root);
+    drainer.retry_reports().await;
+    let items = h.root_handle.items().await.unwrap();
+    assert_eq!(items.iter().filter(|i|matches!(i,ConversationItem::AgentMessage(m) if m.message_id==first.identity.message_id && m.body=="original" && m.background_tasks==first.original.background_tasks)).count(),1);
+    assert!(store.pending_mail().unwrap().is_empty());
+    let mut replay = first.clone();
+    replay.phase = super::MailPhase::AwaitingHistory;
+    replay.selected = Some(first.original.clone());
+    store.save_mail(&replay).unwrap();
+    let recovered = h.reboot_manager().await;
+    recovered.drainer_for_session(root).retry_reports().await;
+    assert!(store.pending_mail().unwrap().is_empty());
+    {
+        let mut tree = recovered.shared.tree.lock().unwrap();
+        let node = tree.nodes_by_session.get_mut(root).unwrap();
+        assert!(node.inbox.reserve_seq() > first.identity.inbox_seq);
+        assert!(node
+            .activity_log
+            .peek_unobserved()
+            .iter()
+            .all(|e| e.turn_id.as_deref() != Some(turn)));
+    }
+    assert_eq!(h.root_handle.items().await.unwrap().iter().filter(|i|matches!(i,ConversationItem::AgentMessage(m) if m.message_id==first.identity.message_id)).count(),1);
+    manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_parent_budget_minimum_and_failed_delete() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let budget = protocol::ContentBudget::new(256, 128 * 1024);
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        dir.path().join("report.jsonl"),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
+    let shared = &h.manager.shared;
+    shared
+        .live_handles
+        .lock()
+        .unwrap()
+        .get_mut(&h.root_id)
+        .unwrap()
+        .session_ref
+        .set_chat_for_test(Some(chat.clone()));
+    let usage = budget.snapshot();
+    let reserved = budget
+        .try_reserve(0, usage.max_bytes - usage.bytes)
+        .unwrap();
+    let draft:protocol::AgentMessageDraft=serde_json::from_value(serde_json::json!({
+        "message_id":"turn-result:c:min","sender_session_id":"c","sender_path":format!("/root/{}","中<&".repeat(100)),
+        "recipient_session_id":h.root_id,"recipient_path":"/root","kind":"turn_result","turn_id":"min","status":"errored",
+        "body":"","background_tasks":{"owner_agent_path":format!("/root/{}","中<&".repeat(100)),"reason":"missing_report","unresolved":[{"task_id":"b-42","status":"running"}]}
+    })).unwrap();
+    {
+        let mut tree = shared.tree.lock().unwrap();
+        tree.nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .inbox
+            .enqueue(draft.clone(), DeliveryTiming::Note);
+    }
+    let drainer = h.manager.drainer_for_session(&h.root_id);
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 0);
+    let mail = shared.store.pending_mail().unwrap().pop().unwrap();
+    assert_eq!(mail.original, draft);
+    assert_eq!(mail.phase, super::MailPhase::BudgetBlocked);
+    assert_eq!(h.manager.pending_inbox_len(&h.root_id), 0);
+    drop(reserved);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !shared.store.pending_mail().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rows = chat.pending_results().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0], draft.into_item(rows[0].notice_seq));
+    // The unlink is visible before directory sync and cleanup bookkeeping.
+    // Cross the recipient drain lock before injecting a separate deletion failure.
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 0);
+    let id = mail.identity.uuid;
+    let path = shared.store.directory().join(format!("pending-{id}.mail"));
+    std::fs::create_dir(&path).unwrap();
+    super::retire_mail(shared, &h.root_id, id);
+    assert!(shared.tree.lock().unwrap().nodes_by_session[&h.root_id]
+        .inbox
+        .cleanup
+        .contains(&id));
+    std::fs::remove_dir(&path).unwrap();
+    shared.store.save_mail(&mail).unwrap();
+    drainer.retry_reports().await;
+    assert!(shared.store.pending_mail().unwrap().is_empty());
+    assert_eq!(chat.pending_results().await.unwrap(), rows);
 }

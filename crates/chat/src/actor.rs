@@ -720,7 +720,11 @@ pub(crate) async fn run(
         .map(crate::model_context::ModelContextBoundary::load)
         .unwrap_or_default();
 
+    let mut result_claims = ResultClaims::default();
     while let Some(cmd) = cmd_rx.recv().await {
+        result_claims.retain(|id, _| notices.pending_results.contains_key(id));
+        let funded = fund_results(&items, &notices, &mut result_claims);
+
         // A prepared delete is terminal for admission. Retain the actual writer
         // lease until the lifecycle owner confirms shutdown, including retries.
         if deleting
@@ -1864,6 +1868,80 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::InspectResult { draft, reply } => {
+                let _ = reply.send((|| {
+                    rewind_blocked(&rewind_pause)?;
+                    snapshot(&failed, || ())?;
+                    let key = agent_message_dedup_key(
+                        draft.kind,
+                        &draft.message_id,
+                        &draft.sender_session_id,
+                        draft.turn_id.as_deref(),
+                    );
+                    let seq = notices.receipts.get(&key);
+                    let saved = notices.result_receipts.get(&draft.message_id);
+                    if let Some(receipt) = saved {
+                        if seq != Some(&receipt.notice_seq)
+                            || draft
+                                .into_item(receipt.notice_seq)
+                                .result_receipt()
+                                .as_ref()
+                                != Some(receipt)
+                        {
+                            return Err(ChatError::PreconditionRejected);
+                        }
+                    }
+                    Ok(crate::usage::ResultInspection {
+                        has_key: seq.is_some(),
+                        confirmed: saved.is_some(),
+                        budget: items.budget().cloned(),
+                    })
+                })());
+            }
+            ChatCommand::PendingResults { reply } => {
+                let _ = reply.send((|| {
+                    funded?;
+                    rewind_blocked(&rewind_pause)?;
+                    snapshot(&failed, || ())?;
+                    let mut rows = Vec::new();
+                    for (id, row) in &notices.pending_results {
+                        if row.message_id != *id
+                            || row.result_receipt().as_ref() != notices.result_receipts.get(id)
+                        {
+                            return Err(ChatError::PreconditionRejected);
+                        }
+                        rows.push(row.clone());
+                    }
+                    rows.sort_by_key(|row| row.notice_seq);
+                    Ok(rows)
+                })());
+            }
+            ChatCommand::ObserveResults { receipts, reply } => {
+                let _ = reply.send((|| {
+                    rewind_blocked(&rewind_pause)?;
+                    snapshot(&failed, || ())?;
+                    let mut next = notices.clone();
+                    for receipt in receipts {
+                        let id = &receipt.message_id;
+                        if next.result_receipts.get(id) != Some(&receipt) {
+                            return Err(ChatError::PreconditionRejected);
+                        }
+                        next.pending_results.remove(id);
+                    }
+                    persist_meta(
+                        &persistence,
+                        &items,
+                        &ledger,
+                        next_prompt_index,
+                        &mut meta_state,
+                        history_epoch,
+                        &next,
+                    )?;
+                    notices = next;
+                    result_claims.retain(|id, _| notices.pending_results.contains_key(id));
+                    Ok(())
+                })());
+            }
             ChatCommand::AppendAgentMessage { message, reply } => {
                 let _ = reply.send(
                     append_agent_message(
@@ -1876,6 +1954,7 @@ pub(crate) async fn run(
                         &mut notices,
                         next_prompt_index,
                         history_epoch,
+                        &mut result_claims,
                         message,
                     )
                     .await,
@@ -1901,6 +1980,18 @@ pub(crate) async fn run(
                 budget,
                 reply,
             } => {
+                // A crash after the row append but before the receipt leaves the
+                // live row as the only authoritative copy until mail reconciliation.
+                if items.iter().any(|item| match item {
+                    ConversationItem::AgentMessage(row) => {
+                        row.background_tasks.is_some()
+                            && !notices.result_receipts.contains_key(&row.message_id)
+                    }
+                    _ => false,
+                }) {
+                    let _ = reply.send(Err(ChatError::PreconditionRejected));
+                    continue;
+                }
                 let excluded_indexes = boundary.applicable_indexes(&items, history_epoch);
                 let mut result = commit_compact(
                     &mut persistence,
@@ -3459,6 +3550,14 @@ fn rewind_notices(
         .branch_id
         .checked_add(1)
         .ok_or(ChatError::PreconditionRejected)?;
+    next.pending_results.retain(|id, row| {
+        kept.iter().any(|item| match item {
+            ConversationItem::AgentMessage(m) => {
+                m.message_id == *id && m.notice_seq == row.notice_seq
+            }
+            _ => false,
+        })
+    });
     next.receipts.retain(|key, seq| {
         !(key.starts_with("bg_task\0") || key.starts_with("bg_members\0"))
             || notices.iter().any(|(_, s, _)| s == seq)
@@ -4416,6 +4515,54 @@ async fn append_background_task_notice(
     })
 }
 
+type ResultClaims = std::collections::HashMap<String, protocol::ContentReservation>;
+
+fn reserve_result(
+    items: &HistoryItems,
+    row: &AgentMessageItem,
+    receipt: &protocol::ResultReceipt,
+) -> ChatResult<Option<protocol::ContentReservation>> {
+    let Some(budget) = items.budget() else {
+        return Ok(None);
+    };
+    let encoded = serde_json::to_vec(&(receipt, row))
+        .map_err(|_| ChatError::PreconditionRejected)?
+        .len();
+    let bytes = encoded
+        .max(protocol::agent_message_fragment(row).len())
+        .max(
+            protocol::item_heap_bytes(&ConversationItem::AgentMessage(row.clone()), true)
+                + std::mem::size_of::<AgentMessageItem>()
+                + std::mem::size_of::<protocol::ResultReceipt>(),
+        );
+    budget
+        .try_reserve(1, bytes)
+        .map(Some)
+        .map_err(|_| ChatError::ContentBudgetExceeded)
+}
+
+fn fund_results(
+    items: &HistoryItems,
+    notices: &NoticeBook,
+    claims: &mut ResultClaims,
+) -> ChatResult<()> {
+    if items.budget().is_none() {
+        return Ok(());
+    }
+    for (id, row) in &notices.pending_results {
+        if !claims.contains_key(id) {
+            let receipt = notices
+                .result_receipts
+                .get(id)
+                .ok_or(ChatError::PreconditionRejected)?;
+            if let Some(claim) = reserve_result(items, row, receipt)? {
+                claims.insert(id.clone(), claim);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn append_agent_message(
     persistence: &mut ChatPersistence,
@@ -4427,6 +4574,7 @@ async fn append_agent_message(
     notices: &mut NoticeBook,
     next_prompt_index: u64,
     history_epoch: u64,
+    claims: &mut ResultClaims,
     payload: protocol::AgentMessagePayload,
 ) -> ChatResult<AgentMessageReceipt> {
     let protocol::AgentMessagePayload {
@@ -4444,41 +4592,84 @@ async fn append_agent_message(
         &draft.sender_session_id,
         draft.turn_id.as_deref(),
     );
-    if let Some(notice_seq) = notices.receipts.get(&key).copied() {
+    let prior = notices.receipts.get(&key).copied();
+    let notice_seq = prior.unwrap_or_else(|| notices.high_water.saturating_add(1));
+    let row = draft.into_item(notice_seq);
+    let mut protected = None;
+    if row.background_tasks.is_some() {
+        let receipt = row
+            .result_receipt()
+            .ok_or(ChatError::PreconditionRejected)?;
+        if let Some(saved) = notices.result_receipts.get(&row.message_id) {
+            if saved != &receipt || prior != Some(notice_seq) {
+                return Err(ChatError::PreconditionRejected);
+            }
+            return Ok(AgentMessageReceipt { notice_seq });
+        }
+        if prior.is_some()
+            && !items
+                .iter()
+                .any(|i| matches!(i,ConversationItem::AgentMessage(m) if m==&row))
+        {
+            return Err(ChatError::PreconditionRejected);
+        }
+        fund_results(items, notices, claims)?;
+        let claim = reserve_result(items, &row, &receipt)?;
+        let mut next = notices.clone();
+        next.high_water = next.high_water.max(notice_seq);
+        next.receipts.insert(key.clone(), notice_seq);
+        next.pending_results
+            .insert(row.message_id.clone(), row.clone());
+        next.result_receipts.insert(row.message_id.clone(), receipt);
+        let meta = SessionMeta::new(
+            next_prompt_index,
+            (items.len() + usize::from(prior.is_none())) as u64,
+            ledger.clone(),
+        )
+        .with_book(history_epoch, &next)
+        .with_cache_lineage(meta_state.cache_lineage.clone());
+        crate::usage::encoded_meta(&meta).map_err(|_| ChatError::ContentBudgetExceeded)?;
+        protected = Some((next, row.message_id.clone(), claim));
+    } else if prior.is_some() {
         return Ok(AgentMessageReceipt { notice_seq });
     }
-    let notice_seq = notices.high_water.saturating_add(1);
-    let item = ConversationItem::AgentMessage(AgentMessageItem {
-        notice_seq,
-        message_id: draft.message_id,
-        sender_session_id: draft.sender_session_id,
-        sender_path: draft.sender_path,
-        recipient_session_id: draft.recipient_session_id,
-        recipient_path: draft.recipient_path,
-        kind: draft.kind,
-        turn_id: draft.turn_id,
-        status: draft.status,
-        body: draft.body,
-        background_tasks: draft.background_tasks,
-        truncated: draft.truncated,
-    });
-    if let Some(content) = content {
-        let workspace = workspace.as_ref().ok_or(ChatError::ContentBudgetExceeded)?;
-        let prepared = items.prepare_owned_item(item, content, workspace)?;
-        append_prepared_item(
+    let item = ConversationItem::AgentMessage(row);
+    if prior.is_none() {
+        if let Some(content) = content {
+            let workspace = workspace.as_ref().ok_or(ChatError::ContentBudgetExceeded)?;
+            let prepared = items.prepare_owned_item(item, content, workspace)?;
+            append_prepared_item(
+                persistence,
+                items,
+                ledger,
+                failed,
+                prepared,
+                Some(workspace),
+            )
+            .await?;
+        } else {
+            push(persistence, items, ledger, failed, rewind_pause, item).await?;
+        }
+    }
+    notices.high_water = notices.high_water.max(notice_seq);
+    notices.receipts.insert(key, notice_seq);
+    if let Some((next, id, claim)) = protected {
+        persistence.flush_sync().await?;
+        persist_meta(
             persistence,
             items,
             ledger,
-            failed,
-            prepared,
-            Some(workspace),
-        )
-        .await?;
-    } else {
-        push(persistence, items, ledger, failed, rewind_pause, item).await?;
+            next_prompt_index,
+            meta_state,
+            history_epoch,
+            &next,
+        )?;
+        if let Some(claim) = claim {
+            claims.insert(id, claim);
+        }
+        *notices = next;
+        return Ok(AgentMessageReceipt { notice_seq });
     }
-    notices.high_water = notice_seq;
-    notices.receipts.insert(key, notice_seq);
     persist_meta(
         persistence,
         items,

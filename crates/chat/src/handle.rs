@@ -1442,6 +1442,39 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Query the exact durable version before retrying an uncertain write.
+    pub async fn inspect_result(
+        &self,
+        draft: AgentMessageDraft,
+    ) -> ChatResult<usage::ResultInspection> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::InspectResult {
+                draft: Box::new(draft),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Return unobserved host reports in the recipient's history order.
+    pub async fn pending_results(&self) -> ChatResult<Vec<protocol::AgentMessageItem>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PendingResults { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Retire protected bodies only for the versions actually submitted.
+    pub async fn observe_results(&self, receipts: Vec<protocol::ResultReceipt>) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ObserveResults { receipts, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn append_agent_message(
         &self,
         message: AgentMessageDraft,

@@ -51,6 +51,80 @@ pub struct AgentRecord {
     pub last_turn_full_truncated: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct MailIdentity {
+    pub recipient_session_id: String,
+    pub message_id: String,
+    #[serde(with = "mail_uuid")]
+    pub uuid: uuid::Uuid,
+    pub inbox_seq: u64,
+}
+mod mail_uuid {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(id: &uuid::Uuid, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&id.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<uuid::Uuid, D::Error> {
+        uuid::Uuid::try_parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) enum MailPhase {
+    Ready,
+    BudgetBlocked,
+    AwaitingHistory,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct PendingResultMail {
+    pub identity: MailIdentity,
+    pub original: protocol::AgentMessageDraft,
+    pub role_json: bool,
+    pub selected: Option<protocol::AgentMessageDraft>,
+    pub diagnosed: bool,
+    pub phase: MailPhase,
+}
+impl PendingResultMail {
+    pub fn new(
+        uuid: uuid::Uuid,
+        inbox_seq: u64,
+        original: protocol::AgentMessageDraft,
+        role_json: bool,
+    ) -> Self {
+        Self {
+            identity: MailIdentity {
+                uuid,
+                inbox_seq,
+                message_id: original.message_id.clone(),
+                recipient_session_id: original.recipient_session_id.clone(),
+            },
+            original,
+            role_json,
+            selected: None,
+            diagnosed: false,
+            phase: MailPhase::Ready,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        let d = &self.original;
+        self.identity.message_id == d.message_id
+            && self.identity.recipient_session_id == d.recipient_session_id
+            && self.identity.inbox_seq < u64::MAX
+            && (self.phase != MailPhase::AwaitingHistory || self.selected.is_some())
+            && self.selected.as_ref().is_none_or(|v| {
+                if v == d {
+                    return true;
+                }
+                let mut expected = d.clone();
+                expected.body.clone_from(&v.body);
+                expected.truncated = true;
+                !self.role_json && d.body.starts_with(&v.body) && v == &expected
+            })
+    }
+}
+
 #[derive(Clone)]
 pub struct SubagentStore {
     directory: PathBuf,
@@ -119,45 +193,59 @@ impl SubagentStore {
         self.directory.file_name().and_then(|name| name.to_str())
     }
 
-    // Journal each unacknowledged passive delivery separately. Turn IDs are
-    // opaque and never used in a path. UUIDv7 preserves enqueue order across
-    // restarts, including when several child turns finish before one drain.
+    // Opaque turn IDs never enter filenames. Only legacy mail uses UUID order.
     fn mail_path(&self, id: uuid::Uuid) -> PathBuf {
         self.directory.join(format!("pending-{id}.mail"))
     }
 
-    pub(super) fn save_mail(
-        &self,
-        id: uuid::Uuid,
-        draft: &protocol::AgentMessageDraft,
-    ) -> Result<(), SubagentError> {
+    pub(super) fn mail_high_water(&self) -> Result<HashMap<String, u64>, SubagentError> {
         self.verify_store_dirs_no_symlinks()?;
+        match read_file_nofollow(
+            &self.directory,
+            &self.directory.join("inbox-sequences.json"),
+        ) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| SubagentError::Persistence(e.to_string())),
+            Err(SubagentError::NotFound) => Ok(HashMap::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn save_mail(&self, mail: &PendingResultMail) -> Result<(), SubagentError> {
+        let id = mail.identity.uuid;
+        let lock = self.session_lock("inbox-sequences");
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut marks = self.mail_high_water()?;
+        let high = marks
+            .entry(mail.identity.recipient_session_id.clone())
+            .or_default();
+        if mail.identity.inbox_seq > *high {
+            *high = mail.identity.inbox_seq;
+            let bytes = serde_json::to_vec(&marks)
+                .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+            write_private_atomic(&self.directory.join("inbox-sequences.json"), &bytes)
+                .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+        }
         let bytes =
-            serde_json::to_vec(draft).map_err(|e| SubagentError::Persistence(e.to_string()))?;
+            serde_json::to_vec(mail).map_err(|e| SubagentError::Persistence(e.to_string()))?;
         write_private_atomic(&self.mail_path(id), &bytes).map_err(|e| {
             SubagentError::Persistence(format!("cannot persist pending agent message: {e}"))
         })
     }
 
-    pub(super) fn acknowledge_mail(&self, id: uuid::Uuid) {
+    pub(super) fn acknowledge_mail(&self, id: uuid::Uuid) -> Result<(), SubagentError> {
         let path = self.mail_path(id);
-        let result = self.verify_store_dirs_no_symlinks().and_then(|()| {
+        self.verify_store_dirs_no_symlinks().and_then(|()| {
             match std::fs::remove_file(&path) {
                 Ok(()) => sync_parent_dir(&path),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => sync_parent_dir(&path),
                 Err(err) => Err(err),
             }
             .map_err(|err| SubagentError::Persistence(err.to_string()))
-        });
-        if let Err(error) = result {
-            // Replaying the same message ID is safe. ChatActor deduplicates it.
-            tracing::warn!(%id, %error, "could not retire pending agent message");
-        }
+        })
     }
 
-    pub(super) fn pending_mail(
-        &self,
-    ) -> Result<Vec<(uuid::Uuid, protocol::AgentMessageDraft)>, SubagentError> {
+    pub(super) fn pending_mail(&self) -> Result<Vec<PendingResultMail>, SubagentError> {
         self.verify_store_dirs_no_symlinks()?;
         let mut entries = Vec::new();
         let io_error = |e: std::io::Error| SubagentError::Persistence(e.to_string());
@@ -177,12 +265,32 @@ impl SubagentStore {
                 Err(SubagentError::NotFound) => continue,
                 Err(e) => return Err(e),
             };
-            let draft = serde_json::from_slice(&bytes).map_err(|e| {
-                SubagentError::Persistence(format!("invalid pending agent message {id}: {e}"))
-            })?;
-            entries.push((id, draft));
+            let mail = match serde_json::from_slice::<PendingResultMail>(&bytes) {
+                Ok(mail) => mail,
+                Err(_) => {
+                    let draft: protocol::AgentMessageDraft = serde_json::from_slice(&bytes)
+                        .map_err(|e| {
+                            SubagentError::Persistence(format!(
+                                "invalid pending agent message {id}: {e}"
+                            ))
+                        })?;
+                    let protected = draft.background_tasks.is_some();
+                    PendingResultMail::new(id, 0, draft, protected)
+                }
+            };
+            if mail.identity.uuid != id || !mail.valid() {
+                tracing::warn!(%id,"conflicting pending mail identity or selected content");
+                continue;
+            }
+            entries.push(mail);
         }
-        entries.sort_by_key(|(id, _)| *id);
+        entries.sort_by_key(|m| {
+            (
+                m.identity.inbox_seq == 0,
+                m.identity.inbox_seq,
+                m.identity.uuid,
+            )
+        });
         Ok(entries)
     }
 
@@ -1234,8 +1342,14 @@ mod tests {
         let report = draft.background_tasks.as_ref().unwrap();
         assert_eq!(report.owner_agent_path, draft.sender_path);
         assert!(report.detached_running.is_empty());
-        store.save_mail(id, &draft).unwrap();
-        assert_eq!(store.pending_mail().unwrap(), vec![(id, draft)]);
+        let mail = super::PendingResultMail::new(id, 7, draft, true);
+        store.save_mail(&mail).unwrap();
+        assert_eq!(store.pending_mail().unwrap(), vec![mail.clone()]);
+        let mut older = mail;
+        older.identity.inbox_seq = 3;
+        store.save_mail(&older).unwrap();
+        store.acknowledge_mail(id).unwrap();
+        assert_eq!(store.mail_high_water().unwrap()["root"], 7);
     }
 
     #[test]

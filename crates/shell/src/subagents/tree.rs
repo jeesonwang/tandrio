@@ -1182,7 +1182,11 @@ pub(super) type ClaimedWake = (
 
 // The actor and the event stream can both observe the same terminal turn.
 // Serialize the first durable write without holding the tree across file I/O.
-pub(super) type TerminalMailSlot = Arc<Mutex<Option<uuid::Uuid>>>;
+#[derive(Debug)]
+pub(super) struct TerminalMailSlot {
+    pub mail: super::store::PendingResultMail,
+    pub persisted: std::sync::OnceLock<bool>,
+}
 
 /// Shared in-memory state of one agent tree; mutations hold `std::sync::Mutex<TreeState>` briefly
 /// and never across `.await`.
@@ -1203,7 +1207,7 @@ pub struct TreeState {
     pub runtimes_by_session: HashMap<String, ResidentRuntime>,
     pub(crate) pending_initial_turns: HashMap<String, PendingInitialTurn>,
     admitted_turns: HashMap<(String, String), AdmittedTurn>,
-    terminal_mail: HashMap<(String, String), TerminalMailSlot>,
+    terminal_mail: HashMap<(String, String), Arc<TerminalMailSlot>>,
     ops_table: HashMap<IdempotencyKey, OpEntry>,
 }
 
@@ -1787,7 +1791,9 @@ impl TreeState {
         sid: &str,
         generation: u64,
         turn: &str,
-    ) -> Option<TerminalMailSlot> {
+        draft: protocol::AgentMessageDraft,
+        role_json: bool,
+    ) -> Option<Arc<TerminalMailSlot>> {
         let key = (sid.to_owned(), turn.to_owned());
         let eligible = match self.admitted_turns.get(&key) {
             Some(entry) => {
@@ -1801,7 +1807,25 @@ impl TreeState {
                 .get(sid)
                 .is_some_and(|entry| entry.runtime_gen == generation && entry.turn_id == turn),
         };
-        eligible.then(|| self.terminal_mail.entry(key).or_default().clone())
+        if !eligible {
+            return None;
+        }
+        if let Some(slot) = self.terminal_mail.get(&key) {
+            return Some(slot.clone());
+        }
+        let seq = self
+            .nodes_by_session
+            .get_mut(&draft.recipient_session_id)?
+            .inbox
+            .reserve_seq();
+        let mail =
+            super::store::PendingResultMail::new(uuid::Uuid::now_v7(), seq, draft, role_json);
+        let slot = Arc::new(TerminalMailSlot {
+            mail,
+            persisted: Default::default(),
+        });
+        self.terminal_mail.insert(key, slot.clone());
+        Some(slot)
     }
 
     pub(super) fn settled_status(&self, sid: &str, turn_id: &str) -> Option<AgentStatus> {

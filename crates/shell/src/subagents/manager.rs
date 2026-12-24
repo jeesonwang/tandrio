@@ -41,7 +41,9 @@ use super::factory::{
 use super::factory::{SpawnPause, SpawnTestGate};
 use super::fork;
 use super::inbox::{ActivityEvent, DeliveryTiming};
-use super::store::{AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
+use super::store::{
+    AgentRecord, MailPhase, PendingResultMail, SubagentStore, AGENT_RECORD_VERSION,
+};
 use super::taint::{
     CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin, ProvisionalTaintGuard,
     SessionCheckpointTaint, TurnEffectKind,
@@ -587,6 +589,11 @@ impl AgentInboxDrainer for AgentInboxDrainerSlot {
             .is_some_and(|drainer| drainer.interrupt_requested(turn_id))
     }
 
+    async fn retry_reports(&self) {
+        if let Some(drainer) = self.bound() {
+            drainer.retry_reports().await;
+        }
+    }
     fn on_sampling_submitted(&self, message_ids: &[String]) {
         if let Some(drainer) = self.bound() {
             drainer.on_sampling_submitted(message_ids);
@@ -2112,6 +2119,174 @@ impl NodeInboxDrainer {
     }
 }
 
+fn retire_mail(shared: &SharedTree, sid: &str, id: uuid::Uuid) {
+    let failed = shared.store.acknowledge_mail(id).err();
+    let mut tree = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(node) = tree.nodes_by_session.get_mut(sid) {
+        if let Some(error) = failed {
+            tracing::warn!(%id,%error,"pending mail deletion deferred");
+            node.inbox.cleanup.insert(id);
+        } else {
+            node.inbox.cleanup.remove(&id);
+        }
+    }
+}
+
+// The recipient drain lock spans choice, journal update, actor acknowledgement
+// and cleanup. A cancelled future leaves the selected version in both stores.
+async fn deliver_report(
+    shared: &SharedTree,
+    sid: &str,
+    session: &SessionRef,
+    mail: &mut PendingResultMail,
+    blocked: &mut Option<(Arc<protocol::ContentBudget>, protocol::BudgetSnapshot)>,
+) -> Result<bool, String> {
+    if mail.identity.recipient_session_id != sid || !mail.valid() {
+        return Err("conflicting result identity".into());
+    }
+    let chat = session.result_chat().map_err(|e| e.to_string())?;
+    let mut draft = mail
+        .selected
+        .clone()
+        .unwrap_or_else(|| mail.original.clone());
+    let inspection = chat
+        .inspect_result(draft.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    if inspection.confirmed {
+        return Ok(true);
+    }
+    let exists = inspection.has_key;
+    let usage = inspection.budget.map(|b| {
+        let before = b.snapshot();
+        (b, before)
+    });
+    if !exists && mail.phase == MailPhase::BudgetBlocked {
+        draft = mail.original.clone();
+    }
+    loop {
+        mail.phase = MailPhase::AwaitingHistory;
+        mail.selected = Some(draft.clone());
+        shared
+            .store
+            .save_mail(mail)
+            .map_err(|err| err.to_string())?;
+        {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let node = state
+                .nodes_by_session
+                .get_mut(sid)
+                .ok_or("recipient unavailable")?;
+            node.inbox
+                .reports
+                .insert(mail.identity.inbox_seq, mail.clone());
+        }
+        let result = if exists {
+            // Reconciliation must not emit another display event.
+            chat.append_agent_message(draft.clone()).await
+        } else {
+            session.append_agent_message(draft.clone()).await
+        };
+        match result {
+            Ok(_) => {
+                // The legacy append API only returns a sequence. Never retire a
+                // carrying envelope without checking the actor's durable digest.
+                if !chat
+                    .inspect_result(draft)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .confirmed
+                {
+                    return Err("missing durable report receipt".into());
+                }
+                return Ok(true);
+            }
+            Err(
+                chat::ChatError::ContentBudgetExceeded | chat::ChatError::OversizedJsonlItem { .. },
+            ) => {
+                // Only a proven absent row may change transport version.
+                if exists
+                    || mail.role_json
+                    || draft.body.is_empty()
+                    || chat
+                        .inspect_result(draft.clone())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .has_key
+                {
+                    *blocked = usage;
+                    return Ok(false);
+                }
+                let n = tools::floor_char_boundary(&draft.body, draft.body.len() / 2);
+                draft.body = draft.body[..n].to_owned();
+                draft.truncated = true;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn defer_report(
+    shared: &SharedTree,
+    sid: &str,
+    mut mail: PendingResultMail,
+    reason: &str,
+    budget: bool,
+) {
+    if budget {
+        mail.phase = MailPhase::BudgetBlocked;
+    }
+    let diagnose = !mail.diagnosed;
+    mail.diagnosed = true;
+    if let Err(error) = shared.store.save_mail(&mail) {
+        tracing::error!(%error,id=%mail.identity.uuid,"keeping undeliverable result in memory");
+    }
+    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(parent) = state.nodes_by_session.get_mut(sid) {
+        if diagnose {
+            let d = &mail.original;
+            let turn = d.turn_id.as_deref().unwrap_or_default();
+            let key = format!("delivery-error:{}:{turn}", d.sender_session_id);
+            parent.activity_log.push(
+                None,
+                Some(key),
+                d.sender_path.clone(),
+                AgentMessageKind::Message,
+                d.turn_id.clone(),
+                format!("{} turn {turn}: {reason}", d.sender_path),
+            );
+        }
+        parent.inbox.park_report(mail);
+    }
+}
+
+fn watch_budget(
+    shared: &Arc<SharedTree>,
+    sid: &str,
+    generation: u64,
+    budget: Arc<protocol::ContentBudget>,
+    baseline: protocol::BudgetSnapshot,
+) {
+    let runtime = tokio::runtime::Handle::current();
+    let drainer = NodeInboxDrainer::for_session(shared, sid.to_owned(), generation);
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let drainer = drainer.clone();
+        runtime.spawn(async move {
+            if let Err(error) = drainer.drain_ready(false, false, "").await {
+                tracing::warn!(%error,"result budget retry deferred");
+            }
+        });
+    });
+    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(node) = state.nodes_by_session.get_mut(sid) {
+        node.inbox.waiting = Some(super::inbox::BudgetWake {
+            _listener: callback.clone(),
+        });
+    }
+    drop(state);
+    budget.on_relief(baseline, &callback);
+}
+
 async fn settle_result_budget_failure(
     shared: &SharedTree,
     session_id: &str,
@@ -2234,6 +2409,18 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             }
         }
 
+        let cleanup = {
+            let mut tree = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let node = tree
+                .nodes_by_session
+                .get_mut(&session_id)
+                .ok_or("agent node not found")?;
+            node.inbox.waiting = None;
+            node.inbox.cleanup.clone()
+        };
+        for id in cleanup {
+            retire_mail(&shared, &session_id, id);
+        }
         let envelopes = {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let Some(node) = state.nodes_by_session.get(&session_id) else {
@@ -2242,12 +2429,13 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             if !turn_id.is_empty() && state.interrupt_requested(&session_id, turn_id) {
                 return Ok(0);
             }
-            let pending = if !for_running_turn && turn_id.is_empty() {
+            let mut pending = if !for_running_turn && turn_id.is_empty() {
                 node.inbox.pending_for_idle_non_wake_drain()
             } else {
                 node.inbox
                     .pending_for_drain(for_running_turn, close_if_empty)
             };
+            node.inbox.include_retries(&mut pending);
             if pending.is_empty() {
                 return Ok(0);
             }
@@ -2262,9 +2450,59 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             .find(|env| env.draft.kind == AgentMessageKind::Followup)
             .map(|env| env.seq);
         let mut count = 0usize;
+        let mut blocked = None;
+        let mut drain_error = None;
         for env in envelopes {
             let session_ref = check_live_runtime()?;
             let is_result = env.draft.kind == AgentMessageKind::TurnResult;
+            if is_result && env.draft.background_tasks.is_some() {
+                let mut mail = {
+                    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    let node = state
+                        .nodes_by_session
+                        .get_mut(&session_id)
+                        .ok_or("recipient unavailable")?;
+                    node.inbox
+                        .reports
+                        .entry(env.seq)
+                        .or_insert_with(|| {
+                            PendingResultMail::new(
+                                env.mail_id.unwrap_or_else(uuid::Uuid::now_v7),
+                                env.seq,
+                                env.draft.clone(),
+                                false,
+                            )
+                        })
+                        .clone()
+                };
+                match deliver_report(&shared, &session_id, &session_ref, &mut mail, &mut blocked)
+                    .await
+                {
+                    Ok(true) => {
+                        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
+                            node.inbox.commit_delivered(&[env.seq]);
+                        }
+                        drop(state);
+                        retire_mail(&shared, &session_id, mail.identity.uuid);
+                        count += 1;
+                    }
+                    Ok(false) => {
+                        defer_report(
+                            &shared,
+                            &session_id,
+                            mail,
+                            "parent session content budget exceeded",
+                            true,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error,id=%mail.identity.uuid,"result delivery deferred");
+                        defer_report(&shared, &session_id, mail, &error, false);
+                    }
+                }
+                continue;
+            }
             let task_line = (env.timing == DeliveryTiming::Steer || Some(env.seq) == first_task)
                 .then(|| task_line_from(&env.draft.body));
             match session_ref.append_agent_message(env.draft).await {
@@ -2275,16 +2513,19 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                             .await?;
                     if stored {
                         if let Some(id) = env.mail_id {
-                            shared.store.acknowledge_mail(id);
+                            retire_mail(&shared, &session_id, id);
                         }
                         count += 1;
                     }
                     continue;
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => {
+                    drain_error = Some(error.to_string());
+                    break;
+                }
             }
             if let Some(id) = env.mail_id {
-                shared.store.acknowledge_mail(id);
+                retire_mail(&shared, &session_id, id);
             }
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
@@ -2297,7 +2538,10 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             }
             count += 1;
         }
-        Ok(count)
+        if let Some((budget, baseline)) = blocked {
+            watch_budget(&shared, &session_id, self.runtime_gen, budget, baseline);
+        }
+        drain_error.map_or(Ok(count), Err)
     }
 
     fn accept_agent_turn(
@@ -2361,6 +2605,23 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         state.interrupt_requested(&sid, turn_id)
     }
 
+    async fn retry_reports(&self) {
+        let (Some(shared), Some(sid)) = (self.shared.upgrade(), self.resolve_session_id()) else {
+            return;
+        };
+        let retry = shared
+            .tree
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .nodes_by_session
+            .get(&sid)
+            .is_some_and(|node| !node.inbox.reports.is_empty() || !node.inbox.cleanup.is_empty());
+        if retry {
+            if let Err(error) = self.drain_ready(false, false, "").await {
+                tracing::warn!(%error,"report retry deferred");
+            }
+        }
+    }
     fn on_sampling_submitted(&self, message_ids: &[String]) {
         self.record_observed_messages(message_ids);
     }
@@ -2494,6 +2755,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             finished_turn_id,
             &output,
             false,
+            None,
         );
         let resolved_terminal = structured.then_some((
             output.status,
@@ -2629,6 +2891,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                 raw_body,
                 false,
                 last_assistant_message,
+                None,
             )
             .await;
         });
@@ -2696,7 +2959,8 @@ impl AgentInboxDrainer for NodeInboxDrainer {
 
 /// Restore only passive mail to the original live tree. Never turn a
 /// recovered notification into a new turn or copy it into a history-only fork.
-fn restore_mail(state: &mut TreeState, id: uuid::Uuid, draft: AgentMessageDraft) -> bool {
+fn restore_mail(state: &mut TreeState, mail: PendingResultMail) -> bool {
+    let draft = &mail.original;
     let Some(sender) = state.nodes_by_session.get(&draft.sender_session_id) else {
         return false;
     };
@@ -2726,17 +2990,21 @@ fn restore_mail(state: &mut TreeState, id: uuid::Uuid, draft: AgentMessageDraft)
     {
         return false;
     }
-    let seq = node
-        .inbox
-        .enqueue_with_receipt(draft.clone(), DeliveryTiming::Note, Some(id));
-    node.activity_log.push(
-        Some(seq),
-        Some(draft.message_id),
-        draft.sender_path,
-        draft.kind,
-        draft.turn_id,
-        summary,
-    );
+    let seq = mail.identity.inbox_seq;
+    if node.inbox.pending_message(seq).is_some() || node.inbox.reports.contains_key(&seq) {
+        return false;
+    }
+    if draft.background_tasks.is_none() {
+        node.activity_log.push(
+            Some(seq),
+            Some(draft.message_id.clone()),
+            draft.sender_path.clone(),
+            draft.kind,
+            draft.turn_id.clone(),
+            summary,
+        );
+    }
+    node.inbox.accept_mail(mail, true);
     true
 }
 
@@ -2781,9 +3049,72 @@ impl AgentTreeManager {
             );
         }
 
-        for (id, draft) in boot.pending_mail {
-            if !restore_mail(&mut tree_state, id, draft) {
-                tracing::warn!(%id, "skipping stale or invalid pending agent message");
+        for (sid, seq) in boot.high_water {
+            if let Some(node) = tree_state.nodes_by_session.get_mut(&sid) {
+                node.inbox.restore_high_water(seq);
+            }
+        }
+        // The store supplies reserved sequence order followed by legacy UUID order.
+        // Group first so conflicting versions cannot race to create a new row.
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for mail in boot.pending_mail {
+            let key = (
+                mail.identity.recipient_session_id.clone(),
+                mail.identity.message_id.clone(),
+            );
+            groups.entry(key).or_default().push(mail);
+        }
+        let mut groups: Vec<_> = groups.into_values().collect();
+        groups.sort_by_key(|group| {
+            let id = &group[0].identity;
+            (id.inbox_seq == 0, id.inbox_seq, id.uuid)
+        });
+        for group in groups {
+            let mut first = group[0].clone();
+            let id = first.identity.uuid;
+            let conflict = group.iter().skip(1).any(|m| {
+                if m.original != first.original
+                    || m.role_json != first.role_json
+                    || (m.selected.is_some()
+                        && first.selected.is_some()
+                        && m.selected != first.selected)
+                {
+                    return true;
+                }
+                if m.selected.is_some() {
+                    first.selected = m.selected.clone();
+                    first.phase = m.phase.clone();
+                }
+                first.diagnosed |= m.diagnosed;
+                false
+            });
+            if conflict {
+                tracing::warn!(%id,"retaining conflicting pending mail versions");
+                continue;
+            }
+            let legacy = first.identity.inbox_seq == 0;
+            if legacy {
+                if let Some(node) = tree_state
+                    .nodes_by_session
+                    .get_mut(&first.identity.recipient_session_id)
+                {
+                    first.identity.inbox_seq = node.inbox.reserve_seq();
+                }
+            }
+            if !restore_mail(&mut tree_state, first.clone()) {
+                tracing::warn!(%id,"skipping stale or invalid pending agent message");
+                continue;
+            }
+            if legacy || group.len() > 1 {
+                if let Err(error) = boot.store.save_mail(&first) {
+                    tracing::warn!(%id,%error,"could not persist reconciled mail");
+                    continue;
+                }
+                for duplicate in group.iter().skip(1) {
+                    if let Err(error) = boot.store.acknowledge_mail(duplicate.identity.uuid) {
+                        tracing::warn!(%id,%error,"could not remove duplicate mail");
+                    }
+                }
             }
         }
 
@@ -2969,6 +3300,20 @@ impl AgentTreeManager {
             report_committed_on_cancel: false,
         };
         root.cleanup_coordinator().bind_manager(manager.clone());
+        if manager
+            .shared
+            .tree
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .nodes_by_session
+            .get(&manager.shared.root_session_id)
+            .is_some_and(|n| !n.inbox.reports.is_empty())
+        {
+            let drainer = manager.drainer_for_session(&manager.shared.root_session_id);
+            manager.shared.terminal_tasks.spawn(async move {
+                drainer.retry_reports().await;
+            });
+        }
         manager
     }
 
@@ -4976,13 +5321,30 @@ impl AgentTreeManager {
         // An unloaded recipient has no actor that could persist this note.
         // Finish the durable write before returning an accepted receipt.
         let mail_id = pin.is_none().then(uuid::Uuid::now_v7);
-        if let Some(id) = mail_id {
-            if let Err(err) = self.shared.store.save_mail(id, &draft) {
+        let reserved = if let Some(id) = mail_id {
+            let seq = self
+                .shared
+                .tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .nodes_by_session
+                .get_mut(target_sid)
+                .ok_or(SubagentError::NotFound)?
+                .inbox
+                .reserve_seq();
+            if let Err(err) =
+                self.shared
+                    .store
+                    .save_mail(&PendingResultMail::new(id, seq, draft.clone(), false))
+            {
                 let _ = taint_guard.rollback_pre_accept().await;
                 op_guard.rollback(err.clone());
                 return Err(err);
             }
-        }
+            Some(seq)
+        } else {
+            None
+        };
         let enqueue_res: Result<(u64, Option<SessionRef>), SubagentError> = (|| {
             let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             ensure_open(&state)?;
@@ -5013,9 +5375,9 @@ impl AgentTreeManager {
             }
 
             let node = state.nodes_by_session.get_mut(target_sid).expect("checked");
-            let seq = node
-                .inbox
-                .enqueue_with_receipt(draft, DeliveryTiming::Note, mail_id);
+            let seq = reserved.unwrap_or_else(|| node.inbox.reserve_seq());
+            node.inbox
+                .enqueue_reserved(seq, draft, DeliveryTiming::Note, mail_id);
             if is_idle_resident {
                 node.in_flight_delivery_count += 1;
                 node.in_flight_message_ids.insert(message_id.clone());
@@ -5046,7 +5408,9 @@ impl AgentTreeManager {
             Ok(v) => v,
             Err(err) => {
                 if let Some(id) = mail_id {
-                    self.shared.store.acknowledge_mail(id);
+                    if let Err(error) = self.shared.store.acknowledge_mail(id) {
+                        tracing::warn!(%error,%id,"could not retire rejected note");
+                    }
                 }
                 drop(pin);
                 let _ = taint_guard.rollback_pre_accept().await;
@@ -5668,6 +6032,7 @@ impl AgentTreeManager {
             let _ = self.shared.store.write_record(&rec);
         }
         emit_subagent_updated(&self.shared, target_sid);
+        self.drainer_for_session(target_sid).retry_reports().await;
         Ok((pin, runtime_gen))
     }
 
@@ -7830,6 +8195,35 @@ impl AgentTreeManager {
         truncated: bool,
         last_assistant_message: Option<String>,
     ) {
+        self.route_turn_terminal_with_report(
+            session_id,
+            runtime_gen,
+            turn_id,
+            status,
+            message,
+            truncated,
+            last_assistant_message,
+            None,
+        )
+        .await;
+    }
+
+    /// Route the host's frozen report through the same journal as every terminal producer.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keeps terminal routing inputs separate from the host report"
+    )]
+    pub async fn route_turn_terminal_with_report(
+        &self,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_id: &str,
+        status: AgentTurnStatus,
+        message: Option<String>,
+        truncated: bool,
+        last_assistant_message: Option<String>,
+        report: Option<protocol::BackgroundTaskReport>,
+    ) {
         route_turn_terminal_shared(
             &self.shared,
             session_id,
@@ -7839,6 +8233,7 @@ impl AgentTreeManager {
             message,
             truncated,
             last_assistant_message,
+            report,
         )
         .await;
     }
@@ -9090,7 +9485,21 @@ fn notify_eviction_stop(
     };
     // Publish only after the durable write. A concurrent drain can then
     // acknowledge the entry without racing a late writer.
-    if let Err(error) = shared.store.save_mail(id, &draft) {
+    let Some(seq) = shared
+        .tree
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .nodes_by_session
+        .get_mut(&draft.recipient_session_id)
+        .map(|p| p.inbox.reserve_seq())
+    else {
+        return;
+    };
+    if let Err(error) =
+        shared
+            .store
+            .save_mail(&PendingResultMail::new(id, seq, draft.clone(), false))
+    {
         tracing::warn!(%id, %error, "eviction notification is only in memory");
     }
     let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -9101,12 +9510,14 @@ fn notify_eviction_stop(
         .filter(|node| node.status != AgentStatus::Shutdown)
     else {
         drop(state);
-        shared.store.acknowledge_mail(id);
+        if let Err(error) = shared.store.acknowledge_mail(id) {
+            tracing::warn!(%error,%id,"could not retire eviction note");
+        }
         return;
     };
-    let seq = parent
+    parent
         .inbox
-        .enqueue_with_receipt(draft.clone(), DeliveryTiming::Note, Some(id));
+        .enqueue_reserved(seq, draft.clone(), DeliveryTiming::Note, Some(id));
     parent.activity_log.push(
         Some(seq),
         Some(draft.message_id),
@@ -9487,13 +9898,14 @@ fn journal_terminal(
     turn_id: &str,
     output: &ResolvedTerminalOutput,
     truncated: bool,
-) -> Option<(AgentMessageDraft, Option<uuid::Uuid>)> {
-    let (slot, draft) = {
+    report: Option<protocol::BackgroundTaskReport>,
+) -> Option<(PendingResultMail, bool)> {
+    let slot = {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
         if state.admission_mode() == AdmissionMode::Closed {
             return None;
         }
-        let slot = state.terminal_mail_slot(session_id, generation, turn_id)?;
+
         let sender = state.nodes_by_session.get(session_id)?;
         let parent_id = sender.parent_session_id.as_ref()?;
         let parent = state.nodes_by_session.get(parent_id)?;
@@ -9514,32 +9926,35 @@ fn journal_terminal(
         } else {
             (output.preview.clone(), output.preview_truncated)
         };
-        (
-            slot,
-            AgentMessageDraft {
-                message_id: format!("turn-result:{session_id}:{turn_id}"),
-                sender_session_id: session_id.into(),
-                sender_path: sender.canonical_path.clone(),
-                recipient_session_id: parent_id.clone(),
-                recipient_path: parent.canonical_path.clone(),
-                kind: AgentMessageKind::TurnResult,
-                turn_id: Some(turn_id.to_owned()),
-                status: Some(output.status),
-                body,
-                background_tasks: None,
-                truncated,
-            },
-        )
-    };
-    let mut saved = slot.lock().unwrap_or_else(|p| p.into_inner());
-    if saved.is_none() {
-        let id = uuid::Uuid::now_v7();
-        match shared.store.save_mail(id, &draft) {
-            Ok(()) => *saved = Some(id),
-            Err(error) => tracing::warn!(%id, %error, "could not persist terminal notification"),
+        let role_json = output.status == AgentTurnStatus::Completed
+            && sender
+                .creation_config
+                .as_ref()
+                .is_some_and(|c| c.output.is_some());
+        let draft = AgentMessageDraft {
+            message_id: format!("turn-result:{session_id}:{turn_id}"),
+            sender_session_id: session_id.into(),
+            sender_path: sender.canonical_path.clone(),
+            recipient_session_id: parent_id.clone(),
+            recipient_path: parent.canonical_path.clone(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some(turn_id.to_owned()),
+            status: Some(output.status),
+            body,
+            background_tasks: None,
+            truncated,
         }
-    }
-    Some((draft, *saved))
+        .with_background_tasks(report);
+        state.terminal_mail_slot(session_id, generation, turn_id, draft, role_json)?
+    };
+    let saved = slot.persisted.get_or_init(|| match shared.store.save_mail(&slot.mail) {
+        Ok(())=>true,
+        Err(error)=>{
+            tracing::warn!(id=%slot.mail.identity.uuid,%error,"could not persist terminal notification");
+            false
+        }
+    });
+    Some((slot.mail.clone(), *saved))
 }
 
 #[allow(
@@ -9555,9 +9970,25 @@ async fn route_turn_terminal_shared(
     message: Option<String>,
     truncated: bool,
     last_assistant_message: Option<String>,
+    report: Option<protocol::BackgroundTaskReport>,
 ) {
-    let (output, _) = resolve_turn_output(shared, session_id, status, message, truncated);
-    let mail = journal_terminal(shared, session_id, runtime_gen, turn_id, &output, truncated);
+    let original = report.as_ref().and(message.as_ref()).cloned();
+    let (mut output, structured) =
+        resolve_turn_output(shared, session_id, status, message, truncated);
+    // Ordinary snapshots keep the established preview cap. A carrying mail
+    // chooses its transport body later, against the recipient's actual budget.
+    if !structured && original.is_some() {
+        output.full_result = original;
+    }
+    let mail = journal_terminal(
+        shared,
+        session_id,
+        runtime_gen,
+        turn_id,
+        &output,
+        truncated,
+        report,
+    );
     park_terminal_route_gate(shared).await;
     let ResolvedTerminalOutput {
         status,
@@ -9649,20 +10080,18 @@ async fn route_turn_terminal_shared(
                             .get(parent_id)
                             .is_some_and(|pnode| pnode.status != AgentStatus::Running);
 
-                    if let Some((draft, mail_id)) = mail {
-                        if mail_id.is_none() {
+                    if let Some((mail, saved)) = mail {
+                        if !saved {
                             undelivered_reason_str =
                                 Some("could not persist terminal notification");
                         }
-                        let msg_id = draft.message_id.clone();
+                        let msg_id = mail.identity.message_id.clone();
+                        let inbox_seq = mail.identity.inbox_seq;
                         let pnode = state
                             .nodes_by_session
                             .get_mut(parent_id)
                             .expect("validated parent");
-                        let inbox_seq =
-                            pnode
-                                .inbox
-                                .enqueue_with_receipt(draft, DeliveryTiming::Note, mail_id);
+                        pnode.inbox.accept_mail(mail, false);
                         pnode.activity_log.push(
                             Some(inbox_seq),
                             Some(msg_id),
@@ -10025,6 +10454,7 @@ async fn commit_accepted_spawn_parts(
                 body,
                 false,
                 last_assistant_message,
+                None,
             )
             .await;
         });
@@ -10800,6 +11230,7 @@ async fn handle_child_event(
                     raw_body,
                     false,
                     last_assistant_message,
+                    None,
                 )
                 .await;
             }

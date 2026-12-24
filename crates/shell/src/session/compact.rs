@@ -1748,7 +1748,8 @@ async fn compact_full_replace(
             .iter()
             .filter_map(|item| match item {
                 ConversationItem::AgentMessage(msg)
-                    if !surviving_ids.contains(msg.message_id.as_str()) =>
+                    if msg.background_tasks.is_none()
+                        && !surviving_ids.contains(msg.message_id.as_str()) =>
                 {
                     Some(msg.message_id.clone())
                 }
@@ -1758,6 +1759,7 @@ async fn compact_full_replace(
         if !compacted_agent_message_ids.is_empty() {
             drainer.on_messages_compacted(&compacted_agent_message_ids);
         }
+        drainer.retry_reports().await;
     }
     let request_tokens = eval_ctx.estimate_tokens(&committed);
     let roots = ctx.extensions.discovery_roots();

@@ -352,6 +352,17 @@ pub(crate) enum ChatCommand {
         notice: BackgroundTaskNoticeDraft,
         reply: oneshot::Sender<ChatResult<BackgroundTaskNoticeReceipt>>,
     },
+    InspectResult {
+        draft: Box<protocol::AgentMessageDraft>,
+        reply: oneshot::Sender<ChatResult<crate::usage::ResultInspection>>,
+    },
+    PendingResults {
+        reply: oneshot::Sender<ChatResult<Vec<protocol::AgentMessageItem>>>,
+    },
+    ObserveResults {
+        receipts: Vec<protocol::ResultReceipt>,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     AppendAgentMessage {
         message: AgentMessagePayload,
         reply: oneshot::Sender<ChatResult<AgentMessageReceipt>>,

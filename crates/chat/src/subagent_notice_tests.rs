@@ -3149,3 +3149,146 @@ async fn bg_contract_report_wire_history() {
             .div_ceil(4) as u64
     );
 }
+
+#[tokio::test]
+async fn bg_contract_parent_receipt() {
+    let chat = open_chat().await;
+    let mut message = draft("agent", "t1", "{}");
+    message.background_tasks = Some(
+        serde_json::from_value(
+            serde_json::json!({"owner_agent_path":"/root/agent","reason":"missing_report"}),
+        )
+        .unwrap(),
+    );
+    let first = chat.append_agent_message(message.clone()).await.unwrap();
+    assert_eq!(
+        chat.append_agent_message(message.clone())
+            .await
+            .unwrap()
+            .notice_seq,
+        first.notice_seq
+    );
+    message.body.push('!');
+    assert!(chat.append_agent_message(message).await.is_err());
+    assert_eq!(notices(&chat.items().await.unwrap()).len(), 1);
+}
+
+#[tokio::test]
+async fn bg_contract_parent_receipt_restart_repair_and_conflicts() {
+    use crate::usage::{meta_path_for, read_meta, write_meta_atomic};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parent.jsonl");
+    let meta_path = meta_path_for(&path);
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let prefix = chat.rewind_history().await.unwrap().to_vec();
+    let mut message = draft("worker", "t", "{\"result\":true}");
+    message.message_id = "turn-result:sess-worker:t".into();
+    message.background_tasks = Some(
+        serde_json::from_value(
+            serde_json::json!({"owner_agent_path":"/root/worker","reason":"missing_report"}),
+        )
+        .unwrap(),
+    );
+    let seq = chat
+        .append_agent_message(message.clone())
+        .await
+        .unwrap()
+        .notice_seq;
+    let guard = chat
+        .prepare_rewind(prefix, "drop-report".into())
+        .await
+        .unwrap();
+    let candidate = read_meta(guard.meta_tmp()).unwrap().unwrap();
+    assert!(candidate.pending_results.is_empty());
+    assert!(candidate.result_receipts.contains_key(&message.message_id));
+    guard.abort().await.unwrap();
+    assert_eq!(chat.pending_results().await.unwrap().len(), 1);
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let mut meta = read_meta(&meta_path).unwrap().unwrap();
+    meta.result_receipts.clear();
+    meta.pending_results.clear();
+    write_meta_atomic(&meta_path, &meta).unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let mut wrong = message.clone();
+    wrong.recipient_session_id = "other".into();
+    assert!(chat.append_agent_message(wrong).await.is_err());
+    assert_eq!(
+        chat.append_agent_message(message.clone())
+            .await
+            .unwrap()
+            .notice_seq,
+        seq
+    );
+    assert_eq!(notices(&chat.items().await.unwrap()).len(), 1);
+    let pending = chat.pending_results().await.unwrap();
+    assert_eq!(pending, [message.clone().into_item(seq)]);
+    let receipt = pending[0].result_receipt().unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    std::fs::write(&path, format!("{system}\n")).unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    assert_eq!(chat.pending_results().await.unwrap(), pending);
+    let mut wrong = receipt.clone();
+    wrong.version += 1;
+    assert!(chat.observe_results(vec![wrong]).await.is_err());
+    assert_eq!(chat.pending_results().await.unwrap(), pending);
+    chat.observe_results(vec![receipt]).await.unwrap();
+    assert!(chat.pending_results().await.unwrap().is_empty());
+    assert_eq!(
+        chat.append_agent_message(message.clone())
+            .await
+            .unwrap()
+            .notice_seq,
+        seq
+    );
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let mut meta = read_meta(&meta_path).unwrap().unwrap();
+    meta.result_receipts.clear();
+    write_meta_atomic(&meta_path, &meta).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(chat.append_agent_message(message).await.is_err());
+    assert!(notices(&chat.items().await.unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn bg_contract_parent_receipt_meta_write_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parent.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let meta = crate::usage::meta_path_for(&path);
+    let mut msg = draft("child", "t", "正文");
+    msg.background_tasks = Some(
+        serde_json::from_value(
+            serde_json::json!({"owner_agent_path":"/root/child","reason":"missing_report"}),
+        )
+        .unwrap(),
+    );
+    // Upgrade first so the failing replacement targets the receipt, not schema migration.
+    chat.append_agent_message(draft("child", "earlier", "note"))
+        .await
+        .unwrap();
+    let saved = dir.path().join("saved");
+    std::fs::rename(&meta, &saved).unwrap();
+    std::fs::create_dir(&meta).unwrap();
+    assert!(chat.append_agent_message(msg.clone()).await.is_err());
+    assert_eq!(notices(&chat.items().await.unwrap()).len(), 2);
+    let state = chat.inspect_result(msg.clone()).await.unwrap();
+    assert!(state.has_key && !state.confirmed);
+    std::fs::remove_dir(&meta).unwrap();
+    std::fs::rename(saved, meta).unwrap();
+    chat.append_agent_message(msg.clone()).await.unwrap();
+    assert!(chat.inspect_result(msg).await.unwrap().confirmed);
+    assert_eq!(notices(&chat.items().await.unwrap()).len(), 2);
+    assert_eq!(chat.pending_results().await.unwrap().len(), 1);
+}

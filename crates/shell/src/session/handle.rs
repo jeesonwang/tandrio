@@ -895,6 +895,10 @@ impl SessionRef {
         running_tasks_from_bridge(self.bridge.as_ref())
     }
 
+    pub(crate) fn result_chat(&self) -> chat::ChatResult<&ChatStateHandle> {
+        self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)
+    }
+
     pub(crate) async fn append_agent_message(
         &self,
         message: protocol::AgentMessageDraft,
