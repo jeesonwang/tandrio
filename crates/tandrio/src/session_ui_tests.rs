@@ -18142,7 +18142,7 @@ async fn new_session_does_not_cancel_active_work_before_confirmation() {
     rt.handle.retire().await.unwrap();
 }
 
-fn test_subagent_snapshot(
+pub(crate) fn test_subagent_snapshot(
     root_session_id: &str,
     session_id: &str,
     canonical_path: &str,
@@ -18173,6 +18173,212 @@ fn test_subagent_snapshot(
         waiting_for_approval: false,
         can_background_bash: true,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_manual_compact_allows_child_steer_at_safe_point_and_idle_skill() {
+    use tools::SubagentUserSubmitOutcome::{StartedTurn, SteeredTurn};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let skill = cwd.join(".tandrio/skills/check");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: check\ndescription: Check files\n---\nCHECK-FILE $ARGUMENTS\n",
+    )
+    .unwrap();
+    let roots = DiscoveryRoots {
+        cwd: cwd.clone(),
+        ..Default::default()
+    };
+    let catalog = discover(&roots, &SkillsConfig::default()).unwrap();
+
+    let steer_accepted = Arc::new(Notify::new());
+    let child_started = Arc::new(Notify::new());
+    let child_release = Arc::new(Notify::new());
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let gated =
+        |started: &Arc<Notify>, release: &Arc<Notify>, text: &str| ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(text, vec![]),
+            }],
+        };
+    let (root, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "spawn",
+                "spawn_agent",
+                r#"{"task_name":"worker","message":"review","fork_turns":"none"}"#,
+            )],
+        ),
+        completed_text("worker started"),
+        gated(
+            &compact_started,
+            &compact_release,
+            &"summary of the work ".repeat(50),
+        ),
+    ]);
+    let (child, probe) = scripted_handle(vec![
+        gated(&child_started, &child_release, "first sample"),
+        completed_text("review updated"),
+        completed_text("skill ran"),
+    ]);
+    let child = Mutex::new(Some(child));
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_subagents(true)
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_child_sampler_factory(move |_| child.lock().unwrap().take().unwrap())
+        .with_child_observer({
+            let accepted = steer_accepted.clone();
+            move |child| {
+                child.set_subagent_taint_test_hold(Some(shell::session::SubagentTaintTestHold {
+                    started: accepted.clone(),
+                    release: Arc::new(Notify::new()),
+                }));
+            }
+        })
+        .with_sampler_override(root);
+    let handle = AgentHost::new_session(
+        cwd,
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    handle
+        .extensions()
+        .configure_skills(SkillsConfig::default(), roots, Arc::new(catalog));
+    let control = handle.agent_control().unwrap();
+    let spawn = handle.submit_prompt("launch worker".into()).unwrap();
+    timeout(Duration::from_secs(5), child_started.notified())
+        .await
+        .unwrap();
+    assert!(matches!(
+        spawn.completion.await.unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let worker = control
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.canonical_path == "/root/worker")
+        .unwrap();
+    let turn = worker.active_turn_id.unwrap();
+    let mut rt = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+    rt.dispatch_input(InputEvent::Line("/compact".into()), &mut view)
+        .await;
+    timeout(Duration::from_secs(5), compact_started.notified())
+        .await
+        .expect("root summarizer started");
+    let steer = "inspect this file first";
+    rt.dispatch_input(
+        InputEvent::SubagentSubmit {
+            root_session_id: rt.handle.session_id(),
+            session_id: worker.session_id.clone(),
+            agent_path: worker.canonical_path.clone(),
+            expected_turn_id: Some(turn.clone()),
+            draft_generation: 1,
+            submission: crate::ui::Submission {
+                text: steer.into(),
+                command_text: steer.into(),
+                image_spans: vec![],
+            },
+        },
+        &mut view,
+    )
+    .await;
+    // Acceptance precedes injection. The submit receipt is sent only after
+    // the running sample finishes and the child drains the steer.
+    timeout(Duration::from_secs(3), steer_accepted.notified())
+        .await
+        .unwrap();
+    assert_eq!(probe.captured_requests().len(), 1);
+    assert!(rt.subagent_submit_rx.try_recv().is_err());
+    child_release.notify_one();
+    let receipt = timeout(Duration::from_secs(3), rt.subagent_submit_rx.recv())
+        .await
+        .expect("steer accepted before root compaction finishes")
+        .unwrap();
+    assert_eq!(
+        receipt.outcome.unwrap(),
+        SteeredTurn {
+            turn_id: turn.clone()
+        }
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if control.snapshots().await.unwrap().iter().any(|row| {
+                row.session_id == worker.session_id
+                    && row.status == tools::AgentStatus::Completed
+                    && row.last_turn_id.as_ref() == Some(&turn)
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("steered child finished its original turn");
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].items.iter().any(|item| matches!(item,
+        ConversationItem::User(user) if user.content == steer)));
+
+    rt.dispatch_input(
+        InputEvent::SubagentSkillInvoke {
+            root_session_id: rt.handle.session_id(),
+            session_id: worker.session_id,
+            agent_path: worker.canonical_path,
+            expected_turn_id: None,
+            draft_generation: 2,
+            name: "check".into(),
+            args: "src/lib.rs".into(),
+            original_input: "/check src/lib.rs".into(),
+            image_spans: vec![],
+        },
+        &mut view,
+    )
+    .await;
+    let receipt = timeout(Duration::from_secs(3), rt.subagent_submit_rx.recv())
+        .await
+        .expect("skill accepted before root compaction finishes")
+        .unwrap();
+    assert!(matches!(receipt.outcome.unwrap(), StartedTurn { turn_id } if turn_id != turn));
+    wait_until(
+        || probe.captured_requests().len() >= 3,
+        "child skill sample",
+    )
+    .await;
+    assert!(probe.captured_requests()[2]
+        .items
+        .iter()
+        .any(|item| matches!(item,
+        ConversationItem::User(user) if user.content.contains("CHECK-FILE src/lib.rs"))));
+    assert!(matches!(
+        rt.compact_rx.as_mut().unwrap().try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    compact_release.notify_one();
+    timeout(Duration::from_secs(5), rt.compact_rx.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    rt.handle.retire().await.unwrap();
 }
 
 #[tokio::test]
@@ -18339,32 +18545,25 @@ async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_ro
     .unwrap();
     assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
 
-    // Start root /compact and verify subagent submit is rejected while keeping draft.
-    {
-        tui.lock().unwrap().toast = None;
-    }
+    // The root actor is still waiting on /compact when the idle child accepts the draft.
+    tui.lock().unwrap().toast = None;
     input_tx.send(InputEvent::Line("/compact".into())).unwrap();
     timeout(Duration::from_secs(1), compact_entered.notified())
         .await
         .unwrap();
     term_tx
-        .send(unprompted_terminal_event(crossterm::event::Event::Key(
-            crossterm::event::KeyEvent::from(KeyCode::Enter),
-        )))
+        .send(unprompted_terminal_event(enter_key()))
         .unwrap();
-    timeout(Duration::from_secs(1), async {
-        while tui.lock().unwrap().toast.is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        control.submit_calls.load(Ordering::SeqCst),
-        1,
-        "subagent submit must be rejected while root /compact is running"
-    );
-    assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
+    timeout(Duration::from_secs(1), control.submit_entered.notified())
+        .await
+        .expect("child submit during root compact");
+    wait_until(
+        || tui.lock().unwrap().input.is_empty(),
+        "accepted child draft cleared",
+    )
+    .await;
+    assert_eq!(control.submit_calls.load(Ordering::SeqCst), 2);
+    assert!(tui.lock().unwrap().toast.is_none());
 
     compact_hold.notify_waiters();
     timeout(Duration::from_secs(1), async {
@@ -18375,7 +18574,7 @@ async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_ro
 
     // Also verify RewindConfirm (rewind_rx) blocks subagent submit while keeping draft.
     {
-        tui.lock().unwrap().toast = None;
+        tui.lock().unwrap().set_input("retry after rewind");
     }
     input_tx
         .send(InputEvent::RewindConfirm { target: 0 })
@@ -18397,10 +18596,10 @@ async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_ro
     .unwrap();
     assert_eq!(
         control.submit_calls.load(Ordering::SeqCst),
-        1,
+        2,
         "subagent submit must be rejected while root /rewind is running"
     );
-    assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
+    assert_eq!(tui.lock().unwrap().input.buffer(), "retry after rewind");
 
     rewind_hold.notify_waiters();
     input_tx.send(InputEvent::Eof).unwrap();

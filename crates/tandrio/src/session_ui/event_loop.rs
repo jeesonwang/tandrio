@@ -2698,6 +2698,89 @@ mod route_input_tests {
     }
 
     #[tokio::test]
+    async fn subagent_submissions_reject_tree_operations_without_queueing_or_losing_drafts() {
+        use crate::session_ui::{RewindOperation, SessionReplaceRequest};
+        use crate::session_ui_tests::test_subagent_snapshot;
+        let (mut rt, mut view, _commands, _reply) = pending_switch().await;
+        let root_id = rt.handle.session_id();
+        view.set_subagents(&[test_subagent_snapshot(
+            &root_id,
+            "child",
+            "/root/child",
+            tools::AgentStatus::Running,
+            Some("turn"),
+        )]);
+        view.open_live_subagent("child".into());
+        view.set_input("unsent draft");
+        for operation in ["model", "replace", "delete", "rewind", "reload"] {
+            match operation {
+                "model" => assert!(rt.route_receipt.is_some()),
+                "replace" => {
+                    rt.replace_phase =
+                        Some(SessionReplacePhase::Cancelling(SessionReplaceRequest {
+                            operation: crate::session_ui::UiOperation::Clearing,
+                            cwd: None,
+                            resume_path: None,
+                            abandon_path: None,
+                            create_worktree: None,
+                            remember: None,
+                            post_replace: PostReplaceAction::None,
+                        }))
+                }
+                "delete" => rt.delete_rx = Some(tokio::sync::oneshot::channel().1),
+                "rewind" => {
+                    rt.rewind_rx =
+                        Some(RewindOperation::Applying(tokio::sync::oneshot::channel().1))
+                }
+                "reload" => rt.reload_rx = Some(tokio::sync::oneshot::channel().1),
+                _ => unreachable!(),
+            }
+            for event in [
+                InputEvent::SubagentSubmit {
+                    root_session_id: root_id.clone(),
+                    session_id: "child".into(),
+                    agent_path: "/root/child".into(),
+                    expected_turn_id: Some("turn".into()),
+                    draft_generation: 1,
+                    submission: crate::ui::Submission {
+                        text: "unsent draft".into(),
+                        command_text: "unsent draft".into(),
+                        image_spans: vec![],
+                    },
+                },
+                InputEvent::SubagentSkillInvoke {
+                    root_session_id: root_id.clone(),
+                    session_id: "child".into(),
+                    agent_path: "/root/child".into(),
+                    expected_turn_id: Some("turn".into()),
+                    draft_generation: 2,
+                    name: "check".into(),
+                    args: String::new(),
+                    original_input: "/check".into(),
+                    image_spans: vec![],
+                },
+            ] {
+                view.toast = None;
+                rt.dispatch_input(event, &mut view).await;
+                assert_eq!(
+                    view.toast.as_ref().map(|t| t.text.as_str()),
+                    Some("session operation in progress. Wait for it to finish and try again."),
+                    "{operation}"
+                );
+                assert_eq!(view.input_text(), "unsent draft");
+                assert!(
+                    rt.route_input_queue.is_empty() && rt.in_flight_subagent_submits.is_empty()
+                );
+            }
+            rt.route_receipt = None;
+            rt.replace_phase = None;
+            rt.delete_rx = None;
+            rt.rewind_rx = None;
+            rt.reload_rx = None;
+        }
+    }
+
+    #[tokio::test]
     async fn route_fifo_replays_noop_then_healthy_failure_with_attachments_once() {
         let (mut rt, mut view, mut commands, first) = pending_switch().await;
         let span = protocol::ImageSpan {

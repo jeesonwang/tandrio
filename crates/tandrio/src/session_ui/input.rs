@@ -138,9 +138,15 @@ fn abort_queued_edit(
 
 impl SessionRuntime {
     fn route_input_is_control(input: &InputEvent) -> bool {
+        // Child submissions must reach their session guard immediately.
+        // Replaying them after a model switch can target a stale turn.
         matches!(
             input,
-            InputEvent::CtrlC { .. } | InputEvent::Eof | InputEvent::Error(_)
+            InputEvent::CtrlC { .. }
+                | InputEvent::Eof
+                | InputEvent::Error(_)
+                | InputEvent::SubagentSubmit { .. }
+                | InputEvent::SubagentSkillInvoke { .. }
         ) || matches!(
             input,
             InputEvent::Line(line)
@@ -223,10 +229,10 @@ impl SessionRuntime {
     }
 
     fn subagent_submit_blocked_reason(&self) -> Option<&'static str> {
+        // Manual compaction only rewrites the root session's history.
         if self.replace_phase.is_some()
             || delete_pending(&self.delete_rx, &self.after_cancel)
             || self.rewind_rx.is_some()
-            || self.compact_rx.is_some()
             || self.reload_rx.is_some()
             || self.route_receipt.is_some()
         {
