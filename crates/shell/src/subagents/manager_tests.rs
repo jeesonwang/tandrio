@@ -1098,7 +1098,10 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
     let gc_release = Arc::new(Notify::new());
     let h_a = TreeHarness::new(
         4,
-        WaitBounds::default(),
+        WaitBounds {
+            min_ms: 20,
+            ..WaitBounds::default()
+        },
         vec![],
         vec![(
             "default",
@@ -1246,6 +1249,20 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(!h_a.manager.snapshot(&build_sid).unwrap().resident);
+
+    // The evicted parent can still observe its own activity, even with input pending on root.
+    let build = h_a.manager.control_for_session(&build_sid).unwrap();
+    let root_input = h_a.root_handle.session_ref().parent_input();
+    root_input.set_pending(true);
+    let result = build.wait_agent(200, &cancel).await.unwrap();
+    assert!(!result.timed_out);
+    assert!(result
+        .message
+        .contains("[/root/build/recovery turn_result]"));
+    assert!(build.wait_agent(20, &cancel).await.unwrap().timed_out);
+    root_input.set_pending(false);
+    assert!(!h_a.manager.snapshot(&build_sid).unwrap().resident);
+    assert_eq!(h_a.manager.pending_inbox_len(&build_sid), 1);
 
     // 6. Reload /root/build via send_agent_message(Queue) -> sees grandchild TurnResult BEFORE new queued message!
     h_a.manager
@@ -1732,6 +1749,152 @@ async fn wait_agent_subscribes_before_check_honors_parent_input_without_consumin
     h.manager.on_host_shutdown_flush().await.unwrap();
     h.root_handle.shutdown().await.unwrap();
     h.root_handle.shutdown_history().await.unwrap();
+}
+
+async fn parked_review_wait(
+    before_claim: Option<SpawnTestGate>,
+) -> (TreeHarness, String, Arc<Notify>) {
+    let finish_check = Arc::new(Notify::new());
+    let review = vec![
+        calls_response(vec![make_tool_call(
+            "spawn-check",
+            "spawn_agent",
+            serde_json::json!({"task_name": "check", "message": "check file", "fork_turns": "none"}),
+        )]),
+        calls_response(vec![make_tool_call(
+            "wait",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        completed_text_response("review done"),
+    ];
+    let check = ScriptedResponse::AtRequestStart {
+        started: Arc::new(Notify::new()),
+        release: finish_check.clone(),
+        response: Box::new(completed_text_response("check done")),
+    };
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![review, vec![check]])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let parked = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(parked.clone()),
+        before_claim,
+        ..Default::default()
+    });
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "review",
+            "review changes".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("t1"),
+            "spawn-review",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), parked.notified())
+        .await
+        .expect("review must park in wait_agent");
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/review")
+        .unwrap();
+    (h, sid, finish_check)
+}
+
+async fn steer_waiting_review(h: &TreeHarness, sid: &str) -> protocol::RequestPayload {
+    let turn_id = h.manager.snapshot(sid).unwrap().active_turn_id.unwrap();
+    let steer = "look at this file first";
+    let outcome = crate::subagents::root_control(&h.manager)
+        .submit_subagent_user_message(&h.root_id, sid, steer.into(), vec![], Some(&turn_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        tools::SubagentUserSubmitOutcome::SteeredTurn { turn_id }
+    );
+    wait_for_published_result(&h.manager, sid, "review done").await;
+
+    let requests = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+    let next = &requests[2]; // spawn, wait, then the first sample after wait
+    let result = next
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(r) if r.tool_call_id == "wait" => Some(r),
+            _ => None,
+        })
+        .expect("wait result in the next model request");
+    assert_eq!(result.ok, Some(true), "{}", result.content);
+    let wait: tools::AgentWaitResult = serde_json::from_str(&result.content).unwrap();
+    assert!(!wait.timed_out);
+    assert_eq!(wait.message, "Wait interrupted by new input.");
+    assert!(next.items.iter().any(|item| matches!(
+        item, ConversationItem::User(user) if user.interjection && user.content == steer
+    )));
+    next.clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_wait_agent_human_steer_reaches_the_next_sample() {
+    let (h, sid, _finish_check) = parked_review_wait(None).await;
+    // Neither the grandchild nor the default 30s timeout can wake this wait.
+    tokio::time::timeout(Duration::from_secs(5), steer_waiting_review(&h, &sid))
+        .await
+        .expect("human steer must wake the parked child wait");
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_wait_agent_human_steer_preserves_grandchild_result_at_photo_finish() {
+    let claim = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    let (h, sid, finish_check) = parked_review_wait(Some(claim.clone())).await;
+    finish_check.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), claim.entered.notified())
+        .await
+        .expect("grandchild completion must wake review before the final activity check");
+
+    let input = h.child_handles.lock().unwrap()[&sid].parent_input();
+    let pending = input.notify().notified();
+    let drain = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_drain_gate_for(&sid, Some(drain.clone()));
+    let check_cursor = async {
+        pending.await;
+        claim.release.notify_one();
+        // Inspect the wait cursor before sampling can independently mark the result seen.
+        drain.entered.notified().await;
+        let events = h.manager.shared.tree.lock().unwrap().nodes_by_session[&sid]
+            .activity_log
+            .peek_unobserved();
+        assert!(events
+            .iter()
+            .any(|ev| ev.kind == AgentMessageKind::TurnResult
+                && ev.sender_path == "/root/review/check"));
+        h.manager.set_drain_gate(None);
+        drain.release.notify_one();
+    };
+    let (next, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(steer_waiting_review(&h, &sid), check_cursor)
+    })
+    .await
+    .expect("steer must interrupt before the grandchild result is consumed");
+    assert!(next.items.iter().any(|item| matches!(
+        item, ConversationItem::AgentMessage(m)
+            if m.kind == AgentMessageKind::TurnResult && m.body == "check done"
+    )));
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

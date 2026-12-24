@@ -5583,16 +5583,32 @@ impl AgentTreeManager {
         }
         let barrier_cancel = self.shared.fence.check_open_and_barrier_token()?;
 
-        let (activity_notify, is_root) = {
+        let activity_notify = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let _ = validate_committed_open_caller(&state, caller_session_id)?;
             let node = state
                 .nodes_by_session
                 .get(caller_session_id)
                 .ok_or(SubagentError::NotFound)?;
-            (node.activity_log.notify(), node.is_root())
+            node.activity_log.notify()
         };
-        let parent_input = self.shared.root_ref.parent_input();
+        let caller_input = self
+            .shared
+            .live_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(caller_session_id)
+            .map(|live| live.session_ref.parent_input());
+        // Evicted callers retain their activity log but have no user input to subscribe to.
+        let no_input = Notify::new();
+        let input_notify = caller_input
+            .as_ref()
+            .map_or(&no_input, |input| input.notify());
+        let input_pending = || {
+            caller_input
+                .as_ref()
+                .is_some_and(|input| input.is_pending())
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_ms);
 
         enum WaitLoopOutcome {
@@ -5622,16 +5638,14 @@ impl AgentTreeManager {
                 tokio::pin!(activity_notified);
                 activity_notified.as_mut().enable();
 
-                let parent_notified = parent_input.notify().notified();
-                tokio::pin!(parent_notified);
-                if is_root {
-                    parent_notified.as_mut().enable();
-                }
+                let input_notified = input_notify.notified();
+                tokio::pin!(input_notified);
+                input_notified.as_mut().enable();
 
                 let hooks = active_wait_hooks(&self.shared);
                 hooks.park_after_subscribe(cancel, &barrier_cancel).await?;
 
-                if is_root && parent_input.is_pending() {
+                if input_pending() {
                     WaitLoopOutcome::Interrupted
                 } else {
                     let peeked = peek_wait_activity_bounded(
@@ -5643,7 +5657,7 @@ impl AgentTreeManager {
                         &barrier_cancel,
                     )
                     .await?;
-                    if is_root && parent_input.is_pending() {
+                    if input_pending() {
                         WaitLoopOutcome::Interrupted
                     } else if !peeked.is_empty() {
                         WaitLoopOutcome::Ready {
@@ -5665,8 +5679,8 @@ impl AgentTreeManager {
                             _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
                             _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                             _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                            _ = &mut parent_notified, if is_root => {
-                                if parent_input.is_pending() {
+                            _ = &mut input_notified => {
+                                if input_pending() {
                                     WaitLoopOutcome::Interrupted
                                 } else {
                                     continue;
@@ -5680,7 +5694,7 @@ impl AgentTreeManager {
                             },
                             _ = timeout_fut => {
                                 hooks.park_on_timeout(cancel, &barrier_cancel).await?;
-                                if is_root && parent_input.is_pending() {
+                                if input_pending() {
                                     WaitLoopOutcome::Interrupted
                                 } else {
                                     let peeked = peek_wait_activity_bounded(
@@ -5692,7 +5706,7 @@ impl AgentTreeManager {
                                         &barrier_cancel,
                                     )
                                     .await?;
-                                    if is_root && parent_input.is_pending() {
+                                    if input_pending() {
                                         WaitLoopOutcome::Interrupted
                                     } else if !peeked.is_empty() {
                                         WaitLoopOutcome::Ready {
@@ -5731,7 +5745,7 @@ impl AgentTreeManager {
                     activity_woke: false,
                     ..
                 } => {
-                    // `activity_notified` and `parent_notified` are already dropped above.
+                    // `activity_notified` and `input_notified` are already dropped above.
                     commit_wait_activity_up_to(&self.shared, caller_session_id, max_seq);
                     return Ok(AgentWaitResult {
                         message: format_wait_message(clamped, effective_ms, summary),
@@ -5759,7 +5773,7 @@ impl AgentTreeManager {
                             (
                                 Some(max_seq),
                                 first_is_direct_turn
-                                    && !(is_root && parent_input.is_pending())
+                                    && !input_pending()
                                     && has_running
                                     && tokio::time::Instant::now() < deadline,
                                 hooks.coalesce_ms(),
@@ -5779,13 +5793,11 @@ impl AgentTreeManager {
                             tokio::pin!(c_act);
                             c_act.as_mut().enable();
 
-                            let c_parent = parent_input.notify().notified();
-                            tokio::pin!(c_parent);
-                            if is_root {
-                                c_parent.as_mut().enable();
-                            }
+                            let c_input = input_notify.notified();
+                            tokio::pin!(c_input);
+                            c_input.as_mut().enable();
 
-                            if is_root && parent_input.is_pending() {
+                            if input_pending() {
                                 return Ok(interrupted_result());
                             }
 
@@ -5813,8 +5825,8 @@ impl AgentTreeManager {
                                 _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
                                 _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                                 _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                                _ = &mut c_parent, if is_root => {
-                                    if parent_input.is_pending() {
+                                _ = &mut c_input => {
+                                    if input_pending() {
                                         return Ok(interrupted_result());
                                     }
                                 }
@@ -5826,8 +5838,8 @@ impl AgentTreeManager {
                         }
                     }
 
-                    // Photo-finish: check parent input, peek bounded winner batch, drop listeners, commit cursor.
-                    if is_root && parent_input.is_pending() {
+                    // Photo-finish: check caller input, peek bounded winner batch, drop listeners, commit cursor.
+                    if input_pending() {
                         return Ok(interrupted_result());
                     }
                     let seq_cap = (!should_coalesce).then_some(initial_max_seq);
@@ -5835,11 +5847,9 @@ impl AgentTreeManager {
                         let c_act = activity_notify.notified();
                         tokio::pin!(c_act);
                         c_act.as_mut().enable();
-                        let c_parent = parent_input.notify().notified();
-                        tokio::pin!(c_parent);
-                        if is_root {
-                            c_parent.as_mut().enable();
-                        }
+                        let c_input = input_notify.notified();
+                        tokio::pin!(c_input);
+                        c_input.as_mut().enable();
                         let peeked = peek_wait_activity_bounded(
                             &self.shared,
                             caller_session_id,
@@ -5849,7 +5859,7 @@ impl AgentTreeManager {
                             &barrier_cancel,
                         )
                         .await?;
-                        if is_root && parent_input.is_pending() {
+                        if input_pending() {
                             Err(interrupted_result())
                         } else if peeked.is_empty() {
                             Ok(None)
@@ -5862,7 +5872,7 @@ impl AgentTreeManager {
                     match final_delivery {
                         Err(interrupted) => return Ok(interrupted),
                         Ok(Some((summary, max_seq))) => {
-                            // `c_act` and `c_parent` are dropped before cursor advances!
+                            // `c_act` and `c_input` are dropped before cursor advances!
                             commit_wait_activity_up_to(&self.shared, caller_session_id, max_seq);
                             return Ok(AgentWaitResult {
                                 message: format_wait_message(clamped, effective_ms, summary),
