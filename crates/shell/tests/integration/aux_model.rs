@@ -2106,6 +2106,7 @@ fn classifier_keeps_current_user_scope_and_labels_agent_delegation_after_a_long_
             turn_id: Some("review".into()),
             status: None,
             body: task.into(),
+            background_tasks: None,
             truncated: false,
         }),
     ];

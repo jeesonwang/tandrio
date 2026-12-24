@@ -2716,8 +2716,13 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
             message_id,
             sender_path,
             body,
+            background_tasks,
             ..
-        } => B::fields(&(message_id, sender_path, body), limit),
+        } => B::fields(&(message_id, sender_path, body), limit).saturating_add(
+            background_tasks
+                .as_ref()
+                .map_or(0, |report| B::fields(report, limit)),
+        ),
         SessionEvent::SubagentStatusChanged { patch } => B::fields(patch, limit),
         SessionEvent::SubagentUpdated { snapshot } => {
             B::fields(snapshot, limit).saturating_add(B::fields(

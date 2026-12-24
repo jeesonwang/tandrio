@@ -900,13 +900,18 @@ impl SessionRef {
         message: protocol::AgentMessageDraft,
     ) -> chat::ChatResult<protocol::AgentMessageReceipt> {
         let chat = self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)?;
+        let report = message
+            .background_tasks
+            .as_ref()
+            .filter(|_| message.kind == protocol::AgentMessageKind::TurnResult)
+            .and_then(|report| report.clone().for_owner(&message.sender_path));
         // Followups are prompts in the recipient, not replies to fold.
         let notification = self
             .events
             .as_ref()
             .filter(|_| {
                 message.kind != protocol::AgentMessageKind::Followup
-                    && !message.body.trim().is_empty()
+                    && (!message.body.trim().is_empty() || report.is_some())
             })
             .map(|events| {
                 (
@@ -915,6 +920,7 @@ impl SessionRef {
                         message_id: message.message_id.clone(),
                         sender_path: message.sender_path.clone(),
                         body: message.body.clone(),
+                        background_tasks: report,
                         truncated: message.truncated,
                         is_result: message.kind == protocol::AgentMessageKind::TurnResult,
                     },

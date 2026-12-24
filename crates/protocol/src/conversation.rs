@@ -60,6 +60,148 @@ pub enum AgentTurnStatus {
     Interrupted,
 }
 
+/// Why the host could not complete verification or obtain a fresh report.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundReportReason {
+    ReminderLimit,
+    MaxTurns,
+    Stationarity,
+    ContextLimit,
+    DeliveryError,
+    MissingReport,
+}
+
+/// Frozen task state, separate from the outcome of the agent turn.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundReportStatus {
+    Running,
+    Completed,
+    Failed,
+    TimedOut,
+    StoppedByUser,
+    StoppedByModel,
+    SessionClosed,
+    InterruptedOnRestart,
+    Unknown,
+}
+
+/// Stop source without raw wait errors or command output.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundReportTermination {
+    Exited,
+    Signaled,
+    TimedOut,
+    UserStopped,
+    ModelStopped,
+    SessionClosed,
+    InterruptedOnRestart,
+    WaitError,
+    Unknown,
+}
+
+/// One task from a host snapshot. Use background_command_summary for commands.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskReportEntry {
+    pub task_id: String,
+    pub status: BackgroundReportStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<BackgroundReportTermination>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cleanup_unconfirmed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub output_drain_incomplete: bool,
+}
+
+/// Host-owned verification result, also usable by a root session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskReport {
+    pub owner_agent_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<BackgroundReportReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_running: Vec<BackgroundTaskReportEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_finished: Vec<BackgroundTaskReportEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<BackgroundTaskReportEntry>,
+}
+
+impl BackgroundTaskReport {
+    /// Bind the tree path and prefer blocking evidence and finished services
+    /// over stale running entries if a snapshot repeats an ID.
+    pub fn for_owner(mut self, path: &str) -> Option<Self> {
+        let mut seen = std::collections::HashSet::new();
+        for group in [
+            &mut self.unresolved,
+            &mut self.detached_finished,
+            &mut self.detached_running,
+        ] {
+            group.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+            group.retain_mut(|entry| {
+                if !seen.insert(entry.task_id.clone()) {
+                    return false;
+                }
+                if let Some(summary) = &mut entry.command_summary {
+                    *summary = background_command_summary(summary);
+                }
+                true
+            });
+        }
+        if seen.is_empty() && self.reason.is_none() {
+            return None;
+        }
+        self.owner_agent_path = path.to_owned();
+        Some(self)
+    }
+}
+
+impl AgentMessageDraft {
+    /// Only host turn results may carry reports. Never derive them from body text.
+    pub fn with_background_tasks(mut self, report: Option<BackgroundTaskReport>) -> Self {
+        self.background_tasks = match self.kind {
+            AgentMessageKind::TurnResult => report.and_then(|r| r.for_owner(&self.sender_path)),
+            AgentMessageKind::Message | AgentMessageKind::Followup => None,
+        };
+        self
+    }
+}
+
+/// Summarize a registered shell command using only known public words.
+/// Never echo arbitrary executable names, environment assignments or arguments.
+pub fn background_command_summary(command: &str) -> String {
+    let mut words = command.split_ascii_whitespace();
+    let program = words.next().unwrap_or_default();
+    let summary = match (program, words.next()) {
+        ("cargo", Some(action @ ("test" | "check" | "build" | "run" | "clippy" | "fmt"))) => {
+            format!("cargo {action}")
+        }
+        ("npm" | "pnpm" | "yarn", Some("run")) => match words.next() {
+            Some(script @ ("dev" | "watch" | "test" | "build" | "start")) => {
+                format!("{program} run {script}")
+            }
+            _ => program.to_owned(),
+        },
+        (
+            "npm" | "pnpm" | "yarn" | "cargo" | "python" | "python3" | "pytest" | "node" | "rustc"
+            | "go" | "make" | "bash" | "sh" | "zsh" | "sleep" | "curl" | "git" | "docker" | "uv",
+            _,
+        ) => program.to_owned(),
+        _ => "[redacted]".to_owned(),
+    };
+    // The vocabulary above is ASCII and each allowed combination fits in 128 bytes.
+    debug_assert!(summary.len() <= 128);
+    summary
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentMessageItem {
     pub notice_seq: u64,
@@ -74,6 +216,8 @@ pub struct AgentMessageItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentTurnStatus>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<BackgroundTaskReport>,
     #[serde(default)]
     pub truncated: bool,
 }
@@ -92,6 +236,8 @@ pub struct AgentMessageDraft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentTurnStatus>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<BackgroundTaskReport>,
     #[serde(default)]
     pub truncated: bool,
 }

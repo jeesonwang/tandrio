@@ -460,6 +460,7 @@ mod tests {
             turn_id: None,
             status: None,
             body: format!("body-{message_id}"),
+            background_tasks: None,
             truncated: false,
         }
     }

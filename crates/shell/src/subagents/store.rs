@@ -1212,6 +1212,33 @@ mod tests {
     }
 
     #[test]
+    fn bg_contract_report_wire_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SubagentStore::open(&dir.path().join("root-1.jsonl")).unwrap();
+        let id = uuid::Uuid::nil();
+        let draft: protocol::AgentMessageDraft = serde_json::from_value(serde_json::json!({
+            "message_id":"m", "sender_session_id":"worker", "sender_path":"/root/worker",
+            "recipient_session_id":"root", "recipient_path":"/root",
+            "kind":"turn_result", "status":"completed", "turn_id":"t", "body":"{}"
+        }))
+        .unwrap();
+        assert!(draft.background_tasks.is_none());
+        let draft = draft.with_background_tasks(Some(
+            serde_json::from_value(serde_json::json!({
+                "owner_agent_path":"/forged",
+                "detached_finished":[{"task_id":"b-41","status":"completed","exit_code":0}],
+                "detached_running":[{"task_id":"b-41","status":"running"}]
+            }))
+            .unwrap(),
+        ));
+        let report = draft.background_tasks.as_ref().unwrap();
+        assert_eq!(report.owner_agent_path, draft.sender_path);
+        assert!(report.detached_running.is_empty());
+        store.save_mail(id, &draft).unwrap();
+        assert_eq!(store.pending_mail().unwrap(), vec![(id, draft)]);
+    }
+
+    #[test]
     fn store_atomic_0600_roundtrip_and_nofollow_checks() {
         let dir = tempfile::tempdir().unwrap();
         let root_path = dir.path().join("root-1.jsonl");

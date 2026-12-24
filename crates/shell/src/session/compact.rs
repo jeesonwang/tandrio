@@ -3963,6 +3963,7 @@ mod tests {
             turn_id: Some("sub-1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "subagent completed".into(),
+            background_tasks: None,
             truncated: false,
         });
         let bg_notice_item =
@@ -4115,6 +4116,7 @@ mod tests {
             turn_id: Some("turn-1".into()),
             status: None,
             body: "followup task".into(),
+            background_tasks: None,
             truncated: false,
         });
         let agent_msg_note = ConversationItem::AgentMessage(protocol::AgentMessageItem {
@@ -4128,6 +4130,7 @@ mod tests {
             turn_id: None,
             status: None,
             body: "note body".into(),
+            background_tasks: None,
             truncated: false,
         });
         let agent_msg_result = ConversationItem::AgentMessage(protocol::AgentMessageItem {
@@ -4141,6 +4144,7 @@ mod tests {
             turn_id: Some("turn-2".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "leaf done".into(),
+            background_tasks: None,
             truncated: false,
         });
 

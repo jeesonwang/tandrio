@@ -4951,6 +4951,7 @@ mod tests {
                 turn_id: None,
                 status: None,
                 body: "follow up".into(),
+                background_tasks: None,
                 truncated: false,
             }),
         ];
@@ -5337,6 +5338,7 @@ mod tests {
             turn_id: None,
             status: None,
             body: "hello".into(),
+            background_tasks: None,
             truncated: false,
         });
         let initial = vec![

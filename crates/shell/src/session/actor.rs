@@ -13930,6 +13930,7 @@ mod tests {
                         turn_id: Some("t-c1".into()),
                         status: Some(protocol::AgentTurnStatus::Completed),
                         body: "arrived before user prompt".into(),
+                        background_tasks: None,
                         truncated: false,
                     })
                     .await

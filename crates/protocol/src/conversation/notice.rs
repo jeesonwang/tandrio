@@ -54,7 +54,18 @@ pub fn agent_message_fragment(msg: &AgentMessageItem) -> String {
             attrs.push_str(" recovery=\"If available, use list_agents with path_prefix set to the sender path. Check last_turn_id and truncated.\"");
         }
     }
-    let encoded_body = encode_json_string_safe(&msg.body);
+    #[derive(serde::Serialize)]
+    struct ReportBody<'a> {
+        body: &'a str,
+        background_tasks: &'a super::BackgroundTaskReport,
+    }
+    let encoded_body = match (&msg.kind, &msg.background_tasks) {
+        (AgentMessageKind::TurnResult, Some(report)) => encode_json_safe(&ReportBody {
+            body: &msg.body,
+            background_tasks: report,
+        }),
+        _ => encode_json_safe(&msg.body),
+    };
     format!("<agent_message {attrs}>\n{encoded_body}\n</agent_message>")
 }
 
@@ -148,8 +159,9 @@ pub fn sanitize_notice_inline(s: &str) -> String {
     out
 }
 
-fn encode_json_string_safe(value: &str) -> String {
-    let json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+fn encode_json_safe(value: &impl serde::Serialize) -> String {
+    let json = serde_json::to_string(value)
+        .expect("agent messages contain only JSON primitives and lists");
     let mut out = String::with_capacity(json.len());
     for ch in json.chars() {
         match ch {

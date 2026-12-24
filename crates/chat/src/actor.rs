@@ -4430,10 +4430,12 @@ async fn append_agent_message(
     payload: protocol::AgentMessagePayload,
 ) -> ChatResult<AgentMessageReceipt> {
     let protocol::AgentMessagePayload {
-        draft,
+        mut draft,
         content,
         workspace,
     } = payload;
+    let report = draft.background_tasks.take();
+    let draft = draft.with_background_tasks(report);
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let key = agent_message_dedup_key(
@@ -4457,6 +4459,7 @@ async fn append_agent_message(
         turn_id: draft.turn_id,
         status: draft.status,
         body: draft.body,
+        background_tasks: draft.background_tasks,
         truncated: draft.truncated,
     });
     if let Some(content) = content {
@@ -5258,6 +5261,7 @@ mod tests {
             turn_id: Some("t-1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: format!("concurrent agent {}", "c".repeat(400)),
+            background_tasks: None,
             truncated: false,
         })
         .await

@@ -1203,6 +1203,7 @@ pub fn preflight_child_request(
         turn_id: Some("preflight-turn".to_string()),
         status: None,
         body: initial_task.to_string(),
+        background_tasks: None,
         truncated: false,
     });
 
@@ -1607,6 +1608,7 @@ mod tests {
                 turn_id: None,
                 status: None,
                 body: "prior note".to_string(),
+                background_tasks: None,
                 truncated: false,
             }),
             ConversationItem::User(UserItem {
@@ -1733,6 +1735,7 @@ mod tests {
                 turn_id: Some("turn-1".to_string()),
                 status: None,
                 body: "investigate failure".to_string(),
+                background_tasks: None,
                 truncated: false,
             })
             .await

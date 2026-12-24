@@ -3875,6 +3875,7 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
             turn_id: Some("turn-1".to_string()),
             status: None,
             body: "schema v4 agent message".to_string(),
+            background_tasks: None,
             truncated: false,
         }),
         ConversationItem::TurnAborted(TurnAbortedItem {
@@ -10460,6 +10461,7 @@ async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
             turn_id: None,
             status: None,
             body: "follow up".into(),
+            background_tasks: None,
             truncated: false,
         },
     );
@@ -12099,6 +12101,7 @@ async fn drain_ready_continues_after_a_turn_result_exceeds_content_budget() {
                     turn_id: is_result.then(|| "review-turn".to_owned()),
                     status: is_result.then_some(protocol::AgentTurnStatus::Completed),
                     body,
+                    background_tasks: None,
                     truncated: false,
                 },
                 DeliveryTiming::Note,
@@ -12142,6 +12145,7 @@ async fn drain_ready_continues_after_a_turn_result_exceeds_content_budget() {
                     turn_id: Some("later-review".into()),
                     status: Some(protocol::AgentTurnStatus::Completed),
                     body: "Review finished.".into(),
+                    background_tasks: None,
                     truncated: false,
                 },
                 DeliveryTiming::Note,
@@ -12234,6 +12238,7 @@ async fn drain_ready_abort_mid_batch_keeps_first_envelope_committed() {
             turn_id: None,
             status: None,
             body: format!("body-{id}"),
+            background_tasks: None,
             truncated: false,
         };
         let s1 = node.inbox.enqueue(mk_draft("msg-1"), DeliveryTiming::Note);
@@ -13889,6 +13894,7 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
             turn_id: Some("t-c1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "FIRST_BODY_SECRET".into(),
+            background_tasks: None,
             truncated: false,
         };
         let seq1 = root_node.inbox.enqueue(draft1, DeliveryTiming::Note);
@@ -13916,6 +13922,7 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
             turn_id: Some("t-c2".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "SECOND_BODY_SECRET".into(),
+            background_tasks: None,
             truncated: false,
         };
         let seq2 = root_node.inbox.enqueue(draft2, DeliveryTiming::Note);
@@ -18448,6 +18455,7 @@ async fn human_started_turn_skips_parent_notice_and_wins_over_unstarted_inbox() 
             turn_id: None,
             status: None,
             body: "queued model followup".into(),
+            background_tasks: None,
             truncated: false,
         },
     );
@@ -20117,6 +20125,7 @@ async fn check_stranded_followups(host: bool) {
                     turn_id: None,
                     status: None,
                     body: "do not run".into(),
+                    background_tasks: None,
                     truncated: false,
                 },
                 DeliveryTiming::Queue,
@@ -20606,6 +20615,7 @@ async fn interrupt_agent_rolled_back_handoff_notifies_once_and_releases_slot() {
             turn_id: None,
             status: None,
             body: "never delivered".into(),
+            background_tasks: None,
             truncated: false,
         },
     );
@@ -21021,6 +21031,7 @@ async fn stop_race_completed_turn_chains_fresh_work_without_interrupt_taint() {
                 turn_id: None,
                 status: None,
                 body: "new work".into(),
+                background_tasks: None,
                 truncated: false,
             },
             DeliveryTiming::Steer,
@@ -21076,6 +21087,7 @@ async fn check_stop_before_dispatch(host: bool) {
             turn_id: None,
             status: None,
             body: "discard claimed".into(),
+            background_tasks: None,
             truncated: false,
         },
     );

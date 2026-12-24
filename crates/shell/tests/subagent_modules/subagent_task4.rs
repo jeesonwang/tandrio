@@ -166,6 +166,7 @@ fn msg_draft(
         turn_id: turn_id.map(str::to_string),
         status: Some(AgentTurnStatus::Completed),
         body: body.into(),
+        background_tasks: None,
         truncated: false,
     }
 }

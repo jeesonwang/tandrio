@@ -2139,6 +2139,7 @@ async fn settle_result_budget_failure(
             turn_id: draft.turn_id.clone(),
             status: Some(AgentTurnStatus::Errored),
             body: BODY.into(),
+            background_tasks: draft.background_tasks.clone(),
             truncated: true,
         }
     };
@@ -4105,6 +4106,7 @@ impl AgentTreeManager {
             turn_id: Some(turn_id.clone()),
             status: None,
             body: message,
+            background_tasks: None,
             truncated: false,
         };
         let inbox_seq = node.inbox.enqueue(initial_draft, DeliveryTiming::Queue);
@@ -4437,6 +4439,7 @@ impl AgentTreeManager {
             turn_id: None,
             status: None,
             body: message,
+            background_tasks: None,
             truncated: false,
         };
 
@@ -8943,6 +8946,7 @@ fn enqueue_cancelled_followup(
             turn_id: turn_id.map(str::to_owned),
             status: Some(AgentTurnStatus::Interrupted),
             body: summary.clone(),
+            background_tasks: None,
             truncated: false,
         },
         DeliveryTiming::Note,
@@ -9080,6 +9084,7 @@ fn notify_eviction_stop(
             turn_id: None,
             status: None,
             body,
+            background_tasks: None,
             truncated: false,
         }
     };
@@ -9521,6 +9526,7 @@ fn journal_terminal(
                 turn_id: Some(turn_id.to_owned()),
                 status: Some(output.status),
                 body,
+                background_tasks: None,
                 truncated,
             },
         )

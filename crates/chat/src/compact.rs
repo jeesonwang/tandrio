@@ -2110,6 +2110,7 @@ mod tests {
             turn_id: Some("sub".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "still here".into(),
+            background_tasks: None,
             truncated: false,
         });
         let notice_tokens = estimate_items_tokens(std::slice::from_ref(&notice));
@@ -2511,6 +2512,7 @@ mod tests {
             turn_id: Some("s1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "subagent msg".into(),
+            background_tasks: None,
             truncated: false,
         });
 
@@ -2586,6 +2588,7 @@ mod tests {
             turn_id: Some("turn-1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: big_body,
+            background_tasks: None,
             truncated: false,
         });
         let bg_notice =

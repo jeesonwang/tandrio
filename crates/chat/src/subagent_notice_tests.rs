@@ -31,6 +31,7 @@ fn draft(agent: &str, submission: &str, message: impl Into<String>) -> AgentMess
         turn_id: Some(submission.into()),
         status: Some(AgentTurnStatus::Completed),
         body: message.into(),
+        background_tasks: None,
         truncated: false,
     }
 }
@@ -665,6 +666,7 @@ async fn subagent_notice_survives_commit_rules() {
             turn_id: Some("lossy".into()),
             status: Some(AgentTurnStatus::Interrupted),
             body: "keep-me".into(),
+            background_tasks: None,
             truncated: false,
         }),
     ]);
@@ -686,6 +688,7 @@ fn subagent_notice_tail_rules() {
             turn_id: Some("before".into()),
             status: Some(AgentTurnStatus::Errored),
             body: "before-user".into(),
+            background_tasks: None,
             truncated: false,
         }),
         ConversationItem::user("only-user"),
@@ -710,6 +713,7 @@ fn subagent_notice_tail_rules() {
             turn_id: Some("after".into()),
             status: Some(AgentTurnStatus::Completed),
             body: "after-user".into(),
+            background_tasks: None,
             truncated: false,
         }),
     ];
@@ -1219,6 +1223,7 @@ fn agent_msg_draft(
         turn_id: turn_id.map(str::to_string),
         status: (kind == AgentMessageKind::TurnResult).then_some(AgentTurnStatus::Completed),
         body: body.into(),
+        background_tasks: None,
         truncated: false,
     }
 }
@@ -1430,6 +1435,7 @@ async fn append_agent_message_dedups_by_message_id_and_turn_result_and_upgrades_
         turn_id: inflight_draft.turn_id,
         status: inflight_draft.status,
         body: inflight_draft.body,
+        background_tasks: inflight_draft.background_tasks,
         truncated: inflight_draft.truncated,
     });
     let expected_agent_msg_tokens =
@@ -1510,6 +1516,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
         turn_id: None,
         status: None,
         body: "first task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let peer_msg = ConversationItem::AgentMessage(AgentMessageItem {
@@ -1523,6 +1530,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
         turn_id: None,
         status: None,
         body: "peer note".into(),
+        background_tasks: None,
         truncated: false,
     });
     let followup_2 = ConversationItem::AgentMessage(AgentMessageItem {
@@ -1536,6 +1544,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
         turn_id: None,
         status: None,
         body: "second task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let (old_asst, old_tool) = (
@@ -1739,6 +1748,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
         turn_id: None,
         status: None,
         body: "stale parent followup".into(),
+        background_tasks: None,
         truncated: false,
     });
     let fork_all_before_child_task = vec![
@@ -1788,6 +1798,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
         turn_id: Some("p-turn-1".into()),
         status: None,
         body: "inherited parent followup".into(),
+        background_tasks: None,
         truncated: false,
     });
     let unclosed_asst = ConversationItem::assistant("calling spawn", vec![call("c-spawn")]);
@@ -1822,6 +1833,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
         turn_id: None,
         status: None,
         body: "context note".into(),
+        background_tasks: None,
         truncated: false,
     }));
     assert_eq!(last_turn_anchor_index(&mid_turn_fork_items), None);
@@ -1837,6 +1849,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
         turn_id: Some("c-turn-1".into()),
         status: None,
         body: "child initial task".into(),
+        background_tasks: None,
         truncated: false,
     });
     mid_turn_fork_items.push(child_followup.clone());
@@ -1877,6 +1890,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
         turn_id: Some("gc-turn-1".into()),
         status: None,
         body: "grandchild task".into(),
+        background_tasks: None,
         truncated: false,
     });
     idle_gc_items.push(gc_followup);
@@ -1914,6 +1928,7 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
         turn_id: Some("t1".into()),
         status: None,
         body: "turn 1 task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let asst1 = ConversationItem::assistant("running turn 1 tool", vec![call("c-t1")]);
@@ -1930,6 +1945,7 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
         turn_id: Some("t2".into()),
         status: None,
         body: "turn 2 task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let asst2 = ConversationItem::assistant("running turn 2 tool", vec![call("c-t2")]);
@@ -2077,6 +2093,7 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
         turn_id: Some("c-t1".into()),
         status: None,
         body: "child task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let gc_followup_1 = ConversationItem::AgentMessage(AgentMessageItem {
@@ -2090,6 +2107,7 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
         turn_id: Some("gc-t1".into()),
         status: None,
         body: "grandchild task 1".into(),
+        background_tasks: None,
         truncated: false,
     });
     let gc_asst = ConversationItem::assistant("gc work", vec![call("c-gc-1")]);
@@ -2145,6 +2163,7 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
         turn_id: Some("gc-t2".into()),
         status: None,
         body: "grandchild task 2".into(),
+        background_tasks: None,
         truncated: false,
     });
     overlaid.push(gc_followup_2);
@@ -2179,6 +2198,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
         turn_id: Some("t1".into()),
         status: None,
         body: "turn 1 task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let mid_msg = ConversationItem::AgentMessage(AgentMessageItem {
@@ -2192,6 +2212,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
         turn_id: None,
         status: None,
         body: "x".repeat(400),
+        background_tasks: None,
         truncated: false,
     });
     let (kept_asst, kept_tool) = (
@@ -2276,6 +2297,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
         turn_id: Some("t2".into()),
         status: None,
         body: "turn 2 task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let (asst2, tool2) = (
@@ -2347,6 +2369,7 @@ async fn forked_aborted_unpaired_tool_call_compacts_without_concurrent_mutation(
         turn_id: None,
         status: None,
         body: "continue work".into(),
+        background_tasks: None,
         truncated: false,
     })
     .await
@@ -2524,6 +2547,7 @@ fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
         turn_id: Some("turn-m1".into()),
         status: None,
         body: "agent wakeup 1".into(),
+        background_tasks: None,
         truncated: false,
     });
     let a2 = ConversationItem::assistant("a2", vec![call("c2")]);
@@ -2540,6 +2564,7 @@ fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
         turn_id: Some("turn-m2".into()),
         status: None,
         body: "agent wakeup 2".into(),
+        background_tasks: None,
         truncated: false,
     });
     let a3 = ConversationItem::assistant("a3", Vec::new());
@@ -2623,6 +2648,7 @@ fn merge_rewind_history_mixed_compact_then_new_user_preserves_intermediate_agent
         turn_id: Some("turn-m1".into()),
         status: None,
         body: "agent wakeup 1".into(),
+        background_tasks: None,
         truncated: false,
     });
     let a2 = ConversationItem::assistant("a2", Vec::new());
@@ -2637,6 +2663,7 @@ fn merge_rewind_history_mixed_compact_then_new_user_preserves_intermediate_agent
         turn_id: Some("turn-m2".into()),
         status: None,
         body: "agent wakeup 2".into(),
+        background_tasks: None,
         truncated: false,
     });
     let a3 = ConversationItem::assistant("a3", Vec::new());
@@ -3088,4 +3115,37 @@ fn bg_contract_rewind_proofs_partial_compaction() {
         let merged = merge_rewind_history(&archive, &live);
         assert_eq!(merged, archive);
     }
+}
+
+#[tokio::test]
+async fn bg_contract_report_wire_history() {
+    let chat = open_chat().await;
+    let mut message = draft("agent", "t1", "{}");
+    message.background_tasks = Some(
+        serde_json::from_value(
+            serde_json::json!({"owner_agent_path":"/root/agent","reason":"missing_report"}),
+        )
+        .unwrap(),
+    );
+    chat.append_agent_message(message.clone()).await.unwrap();
+    let mut note = message.clone();
+    note.kind = AgentMessageKind::Message;
+    note.message_id = "ordinary".into();
+    chat.append_agent_message(note).await.unwrap();
+    let path = chat.path();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let restored = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let items = restored.items().await.unwrap();
+    let stored = notices(&items);
+    assert_eq!(stored[0].background_tasks, message.background_tasks);
+    assert!(stored[1].background_tasks.is_none());
+    assert_eq!(
+        crate::usage::estimate_items_tokens(&items[items.len() - 2..]),
+        stored
+            .iter()
+            .map(|m| protocol::agent_message_fragment(m).len())
+            .sum::<usize>()
+            .div_ceil(4) as u64
+    );
 }

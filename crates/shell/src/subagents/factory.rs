@@ -1757,6 +1757,7 @@ mod tests {
                 turn_id: Some("turn-1".to_string()),
                 status: None,
                 body: "scan repository".to_string(),
+                background_tasks: None,
                 truncated: false,
             }))
             .await

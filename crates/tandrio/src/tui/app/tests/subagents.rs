@@ -84,6 +84,7 @@ fn agent_message(id: &str, status: AgentTurnStatus, message: &str) -> Conversati
         turn_id: Some("turn-a".into()),
         status: Some(status),
         body: message.to_string(),
+        background_tasks: None,
         truncated: false,
     })
 }
@@ -1542,6 +1543,7 @@ fn offscreen_agent_replies_are_deduplicated_and_tab_reveals_markdown() {
     }
     v.draw().unwrap();
     let reply = SessionEvent::AgentMessageReceived {
+        background_tasks: None,
         message_id: "m".into(),
         sender_path: OPEN_AGENT.into(),
         body: "**Review result** and `example.txt`".into(),
@@ -1593,6 +1595,7 @@ fn discarded_or_failed_frame_keeps_unread_agent_replies() {
     }
     v.draw().unwrap();
     v.apply_event(&SessionEvent::AgentMessageReceived {
+        background_tasks: None,
         message_id: "m".into(),
         sender_path: OPEN_AGENT.into(),
         body: "Review result".into(),
@@ -1649,6 +1652,7 @@ fn subagent_reply_has_independent_fold_target_before_the_agent() {
         snapshot: running_snapshot(AgentStatus::Completed),
     });
     let reply = SessionEvent::AgentMessageReceived {
+        background_tasks: None,
         message_id: "m1".into(),
         sender_path: OPEN_AGENT.into(),
         body: "Reply first line\nReply second line".into(),
@@ -4430,6 +4434,7 @@ fn tui_history_restore_renders_agent_message_and_turn_aborted_without_duplicates
             turn_id: None,
             status: None,
             body: "NOTE-TO-ROOT".into(),
+            background_tasks: None,
             truncated: false,
         }),
         ConversationItem::TurnAborted(protocol::TurnAbortedItem {
@@ -4947,6 +4952,7 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
                 turn_id: Some("wake-1".into()),
                 status: None,
                 body: "WAKE-PROMPT-1".into(),
+                background_tasks: None,
                 truncated: false,
             }),
             ConversationItem::assistant(
@@ -4969,6 +4975,7 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
                 turn_id: Some("wake-2".into()),
                 status: None,
                 body: "WAKE-PROMPT-2".into(),
+                background_tasks: None,
                 truncated: false,
             }),
             ConversationItem::assistant(
@@ -5903,6 +5910,7 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
                 turn_id: Some("t-gc".into()),
                 status: Some(protocol::AgentTurnStatus::Completed),
                 body: "gc-done".into(),
+                background_tasks: None,
                 truncated: false,
             }),
             ConversationItem::interjection_user("mid-steer"),

@@ -547,6 +547,7 @@ impl TranscriptModel {
                 body,
                 truncated,
                 is_result,
+                ..
             } => {
                 if !message_id.is_empty()
                     && self.entries.iter().any(|entry| {

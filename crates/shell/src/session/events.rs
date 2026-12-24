@@ -613,6 +613,7 @@ pub enum SessionEvent {
         message_id: String,
         sender_path: String,
         body: String,
+        background_tasks: Option<protocol::BackgroundTaskReport>,
         truncated: bool,
         is_result: bool,
     },
@@ -4417,8 +4418,10 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
             message_id,
             sender_path,
             body,
+            background_tasks,
             ..
-        } => strings([message_id, sender_path, body]),
+        } => strings([message_id, sender_path, body])
+            .saturating_add(background_tasks.as_ref().map_or(0, |r| r.heap_bytes(false))),
         SessionEvent::SubagentUpdated { snapshot: d } => [
             &d.root_session_id,
             &d.session_id,
@@ -4663,8 +4666,10 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
             message_id,
             sender_path,
             body,
+            background_tasks,
             ..
-        } => message_id.len() + sender_path.len() + body.len(),
+        } => (message_id.len() + sender_path.len() + body.len())
+            .saturating_add(background_tasks.as_ref().map_or(0, |r| r.heap_bytes(true))),
         SessionEvent::SubagentUpdated { snapshot } => subagent_snapshot_bytes(snapshot),
         SessionEvent::SubagentTranscript { event, .. } => legacy_event_payload_bytes(event),
         SessionEvent::TaskStarted {
@@ -4755,6 +4760,26 @@ pub enum SubscribeError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bg_contract_report_wire_event_bytes() {
+        use super::*;
+        let event = SessionEvent::AgentMessageReceived {
+            message_id: String::new(),
+            sender_path: String::new(),
+            body: String::new(),
+            truncated: false,
+            is_result: true,
+            background_tasks: Some(serde_json::from_value(serde_json::json!({
+                "owner_agent_path":"/root/agent",
+                "detached_running":[{"task_id":"b-41","status":"running","command_summary":"npm run dev"}]
+            })).unwrap()),
+        };
+        let minimum = std::mem::size_of::<protocol::BackgroundTaskReportEntry>()
+            + "/root/agentb-41npm run dev".len();
+        assert!(event_payload_bytes(&event) >= minimum);
+        assert_eq!(legacy_event_payload_bytes(&event), minimum);
+    }
+
     #[test]
     fn usage_event_preserves_cache_visibility_flags_and_unknown_used() {
         use super::*;

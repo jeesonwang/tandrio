@@ -1748,6 +1748,7 @@ mod tests {
                 turn_id: None,
                 status: None,
                 body: "wake".into(),
+                background_tasks: None,
                 truncated: false,
             }),
         ];

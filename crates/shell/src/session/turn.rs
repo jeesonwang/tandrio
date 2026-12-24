@@ -4948,6 +4948,7 @@ mod tests {
                         turn_id: None,
                         status: None,
                         body: body.to_string(),
+                        background_tasks: None,
                         truncated: false,
                     },
                 });

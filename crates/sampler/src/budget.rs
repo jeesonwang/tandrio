@@ -590,6 +590,44 @@ mod tests {
     }
 
     #[test]
+    fn bg_contract_report_wire_budget() {
+        let agent_msg = protocol::AgentMessageItem {
+            notice_seq: 1,
+            message_id: "msg-1".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("turn-1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "n".repeat(40),
+            truncated: false,
+            background_tasks: Some(serde_json::from_value(serde_json::json!({
+                "owner_agent_path":"/root/agent",
+                "detached_running":[{"task_id":"b-41","status":"running","command_summary":"npm run dev"}]
+            })).unwrap()),
+        };
+        let expected_agent_fragment = protocol::agent_message_fragment(&agent_msg);
+        assert!(expected_agent_fragment.contains("b-41"));
+        for backend in [
+            protocol::ApiBackend::ChatCompletions,
+            protocol::ApiBackend::Messages,
+            protocol::ApiBackend::Responses,
+        ] {
+            let with_notice = ConversationRequest::new(
+                protocol::ProviderScope::new(backend, "test", "test-model"),
+                vec![ConversationItem::AgentMessage(agent_msg.clone())],
+                vec![],
+            );
+            assert_eq!(
+                estimate_request_token_budget(&with_notice).input_tokens(),
+                expected_agent_fragment.len().div_ceil(4) as u64
+            );
+        }
+    }
+
+    #[test]
     fn agent_message_counts_in_budget() {
         let scope = protocol::ProviderScope::new(
             protocol::ApiBackend::ChatCompletions,
@@ -609,6 +647,7 @@ mod tests {
             turn_id: Some("turn-1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "n".repeat(40),
+            background_tasks: None,
             truncated: false,
         };
         let expected_agent_fragment = protocol::agent_message_fragment(&agent_msg);
@@ -786,6 +825,7 @@ mod tests {
             turn_id: Some("turn-9".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "line1\nline2".into(),
+            background_tasks: None,
             truncated: false,
         };
         let aborted = protocol::TurnAbortedItem {
