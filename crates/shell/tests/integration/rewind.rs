@@ -939,12 +939,6 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
 
     // Compacted history case: live indices differ from rewind_history()[..cut] while proof matching survives accurately
     {
-        let compacted_items = vec![
-            protocol::ConversationItem::system("system instructions"),
-            protocol::ConversationItem::system("summary of earlier turns"),
-            protocol::ConversationItem::user("user message"),
-            protocol::ConversationItem::tool_result("surviving-compacted-proof", "proof output"),
-        ];
         let res_compact = tasks.reserve_capacity().expect("reserve compact task");
         let id_compact = tasks.register_reserved(
             res_compact,
@@ -953,6 +947,47 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             Arc::new(std::sync::Mutex::new(String::new())),
             None,
         );
+        tasks.commit_terminal(
+            &id_compact,
+            tools::TerminationReason::Exited(0),
+            false,
+            false,
+            None,
+        );
+        let mut display = serde_json::to_value(tools::ToolDisplayData::Task(tools::TaskDisplay {
+            tasks: vec![tools::TaskItem {
+                id: id_compact.clone(),
+                status: tools::ToolDisplayStatus::Completed { exit_code: Some(0) },
+                output: String::new(),
+                output_truncated: false,
+            }],
+        }))
+        .unwrap();
+        display["executed_tool"] = serde_json::json!({
+            "version": 1, "name": "get_task_output", "origin": "builtin", "bridged": false
+        });
+        let compacted_items = vec![
+            ConversationItem::system("system instructions"),
+            ConversationItem::system("summary of earlier turns"),
+            ConversationItem::user("user message"),
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "surviving-compacted-proof".into(),
+                    name: "get_task_output".into(),
+                    arguments: serde_json::json!({"task_id":id_compact}).to_string(),
+                }],
+            ),
+            ConversationItem::ToolResult(protocol::ToolResultItem {
+                tool_call_id: "surviving-compacted-proof".into(),
+                content: "exit: 0".into(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: Some(display),
+                control: None,
+            }),
+        ];
         let mut coord = coordinator.lock().unwrap();
         coord.on_task_started(
             tools::TaskStartEvent {

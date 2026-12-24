@@ -1121,6 +1121,7 @@ impl SessionTaskCoordinator {
         self.settled.send_replace(());
         let mut surviving_notices = std::collections::HashSet::new();
         let mut surviving_results = Vec::new();
+        let mut legacy_results = std::collections::HashSet::new();
         let mut surviving_launches = std::collections::HashSet::new();
         for item in surviving_items {
             match item {
@@ -1139,6 +1140,9 @@ impl SessionTaskCoordinator {
                     if let Some(rows) = result.display.as_ref().and_then(|d| d.get("task_delivery"))
                     {
                         surviving_results.extend(validated_tool_proofs(result, rows));
+                    } else if let Some((task_id, _)) = chat::usage::legacy_task_exit(result) {
+                        // A provider can reuse a call ID for a different task.
+                        legacy_results.insert((&result.tool_call_id, task_id));
                     }
                 }
                 protocol::ConversationItem::BackgroundTaskNotice(notice) => {
@@ -1208,8 +1212,8 @@ impl SessionTaskCoordinator {
                                 &record.task_id,
                             )),
                             DeliveryProofKind::Builtin { .. } => surviving_results.contains(proof),
-                            DeliveryProofKind::ToolResultCallId(ref id) => {
-                                surviving_tool_call_ids.contains(id)
+                            DeliveryProofKind::ToolResultCallId(id) => {
+                                legacy_results.contains(&(id, record.task_id.clone()))
                             }
                             DeliveryProofKind::RestoredSettled => false,
                         };
@@ -2081,6 +2085,85 @@ mod tests {
         assert_eq!(registry.undelivered_count(), 0);
     }
 
+    fn make_task_display(tid: &str) -> serde_json::Value {
+        let mut val = serde_json::to_value(tools::ToolDisplayData::Task(tools::TaskDisplay {
+            tasks: vec![tools::TaskItem {
+                id: tid.to_string(),
+                status: tools::ToolDisplayStatus::Completed { exit_code: Some(0) },
+                output: String::new(),
+                output_truncated: false,
+            }],
+        }))
+        .unwrap();
+        val["executed_tool"] = serde_json::json!({
+            "version": 1,
+            "name": "get_task_output",
+            "origin": "builtin",
+            "bridged": true
+        });
+        val
+    }
+
+    #[test]
+    fn bg_contract_rewind_proofs_reused_legacy_call_id() {
+        use protocol::{ConversationItem as Item, ToolCall};
+        let mut history = vec![
+            Item::indexed_user("start", 1),
+            Item::assistant(
+                "",
+                vec![ToolCall {
+                    id: "launch".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+        ];
+        let mut snap = dummy_snapshot("target", TerminationReason::Exited(0));
+        snap.tool_call_id = Some("launch".into());
+        let registry = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        let mut cut = 0;
+        for task in ["other", "target"] {
+            if task == "target" {
+                cut = history.len();
+                history.push(Item::indexed_user("check again", 2));
+            }
+            history.push(Item::assistant(
+                "",
+                vec![ToolCall {
+                    id: "reused".into(),
+                    name: "tool_call".into(),
+                    arguments:
+                        serde_json::json!({"name":"get_task_output","arguments":{"task_id":task}})
+                            .to_string(),
+                }],
+            ));
+            history.push(Item::ToolResult(protocol::ToolResultItem {
+                tool_call_id: "reused".into(),
+                content: format!("=== {task} ===\nexit: 0"),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: Some(make_task_display(task)),
+                control: None,
+            }));
+        }
+        c.restore_from_history(std::slice::from_ref(&snap), &history, &registry);
+        assert!(matches!(
+            c.get_task("target").unwrap().delivery,
+            DeliveryState::Delivered { .. }
+        ));
+        c.on_rewind_committed(2, &history[..cut], &registry);
+        assert_eq!(
+            c.get_task("target").unwrap().delivery,
+            DeliveryState::Pending
+        );
+        assert_eq!(c.pending_tasks(), ["target"]);
+        let mut restarted = SessionTaskCoordinator::new();
+        restarted.restore_from_history(&[snap], &history[..cut], &TaskRegistry::new());
+        assert_eq!(c.pending_tasks(), restarted.pending_tasks());
+    }
+
     #[test]
     fn restore_from_history_recognizes_bridged_casefolded_and_empty_id_task_observation_and_rejects_mcp(
     ) {
@@ -2096,25 +2179,6 @@ mod tests {
         store.register_task(&id_bridged, Some(snap_bridged.clone()));
         store.register_task(&id_mcp, Some(snap_mcp.clone()));
         let registry = TaskRegistry::new().with_log_store(store);
-
-        let make_task_display = |tid: &str| {
-            let mut val = serde_json::to_value(tools::ToolDisplayData::Task(tools::TaskDisplay {
-                tasks: vec![tools::TaskItem {
-                    id: tid.to_string(),
-                    status: tools::ToolDisplayStatus::Completed { exit_code: Some(0) },
-                    output: String::new(),
-                    output_truncated: false,
-                }],
-            }))
-            .unwrap();
-            val["executed_tool"] = serde_json::json!({
-                "version": 1,
-                "name": "get_task_output",
-                "origin": "builtin",
-                "bridged": true
-            });
-            val
-        };
 
         let history = vec![
             protocol::ConversationItem::indexed_user("check", 1),
