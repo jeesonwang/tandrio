@@ -90,7 +90,6 @@ impl AgentSnapshot {
             activity_summary: None,
             segment_started_at: None,
             segment_elapsed_ms: None,
-            can_background_bash: self.can_background_bash,
         }
     }
 }
@@ -558,12 +557,6 @@ pub struct AgentSnapshot {
     pub segment_elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing)]
     pub waiting_for_approval: bool,
-    #[serde(default = "default_true", skip_serializing)]
-    pub can_background_bash: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

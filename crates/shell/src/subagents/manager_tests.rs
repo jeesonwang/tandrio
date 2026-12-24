@@ -6237,22 +6237,6 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     .await;
     f.sync_child_paths().await;
     let worker_ref = f.child_ref("/root/worker");
-    let snaps = f.manager.snapshots().await.unwrap();
-    let worker_snap = snaps
-        .iter()
-        .find(|s| s.canonical_path == "/root/worker")
-        .expect("worker snapshot");
-    let gc_snap = snaps
-        .iter()
-        .find(|s| s.canonical_path == "/root/worker/gc")
-        .expect("grandchild snapshot");
-    assert!(
-        !worker_snap.can_background_bash && !gc_snap.can_background_bash,
-        "foreground-only restriction must propagate to AgentSnapshot.can_background_bash: worker={}, gc={}",
-        worker_snap.can_background_bash,
-        gc_snap.can_background_bash
-    );
-
     let gc_ref = f.child_ref("/root/worker/gc");
 
     let child_reqs = f.child_probes.lock().unwrap()["fg_delegator"][0].captured_requests();
@@ -6310,30 +6294,41 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     );
     assert!(worker_ref.running_tasks().is_empty() && gc_ref.running_tasks().is_empty());
 
-    let worker_snap_req = &child_reqs.last().unwrap().items;
-    let has_fg_ok = worker_snap_req
-        .iter()
-        .any(|item| format!("{item:?}").contains("fg-ok"));
-    let has_skill_body = worker_snap_req
-        .iter()
-        .any(|item| format!("{item:?}").contains("SECRET_SKILL_BODY"));
-    assert!(
-        has_fg_ok,
-        "foreground bash output missing in worker transcript"
-    );
-    assert!(
-        !has_skill_body,
-        "denied load_skill must never reach handler or return skill body"
-    );
-
-    let gc_snap_req = &gc_reqs.last().unwrap().items;
-    let has_gc_fg_ok = gc_snap_req
-        .iter()
-        .any(|item| format!("{item:?}").contains("gc-fg-ok"));
-    assert!(
-        has_gc_fg_ok,
-        "foreground bash output missing in grandchild transcript"
-    );
+    // Check the actual results returned to each model, including both background modes.
+    for (req, prefix, expected) in [
+        (&child_reqs[1], "call", "fg-ok"),
+        (&gc_reqs[1], "gc", "gc-fg-ok"),
+    ] {
+        let result = |suffix: &str| {
+            let id = format!("{prefix}-{suffix}");
+            req.items
+                .iter()
+                .find_map(|item| match item {
+                    ConversationItem::ToolResult(r) if r.tool_call_id == id => Some(r),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing tool result for {id}"))
+        };
+        let foreground = result("fg");
+        assert_eq!(foreground.ok, Some(true), "{}", foreground.content);
+        assert!(foreground.content.contains(expected));
+        for suffix in ["bg-0", "bg-50"] {
+            let rejected = result(suffix);
+            assert_eq!(
+                rejected.ok,
+                Some(false),
+                "{prefix}-{suffix}: {}",
+                rejected.content
+            );
+        }
+        assert_eq!(result("skill").ok, Some(false));
+        assert!(
+            !req.items
+                .iter()
+                .any(|item| format!("{item:?}").contains("SECRET_SKILL_BODY")),
+            "denied load_skill must never reach handler or return skill body"
+        );
+    }
 
     f.root_handle.shutdown().await.unwrap();
 }

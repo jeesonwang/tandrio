@@ -18053,7 +18053,6 @@ pub(crate) fn test_subagent_snapshot(
         segment_started_at: None,
         segment_elapsed_ms: None,
         waiting_for_approval: false,
-        can_background_bash: true,
     }
 }
 
@@ -23497,7 +23496,6 @@ mod resume_live_source_tests {
                 segment_started_at: None,
                 segment_elapsed_ms: None,
                 waiting_for_approval: false,
-                can_background_bash: true,
             }]);
             assert!(!tui.overlay_open(OverlayKind::Changes));
             tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
@@ -23689,7 +23687,6 @@ mod resume_live_source_tests {
             segment_started_at: None,
             segment_elapsed_ms: None,
             waiting_for_approval: false,
-            can_background_bash: true,
         }]);
         tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
         assert!(tui.handle_crossterm(enter_key()).is_none());

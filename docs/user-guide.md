@@ -76,7 +76,7 @@ selected command or inserts the selected file, like `Enter`; `Ctrl+O` and
 | `Alt+F`, `Ctrl+→`, or `Alt+→` | Move right by one word |
 | `Backspace` or `Ctrl+H` | Delete behind the cursor |
 | `Delete` or `Ctrl+D` | Delete ahead of the cursor |
-| `Alt+Backspace` or `Control+Backspace` | Delete the previous word |
+| `Alt+Backspace` or `Ctrl+Backspace` | Delete the previous word |
 | `Alt+D`, `Super+D`, or `Ctrl+Delete` | Delete the next word |
 | `Ctrl+W` | Cut back to the previous whitespace-delimited word |
 | `Ctrl+U` | Cut back to the start of the line. At the start of a line, join it to the previous line |

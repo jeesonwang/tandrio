@@ -340,10 +340,6 @@ impl TreeNode {
                 self.segment_elapsed_ms
             },
             waiting_for_approval: resident && waiting_for_approval,
-            can_background_bash: self
-                .creation_config
-                .as_ref()
-                .is_none_or(|cfg| cfg.can_background_bash),
         }
     }
 }

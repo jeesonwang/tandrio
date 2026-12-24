@@ -273,7 +273,7 @@ fn short_hint<'a>(key: &str, full: &'a str, width: usize) -> &'a str {
         "Ctrl+U" => "cut to start",
         "Ctrl+K" => "cut to end",
         "Ctrl+W" => "cut word",
-        "Control+Backspace" => "delete back",
+        "Ctrl+Backspace" => "delete back",
         "Ctrl+Delete" => "delete word",
         "Ctrl+Y" => "paste cut",
         _ => full,
@@ -664,6 +664,23 @@ mod tests {
             queued: &[],
             cwd: Path::new("."),
             subagents: &[],
+        }
+    }
+
+    #[test]
+    fn help_search_finds_ctrl_backspace_by_key_and_modifier() {
+        let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows("sess");
+        let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
+        for query in ["Ctrl+Backspace", "ctrl+", "Backspace"] {
+            let mut list = ModalListState::new();
+            push_query_paste(&mut list, query.chars());
+            assert!(
+                visible_rows(&groups, &list).iter().any(|row| matches!(
+                    row,
+                    VisibleRow::Leaf { item_id, .. } if item_id == "Ctrl+Backspace"
+                )),
+                "missing delete-previous-word shortcut for {query}"
+            );
         }
     }
 

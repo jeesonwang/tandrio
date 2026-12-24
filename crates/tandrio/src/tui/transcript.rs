@@ -3865,7 +3865,6 @@ mod tests {
             segment_started_at: Some(now().to_rfc3339()),
             segment_elapsed_ms: None,
             waiting_for_approval: false,
-            can_background_bash: true,
         };
         t.push_entry(subagent_row_entry(
             EntryId(99),
@@ -3967,7 +3966,6 @@ mod tests {
             segment_started_at: Some(now().to_rfc3339()),
             segment_elapsed_ms: None,
             waiting_for_approval: false,
-            can_background_bash: true,
         };
         t.push_entry(subagent_row_entry(
             EntryId(101),
@@ -4037,7 +4035,6 @@ mod tests {
             segment_started_at: Some(t0.to_rfc3339()),
             segment_elapsed_ms: Some(120_000),
             waiting_for_approval: false,
-            can_background_bash: true,
         };
         t.push_entry(subagent_row_entry(
             EntryId(101),

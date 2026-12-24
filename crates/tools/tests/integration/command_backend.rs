@@ -1983,6 +1983,89 @@ async fn kill_all_signals_term_ignoring_commands_together() {
 }
 
 #[tokio::test]
+async fn external_delayed_background_promotes_spilled_log_before_appending() {
+    // Use the external CommandBackend path with a real process. Hold spawn until
+    // the prefix is on disk, so the block timer cannot race the initial spill.
+    struct SpillBeforeReturn {
+        store: Arc<tools::TaskLogStore>,
+        log_dir: std::path::PathBuf,
+    }
+
+    impl SpillBeforeReturn {
+        fn foreground_log(&self) -> Option<std::path::PathBuf> {
+            std::fs::read_dir(&self.log_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("fg-")
+                })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandBackend for SpillBeforeReturn {
+        async fn spawn(
+            &self,
+            spec: CommandSpec,
+            cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+            let handle = NativeCommandBackend::new().spawn(spec, cancel).await?;
+            wait_stdout_at_least(handle.as_ref(), PREFIX_LEN as u64).await;
+            self.store.flush().await.unwrap();
+            let path = self.foreground_log().expect("foreground output must spill");
+            assert_eq!(std::fs::read(path).unwrap().len(), PREFIX_LEN);
+            Ok(handle)
+        }
+    }
+
+    const PREFIX_LEN: usize = tools::MAX_DISPLAY_BYTES + 1;
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.jsonl");
+    let store =
+        Arc::new(tools::TaskLogStore::new_persistent(&session, Default::default()).unwrap());
+    let backend = Arc::new(SpillBeforeReturn {
+        store: store.clone(),
+        log_dir: tools::task_dir_for(&session),
+    });
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(store.clone()));
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        backend.clone(),
+    );
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: format!("printf '%0{PREFIX_LEN}d' 1; while [ ! -f release ]; do sleep 0.02; done; echo POST_DONE"),
+                timeout: Some(10_000),
+                description: None,
+                block_until_ms: Some(10),
+            },
+        )
+        .await;
+    assert!(started.ok, "{}", started.prompt_text);
+    let id = task_id(&started.prompt_text);
+    store.flush().await.unwrap();
+    assert!(backend.foreground_log().is_none());
+    let path = store.log_path_for(&id).unwrap();
+    let prefix = format!("{:0PREFIX_LEN$}", 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), prefix);
+
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    let waited = tasks.wait_all(&[id], 5_000).await;
+    assert_eq!(waited[0].1.as_ref().unwrap().status, TaskStatus::Exited(0));
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("{prefix}POST_DONE\n")
+    );
+    store.quiesce_for_delete().await;
+}
+
+#[tokio::test]
 async fn external_background_bash_writes_task_log_store_for_paginated_output() {
     struct MockExternalHandle {
         done: Arc<Notify>,

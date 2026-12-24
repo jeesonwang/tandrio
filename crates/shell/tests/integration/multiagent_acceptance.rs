@@ -10876,14 +10876,18 @@ async fn bash_only_role_cannot_start_unobservable_background_tasks() {
     .await;
     let _ = prompt_outcome(&f.root_handle, "fg", "check").await;
     let child = wait_for_status(f.control().as_ref(), "/root/fg", AgentStatus::Completed).await;
-    assert!(!child.can_background_bash);
+    let record = f.store().read_record(&child.session_id).unwrap();
+    assert!(!record.creation_config.can_background_bash);
     let reqs = f.child_probes.lock().unwrap()["foreground"][0].captured_requests();
     let spec = reqs[0].tools.iter().find(|t| t.name == "bash").unwrap();
     assert!(!spec.description.contains("get_task_output"));
     assert!(spec.parameters["properties"]
         .get("block_until_ms")
         .is_none());
-    assert!(reqs[1].items.iter().any(|i|matches!(i,ConversationItem::ToolResult(t) if t.tool_call_id=="attempt" && t.ok==Some(false))));
+    assert!(reqs[1].items.iter().any(|item| matches!(
+        item, ConversationItem::ToolResult(t) if t.tool_call_id == "attempt" && t.ok == Some(false)
+    )));
+    assert!(f.root_handle.list_tree_tasks().await.unwrap().is_empty());
     f.root_handle.shutdown_tree_with_report().await.unwrap();
 }
 
