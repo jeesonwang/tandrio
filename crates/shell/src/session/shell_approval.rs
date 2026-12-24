@@ -180,10 +180,12 @@ pub(super) async fn prepare_shell_approval(
         &state,
         read_only,
     ));
-    let command = args
-        .get("command")
-        .and_then(Value::as_str)
-        .ok_or(ShellApprovalFailure::BackendFailure)?;
+    let request = tools::implementations::bash::BashArgs::parse_for_role(
+        args,
+        ctx.bridge.can_background_bash(),
+    )
+    .map_err(ShellApprovalFailure::Denied)?;
+    let command = request.command.as_str();
     let context = ShellAnalysisContext {
         cwd: &state.cwd,
         exports: exports.as_deref().unwrap_or_default(),

@@ -113,6 +113,9 @@ impl RegisteredTool {
         session_home: Option<&Path>,
         args: serde_json::Value,
     ) -> Result<PreparedAccess, PrepareError> {
+        self.tool
+            .validate_preflight(&args)
+            .map_err(|message| PrepareError::InvalidArguments { message })?;
         if self.origin == ToolOrigin::Builtin && self.tool.id() == "spawn_agent" {
             serde_json::from_value::<crate::SpawnAgentArgs>(args.clone())
                 .map_err(|e| e.to_string())

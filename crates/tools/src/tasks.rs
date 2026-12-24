@@ -107,8 +107,38 @@ pub enum CapacityError {
     ShuttingDown,
 }
 
+/// How a process entered the registry. Reservations have no task record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOrigin {
+    Background,
+    CleanupOnly,
+    #[default]
+    Unknown,
+}
+
+/// Immutable lifecycle policy assigned when a task is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskRegistration {
+    pub origin: TaskOrigin,
+    pub detached: bool,
+}
+
+impl TaskRegistration {
+    pub fn background(detached: bool) -> Self {
+        Self {
+            origin: TaskOrigin::Background,
+            detached,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecordSnapshot {
+    #[serde(default)]
+    pub origin: TaskOrigin,
+    #[serde(default)]
+    pub detached: bool,
     pub id: String,
     pub tool_call_id: Option<String>,
     pub owner_session_id: Option<String>,
@@ -138,6 +168,10 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStartEvent {
+    #[serde(default)]
+    pub origin: TaskOrigin,
+    #[serde(default)]
+    pub detached: bool,
     pub id: String,
     pub command: String,
     pub description: Option<String>,
@@ -309,6 +343,7 @@ pub struct RunningTaskSnapshot {
 }
 
 pub struct BackgroundTask {
+    pub registration: TaskRegistration,
     pub command: String,
     pub handle: Option<Arc<dyn CommandHandle>>,
     pub description: Option<String>,
@@ -366,6 +401,7 @@ impl BackgroundTask {
             | TaskStatus::OutputFailed { .. } => None,
         };
         Self {
+            registration: TaskRegistration::background(false),
             command,
             handle: None,
             description: None,
@@ -576,7 +612,16 @@ impl TaskRegistry {
         output: Arc<Mutex<String>>,
         description: Option<String>,
     ) -> String {
-        self.register_reserved_full(reservation, command, pgid, output, description, None, None)
+        self.register_reserved_full(
+            reservation,
+            command,
+            pgid,
+            output,
+            description,
+            None,
+            None,
+            TaskRegistration::background(false),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -589,6 +634,7 @@ impl TaskRegistry {
         description: Option<String>,
         tool_call_id: Option<String>,
         cwd: Option<String>,
+        registration: TaskRegistration,
     ) -> String {
         reservation.active_reserved = false;
         reservation.undelivered_reserved = false;
@@ -608,6 +654,7 @@ impl TaskRegistry {
             .clone();
 
         let task = BackgroundTask {
+            registration,
             command: command.clone(),
             handle: None,
             description: description.clone(),
@@ -639,6 +686,8 @@ impl TaskRegistry {
         };
 
         let start_event = TaskStartEvent {
+            origin: task.registration.origin,
+            detached: task.registration.detached,
             id: id.clone(),
             command,
             description,
@@ -678,6 +727,8 @@ impl TaskRegistry {
         let id = format!("b-{}", uuid::Uuid::now_v7());
         let is_running = task.status.lock().expect("status").is_running();
         let start_event = TaskStartEvent {
+            origin: task.registration.origin,
+            detached: task.registration.detached,
             id: id.clone(),
             command: task.command.clone(),
             description: task.description.clone(),
@@ -922,6 +973,7 @@ impl TaskRegistry {
         description: Option<String>,
         tool_call_id: Option<String>,
         cwd: Option<String>,
+        registration: TaskRegistration,
     ) -> String {
         reservation.active_reserved = false;
         reservation.undelivered_reserved = false;
@@ -942,6 +994,7 @@ impl TaskRegistry {
 
         let pgid = handle.local_process_group().unwrap_or_default();
         let task = BackgroundTask {
+            registration,
             command: command.clone(),
             handle: Some(handle),
             description: description.clone(),
@@ -973,6 +1026,8 @@ impl TaskRegistry {
         };
 
         let start_event = TaskStartEvent {
+            origin: task.registration.origin,
+            detached: task.registration.detached,
             id: id.clone(),
             command,
             description,
@@ -1011,6 +1066,17 @@ impl TaskRegistry {
         output: Arc<Mutex<String>>,
         status: TaskStatus,
     ) -> String {
+        self.retain_external_task_for_call(command, handle, output, status, None)
+    }
+
+    pub(crate) fn retain_external_task_for_call(
+        &self,
+        command: String,
+        handle: Arc<dyn CommandHandle>,
+        output: Arc<Mutex<String>>,
+        status: TaskStatus,
+        tool_call_id: Option<String>,
+    ) -> String {
         let (terminal_tx, terminal_rx) = watch::channel(None);
         let started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1027,10 +1093,14 @@ impl TaskRegistry {
             TaskStatus::Unconfirmed | TaskStatus::CleanupUnconfirmed { .. }
         );
         self.insert(BackgroundTask {
+            registration: TaskRegistration {
+                origin: TaskOrigin::CleanupOnly,
+                detached: false,
+            },
             command,
             handle: Some(handle),
             description: None,
-            tool_call_id: None,
+            tool_call_id,
             owner_session_id,
             cwd: None,
             started_at_ms,
@@ -1170,6 +1240,8 @@ impl TaskRegistry {
             output.clone()
         };
         Some(TaskRecordSnapshot {
+            origin: task.registration.origin,
+            detached: task.registration.detached,
             id: id.to_string(),
             tool_call_id: task.tool_call_id.clone(),
             owner_session_id: task.owner_session_id.clone(),
@@ -1929,6 +2001,7 @@ mod tests {
     fn completed_task(seq: u64) -> BackgroundTask {
         let (terminal_tx, terminal_rx) = watch::channel(None);
         BackgroundTask {
+            registration: TaskRegistration::background(false),
             command: format!("command-{seq}"),
             handle: Some(idle_handle()),
             description: None,

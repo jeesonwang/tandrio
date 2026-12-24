@@ -3781,6 +3781,8 @@ mod tests {
     #[test]
     fn runtime_reminder_lists_tasks_and_files() {
         let tasks = vec![TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: "b-1".into(),
             command: "sleep 8".into(),
             tool_call_id: None,
@@ -3817,6 +3819,8 @@ mod tests {
         let mut tasks = Vec::new();
         for i in 1..=25 {
             tasks.push(TaskRecordSnapshot {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: format!("b-delivered-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
@@ -3840,6 +3844,8 @@ mod tests {
         // 2 running tasks
         for i in 1..=2 {
             tasks.push(TaskRecordSnapshot {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: format!("b-running-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
@@ -3863,6 +3869,8 @@ mod tests {
         // 2 undelivered tasks
         for i in 1..=2 {
             tasks.push(TaskRecordSnapshot {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: format!("b-undelivered-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
@@ -3885,6 +3893,8 @@ mod tests {
         }
         // 1 pruned branch task
         tasks.push(TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: "b-discarded-1".into(),
             tool_call_id: None,
             owner_session_id: None,

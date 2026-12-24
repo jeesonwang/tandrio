@@ -688,6 +688,7 @@ async fn item3_concurrent_32_tasks_shutdown_under_budget() {
                 command: "sleep 30".into(),
                 timeout: None,
                 description: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1219,6 +1220,8 @@ async fn item6_get_task_output_timeout_running_stays_pending() {
 
     coordinator.on_task_started(
         tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: task_id.clone(),
             command: "sleep 10".into(),
             description: None,
@@ -1249,6 +1252,8 @@ async fn item6_chat_persistence_error_unreserves_without_dropping() {
     );
     coordinator.on_task_started(
         tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: task_id.clone(),
             command: "echo 1".into(),
             description: None,
@@ -1602,6 +1607,8 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
     );
     coordinator.on_task_started(
         tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: t1_id.clone(),
             command: "task 1".into(),
             description: None,
@@ -1642,6 +1649,8 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
     );
     coordinator.on_task_started(
         tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: t2_id.clone(),
             command: "task 2".into(),
             description: None,
@@ -1681,6 +1690,8 @@ async fn item8_rewind_256_boundary_non_failing() {
         );
         coordinator.on_task_started(
             tools::TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: id.clone(),
                 command: format!("task {i}"),
                 description: None,
@@ -2131,6 +2142,7 @@ async fn reopening_session_delivers_previously_pending_completion_on_next_prompt
         None,
         Some("bash-call".into()),
         None,
+        tools::TaskRegistration::background(false),
     );
     registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
     first.shutdown().await.unwrap();

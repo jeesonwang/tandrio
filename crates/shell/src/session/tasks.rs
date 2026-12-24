@@ -793,6 +793,8 @@ mod tests {
 
     fn dummy_snapshot(id: &str, termination: TerminationReason) -> TaskRecordSnapshot {
         TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: id.to_string(),
             command: "echo test".to_string(),
             description: Some(format!("task {id}")),
@@ -906,6 +908,8 @@ mod tests {
 
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-1".into(),
                 command: "echo wake".into(),
                 description: None,
@@ -968,6 +972,8 @@ mod tests {
         // 2 tasks start and complete
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-1".into(),
                 command: "echo 1".into(),
                 description: None,
@@ -981,6 +987,8 @@ mod tests {
         );
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-2".into(),
                 command: "echo 2".into(),
                 description: None,
@@ -1028,6 +1036,8 @@ mod tests {
             let id = format!("b-{i}");
             coordinator.on_task_started(
                 TaskStartEvent {
+                    origin: tools::TaskOrigin::Background,
+                    detached: false,
                     id: id.clone(),
                     command: format!("echo {i}"),
                     description: None,
@@ -1099,6 +1109,8 @@ mod tests {
 
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-1".into(),
                 command: "echo test".into(),
                 description: None,
@@ -1152,6 +1164,8 @@ mod tests {
 
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-2".into(),
                 command: "echo 2".into(),
                 description: None,
@@ -1427,6 +1441,8 @@ mod notice_budget_regression {
             tools::TaskStatus::Running,
         );
         let start = TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: id.clone(),
             command: "cmd".into(),
             description: None,

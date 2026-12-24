@@ -12084,6 +12084,8 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     rt.handle = handle;
 
     let active_task = tools::TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "task-active-1".into(),
         tool_call_id: None,
         owner_session_id: Some(active_session_id.into()),
@@ -12200,6 +12202,8 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
 
     // 4. Verify live overlay refresh on TaskStarted / TaskCompleted when panel is open
     let start_event = SessionEvent::TaskStarted {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         session_id: rt.handle.session_id(),
         task_id: "task-active-1".into(),
         command: "cargo build".into(),
@@ -12311,6 +12315,8 @@ async fn tasks_overlay_inspects_and_kills_background_task() {
             match cmd {
                 SessionCommand::ListTasks { respond_to } => {
                     let _ = respond_to.send(Ok(vec![tools::TaskRecordSnapshot {
+                        origin: tools::TaskOrigin::Background,
+                        detached: false,
                         id: "task-ui-1".into(),
                         tool_call_id: Some("call-bg-1".into()),
                         owner_session_id: Some("session-tasks".into()),
@@ -12420,6 +12426,8 @@ async fn task_refresh_errors_do_not_interrupt_output_or_repeat() {
     view.hosted = true;
     view.tasks_open.store(true, Ordering::SeqCst);
     let event = SessionEvent::TaskStarted {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         session_id: "dummy".into(),
         task_id: "task".into(),
         tool_call_id: None,
@@ -13067,6 +13075,8 @@ async fn apply_task_lifecycle_event_refreshes_tasks_overlay_for_subagent_task_ev
             agent_id: "sid-child-1".into(),
             correlation: corr.clone(),
             event: Box::new(SessionEvent::TaskStarted {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 session_id: "sid-child-1".into(),
                 task_id: "child-task-1".into(),
                 tool_call_id: None,
@@ -17362,6 +17372,8 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
         .any(|s| s.state == crate::ui::RailTaskLoadState::Loading && s.records.is_none()));
     first
         .send(Ok(vec![tools::TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: "done".into(),
             tool_call_id: None,
             owner_session_id: Some("rail-root".into()),
@@ -17481,6 +17493,8 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
     }
     event_tx
         .send(SessionEvent::TaskStarted {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             session_id: "rail-root".into(),
             task_id: "next".into(),
             command: "next command".into(),

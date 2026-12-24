@@ -203,9 +203,10 @@ pub use task_logs::{
 pub use tasks::{
     BackgroundTask, CapacityError, KillOutcome, LogAvailability, RunningTaskSnapshot,
     ShutdownCleanupReport, StopOrigin, TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent,
-    TaskPhase, TaskRecordSnapshot, TaskRegistry, TaskReservation, TaskSnapshot, TaskStartEvent,
-    TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS,
-    MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
+    TaskOrigin, TaskPhase, TaskRecordSnapshot, TaskRegistration, TaskRegistry, TaskReservation,
+    TaskSnapshot, TaskStartEvent, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN,
+    MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS, MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET, SIGTERM_GRACE,
+    STOP_POST_KILL_DRAIN,
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ClassifierProjection, ImageStore,

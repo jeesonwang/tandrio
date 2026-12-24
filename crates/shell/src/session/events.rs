@@ -674,6 +674,8 @@ pub enum SessionEvent {
         key: String,
     },
     TaskStarted {
+        origin: tools::TaskOrigin,
+        detached: bool,
         session_id: String,
         task_id: String,
         tool_call_id: Option<String>,

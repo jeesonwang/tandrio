@@ -68,6 +68,34 @@ pub struct BashArgs {
         description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
+    /// Allow a long-lived service to survive turn end. Requires block_until_ms.
+    #[serde(default)]
+    pub detach: bool,
+}
+
+impl BashArgs {
+    fn validate(&self, can_background_bash: bool) -> Result<(), &'static str> {
+        if self.detach && self.block_until_ms.is_none() {
+            return Err("detach=true requires block_until_ms");
+        }
+        if !can_background_bash && self.block_until_ms.is_some() {
+            return Err("background bash is disabled for this role");
+        }
+        Ok(())
+    }
+
+    /// Rebuild and validate the exact arguments before approval or reapproval.
+    pub fn parse_for_role(
+        raw: &serde_json::Value,
+        can_background_bash: bool,
+    ) -> Result<Self, String> {
+        let args = Self::deserialize(raw).map_err(|err| {
+            let clean = crate::sanitize_display_text(&err.to_string());
+            clean[..crate::floor_char_boundary(&clean, 512)].to_owned()
+        })?;
+        args.validate(can_background_bash)?;
+        Ok(args)
+    }
 }
 
 pub struct BashTool {
@@ -1352,10 +1380,16 @@ impl BashTool {
         handle: Arc<dyn CommandHandle>,
         output: Arc<Mutex<String>>,
         command: &str,
+        call_id: Option<&str>,
         status: TaskStatus,
     ) -> String {
-        self.tasks
-            .retain_external_task(command.to_string(), handle, output, status)
+        self.tasks.retain_external_task_for_call(
+            command.to_string(),
+            handle,
+            output,
+            status,
+            call_id.map(str::to_owned),
+        )
     }
 
     fn retain_unconfirmed(
@@ -1363,6 +1397,7 @@ impl BashTool {
         handle: Arc<dyn CommandHandle>,
         output: Option<Arc<Mutex<String>>>,
         command: &str,
+        call_id: Option<&str>,
         summary: String,
         error: crate::BackendError,
     ) -> ToolRunResult {
@@ -1374,7 +1409,7 @@ impl BashTool {
             }
             text.push_str("command completion unconfirmed");
         }
-        let id = self.retain_task(handle, output, command, TaskStatus::Unconfirmed);
+        let id = self.retain_task(handle, output, command, call_id, TaskStatus::Unconfirmed);
         let mut result = backend_failure(summary, "wait for", error);
         result
             .prompt_text
@@ -1438,6 +1473,7 @@ impl BashTool {
             args.description.clone(),
             ctx.call_id.clone(),
             Some(ctx.cwd.to_string_lossy().to_string()),
+            crate::TaskRegistration::background(args.detach),
         );
         fg_sink.lock().unwrap().attach_background(&self.tasks, &id);
         let pump_handle = ctx
@@ -1587,6 +1623,7 @@ impl BashTool {
                 handle,
                 Arc::new(Mutex::new(command_model_text(&output))),
                 opts.command,
+                opts.call_id,
                 TaskStatus::CleanupUnconfirmed {
                     code: exit.code,
                     signal: exit.signal,
@@ -1913,6 +1950,7 @@ impl BashTool {
                             exit,
                             summary,
                             ForegroundFinish {
+                                call_id: ctx.call_id.as_deref(),
                                 command: &args.command,
                                 timeout_ms,
                                 read_only_bash: ctx.read_only_bash,
@@ -1921,9 +1959,14 @@ impl BashTool {
                         )
                         .await
                     }
-                    Err(err) => {
-                        self.retain_unconfirmed(spawned, live.clone(), &args.command, summary, err)
-                    }
+                    Err(err) => self.retain_unconfirmed(
+                        spawned,
+                        live.clone(),
+                        &args.command,
+                        ctx.call_id.as_deref(),
+                        summary,
+                        err,
+                    ),
                 };
             }
             let exit = match spawned.wait_completion().await {
@@ -1933,6 +1976,7 @@ impl BashTool {
                         spawned,
                         live.clone(),
                         &args.command,
+                        ctx.call_id.as_deref(),
                         summary,
                         err,
                     );
@@ -1944,6 +1988,7 @@ impl BashTool {
                     exit,
                     summary,
                     ForegroundFinish {
+                        call_id: ctx.call_id.as_deref(),
                         command: &args.command,
                         timeout_ms,
                         read_only_bash: ctx.read_only_bash,
@@ -1990,6 +2035,7 @@ impl BashTool {
 }
 
 struct ForegroundFinish<'a> {
+    call_id: Option<&'a str>,
     command: &'a str,
     timeout_ms: Option<u64>,
     read_only_bash: bool,
@@ -2245,6 +2291,10 @@ impl Tool for BashTool {
         }
     }
 
+    fn validate_preflight(&self, args: &serde_json::Value) -> Result<(), String> {
+        BashArgs::parse_for_role(args, self.can_background_bash).map(|_| ())
+    }
+
     fn parameters_schema(&self) -> serde_json::Value {
         let mut schema = crate::schema::generate_schema::<Self::Args>();
         let command_desc = match self.backend.shell_capability() {
@@ -2275,6 +2325,7 @@ impl Tool for BashTool {
                 .and_then(serde_json::Value::as_object_mut)
             {
                 props.remove("block_until_ms");
+                props.remove("detach");
                 if let Some(timeout) = props
                     .get_mut("timeout")
                     .and_then(serde_json::Value::as_object_mut)
@@ -2293,7 +2344,7 @@ impl Tool for BashTool {
                 .get_mut("required")
                 .and_then(serde_json::Value::as_array_mut)
             {
-                required.retain(|item| item.as_str() != Some("block_until_ms"));
+                required.retain(|item| !matches!(item.as_str(), Some("block_until_ms" | "detach")));
             }
         }
         schema
@@ -2312,6 +2363,9 @@ impl Tool for BashTool {
         if let Some(timeout) = args.timeout {
             obj.insert("timeout".into(), serde_json::json!(timeout));
         }
+        if args.detach {
+            obj.insert("detach".into(), serde_json::Value::Bool(true));
+        }
         if let Some(block_until_ms) = args.block_until_ms {
             obj.insert("block_until_ms".into(), serde_json::json!(block_until_ms));
         }
@@ -2323,8 +2377,8 @@ impl Tool for BashTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let summary = summary(&args);
-        if !self.can_background_bash && args.block_until_ms.is_some() {
-            return ToolRunResult::new(false, "background bash is disabled for this role", summary);
+        if let Err(message) = args.validate(self.can_background_bash) {
+            return ToolRunResult::new(false, message, summary);
         }
         let immediate_bg = args.block_until_ms == Some(0);
         let has_wait = args.block_until_ms.is_some_and(|ms| ms > 0);
@@ -2394,6 +2448,7 @@ impl Tool for BashTool {
                 args.description.clone(),
                 ctx.call_id.clone(),
                 Some(ctx.cwd.to_string_lossy().to_string()),
+                crate::TaskRegistration::background(args.detach),
             );
             let log_sink = Arc::new(Mutex::new(ForegroundOutputSink::new_attached(
                 self.tasks.clone(),
@@ -2708,6 +2763,7 @@ impl Tool for BashTool {
                         args.description.clone(),
                         ctx.call_id.clone(),
                         Some(ctx.cwd.to_string_lossy().to_string()),
+                        crate::TaskRegistration::background(args.detach),
                     );
                     {
                         log_sink.lock().unwrap().attach_background(&self.tasks, &id);

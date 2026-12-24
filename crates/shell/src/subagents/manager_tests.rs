@@ -8997,6 +8997,8 @@ async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
     std::fs::create_dir_all(&outside_tasks_dir).unwrap();
     let fake_meta = tools::task_logs::PersistedTasksMeta {
         tasks: vec![tools::TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: "evil-task".to_string(),
             tool_call_id: None,
             owner_session_id: None,
@@ -10268,6 +10270,8 @@ async fn on_messages_compacted_marks_in_flight_idle_note_sampled_before_activity
 #[test]
 fn mirrored_child_event_forwards_task_started_and_task_completed() {
     let started = crate::SessionEvent::TaskStarted {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         session_id: "sid-child-1".into(),
         task_id: "task-child-1".into(),
         tool_call_id: None,

@@ -271,6 +271,8 @@ async fn turn_ctx(
             match event {
                 tools::TaskLifecycleEvent::Started(start) => {
                     let _ = events_clone.send(SessionEvent::TaskStarted {
+                        origin: start.origin,
+                        detached: start.detached,
                         session_id: start.owner_session_id.unwrap_or_else(|| session_id.clone()),
                         task_id: start.id,
                         tool_call_id: start.tool_call_id,

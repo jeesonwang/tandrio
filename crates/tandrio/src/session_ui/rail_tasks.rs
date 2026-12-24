@@ -315,6 +315,8 @@ mod tests {
 
     fn task(id: &str, phase: tools::TaskPhase) -> tools::TaskRecordSnapshot {
         tools::TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: id.into(),
             tool_call_id: None,
             owner_session_id: Some("A".into()),

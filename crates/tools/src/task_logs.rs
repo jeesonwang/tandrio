@@ -1156,6 +1156,8 @@ impl TaskLogStore {
                         s
                     } else {
                         TaskRecordSnapshot {
+                            origin: crate::TaskOrigin::Unknown,
+                            detached: false,
                             id: task_id.clone(),
                             tool_call_id: None,
                             owner_session_id: None,
@@ -2429,6 +2431,8 @@ mod tests {
         store.register_task(
             "b-promoted",
             Some(TaskRecordSnapshot {
+                origin: crate::TaskOrigin::Unknown,
+                detached: false,
                 id: "b-promoted".into(),
                 tool_call_id: None,
                 owner_session_id: None,

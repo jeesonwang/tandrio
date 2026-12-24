@@ -7,6 +7,11 @@ use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 pub trait ErasedTool: Send + Sync + 'static {
     fn id(&self) -> &str;
     fn definition(&self) -> ToolSpec;
+    /// Check execution constraints before permission review, independently of the declared schema.
+    fn validate_preflight(&self, _args: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
+
     fn should_defer(&self) -> bool {
         false
     }
@@ -42,6 +47,10 @@ impl<T: Tool> ErasedTool for ToolAdapter<T> {
             description: self.0.dynamic_description().into_owned(),
             parameters: self.0.parameters_schema(),
         }
+    }
+
+    fn validate_preflight(&self, args: &serde_json::Value) -> Result<(), String> {
+        self.0.validate_preflight(args)
     }
 
     fn should_defer(&self) -> bool {

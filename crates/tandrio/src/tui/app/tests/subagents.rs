@@ -2732,6 +2732,8 @@ fn child_task_activity_is_scoped_by_owner_and_outlives_the_agent_turn() {
     let event = |owner: &AgentSnapshot, started: bool| {
         let inner = if started {
             SessionEvent::TaskStarted {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 session_id: owner.session_id.clone(),
                 task_id: "same-id".into(),
                 tool_call_id: None,
@@ -2832,6 +2834,8 @@ fn child_task_activity_unload_clears_old_owner_even_after_fast_reload() {
     assert!(row_above_input(&v).1.contains("1 background task running"));
     assert!(!v.child_tasks.iter().any(|(id, _)| id == &child.session_id));
     v.apply_event(&child_stream_event(SessionEvent::TaskStarted {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         session_id: child.session_id,
         task_id: "two".into(),
         tool_call_id: None,

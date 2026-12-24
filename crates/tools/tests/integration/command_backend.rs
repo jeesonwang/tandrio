@@ -138,6 +138,7 @@ async fn native_foreground_and_background_state() {
                 command: format!("touch '{}'", marker.display()),
                 timeout: Some(5_000),
                 description: None,
+                detach: false,
                 block_until_ms: None,
             },
         )
@@ -164,6 +165,7 @@ async fn native_foreground_and_background_state() {
                 ),
                 timeout: Some(5_000),
                 description: None,
+                detach: false,
                 block_until_ms: None,
             },
         )
@@ -189,6 +191,7 @@ async fn native_foreground_and_background_state() {
                 command: "sleep 30".into(),
                 timeout: Some(200),
                 description: None,
+                detach: false,
                 block_until_ms: None,
             },
         )
@@ -242,6 +245,7 @@ async fn native_foreground_and_background_state() {
                 command: "cd / && export DEMO='background-must-not-stick'; sleep 30".into(),
                 timeout: None,
                 description: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -320,6 +324,7 @@ async fn native_foreground_and_background_state() {
                 command: "cd / && export DEMO='moved'; sleep 30".into(),
                 timeout: Some(5_000),
                 description: None,
+                detach: false,
                 block_until_ms: Some(150),
             },
         )
@@ -337,6 +342,7 @@ async fn native_foreground_and_background_state() {
                     command: format!("true # {index}"),
                     timeout: None,
                     description: None,
+                    detach: false,
                     block_until_ms: Some(0),
                 },
             )
@@ -676,6 +682,7 @@ async fn check_backend_error_secret(fail_spawn: bool) {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
+                detach: false,
                 block_until_ms: None,
             },
         )
@@ -753,6 +760,7 @@ async fn foreground_wait_error_keeps_unconfirmed_command_owned() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
+                detach: false,
                 block_until_ms: None,
             },
         )
@@ -761,6 +769,9 @@ async fn foreground_wait_error_keeps_unconfirmed_command_owned() {
     assert!(!result.prompt_text.contains(BACKEND_ERROR_SECRET_CANARY));
     let ids = tasks.known_ids();
     assert_eq!(ids.len(), 1, "the unconfirmed command must retain an owner");
+    let retained = tasks.record_snapshot(&ids[0]).unwrap();
+    assert_eq!(retained.origin, tools::TaskOrigin::CleanupOnly);
+    assert!(!retained.detached);
     assert!(
         result.prompt_text.contains(&ids[0]),
         "the owner must be discoverable"
@@ -789,6 +800,7 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -809,6 +821,10 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
     assert!(
         snapshot.status.is_running(),
         "an unknown exit must not be reported as completed"
+    );
+    assert_eq!(
+        tasks.record_snapshot(&id).unwrap().origin,
+        tools::TaskOrigin::Background
     );
     assert!(snapshot.output.contains("completion unconfirmed"));
     assert!(!snapshot.output.contains(BACKEND_ERROR_SECRET_CANARY));
@@ -916,11 +932,12 @@ async fn foreground_cleanup_failure_keeps_the_confirmed_exit_owner() {
     );
     let result = tool
         .run(
-            &ctx(dir.path()),
+            &ctx(dir.path()).with_call_id("cleanup"),
             BashArgs {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
+                detach: false,
                 block_until_ms: None,
             },
         )
@@ -930,6 +947,10 @@ async fn foreground_cleanup_failure_keeps_the_confirmed_exit_owner() {
         "a failed release must not be reported as complete"
     );
     let id = tasks.known_ids().pop().expect("cleanup owner retained");
+    let retained = tasks.record_snapshot(&id).unwrap();
+    assert_eq!(retained.origin, tools::TaskOrigin::CleanupOnly);
+    assert_eq!(retained.tool_call_id.as_deref(), Some("cleanup"));
+    assert!(!retained.detached);
     assert!(result.prompt_text.contains(&id));
     assert!(matches!(
         tasks.snapshot(&id).unwrap().status,
@@ -968,6 +989,7 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
+                detach: true,
                 block_until_ms: Some(0),
             },
         )
@@ -987,6 +1009,8 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
     })
     .await
     .unwrap();
+    let running = tasks.record_snapshot(&id).unwrap();
+    assert!(running.detached && running.origin == tools::TaskOrigin::Background);
     let kill_tool = KillTaskTool {
         tasks: tasks.clone(),
     };
@@ -1110,6 +1134,7 @@ async fn kill_during_confirmed_exit_cleanup_does_not_signal_or_duplicate_release
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1175,6 +1200,7 @@ async fn concurrent_cleanup_retries_share_the_in_flight_release() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1248,6 +1274,7 @@ async fn cancelled_cleanup_retry_remains_unconfirmed_and_retryable() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1471,6 +1498,7 @@ async fn background_task_reports_output_delivery_failure_after_shell_exit() {
                 command: format!("echo $$ > '{}'; printf 'ONE\\n'", pid_path.display()),
                 timeout: Some(5_000),
                 description: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1539,6 +1567,7 @@ async fn foreground_output_rejection_preserves_confirmed_shell_state() {
         ),
         timeout: Some(5_000),
         description: None,
+        detach: false,
         block_until_ms: None,
     };
     let run = tokio::spawn(async move { tool.run(&context, args).await });
@@ -2043,6 +2072,7 @@ async fn external_delayed_background_promotes_spilled_log_before_appending() {
                 command: format!("printf '%0{PREFIX_LEN}d' 1; while [ ! -f release ]; do sleep 0.02; done; echo POST_DONE"),
                 timeout: Some(10_000),
                 description: None,
+                detach: false,
                 block_until_ms: Some(10),
             },
         )
@@ -2153,6 +2183,7 @@ async fn external_background_bash_writes_task_log_store_for_paginated_output() {
                 command: "echo external".into(),
                 description: None,
                 timeout: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2284,6 +2315,7 @@ async fn read_only_bash_sets_capture_shell_state_false_on_external_backend() {
                 command: "pwd".into(),
                 description: None,
                 timeout: Some(5_000),
+                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2299,6 +2331,7 @@ async fn read_only_bash_sets_capture_shell_state_false_on_external_backend() {
                 command: "pwd".into(),
                 description: None,
                 timeout: Some(5_000),
+                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2333,6 +2366,7 @@ async fn background_receipt_requires_durable_registration() {
                 BashArgs {
                     command: "sleep 8".into(),
                     description: Some("durability probe".into()),
+                    detach: true,
                     timeout: None,
                     block_until_ms: Some(0),
                 },
@@ -2361,6 +2395,8 @@ async fn background_receipt_requires_durable_registration() {
             assert_eq!(recovered.len(), 1);
             assert_eq!(recovered[0].id, id);
             assert!(recovered[0].needs_model_delivery);
+            assert!(recovered[0].detached);
+            assert_eq!(recovered[0].origin, tools::TaskOrigin::Background);
         }
         store.quiesce_for_delete().await;
     }
@@ -2397,4 +2433,65 @@ async fn native_drain_keeps_buffered_output_behind_slow_observer() {
     assert_eq!(observer.0.lock().unwrap().as_str(), "FIRST\nLAST\n");
     assert!(!output.truncated);
     handle.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_detach_matrix_external() {
+    struct External;
+    #[async_trait::async_trait]
+    impl CommandBackend for External {
+        async fn spawn(
+            &self,
+            spec: CommandSpec,
+            cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+            NativeCommandBackend::new().spawn(spec, cancel).await
+        }
+    }
+    super::bash::check_detach_matrix(Arc::new(External)).await;
+}
+
+#[tokio::test]
+async fn bg_contract_detach_matrix_invalid_and_spawn_failure() {
+    use serde_json::json;
+    struct Reject(AtomicUsize);
+    #[async_trait::async_trait]
+    impl CommandBackend for Reject {
+        async fn spawn(
+            &self,
+            _: CommandSpec,
+            _: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(tools::BackendError::io("spawn failed"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = Arc::new(TaskRegistry::new());
+    let backend = Arc::new(Reject(AtomicUsize::new(0)));
+    let mut tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().into()))),
+        tasks.clone(),
+        backend.clone(),
+    );
+    let capacity = || (tasks.has_active_tasks(), tasks.undelivered_count());
+    let capacity_before = capacity();
+    let mut args: BashArgs =
+        serde_json::from_value(json!({"command":"true","detach":true})).unwrap();
+    assert!(!tool.run(&ctx(dir.path()), args.clone()).await.ok);
+    args.block_until_ms = Some(0);
+    tool.can_background_bash = false;
+    assert!(!tool.run(&ctx(dir.path()), args.clone()).await.ok);
+    let spawn_count_after_invalid = backend.0.load(std::sync::atomic::Ordering::SeqCst);
+    let capacity_after_invalid = capacity();
+    assert_eq!(spawn_count_after_invalid, 0);
+    assert_eq!(capacity_after_invalid, capacity_before);
+    tool.can_background_bash = true;
+    for ms in [0, 10] {
+        args.block_until_ms = Some(ms);
+        assert!(!tool.run(&ctx(dir.path()), args.clone()).await.ok);
+        assert_eq!(capacity(), capacity_before);
+        assert!(tasks.known_ids().is_empty());
+    }
+    assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

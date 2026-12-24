@@ -699,7 +699,11 @@ fn review_action_key(
             serde_json::from_value::<tools::implementations::bash::BashArgs>(args.clone())
         {
             digest.update(command.command.as_bytes());
-            digest.update([0, u8::from(command.block_until_ms.is_some())]);
+            digest.update([
+                0,
+                u8::from(command.block_until_ms.is_some()),
+                u8::from(command.detach),
+            ]);
             return digest.finalize().into();
         }
     }
@@ -4209,25 +4213,6 @@ fn classify_call(
         PreparedInvocation::ToolArgs(value) => value.clone(),
         PreparedInvocation::Skill(_) => args,
     };
-    if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "bash" {
-        if let Err(error) =
-            serde_json::from_value::<tools::implementations::bash::BashArgs>(args.clone())
-        {
-            let clean = tools::sanitize_display_text(&error.to_string());
-            let end = tools::floor_char_boundary(&clean, 512);
-            let message = format!("invalid arguments: {}", &clean[..end]);
-            let message = if bridged_via_tool_call {
-                tools::describe_bridged_argument_error(&effective_name, &message)
-            } else {
-                message
-            };
-            return Err(Box::new(ExecutedCall::terminal(
-                &effective_name,
-                InvocationOutcome::Failed,
-                message,
-            )));
-        }
-    }
     let accesses = prepared.accesses;
     let standalone_read =
         effective_name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
@@ -9308,6 +9293,47 @@ pub(super) mod tests {
                 .iter()
                 .any(|stored| stored == grant)
         }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_detach_matrix_approval_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _chat, _rx) = turn_ctx_with_events(
+            dir.path().to_owned(),
+            Arc::new(ScriptedPermission::new([])),
+            empty_policy(),
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let tool_ctx = tools::ToolContext::new(ctx.cwd.clone(), cancel.clone());
+        let mut args = serde_json::json!({"command":"true", "block_until_ms":0, "detach":true});
+        let first = super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
+            .await
+            .ok()
+            .unwrap();
+        let rebuilt = super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(first.fingerprint, rebuilt.fingerprint);
+        let key = super::review_action_key("bash", &args, Some(&first));
+        args["detach"] = serde_json::json!(false);
+        let ordinary =
+            super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
+                .await
+                .ok()
+                .unwrap();
+        assert_ne!(first.fingerprint, ordinary.fingerprint);
+        assert_ne!(
+            key,
+            super::review_action_key("bash", &args, Some(&ordinary))
+        );
+        args["detach"] = serde_json::json!(true);
+        args.as_object_mut().unwrap().remove("block_until_ms");
+        assert!(matches!(
+            super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel).await,
+            Err(super::ShellApprovalFailure::Denied(_))
+        ));
     }
 
     #[tokio::test]

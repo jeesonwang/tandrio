@@ -1356,6 +1356,11 @@ pub trait Tool: Send + Sync + 'static {
     fn dynamic_description(&self) -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed(self.description())
     }
+    /// Check execution constraints before permission review, independently of the declared schema.
+    fn validate_preflight(&self, _args: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
+
     fn should_defer(&self) -> bool {
         false
     }

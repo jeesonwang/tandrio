@@ -959,6 +959,8 @@ mod regression_tests {
 
     fn task_snap(id: &str, phase: TaskPhase) -> TaskRecordSnapshot {
         TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: id.into(),
             tool_call_id: None,
             owner_session_id: None,

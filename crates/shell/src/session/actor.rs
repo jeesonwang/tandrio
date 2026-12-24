@@ -456,6 +456,8 @@ impl SessionActor {
                 let correlation =
                     self.build_task_correlation(&session_id, turn_id, start.tool_call_id.clone());
                 let _ = self.turn_ctx.events.send(SessionEvent::TaskStarted {
+                    origin: start.origin,
+                    detached: start.detached,
                     session_id,
                     task_id: start.id,
                     tool_call_id: start.tool_call_id,
@@ -12497,6 +12499,8 @@ mod tests {
         *actor.turn_ctx.current_turn_id.lock().unwrap() = None;
 
         task_sink.emit_started(tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: "bg-delayed-1".into(),
             command: "sleep 1".into(),
             description: Some("bg delayed".into()),
@@ -12508,6 +12512,8 @@ mod tests {
         task_sink.emit_completed(tools::TaskCompleteEvent {
             id: "bg-delayed-1".into(),
             snapshot: tools::TaskRecordSnapshot {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "bg-delayed-1".into(),
                 tool_call_id: Some("call-bg-9".into()),
                 owner_session_id: Some("sess-1".into()),
@@ -12531,6 +12537,8 @@ mod tests {
 
         // Also start a second task whose TaskStarted arrives during wake-turn-7, then completes after turn ends.
         task_sink.emit_started(tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: true,
             id: "bg-late-complete".into(),
             command: "sleep 2".into(),
             description: None,
@@ -12552,6 +12560,8 @@ mod tests {
         task_sink.emit_completed(tools::TaskCompleteEvent {
             id: "bg-late-complete".into(),
             snapshot: tools::TaskRecordSnapshot {
+                origin: tools::TaskOrigin::Background,
+                detached: true,
                 id: "bg-late-complete".into(),
                 tool_call_id: Some("call-bg-10".into()),
                 owner_session_id: None,
@@ -12581,8 +12591,14 @@ mod tests {
                 SessionEvent::TaskStarted {
                     task_id,
                     correlation,
+                    origin,
+                    detached,
                     ..
-                } => started_corrs.push((task_id, correlation)),
+                } => {
+                    assert_eq!(origin, tools::TaskOrigin::Background);
+                    assert_eq!(detached, task_id == "bg-late-complete");
+                    started_corrs.push((task_id, correlation));
+                }
                 SessionEvent::TaskCompleted {
                     task_id,
                     correlation,
@@ -12887,6 +12903,8 @@ mod tests {
             .on_task_completed(tools::TaskCompleteEvent {
                 id: "t-late".into(),
                 snapshot: tools::TaskRecordSnapshot {
+                    origin: tools::TaskOrigin::Background,
+                    detached: false,
                     id: "t-late".into(),
                     tool_call_id: None,
                     owner_session_id: None,

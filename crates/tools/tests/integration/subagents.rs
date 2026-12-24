@@ -1059,3 +1059,20 @@ async fn tool_scope_intersection_restricts_definitions_and_calls() {
         }
     );
 }
+
+#[test]
+fn bg_contract_detach_matrix_role_schema() {
+    for allowed in [false, true] {
+        let bridge = ToolBridge::mvp().with_can_background_bash(allowed);
+        let defs = bridge.tool_definitions();
+        let bash = defs.iter().find(|spec| spec.name == "bash").unwrap();
+        let props = properties(&bash.parameters);
+        for key in ["block_until_ms", "detach"] {
+            assert_eq!(props.contains_key(key), allowed);
+        }
+        if allowed {
+            assert_eq!(props["detach"]["type"], "boolean");
+            assert!(!required_names(&bash.parameters).contains(&"detach".to_string()));
+        }
+    }
+}
