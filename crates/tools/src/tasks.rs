@@ -705,6 +705,9 @@ impl TaskRegistry {
             let mut inner = self.inner.lock().expect("task registry");
             if is_running {
                 inner.active_count += 1;
+            } else if task.completed_seq.load(Ordering::Acquire) == 0 {
+                let seq = self.completion_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                task.completed_seq.store(seq, Ordering::Release);
             }
             if task.needs_model_delivery.load(Ordering::Acquire) {
                 inner.undelivered_count += 1;
@@ -1073,7 +1076,7 @@ impl TaskRegistry {
         let inner = self.inner.lock().expect("task registry");
         let mut ids: Vec<String> = inner.tasks.keys().cloned().collect();
         if let Some(store) = &inner.log_store {
-            ids.extend(store.record_snapshots().into_iter().map(|s| s.id));
+            ids.extend(store.snapshot_ids());
         }
         ids.sort();
         ids.dedup();
@@ -1107,20 +1110,35 @@ impl TaskRegistry {
     }
 
     pub fn not_found_message(&self, id: &str, bash_label: bool) -> String {
+        const SHOW: usize = 8;
+        let display = |value: &str| {
+            if value.len() > 80 {
+                format!(
+                    "{}…",
+                    &value[..crate::paths::floor_char_boundary(value, 80)]
+                )
+            } else {
+                value.to_owned()
+            }
+        };
+        let id = display(id);
         let known = self.known_ids();
         if known.is_empty() {
-            format!("Task {id} not found. No background tasks exist in this session.")
-        } else if bash_label {
-            format!(
-                "Task {id} not found. Known bash task IDs: [{}]",
-                known.join(", ")
-            )
-        } else {
-            format!(
-                "Task {id} not found. Known task IDs: [{}]",
-                known.join(", ")
-            )
+            return format!("Task {id} not found. No background tasks exist in this session.");
         }
+        let omitted = known.len().saturating_sub(SHOW);
+        let ids = known[omitted..]
+            .iter()
+            .map(|s| display(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let label = if bash_label { "bash task" } else { "task" };
+        let more = if omitted == 0 {
+            String::new()
+        } else {
+            format!(" ({omitted} more)")
+        };
+        format!("Task {id} not found. Known {label} IDs: [{ids}]{more}")
     }
 
     pub fn snapshot(&self, id: &str) -> Option<TaskSnapshot> {
@@ -1832,6 +1850,56 @@ mod tests {
 
     fn idle_handle() -> Arc<dyn CommandHandle> {
         Arc::new(IdleCommandHandle)
+    }
+
+    #[tokio::test]
+    async fn delivered_history_is_bounded_across_restart_and_missing_id_hints_are_short() {
+        use crate::task_logs::{TaskLogConfig, MAX_DELIVERED_HISTORY};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let store =
+            Arc::new(TaskLogStore::new_persistent(&path, TaskLogConfig::default()).unwrap());
+        let tasks = TaskRegistry::new().with_log_store(store.clone());
+        let start = || {
+            tasks.register_reserved(
+                tasks.reserve_capacity().unwrap(),
+                "job".into(),
+                0,
+                Arc::new(Mutex::new(String::new())),
+                None,
+            )
+        };
+        let pending = start();
+        tasks.commit_terminal(&pending, TerminationReason::Exited(0), false, false, None);
+        let live = start();
+        let mut oldest = String::new();
+        for i in 0..=MAX_DELIVERED_HISTORY {
+            let id = start();
+            if i == 0 {
+                oldest = id.clone();
+                tasks.append_log_chunk(&id, b"old");
+            }
+            tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+            tasks.mark_delivered(&id);
+        }
+        assert_eq!(tasks.known_ids().len(), MAX_DELIVERED_HISTORY + 2);
+        assert!(tasks.record_snapshot(&oldest).is_none());
+        for bash in [false, true] {
+            let message = tasks.not_found_message("wrong", bash);
+            assert!(
+                message.len() < 512 && message.contains("250 more"),
+                "{message}"
+            );
+        }
+        store.sync_meta().await.unwrap();
+        assert!(!store.log_path_for(&oldest).unwrap().exists());
+        store.quiesce_for_delete().await;
+        let restored = TaskLogStore::new_persistent(&path, TaskLogConfig::default()).unwrap();
+        assert_eq!(restored.record_snapshots().len(), MAX_DELIVERED_HISTORY + 2);
+        for id in [live, pending] {
+            assert!(restored.record_snapshot(&id).unwrap().needs_model_delivery);
+        }
+        restored.quiesce_for_delete().await;
     }
 
     #[tokio::test]

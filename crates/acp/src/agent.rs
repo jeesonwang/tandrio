@@ -1019,7 +1019,11 @@ fn list_sessions(
         )
         .map_err(to_sdk)?;
     let sessions:Vec<_>=page.items.into_iter().map(|item|serde_json::json!({"sessionId":item.session_id,"cwd":item.workspace.roots()[0],"additionalDirectories":&item.workspace.roots()[1..],"title":item.title,"updatedAt":item.updated_at})).collect();
-    Ok(serde_json::json!({"sessions":sessions,"nextCursor":page.next_cursor}))
+    let mut result = serde_json::json!({"sessions":sessions,"nextCursor":page.next_cursor});
+    if !page.diagnostics.is_empty() {
+        result["_meta"] = serde_json::json!({"tandrio":{"diagnostics":page.diagnostics}});
+    }
+    Ok(result)
 }
 
 /// Inbound setup context belongs to one SDK request; the response scope keeps

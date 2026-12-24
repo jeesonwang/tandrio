@@ -34,7 +34,7 @@ pub(super) fn sanitize_small_model_warning_ident(raw: &str) -> String {
     cleaned
 }
 
-pub(super) fn resolve_small_model(
+pub(crate) fn resolve_small_model(
     raw: Option<toml::Value>,
     catalog: &mut ProviderCatalog,
 ) -> Option<shell::RouteSnapshot> {

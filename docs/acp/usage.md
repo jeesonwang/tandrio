@@ -49,6 +49,8 @@ By default, every dangerous operation prompts the client with `allow once`, `all
 
 ## Sessions
 
+The first `session/list` page reports catalog warnings in `_meta.tandrio.diagnostics`. Include `cwd` to see details for a specific workspace. If a damaged local manifest can be matched to a verified workspace, opening the session rebuilds the manifest. Listing alone leaves it untouched. Conflicting workspace identities remain excluded.
+
 Each `session/new` uses the absolute `cwd` from the request and creates fresh wiring, a live route slot, and a permission owner. Two sessions never share these objects. The session ID is the JSONL filename. `session/resume` locates it in the same state directory and requires a matching `cwd`. On stdin EOF, the process shuts down the connection, supervisor tasks clean up still-registered resources, and stderr logs one line:
 
 ```text

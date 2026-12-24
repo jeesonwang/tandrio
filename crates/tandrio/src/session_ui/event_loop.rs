@@ -139,6 +139,31 @@ async fn finish_route_switch(
         },
         Err(_) | Ok(Ok(_)) => Some("Queued input rejected because the model route is unconfirmed"),
     };
+    // Only apply the selection from the same config snapshot after this
+    // session's main route has been confirmed, before replaying queued input.
+    let mut small_error = None;
+    if matches!(res, Ok(Ok(_))) && config_error.is_none() {
+        if let Some(next) = pending.reload_small_model.take() {
+            if !matches!(
+                (&rt.status.small_model, next.as_ref()),
+                (
+                    shell::SmallModelRoute::Unconfigured,
+                    shell::SmallModelRoute::Unconfigured
+                )
+            ) {
+                match rt.handle.set_small_model((*next).clone()).await {
+                    Ok(()) => {
+                        rt.route_memory.set_small_model((*next).clone());
+                        rt.status.small_model = *next;
+                    }
+                    Err(err) => {
+                        pending.reload_summary = None;
+                        small_error = Some(err);
+                    }
+                }
+            }
+        }
+    }
     finish_route_receipt(
         pending,
         res,
@@ -150,6 +175,12 @@ async fn finish_route_switch(
         committed.as_ref(),
         config_error.as_deref(),
     );
+    if let Some(err) = small_error {
+        session_operation_error(
+            view,
+            &format!("Could not reload the small model: {err}. Retry /reload."),
+        );
+    }
     if changed {
         let effort_auto = rt.handle.effort_auto();
         if rt.status.effort_auto != effort_auto {

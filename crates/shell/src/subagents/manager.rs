@@ -20,11 +20,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::TaskTracker;
 use tools::{
-    task_dir_for, AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentPath,
+    AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentPath,
     AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
     HostCancelOutcome, KillOutcome, PathError, SessionPolicy, SubagentError,
-    SubagentUserSubmitOutcome, TaskLogConfig, TaskLogPage, TaskLogStore, TaskPhase,
-    TaskRecordSnapshot, TreeCleanupReport, WaitBounds, LIST_AGENTS_MAX_RESPONSE_BYTES,
+    SubagentUserSubmitOutcome, TaskLogPage, TaskLogStore, TaskPhase, TaskRecordSnapshot,
+    TreeCleanupReport, WaitBounds, LIST_AGENTS_MAX_RESPONSE_BYTES,
 };
 
 use super::boot::SubagentBoot;
@@ -7798,28 +7798,8 @@ impl AgentTreeManager {
             return Err(SubagentError::NotFound);
         };
         let session_path = checked_node_session_path(&self.shared, target_sid, &path)?;
-        let sidecar_dir = task_dir_for(&session_path);
-        match std::fs::symlink_metadata(&sidecar_dir) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(SubagentError::Persistence(
-                    "task sidecar directory is a symlink or not a directory".into(),
-                ));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SubagentError::NotFound);
-            }
-            Err(err) => return Err(SubagentError::Persistence(err.to_string())),
-        }
-        let recovered = TaskLogStore::recover_persisted_tasks(&session_path)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        if !recovered.iter().any(|t| t.id == task_id) {
-            return Err(SubagentError::NotFound);
-        }
-        let store = TaskLogStore::new_persistent(&session_path, TaskLogConfig::default())
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        let page_res = store.read_log_page(task_id, offset, length);
-        store.quiesce_for_delete().await;
+        let page_res =
+            TaskLogStore::read_persisted_log_page(&session_path, task_id, offset, length);
         match page_res {
             Ok(page) => Ok(page),
             Err(tools::TaskLogError::NotFound(_)) => Err(SubagentError::NotFound),

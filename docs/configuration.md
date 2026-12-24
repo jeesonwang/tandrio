@@ -281,6 +281,8 @@ Set these top-level options before the first TOML table. Log limits use MiB (1,0
 | `task_log_limit_mib` | `64` | Log budget for one background task. |
 | `task_log_session_limit_mib` | `256` | Combined task log budget for the session. |
 
+Tandrio keeps up to 256 completed background task records after delivery and up to 256 completed foreground logs per session. Older entries and their logs expire. The byte limits can remove log contents earlier. Active tasks and pending notifications are exempt from the history count.
+
 ## Git worktrees
 
 ```toml
@@ -407,7 +409,9 @@ You can configure `[small_model]` interactively without editing `config.toml` by
 
 Both entry points update `[small_model]` in `config.toml` while preserving all other settings, and take effect immediately for subsequent auto-titles, `small` subagent spawns, `--auto` / `/permissions auto` classifications, and `/effort auto` calls without restarting or running `/reload`.
 
-You can also configure `[small_model]` directly in `config.toml`:
+After editing `[small_model]` in `config.toml`, run `/reload` and check the selection in `/status`. Removing the section clears the selection. An invalid selection produces a warning and uses the same fallback as startup. If the new configuration cannot be parsed or the current main model is missing, the previous selection stays in place.
+
+For example, this configuration selects a model from a local provider.
 
 ```toml
 [[providers]]

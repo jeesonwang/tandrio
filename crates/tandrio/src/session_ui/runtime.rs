@@ -745,6 +745,7 @@ pub(crate) struct RouteReceipt {
     pub(crate) endpoint_changed: bool,
     pub(crate) matched_route: Option<shell::RouteSnapshot>,
     pub(crate) reload_summary: Option<String>,
+    pub(super) reload_small_model: Option<Box<SmallModelRoute>>,
     pub(crate) rx: oneshot::Receiver<Result<shell::RouteChange, String>>,
     // Retain the failed receipt and the in-flight query across select! polls.
     pub(super) health: Option<RouteHealthCheck>,

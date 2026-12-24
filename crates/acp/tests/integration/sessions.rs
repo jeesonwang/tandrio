@@ -1608,3 +1608,69 @@ async fn soft_close_timeout_keeps_the_actual_cleanup_running_until_writer_stops(
     .expect("the same owned cleanup must finish after the soft waiter returns");
     assert!(cell.close().await.is_ok());
 }
+
+#[tokio::test]
+async fn damaged_manifest_is_diagnosed_on_list_and_repaired_on_resume() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let mut rig = AcpTestRig::start(flavor).await;
+        rig.initialize().await;
+        let cwd = rig.cwd().to_path_buf();
+        let created = rig
+            .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .await;
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        let path = rig
+            .startup_history_root()
+            .unwrap()
+            .join(chat::cwd_hash(&cwd).unwrap())
+            .join(format!("{id}.jsonl"));
+        let manifest = chat::session_manifest_path(&path);
+        let closed = rig.call("session/close", json!({"sessionId":id})).await;
+        assert!(closed.get("result").is_some(), "{closed}");
+        std::fs::write(&manifest, b"{broken").unwrap();
+        let page = rig.call("session/list", json!({"cwd":cwd})).await;
+        assert_eq!(page["result"]["sessions"][0]["sessionId"], id, "{page}");
+        let diagnostic = &page["result"]["_meta"]["tandrio"]["diagnostics"][0];
+        assert!(
+            diagnostic.as_str().is_some_and(|s| s.contains(id)),
+            "{page}"
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), b"{broken");
+        let resumed = rig
+            .call(
+                "session/resume",
+                json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+            )
+            .await;
+        assert!(resumed.get("result").is_some(), "{resumed}");
+        let page = rig.call("session/list", json!({"cwd":cwd})).await;
+        assert!(
+            page["result"]["_meta"]["tandrio"]["diagnostics"].is_null(),
+            "{page}"
+        );
+        assert_eq!(page["result"]["sessions"][0]["sessionId"], id);
+
+        // The factory persists the client workspace again after opening chat.
+        // That second write must retain metadata recovered by the first one.
+        let closed = rig.call("session/close", json!({"sessionId":id})).await;
+        assert!(closed.get("result").is_some(), "{closed}");
+        let mut partial: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        partial["parent_session_id"] = json!("11111111-1111-4111-8111-111111111111");
+        partial["title"] = json!("Saved title");
+        partial["updated_at"] = json!(42);
+        std::fs::write(&manifest, serde_json::to_vec(&partial).unwrap()).unwrap();
+        let resumed = rig
+            .call(
+                "session/resume",
+                json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+            )
+            .await;
+        assert!(resumed.get("result").is_some(), "{resumed}");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(saved["parent_session_id"], partial["parent_session_id"]);
+        assert_eq!(saved["title"], partial["title"]);
+        assert!(saved["updated_at"].is_string());
+    }
+}

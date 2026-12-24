@@ -187,7 +187,7 @@ impl SessionCatalog {
                 {
                     continue;
                 }
-                match describe_session(&path, &dir_name, verified) {
+                match describe_session(&path, &dir_name, verified, &mut diagnostics) {
                     Described::Listed(descriptor) => {
                         let canonical = |namespace: &str| {
                             if matches!(namespace, "native" | "local") {
@@ -314,6 +314,7 @@ fn describe_session(
     path: &Path,
     directory_name: &str,
     verified: Option<&WorkspaceIdentity>,
+    diagnostics: &mut Vec<String>,
 ) -> Described {
     let session_id = match path.file_stem().and_then(|stem| stem.to_str()) {
         Some(session_id) => session_id.to_string(),
@@ -323,6 +324,7 @@ fn describe_session(
         return Described::Skip;
     }
     let manifest = read_manifest(path);
+    let mut recovery = ManifestRecovery::default();
     if let Some(Ok(manifest)) = &manifest {
         if manifest.child || manifest.session_id != session_id {
             return if manifest.child {
@@ -347,14 +349,26 @@ fn describe_session(
             return Described::Diagnostic(unproved(&session_id, directory_name));
         }
     } else if manifest.is_some() {
-        return Described::Diagnostic(unproved(&session_id, directory_name));
+        // Do not reinterpret a remote workspace as a local directory, follow
+        // a symlink, or override contradictory identity fields. Only a local
+        // cwd independently proved below may recover damaged metadata.
+        if verified.is_some_and(|ws| !matches!(ws.namespace(), "native" | "local")) {
+            return Described::Diagnostic(unproved(&session_id, directory_name));
+        }
+        let Some(fields) = repairable_manifest(path, directory_name) else {
+            return Described::Diagnostic(unproved(&session_id, directory_name));
+        };
+        recovery = fields;
+        diagnostics.push(format!(
+            "session {session_id} has a damaged workspace manifest"
+        ));
     }
     if let Some(text) = environment_text(path) {
         if let Some(cwd) =
             cwd_from_environment(&text).and_then(|cwd| prove_cwd(cwd, directory_name))
         {
-            if let Ok(workspace) = local_workspace(cwd) {
-                return Described::Listed(descriptor(path, session_id, workspace, None));
+            if let Ok(workspace) = recovery.workspace(cwd) {
+                return Described::Listed(descriptor(path, session_id, workspace, recovery.title));
             }
         }
         // A `<cwd>` that does not prove this directory is not a verdict.
@@ -368,7 +382,12 @@ fn describe_session(
                 .as_deref()
                 == Some(directory_name)
         {
-            return Described::Listed(descriptor(path, session_id, verified.clone(), None));
+            return Described::Listed(descriptor(
+                path,
+                session_id,
+                verified.clone(),
+                recovery.title,
+            ));
         }
     }
     Described::Diagnostic(unproved(&session_id, directory_name))
@@ -460,12 +479,41 @@ pub fn write_session_manifest(
     workspace: &WorkspaceIdentity,
     child: bool,
 ) -> ChatResult<()> {
+    // ACP re-declares its roots on resume. Preserve descriptive metadata
+    // for this exact session without restoring access from a previous client.
+    let directory = session_id::workspace_hash(workspace)?;
+    let metadata = match read_manifest(session_path) {
+        Some(Ok(existing))
+            if session_path.file_stem().and_then(|s| s.to_str()) == Some(&existing.session_id)
+                && existing.child == (child || path_is_child_history(session_path))
+                && workspace_from_manifest(&existing, &directory).is_some() =>
+        {
+            ManifestRecovery {
+                title: existing.title,
+                parent_session_id: existing.parent_session_id,
+                ..Default::default()
+            }
+        }
+        Some(Err(())) if !child => {
+            repairable_manifest(session_path, &directory).unwrap_or_default()
+        }
+        _ => ManifestRecovery::default(),
+    };
+    persist_manifest(session_path, workspace, child, directory, metadata)
+}
+
+fn persist_manifest(
+    session_path: &Path,
+    workspace: &WorkspaceIdentity,
+    child: bool,
+    directory_hash: String,
+    metadata: ManifestRecovery,
+) -> ChatResult<()> {
     let session_id = session_path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .ok_or_else(|| ChatError::PersistenceFailed("session path has no id".into()))?
         .to_string();
-    let directory_hash = session_id::workspace_hash(workspace)?;
     let manifest = SessionManifestFile {
         schema_version: MANIFEST_SCHEMA_VERSION,
         session_id,
@@ -475,11 +523,11 @@ pub fn write_session_manifest(
             .iter()
             .map(|root| root.display().to_string())
             .collect(),
-        title: None,
+        title: metadata.title,
         updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         child: child || path_is_child_history(session_path),
         directory_hash,
-        parent_session_id: None,
+        parent_session_id: metadata.parent_session_id,
     };
     let manifest_path = session_manifest_path(session_path);
     if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -516,6 +564,76 @@ pub fn read_manifest_parent_session_id(session_path: &Path) -> Option<String> {
         .and_then(|manifest| manifest.parent_session_id)
 }
 
+#[derive(Default)]
+struct ManifestRecovery {
+    namespace: Option<String>,
+    additional: Vec<PathBuf>,
+    title: Option<String>,
+    parent_session_id: Option<String>,
+}
+
+impl ManifestRecovery {
+    fn workspace(&self, proved: PathBuf) -> ChatResult<WorkspaceIdentity> {
+        WorkspaceIdentity::new(
+            self.namespace.clone().unwrap_or_else(|| "local".into()),
+            proved,
+            self.additional.clone(),
+        )
+        .map_err(|err| ChatError::PersistenceFailed(err.to_string()))
+    }
+}
+
+// Preserve independently valid fields only after checking every supplied
+// identity field. An unreadable file or a conflicting identity is not repairable.
+fn repairable_manifest(path: &Path, directory: &str) -> Option<ManifestRecovery> {
+    let bytes = read_catalog_file(&session_manifest_path(path)).ok()?;
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Some(ManifestRecovery::default());
+    };
+    if serde_json::from_slice::<SessionManifestFile>(&bytes).is_ok() {
+        return None;
+    }
+    let id = path.file_stem().and_then(|s| s.to_str());
+    let compatible = value
+        .get("child")
+        .is_none_or(|v| v.as_bool() == Some(false))
+        && value.get("session_id").is_none_or(|v| v.as_str() == id)
+        && value
+            .get("namespace")
+            .is_none_or(|v| matches!(v.as_str(), Some("local" | "native")))
+        && value
+            .get("directory_hash")
+            .is_none_or(|v| v.as_str() == Some(directory))
+        && value
+            .get("schema_version")
+            .is_none_or(|v| v.as_u64() == Some(u64::from(MANIFEST_SCHEMA_VERSION)))
+        && value.get("roots").is_none_or(|v| {
+            v.get(0)
+                .and_then(|root| root.as_str())
+                .and_then(|cwd| prove_cwd(cwd.into(), directory))
+                .is_some()
+        });
+    if !compatible {
+        return None;
+    }
+    let string = |key: &str| value.get(key)?.as_str().map(str::to_owned);
+    let additional = value
+        .get("roots")
+        .and_then(|roots| roots.as_array())
+        .into_iter()
+        .flatten()
+        .skip(1)
+        .filter_map(|root| root.as_str().map(PathBuf::from))
+        .filter(|root| root.is_absolute())
+        .collect();
+    Some(ManifestRecovery {
+        namespace: string("namespace"),
+        additional,
+        title: string("title"),
+        parent_session_id: string("parent_session_id"),
+    })
+}
+
 /// Persist a manifest for a session whose cwd is proved by the caller-supplied
 /// environment or an existing environment record that matches the directory hash.
 /// Does not invent a directory from the hash.
@@ -524,14 +642,19 @@ pub(crate) fn backfill_manifest_on_open(
     environment: Option<&str>,
     items: &[ConversationItem],
 ) -> ChatResult<()> {
-    if session_manifest_path(session_path).is_file() {
-        return Ok(());
-    }
     let directory_name = session_path
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
         .unwrap_or("");
+    let recovery = match read_manifest(session_path) {
+        Some(Ok(_)) => return Ok(()),
+        Some(Err(())) => match repairable_manifest(session_path, directory_name) {
+            Some(fields) => fields,
+            None => return Ok(()),
+        },
+        None => ManifestRecovery::default(),
+    };
     let claimed = environment.and_then(cwd_from_environment).or_else(|| {
         items.iter().find_map(|item| {
             if !item.is_environment_context() {
@@ -545,11 +668,13 @@ pub(crate) fn backfill_manifest_on_open(
     });
     if let Some(cwd) = claimed.clone() {
         if let Some(proved) = prove_cwd(cwd, directory_name) {
-            let workspace = local_workspace(proved)?;
-            return write_session_manifest(
+            let workspace = recovery.workspace(proved)?;
+            return persist_manifest(
                 session_path,
                 &workspace,
                 path_is_child_history(session_path),
+                directory_name.to_owned(),
+                recovery,
             );
         }
     }

@@ -9590,7 +9590,11 @@ headers = {{ "User-Agent" = "test/old" }}
 models = [
     {{ id = "team/current", context_window = 96000, reasoning = false }},
     {{ id = "other" }},
+    {{ id = "new-small" }},
 ]
+[small_model]
+provider = "relay"
+model = "other"
 "#,
         server.uri()
     );
@@ -9624,6 +9628,7 @@ models = [
     let mut view = RecordingView::new();
     view.hosted = true;
     let toasts = view.toasts.clone();
+    let systems = view.systems.clone();
     let ended = view.turn_ended.clone();
     let config_path = path.clone();
     let route_memory = memory.clone();
@@ -9657,7 +9662,11 @@ models = [
         .await
     });
 
+    assert!(
+        matches!(memory.small_model(), shell::SmallModelRoute::Available(route) if route.model_id == "other")
+    );
     let updated = config
+        .replace("model = \"other\"", "model = \"new-small\"")
         .replace("/old", "/new")
         .replace("96000", "128000")
         .replace("relay/team/current", "relay/other");
@@ -9665,14 +9674,24 @@ models = [
         "reasoning = false",
         r#"reasoning = true, thinking_level_map = { low = "low" }"#,
     );
-    let removed = updated.replace("team/current", "replacement");
-    for (text, notice, expected_reasoning) in [
-        (updated.as_str(), "providers and models", false),
-        (reasoning_only.as_str(), "providers and models", true),
-        ("[[broken", "config.toml", true),
+    let removed = updated
+        .replace("team/current", "replacement")
+        .replace("new-small", "replacement-small")
+        .replace("/new", "/uncommitted");
+    let cleared = updated.split_once("[small_model]").unwrap().0;
+    let invalid = updated.replace("model = \"new-small\"", "model = \"unknown-small\"");
+    for (text, notice, expected_reasoning, expected_small) in [
+        (updated.as_str(), "providers and models", false, true),
+        // Keep the main route unchanged while only the auxiliary selection changes.
+        (cleared, "providers and models", false, false),
+        (updated.as_str(), "providers and models", false, true),
+        (invalid.as_str(), "providers and models", false, false),
+        (reasoning_only.as_str(), "providers and models", true, true),
+        ("[[broken", "config.toml", true, true),
         (
             removed.as_str(),
             "current model missing. Use /model to select another model.",
+            true,
             true,
         ),
     ] {
@@ -9690,6 +9709,19 @@ models = [
             notice,
         )
         .await;
+        if expected_small {
+            let shell::SmallModelRoute::Available(small) = memory.small_model() else {
+                panic!("expected configured auxiliary model")
+            };
+            assert_eq!(small.route_name, "relay");
+            assert_eq!(small.model_id, "new-small");
+            assert!(small.endpoint.base_url.ends_with("/new"));
+        } else {
+            assert!(matches!(
+                memory.small_model(),
+                shell::SmallModelRoute::Unconfigured
+            ));
+        }
         let live = memory.live.lock().unwrap();
         assert_eq!(live.route_name, "relay");
         assert_eq!(live.model_id, "team/current");
@@ -9699,9 +9731,42 @@ models = [
     assert!(memory
         .routes()
         .iter()
-        .any(|route| route.model_id == "replacement"));
+        .any(|route| route.model_id == "new-small"));
+    input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    wait_until(
+        || {
+            systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.ends_with("relay/new-small"))
+        },
+        "retained small model in /status",
+    )
+    .await;
     input_tx.send(InputEvent::Line("hello".into())).unwrap();
     wait_until(|| ended.load(Ordering::SeqCst) == 1, "HTTP turn").await;
+    // Auto-title uses the actor's live auxiliary slot, independently of
+    // the UI snapshot and RouteMemory.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    request.url.path() == "/new/chat/completions"
+                        && request.body_json::<serde_json::Value>().unwrap()["model"] == "new-small"
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("auto-title retained the previous small route");
     let requests = server.received_requests().await.unwrap();
     let request = requests
         .iter()
@@ -9721,6 +9786,17 @@ models = [
         request.body_json::<serde_json::Value>().unwrap()["model"],
         "team/current"
     );
+    input_tx.send(InputEvent::Line("/model".into())).unwrap();
+    wait_until(
+        || {
+            memory
+                .routes()
+                .iter()
+                .any(|route| route.model_id == "replacement")
+        },
+        "picker offers replacements",
+    )
+    .await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     assert_eq!(
         timeout(Duration::from_secs(5), ui).await.unwrap().unwrap(),
