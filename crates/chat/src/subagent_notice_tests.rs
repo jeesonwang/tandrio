@@ -2903,3 +2903,69 @@ async fn poisoned_reopen_failure_preserves_meta_sidecar_and_returns_errors_acros
         .expect_err("double reopen failure in v4 upgrade push must return Err");
     assert!(matches!(upgrade_err, ChatError::PersistenceFailed(_)));
 }
+
+#[tokio::test]
+async fn bg_contract_delivery_proof_receipt_cannot_confirm_a_different_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("proof.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let first = bg_draft("delivery", "first", "done");
+    let receipt = chat
+        .append_background_task_notice(first.clone())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(chat
+        .append_background_task_notice(bg_draft("delivery", "other", "done"))
+        .await
+        .is_err());
+    assert_eq!(
+        chat.append_background_task_notice(first).await.unwrap(),
+        receipt
+    );
+    assert_eq!(
+        chat.items()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::BackgroundTaskNotice(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn bg_contract_delivery_proof_compacted_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("compacted.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let first = bg_draft("delivery", "a", "done");
+    let receipt = chat
+        .append_background_task_notice(first.clone())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    // Model a compacted transcript with only the durable receipt remaining.
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    std::fs::write(&path, format!("{system}\n")).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert_eq!(
+        chat.append_background_task_notice(first).await.unwrap(),
+        receipt
+    );
+    assert!(chat
+        .append_background_task_notice(bg_draft("delivery", "b", "done"))
+        .await
+        .is_err());
+    assert!(!chat
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(_))));
+}

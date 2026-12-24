@@ -175,6 +175,8 @@ pub struct BackgroundTaskNoticeDraft {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundTaskNoticeReceipt {
+    pub delivery_id: String,
+    pub task_ids: Vec<String>,
     pub notice_seq: u64,
 }
 

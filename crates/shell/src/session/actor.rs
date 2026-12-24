@@ -3589,13 +3589,7 @@ impl SessionActor {
             .lock()
             .unwrap()
             .set_auto_wake_suppressed(false);
-        flush_pending_task_notices(
-            &self.coordinator,
-            &self.turn_ctx.chat,
-            &self.turn_ctx.bridge.tasks,
-            &self.turn_ctx.events,
-        )
-        .await;
+        flush_turn_notices(&self.turn_ctx).await;
     }
 
     async fn maybe_trigger_synthetic_wake(&mut self) {
@@ -3630,6 +3624,8 @@ impl SessionActor {
             return;
         };
         let generation = self.allocate_turn_generation();
+        let chat = self.turn_ctx.chat.clone();
+        let _delivery = chat.lock_task_delivery().await;
         let reservation = self.coordinator.lock().unwrap().reserve_next_batch(
             super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
             super::tasks::DEFAULT_MAX_NOTICE_BYTES,
@@ -3700,8 +3696,8 @@ impl SessionActor {
                 if started {
                     completion.commit();
                     coordinator.commit_batch_delivered(
-                        &task_ids,
-                        &delivery_id,
+                        &receipt.task_ids,
+                        &receipt.delivery_id,
                         receipt.notice_seq,
                         anchor,
                         &self.turn_ctx.bridge.tasks,
@@ -11412,46 +11408,263 @@ fn first_line_truncated(text: &str, max_chars: usize) -> String {
     preview_line(text, max_chars).to_owned()
 }
 
-/// Reserve and append at most one pending background-task notice batch to `chat`
-/// before sampling the next non-background-wake turn (`Prompt`, `Skill`, or `AgentWake`).
-pub(crate) async fn flush_pending_task_notices(
+#[derive(Debug)]
+pub(super) enum NoticeFlush {
+    Empty,
+    InFlight(tokio::sync::watch::Receiver<()>),
+    Committed {
+        receipt: protocol::BackgroundTaskNoticeReceipt,
+        bytes: usize,
+    },
+    BudgetBlocked,
+    WriteFailed {
+        delivery_id: String,
+        task_ids: Vec<String>,
+        error: String,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct InputNoticeFlush {
+    pub committed: Vec<String>,
+    pub undelivered: Vec<String>,
+    pub stop: NoticeFlush,
+}
+
+pub(super) async fn flush_turn_notices(ctx: &super::TurnCtx) {
+    let fixed = {
+        let c = ctx.tasks_coordinator.lock().unwrap();
+        if ctx.background_task_auto_wake {
+            c.pending_tasks()
+        } else {
+            c.input_tasks()
+        }
+    };
+    if fixed.is_empty() {
+        return;
+    }
+    let budget = if ctx.background_task_auto_wake {
+        super::tasks::DEFAULT_MAX_NOTICE_BYTES
+    } else {
+        ctx.events.budget().map_or(usize::MAX, |b| {
+            let s = b.snapshot();
+            s.max_bytes.saturating_sub(s.bytes)
+        })
+    };
+    let report = flush_input_notices(
+        &ctx.tasks_coordinator,
+        &ctx.chat,
+        &ctx.bridge.tasks,
+        fixed,
+        budget,
+        ctx.background_task_auto_wake,
+    )
+    .await;
+    let reason = match report.stop {
+        NoticeFlush::WriteFailed {
+            delivery_id,
+            task_ids,
+            error,
+        } => format!(
+            "failed to append background task notice: {error} ({delivery_id}, {} tasks)",
+            task_ids.len()
+        ),
+        NoticeFlush::BudgetBlocked => "background task notice budget exhausted".to_owned(),
+        _ => return,
+    };
+    let _ = ctx.events.send(SessionEvent::Error {
+        message: format!(
+            "{reason}; {} committed, {} pending",
+            report.committed.len(),
+            report.undelivered.len()
+        ),
+    });
+}
+
+pub(super) async fn flush_input_notices(
     coordinator: &Mutex<super::tasks::SessionTaskCoordinator>,
     chat: &chat::ChatStateHandle,
     tasks: &tools::TaskRegistry,
-    events: &super::SessionEventSender,
-) {
-    if !coordinator.lock().unwrap().has_pending_delivery() {
-        return;
-    }
-    let reservation = coordinator.lock().unwrap().reserve_next_batch(
-        super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
-        super::tasks::DEFAULT_MAX_NOTICE_BYTES,
-    );
-    let Some((draft, task_ids)) = reservation else {
-        return;
-    };
-    let delivery_id = draft.delivery_id.clone();
-    match chat.append_background_task_notice(draft).await {
-        Ok(receipt) => {
-            let anchor = coordinator.lock().unwrap().last_committed_prompt_index();
-            coordinator.lock().unwrap().commit_batch_delivered(
-                &task_ids,
-                &delivery_id,
-                receipt.notice_seq,
-                anchor,
-                tasks,
-            );
-        }
-        Err(err) => {
-            coordinator
-                .lock()
-                .unwrap()
-                .rollback_reservation(&task_ids, &delivery_id);
-            let _ = events.send(SessionEvent::Error {
-                message: format!("failed to append background task notice: {err}"),
+    mut fixed: Vec<String>,
+    mut budget: usize,
+    single_batch: bool,
+) -> InputNoticeFlush {
+    let mut committed = Vec::new();
+    let stop = loop {
+        let result = flush_pending_task_notices(coordinator, chat, tasks, &fixed, budget).await;
+        let before = fixed.len();
+        {
+            let state = coordinator.lock().unwrap();
+            fixed.retain(|id| match state.get_task(id).map(|r| &r.delivery) {
+                Some(super::DeliveryState::Delivered { .. }) => {
+                    committed.push(id.clone());
+                    false
+                }
+                Some(super::DeliveryState::Pending | super::DeliveryState::Reserved { .. }) => true,
+                _ => false,
             });
         }
+        match result {
+            NoticeFlush::InFlight(mut settled) if !fixed.is_empty() => {
+                if settled.changed().await.is_err() {
+                    break NoticeFlush::Empty;
+                }
+            }
+            NoticeFlush::Committed { bytes, ref receipt }
+                if !single_batch
+                    && !fixed.is_empty()
+                    && fixed.len() < before
+                    && !receipt.task_ids.is_empty() =>
+            {
+                budget = budget.saturating_sub(bytes);
+            }
+            other => break other,
+        }
+    };
+    InputNoticeFlush {
+        committed,
+        undelivered: fixed,
+        stop,
     }
+}
+
+/// If the supervisor drops a pending write, keep its identity for a receipt
+/// check on the next input. The chat actor may already have accepted the row.
+struct PendingNotice<'a> {
+    coordinator: &'a Mutex<super::tasks::SessionTaskCoordinator>,
+    task_ids: &'a [String],
+    delivery_id: &'a str,
+    settled: bool,
+}
+
+impl Drop for PendingNotice<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.coordinator
+            .lock()
+            .unwrap()
+            .rollback_reservation(self.task_ids, self.delivery_id);
+    }
+}
+
+/// Reserve and settle at most one batch. The chat guard also serializes tool
+/// commits, so a query that wins the guard removes its IDs before reservation.
+pub(super) async fn flush_pending_task_notices(
+    coordinator: &Mutex<super::tasks::SessionTaskCoordinator>,
+    chat: &chat::ChatStateHandle,
+    tasks: &tools::TaskRegistry,
+    fixed: &[String],
+    budget: usize,
+) -> NoticeFlush {
+    let _delivery = chat.lock_task_delivery().await;
+    let retry = {
+        let c = coordinator.lock().unwrap();
+        if let Some(wait) = c.in_flight() {
+            return NoticeFlush::InFlight(wait);
+        }
+        fixed
+            .iter()
+            .find_map(|id| c.get_task(id)?.failed_delivery_id.clone())
+    };
+    if let Some(delivery_id) = retry {
+        match chat.items().await {
+            Ok(items) => coordinator
+                .lock()
+                .unwrap()
+                .reconcile_retries(fixed, &items, tasks),
+            Err(err) => {
+                let c = coordinator.lock().unwrap();
+                let task_ids = fixed
+                    .iter()
+                    .filter(|id| {
+                        c.get_task(id)
+                            .is_some_and(|r| r.failed_delivery_id.as_ref() == Some(&delivery_id))
+                    })
+                    .cloned()
+                    .collect();
+                return NoticeFlush::WriteFailed {
+                    delivery_id,
+                    task_ids,
+                    error: err.to_string(),
+                };
+            }
+        }
+    }
+    let (draft, task_ids) = {
+        let mut c = coordinator.lock().unwrap();
+        if let Some(wait) = c.in_flight() {
+            return NoticeFlush::InFlight(wait);
+        }
+        if !fixed.iter().any(|id| {
+            c.get_task(id)
+                .is_some_and(|r| matches!(r.delivery, super::DeliveryState::Pending))
+        }) {
+            return NoticeFlush::Empty;
+        }
+        let Some(batch) = c.reserve_from(fixed, super::tasks::DEFAULT_MAX_NOTICE_ENTRIES, budget)
+        else {
+            return NoticeFlush::BudgetBlocked;
+        };
+        batch
+    };
+    let delivery_id = draft.delivery_id.clone();
+    let bytes =
+        serde_json::to_vec(&draft).unwrap_or_default().len() + super::tasks::NOTICE_SEQ_BYTES;
+    let mut pending = PendingNotice {
+        settled: false,
+        coordinator,
+        task_ids: &task_ids,
+        delivery_id: &delivery_id,
+    };
+    let result = chat.append_background_task_notice(draft).await;
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            // The JSONL row can be committed even though updating meta failed.
+            // Settle that exact row before allowing a competing tool proof.
+            let seq = match chat.items().await {
+                Ok(items) => items.iter().find_map(|item| match item {
+                    protocol::ConversationItem::BackgroundTaskNotice(n)
+                        if n.delivery_id == delivery_id
+                            && n.entries.iter().map(|e| &e.task_id).eq(&task_ids) =>
+                    {
+                        Some(n.notice_seq)
+                    }
+                    _ => None,
+                }),
+                Err(_) => None,
+            };
+            if let Some(seq) = seq {
+                let mut c = coordinator.lock().unwrap();
+                let anchor = c.last_committed_prompt_index();
+                c.commit_batch_delivered(&task_ids, &delivery_id, seq, anchor, tasks);
+                pending.settled = true;
+            }
+            drop(pending);
+            return if matches!(err, chat::ChatError::ContentBudgetExceeded) {
+                NoticeFlush::BudgetBlocked
+            } else {
+                NoticeFlush::WriteFailed {
+                    delivery_id,
+                    task_ids,
+                    error: err.to_string(),
+                }
+            };
+        }
+    };
+    let mut c = coordinator.lock().unwrap();
+    let anchor = c.last_committed_prompt_index();
+    c.commit_batch_delivered(
+        &receipt.task_ids,
+        &receipt.delivery_id,
+        receipt.notice_seq,
+        anchor,
+        tasks,
+    );
+    pending.settled = true;
+    NoticeFlush::Committed { receipt, bytes }
 }
 
 impl Drop for SessionActor {

@@ -132,6 +132,7 @@ impl Drop for ChatRewindGuard {
 
 #[derive(Clone)]
 pub struct ChatStateHandle {
+    task_delivery: Arc<tokio::sync::Mutex<()>>,
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
     path: PathBuf,
     persistent_path: Option<PathBuf>,
@@ -761,6 +762,7 @@ impl ChatStateHandle {
             }
         };
         Ok(Self {
+            task_delivery: Arc::default(),
             cmd_tx,
             path,
             persistent_path,
@@ -1337,6 +1339,11 @@ impl ChatStateHandle {
             })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Serialize competing terminal tool and notice writes through receipt settlement.
+    pub async fn lock_task_delivery(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.task_delivery.lock().await
     }
 
     pub async fn append_background_task_notice(

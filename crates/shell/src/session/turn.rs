@@ -3279,13 +3279,7 @@ pub(crate) fn spawn_turn_supervisor(
                         Err(error) => return persistence_outcome(&ctx.events, error),
                     }
                 }
-                super::actor::flush_pending_task_notices(
-                    &ctx.tasks_coordinator,
-                    &ctx.chat,
-                    &ctx.bridge.tasks,
-                    &ctx.events,
-                )
-                .await;
+                super::actor::flush_turn_notices(&ctx).await;
                 PreparedTurnInput {
                     persisted_prompt_index: None,
                     mention_input: None,
@@ -4963,6 +4957,24 @@ mod tests {
             context_state: Default::default(),
         };
 
+        // Empty and failed wakes must leave the service backlog for a real input.
+        let tasks = &ctx.bridge.tasks;
+        let mut task = tools::BackgroundTask::new_test(
+            "service".into(),
+            1,
+            Default::default(),
+            tools::TaskStatus::Running,
+        );
+        task.registration = tools::TaskRegistration::background(true);
+        let id = tasks.insert(task);
+        let snapshot = tasks
+            .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+            .unwrap();
+        ctx.tasks_coordinator
+            .lock()
+            .unwrap()
+            .on_task_completed(tools::TaskCompleteEvent { id, snapshot });
+
         // 1a. Empty drain returns Empty and drops permit
         let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
         let (start_tx, start_rx) = oneshot::channel();
@@ -5051,6 +5063,7 @@ mod tests {
         let _ = fin_rx.recv().await.unwrap();
         assert_eq!(active_permits.load(Ordering::SeqCst), 0);
 
+        assert_eq!(ctx.tasks_coordinator.lock().unwrap().pending_count(), 1);
         // 1d. Normal wake with huge history triggering auto-compact retry:
         // on_sampling_submitted MUST NOT be called before compaction retry, ONLY once at final submit.
         // Note: compact needs a prior user/assistant pair + Followup anchor to compact.
@@ -5091,6 +5104,7 @@ mod tests {
         assert_eq!(change_turn.lock().unwrap().as_str(), "");
         assert!(rewind.open_taints().is_none());
         assert!(probe.submits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(ctx.tasks_coordinator.lock().unwrap().delivered_count(), 1);
         let items_after = chat.items().await.unwrap();
         assert!(
             !items_after

@@ -1011,11 +1011,22 @@ pub(crate) async fn run(
                 );
             }
             ChatCommand::PushToolResultWithBinding {
-                item,
+                mut item,
                 binding,
                 mark_live,
                 reply,
             } => {
+                // A tool row cannot change the trailing user index. Keep the
+                // exclusion durable even if display history is later replayed.
+                if !boundary.trailing_tool_is_visible(&items, history_epoch) {
+                    if let Some(rows) = item
+                        .display
+                        .as_mut()
+                        .and_then(|d| d.get_mut("task_delivery"))
+                    {
+                        *rows = serde_json::json!([]);
+                    }
+                }
                 let _ = reply.send(
                     push_tool_result_with_binding(
                         &mut persistence,
@@ -3925,8 +3936,24 @@ async fn append_background_task_notice(
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let key = bg_task_notice_key(&draft.delivery_id);
+    let task_ids: Vec<_> = draft
+        .entries
+        .iter()
+        .map(|entry| entry.task_id.clone())
+        .collect();
+    let delivery_id = draft.delivery_id.clone();
+    let members = crate::usage::bg_members_key(&delivery_id, &draft.entries);
     if let Some(notice_seq) = notices.receipts.get(&key).copied() {
-        return Ok(BackgroundTaskNoticeReceipt { notice_seq });
+        if notices.receipts.get(&members) != Some(&notice_seq) {
+            return Err(ChatError::PersistenceFailed(
+                "background notice membership mismatch".into(),
+            ));
+        }
+        return Ok(BackgroundTaskNoticeReceipt {
+            delivery_id,
+            task_ids,
+            notice_seq,
+        });
     }
     let notice_seq = notices.high_water.saturating_add(1);
     let item = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
@@ -3939,6 +3966,7 @@ async fn append_background_task_notice(
     push(persistence, items, ledger, failed, rewind_pause, item).await?;
     notices.high_water = notice_seq;
     notices.receipts.insert(key, notice_seq);
+    notices.receipts.insert(members, notice_seq);
     persist_meta(
         persistence,
         items,
@@ -3948,7 +3976,11 @@ async fn append_background_task_notice(
         history_epoch,
         notices,
     )?;
-    Ok(BackgroundTaskNoticeReceipt { notice_seq })
+    Ok(BackgroundTaskNoticeReceipt {
+        delivery_id,
+        task_ids,
+        notice_seq,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

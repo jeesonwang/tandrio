@@ -2310,3 +2310,51 @@ async fn corrupt_task_meta_emits_notice_and_falls_back_to_in_memory() {
         }
     }
 }
+
+#[tokio::test]
+async fn bg_contract_service_backlog_one_input() {
+    for count in [17, 32] {
+        let s = spawn_session_with_wiring(
+            vec![completed_text("ok")],
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let tasks = s.handle.tasks().unwrap();
+        let mut events = s.handle.subscribe().unwrap();
+        let mut expected_backlog = Vec::new();
+        for i in 0..count {
+            let mut task = tools::BackgroundTask::new_test(
+                format!("service {i}"),
+                1,
+                Default::default(),
+                TaskStatus::Running,
+            );
+            task.registration = tools::TaskRegistration::background(true);
+            let id = tasks.insert(task);
+            tasks
+                .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            expected_backlog.push(id);
+        }
+        prompt_and_wait(&s.handle, "input", "check").await;
+        let items = s.handle.items().await.unwrap();
+        let mut delivered_by_one_input = Vec::new();
+        for item in items.iter() {
+            if let ConversationItem::BackgroundTaskNotice(n) = item {
+                assert!(n.entries.len() <= 16);
+                assert!(serde_json::to_vec(n).unwrap().len() <= 16384);
+                delivered_by_one_input.extend(n.entries.iter().map(|e| e.task_id.clone()));
+                assert_eq!(n.remaining_pending, count - delivered_by_one_input.len());
+            }
+        }
+        assert_eq!(delivered_by_one_input, expected_backlog);
+        let mut service_wakes = 0;
+        while let Ok(Some(event)) = timeout(Duration::from_millis(50), events.recv()).await {
+            if matches!(event, SessionEvent::BackgroundWakeStarted { .. }) {
+                service_wakes += 1;
+            }
+        }
+        let service_reminders = s._probe.captured_requests().len().checked_sub(1).unwrap();
+        assert_eq!((service_wakes, service_reminders), (0, 0));
+    }
+}
