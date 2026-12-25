@@ -31,6 +31,13 @@ impl RequestTokenEstimate {
     }
 }
 
+/// Conservative cost of one model-facing text part, without envelope or images.
+pub fn conservative_text_tokens(text: &str) -> u64 {
+    let mut estimate = TokenEstimateBuilder::default();
+    estimate.add_text(text);
+    estimate.conservative_tokens
+}
+
 pub fn estimate_request_token_budget(request: &ConversationRequest) -> RequestTokenEstimate {
     estimate_with_parts(request, |_, _| {})
 }
@@ -46,9 +53,24 @@ pub enum TokenPart {
 
 pub fn estimate_with_parts(
     request: &ConversationRequest,
+    visit: impl FnMut(TokenPart, std::ops::Range<usize>),
+) -> RequestTokenEstimate {
+    estimate_projected(
+        request,
+        crate::ImageBudget::default().omitted(&request.items),
+        visit,
+    )
+}
+
+pub(crate) fn estimate_projected(
+    request: &ConversationRequest,
+    omitted_images: usize,
     mut visit: impl FnMut(TokenPart, std::ops::Range<usize>),
 ) -> RequestTokenEstimate {
-    let mut estimate = TokenEstimateBuilder::default();
+    let mut estimate = TokenEstimateBuilder {
+        omitted_images,
+        ..Default::default()
+    };
     for (index, item) in request.items.iter().enumerate() {
         estimate.add_item(index, item, &request.provider_scope, &mut visit);
     }
@@ -94,6 +116,13 @@ pub fn minimum_output_tokens(backend: ApiBackend) -> u32 {
         ApiBackend::Responses => 16,
         ApiBackend::ChatCompletions | ApiBackend::Messages => 1,
     }
+}
+
+/// Input limit for a replacement history that must leave room to sample.
+pub fn max_input_for_next_request(window: u64, backend: ApiBackend) -> u64 {
+    window
+        .saturating_sub(REQUEST_TOKEN_SAFETY_MARGIN)
+        .saturating_sub(u64::from(minimum_output_tokens(backend)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +173,7 @@ pub(crate) fn bound_output(
 
 #[derive(Default)]
 struct TokenEstimateBuilder {
+    omitted_images: usize,
     bytes: usize,
     conservative_tokens: u64,
 }
@@ -207,6 +237,37 @@ impl TokenEstimateBuilder {
             .saturating_add(count.non_ascii_chars.saturating_mul(2));
     }
 
+    fn add_image_row(
+        &mut self,
+        index: usize,
+        content: &str,
+        count: usize,
+        visit: &mut impl FnMut(TokenPart, std::ops::Range<usize>),
+    ) {
+        let skip = count.min(self.omitted_images);
+        self.omitted_images -= skip;
+        measured_part(self, TokenPart::Body(index), visit, |estimate| {
+            if skip == 0 {
+                estimate.add_text(content);
+            } else {
+                let separator = if content.is_empty() { "" } else { "\n" };
+                estimate.add_text_parts(&[
+                    content,
+                    separator,
+                    protocol::RequestBuilder::IMAGE_OMISSION,
+                ]);
+            }
+        });
+        for image in skip..count {
+            measured_part(self, TokenPart::Image(index, image), visit, |estimate| {
+                estimate.bytes = estimate.bytes.saturating_add(IMAGE_ESTIMATE_CHARS);
+                estimate.conservative_tokens = estimate
+                    .conservative_tokens
+                    .saturating_add(IMAGE_ESTIMATE_CHARS.div_ceil(4) as u64);
+            });
+        }
+    }
+
     fn add_item(
         &mut self,
         index: usize,
@@ -221,14 +282,7 @@ impl TokenEstimateBuilder {
                 });
             }
             ConversationItem::User(item) => {
-                measured_part(self, TokenPart::Body(index), visit, |estimate| {
-                    estimate.add_text(&item.content)
-                });
-                for (image, _) in item.images.iter().enumerate() {
-                    measured_part(self, TokenPart::Image(index, image), visit, |estimate| {
-                        estimate.add_text(&"i".repeat(IMAGE_ESTIMATE_CHARS));
-                    });
-                }
+                self.add_image_row(index, &item.content, item.images.len(), visit);
             }
             ConversationItem::Assistant(item) => {
                 measured_part(self, TokenPart::Body(index), visit, |estimate| {
@@ -247,14 +301,7 @@ impl TokenEstimateBuilder {
                 }
             }
             ConversationItem::ToolResult(item) => {
-                measured_part(self, TokenPart::Body(index), visit, |estimate| {
-                    estimate.add_text(&item.content)
-                });
-                for (image, _) in item.images.iter().enumerate() {
-                    measured_part(self, TokenPart::Image(index, image), visit, |estimate| {
-                        estimate.add_text(&"i".repeat(IMAGE_ESTIMATE_CHARS));
-                    });
-                }
+                self.add_image_row(index, &item.content, item.images.len(), visit);
             }
             ConversationItem::SystemReminder(item) => {
                 measured_part(self, TokenPart::Body(index), visit, |estimate| {
@@ -318,21 +365,39 @@ impl TokenEstimateBuilder {
     }
 
     fn add_text(&mut self, text: &str) {
-        self.bytes = self.bytes.saturating_add(text.len());
+        self.add_text_parts(&[text]);
+    }
+
+    // A projected omission marker belongs to the same text part. Count it
+    // without allocating a second copy of a potentially large user row.
+    fn add_text_parts(&mut self, parts: &[&str]) {
+        for part in parts {
+            self.bytes = self.bytes.saturating_add(part.len());
+        }
         let mut ascii_chars = 0u64;
         let mut non_ascii_chars = 0u64;
-        for character in text.chars() {
+        let mut digits_or_punctuation = 0u64;
+        for character in parts.iter().flat_map(|part| part.chars()) {
             if character.is_ascii() {
                 ascii_chars = ascii_chars.saturating_add(1);
+                digits_or_punctuation +=
+                    u64::from(character.is_ascii_digit() || character.is_ascii_punctuation());
             } else {
                 // Provider tokenizers vary considerably for CJK, emoji, and other
                 // Unicode text. Two tokens per scalar is intentionally conservative.
                 non_ascii_chars = non_ascii_chars.saturating_add(1);
             }
         }
+        // Large hex dumps, IDs and compact JSON often tokenize much more
+        // densely than prose. Keep byte-based attribution stable.
+        let per_token = if ascii_chars >= 1024 && digits_or_punctuation >= ascii_chars.div_ceil(4) {
+            2
+        } else {
+            4
+        };
         self.conservative_tokens = self
             .conservative_tokens
-            .saturating_add(ascii_chars.saturating_add(3).saturating_div(4))
+            .saturating_add(ascii_chars.div_ceil(per_token))
             .saturating_add(non_ascii_chars.saturating_mul(2));
     }
 
@@ -358,6 +423,21 @@ mod tests {
             vec![ConversationItem::user(content)],
             vec![],
         )
+    }
+
+    #[test]
+    fn dense_ascii_reserves_more_room_than_prose_without_changing_attribution() {
+        for text in [
+            "0123456789abcdef".repeat(25_000),
+            r#"{"id":1234,"v":[1,2,3]}"#.repeat(1024),
+        ] {
+            let len = text.len() as u64;
+            let estimate = estimate_request_token_budget(&request(text));
+            assert_eq!(estimate.input_tokens(), len.div_ceil(4));
+            assert_eq!(estimate.conservative_input_tokens(), len.div_ceil(2));
+        }
+        let words = estimate_request_token_budget(&request("ordinary words ".repeat(1000)));
+        assert_eq!(words.conservative_input_tokens(), words.input_tokens());
     }
 
     #[test]
@@ -534,10 +614,12 @@ mod tests {
         let mut expected = TokenEstimateBuilder {
             bytes: usize::MAX - 1,
             conservative_tokens: u64::MAX - 1,
+            ..Default::default()
         };
         let mut actual = TokenEstimateBuilder {
             bytes: usize::MAX - 1,
             conservative_tokens: u64::MAX - 1,
+            ..Default::default()
         };
         let schema = serde_json::json!("中a");
         expected.add_text(&serde_json::to_string(&schema).unwrap());

@@ -719,9 +719,12 @@ async fn reconnect_named_server_does_not_mark_sibling_connecting() {
     let mut docs = stdio("docs");
     docs.env.insert("LIST_DELAY_MS".into(), "800".into());
     let spawned = spawn_mcp([docs, stdio("files")]).await;
+    // MCP publishes server status before the session commits Initialize.
+    // An earlier reconnect can receive Busy without ever entering Connecting.
     wait_until_secs(
         || {
-            status_of(&spawned.handle, "docs") == Some(McpServerStatus::Ready)
+            spawned.handle.extension_snapshot().in_flight.is_none()
+                && status_of(&spawned.handle, "docs") == Some(McpServerStatus::Ready)
                 && status_of(&spawned.handle, "files") == Some(McpServerStatus::Ready)
         },
         8,
@@ -729,12 +732,14 @@ async fn reconnect_named_server_does_not_mark_sibling_connecting() {
     .await;
 
     let files_before = status_of(&spawned.handle, "files");
-    let submitted = spawned.handle.submit_mcp_reconnect("docs".into());
-    wait_until_secs(
-        || status_of(&spawned.handle, "docs") == Some(McpServerStatus::Connecting),
-        2,
-    )
-    .await;
+    let mut submitted = spawned.handle.submit_mcp_reconnect("docs".into());
+    tokio::select! {
+        result = &mut submitted.completion => panic!("reconnect completed before Connecting: {result:?}"),
+        _ = wait_until_secs(
+            || status_of(&spawned.handle, "docs") == Some(McpServerStatus::Connecting),
+            2,
+        ) => {}
+    }
     let files_during = status_of(&spawned.handle, "files");
     assert_eq!(
         files_during, files_before,
@@ -763,7 +768,8 @@ async fn reconnect_unknown_server_does_not_mark_siblings_connecting() {
     let spawned = spawn_mcp([stdio("docs"), stdio("files")]).await;
     wait_until_secs(
         || {
-            status_of(&spawned.handle, "docs") == Some(McpServerStatus::Ready)
+            spawned.handle.extension_snapshot().in_flight.is_none()
+                && status_of(&spawned.handle, "docs") == Some(McpServerStatus::Ready)
                 && status_of(&spawned.handle, "files") == Some(McpServerStatus::Ready)
         },
         8,
@@ -799,15 +805,16 @@ async fn reconnect_error_redacts_url_query_token_in_receipt_and_event() {
     let mut spawned = spawn_mcp([docs]).await;
     wait_until_secs(
         || {
-            spawned.handle.mcp_status().iter().any(|server| {
-                server.name == "docs"
-                    && matches!(
-                        server.status,
-                        McpServerStatus::Failed
-                            | McpServerStatus::Stopped
-                            | McpServerStatus::AuthRequired
-                    )
-            })
+            spawned.handle.extension_snapshot().in_flight.is_none()
+                && spawned.handle.mcp_status().iter().any(|server| {
+                    server.name == "docs"
+                        && matches!(
+                            server.status,
+                            McpServerStatus::Failed
+                                | McpServerStatus::Stopped
+                                | McpServerStatus::AuthRequired
+                        )
+                })
         },
         8,
     )

@@ -613,6 +613,9 @@ impl ChatPersistence {
                     .await
                     .map_err(BatchRewriteError::Uncommitted)?;
                 *format = persist::PersistenceFormat::from_schema_version(effective_version);
+                if effective_version == persist::JSONL_SCHEMA_VERSION {
+                    skipped_raw_lines.clear();
+                }
                 *prepend_record_separator = false;
                 if let Some(replacement) = replacement {
                     *writer = replacement;
@@ -3708,6 +3711,7 @@ async fn prepare_rewind(
     writer.verify_raw_tail(&path, writer.raw_tail())?;
     let rewritten_tail = persist::write_jsonl_file_keeping_raw_with_tail_v4(
         &conversation_tmp,
+        &path,
         &new_items,
         skipped_raw_lines,
         writer.raw_tail().map(|span| (&*writer, span)),
@@ -3733,6 +3737,7 @@ async fn prepare_rewind(
     );
     persist::write_jsonl_file_keeping_raw_with_tail_v4(
         &history_tmp,
+        &path,
         &new_items,
         &[],
         None,
@@ -3801,7 +3806,7 @@ async fn commit_rewind(
         version_floor,
         watermark,
         prepend_record_separator,
-        ..
+        skipped_raw_lines,
     } = persistence
     else {
         *rewind_pause = Some(pause);
@@ -3840,6 +3845,9 @@ async fn commit_rewind(
                 watermark.is_some() || pause.new_items.has_v4_metadata(),
             );
             *format = persist::PersistenceFormat::from_schema_version(effective_version);
+            if effective_version == persist::JSONL_SCHEMA_VERSION {
+                skipped_raw_lines.clear();
+            }
         }
         Err(error) => {
             *failed = Some(error.to_string());

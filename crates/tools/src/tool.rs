@@ -1554,19 +1554,17 @@ mod tests {
             phase: ReadGuardPhase::Preview,
             lock: FileOpLock::new(),
         };
-        files
-            .write_bytes(&leaf_link, b"new-content")
-            .expect("atomic nofollow replacement of outside symlink should succeed");
+        let error = files.write_bytes(&leaf_link, b"new-content").unwrap_err();
 
         assert_eq!(
             std::fs::read(&target_secret).unwrap(),
             b"original-secret",
             "leaf symlink target must never be overwritten"
         );
-        assert!(!std::fs::symlink_metadata(&leaf_link)
+        assert!(error.to_string().contains("symlink"));
+        assert!(std::fs::symlink_metadata(&leaf_link)
             .unwrap()
             .file_type()
             .is_symlink());
-        assert_eq!(std::fs::read(&leaf_link).unwrap(), b"new-content");
     }
 }

@@ -64,9 +64,24 @@ fn terminal_main(args: &[std::ffi::OsString]) -> i32 {
     tandrio::run_terminal_login(args)
 }
 
-#[tokio::main]
-async fn runtime_main(cli: Cli) -> tandrio::ProcessExit {
-    tandrio::run_standalone_exit(cli, EnvSnapshot::from_env(), dirs::home_dir()).await
+fn runtime_main(cli: Cli) -> tandrio::ProcessExit {
+    let interactive = !cli.acp && !cli.print && cli.command.is_none();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("failed to start runtime: {error}");
+            return tandrio::ProcessExit::Code(1);
+        }
+    };
+    let exit = runtime.block_on(async {
+        tandrio::run_standalone_exit(cli, EnvSnapshot::from_env(), dirs::home_dir()).await
+    });
+    if interactive {
+        // Dropping a runtime otherwise waits forever for detached blocking I/O
+        // even after the interactive shutdown deadline has expired.
+        runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+    }
+    exit
 }
 
 #[cfg(unix)]

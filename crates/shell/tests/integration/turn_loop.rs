@@ -357,11 +357,8 @@ fn overflow_response() -> ScriptedResponse {
     }])
 }
 
-/// Size-fail fixture: overflow samples for Fitted and Lossy. At compact-fits
-/// windows Verbatim skip-on-estimate, then Fitted and Lossy still sample; a
-/// leftover overflow would be consumed by the following user Prompt.
-fn overflow_ladder() -> Vec<ScriptedResponse> {
-    vec![overflow_response(), overflow_response()]
+fn overflow_ladder(count: usize) -> Vec<ScriptedResponse> {
+    (0..count).map(|_| overflow_response()).collect()
 }
 
 fn compact_requests(probe: &ScriptedProbe) -> Vec<protocol::RequestPayload> {
@@ -1146,6 +1143,10 @@ async fn seed_user_turns_with(chat: &ChatStateHandle, n: usize, assistant_conten
     }
 }
 
+// The replacement needs room for the tools, system, summary and the
+// sampler's output reserve. Seed enough input to still cross the trigger.
+const COMPACT_TEST_WINDOW: u64 = 5_600;
+
 #[tokio::test]
 async fn preflight_budget_compacts_before_first_user_sample() {
     let (handle, probe, chat) = spawn_session_with_chat_context(
@@ -1153,7 +1154,7 @@ async fn preflight_budget_compacts_before_first_user_sample() {
             completed_compact_summary("summary"),
             completed_text("after compact"),
         ],
-        3600,
+        COMPACT_TEST_WINDOW,
     )
     .await;
     seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
@@ -1184,9 +1185,7 @@ async fn preflight_budget_compacts_before_first_user_sample() {
 
 #[tokio::test]
 async fn auto_then_tool_overflow_compacts_second_time() {
-    // Window must sit between post-compact request_tokens (tools+skeleton ≈ 3.2k–3.5k)
-    // and the post-tool estimate. Window 64 always sets sticky because builtin tool
-    // schemas alone exceed it (see fit_still_over_window_sets_sticky).
+    // The compacted tool envelope fits until the read pushes it over the window.
     let (handle, probe, chat, cwd) = spawn_session_with_chat_context_perm(
         vec![
             completed_compact_summary("auto"),
@@ -1197,7 +1196,7 @@ async fn auto_then_tool_overflow_compacts_second_time() {
             completed_compact_summary("hard"),
             completed_text("after two compacts"),
         ],
-        4800,
+        COMPACT_TEST_WINDOW,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
@@ -1238,11 +1237,12 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
             completed_compact_summary("refill-auto"),
             completed_text("after refill auto"),
         ],
-        4800,
+        COMPACT_TEST_WINDOW,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
-    std::fs::write(cwd.join("README"), "x".repeat(2600)).unwrap();
+    // Keep the refill between the 85% trigger and the hard window.
+    std::fs::write(cwd.join("README"), "x".repeat(4_200)).unwrap();
     seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "refill-auto", "go").await;
@@ -1265,7 +1265,7 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
             if reminder.content.contains(CONTINUATION_PREFIX)
                 && reminder.content.contains("refill-auto")
     )));
-    let _ = probe;
+    assert_eq!(summarizer_submit_count(&probe), 2);
 }
 
 #[tokio::test]
@@ -1275,7 +1275,7 @@ async fn hard_preflight_without_413_when_estimate_exceeds_window() {
             completed_compact_summary("hard-preflight"),
             completed_text("after hard preflight"),
         ],
-        3600,
+        COMPACT_TEST_WINDOW,
     )
     .await;
     seed_user_turns_with(&chat, 5, &"x".repeat(2200)).await;
@@ -1293,7 +1293,7 @@ async fn hard_preflight_without_413_when_estimate_exceeds_window() {
 }
 
 #[tokio::test]
-async fn fit_still_over_window_sets_sticky() {
+async fn over_window_compaction_does_not_publish_a_summary() {
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
             bulky_compact_summary("sum"),
@@ -1304,7 +1304,7 @@ async fn fit_still_over_window_sets_sticky() {
             completed_compact_summary("blocked"),
             completed_text("should not sample"),
         ],
-        3600,
+        4500,
     )
     .await;
     seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
@@ -1317,8 +1317,8 @@ async fn fit_still_over_window_sets_sticky() {
     let events = recv_until_ended(&mut ev).await;
     assert_eq!(
         compaction_completed_count(&events),
-        1,
-        "sticky over-window compact must not compact again: {events:?}"
+        0,
+        "oversized compact must never commit: {events:?}"
     );
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
 }
@@ -1330,9 +1330,12 @@ async fn auto_compact_does_not_reenter_while_still_over_threshold() {
             completed_compact_summary("summary"),
             completed_text("user completion"),
         ],
-        3600,
+        COMPACT_TEST_WINDOW,
     )
     .await;
+    // Keep the post-compact skeleton above the threshold even with the reserve.
+    handle.set_auto_compact_threshold(60);
+    assert_eq!(handle.auto_compact_threshold_percent().await.unwrap(), 60);
     seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "no-reenter", "go").await;
@@ -1351,17 +1354,25 @@ async fn auto_compact_does_not_reenter_while_still_over_threshold() {
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
 }
 
+// Verbatim exceeds these test windows. Reject Fitted, Lossy and both
+// successive halvings before the fixed prompt prevents another reduction.
+const STICKY_OVERFLOWS: usize = 4;
+
+async fn seed_sticky_history(chat: &ChatStateHandle) {
+    seed_user_turns_with(chat, 5, &"x".repeat(2_200)).await;
+}
+
 #[tokio::test]
 async fn sticky_size_failure_skips_auto_on_next_prompt() {
-    let mut scripts = overflow_ladder();
+    let mut scripts = overflow_ladder(STICKY_OVERFLOWS);
     scripts.extend([
         completed_text("p1 after size fail"),
         completed_text("p2 skipped auto"),
         completed_compact_summary("rewound"),
         completed_text("p3 after compact"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 3600).await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 6_300).await;
+    seed_sticky_history(&chat).await;
     let mut ev = handle.subscribe().unwrap();
 
     let p1 = prompt_and_wait(&handle, "p1", "go").await;
@@ -1378,7 +1389,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         0,
         "overflow Size fail must not emit CompactionCompleted: {p1_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 2);
+    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS);
     while ev.try_recv().is_ok() {}
 
     let p2 = prompt_and_wait(&handle, "p2", "again").await;
@@ -1394,7 +1405,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         0,
         "sticky Size fail must skip Auto on the next prompt: {p2_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 2);
+    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS);
     while ev.try_recv().is_ok() {}
 
     let report = rewind_and_wait(&handle, None).await;
@@ -1413,70 +1424,60 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         1,
         "successful rewind must clear sticky so Auto can run: {p3_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 3);
+    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS + 1);
 }
 
 #[tokio::test]
-async fn manual_compact_ignores_suppress_and_resets_or_resticks() {
+async fn manual_compact_ignores_suppression_and_rejects_oversized_summary() {
     // Manual /compact still runs after Auto Size-fail sticky.
-    let mut sticky_scripts = overflow_ladder();
+    let mut sticky_scripts = overflow_ladder(STICKY_OVERFLOWS);
     sticky_scripts.extend([
         completed_text("after size fail"),
         completed_compact_summary("manual-while-sticky"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(sticky_scripts, 3600).await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
+    let (handle, probe, chat) =
+        spawn_session_with_chat_context(sticky_scripts, COMPACT_TEST_WINDOW).await;
+    seed_sticky_history(&chat).await;
     let _ = prompt_and_wait(&handle, "p1", "go").await;
-    assert_eq!(summarizer_submit_count(&probe), 2);
+    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS);
     assert_eq!(compact_and_wait(&handle).await, Ok(true));
-    assert_eq!(summarizer_submit_count(&probe), 3);
+    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS + 1);
 
-    // Compacted skeleton still over the window resticks: next Auto must not compact.
+    // An oversized summary must not replace recoverable history.
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
             bulky_compact_summary("manual"),
             completed_compact_summary("should-not-auto"),
             completed_text("after restick"),
         ],
-        3600,
+        4500,
     )
     .await;
     seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
-    let mut ev = handle.subscribe().unwrap();
-    assert_eq!(compact_and_wait(&handle).await, Ok(true));
+    let before = chat.items().await.unwrap();
+    let error = compact_and_wait(&handle).await.unwrap_err();
+    assert!(error.contains("exceeds working budget"), "{error}");
     assert_eq!(summarizer_submit_count(&probe), 1);
-    while ev.try_recv().is_ok() {}
-    let outcome = prompt_and_wait(&handle, "p2", "go").await;
-    assert!(
-        matches!(outcome, TurnOutcome::Completed { .. }),
-        "next prompt after over-window manual compact should still sample, got {outcome:?}"
-    );
-    let events = recv_until_ended(&mut ev).await;
-    assert_eq!(
-        compaction_completed_count(&events),
-        0,
-        "request_tokens > window must restick and skip Auto: {events:?}"
-    );
-    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(chat.items().await.unwrap(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_model_clears_compact_sticky() {
-    let mut scripts = overflow_ladder();
+    let mut scripts = overflow_ladder(STICKY_OVERFLOWS);
     scripts.extend([
         completed_text("p1 after size fail"),
         completed_compact_summary("after-set-model"),
         completed_text("p2 after compact"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 3600).await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, COMPACT_TEST_WINDOW).await;
+    seed_sticky_history(&chat).await;
     let mut ev = handle.subscribe().unwrap();
     let _ = prompt_and_wait(&handle, "p1", "go").await;
     let _ = recv_until_ended(&mut ev).await;
-    assert_eq!(summarizer_submit_count(&probe), 2);
+    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS);
     handle
         .replace_routes(
-            vec![route_snapshot("gpt-5-mini", 3600, 8)],
+            vec![route_snapshot("gpt-5-mini", COMPACT_TEST_WINDOW, 8)],
             ThinkingLevel::Medium,
         )
         .await
@@ -1499,7 +1500,7 @@ async fn set_model_clears_compact_sticky() {
         1,
         "set_model must clear sticky so Auto can run: {p2_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), 3);
+    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS + 1);
 }
 
 #[tokio::test]
@@ -1522,6 +1523,69 @@ async fn context_error_without_compactable_history_returns_original_error() {
         TurnOutcome::Error { .. }
     ));
     assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn compacted_responses_history_leaves_room_for_the_next_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = ProviderScope::new(ApiBackend::Responses, "test", "gpt-5");
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    seed_user_turns(&chat, 1).await;
+    chat.push_user_message("z".repeat(16_000)).await.unwrap();
+    let (sampler, probe) = scripted_handle_with_limits(
+        vec![overflow_response(), completed_compact_summary("fits")],
+        8192,
+        4096,
+    );
+    let h = AgentHost::new_session_with_handles(
+        dir.path().to_path_buf(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(scope.clone()),
+    );
+    assert_eq!(compact_and_wait(&h).await, Ok(true));
+    let tools = probe.captured_requests()[0].tools.clone();
+    assert!(!tools.is_empty());
+    let next = chat.build_request(tools, scope).await.unwrap();
+    let estimate = sampler::estimate_request_token_budget(&next.request);
+    assert!(
+        sampler::resolve_output_budget(estimate, 8192, 4096, 16).is_ok(),
+        "{estimate:?}"
+    );
+    assert!(next.request.items.iter().any(|item| matches!(item,
+        ConversationItem::User(user) if user.content.contains("truncated"))));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn underestimated_history_recovers_after_all_three_summary_stages_overflow() {
+    // First the main request, then Verbatim, Fitted and Lossy overflow.
+    let mut scripts = overflow_ladder(4);
+    scripts.extend([
+        completed_compact_summary("recovered"),
+        completed_text("continued"),
+    ]);
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 128_000).await;
+    seed_user_turns_with(&chat, 40, &"x".repeat(10_000)).await;
+    assert_eq!(
+        prompt_and_wait(&handle, "p1", "go").await,
+        TurnOutcome::Completed {
+            final_text: "continued".into()
+        }
+    );
+    let compact = compact_requests(&probe);
+    assert_eq!(compact.len(), 4);
+    let sizes = compact
+        .iter()
+        .map(|req| sampler::estimate_request_token_budget(req).input_tokens())
+        .collect::<Vec<_>>();
+    assert!(sizes.windows(2).all(|pair| pair[0] > pair[1]), "{sizes:?}");
+    assert!(sizes[3] <= sizes[2] / 2 + 4, "{sizes:?}");
+    assert!(chat.items().await.unwrap().iter().any(|item| matches!(item,
+        ConversationItem::SystemReminder(r) if r.compaction_summary && r.content.contains("recovered"))));
 }
 
 #[tokio::test]
@@ -1986,14 +2050,14 @@ async fn capped_provider_overflow_hard_compacts_and_resamples() {
 async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
     let (handle, _probe, chat) = spawn_session_with_chat_context(
         vec![
-            completed_text_with_usage("<tool_call>", 4000),
+            completed_text_with_usage("<tool_call>", 6000),
             completed_compact_summary("over-complete"),
             completed_text("recovered"),
         ],
-        3600,
+        COMPACT_TEST_WINDOW,
     )
     .await;
-    // 5×800 already exceeds window 3600 and Hard-preflights before the usage-bearing Completed.
+    // Only the reported usage should overflow, not the first request.
     seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
     let outcome = prompt_and_wait(&handle, "over-complete", "go").await;
     assert_eq!(
@@ -2222,8 +2286,11 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 #[tokio::test]
 async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
     const TOOL_PAYLOAD: usize = 20_000;
-    let (h, _, chat) =
-        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 4800).await;
+    let (h, _, chat) = spawn_session_with_chat_context(
+        vec![completed_compact_summary("sum")],
+        COMPACT_TEST_WINDOW,
+    )
+    .await;
     chat.push_indexed_user_message("only".into(), 1)
         .await
         .unwrap();
@@ -11559,7 +11626,7 @@ async fn unknown_manual_compact_cancel_keeps_history_unchanged() {
 #[tokio::test]
 async fn unknown_overflow_ladder_caps_at_three_shrinking_inputs_and_next_prompt_recovers() {
     let mut scripts = vec![overflow_response()];
-    scripts.extend(overflow_ladder());
+    scripts.extend(overflow_ladder(2));
     scripts.push(overflow_response());
     scripts.extend([
         overflow_response(),
@@ -11623,9 +11690,36 @@ async fn unknown_overflow_ladder_caps_at_three_shrinking_inputs_and_next_prompt_
 }
 
 #[tokio::test]
+async fn unknown_overflow_halves_a_lossy_stage_identical_to_fitted() {
+    for len in [2_000, 4_000] {
+        let (handle, probe, chat) = spawn_session_with_chat_context(
+            vec![
+                overflow_response(),
+                overflow_response(),
+                completed_compact_summary("recovered"),
+            ],
+            0,
+        )
+        .await;
+        seed_user_turns_with(&chat, 5, &"a".repeat(len)).await;
+        assert_eq!(compact_and_wait(&handle).await, Ok(true));
+        let sizes: Vec<_> = compact_requests(&probe)
+            .iter()
+            .map(|req| sampler::estimate_request_token_budget(req).input_tokens())
+            .collect();
+        assert_eq!(sizes.len(), 3);
+        assert!(
+            sizes[0] > sizes[1] && sizes[2] <= sizes[1] / 2 + 4,
+            "{sizes:?}"
+        );
+        handle.send(SessionCommand::Shutdown);
+    }
+}
+
+#[tokio::test]
 async fn unknown_overflow_stops_when_next_stage_cannot_shrink_and_next_prompt_recovers() {
     let mut scripts = vec![overflow_response()];
-    scripts.extend(overflow_ladder());
+    scripts.extend(overflow_ladder(2));
     scripts.extend([
         overflow_response(),
         completed_compact_summary("recovered"),

@@ -152,6 +152,9 @@ impl Deref for RequestBuilder {
     }
 }
 impl RequestBuilder {
+    /// Text used in place of an omitted prefix of an attachment list.
+    pub const IMAGE_OMISSION: &'static str = "(earlier image omitted due to request limits)";
+
     pub fn selected_indices<'a>(
         source: &'a [ConversationItem],
         excluded: &'a BTreeSet<u64>,
@@ -282,6 +285,38 @@ impl RequestBuilder {
         result.content.clear();
         result.content.push_str(replacement);
         true
+    }
+    /// Omit the oldest attachments in one request row, keeping its text and
+    /// the order of the remaining attachments. The image vector keeps its capacity.
+    pub fn omit_image_prefix(&mut self, row: usize, count: usize) -> Result<(), BudgetExceeded> {
+        const MARKER: &str = RequestBuilder::IMAGE_OMISSION;
+        let content = match &self.items[row] {
+            ConversationItem::User(u) => &u.content,
+            ConversationItem::ToolResult(t) => &t.content,
+            _ => unreachable!("expected an image-bearing row"),
+        };
+        let bytes = content.len() + usize::from(!content.is_empty()) + MARKER.len();
+        self.admit(0, bytes)?;
+        let (content, images) = match &mut self.allocation.request.items[row] {
+            ConversationItem::User(u) => (&mut u.content, &mut u.images),
+            ConversationItem::ToolResult(t) => (&mut t.content, &mut t.images),
+            _ => unreachable!("expected an image-bearing row"),
+        };
+        let retired = content.capacity()
+            + images[..count]
+                .iter()
+                .map(image_text_capacity)
+                .sum::<usize>();
+        images.drain(..count);
+        let mut next = String::with_capacity(bytes);
+        if !content.is_empty() {
+            next.push_str(content);
+            next.push('\n');
+        }
+        next.push_str(MARKER);
+        *content = next;
+        self.retire_bytes(retired);
+        Ok(())
     }
     fn admit(&mut self, items: usize, bytes: usize) -> Result<(), BudgetExceeded> {
         if let Some(claim) = &mut self.allocation.claim {

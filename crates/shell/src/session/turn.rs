@@ -935,14 +935,6 @@ pub(crate) fn stamp_parallel_tool_calls(request: &mut protocol::RequestBuilder, 
     request.set_parallel_tool_calls(ctx.sampler.parallel_tool_calls());
 }
 
-fn budget_filtered_request(
-    req: &mut protocol::RequestBuilder,
-    accepts_images: bool,
-) -> Result<(sampler::RequestTokenEstimate, bool), protocol::BudgetExceeded> {
-    let omitted = req.filter_images(accepts_images)?;
-    Ok((estimate_request_token_budget(req), omitted))
-}
-
 // The attachment blocks and target prompt are fixed for one turn. Only requests
 // that actually reinsert them can reuse usage from an attached sample.
 fn turn_usage_matches(
@@ -1770,6 +1762,25 @@ async fn process_conversation_turn_inner(
                 stop_with!(persistence_outcome(&ctx.events, error), reason)
             }};
         }
+        // Apply both image limits before fitting task evidence. Estimate the
+        // final request only after any report restoration and row remapping.
+        macro_rules! filter_request_images {
+            ($req:ident) => {{
+                let omitted = match $req.filter_images(ctx.accepts_images) {
+                    Ok(omitted) => omitted,
+                    Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
+                };
+                let limited = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+                    result = sampler::limit_request_images($req) => result,
+                };
+                match limited {
+                    Ok(req) => (req, omitted),
+                    Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
+                }
+            }};
+        }
         let stationary = identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold();
         let injection = if checking {
             if stationary && boundary.hard_stop.is_none() {
@@ -1884,10 +1895,7 @@ async fn process_conversation_turn_inner(
             .prepare_task_evidence(&ctx.bridge.tasks);
         let mut live_rows = chat_request.live_rows;
         let mut search_rows = chat_request.observed_tool_search_rows;
-        let images_omitted = match req.filter_images(ctx.accepts_images) {
-            Ok(omitted) => omitted,
-            Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
-        };
+        let (mut req, images_omitted) = filter_request_images!(req);
         let protected = match ctx.chat.pending_results().await {
             Ok(rows) => rows,
             Err(error) => request_failure!(error),
@@ -2779,13 +2787,8 @@ async fn process_conversation_turn_inner(
                         request_failure!(ChatError::ContentBudgetExceeded)
                     }
                 };
-                let (token_estimate, _images_omitted) =
-                    match budget_filtered_request(&mut req, ctx.accepts_images) {
-                        Ok(estimate) => estimate,
-                        Err(_) => {
-                            request_failure!(ChatError::ContentBudgetExceeded)
-                        }
-                    };
+                let (req, _) = filter_request_images!(req);
+                let token_estimate = estimate_request_token_budget(&req);
                 let post_projection = Projection {
                     scope: binding.scope().clone(),
                     images: ctx.accepts_images,
@@ -4947,9 +4950,12 @@ mod tests {
                     completed_compact_summary("summary"),
                     completed_text("after compact"),
                 ],
-                4800,
+                12_000,
                 8,
             );
+            // Leave room for the full tool schemas under conservative
+            // accounting, then cross the auto threshold with history alone.
+            sampler.set_auto_compact_threshold_percent(60);
             let handle = AgentHost::new_session_with_handles(
                 dir.path().to_path_buf(),
                 sampler,
@@ -4978,7 +4984,7 @@ mod tests {
                 None
             );
 
-            seed_user_turns(&chat, 5, &"x".repeat(1000)).await;
+            seed_user_turns(&chat, 5, &"x".repeat(3_200)).await;
 
             let (tx, rx) = oneshot::channel();
             handle.send(SessionCommand::Prompt {
@@ -5803,7 +5809,7 @@ mod tests {
                 completed_compact_summary("compacted-wake"),
                 completed_text("wake-done"),
             ],
-            4_000,
+            12_000,
             100,
         );
         let (events, _rx) = crate::session::session_event_channel();
@@ -5981,8 +5987,10 @@ mod tests {
         // 1d. Normal wake with huge history triggering auto-compact retry:
         // on_sampling_submitted MUST NOT be called before compaction retry, ONLY once at final submit.
         // Note: compact needs a prior user/assistant pair + Followup anchor to compact.
-        seed_user_turns(&chat, 5, &"x".repeat(1_200)).await;
-        ctx.sampler.set_auto_compact_threshold_percent(40);
+        // The compacted request must fit the conservative tool and notice
+        // budget while the uncompressed history triggers a summary.
+        seed_user_turns(&chat, 5, &"x".repeat(3_200)).await;
+        ctx.sampler.set_auto_compact_threshold_percent(60);
         drainer.push(MockTiming::Steer, "msg-wake-1", "do wake task");
         let (start_tx, start_rx) = oneshot::channel();
         let permit = drainer.mint_permit();

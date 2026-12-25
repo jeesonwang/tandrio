@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::{
-    canonicalize_root_variants, git_stdout, parse_gitdir_file, remove_worktree, shell_quote_path,
-    verify_linked_worktree_source_root,
+    canonicalize_root_variants, git_stdout, parse_gitdir_file, remove_clean_worktree,
+    shell_quote_path, verify_linked_worktree_source_root,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -156,7 +156,12 @@ pub(super) fn inspect_verified_worktree_safety(
     };
     let status = git_stdout(
         worktree_root,
-        &["status", "--porcelain", "--untracked-files=normal"],
+        &[
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=normal",
+        ],
     )?;
     let dirty = !status.is_empty();
     let head_ref = match git_stdout(
@@ -512,7 +517,7 @@ pub(crate) fn prune_managed_worktrees(
                 }
                 if dirty {
                     reasons.push("has uncommitted changes (dirty working tree)".to_string());
-                    commands.push(format!("git -C {quoted_root} status"));
+                    commands.push(format!("git -C {quoted_root} status --ignored"));
                 }
                 match head_ref {
                     HeadRefStatus::Referenced { .. } => {}
@@ -540,8 +545,20 @@ pub(crate) fn prune_managed_worktrees(
                             reason: format!("state changed during prune: {reason}"),
                         });
                     } else {
-                        match remove_worktree(&source_root, &entry.root) {
-                            Ok(()) => report.removed.push(entry.root),
+                        match remove_clean_worktree(&source_root, &entry.root) {
+                            Ok(super::CleanRemoval::Removed) => report.removed.push(entry.root),
+                            Ok(super::CleanRemoval::RetainedDirty) => {
+                                report.retained.push(PruneKeptItem {
+                                    commands: vec![format!(
+                                        "git -C {quoted_root} status --ignored"
+                                    )],
+                                    root: entry.root,
+                                    source_root: Some(source_root),
+                                    owner_session_ids: Vec::new(),
+                                    reason: "state changed during prune: uncommitted changes"
+                                        .to_owned(),
+                                })
+                            }
                             Err(error) => {
                                 let cmd = manual_remove_command(Some(&source_root), &entry.root);
                                 report.failed.push(PruneFailedItem {

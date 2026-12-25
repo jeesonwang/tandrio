@@ -211,6 +211,17 @@ async fn remove_artifacts(
     }
     tools::remove_task_sidecar_dir(session_path)?;
     remove_changes_temps(session_path).await?;
+    if let (Some(dir), Some(file)) = (
+        session_path.parent(),
+        session_path.file_name().and_then(|n| n.to_str()),
+    ) {
+        let prefix = format!("{file}.torn-");
+        remove_matching_files_in_dir(dir, |name| {
+            name.strip_prefix(&prefix)
+                .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+        })
+        .await?;
+    }
     for path in session_artifact_paths(session_path) {
         match tokio::fs::remove_file(&path).await {
             Ok(()) => {}
@@ -1155,16 +1166,26 @@ impl RawTailSpan {
         self,
         file: &std::fs::File,
         scratch: &HistoryScratch,
+        write: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut buffer = scratch
+            .buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.stream_verified(file, &mut **buffer, write)
+    }
+
+    #[cfg(unix)]
+    fn stream_verified(
+        self,
+        file: &std::fs::File,
+        buffer: &mut [u8],
         mut write: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
         let meta = file.metadata()?;
         self.verify(&meta)?;
         self.verify_delimiter(file, &meta)?;
-        let mut buffer = scratch
-            .buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let mut digest = Sha256::new();
         let end = self.end()?;
         let mut offset = self.start;
@@ -1295,7 +1316,7 @@ pub(crate) struct JsonlTranscript {
     ends_without_newline: bool,
     pub separate_next_record: bool,
     pub skipped_terminated_line: bool,
-    has_malformed_rows: bool,
+    pub(crate) has_malformed_rows: bool,
     /// Newline-terminated lines that failed to parse, including their delimiter.
     pub skipped_raw_lines: Vec<Vec<u8>>,
 }
@@ -1424,6 +1445,55 @@ pub(crate) fn read_history_transcript(
     track_tail: bool,
 ) -> ChatResult<JsonlTranscript> {
     read_history_transcript_with_max(path, track_tail, JSONL_SCHEMA_VERSION)
+}
+
+// The backup must be durable before truncating or atomically replacing the
+// original transcript. Use its canonical name even for a staged rewind.
+fn archive_fragments(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".torn-{}", uuid::Uuid::now_v7()));
+    let archive = path.with_file_name(name);
+    let mut backup = open_private_create_new_sync(&archive)?;
+    if let Err(error) = write(&mut backup).and_then(|()| backup.sync_all()) {
+        let _ = std::fs::remove_file(archive);
+        return Err(error);
+    }
+    sync_parent_dir(path)
+}
+
+/// Only call under the session write lease. A v4 fragment cannot be sealed
+/// in place with a newline, since the next reader must reject corrupt middle rows.
+pub(crate) fn read_history_for_append(path: &Path) -> ChatResult<JsonlTranscript> {
+    let mut transcript = read_history_transcript(path, true)?;
+    if transcript.version == JSONL_SCHEMA_VERSION && transcript.has_malformed_rows {
+        let tail = transcript.malformed_tail.take().ok_or_else(|| {
+            ChatError::PersistenceFailed("cannot verify torn v4 history tail".into())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let source = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            archive_fragments(path, |backup| {
+                tail.stream_verified(&source, &mut [0; 8192], |bytes| backup.write_all(bytes))
+            })?;
+            tail.verify(&std::fs::symlink_metadata(path)?)?;
+            tail.verify_delimiter(&source, &source.metadata()?)?;
+            source.set_len(tail.start)?;
+            source.sync_data()?;
+            tracing::warn!(bytes = tail.len, "archived torn v4 history tail");
+        }
+        transcript.ends_without_newline = false;
+        transcript.separate_next_record = false;
+    }
+    Ok(transcript)
 }
 
 /// Outcome of a cancellable directory or history scan.
@@ -1660,17 +1730,73 @@ struct V4DecodeState {
     has_identity_records: bool,
 }
 
+// Only used after JSON decoding failed. Inspect top-level keys without
+// interpreting quoted user text or nested fields as transcript metadata.
+fn recoverable_v4_fragment(raw: &[u8]) -> bool {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    struct IdentityProbe<'a>(&'a mut bool);
+
+    impl<'de> Visitor<'de> for IdentityProbe<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a v4 history record")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "acp_identity" => *self.0 = true,
+                    "type" => {
+                        let kind = map.next_value::<String>()?;
+                        if matches!(kind.as_str(), "identity_watermark" | "tool_batch_identity") {
+                            *self.0 = true;
+                        }
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                if *self.0 {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut identity = false;
+    // If the tear is inside a recognizable identifier, complete only that
+    // token for this probe. The map visitor still checks its syntactic role.
+    // Shorter "tool_" prefixes are ambiguous with ordinary tool_result rows.
+    let suffix = raw.rsplit(|&b| b == b'"').next().unwrap_or_default();
+    let completion = [
+        ("identity_watermark\"", 1),
+        ("tool_batch_identity\"", "tool_b".len()),
+        ("acp_identity\"", "acp".len()),
+    ]
+    .into_iter()
+    .find_map(|(token, min)| {
+        (suffix.len() >= min && token.as_bytes().starts_with(suffix))
+            .then(|| &token.as_bytes()[suffix.len()..])
+    });
+    if let Some(completion) = completion {
+        use std::io::Read;
+        let _ = serde_json::Deserializer::from_reader(raw.chain(completion))
+            .deserialize_map(IdentityProbe(&mut identity));
+    } else {
+        let _ =
+            serde_json::Deserializer::from_slice(raw).deserialize_map(IdentityProbe(&mut identity));
+    }
+    !identity
+}
+
 fn decode_v4_record(
-    trimmed: &str,
+    mut value: serde_json::Value,
     line: u64,
     has_newline: bool,
     state: &mut V4DecodeState,
 ) -> ChatResult<DecodedHistoryRecord> {
-    let mut value: serde_json::Value = serde_json::from_str(trimmed).map_err(|error| {
-        ChatError::PersistenceFailed(format!(
-            "malformed JSON in v4 transcript at line {line}: {error}"
-        ))
-    })?;
     let obj = value.as_object_mut().ok_or_else(|| {
         ChatError::PersistenceFailed(format!(
             "non-object JSON record in v4 transcript at line {line}"
@@ -1911,7 +2037,25 @@ pub(crate) fn visit_history_records_cancellable(
                             has_newline,
                         }
                     } else if version == JSONL_SCHEMA_VERSION {
-                        decode_v4_record(trimmed, line, has_newline, &mut v4_state)?
+                        match serde_json::from_str(trimmed) {
+                            Ok(value) => decode_v4_record(value, line, has_newline, &mut v4_state)?,
+                            Err(_) if !has_newline && recoverable_v4_fragment(physical.raw) => {
+                                malformed_line_record(
+                                    &file,
+                                    line,
+                                    line_start,
+                                    physical.raw,
+                                    false,
+                                    JsonlErrorKind::Json,
+                                    sink,
+                                )?
+                            }
+                            Err(error) => {
+                                return Err(ChatError::PersistenceFailed(format!(
+                                    "malformed JSON in v4 transcript at line {line}: {error}"
+                                )))
+                            }
+                        }
                     } else {
                         match serde_json::from_str::<ConversationItem>(trimmed) {
                             Ok(item) => DecodedHistoryRecord::Item {
@@ -1933,7 +2077,9 @@ pub(crate) fn visit_history_records_cancellable(
                 }
             }
             Err(_) => {
-                if version == JSONL_SCHEMA_VERSION {
+                if version == JSONL_SCHEMA_VERSION
+                    && (has_newline || !recoverable_v4_fragment(physical.raw))
+                {
                     return Err(ChatError::PersistenceFailed(format!(
                         "invalid UTF-8 in v4 transcript at line {line}"
                     )));
@@ -2769,14 +2915,13 @@ pub async fn append_route_item(path: &Path, item: RouteItem) -> ChatResult<()> {
         drop(transcript);
         let lease = crate::SessionWriteLease::acquire(path)?;
         recover_history_stage(path)?;
-        transcript = read_jsonl_transcript(path)?;
+        transcript = read_history_for_append(path)?;
         Some(lease)
     } else if transcript.version >= JSONL_SCHEMA_VERSION {
-        // V4 transcripts fail closed on torn JSONL lines, so serialize appends
-        // against any active writer.
+        // Serialize repair and append against any active writer.
         drop(transcript);
         let lease = crate::SessionWriteLease::acquire(path)?;
-        transcript = read_jsonl_transcript(path)?;
+        transcript = read_history_for_append(path)?;
         Some(lease)
     } else {
         None
@@ -2926,7 +3071,8 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
             stage.own(output.direct_file()?)?;
         }
         let rewritten_tail =
-            write_jsonl_raw_into_v4(&tmp, output, items, raw_lines, tail, v4.as_ref()).await?;
+            write_jsonl_raw_into_v4(&tmp, path, output, items, raw_lines, tail, v4.as_ref())
+                .await?;
         // A waiting-answer commit must not leave the question consumed if a
         // subsequent reopen fails. Open and fund the exact replacement inode
         // before admission and rename; the handle follows the atomic rename.
@@ -3055,11 +3201,12 @@ pub(crate) async fn write_jsonl_file_keeping_raw_with_tail(
     raw_lines: &[Vec<u8>],
     tail: Option<(&PrivateFile, RawTailSpan)>,
 ) -> ChatResult<Option<RawTailSpan>> {
-    write_jsonl_file_keeping_raw_with_tail_v4(path, items, raw_lines, tail, None).await
+    write_jsonl_file_keeping_raw_with_tail_v4(path, path, items, raw_lines, tail, None).await
 }
 
 pub(crate) async fn write_jsonl_file_keeping_raw_with_tail_v4(
     path: &Path,
+    archive_base: &Path,
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],
     tail: Option<(&PrivateFile, RawTailSpan)>,
@@ -3070,7 +3217,8 @@ pub(crate) async fn write_jsonl_file_keeping_raw_with_tail_v4(
     } else {
         open_private_create(path).await?
     };
-    let result = write_jsonl_raw_into_v4(path, file, items, raw_lines, tail, v4).await;
+    let result =
+        write_jsonl_raw_into_v4(path, archive_base, file, items, raw_lines, tail, v4).await;
     if tail.is_some() && result.is_err() {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -3079,6 +3227,7 @@ pub(crate) async fn write_jsonl_file_keeping_raw_with_tail_v4(
 
 async fn write_jsonl_raw_into_v4(
     path: &Path,
+    archive_base: &Path,
     mut file: PrivateFile,
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],
@@ -3135,6 +3284,27 @@ async fn write_jsonl_raw_into_v4(
             write_file_serializable(path, &mut file, &batch_line, false).await?;
         }
     }
+    // Legacy readers tolerate sealed malformed records. A v4 reader must
+    // reject them, so never publish these bytes in the upgraded transcript.
+    let (raw_lines, tail) =
+        if header_version == JSONL_SCHEMA_VERSION && (!raw_lines.is_empty() || tail.is_some()) {
+            archive_fragments(archive_base, |backup| {
+                use std::io::Write;
+                for line in raw_lines {
+                    backup.write_all(line)?;
+                }
+                if let Some((source, span)) = tail {
+                    span.stream(source, |bytes| backup.write_all(bytes))?;
+                    if span.sealed {
+                        backup.write_all(if span.crlf { b"\r\n" } else { b"\n" })?;
+                    }
+                }
+                Ok(())
+            })?;
+            (&[][..], None)
+        } else {
+            (raw_lines, tail)
+        };
     for line in raw_lines {
         file.write_all(line).await?;
         if !line.ends_with(b"\n") {
@@ -5191,6 +5361,187 @@ mod tests {
                 "{name}: corrupt v4 load must preserve disk bytes untouched before system/env/sweep"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_damage_is_archived_before_v4_upgrade_and_reload() {
+        for version in [2, 3] {
+            for append_first in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("session.jsonl");
+                let tail = r#"{"type":"user","content":"torn"#;
+                std::fs::write(&path, format!(
+                    "{{\"schema_version\":{version}}}\n{{\"type\":\"system\",\"content\":\"sys\"}}\nbad row\n{}\n{tail}",
+                    user_line("keep")
+                )).unwrap();
+                let h = crate::ChatStateHandle::load(path.clone(), "sys".into())
+                    .await
+                    .unwrap();
+                if append_first {
+                    h.push_user_message("before upgrade".into()).await.unwrap();
+                }
+                h.push_item(ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+                    reason: "interrupted".into(),
+                }))
+                .await
+                .unwrap();
+                h.push_user_message("after upgrade".into()).await.unwrap();
+                h.shutdown_history().await.unwrap();
+                drop(h);
+                let transcript = read_history_transcript(&path, true).unwrap();
+                assert_eq!(transcript.version, 4);
+                assert!(!transcript.has_malformed_rows);
+                let h = crate::ChatStateHandle::load(path.clone(), "sys".into())
+                    .await
+                    .unwrap();
+                for expected in ["keep", "after upgrade"] {
+                    assert!(h.items().await.unwrap().iter().any(|i| matches!(i,
+                        ConversationItem::User(u) if u.content == expected)));
+                }
+                let backups: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("session.jsonl.torn-")
+                    })
+                    .map(|e| std::fs::read_to_string(e.path()).unwrap())
+                    .collect();
+                assert_eq!(
+                    backups,
+                    [format!(
+                        "bad row\n{tail}{}",
+                        if append_first { "\n" } else { "" }
+                    )]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v4_rejects_identifiable_torn_identity_strings_only_at_top_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let wm = r#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
+        for (prefix, token, min) in [
+            (r#"{"type":""#, "identity_watermark", 1),
+            (r#"{"type":""#, "tool_batch_identity", 6),
+            (
+                r#"{"type":"tool_result","tool_call_id":"c","content":"ok",""#,
+                "acp_identity",
+                3,
+            ),
+        ] {
+            for end in min..=token.len() {
+                let fragment = &token[..end];
+                let original = format!("{{\"schema_version\":4}}\n{wm}\n{prefix}{fragment}");
+                std::fs::write(&path, &original).unwrap();
+                assert!(read_history_for_append(&path).is_err(), "{fragment}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+                for ordinary in [r#"{"type":"user","content":""#, r#"{"nested":{"type":""#] {
+                    assert!(recoverable_v4_fragment(
+                        format!("{ordinary}{fragment}").as_bytes()
+                    ));
+                }
+            }
+        }
+        assert!(recoverable_v4_fragment(br#"{"type":"tool_"#));
+    }
+
+    #[test]
+    fn v4_invalid_identity_at_eof_is_not_a_recoverable_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.jsonl");
+        let wm = r#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
+        for tail in [
+            r#"{"type":"identity_watermark","version":0}"#,
+            r#"{"type":"tool_batch_identity","entries":[]}"#,
+            r#"{"type":"tool_result","tool_call_id":"c","content":"ok","acp_identity":123}"#,
+            r#"{"type":"tool_batch_identity","version":"#,
+            r#"{ "version": 1, "type": "tool_batch_identity", "entries": ["#,
+            r#"{"type":"tool_result","tool_call_id":"c","content":"ok","acp_identity":{"#,
+        ] {
+            let bytes = format!("{{\"schema_version\":4}}\n{wm}\n{tail}");
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(read_history_for_append(&path).is_err(), "{tail}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn v4_unterminated_malformed_json_tail_is_recovered_and_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-tail.jsonl");
+        let wm_line = r#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
+        let sys_line = serde_json::to_string(&ConversationItem::system("old-sys")).unwrap();
+        let user = user_line("keep before crash");
+        let original =
+            format!("{{\"schema_version\":4}}\n{wm_line}\n{sys_line}\n{user}\n{{\"broken\":");
+        std::fs::write(&path, &original).unwrap();
+        assert!(matches!(
+            crate::inspect_resume_log(&path),
+            crate::ResumeEligibility::Resumable(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let chat = crate::handle::ChatStateHandle::load(path.clone(), "new-sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("after recovery".into())
+            .await
+            .unwrap();
+        chat.shutdown_history().await.unwrap();
+        drop(chat);
+
+        let reopened = crate::handle::ChatStateHandle::load(path.clone(), "new-sys".into())
+            .await
+            .unwrap();
+        assert!(reopened.items().await.unwrap().iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "after recovery"
+        )));
+        reopened.shutdown_history().await.unwrap();
+        let archive = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().contains(".torn-"))
+            .unwrap();
+        assert_eq!(std::fs::read(archive.path()).unwrap(), br#"{"broken":"#);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"content\":\"\xe4");
+        std::fs::write(&path, bytes).unwrap();
+        append_route_item(&path, sample_route(None)).await.unwrap();
+        let loaded = read_jsonl_transcript(&path).unwrap();
+        assert!(matches!(
+            loaded.items.last(),
+            Some(ConversationItem::Route(_))
+        ));
+        assert!(loaded.watermark.is_some());
+        remove_session_artifacts(&path).await.unwrap();
+        assert!(!archive.path().exists());
+    }
+
+    #[test]
+    fn v4_newline_terminated_malformed_json_remains_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-middle-corrupt.jsonl");
+        let wm_line = r#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
+        let sys_line = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user_line = serde_json::to_string(&ConversationItem::user("after")).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"schema_version\":4}}\n{wm_line}\n{sys_line}\n{{\"broken\":\n{user_line}\n"
+            ),
+        )
+        .unwrap();
+
+        let error = match read_history_transcript(&path, true) {
+            Ok(_) => panic!("newline-terminated malformed JSON must be rejected"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ChatError::PersistenceFailed(_)), "{error}");
     }
 
     #[test]

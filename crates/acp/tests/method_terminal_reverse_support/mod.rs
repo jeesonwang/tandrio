@@ -471,6 +471,23 @@ impl Scene {
         self.ingest();
         self.service().await;
     }
+    async fn pump_until_reference_blocked(&mut self, entered: &tokio::sync::Notify) {
+        use futures::FutureExt;
+        // service() claims each reverse request once. The test peer yields
+        // between halves of a reply, so racing pump() against the writer
+        // notification can discard the second half of terminal/wait_for_exit.
+        // Check the notification only between complete service passes.
+        let blocked = entered.notified();
+        tokio::pin!(blocked);
+        tokio::time::timeout(WAIT, async {
+            while blocked.as_mut().now_or_never().is_none() {
+                self.pump().await;
+            }
+        })
+        .await
+        .expect("actual terminal reference reaches the paused physical writer");
+    }
+
     async fn until(&mut self, label: &str, predicate: impl Fn(&Self) -> bool) {
         let result = tokio::time::timeout(WAIT, async {
             loop {
@@ -1094,18 +1111,7 @@ pub async fn paused_reference_retains_the_real_client_terminal() {
     let mut scene =
         Scene::start_with_gate(true, "printf GATED_REAL_OUTPUT", false, Some(gate.clone())).await;
     let id = scene.begin_prompt("TERMINAL_REFERENCE_WRITE_GATE").await;
-    let entered = gate.entered.notified();
-    tokio::pin!(entered);
-    tokio::time::timeout(WAIT, async {
-        loop {
-            tokio::select! {
-                _ = &mut entered => break,
-                _ = scene.pump() => {}
-            }
-        }
-    })
-    .await
-    .expect("actual terminal reference reaches the paused physical writer");
+    scene.pump_until_reference_blocked(&gate.entered).await;
     scene.pump().await;
     assert_eq!(
         scene
@@ -1158,15 +1164,7 @@ pub async fn cancel_while_reference_is_unwritten() {
     let _resume = Resume(gate.clone());
     let mut scene = Scene::start_with_gate(true, BLOCKED, false, Some(gate.clone())).await;
     let id = scene.begin_prompt("CANCEL_PAUSED_TERMINAL_REFERENCE").await;
-    let entered = gate.entered.notified();
-    tokio::pin!(entered);
-    tokio::time::timeout(WAIT, async {
-        loop {
-            tokio::select! { _ = &mut entered => break, _ = scene.pump() => {} }
-        }
-    })
-    .await
-    .expect("the actual terminal reference must reach the physical writer");
+    scene.pump_until_reference_blocked(&gate.entered).await;
     scene
         .until("actual blocked client process started", |scene| {
             scene.active.len() == 1 && scene.rig.cwd().join("terminal-started.ran").is_file()
@@ -1389,15 +1387,7 @@ pub async fn failed_reference_writer() {
     });
     let mut scene = Scene::start_with_gate(true, BLOCKED, false, Some(gate.clone())).await;
     let _prompt = scene.begin_prompt("FAILED_TERMINAL_REFERENCE_WRITER").await;
-    let entered = gate.entered.notified();
-    tokio::pin!(entered);
-    tokio::time::timeout(WAIT, async {
-        loop {
-            tokio::select! { _ = &mut entered => break, _ = scene.pump() => {} }
-        }
-    })
-    .await
-    .expect("actual client-terminal reference reaches the physical writer");
+    scene.pump_until_reference_blocked(&gate.entered).await;
     scene
         .until("real client process is running", |scene| {
             scene.active.len() == 1 && scene.rig.cwd().join("terminal-started.ran").is_file()

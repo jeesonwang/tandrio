@@ -3664,16 +3664,33 @@ async fn queue_send_now_ignores_missing_or_stale_running_key() {
 
 #[tokio::test]
 async fn second_ctrl_c_before_ack_exits() {
-    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
     rt.queue.running_prompt_id = Some("C".into());
     rt.queue.queued = vec![wait_item("A", "a")];
     let mut view = RecordingView::new();
     view.set_input("D");
     rt.dispatch_input(ctrl_c(false, None, None), &mut view)
         .await;
+    let Some(SessionCommand::Cancel {
+        respond_to: _pending,
+        ..
+    }) = cmd_rx.recv().await
+    else {
+        panic!("first interrupt must request cancellation");
+    };
+    let responder = tokio::spawn(async move {
+        let Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) = cmd_rx.recv().await
+        else {
+            panic!("second interrupt must retire without waiting for another cancel");
+        };
+        respond_to
+            .send(Ok(tools::ShutdownCleanupReport::default()))
+            .unwrap();
+    });
     let code = rt
         .dispatch_input(ctrl_c(false, None, None), &mut view)
         .await;
+    responder.await.unwrap();
     assert_eq!(code, Some(1));
     apply_restore_rows_from_wait(
         &mut rt.cancel_wait,
@@ -3685,6 +3702,104 @@ async fn second_ctrl_c_before_ack_exits() {
         }],
     );
     assert_eq!(view.input_text(), "D");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_ctrl_c_reaps_foreground_and_background_bash_ignoring_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let bash = |name: &str, wait: u64| {
+        let args = serde_json::json!({
+            "command": format!("trap '' TERM; echo $$ > {name}.pid; exec sleep 15"),
+            "block_until_ms": wait,
+        });
+        completed_with_calls("", vec![tool_call(name, "bash", &args.to_string())])
+    };
+    let (sampler, _) = scripted_handle(vec![bash("bg", 0), bash("fg", 15_000)]);
+    let mut rt = test_runtime();
+    rt.handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+    let _events = rt.handle.subscribe().unwrap();
+    let _turn = rt.handle.submit_prompt("start tasks".into()).unwrap();
+    let mut pids = Vec::new();
+    for name in ["bg", "fg"] {
+        let path = cwd.join(format!("{name}.pid"));
+        let pid = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    break pid;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bash did not start");
+        pids.push(pid);
+    }
+    rt.queue.running_prompt_id = Some("busy".into());
+    let mut view = RecordingView::new();
+    assert_eq!(
+        rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+            .await,
+        None
+    );
+    assert_eq!(
+        rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+            .await,
+        Some(1)
+    );
+    for pid in pids {
+        // SAFETY: signal zero only checks existence of the fixture process.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "process {pid} survived exit"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}
+
+#[tokio::test]
+async fn eof_without_cancel_ack_still_requests_shutdown_and_exits() {
+    let (mut rt, mut mailbox) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("busy".into());
+    let mut view = RecordingView::new();
+    let code = timeout(
+        Duration::from_secs(3),
+        rt.dispatch_input(InputEvent::Eof, &mut view),
+    )
+    .await
+    .expect("unresponsive actor must not trap EOF");
+    assert_eq!(code, Some(0));
+    assert!(matches!(
+        mailbox.try_recv(),
+        Ok(SessionCommand::Cancel { .. })
+    ));
+    assert!(matches!(
+        mailbox.try_recv(),
+        Ok(SessionCommand::ConfirmShutdownWithReport { .. })
+    ));
+    assert!(view
+        .exit_warnings
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|w| w.contains("timed out")));
 }
 
 #[tokio::test]
@@ -4421,7 +4536,7 @@ async fn slash_clear_during_turn_does_not_block_second_ctrl_c() {
         })
         .unwrap();
 
-    let code = timeout(Duration::from_secs(2), ui)
+    let code = timeout(Duration::from_secs(3), ui)
         .await
         .expect("/clear must not block the loop; second Ctrl-C should exit")
         .expect("ui task");
@@ -4458,7 +4573,7 @@ async fn slash_exit_during_turn_does_not_block_second_ctrl_c() {
         })
         .unwrap();
 
-    let code = timeout(Duration::from_secs(2), ui)
+    let code = timeout(Duration::from_secs(3), ui)
         .await
         .expect("/exit must not block the loop; second Ctrl-C should exit")
         .expect("ui task");

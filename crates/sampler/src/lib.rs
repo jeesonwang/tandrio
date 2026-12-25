@@ -8,6 +8,7 @@ mod events;
 mod handle;
 mod headers;
 mod image_prepare;
+pub use image_prepare::{limit_request_images, ImageBudget};
 mod messages_cache;
 mod models;
 mod one_shot;
@@ -30,8 +31,9 @@ pub use access::{
     SamplingPermit,
 };
 pub use budget::{
-    estimate_request_token_budget, estimate_with_parts, minimum_output_tokens,
-    resolve_output_budget, OutputBudgetShortfall, RequestTokenEstimate, TokenPart,
+    conservative_text_tokens, estimate_request_token_budget, estimate_with_parts,
+    max_input_for_next_request, minimum_output_tokens, resolve_output_budget,
+    OutputBudgetShortfall, RequestTokenEstimate, TokenPart,
 };
 pub use client::{
     endpoint_url, shared_sampling_client, validate_configured_header_name, validate_header,
