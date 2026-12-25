@@ -459,6 +459,20 @@ impl ForkRequestSurface {
         });
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn refresh_test_declaration_digests(&mut self) {
+        let table = self
+            .origins
+            .as_mut()
+            .expect("fixture has declaration origins");
+        for (entry, spec) in table.entries.iter_mut().zip(&self.tool_specs) {
+            assert_eq!(entry.name, spec.name);
+            entry.digest = declaration_digest(spec);
+        }
+        table.checksum = table.checksum();
+    }
+
     pub(crate) fn valid_origins(&self, id: &str) -> bool {
         let Some(table) = &self.origins else {
             return true;

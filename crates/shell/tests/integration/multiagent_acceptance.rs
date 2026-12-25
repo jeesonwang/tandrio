@@ -34,7 +34,7 @@ use sampler::{
     ScriptedProbe, ScriptedResponse,
 };
 use serde_json::{json, Value};
-use shell::session::{InjectTestPause, ShutdownTestHold};
+use shell::session::ShutdownTestHold;
 use shell::{
     definition_fingerprint, root_control, AgentHost, AgentInboxDrainer, AgentInboxDrainerSlot,
     AgentTreeManager, AgentTreeManagerConfig, ChildConfigResolver, ChildSessionConfig,
@@ -1960,7 +1960,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                 tool_call(
                     "p-bg-1",
                     "bash",
-                    json!({"command": parent_bg_cmd, "block_until_ms": 0}),
+                    json!({"command": parent_bg_cmd, "block_until_ms": 0, "detach": true}),
                 ),
             ]),
             completed("PARENT_HISTORY_MARKER_TURN1"),
@@ -3521,7 +3521,7 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
         Some("config_changed")
     );
 
-    // Also verify finishing-turn steer right at InjectTestPause::after_empty_lease keeps the turn open!
+    // A steer after input closes must still reach the child.
     let gf = GatedTreeFixture::new(
         2,
         WaitBounds::default(),
@@ -3551,17 +3551,8 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     let late_sid = snap_by_path(gc.as_ref(), "/root/late").await.session_id;
     let empty_hit = Arc::new(Notify::new());
     let empty_rel = Arc::new(Notify::new());
-    gf.manager.set_child_inject_test_pause(
-        &late_sid,
-        Some(InjectTestPause {
-            after_lease: None,
-            after_persist: None,
-            after_empty_lease: Some(Arc::clone(&empty_hit)),
-            after_usage: None,
-            after_config_commit: None,
-            resume: Arc::clone(&empty_rel),
-        }),
-    );
+    gf.manager
+        .hold_child_input_closed(&late_sid, Arc::clone(&empty_hit), Arc::clone(&empty_rel));
     t3_release.notify_waiters();
     empty_hit.notified().await;
     gc.send_agent_message(
@@ -3574,7 +3565,6 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     )
     .await
     .unwrap();
-    gf.manager.set_child_inject_test_pause(&late_sid, None);
     empty_rel.notify_waiters();
     let late_done = wait_for_settled_message(
         gc.as_ref(),
@@ -7602,6 +7592,8 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
     legacy_wait.parameters["properties"]["wait_for_messages"] =
         json!({"type": "boolean", "default": false});
     legacy_wait.description = "Set wait_for_messages=true to wait for mail.".into();
+    // Model a valid older producer, not a damaged origin table.
+    legacy_surface.refresh_test_declaration_digests();
     std::fs::write(&surface_path, serde_json::to_vec(&legacy_surface).unwrap()).unwrap();
 
     ctrl.send_agent_message(

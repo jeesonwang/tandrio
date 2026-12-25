@@ -277,11 +277,15 @@ Set these top-level options before the first TOML table. Log limits use MiB (1,0
 
 | Setting | Default | Scope |
 | --- | ---: | --- |
-| `background_task_auto_wake` | `true` | Allows background task completion to wake the agent. Set to `false` to disable automatic wake-up. |
+| `background_task_auto_wake` | `true` | Lets a completed task wake an idle interactive root session. Set to `false` to check ordinary tasks before ending the turn. |
 | `task_log_limit_mib` | `64` | Log budget for one background task. |
 | `task_log_session_limit_mib` | `256` | Combined task log budget for the session. |
 
-Tandrio keeps up to 256 completed background task records after delivery and up to 256 completed foreground logs per session. Older entries and their logs expire. The byte limits can remove log contents earlier. Active tasks and pending notifications are exempt from the history count.
+Interactive root sessions default to automatic wake-up. A busy session, queued input or cancellation can temporarily prevent a wake without changing this setting. Child sessions and headless runs (`-p`) always use `false`, even when the file says `true`. The role's `can_background_bash` controls permission to start background work independently.
+
+With wake-up disabled, Tandrio checks that the working model has received the final status of each ordinary background task before accepting its answer. A saved notification alone is insufficient. Tandrio can send up to 3 reminders in the same turn. A task started with `detach: true` can span turns and still follows the usual time limits and cleanup rules. See [Background commands](user-guide.md#background-commands).
+
+Each session allows 32 active or reserved background tasks and 256 tasks awaiting model observation. Ordinary completed history holds 64 tasks in memory. The log index separately retains up to 256 delivered background records and 256 completed foreground logs per session. Active tasks and results still awaiting observation are protected from history-count pruning. Byte limits can remove log contents earlier.
 
 ## Git worktrees
 

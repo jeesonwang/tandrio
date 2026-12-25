@@ -1524,6 +1524,11 @@ impl SessionHandle {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn hold_input_closed(&self, hold: super::InputClosedHold) {
+        *self.turn_hooks.input_closed.lock().unwrap() = Some(hold);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_inject_test_pause(&self, pause: Option<InjectTestPause>) {
         *self.turn_hooks.inject_pause.lock().expect("inject pause") = pause;
     }

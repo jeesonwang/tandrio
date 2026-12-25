@@ -1329,7 +1329,7 @@ mod tests {
     #[test]
     fn bg_contract_report_wire_mail() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SubagentStore::open(&dir.path().join("root-1.jsonl")).unwrap();
+        let store = SubagentStore::open(dir.path().join("root-1.jsonl")).unwrap();
         let id = uuid::Uuid::nil();
         let draft: protocol::AgentMessageDraft = serde_json::from_value(serde_json::json!({
             "message_id":"m", "sender_session_id":"worker", "sender_path":"/root/worker",

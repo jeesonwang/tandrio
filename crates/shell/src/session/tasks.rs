@@ -53,7 +53,7 @@ pub struct SessionTaskCoordinator {
 
 enum DeferredEvent {
     Started(TaskStartEvent, Option<u64>, bool),
-    Completed(TaskCompleteEvent),
+    Completed(Box<TaskCompleteEvent>),
 }
 
 impl Default for SessionTaskCoordinator {
@@ -574,7 +574,7 @@ impl SessionTaskCoordinator {
 
     pub fn on_task_completed(&mut self, ev: TaskCompleteEvent) {
         if let Some(queue) = &mut self.deferred {
-            queue.push(DeferredEvent::Completed(ev));
+            queue.push(DeferredEvent::Completed(Box::new(ev)));
             return;
         }
         if self.quarantined.contains(&ev.id) || ev.snapshot.origin != tools::TaskOrigin::Background
@@ -1152,7 +1152,7 @@ impl SessionTaskCoordinator {
         for event in self.deferred.take().unwrap_or_default() {
             match event {
                 DeferredEvent::Started(ev, index, wake) => self.on_task_started(ev, index, wake),
-                DeferredEvent::Completed(ev) => self.on_task_completed(ev),
+                DeferredEvent::Completed(ev) => self.on_task_completed(*ev),
             }
         }
     }

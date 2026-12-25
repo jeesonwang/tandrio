@@ -154,36 +154,14 @@ fn bg_contract_submit_observation_capacity() {
     }
     assert_eq!(tasks.undelivered_count(), 256);
     assert!(tasks.reserve_capacity().is_err());
-    tasks.mark_observed(observation(&ids[0]));
+    tasks.mark_observed(tools::ObservationProof::for_test(&ids[0]));
     assert_eq!(tasks.undelivered_count(), 255);
-    tasks.mark_observed(observation(&ids[0]));
+    tasks.mark_observed(tools::ObservationProof::for_test(&ids[0]));
     assert_eq!(tasks.undelivered_count(), 255);
     for id in &ids[1..] {
-        tasks.mark_observed(observation(id));
+        tasks.mark_observed(tools::ObservationProof::for_test(id));
     }
     assert_eq!(tasks.known_ids().len(), 64);
-}
-
-fn observation(id: &str) -> tools::ObservationProof {
-    tools::ObservationProof {
-        anchor: tools::SubmissionAnchor {
-            session_id: "s".into(),
-            branch_id: 0,
-            turn_id: "turn".into(),
-            request_id: "request".into(),
-            submit_seq: 1,
-        },
-        delivery: tools::DeliveryProof {
-            owner_session_id: Some("s".into()),
-            task_id: id.into(),
-            branch: 0,
-            prompt_index: Some(1),
-            kind: tools::DeliveryProofKind::Notice {
-                delivery_id: "delivery".into(),
-                notice_seq: 1,
-            },
-        },
-    }
 }
 
 #[tokio::test]
@@ -207,7 +185,7 @@ async fn bg_contract_submit_observation_sidecar() {
     tasks.set_log_store(store.clone());
     assert_eq!(tasks.undelivered_count(), 1);
     assert!(!store.evict_delivered_log(&id));
-    tasks.mark_observed(observation(&id));
+    tasks.mark_observed(tools::ObservationProof::for_test(&id));
     assert_eq!(tasks.undelivered_count(), 0);
     store.sync_meta().await.unwrap();
     store.quiesce_for_delete().await;
@@ -215,14 +193,14 @@ async fn bg_contract_submit_observation_sidecar() {
     let registry = tools::TaskRegistry::new().with_log_store(restored.clone());
     assert_eq!(
         registry.record_snapshot(&id).unwrap().observed,
-        Some(observation(&id))
+        Some(tools::ObservationProof::for_test(&id))
     );
     assert_eq!(
         registry.undelivered_count(),
         1,
         "mirror alone is not authority"
     );
-    registry.mark_observed(observation(&id));
+    registry.mark_observed(tools::ObservationProof::for_test(&id));
     assert_eq!(registry.undelivered_count(), 0);
     restored.quiesce_for_delete().await;
 }
@@ -246,7 +224,7 @@ async fn bg_contract_recovery_pruning() {
     let mut records = vec![snap.clone()];
     for i in 0..256 {
         snap.id = format!("seen-{i}");
-        snap.observed = Some(observation(&snap.id));
+        snap.observed = Some(tools::ObservationProof::for_test(&snap.id));
         records.push(snap.clone());
     }
     for i in 0..257 {
@@ -331,7 +309,7 @@ async fn bg_contract_recovery_pruning_waiter_and_missing_log() {
     tasks.set_log_store(store.clone());
     let mut eligible = std::collections::HashSet::new();
     for r in records {
-        tasks.mark_observed(observation(&r.id));
+        tasks.mark_observed(tools::ObservationProof::for_test(&r.id));
         eligible.insert(r.id);
     }
     assert!(tasks.reserve_capacity().is_err());

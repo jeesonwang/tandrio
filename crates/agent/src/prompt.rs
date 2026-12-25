@@ -895,7 +895,7 @@ mod edit_prompt_tests {
                 InteractionMode::Interactive,
                 &names.iter().map(|name| name.to_string()).collect(),
                 &BTreeSet::new(),
-                false,
+                Default::default(),
             )
         };
         let reader = render(&["bash", "read_file"]);
@@ -968,7 +968,7 @@ mod edit_prompt_tests {
                 InteractionMode::Interactive,
                 &active,
                 &BTreeSet::new(),
-                false,
+                Default::default(),
             );
             assert_eq!(
                 section.contains("inspect a slice only when permitted"),

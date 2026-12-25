@@ -602,7 +602,10 @@ impl SessionActor {
                 );
             }
             tools::TaskLifecycleEvent::Completed(complete) => {
-                self.coordinator.lock().unwrap().on_task_completed(complete);
+                self.coordinator
+                    .lock()
+                    .unwrap()
+                    .on_task_completed(*complete);
             }
         }
     }
@@ -5095,7 +5098,7 @@ impl SessionActor {
                     outcome = TurnOutcome::Error { message: error }
                 }
                 TurnOutcome::Error { message } if *message != error => {
-                    message.push_str("\n");
+                    message.push('\n');
                     message.push_str(&error);
                 }
                 _ => tracing::warn!(%error,"turn cleanup diagnostic"),

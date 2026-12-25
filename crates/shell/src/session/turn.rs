@@ -1459,7 +1459,24 @@ impl BackgroundWorker {
                     .await
                 {
                     CommitAnswer::Retry => continue,
-                    CommitAnswer::Committed(frozen) => return Err(frozen.candidate.clone()),
+                    CommitAnswer::Committed(frozen) => {
+                        // This is a committed close, independent of steer leases.
+                        #[cfg(any(test, feature = "test-support"))]
+                        {
+                            let hold = ctx.test_hooks.input_closed.lock().unwrap().take();
+                            if let Some((started, release)) = hold {
+                                let resumed = release.notified();
+                                tokio::pin!(resumed);
+                                resumed.as_mut().enable();
+                                started.notify_one();
+                                tokio::select! {
+                                    _ = cancel.cancelled() => {}
+                                    _ = resumed => {}
+                                }
+                            }
+                        }
+                        return Err(frozen.candidate.clone());
+                    }
                     CommitAnswer::Interrupted => return Err(TurnOutcome::Cancelled),
                     CommitAnswer::Failed(message) => return Err(TurnOutcome::Error { message }),
                 },

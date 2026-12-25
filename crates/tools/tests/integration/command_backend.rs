@@ -363,6 +363,7 @@ async fn native_foreground_and_background_state() {
         for snap in &snaps {
             if !snap.status.is_running() {
                 registry.mark_delivered(&snap.id);
+                registry.mark_observed(tools::ObservationProof::for_test(&snap.id));
             }
         }
         let snaps = registry.snapshots();

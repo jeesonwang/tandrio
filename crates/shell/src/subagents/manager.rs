@@ -2121,9 +2121,11 @@ impl NodeInboxDrainer {
         let Some(node) = state.nodes_by_session.get(&sid) else {
             return false;
         };
+        // A reversible barrier stops new admissions. Already admitted turns
+        // can still settle, but cannot claim a successor until it reopens.
         if !exiting
-            && (state.admission_mode() != AdmissionMode::Open
-                || shared.fence.is_closed()
+            && (state.admission_mode() == AdmissionMode::Closed
+                || shared.fence.is_permanently_closed()
                 || state.interrupt_requested(&sid, id))
             || state
                 .runtimes_by_session
@@ -3861,6 +3863,18 @@ impl AgentTreeManager {
         let rec_reason = loaded_rec.undelivered_result_reason.clone();
         let restored = TreeNode::from_record(loaded_rec);
         (rec_reason, restored.undelivered_result_reason)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_child_input_closed(
+        &self,
+        session_id: &str,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    ) {
+        let handles = self.shared.live_handles.lock().unwrap();
+        let handle = handles[session_id].handle.as_ref().expect("resident child");
+        handle.hold_input_closed((started, release));
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -10231,12 +10245,17 @@ async fn route_turn_terminal_shared(
     last_assistant_message: Option<String>,
     report: Option<protocol::BackgroundTaskReport>,
 ) {
-    let finalized = {
+    let pending = {
         let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.turn_pending(session_id, runtime_gen, turn_id) {
-            return;
-        }
-        state.finalized_turn(session_id, runtime_gen, turn_id)
+        state
+            .turn_pending(session_id, runtime_gen, turn_id)
+            .then(|| state.finalized_turn(session_id, runtime_gen, turn_id))
+    };
+    let Some(finalized) = pending else {
+        // Reliable completion must also exercise the pre-release barrier
+        // for a duplicate terminal event after a guidance handoff.
+        park_terminal_route_gate(shared).await;
+        return;
     };
     let mut report = report;
     let mut last_assistant_message = last_assistant_message;

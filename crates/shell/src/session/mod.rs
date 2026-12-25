@@ -202,6 +202,7 @@ pub struct ContextSnapshotReadHold {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
 pub struct TurnTestHooks {
+    pub input_closed: Arc<Mutex<Option<InputClosedHold>>>,
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
     pub context_snapshot_read_hold: Arc<Mutex<Option<ContextSnapshotReadHold>>>,
@@ -339,6 +340,8 @@ pub(crate) type ChildTurnAdmission =
     Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>;
 type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
 type TurnEndedHook = Arc<dyn Fn(&str, &TurnOutcome) + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
+type InputClosedHold = (Arc<Notify>, Arc<Notify>);
 #[cfg(any(test, feature = "test-support"))]
 type SteerResolveTestHold = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 

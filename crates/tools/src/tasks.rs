@@ -181,6 +181,32 @@ pub struct ObservationProof {
     pub anchor: SubmissionAnchor,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl ObservationProof {
+    #[doc(hidden)]
+    pub fn for_test(id: &str) -> Self {
+        ObservationProof {
+            anchor: SubmissionAnchor {
+                session_id: "s".into(),
+                branch_id: 0,
+                turn_id: "turn".into(),
+                request_id: "request".into(),
+                submit_seq: 1,
+            },
+            delivery: DeliveryProof {
+                owner_session_id: Some("s".into()),
+                task_id: id.into(),
+                branch: 0,
+                prompt_index: Some(1),
+                kind: DeliveryProofKind::Notice {
+                    delivery_id: "delivery".into(),
+                    notice_seq: 1,
+                },
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationBatch {
     pub anchor: SubmissionAnchor,
@@ -257,7 +283,7 @@ pub struct TaskCompleteEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskLifecycleEvent {
     Started(TaskStartEvent),
-    Completed(TaskCompleteEvent),
+    Completed(Box<TaskCompleteEvent>),
 }
 
 #[derive(Clone)]
@@ -283,7 +309,9 @@ impl TaskEventSink {
     }
 
     pub fn emit_completed(&self, event: TaskCompleteEvent) {
-        let _ = self.sender.send(TaskLifecycleEvent::Completed(event));
+        let _ = self
+            .sender
+            .send(TaskLifecycleEvent::Completed(Box::new(event)));
     }
 }
 

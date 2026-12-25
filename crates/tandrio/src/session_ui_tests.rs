@@ -12541,7 +12541,7 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
             vec![tool_call(
                 "call-child-bg",
                 "bash",
-                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","block_until_ms":0}"#,
+                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","detach":true,"block_until_ms":0}"#,
             )],
         ),
         completed_text("child bg started"),

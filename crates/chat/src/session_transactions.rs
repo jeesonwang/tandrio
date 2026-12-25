@@ -3655,6 +3655,10 @@ mod task21_bounded_read_tests {
                     .unwrap(),
                 )
                 .unwrap();
+            } else {
+                // User appends now persist observation cuts. Exercise the
+                // legacy no-sidecar fork explicitly after the writer stops.
+                std::fs::remove_file(crate::usage::meta_path_for(&source)).unwrap();
             }
 
             let mut items = crate::persist::read_jsonl_transcript(&source)

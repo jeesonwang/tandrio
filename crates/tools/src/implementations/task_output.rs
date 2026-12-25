@@ -713,7 +713,9 @@ mod tests {
         );
 
         // Evicted log omits output_file and explains eviction.
-        let _ = store.mark_delivered(&id_b);
+        tasks.mark_delivered(&id_b);
+        assert!(!store.evict_delivered_log(&id_b));
+        tasks.mark_observed(crate::ObservationProof::for_test(&id_b));
         assert!(store.evict_delivered_log(&id_b));
         let evicted = tool
             .run(

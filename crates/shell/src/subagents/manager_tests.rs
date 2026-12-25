@@ -2071,22 +2071,19 @@ async fn send_note_sampled_before_activity_push_avoids_phantom_wait_and_bounds_s
     }
 
     // Trigger sampling on /root/build while send_note_inner is still paused BEFORE activity_log.push.
-    let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
-    let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    build_ref
-        .command_sender()
-        .send(SessionCommand::SubmitSubagentPrompt {
-            prompt_id: "prompt-sample-note".to_string(),
-            text: "sample early note".to_string(),
-            image_spans: Vec::new(),
-            route: crate::session::FollowUpRoute::Queue,
-            accept: acc_tx,
-            respond_to: done_tx,
-        })
+    // Admit a real child turn so the work submission is associated with
+    // the active runtime and can mark the in-flight message as observed.
+    h.manager
+        .submit_user_message(
+            &h.root_id,
+            &build_sid,
+            "sample early note".into(),
+            vec![],
+            None,
+        )
+        .await
         .unwrap();
-    acc_rx.await.unwrap().unwrap();
-    let _ = done_rx.await.unwrap();
+    wait_for_published_result(&h.manager, &build_sid, "build-sample-early").await;
 
     // Only the 1 in-flight unrecorded note ID should have entered sampled_before_push.
     assert_eq!(
@@ -3464,7 +3461,7 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
                                 vec![ToolCall {
                                     id: "tc-rec-bg".to_string(),
                                     name: "bash".to_string(),
-                                    arguments: r#"{"command":"echo recovery-bg-ready && sleep 30","block_until_ms":0}"#.to_string(),
+                                    arguments: r#"{"command":"echo recovery-bg-ready && sleep 30","detach":true,"block_until_ms":0}"#.to_string(),
                                 }],
                             ),
                         ]),
@@ -4144,7 +4141,7 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
                                 vec![ToolCall {
                                     id: "tc-build-bg".to_string(),
                                     name: "bash".to_string(),
-                                    arguments: r#"{"command":"echo build-bg && sleep 30","block_until_ms":0}"#.to_string(),
+                                    arguments: r#"{"command":"echo build-bg && sleep 30","detach":true,"block_until_ms":0}"#.to_string(),
                                 }],
                             ),
                         ]),
@@ -18655,27 +18652,20 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
         .active_turn_id
         .expect("t1 active_turn_id");
 
-    // Case A: Turn 1 has closed injection (`after_empty_lease` pauses turn-1 worker before
+    // Case A: Turn 1 has closed injection (`input closure` pauses turn-1 worker before
     // TreeState settles). `StepPlan::Steer` sees stale_t1, actor rejects `"steer target is not active"`,
     // manager releases pin and waits on `turn_settled`, then opens human Turn 2!
-    let t1_empty_hit = Arc::new(Notify::new());
-    let t1_empty_resume = Arc::new(Notify::new());
-    h.manager.set_child_inject_test_pause(
+    let t1_closed_hit = Arc::new(Notify::new());
+    let t1_closed_resume = Arc::new(Notify::new());
+    h.manager.hold_child_input_closed(
         &worker_sid,
-        Some(crate::session::InjectTestPause {
-            after_lease: None,
-            after_persist: None,
-            after_empty_lease: Some(Arc::clone(&t1_empty_hit)),
-            after_usage: None,
-            after_config_commit: None,
-            resume: Arc::clone(&t1_empty_resume),
-        }),
+        Arc::clone(&t1_closed_hit),
+        Arc::clone(&t1_closed_resume),
     );
     t1_release.notify_waiters();
-    tokio::time::timeout(Duration::from_secs(5), t1_empty_hit.notified())
+    tokio::time::timeout(Duration::from_secs(5), t1_closed_hit.notified())
         .await
-        .expect("t1 did not pause at after_empty_lease");
-    h.manager.set_child_inject_test_pause(&worker_sid, None);
+        .expect("t1 did not pause at input closure");
 
     let race_idle_task = tokio::spawn({
         let mgr = h.manager.clone();
@@ -18698,7 +18688,7 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
         !race_idle_task.is_finished(),
         "steer rejected by actor must wait for turn_settled in TreeState before retrying"
     );
-    t1_empty_resume.notify_waiters();
+    t1_closed_resume.notify_waiters();
 
     let race_idle = tokio::time::timeout(Duration::from_secs(5), race_idle_task)
         .await
@@ -18738,27 +18728,20 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
     .expect("send_agent_message timeout")
     .unwrap();
 
-    // Case B: Pause human Turn 2 at `after_empty_lease` so `StepPlan::Steer` reads `human_t2`,
+    // Case B: Pause human Turn 2 at `input closure` so `StepPlan::Steer` reads `human_t2`,
     // actor rejects `"steer target is not active"`, manager waits on `turn_settled`, and when Turn 2
     // finishes and chains Turn 3 (`active_t3`), retry steers into `active_t3` and keeps Turn 3 ownership!
-    let t2_empty_hit = Arc::new(Notify::new());
-    let t2_empty_resume = Arc::new(Notify::new());
-    h.manager.set_child_inject_test_pause(
+    let t2_closed_hit = Arc::new(Notify::new());
+    let t2_closed_resume = Arc::new(Notify::new());
+    h.manager.hold_child_input_closed(
         &worker_sid,
-        Some(crate::session::InjectTestPause {
-            after_lease: None,
-            after_persist: None,
-            after_empty_lease: Some(Arc::clone(&t2_empty_hit)),
-            after_usage: None,
-            after_config_commit: None,
-            resume: Arc::clone(&t2_empty_resume),
-        }),
+        Arc::clone(&t2_closed_hit),
+        Arc::clone(&t2_closed_resume),
     );
     t2_human_release.notify_waiters();
-    tokio::time::timeout(Duration::from_secs(5), t2_empty_hit.notified())
+    tokio::time::timeout(Duration::from_secs(5), t2_closed_hit.notified())
         .await
-        .expect("t2 did not pause at after_empty_lease");
-    h.manager.set_child_inject_test_pause(&worker_sid, None);
+        .expect("t2 did not pause at input closure");
 
     let accepted = notify_on_child_prompt_accept(&h.manager, &worker_sid);
     let race_chained_task = tokio::spawn({
@@ -18783,7 +18766,7 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
         "steer rejected on closing human Turn 2 must wait on turn_settled"
     );
 
-    t2_empty_resume.notify_waiters();
+    t2_closed_resume.notify_waiters();
     tokio::time::timeout(Duration::from_secs(5), t3_gated_started.notified())
         .await
         .expect("chained Turn 3 did not start");
@@ -18843,8 +18826,8 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
 async fn concurrent_terminate_agent_does_not_deadlock_while_human_steer_waits_on_turn_settled() {
     let t1_started = Arc::new(Notify::new());
     let t1_release = Arc::new(Notify::new());
-    let t1_empty_hit = Arc::new(Notify::new());
-    let t1_empty_resume = Arc::new(Notify::new());
+    let t1_closed_hit = Arc::new(Notify::new());
+    let t1_closed_resume = Arc::new(Notify::new());
     let h = TreeHarness::new_with_actor_batches(
         4,
         WaitBounds::default(),
@@ -18896,21 +18879,15 @@ async fn concurrent_terminate_agent_does_not_deadlock_while_human_steer_waits_on
 
     // Pause turn 1 after `close_if_empty` so actor rejects StrictSteer immediately while
     // TreeState still keeps `active_turn_id`, parking submit_user_message in the `turn_settled` loop.
-    h.manager.set_child_inject_test_pause(
+    h.manager.hold_child_input_closed(
         &worker_sid,
-        Some(crate::session::InjectTestPause {
-            after_lease: None,
-            after_persist: None,
-            after_empty_lease: Some(Arc::clone(&t1_empty_hit)),
-            after_usage: None,
-            after_config_commit: None,
-            resume: Arc::clone(&t1_empty_resume),
-        }),
+        Arc::clone(&t1_closed_hit),
+        Arc::clone(&t1_closed_resume),
     );
     t1_release.notify_waiters();
-    tokio::time::timeout(Duration::from_secs(5), t1_empty_hit.notified())
+    tokio::time::timeout(Duration::from_secs(5), t1_closed_hit.notified())
         .await
-        .expect("t1 did not reach after_empty_lease");
+        .expect("t1 did not reach input closure");
 
     let submit_task = tokio::spawn({
         let mgr = h.manager.clone();
@@ -18943,8 +18920,8 @@ async fn concurrent_terminate_agent_does_not_deadlock_while_human_steer_waits_on
     .expect("terminate_agent deadlocked on residency_gate against turn_settled wait!")
     .unwrap();
 
-    // Unblock empty-lease pause in case shutdown awaits worker exit cleanly, then ensure submit exits cleanly.
-    t1_empty_resume.notify_waiters();
+    // Release the input closure pause in case shutdown awaits worker exit cleanly, then ensure submit exits cleanly.
+    t1_closed_resume.notify_waiters();
     let submit_res = tokio::time::timeout(Duration::from_secs(2), submit_task)
         .await
         .expect("parked submit_user_message did not unwind after terminate_agent")
@@ -21861,8 +21838,10 @@ async fn bg_contract_abnormal_exit_inbox_guard_survives_interrupt_only_for_origi
 
 #[test]
 fn bg_contract_invalidated_report_late_stream() {
-    let mut state = super::EventTurnState::default();
-    state.invalidated = Some(("old".to_string(), 2));
+    let mut state = super::EventTurnState {
+        invalidated: Some(("old".to_string(), 2)),
+        ..Default::default()
+    };
     state.on_text_delta("已修复");
     assert_eq!(
         state.resolve_turn_capture("old", false),
