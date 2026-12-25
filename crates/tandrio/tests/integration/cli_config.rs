@@ -3674,7 +3674,7 @@ mod resume_source_and_eligibility_tests {
     }
 
     #[test]
-    fn unreadable_newest_candidate_is_reported() {
+    fn bare_resume_accepts_torn_tail_but_reports_terminated_corruption() {
         let home = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
@@ -3706,6 +3706,20 @@ mod resume_source_and_eligibility_tests {
 
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
         set_mtime(&older_path, base);
+        set_mtime(&unreadable_path, base + Duration::from_secs(10));
+
+        let before = std::fs::read(&unreadable_path).unwrap();
+        assert_eq!(
+            lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap(),
+            Some(unreadable_path.clone()),
+        );
+        assert_eq!(std::fs::read(&unreadable_path).unwrap(), before);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&unreadable_path)
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
         set_mtime(&unreadable_path, base + Duration::from_secs(10));
 
         let cli_error = lookup_resume_path(Some(home.path()), cwd.path(), &Some(None))

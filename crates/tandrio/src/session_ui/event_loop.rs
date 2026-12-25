@@ -2406,7 +2406,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                 }
             }, if input_rx.is_some() => match input {
                 Some(ev) => {
-                    if let Some(code) = rt.dispatch_input(ev, view).await {
+                    if let Some(code) = term_signals.dispatch(&mut rt, ev, view).await {
                         break 'session code;
                     }
                 }
@@ -2438,7 +2438,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
                     let routed = ev.route(&rt, view);
                     rt.sync_resume_overlay_open(view);
                     if let Some(input) = routed {
-                        if let Some(code) = rt.dispatch_input(input, view).await {
+                        if let Some(code) = term_signals.dispatch(&mut rt, input, view).await {
                             break 'session code;
                         }
                     }
@@ -2579,6 +2579,28 @@ struct TerminationSignals {
 }
 
 impl TerminationSignals {
+    // A signal during EOF takes precedence over the normal exit code. Keep
+    // polling the bounded cleanup, allowing a second signal to interrupt it.
+    async fn dispatch(
+        &mut self,
+        rt: &mut SessionRuntime,
+        input: InputEvent,
+        view: &mut dyn SessionView,
+    ) -> Option<i32> {
+        if !matches!(input, InputEvent::Eof | InputEvent::Error(_)) {
+            return rt.dispatch_input(input, view).await;
+        }
+        let exit = rt.dispatch_input(input, view);
+        tokio::pin!(exit);
+        tokio::select! {
+            result = &mut exit => result,
+            code = self.recv() => tokio::select! {
+                _ = &mut exit => Some(code),
+                next = self.recv() => Some(next),
+            },
+        }
+    }
+
     fn new() -> Self {
         #[cfg(unix)]
         {

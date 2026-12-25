@@ -933,12 +933,21 @@ pub(crate) fn stamp_parallel_tool_calls(request: &mut protocol::RequestBuilder, 
     request.set_parallel_tool_calls(ctx.sampler.parallel_tool_calls());
 }
 
-fn budget_filtered_request(
-    req: &mut protocol::RequestBuilder,
+async fn budget_filtered_request(
+    mut req: protocol::RequestBuilder,
     accepts_images: bool,
-) -> Result<(sampler::RequestTokenEstimate, bool), protocol::BudgetExceeded> {
+) -> Result<
+    (
+        protocol::RequestBuilder,
+        sampler::RequestTokenEstimate,
+        bool,
+    ),
+    protocol::BudgetExceeded,
+> {
     let omitted = req.filter_images(accepts_images)?;
-    Ok((estimate_request_token_budget(req), omitted))
+    let req = sampler::limit_request_images(req).await?;
+    let estimate = estimate_request_token_budget(&req);
+    Ok((req, estimate, omitted))
 }
 
 // The attachment blocks and target prompt are fixed for one turn. Only requests
@@ -1565,13 +1574,14 @@ async fn process_conversation_turn_inner(
         ctx.bridge
             .reviewed_declarations()
             .sync_from_tool_search_results(observed_search_results);
-        let (token_estimate, images_omitted) =
-            match budget_filtered_request(&mut req, ctx.accepts_images) {
-                Ok(estimate) => estimate,
-                Err(_) => {
-                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
-                }
-            };
+        let (mut req, token_estimate, images_omitted) = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+            result = budget_filtered_request(req, ctx.accepts_images) => result,
+        } {
+            Ok(estimate) => estimate,
+            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+        };
         #[cfg(test)]
         {
             let (estimate, breakdown) = super::context::breakdown::collect(&req, &[], &exec.tools);
@@ -2127,16 +2137,16 @@ async fn process_conversation_turn_inner(
                         return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
                     }
                 };
-                let (token_estimate, _images_omitted) =
-                    match budget_filtered_request(&mut req, ctx.accepts_images) {
-                        Ok(estimate) => estimate,
-                        Err(_) => {
-                            return persistence_outcome(
-                                &ctx.events,
-                                ChatError::ContentBudgetExceeded,
-                            )
-                        }
-                    };
+                let (req, token_estimate, _images_omitted) = match tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+                    result = budget_filtered_request(req, ctx.accepts_images) => result,
+                } {
+                    Ok(estimate) => estimate,
+                    Err(_) => {
+                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                    }
+                };
                 let post_projection = Projection {
                     scope: binding.scope().clone(),
                     images: ctx.accepts_images,

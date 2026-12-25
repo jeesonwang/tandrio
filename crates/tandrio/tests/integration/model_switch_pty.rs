@@ -301,6 +301,16 @@ impl PtySession {
         args: &[&str],
         stderr: Option<Stdio>,
     ) -> Self {
+        Self::spawn_configured(home_dir, cwd, args, stderr, |_| {})
+    }
+
+    fn spawn_configured(
+        home_dir: &Path,
+        cwd: &Path,
+        args: &[&str],
+        stderr: Option<Stdio>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
         let mut ws = libc::winsize {
@@ -353,6 +363,7 @@ impl PtySession {
             .stdout(Stdio::null())
             .stderr(stderr.unwrap_or_else(Stdio::null));
 
+        configure(&mut cmd);
         // SAFETY: pre_exec runs between fork and exec; only async-signal-safe POSIX/BSD calls are made with valid slave_raw.
         unsafe {
             cmd.pre_exec(move || {
@@ -713,6 +724,88 @@ model_discovery = false
 "#
     );
     fs::write(config_dir.join("config.toml"), config_toml).expect("write config.toml");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_eof_stops_blocking_worktree_git_before_runtime_drop() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "init",
+        ],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    write_pty_config(home.path(), repo.path(), "http://127.0.0.1:1", 8192, 1024);
+    let config = home.path().join(".tandrio/config.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("restricted_roots", "trusted_roots"),
+    )
+    .unwrap();
+    let wrapper = home.path().join("git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+case "$*" in
+  *"status --porcelain --ignored"*)
+    echo $$ > "$HOME/cleanup-pid"
+    sleep 8
+    exit 1 ;;
+esac
+PATH="$ORIGINAL_PATH" exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut pty =
+        PtySession::spawn_configured(home.path(), repo.path(), &["--worktree"], None, |cmd| {
+            let original = std::env::var_os("PATH").unwrap();
+            let path = std::env::join_paths(
+                std::iter::once(home.path().to_owned()).chain(std::env::split_paths(&original)),
+            )
+            .unwrap();
+            cmd.env("ORIGINAL_PATH", original).env("PATH", path);
+        });
+    pty.wait_for_screen(Duration::from_secs(12), "worktree ready", |_, footer| {
+        footer.contains("big-model")
+    })
+    .await;
+    pty.send_bytes(b"\x04");
+    let start = Instant::now();
+    let status = pty.wait_exit(Duration::from_secs(4)).await;
+    assert!(status.success());
+    assert!(start.elapsed() < Duration::from_secs(4));
+    let pid: i32 = fs::read_to_string(home.path().join("cleanup-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only checks whether the fixture process is still present.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
