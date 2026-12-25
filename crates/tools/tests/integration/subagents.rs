@@ -1066,6 +1066,9 @@ fn bg_contract_detach_matrix_role_schema() {
         let bridge = ToolBridge::mvp().with_can_background_bash(allowed);
         let defs = bridge.tool_definitions();
         let bash = defs.iter().find(|spec| spec.name == "bash").unwrap();
+        for key in ["if", "then"] {
+            assert!(bash.parameters.get(key).is_none(), "{key}");
+        }
         let props = properties(&bash.parameters);
         for key in ["block_until_ms", "detach"] {
             assert_eq!(props.contains_key(key), allowed);

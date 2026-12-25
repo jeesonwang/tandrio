@@ -1537,6 +1537,106 @@ fn spawn_approval_and_denial_have_exactly_one_outcome() {
     }
 }
 
+fn child_background_report() -> protocol::BackgroundTaskReport {
+    serde_json::from_value(serde_json::json!({
+        "owner_agent_path": OPEN_AGENT,
+        "reason": "max_turns",
+        "unresolved": [{"task_id":"b-check", "status":"running",
+            "command_summary":"cargo test --token SECRET"}],
+        "detached_running": [{"task_id":"b-service", "status":"running"}],
+        "detached_finished": [{"task_id":"b-done", "status":"failed", "exit_code":7}]
+    }))
+    .unwrap()
+}
+
+fn assert_background_report_once(v: &TuiView) {
+    let text = buffer_text(v);
+    for expected in [
+        "max_turns",
+        "b-check",
+        "cargo test",
+        "b-service",
+        "b-done",
+        "exit 7",
+    ] {
+        assert_eq!(text.matches(expected).count(), 1, "{expected}: {text}");
+    }
+    assert!(!text.contains("SECRET"), "{text}");
+}
+
+#[test]
+fn bg_contract_parent_report_survives_folded_reply_and_empty_turn_result_replay() {
+    for body in ["", "HIDDEN-REPLY"] {
+        let mut v = TuiView::headless_for_test(100, 30);
+        push_parent_row(&mut v);
+        let reply = SessionEvent::AgentMessageReceived {
+            message_id: "msg-a".into(),
+            sender_path: OPEN_AGENT.into(),
+            background_tasks: Some(child_background_report()),
+            body: body.into(),
+            truncated: false,
+            is_result: true,
+        };
+        v.apply_event(&reply);
+        v.apply_event(&reply);
+        v.draw().unwrap();
+        assert_background_report_once(&v);
+        assert!(!buffer_has(&v, "HIDDEN-REPLY"));
+
+        let mut result = agent_message(OPEN_AGENT, AgentTurnStatus::Errored, body);
+        let ConversationItem::AgentMessage(msg) = &mut result else {
+            unreachable!()
+        };
+        msg.background_tasks = Some(child_background_report());
+        v.replace_items(&[result.clone(), result]);
+        v.apply_event(&reply);
+        v.draw().unwrap();
+        assert_background_report_once(&v);
+        assert_eq!(buffer_text(&v).matches("Message from @").count(), 1);
+        assert!(!buffer_has(&v, "HIDDEN-REPLY"));
+    }
+}
+
+#[test]
+fn bg_contract_child_reports_keep_one_redacted_failure_and_survive_disk_match() {
+    let mut v = TuiView::headless_for_test(100, 30);
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    v.open_live_subagent(OPEN_AGENT.into());
+    let failure = child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "failed".into(),
+        outcome: TurnOutcome::Error {
+            message: CHILD_FAILURE.into(),
+        },
+        report: Some(Arc::new(child_background_report())),
+    });
+    v.apply_event(&failure);
+    v.apply_event(&failure);
+    v.draw().unwrap();
+    assert_child_failures(&v, 1);
+    assert_background_report_once(&v);
+
+    let mut reopened = reloaded_child_at_stream_start(vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant("saved", vec![]),
+    ]);
+    reopened.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "saved".into(),
+    }));
+    let completion = child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p-dup-live".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "saved".into(),
+        },
+        report: Some(Arc::new(child_background_report())),
+    });
+    reopened.apply_event(&completion);
+    reopened.apply_event(&completion);
+    reopened.draw().unwrap();
+    open_selected_row(&mut reopened, OPEN_AGENT);
+    assert_background_report_once(&reopened);
+    assert_eq!(buffer_text(&reopened).matches("saved").count(), 1);
+}
+
 #[test]
 fn offscreen_agent_replies_are_deduplicated_and_tab_reveals_markdown() {
     let mut v = TuiView::headless_for_test(80, 18);

@@ -1702,8 +1702,8 @@ impl SessionEventSender {
     pub(crate) fn send_turn_ended(&self, prompt_id: &str, outcome: &TurnOutcome) -> Result<(), ()> {
         self.send_turn_ended_with_report(prompt_id, outcome, None)
     }
-    /// Local replies retain the complete report. The prepared ACP preview
-    /// only carries its existing bounded terminal outcome.
+    /// Only the answer preview is clipped. Prepared consumers receive the
+    /// same frozen report as the local receipt, charged to the terminal slot.
     pub(super) fn send_turn_ended_with_report(
         &self,
         prompt_id: &str,
@@ -1803,12 +1803,36 @@ impl SessionEventSender {
             _ if can_copy => outcome.clone(),
             _ => return Err(()),
         };
-        self.send(SessionEvent::TurnEnded {
-            report: None,
+        match self.send(SessionEvent::TurnEnded {
+            report,
             prompt_id: prompt_id.to_owned(),
             outcome,
-        })
-        .map_err(|_| ())
+        }) {
+            Ok(()) => Ok(()),
+            Err(SessionSendError::Budget(SessionEvent::TurnEnded {
+                report: Some(_),
+                outcome,
+                ..
+            })) if self.shared.generation.load(Ordering::SeqCst) == generation => {
+                // Only the bounded terminal was prepaid. A report may need
+                // extra space, but must never strand a previously accepted
+                // turn. The failed lease rolls back; local/mail owners still
+                // hold the complete report and the business outcome.
+                const DIAGNOSTIC: &str =
+                    "Background task report could not be displayed: content budget exceeded.";
+                tracing::warn!("{DIAGNOSTIC}");
+                let _ = self.send(SessionEvent::Notice {
+                    text: DIAGNOSTIC.into(),
+                });
+                self.send(SessionEvent::TurnEnded {
+                    report: None,
+                    prompt_id: prompt_id.to_owned(),
+                    outcome,
+                })
+                .map_err(|_| ())
+            }
+            Err(_) => Err(()),
+        }
     }
 
     pub(crate) fn prepare_completion(&self, prompt_id: &str) -> Result<PreparedCompletion, ()> {

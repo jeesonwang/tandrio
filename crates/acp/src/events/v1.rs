@@ -392,6 +392,16 @@ impl V1Events {
             SessionEvent::Usage { .. } | SessionEvent::ModelWindows { .. } => {
                 Self::usage_record(self.observability.observe_event(event))
             }
+            SessionEvent::TurnEnded { .. } | SessionEvent::AgentMessageReceived { .. } => {
+                // v1 notices require a client capability. Use an independent
+                // display ID so a report never joins the streamed model answer.
+                super::background_report_text(event)
+                    .map(|(title, details)| {
+                        let id = chat::native_fallback_display_id();
+                        vec![Self::assistant_chunk(&format!("{title}\n{details}"), &id)]
+                    })
+                    .unwrap_or_default()
+            }
             SessionEvent::Notice { text } => notice(v1::NoticeSeverity::Info, text, None),
             SessionEvent::Error { message } => {
                 notice(v1::NoticeSeverity::Error, "Error", Some(message))
@@ -516,7 +526,6 @@ impl V1Events {
             | SessionEvent::ForkBarrier { .. }
             | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
-            | SessionEvent::AgentMessageReceived { .. }
             | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::StreamStarted
             | SessionEvent::ReasoningStarted
@@ -526,7 +535,6 @@ impl V1Events {
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::PromptSteered { .. }
-            | SessionEvent::TurnEnded { .. }
             | SessionEvent::Stopped { .. }
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. }

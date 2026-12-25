@@ -3589,11 +3589,18 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                     "task_id: {id}\nauto_wake: true\ndetached: {}",
                     running.detached
                 )));
-                assert!(
-                    result.prompt_text.contains("timeout") && result.prompt_text.contains("300000")
-                );
-                if detach == Some(true) {
-                    assert!(running.detached && running.origin == TaskOrigin::Background);
+                if running.detached {
+                    assert!(result.prompt_text.contains(&format!(
+                        r#"get_task_output({{"task_ids":["{id}"],"timeout":0}})"#
+                    )));
+                    assert!(result.prompt_text.contains("snapshot"));
+                    assert!(!result.prompt_text.contains("300000"));
+                    assert!(!result.prompt_text.contains("waits up to"));
+                } else {
+                    assert!(result.prompt_text.contains(&format!(
+                        r#"get_task_output({{"task_ids":["{id}"],"timeout":300000}}) waits up to 300 seconds."#
+                    )));
+                    assert!(result.prompt_text.contains("timeout:0 for a snapshot"));
                 }
                 assert_eq!(started.id, id);
                 assert_eq!(started.detached, running.detached);

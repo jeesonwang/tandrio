@@ -148,6 +148,58 @@ pub struct BackgroundTaskReport {
 }
 
 impl BackgroundTaskReport {
+    /// Plain host diagnostics for human displays. Recheck summaries on replay.
+    pub fn display_lines(&self, closing: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(reason) = self.reason {
+            lines.push(format!(
+                "Background verification: {}",
+                json!(reason).as_str().unwrap_or("unknown")
+            ));
+        }
+        for (label, tasks) in [
+            ("Unresolved", &self.unresolved),
+            (
+                if closing {
+                    "Detached, will stop when this session closes"
+                } else {
+                    "Detached, still running"
+                },
+                &self.detached_running,
+            ),
+            (
+                "Detached, finished but not yet observed",
+                &self.detached_finished,
+            ),
+        ] {
+            for task in tasks {
+                let id: String = task.task_id.chars().filter(|c| !c.is_control()).collect();
+                let mut line = format!("{label} · {id} · {:?}", task.status);
+                if let Some(reason) = task.termination_reason {
+                    line.push_str(&format!(" ({reason:?})"));
+                }
+                if let Some(code) = task.exit_code {
+                    line.push_str(&format!(" exit {code}"));
+                }
+                if let Some(signal) = task.signal {
+                    line.push_str(&format!(" signal {signal}"));
+                }
+                if task.cleanup_unconfirmed {
+                    line.push_str(" · cleanup unconfirmed");
+                }
+                if task.output_drain_incomplete {
+                    line.push_str(" · output drain incomplete");
+                }
+                if let Some(summary) = &task.command_summary {
+                    line.push_str(" · ");
+                    line.push_str(&background_command_summary(summary));
+                }
+                lines.push(line);
+            }
+        }
+        lines
+    }
+
     /// Bind the tree path and prefer blocking evidence and finished services
     /// over stale running entries if a snapshot repeats an ID.
     pub fn for_owner(mut self, path: &str) -> Option<Self> {

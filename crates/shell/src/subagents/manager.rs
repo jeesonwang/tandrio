@@ -6485,12 +6485,12 @@ impl AgentTreeManager {
                                 &initial_batch[0],
                             );
                             let max_seq = initial_batch.last().map_or(0, |ev| ev.activity_seq);
-                            let has_running = state.has_running_direct_child(caller_session_id);
+                            let has_pending_child = state.has_coalescing_child(caller_session_id);
                             (
                                 Some(max_seq),
                                 first_is_direct_turn
                                     && !input_pending()
-                                    && has_running
+                                    && has_pending_child
                                     && tokio::time::Instant::now() < deadline,
                                 hooks.coalesce_ms(),
                             )
@@ -6529,7 +6529,7 @@ impl AgentTreeManager {
                                     !is_direct_child_turn_result(&state, caller_session_id, ev)
                                 });
                                 non_direct_turn
-                                    || !state.has_running_direct_child(caller_session_id)
+                                    || !state.has_coalescing_child(caller_session_id)
                                     || tokio::time::Instant::now() >= coalesce_deadline
                             };
                             if exit_coalesce {

@@ -438,7 +438,7 @@ impl ChatStateHandle {
                     if !meta.notice_receipts.is_empty() {
                         usage::write_meta_atomic(&usage::meta_path_for(&path), &meta)?;
                     }
-                    let (notices, _) = usage::reconcile_notice_book(&meta, &items);
+                    let (notices, _) = usage::reconcile_notice_keys(&meta, &items);
                     Self::start(
                         path.clone(),
                         Some(path),
@@ -766,6 +766,7 @@ impl ChatStateHandle {
                 budget.clone(),
             )?;
             changed |= notices.drop_inherited_claims();
+            changed |= notices.repair_bg_memberships(&rewind_history, &items);
             if changed {
                 // Publish under the writer lease before exposing the mailbox.
                 let meta =
@@ -1845,7 +1846,7 @@ fn load_validated_ledger(
 ) -> (TokenLedger, u64, u64, NoticeBook, CacheLineage) {
     let fallback = || {
         let meta = usage::SessionMeta::new(1, items.len() as u64, TokenLedger::default());
-        let (notices, _) = usage::reconcile_notice_book(&meta, items);
+        let (notices, _) = usage::reconcile_notice_keys(&meta, items);
         (
             TokenLedger::default(),
             1,
@@ -1877,7 +1878,7 @@ fn load_validated_ledger(
                 return fallback();
             }
             let item_count = items.len() as u64;
-            let (notices, invalidate) = usage::reconcile_notice_book(&meta, items);
+            let (notices, invalidate) = usage::reconcile_notice_keys(&meta, items);
             let mut ledger = meta.usage;
             ledger.clear_incomplete_if_no_input_history();
             if meta.jsonl_item_count > item_count || ledger.usage_anchor_item_count > item_count {

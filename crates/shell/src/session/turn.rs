@@ -1420,6 +1420,32 @@ fn worker_cut(ctx: &TurnCtx) -> TaskCheckSnapshot {
     coordinator.check_snapshot(owner.as_deref(), &records)
 }
 
+// These retries never trigger a model request or spend a task reminder.
+// A stale ticket can occur while a lease is being persisted. Back off and
+// give its owner time to settle instead of busy-polling the actor.
+const MAX_BOUNDARY_CONFLICTS: u32 = 64;
+const MAX_EMPTY_INTERVENTIONS: u8 = 3;
+
+async fn retry_boundary(
+    conflicts: &mut u32,
+    cancel: &CancellationToken,
+) -> Result<(), TurnOutcome> {
+    *conflicts += 1;
+    if cancel.is_cancelled() {
+        return Err(TurnOutcome::Cancelled);
+    }
+    if *conflicts >= MAX_BOUNDARY_CONFLICTS {
+        return Err(TurnOutcome::Error {
+            message: "回合结束检查持续冲突，无法确认输入与任务状态。".into(),
+        });
+    }
+    let delay = std::time::Duration::from_millis(1 << (*conflicts - 1).min(8));
+    tokio::select! {
+        _ = cancel.cancelled() => Err(TurnOutcome::Cancelled),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
 impl BackgroundWorker {
     /// Retry only the read-only decision on conflicts. A claimed continuation
     /// owns its input and reminder through any request rebuild.
@@ -1431,6 +1457,8 @@ impl BackgroundWorker {
         repeated: &mut IdenticalToolCallRun,
         directives: &mut ModelDirectives,
     ) -> Result<SafePointInjection, TurnOutcome> {
+        let mut conflicts = 0;
+        let mut empty_interventions = 0;
         loop {
             let mut request = BackgroundCheck::finish(
                 ctx,
@@ -1450,7 +1478,17 @@ impl BackgroundWorker {
                     .commit_background_turn(ticket, cancel)
                     .await
                 {
-                    CommitAnswer::Retry => continue,
+                    CommitAnswer::Retry => {
+                        if let Err(error) = retry_boundary(&mut conflicts, cancel).await {
+                            return Err(match boundary.candidate {
+                                prior @ TurnOutcome::Error { .. } if !cancel.is_cancelled() => {
+                                    prior
+                                }
+                                _ => error,
+                            });
+                        }
+                        continue;
+                    }
                     CommitAnswer::Committed(frozen) => {
                         // This is a committed close, independent of steer leases.
                         #[cfg(any(test, feature = "test-support"))]
@@ -1479,7 +1517,7 @@ impl BackgroundWorker {
                 match continue_background_input(ctx, input, cancel, repeated, directives).await {
                     Ok(Some(injected)) => injected,
                     Ok(None) => {
-                        tokio::task::yield_now().await;
+                        retry_boundary(&mut conflicts, cancel).await?;
                         continue;
                     }
                     Err(error @ TurnOutcome::Error { .. }) => {
@@ -1492,6 +1530,18 @@ impl BackgroundWorker {
                     Err(other) => return Err(other),
                 };
             if intervention && !injected.any() {
+                empty_interventions += 1;
+                if empty_interventions == MAX_EMPTY_INTERVENTIONS {
+                    self.turn.veto(self.sample);
+                    boundary = Boundary::failure(
+                        TurnOutcome::Error {
+                            message: "输入已就绪，但连续三次未能注入，已停止本轮。".into(),
+                        },
+                        Stop::DeliveryError,
+                    );
+                } else {
+                    tokio::task::yield_now().await;
+                }
                 continue;
             }
             if let Some(sample) = veto {
@@ -5556,6 +5606,7 @@ mod tests {
             pub submitted_message_ids: Mutex<Vec<Vec<String>>>,
             pub finished_calls: Mutex<Vec<(String, TurnOutcome, bool)>>,
             pub fail_next_drain: AtomicBool,
+            pub stall_drain: AtomicBool,
             pub pop_one_per_drain: AtomicBool,
             pub auto_steer_on_submit: AtomicBool,
             pub auto_steer_seq: AtomicUsize,
@@ -5572,6 +5623,7 @@ mod tests {
                     submitted_message_ids: Mutex::new(Vec::new()),
                     finished_calls: Mutex::new(Vec::new()),
                     fail_next_drain: AtomicBool::new(false),
+                    stall_drain: AtomicBool::new(false),
                     pop_one_per_drain: AtomicBool::new(false),
                     auto_steer_on_submit: AtomicBool::new(false),
                     auto_steer_seq: AtomicUsize::new(0),
@@ -5715,6 +5767,9 @@ mod tests {
                 if self.fail_next_drain.swap(false, Ordering::SeqCst) {
                     return Err("injected drain failure".into());
                 }
+                if self.stall_drain.load(Ordering::SeqCst) {
+                    return Ok(0);
+                }
                 let one_only = self.pop_one_per_drain.load(Ordering::SeqCst);
                 let to_drain: Vec<AgentMessageDraft> = {
                     let mut inbox = self.inbox.lock().unwrap();
@@ -5785,6 +5840,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_contract_boundary_retries_are_bounded_and_cancellable() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut n = 0;
+        for _ in 1..super::MAX_BOUNDARY_CONFLICTS {
+            super::retry_boundary(&mut n, &token).await.unwrap();
+        }
+        assert!(matches!(
+            super::retry_boundary(&mut n, &token).await,
+            Err(TurnOutcome::Error { .. })
+        ));
+        token.cancel();
+        assert_eq!(
+            super::retry_boundary(&mut n, &token).await,
+            Err(TurnOutcome::Cancelled)
+        );
+    }
+
+    async fn check_stalled_intervention(mut ctx: super::TurnCtx) {
+        use mock_inbox::{MockDrainer, MockTiming};
+        let inbox = Arc::new(MockDrainer::new(ctx.chat.clone(), Default::default()));
+        inbox
+            .stall_drain
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        inbox.push(MockTiming::Steer, "held", "must not be consumed");
+        ctx.cmd_tx = inbox.worker_mailbox();
+        ctx.inbox_drainer = Some(inbox.clone());
+        let mut worker = super::BackgroundWorker {
+            turn: super::BackgroundTurnState::new(super::TurnKey {
+                generation: 1,
+                prompt_id: "stalled".into(),
+            }),
+            sample: 1,
+            reminder: None,
+        };
+        let result = timeout(
+            Duration::from_secs(2),
+            worker.check_background_boundary(
+                &ctx,
+                &tokio_util::sync::CancellationToken::new(),
+                super::Boundary {
+                    batch: None,
+                    ..super::Boundary::continuing()
+                },
+                &mut super::IdenticalToolCallRun::default(),
+                &mut super::ModelDirectives::default(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(TurnOutcome::Error { message }) if message.contains("未能注入"))
+        );
+        assert_eq!(inbox.drain_calls.lock().unwrap().len(), 3);
+        assert_eq!(inbox.remaining_ids(), ["held"]);
+        assert_eq!(worker.turn.vetoed, Some(1));
+        assert!(worker.reminder.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5876,6 +5990,8 @@ mod tests {
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
             context_state: Default::default(),
         };
+
+        check_stalled_intervention(ctx.clone()).await;
 
         // Empty and failed wakes must leave the service backlog for a real input.
         let tasks = &ctx.bridge.tasks;

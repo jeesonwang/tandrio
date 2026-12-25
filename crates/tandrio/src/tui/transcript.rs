@@ -101,6 +101,7 @@ pub enum TranscriptEntry {
         message_id: String,
         sender: String,
         body: String,
+        report_lines: Vec<String>,
         collapsed: bool,
     },
     SubagentRow {
@@ -220,6 +221,7 @@ enum PendingPermission {
 pub(super) enum MirroredEntry {
     Thought(String),
     Assistant(String, DateTime<Local>),
+    BackgroundReport(std::sync::Arc<protocol::BackgroundTaskReport>),
     Error(String),
 }
 
@@ -547,7 +549,7 @@ impl TranscriptModel {
                 body,
                 truncated,
                 is_result,
-                ..
+                background_tasks,
             } => {
                 if !message_id.is_empty()
                     && self.entries.iter().any(|entry| {
@@ -557,8 +559,19 @@ impl TranscriptModel {
                 {
                     return;
                 }
-                let entry =
-                    agent_message_entry(self.alloc_id(), message_id, sender_path, body, *truncated);
+                let report_lines = background_tasks
+                    .as_ref()
+                    .filter(|_| *is_result)
+                    .map(|report| report.display_lines(false))
+                    .unwrap_or_default();
+                let entry = agent_message_entry(
+                    self.alloc_id(),
+                    message_id,
+                    sender_path,
+                    body,
+                    *truncated,
+                    report_lines,
+                );
                 let position = is_result
                     .then(|| {
                         self.entries.iter().position(|entry| match entry {
@@ -715,19 +728,24 @@ impl TranscriptModel {
                     _ => InvocationOutcome::Failed,
                 });
                 self.apply_turn_ended(outcome, tick);
-                if let Some(report) = report.as_deref().filter(|r| r.owner_agent_path == "/root") {
+                if let Some(report) = report
+                    .as_deref()
+                    .filter(|r| r.owner_agent_path == self.owner_agent_path.as_str())
+                {
                     // A provider refusal carries its own stop cause. Its frozen
                     // report can have blockers without a background reason.
                     if let TurnOutcome::Error { message } = outcome {
                         let already_shown = matches!(self.entries.last(),
                             Some(TranscriptEntry::System { text, kind: SystemKind::Error, .. }) if text == message);
-                        if !already_shown
+                        // ChildMirror adds its own sanitized failure exactly once.
+                        if report.owner_agent_path == "/root"
+                            && !already_shown
                             && (report.reason.is_some() || !report.unresolved.is_empty())
                         {
                             self.system(message, SystemKind::Error);
                         }
                     }
-                    for line in crate::headless::background_report_lines(report, false) {
+                    for line in report.display_lines(false) {
                         self.system(&line, SystemKind::Info);
                     }
                 }
@@ -1266,7 +1284,7 @@ impl TranscriptModel {
         for index in 0..=items.len() {
             if let Some(extra) = mirrored_before.remove(&index) {
                 for row in extra {
-                    entries.push(match row {
+                    let entry = match row {
                         MirroredEntry::Thought(text) => self.history_thought(Some(text), None),
                         MirroredEntry::Assistant(text, time) => TranscriptEntry::Assistant {
                             id: self.alloc_id(),
@@ -1274,12 +1292,25 @@ impl TranscriptModel {
                             time: Some(format_timestamp(time)),
                             live: false,
                         },
+                        MirroredEntry::BackgroundReport(report) => {
+                            if report.owner_agent_path == self.owner_agent_path.as_str() {
+                                for text in report.display_lines(false) {
+                                    entries.push(TranscriptEntry::System {
+                                        id: self.alloc_id(),
+                                        text,
+                                        kind: SystemKind::Info,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
                         MirroredEntry::Error(text) => TranscriptEntry::System {
                             id: self.alloc_id(),
                             text,
                             kind: SystemKind::Error,
                         },
-                    });
+                    };
+                    entries.push(entry);
                 }
             }
             let Some(item) = items.get(index) else { break };
@@ -1308,7 +1339,12 @@ impl TranscriptModel {
                                 if sender.is_empty() || sender == self.owner_agent_path.as_str() {
                                     continue;
                                 }
-                                if !msg.body.trim().is_empty() {
+                                let report_lines = msg
+                                    .background_tasks
+                                    .as_ref()
+                                    .map(|report| report.display_lines(false))
+                                    .unwrap_or_default();
+                                if !msg.body.trim().is_empty() || !report_lines.is_empty() {
                                     replies.entry(sender.clone()).or_default().push(
                                         agent_message_entry(
                                             self.alloc_id(),
@@ -1316,6 +1352,7 @@ impl TranscriptModel {
                                             &sender,
                                             &msg.body,
                                             msg.truncated,
+                                            report_lines,
                                         ),
                                     );
                                 }
@@ -1352,6 +1389,7 @@ impl TranscriptModel {
                                             &msg.sender_path,
                                             &msg.body,
                                             msg.truncated,
+                                            Vec::new(),
                                         ));
                                     }
                                     continue;
@@ -3113,6 +3151,7 @@ fn agent_message_entry(
     path: &str,
     body: &str,
     truncated: bool,
+    report_lines: Vec<String>,
 ) -> TranscriptEntry {
     let mut body = sanitize_user_visible(body.trim());
     if truncated {
@@ -3126,6 +3165,7 @@ fn agent_message_entry(
                 .unwrap_or(path.trim_start_matches('/')),
         ),
         body,
+        report_lines,
         collapsed: true,
     }
 }

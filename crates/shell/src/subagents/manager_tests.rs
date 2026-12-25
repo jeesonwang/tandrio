@@ -14549,13 +14549,39 @@ async fn wait_agent_coalescing_covers_pending_init_commit_and_rollback() {
         "PendingInit sibling c2 must trigger 1.5s coalescing window"
     );
 
+    // Force the actor to settle c2 before its result enters the parent's
+    // activity log. A recheck here used to treat the sibling as absent.
+    let route = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_terminal_route_gate(Some(route.clone()));
     h.factory.set_return_gate(None);
     init_gate.release.notify_waiters();
     c2_task.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), route.entered.notified())
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/c2", AgentStatus::Completed).await;
+    {
+        let state = h.manager.shared.tree.lock().unwrap();
+        assert!(!state.has_running_direct_child(&h.root_id));
+        assert!(state.has_coalescing_child(&h.root_id));
+        state.nodes_by_session[&h.root_id]
+            .activity_log
+            .notify()
+            .notify_waiters();
+    }
+    h.manager.set_terminal_route_gate(None);
+    route.release.notify_waiters();
     let res1 = wait1.await.unwrap().unwrap();
     assert!(!res1.timed_out);
     assert!(res1.message.contains("/root/c1"));
-    assert!(res1.message.contains("/root/c2"));
+    assert!(res1.message.contains("/root/c2"), "{res1:?}");
+    assert!(!h
+        .manager
+        .shared
+        .tree
+        .lock()
+        .unwrap()
+        .has_coalescing_child(&h.root_id));
     h.manager.set_wait_hooks(WaitTestHooks::default());
 
     // 2. Sibling in PendingInit rolls back on cancellation -> coalescing wakes early (<1s).

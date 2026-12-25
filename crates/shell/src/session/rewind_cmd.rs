@@ -293,6 +293,7 @@ async fn commit_rewind(
             *init = tools::FileReadInitialization::UnconfirmedRewind;
         }
         RewindHistory::Committed => {
+            super::actor::notify_quarantined_tasks(ctx);
             ctx.context_state.invalidate();
             if let Some(ledger) = &ctx.changes {
                 ledger.clear_turn_diff(&ctx.executor_session_id).await;

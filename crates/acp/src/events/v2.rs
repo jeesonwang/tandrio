@@ -366,6 +366,12 @@ impl V2Events {
 
     fn translate_inner(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
         let mut updates = Vec::new();
+        if let Some((title, details)) = super::background_report_text(event) {
+            // Emit before the idle transition, without touching the open sample.
+            updates.push(v2::SessionUpdate::Notice(
+                v2::Notice::new(v2::NoticeSeverity::Info, title).description(details),
+            ));
+        }
         match event {
             SessionEvent::ConfigCommitted { config } => {
                 let view =

@@ -1858,6 +1858,7 @@ pub(crate) async fn run(
                     restore_after_rewind_rollback(
                         &mut persistence,
                         &mut items,
+                        &rewind_history,
                         &mut ledger,
                         &mut next_prompt_index,
                         &mut history_epoch,
@@ -1905,7 +1906,7 @@ pub(crate) async fn run(
                 let result = rewind_blocked(&rewind_pause)
                     .and_then(|()| snapshot(&failed, || ()))
                     .and_then(|()| {
-                        lookup_background_task_notice(&notices, &delivery_id, &task_ids)
+                        lookup_background_task_notice(&mut notices, &delivery_id, &task_ids)
                     });
                 let _ = reply.send(result);
             }
@@ -3646,6 +3647,8 @@ fn rewind_notices(
         !(key.starts_with("bg_task\0") || key.starts_with("bg_members\0"))
             || notices.iter().any(|(_, s, _)| s == seq)
     });
+    next.background_task_ids
+        .retain(|id, _| next.receipts.contains_key(&bg_task_notice_key(id)));
     Ok(next)
 }
 
@@ -3904,6 +3907,7 @@ async fn commit_rewind(
 async fn restore_after_rewind_rollback(
     persistence: &mut ChatPersistence,
     items: &mut HistoryItems,
+    rewind_history: &[ConversationItem],
     ledger: &mut TokenLedger,
     next_prompt_index: &mut u64,
     history_epoch: &mut u64,
@@ -3980,7 +3984,8 @@ async fn restore_after_rewind_rollback(
     *items = loaded;
     *ledger = ledger_from_disk(&session_path, items);
     if let Ok(Some(meta)) = read_meta(&meta_path_for(&session_path)) {
-        let (book, invalidate) = crate::usage::reconcile_notice_book(&meta, items);
+        let (mut book, invalidate) = crate::usage::reconcile_notice_keys(&meta, items);
+        book.repair_bg_memberships(rewind_history, items);
         *notices = book;
         *history_epoch = meta.history_epoch;
         if invalidate {
@@ -4394,6 +4399,33 @@ async fn snapshot_for_compact(
     })
 }
 
+// Observations can cover any subset of a batch. Older compacted receipts
+// with only the digest need the complete ordered group once to recover it.
+fn verify_notice_observations(
+    notices: &NoticeBook,
+    batch: &tools::ObservationBatch,
+) -> ChatResult<std::collections::BTreeMap<String, Vec<String>>> {
+    let mut recovered = std::collections::BTreeMap::new();
+    for ((id, seq), tasks) in crate::usage::notice_groups(batch) {
+        let Ok(Some((stored, digest))) = background_task_receipt(notices, id) else {
+            return Err(ChatError::PreconditionRejected);
+        };
+        if stored != seq {
+            return Err(ChatError::PreconditionRejected);
+        }
+        if let Some(members) = notices.background_task_ids.get(id) {
+            if tasks.iter().any(|task| !members.contains(task)) {
+                return Err(ChatError::PreconditionRejected);
+            }
+        } else if digest == crate::usage::bg_members_key(id, tasks.iter().copied()) {
+            recovered.insert(id.to_owned(), tasks.into_iter().cloned().collect());
+        } else {
+            return Err(ChatError::PreconditionRejected);
+        }
+    }
+    Ok(recovered)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn record_observation(
     path: Option<std::path::PathBuf>,
@@ -4408,6 +4440,7 @@ async fn record_observation(
     #[cfg(any(test, feature = "test-support"))] gate: Option<tokio::sync::oneshot::Receiver<bool>>,
 ) -> ChatResult<tools::SubmissionAnchor> {
     let id = &batch.anchor.request_id;
+    let recovered = verify_notice_observations(notices, &batch)?;
     if let Some(old) = notices
         .observations
         .as_ref()
@@ -4442,14 +4475,7 @@ async fn record_observation(
                     .as_ref()
                     .is_some_and(|owner| owner != &batch.anchor.session_id)
                 || match &p.kind {
-                    tools::DeliveryProofKind::Notice {
-                        delivery_id,
-                        notice_seq,
-                    } => {
-                        *notice_seq == 0
-                            || notices.receipts.get(&bg_task_notice_key(delivery_id))
-                                != Some(notice_seq)
-                    }
+                    tools::DeliveryProofKind::Notice { .. } => false,
                     tools::DeliveryProofKind::Builtin {
                         batch_id,
                         result_id,
@@ -4480,6 +4506,7 @@ async fn record_observation(
     }
 
     let mut candidate = notices.clone();
+    candidate.background_task_ids.extend(recovered);
     let book = candidate.observations.get_or_insert_default();
     book.high_water = book
         .high_water
@@ -4527,19 +4554,49 @@ async fn record_observation(
     Ok(anchor)
 }
 
+fn background_task_receipt<'a>(
+    notices: &'a NoticeBook,
+    delivery_id: &str,
+) -> ChatResult<Option<(u64, &'a str)>> {
+    let seq = notices
+        .receipts
+        .get(&bg_task_notice_key(delivery_id))
+        .copied();
+    let mut proofs = notices.bg_memberships(delivery_id);
+    match (seq, proofs.next()) {
+        // A compacted legacy key alone cannot confirm any tasks. Leave the
+        // batch pending until append writes the actual entries with a new seq.
+        (None | Some(1..), None) => Ok(None),
+        (Some(seq), Some((key, proof_seq)))
+            if seq != 0 && seq == proof_seq && proofs.next().is_none() =>
+        {
+            Ok(Some((seq, key)))
+        }
+        _ => Err(ChatError::PersistenceFailed(
+            "background notice membership mismatch".into(),
+        )),
+    }
+}
+
 fn lookup_background_task_notice(
-    notices: &NoticeBook,
+    notices: &mut NoticeBook,
     delivery_id: &str,
     task_ids: &[String],
 ) -> ChatResult<Option<u64>> {
-    let Some(&seq) = notices.receipts.get(&bg_task_notice_key(delivery_id)) else {
+    let Some((seq, members)) = background_task_receipt(notices, delivery_id)? else {
         return Ok(None);
     };
-    let members = crate::usage::bg_members_key(delivery_id, task_ids);
-    if seq == 0 || notices.receipts.get(&members) != Some(&seq) {
+    if members != crate::usage::bg_members_key(delivery_id, task_ids) {
         return Err(ChatError::PersistenceFailed(
             "background notice membership mismatch".into(),
         ));
+    }
+    // An exact retry also proves the original group for a subsequent
+    // partial observation. Cache it without writing or advancing a sequence.
+    if !notices.background_task_ids.contains_key(delivery_id) {
+        notices
+            .background_task_ids
+            .insert(delivery_id.to_owned(), task_ids.to_vec());
     }
     Ok(Some(seq))
 }
@@ -4573,7 +4630,11 @@ async fn append_background_task_notice(
             notice_seq,
         });
     }
-    let notice_seq = notices.high_water.saturating_add(1);
+    let notice_seq = notices
+        .high_water
+        .max(notices.receipts.get(&key).copied().unwrap_or_default())
+        .checked_add(1)
+        .ok_or(ChatError::PreconditionRejected)?;
     let item = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
         notice_seq,
         delivery_id: draft.delivery_id,
@@ -4588,6 +4649,9 @@ async fn append_background_task_notice(
         crate::usage::bg_members_key(&delivery_id, &task_ids),
         notice_seq,
     );
+    notices
+        .background_task_ids
+        .insert(delivery_id.clone(), task_ids.clone());
     persist_meta(
         persistence,
         items,

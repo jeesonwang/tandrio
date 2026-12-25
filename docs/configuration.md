@@ -277,11 +277,11 @@ Set these top-level options before the first TOML table. Log limits use MiB (1,0
 
 | Setting | Default | Scope |
 | --- | ---: | --- |
-| `background_task_auto_wake` | `true` | Lets a completed task wake an idle interactive root session. Set to `false` to check ordinary tasks before ending the turn. |
+| `background_task_auto_wake` | `true` | Lets a completed task wake an eligible idle root session in the TUI or ACP. Set to `false` to check ordinary tasks before ending the turn. |
 | `task_log_limit_mib` | `64` | Log budget for one background task. |
 | `task_log_session_limit_mib` | `256` | Combined task log budget for the session. |
 
-Interactive root sessions default to automatic wake-up. A busy session, queued input or cancellation can temporarily prevent a wake without changing this setting. Child sessions and headless runs (`-p`) always use `false`, even when the file says `true`. The role's `can_background_bash` controls permission to start background work independently.
+Interactive and ACP root sessions follow this setting and default to automatic wake-up. A busy session, queued input or cancellation can temporarily prevent a wake without changing this setting. Child sessions and headless runs (`-p`) always use `false`, even when the file says `true`. The role's `can_background_bash` controls permission to start background work independently.
 
 With wake-up disabled, Tandrio checks that the working model has received the final status of each ordinary background task before accepting its answer. A saved notification alone is insufficient. Tandrio can send up to 3 reminders in the same turn. A task started with `detach: true` can span turns and still follows the usual time limits and cleanup rules. See [Background commands](user-guide.md#background-commands).
 
@@ -364,7 +364,7 @@ additionalProperties = false
 | `default_model` | A model ID, `@default` or `@small`. Omit or use `inherit` to leave the role unbound. Alias `model`. See [model selection](#subagent-model-selection). |
 | `default_reasoning_effort` | Preferred thinking level. Aliases are `reasoning_effort`, `thinking-level` and `thinking_level`. |
 | `can_delegate` | Allows further delegation when the parent and available tools permit it. Defaults to `false` for custom roles. |
-| `can_background_bash` | Allows background Bash when Bash is available. Defaults to whether the role's tool lists permit `bash`. |
+| `can_background_bash` | Allows background Bash only when the effective tool scope also permits `bash`, `get_task_output` and `kill_task`. |
 | `max_turns` | Caps model turns per segment. Defaults to the parent's limit. Tandrio raises zero to one and caps the result at the parent's limit. |
 | `prompt_mode` | `"extend"` (default) or `"full"` for a fresh context. |
 | `fork_turns` | `"none"` starts fresh. `"all"` inherits history and the parent model. A spawn request can override the role preference. |

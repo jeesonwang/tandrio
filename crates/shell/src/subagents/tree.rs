@@ -1628,6 +1628,23 @@ impl TreeState {
             .map(|candidate| candidate.session_id)
     }
 
+    /// The actor can settle a child before its terminal router publishes to
+    /// the parent. Keep the existing coalescing window open across that gap.
+    /// The router retires the slot and publishes activity under this same lock.
+    pub(super) fn has_coalescing_child(&self, caller_session_id: &str) -> bool {
+        self.has_running_direct_child(caller_session_id)
+            || self.terminal_mail.iter().any(|(key, slot)| {
+                slot.mail.original.recipient_session_id == caller_session_id
+                    && self.admitted_turns.get(key).is_some_and(|turn| {
+                        !turn.result_delivered
+                            && self
+                                .runtimes_by_session
+                                .get(&key.0)
+                                .is_some_and(|runtime| runtime.runtime_gen == turn.runtime_gen)
+                    })
+            })
+    }
+
     /// Returns true if `caller_session_id` has any direct child currently initializing (`PendingInit`)
     /// or `Running` (either as a node in `nodes_by_session` or a `ReservedPlaceholder` under caller's path).
     pub fn has_running_direct_child(&self, caller_session_id: &str) -> bool {

@@ -11874,6 +11874,133 @@ async fn parent_reads_once(f: &HostFixture, result: &AgentMessageItem) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_full_fork_isolates_running_parent_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let check_access = Arc::new(Notify::new());
+    let f = HostFixture::new(
+        vec![
+            barrier_bash(dir.path(), "verify", 7, false),
+            completed("verification started"),
+            calls_response(vec![tool_call(
+                "fork",
+                "spawn_agent",
+                json!({"task_name":"worker","message":"check access","fork_turns":"all"}),
+            )]),
+            completed("worker started"),
+            // Only the parent's background wake should see the exit. Ask the same
+            // child to sample again so a misrouted, pending notice would surface.
+            calls_response(vec![tool_call(
+                "follow-up",
+                "send_agent_message",
+                json!({"target":WORKER,"mode":"queue","message":"check again"}),
+            )]),
+            completed("exit reviewed"),
+        ],
+        vec![(
+            "fork:all",
+            vec![vec![
+                gated_calls(
+                    Arc::new(Notify::new()),
+                    check_access.clone(),
+                    vec![
+                        tool_call(
+                            "child-read",
+                            "get_task_output",
+                            json!({"task_ids":["__DYNAMIC_TASK_ID__"],"timeout":0}),
+                        ),
+                        tool_call(
+                            "child-stop",
+                            "kill_task",
+                            json!({"task_id":"__DYNAMIC_TASK_ID__"}),
+                        ),
+                    ],
+                ),
+                completed("access checked"),
+                completed("checked again"),
+            ]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+
+    assert!(matches!(
+        prompt_outcome(&f.root_handle, "start", "start verification").await,
+        TurnOutcome::Completed { .. }
+    ));
+    wait_until("verification ready", || {
+        dir.path().join("verify.ready").exists()
+    })
+    .await;
+    let tasks = f.root_handle.tasks().unwrap();
+    let id = tasks.running_snapshots()[0].id.clone();
+    let task = tasks.record_snapshot(&id).unwrap();
+    assert!(!task.detached);
+    assert_eq!(task.owner_session_id, Some(f.root_handle.session_id()));
+    f.set_dynamic_task_id(id.clone());
+
+    assert!(matches!(
+        prompt_outcome(&f.root_handle, "fork", "delegate").await,
+        TurnOutcome::Completed { .. }
+    ));
+    // The child must finish before we let the ordinary parent task exit.
+    check_access.notify_one();
+    let first = worker_result(&f, "access checked").await;
+    assert!(first.background_tasks.is_none());
+    let child_tasks = f.observed(&first.sender_session_id).tasks.unwrap();
+    assert!(child_tasks.record_snapshot(&id).is_none());
+    let probe = f.child_probes.lock().unwrap()["default:all"][0].clone();
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].items.iter().any(|item| matches!(item,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "verify" && r.content.contains(&id)
+    )));
+    let missing = format!("Task {id} not found");
+    for call in ["child-read", "child-stop"] {
+        assert!(
+            requests[1].items.iter().any(|item| matches!(item,
+                ConversationItem::ToolResult(r) if r.tool_call_id == call
+                    && r.ok == Some(false) && r.content.contains(&missing)
+            )),
+            "{call} must reject the inherited task ID"
+        );
+    }
+    assert!(tasks.running_snapshots().iter().any(|task| task.id == id));
+    assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+
+    std::fs::write(dir.path().join("verify.release"), "").unwrap();
+    let second = worker_result(&f, "checked again").await;
+    assert_eq!(second.sender_session_id, first.sender_session_id);
+    assert!(second.background_tasks.is_none());
+    let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
+    assert_eq!(proof.anchor.session_id, f.root_handle.session_id());
+    let parent_requests = f.root_probe.captured_requests();
+    assert!(parent_requests
+        .iter()
+        .flat_map(|req| &req.items)
+        .any(|item| matches!(
+            item,
+            ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e|
+                e.task_id == id && e.exit_code == Some(7)
+            )
+        )));
+    assert!(child_tasks.record_snapshot(&id).is_none());
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].items.iter().any(|item| matches!(item,
+        ConversationItem::AgentMessage(m) if m.kind == AgentMessageKind::Followup
+            && m.body == "check again"
+    )));
+    assert!(!requests
+        .iter()
+        .flat_map(|req| &req.items)
+        .any(|item| matches!(item,
+            ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e| e.task_id == id)
+        )));
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bg_contract_e2e_verification_gate() {
     for code in [7, 0] {
         let dir = tempfile::tempdir().unwrap();

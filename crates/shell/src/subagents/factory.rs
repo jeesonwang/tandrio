@@ -1803,6 +1803,71 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn bg_contract_fork_origin_reload_after_direct_layout_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::subagents::SubagentStore::open(dir.path().join("root.jsonl")).unwrap();
+        let snapshot = tools::ToolBridge::mvp()
+            .with_tools_config(
+                tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]),
+            )
+            .snapshot();
+        let mut parent: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        parent.tool_specs = snapshot.definitions();
+        parent.capture_origins(&snapshot, None);
+        let original_count = parent.tool_specs.len();
+        assert!(parent.permits_background(snapshot.tools_config(), snapshot.scope()));
+
+        // Even at the same position a changed bridge cannot vouch for hidden tools.
+        let mut changed = parent.clone();
+        changed
+            .tool_specs
+            .iter_mut()
+            .find(|spec| spec.name == "tool_call")
+            .unwrap()
+            .description
+            .push('!');
+        for inherited in [None, Some(&parent)] {
+            changed.capture_origins(&snapshot, inherited);
+            assert!(!changed.permits_background(snapshot.tools_config(), snapshot.scope()));
+        }
+
+        // Grow and shrink the direct prefix, then promote a deferred namesake.
+        // A declaration newly visible at a direct position has no direct evidence.
+        for (extra, allowed) in [
+            (Some("read_file"), true),
+            (None, true),
+            (Some("bash"), false),
+            (Some("bash"), false),
+            (None, false),
+        ] {
+            let mut next = parent.clone();
+            next.tool_specs.truncate(original_count);
+            if let Some(name) = extra {
+                next.tool_specs
+                    .push(snapshot.get(name).unwrap().tool.definition());
+            }
+            next.capture_origins(&snapshot, Some(&parent));
+            let id = uuid::Uuid::now_v7().to_string();
+            next.origins.as_mut().unwrap().bind(&id, 3, "host");
+            store.write_fork_surface(&id, &next).unwrap();
+            parent = store.read_fork_surface(&id).unwrap();
+            assert_eq!(parent, next);
+            assert_eq!(
+                parent.permits_background(snapshot.tools_config(), snapshot.scope()),
+                allowed,
+                "{extra:?}"
+            );
+            if extra == Some("bash") {
+                let table = serde_json::to_value(parent.origins.as_ref().unwrap()).unwrap();
+                assert_eq!(table["entries"][original_count]["origin"], "unknown");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn bg_contract_fork_origin_rederive_and_reject() {
         use crate::subagents::fork::{build_child_tool_bridge_and_prompt_with, verified_boundary};

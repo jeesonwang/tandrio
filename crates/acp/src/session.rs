@@ -4431,6 +4431,11 @@ fn root_global_event(event: &SessionEvent) -> bool {
             | SessionEvent::CompactionCompleted { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
+            | SessionEvent::AgentMessageReceived {
+                is_result: true,
+                background_tasks: Some(_),
+                ..
+            }
             | SessionEvent::Notice { .. }
             | SessionEvent::Error { .. }
             | SessionEvent::ImagesOmitted
@@ -4565,6 +4570,11 @@ impl RootSourceCursor {
                 | SessionEvent::McpServersUpdated { .. }
                 | SessionEvent::ModelWindows { .. }
                 | SessionEvent::Usage { .. }
+                | SessionEvent::AgentMessageReceived {
+                    is_result: true,
+                    background_tasks: Some(_),
+                    ..
+                }
                 | SessionEvent::Notice { .. }
                 | SessionEvent::Error { .. }
         );
@@ -5757,9 +5767,17 @@ async fn admit_root_envelope(
                 packet.root_idle |= v2
                     && params["update"]["sessionUpdate"] == "state_update"
                     && params["update"]["state"] == "idle";
+                // A v1 host report is transient like a v2 notice. It must not
+                // claim the active assistant's journal ID or consume its skip.
+                let host_report = !v2
+                    && crate::events::background_report(&packet.event).is_some()
+                    && params["update"]["sessionUpdate"] == "agent_message_chunk";
                 rows.push_back(RootUpdate {
                     params,
-                    journal: None,
+                    journal: host_report.then_some(PublicJournalAdmission {
+                        row: None,
+                        skip_agent: false,
+                    }),
                 });
             }
             let bytes = std::mem::size_of::<RootPrepared>()
@@ -5872,8 +5890,22 @@ async fn admit_root_envelope(
             if !root_v1_echo {
                 // The outgoing value is independent of the immutable retry body.
                 let _copy = root_buffer_owner(inner, json_storage(&update.params))?;
-                let ticket = (inner.links.notify)("session/update", update.params.clone())?;
-                packet.writes.push(ticket);
+                let send = || (inner.links.notify)("session/update", update.params.clone());
+                let projection =
+                    if matches!(packet.event, SessionEvent::AgentMessageReceived { .. })
+                        && update.params["update"]["sessionUpdate"] == "agent_message_chunk"
+                    {
+                        inner.subagents.lock().expect("subagent projection").clone()
+                    } else {
+                        None
+                    };
+                if let Some(projection) = projection {
+                    packet
+                        .writes
+                        .extend(projection.send_report_once(&packet.event, None, send)?);
+                } else {
+                    packet.writes.push(send()?);
+                }
             }
             update
                 .journal

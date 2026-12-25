@@ -3392,7 +3392,13 @@ async fn bg_contract_prompt_surface_results() {
             result.contains(&format!("auto_wake: {auto_wake}\ndetached: {detach}")),
             "{result}"
         );
-        assert!(result.contains("300000") && result.contains("timeout") && result.contains("exit"));
+        assert!(result.contains("exit"));
+        if detach {
+            assert!(result.contains(r#""timeout":0"#) && result.contains("snapshot"));
+            assert!(!result.contains("300000"));
+        } else {
+            assert!(result.contains(r#""timeout":300000"#));
+        }
         s.handle.shutdown().await.unwrap();
     }
 }

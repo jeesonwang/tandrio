@@ -184,7 +184,7 @@ pub async fn run_headless_with_event_observer_exit(
     let receipt_error = match report {
         Ok(report) => {
             if let Some(report) = report {
-                for line in background_report_lines(&report, true) {
+                for line in report.display_lines(true) {
                     let _ = writeln!(stderr, "{line}");
                 }
             }
@@ -299,58 +299,6 @@ pub async fn run_headless_with_event_observer_exit(
         }
     }
     exit
-}
-
-pub(crate) fn background_report_lines(
-    report: &protocol::BackgroundTaskReport,
-    closing: bool,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(reason) = report.reason {
-        lines.push(format!(
-            "Background verification: {}",
-            serde_json::json!(reason).as_str().unwrap_or("unknown")
-        ));
-    }
-    for (label, tasks) in [
-        ("Unresolved", &report.unresolved),
-        (
-            if closing {
-                "Detached, will stop when this session closes"
-            } else {
-                "Detached, still running"
-            },
-            &report.detached_running,
-        ),
-        (
-            "Detached, finished but not yet observed",
-            &report.detached_finished,
-        ),
-    ] {
-        for task in tasks {
-            let mut line = format!("{label} · {} · {:?}", task.task_id, task.status);
-            if let Some(reason) = task.termination_reason {
-                line.push_str(&format!(" ({reason:?})"));
-            }
-            if let Some(code) = task.exit_code {
-                line.push_str(&format!(" exit {code}"));
-            }
-            if let Some(signal) = task.signal {
-                line.push_str(&format!(" signal {signal}"));
-            }
-            if task.cleanup_unconfirmed {
-                line.push_str(" · cleanup unconfirmed");
-            }
-            if task.output_drain_incomplete {
-                line.push_str(" · output drain incomplete");
-            }
-            if let Some(summary) = &task.command_summary {
-                line.push_str(&format!(" · {summary}"));
-            }
-            lines.push(line);
-        }
-    }
-    lines
 }
 
 fn write_headless_stdout(

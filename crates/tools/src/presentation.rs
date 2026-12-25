@@ -21,16 +21,31 @@ pub(crate) fn append_terminal_line(
 ) {
     use crate::TerminationReason::*;
     let unconfirmed = observation.reason == crate::WaitReason::Unconfirmed;
-    if !unconfirmed && observation.terminal.is_none() {
-        return;
-    }
-    // Cleanup may be uncertain despite a known shell exit. Disclose both
-    // facts but never issue a proof for an unconfirmed result.
+    // A delayed poll can see an exit published after the wait deadline.
+    // Show the snapshot without retroactively satisfying the wait or
+    // issuing a delivery proof for a timed-out/cancelled observation.
+    let interrupted = match observation.reason {
+        crate::WaitReason::Deadline => Some("deadline"),
+        crate::WaitReason::Cancelled => Some("cancelled"),
+        _ => None,
+    };
     let reason = observation.terminal.as_ref().or_else(|| {
         record
-            .filter(|r| r.cleanup_unconfirmed && r.phase == crate::TaskPhase::Terminal)
+            .filter(|r| {
+                (r.cleanup_unconfirmed || interrupted.is_some())
+                    && r.phase == crate::TaskPhase::Terminal
+            })
             .and_then(|r| r.termination.as_ref())
     });
+    if !unconfirmed && reason.is_none() {
+        if let Some(wait) = interrupted {
+            text.push_str(&clamp_display_text(
+                &format!("wait_reason: {wait}\n"),
+                budget,
+            ));
+        }
+        return;
+    }
     let (label, status) = match reason.unwrap_or(&Unknown) {
         Exited(c) => (
             format!("exited ({c}) exit_code: {c}"),
@@ -50,6 +65,11 @@ pub(crate) fn append_terminal_line(
         "{} termination_reason: {label} status: {status}",
         observation.task_id
     );
+    if let Some(wait) = interrupted {
+        line = format!(
+            "wait_reason: {wait} (snapshot only; poll again with timeout:0 to confirm)\n{line}"
+        );
+    }
     if observation.cleanup_unconfirmed {
         line.push_str(" cleanup_unconfirmed: true");
     }
@@ -66,7 +86,7 @@ pub(crate) fn append_terminal_line(
     let offset = text.len();
     text.push_str(&line);
     text.push('\n');
-    if !unconfirmed {
+    if observation.terminal.is_some() && interrupted.is_none() && !unconfirmed {
         observation.visible_proof = Some(crate::TaskVisibleProof { offset, line });
     }
 }

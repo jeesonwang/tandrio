@@ -241,20 +241,27 @@ impl ToolSnapshot {
     /// Caller has checked declaration provenance and the saved execution ceiling.
     pub fn migrate_verified_bash(&self, spec: &mut ToolSpec) {
         let props = &spec.parameters["properties"];
-        if spec.name != "bash"
-            || props.get("block_until_ms").is_none()
-            || props.get("detach").is_some()
-        {
+        if spec.name != "bash" || props.get("block_until_ms").is_none() {
             return;
         }
         let Some(entry) = self.get("bash").filter(|e| e.origin == ToolOrigin::Builtin) else {
             return;
         };
         let current = entry.tool.definition();
-        if let Some(detach) = current.parameters["properties"].get("detach") {
+        let Some(detach) = current.parameters["properties"].get("detach") else {
+            return;
+        };
+        if props.get("detach").is_none() {
             spec.parameters["properties"]["detach"] = detach.clone();
-            for key in ["if", "then"] {
-                spec.parameters[key] = current.parameters[key].clone();
+        } else if props.get("detach") == Some(detach)
+            && spec.parameters["if"]
+                == serde_json::json!({"required":["detach"],"properties":{"detach":{"const":true}}})
+            && spec.parameters["then"] == serde_json::json!({"required":["block_until_ms"]})
+        {
+            // The previous host expressed the preflight rule in the provider schema.
+            if let Some(schema) = spec.parameters.as_object_mut() {
+                schema.remove("if");
+                schema.remove("then");
             }
         }
     }

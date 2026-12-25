@@ -167,6 +167,15 @@ fn inbox_probe(ctx: &TurnCtx, key: &TurnKey) -> Option<InboxProbe> {
     probe
 }
 
+pub(super) fn notify_quarantined_tasks(ctx: &TurnCtx) {
+    let count = ctx.tasks_coordinator.lock().unwrap().quarantined_count();
+    if count > 0 {
+        let _ = ctx.events.send(SessionEvent::Notice {
+            text: format!("无法核实 {count} 项后台任务的来源，已隔离。这些任务可能仍在运行，未计入本轮验证。请在 /tasks 中核查。"),
+        });
+    }
+}
+
 fn task_cut(ctx: &TurnCtx) -> (u64, TaskCheckSnapshot, super::tasks::CheckVersion) {
     let c = ctx
         .tasks_coordinator
@@ -4973,8 +4982,8 @@ impl SessionActor {
             .unwrap_or(CommitAnswer::Retry)
     }
 
-    /// An exiting worker cannot consume input. Rebuild only the host snapshot
-    /// on conflict. Even an interrupted turn must serialize with its own inbox.
+    /// An exiting worker cannot consume input. Try an optimistic snapshot
+    /// once, then serialize a single cut with admission on conflict.
     fn freeze_worker_exit(
         ctx: &TurnCtx,
         run: &mut RunningTurn,
@@ -4994,56 +5003,71 @@ impl SessionActor {
                 });
             }
         };
-        loop {
-            let mut probe = None;
-            visit(&mut |p| probe = Some(p));
-            // A retired generation has no inbox left to arbitrate. Seal only
-            // local input in that case, never consult a successor's task list.
-            let Some(expected) = probe.filter(|p| p.generation == run.runtime_generation) else {
-                let frozen = Arc::new(FrozenTurn {
-                    key,
-                    candidate,
-                    report: None,
-                    vetoed_through: run.vetoed_through,
-                    original_stop: None,
-                });
-                run.admission_open = false;
-                run.injection_closed = true;
-                run.frozen = Some(frozen.clone());
-                return frozen;
-            };
-            let (revision, cut, observation) = task_cut(ctx);
+        let vetoed_through = run.vetoed_through;
+        let freeze = |owner: Option<&str>, cut: TaskCheckSnapshot| {
             let mut candidate = candidate.clone();
-            let report = if ctx.background_task_auto_wake {
-                None
-            } else {
-                let mut report = cut.report;
-                if ctx.events.budget_failed() && !report.unresolved.is_empty() {
-                    if let TurnOutcome::Error { message } = &mut candidate {
-                        message.push_str("\n后台任务验证未完成，上下文空间不足。");
-                        report.reason = Some(protocol::BackgroundReportReason::ContextLimit);
+            let report = owner
+                .filter(|_| !ctx.background_task_auto_wake)
+                .and_then(|owner| {
+                    let mut report = cut.report;
+                    if ctx.events.budget_failed() && !report.unresolved.is_empty() {
+                        if let TurnOutcome::Error { message } = &mut candidate {
+                            message.push_str("\n后台任务验证未完成，上下文空间不足。");
+                            report.reason = Some(protocol::BackgroundReportReason::ContextLimit);
+                        }
                     }
-                }
-                report.for_owner(&expected.owner).map(Arc::new)
-            };
-            let frozen = Arc::new(FrozenTurn {
+                    report.for_owner(owner).map(Arc::new)
+                });
+            Arc::new(FrozenTurn {
                 key: key.clone(),
                 candidate,
                 report,
-                vetoed_through: run.vetoed_through,
+                vetoed_through,
                 original_stop: None,
-            });
-            let mut result = CommitAnswer::Retry;
+            })
+        };
+        let mut probe = None;
+        visit(&mut |p| probe = Some(p));
+        if let Some(expected) = probe.filter(|p| p.generation == run.runtime_generation) {
+            let (revision, cut, observation) = task_cut(ctx);
+            let frozen = freeze(Some(&expected.owner), cut);
             visit(&mut |current| {
                 if current == expected {
-                    result =
+                    let _ =
                         Self::freeze_at_revision(ctx, run, revision, &observation, &frozen, true);
                 }
             });
-            if let CommitAnswer::Committed(frozen) = result {
-                return frozen;
+            if let Some(frozen) = &run.frozen {
+                return frozen.clone();
             }
+
+            // Exit cannot be vetoed. The registry read is the linearization
+            // point while the actor owns local input and the inbox is locked.
+            // Lock order: tree -> coordinator -> registry. No I/O or callbacks
+            // into the tree; later task transitions belong to the next turn.
+            visit(&mut |current| {
+                if current.generation == run.runtime_generation {
+                    let cut = {
+                        let coordinator = ctx
+                            .tasks_coordinator
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let (_, owner, records) = ctx.bridge.tasks.versioned_records();
+                        coordinator.check_snapshot(owner.as_deref(), &records)
+                    };
+                    run.injection_closed = true;
+                    run.admission_open = false;
+                    run.frozen = Some(freeze(Some(&current.owner), cut));
+                }
+            });
         }
+        // A retired generation has no inbox to arbitrate. Never consult the
+        // successor's task list or reuse its owner path.
+        run.injection_closed = true;
+        run.admission_open = false;
+        run.frozen
+            .get_or_insert_with(|| freeze(None, TaskCheckSnapshot::default()))
+            .clone()
     }
 
     fn finalize_turn(&self, frozen: Arc<FrozenTurn>, outcome: TurnOutcome) -> Arc<FinalizedTurn> {
@@ -10698,6 +10722,7 @@ impl SessionActor {
                     .lock()
                     .unwrap()
                     .restore_with_view(&snapshots, &items, registry, &view);
+                notify_quarantined_tasks(&self.turn_ctx);
                 if !snapshots.is_empty() {
                     if let Some(store) = registry.log_store() {
                         if let Err(error) = store.sync_meta().await {
@@ -12408,6 +12433,7 @@ mod tests {
     struct RaceInbox {
         probe: Mutex<InboxProbe>,
         visits: std::sync::atomic::AtomicUsize,
+        change_every_visit: bool,
         before_recheck: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
     #[async_trait::async_trait]
@@ -12421,7 +12447,14 @@ mod tests {
                     hook();
                 }
             }
-            let probe = self.probe.lock().unwrap();
+            let mut probe = self.probe.lock().unwrap();
+            if self.change_every_visit {
+                assert!(
+                    self.visits.load(Ordering::SeqCst) <= 3,
+                    "unbounded exit retries"
+                );
+                probe.version += 1;
+            }
             visit(probe.clone());
             true
         }
@@ -12439,6 +12472,76 @@ mod tests {
             None
         }
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_contract_quarantine_warns_without_exposing_unverified_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, _, _rx, mut events) = bg_actor(&dir).await;
+        let record = super::super::tasks::tests::dummy_snapshot(
+            "unverified-secret",
+            tools::TerminationReason::Unknown,
+        );
+        let registry = tools::TaskRegistry::new();
+        registry.set_owner_session_id("test");
+        actor
+            .turn_ctx
+            .tasks_coordinator
+            .lock()
+            .unwrap()
+            .restore_from_history(&[record], &[], &registry);
+        notify_quarantined_tasks(&actor.turn_ctx);
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(event) = events.recv().await {
+                if let SessionEvent::Notice { text } = event {
+                    if text.contains("已隔离") {
+                        return text;
+                    }
+                }
+            }
+            panic!("missing quarantine diagnostic")
+        })
+        .await
+        .unwrap();
+        assert!(notice.contains("1 项") && notice.contains("/tasks"));
+        assert!(!notice.contains("unverified-secret"));
+        assert_eq!(registry.undelivered_count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bg_contract_exit_bounds_continuous_inbox_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut actor, _, _rx, _events) = bg_actor(&dir).await;
+        let inbox = Arc::new(RaceInbox {
+            change_every_visit: true,
+            ..Default::default()
+        });
+        inbox.probe.lock().unwrap().owner = "/root/worker".into();
+        actor.turn_ctx.inbox_drainer = Some(inbox.clone());
+        let tasks = &actor.turn_ctx.bridge.tasks;
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            0,
+            Default::default(),
+            None,
+        );
+        let run = actor.running.as_mut().unwrap();
+        run.turn_cancel.cancel();
+        let frozen = SessionActor::freeze_worker_exit(&actor.turn_ctx, run, TurnOutcome::Cancelled);
+        assert_eq!(frozen.candidate, TurnOutcome::Cancelled);
+        assert!(run.injection_closed && !run.admission_open);
+        let report = frozen.report.as_ref().unwrap();
+        assert_eq!(report.owner_agent_path, "/root/worker");
+        assert_eq!(report.unresolved[0].task_id, id);
+        tasks
+            .commit_terminal(&id, tools::TerminationReason::Exited(1), false, false, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &frozen,
+            &SessionActor::freeze_worker_exit(&actor.turn_ctx, run, TurnOutcome::Empty)
+        ));
+        assert_eq!(inbox.visits.load(Ordering::SeqCst), 3);
+    }
+
     // Stop immediately before acquiring the inbox lock for the second time.
     // The competing thread can commit an exit even with task events stalled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

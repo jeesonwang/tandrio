@@ -51,7 +51,7 @@ A history fork may show earlier task reports. The original session keeps respons
 
 A child can start a long-lived service with `block_until_ms` and `detach: true`. The direct parent receives a host-generated `background_tasks` report when applicable, even if the child omits the service from its reply. Check `owner_agent_path` and the task IDs. At turn end, `detached_running` lists live services, `detached_finished` lists services with unread final results and `unresolved` lists outstanding verification work. A later service exit does not trigger another child completion for `wait_agent`.
 
-The parent cannot read or stop a child's task directly. To stop a detached server, pass the reported owner and ID to `send_agent_message` as in this example.
+The parent model cannot use its own tools to read or stop a child's task. As a user, you can inspect and stop a child’s task directly in the TUI with `/tasks`. To stop a detached server, pass the reported owner and ID to `send_agent_message` as in this example.
 
 ```json
 {"target":"/root/worker","mode":"steer","message":"Stop b-42 with kill_task and report its final status."}

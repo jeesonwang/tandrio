@@ -791,10 +791,19 @@ fn background_prompt(
     } else {
         "Before reporting in this turn, wait with get_task_output and check terminal status and exit code."
     };
+    let example = if detached {
+        format!(
+            r#"get_task_output({{"task_ids":["{id}"],"timeout":0}}) checks a snapshot without waiting."#
+        )
+    } else {
+        format!(
+            "get_task_output({{\"task_ids\":[\"{id}\"],\"timeout\":300000}}) waits up to 300 seconds. \
+             Omit timeout or use timeout:0 for a snapshot."
+        )
+    };
     let suffix = format!(
         "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n{} {guidance}\n\
-         get_task_output({{\"task_ids\":[\"{id}\"],\"timeout\":300000}}) waits up to 300 seconds. \
-         Omit timeout or use timeout:0 for a snapshot. Tool success does not imply a successful command exit.\n",
+         {example} Tool success does not imply a successful command exit.\n",
         policy.auto_wake,
         policy.wake_guidance()
     );
@@ -2382,11 +2391,6 @@ impl Tool for BashTool {
             {
                 required.retain(|item| !matches!(item.as_str(), Some("block_until_ms" | "detach")));
             }
-        }
-        if self.can_background_bash {
-            schema["if"] =
-                serde_json::json!({"required":["detach"],"properties":{"detach":{"const":true}}});
-            schema["then"] = serde_json::json!({"required":["block_until_ms"]});
         }
         schema
     }

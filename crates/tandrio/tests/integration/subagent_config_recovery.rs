@@ -2818,12 +2818,7 @@ fork_turns = "all"
                     .unwrap()
                     .remove("detach");
                 for key in ["if", "then"] {
-                    assert!(bash
-                        .parameters
-                        .as_object_mut()
-                        .unwrap()
-                        .remove(key)
-                        .is_some());
+                    assert!(bash.parameters.get(key).is_none(), "{key}");
                 }
                 assert_eq!(
                     serde_json::to_value(bash).unwrap(),

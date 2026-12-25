@@ -4830,6 +4830,20 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
             })
             .unwrap();
         sender
+            .send(SessionEvent::AgentMessageReceived {
+                message_id: "child-result".into(),
+                sender_path: "/root/build".into(),
+                body: String::new(),
+                truncated: false,
+                is_result: true,
+                background_tasks: Some(protocol::BackgroundTaskReport {
+                    owner_agent_path: "/root/build".into(),
+                    reason: Some(protocol::BackgroundReportReason::MissingReport),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        sender
             .send(SessionEvent::TextDelta {
                 text: "ILLEGAL_CLOSED_BODY".into(),
             })
@@ -4868,6 +4882,8 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
         let text = serde_json::to_string(&updates).unwrap();
         assert!(text.contains("IDLE_ROUTE_NOTICE"), "{text}");
         assert!(text.contains("IDLE_ROUTE_ERROR"), "{text}");
+        assert_eq!(text.matches("missing_report").count(), 1, "{text}");
+        assert!(text.contains("/root/build"), "{text}");
         assert!(
             !text.contains("ILLEGAL_CLOSED_BODY"),
             "an old foreground body remains rejected: {text}"
@@ -4900,8 +4916,11 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
                 .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
                 .map(|update| update["messageId"].clone())
                 .collect();
-            assert_eq!(ids.len(), 2);
+            assert_eq!(ids.len(), 3);
             assert_ne!(ids[0], ids[1]);
+            assert_ne!(ids[2], ids[0]);
+            assert_ne!(ids[2], ids[1]);
+            assert!(!native.contains("missing_report"), "{native}");
         }
         drop(sender);
         gateway.lifecycle().close(&cell.native_id()).await.unwrap();

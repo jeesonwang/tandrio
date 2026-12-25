@@ -475,6 +475,61 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn bg_contract_late_exit_shows_snapshot_without_wait_proof() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        for (cancel, exit, wait) in [(false, 0, "deadline"), (true, 7, "cancelled")] {
+            let tasks = Arc::new(TaskRegistry::new());
+            let id = tasks.register_reserved(
+                tasks.reserve_capacity().unwrap(),
+                "test".into(),
+                0,
+                Default::default(),
+                None,
+            );
+            let tool = TaskOutputTool {
+                tasks: tasks.clone(),
+            };
+            let context = ctx();
+            let args = |ms| TaskOutputArgs {
+                task_ids: vec![id.clone()],
+                timeout: Some(ms),
+            };
+            let mut query = std::pin::pin!(tool.run(&context, args(10)));
+            assert!(query
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            tokio::time::advance(std::time::Duration::from_millis(11)).await;
+            if cancel {
+                context.cancel.cancel();
+            }
+            tasks
+                .commit_terminal(
+                    &id,
+                    crate::TerminationReason::Exited(exit),
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+            let result = query.await;
+            let obs = &result.task_observations[0];
+            assert!(result.prompt_text.contains(&format!("wait_reason: {wait}")));
+            assert!(result
+                .prompt_text
+                .contains(&format!("termination_reason: exited ({exit})")));
+            assert!(result.prompt_text.contains("timeout:0"));
+            assert!(obs.terminal.is_none() && obs.visible_proof.is_none());
+            assert_eq!(obs.wait_timed_out, !cancel);
+            let poll = tool.run(&ctx(), args(0)).await;
+            assert_eq!(poll.task_observations[0].exit_code, Some(exit));
+            assert!(poll.task_observations[0].visible_proof.is_some());
+        }
+    }
+
     #[tokio::test]
     async fn empty_task_ids_is_error() {
         let tool = TaskOutputTool {

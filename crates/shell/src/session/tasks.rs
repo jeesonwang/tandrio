@@ -46,7 +46,7 @@ pub struct SessionTaskCoordinator {
     // A verified, log-only failure can be acknowledged as unverified. It
     // never becomes a confirmed termination or a successful tool result.
     recovered_failures: std::collections::HashSet<String>,
-    waiter_registry: Option<TaskRegistry>,
+    history_registry: Option<TaskRegistry>,
     settled: tokio::sync::watch::Sender<()>,
     tasks: HashMap<String, SessionTaskRecord>,
     task_order: Vec<String>,
@@ -230,7 +230,7 @@ impl SessionTaskCoordinator {
             deferred: None,
             quarantined: Default::default(),
             recovered_failures: Default::default(),
-            waiter_registry: None,
+            history_registry: None,
             settled: tokio::sync::watch::channel(()).0,
             tasks: HashMap::new(),
             task_order: Vec::new(),
@@ -239,7 +239,6 @@ impl SessionTaskCoordinator {
         }
     }
 
-    // Keep rewind proofs for the same bounded history as the log store.
     // A tool result can precede its completion event; keep that binding
     // until the event arrives so it cannot trigger a duplicate notice.
     fn prune_history(&mut self) {
@@ -252,13 +251,6 @@ impl SessionTaskCoordinator {
             .iter()
             .filter_map(|id| {
                 let record = &self.tasks[id];
-                if self
-                    .waiter_registry
-                    .as_ref()
-                    .is_some_and(|r| r.has_active_waiters(id))
-                {
-                    return None;
-                }
                 let completion = record.completion.as_ref()?;
                 (!self.quarantined.contains(id)
                     && (record.observed.is_some()
@@ -266,8 +258,18 @@ impl SessionTaskCoordinator {
                 .then_some((completion.snapshot.finished_at_ms, id))
             })
             .collect();
-        settled.sort_by_key(|(finished, _)| *finished);
         let excess = settled.len().saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        // The log prunes by finish time, memory by completion sequence, and
+        // waiters can pin either. Keep validated proofs for their entire union.
+        // Only history absent from both stores can be trimmed to the limit.
+        if let Some(registry) = &self.history_registry {
+            let retained: std::collections::HashSet<_> = registry.known_ids().into_iter().collect();
+            settled.retain(|(_, id)| !retained.contains(*id));
+        }
+        settled.sort_by_key(|(finished, _)| *finished);
         for (_, id) in settled.into_iter().take(excess) {
             self.tasks.remove(id);
             self.recovered_failures.remove(id);
@@ -294,7 +296,7 @@ impl SessionTaskCoordinator {
         view: &chat::usage::ObservationBook,
     ) {
         self.branch = view.branch_id;
-        self.waiter_registry = Some(registry.clone());
+        self.history_registry = Some(registry.clone());
         self.owner_session_id = registry.owner_session_id();
         let records: HashMap<_, _> = snapshots.iter().map(|s| (s.id.as_str(), s)).collect();
         let mut launches = std::collections::HashSet::new();
@@ -1166,6 +1168,10 @@ impl SessionTaskCoordinator {
         self.tasks.get(task_id)
     }
 
+    pub(super) fn quarantined_count(&self) -> usize {
+        self.quarantined.len()
+    }
+
     pub fn pending_count(&self) -> usize {
         self.tasks
             .values()
@@ -1459,6 +1465,146 @@ pub fn completion_to_notice_entry(
 pub(super) mod tests {
     use super::*;
     use tools::{TaskPhase, TaskRecordSnapshot, TaskRegistry};
+
+    #[test]
+    fn quarantined_count_does_not_change_finish_snapshot() {
+        let registry = TaskRegistry::new();
+        registry.set_owner_session_id("s");
+        let mut c = SessionTaskCoordinator::new();
+        let mut known = dummy_snapshot("known", TerminationReason::Exited(0));
+        known.owner_session_id = Some("s".into());
+        c.on_task_completed(TaskCompleteEvent {
+            id: known.id.clone(),
+            snapshot: known.clone(),
+        });
+        let before = c.check_snapshot(Some("s"), std::slice::from_ref(&known));
+        assert_eq!(before.actions.len(), 1);
+        assert_eq!(c.quarantined_count(), 0);
+
+        // Same owner, but no launch in the restored history for either task.
+        let mut records = vec![known];
+        for id in ["unknown-a", "unknown-b"] {
+            let mut snap = dummy_snapshot(id, TerminationReason::Exited(7));
+            snap.owner_session_id = Some("s".into());
+            records.push(snap);
+        }
+        c.restore_from_history(&records, &[], &registry);
+        assert_eq!(c.quarantined_count(), 2);
+        assert_eq!(c.check_snapshot(Some("s"), &records), before);
+    }
+
+    #[test]
+    fn bg_contract_observed_history_survives_divergent_retention_until_rewind() {
+        use crate::session::background_finish::{
+            evaluate, BackgroundTurnState, CheckCause, CheckDecision, TurnLimits,
+            MAX_BACKGROUND_TASK_REMINDERS_PER_TURN,
+        };
+
+        let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(Default::default()));
+        let registry = TaskRegistry::new().with_log_store(store.clone());
+        registry.set_owner_session_id("s");
+        let mut c = SessionTaskCoordinator::new();
+        let log_limit = tools::task_logs::MAX_DELIVERED_HISTORY;
+        let bound = log_limit + registry.completed_limit();
+        let mut ids = Vec::new();
+        for i in 0..=bound {
+            let id = registry.register_reserved(
+                registry.reserve_capacity().unwrap(),
+                "exit 7".into(),
+                0,
+                Default::default(),
+                None,
+            );
+            let mut snapshot = registry
+                .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            // Reverse wall-clock order without changing the registry's completion sequence.
+            snapshot.finished_at_ms = Some((bound - i) as u64);
+            store.mark_terminal_with_snapshot(&id, snapshot.clone());
+            c.on_task_completed(TaskCompleteEvent {
+                id: id.clone(),
+                snapshot,
+            });
+            c.tasks.get_mut(&id).unwrap().started_turn_prompt_index = Some(1);
+            let seq = i as u64 + 1;
+            let (draft, batch_ids) = c.reserve_next_batch(1, DEFAULT_MAX_NOTICE_BYTES).unwrap();
+            c.commit_batch_delivered(&batch_ids, &draft.delivery_id, seq, Some(2), &registry);
+            let proofs = c
+                .prepare_task_evidence(&registry)
+                .into_iter()
+                .map(|e| e.proof)
+                .collect();
+            let batch = c
+                .begin_observation("s", "turn", &format!("r-{seq}"), proofs)
+                .unwrap();
+            let mut ack = batch.anchor.clone();
+            ack.submit_seq = seq;
+            assert_eq!(c.settle_observation(&batch, ack, &registry), batch_ids);
+            ids.push(id);
+        }
+
+        // The first group is log-only, the last group memory-only, and one
+        // task has expired from both stores and must lose its proof.
+        assert!(registry.is_log_only(&ids[0]));
+        assert!(store.record_snapshot(&ids[bound]).is_none());
+        // A repeated completion for the memory-only tail must not queue a new notice.
+        c.on_task_completed(TaskCompleteEvent {
+            id: ids[bound].clone(),
+            snapshot: registry.record_snapshot(&ids[bound]).unwrap(),
+        });
+        assert!(c.reserve_next_batch(1, DEFAULT_MAX_NOTICE_BYTES).is_none());
+        assert!(registry.record_snapshot(&ids[log_limit]).is_none());
+        assert!(c.get_task(&ids[log_limit]).is_none());
+        assert_eq!(c.tasks.len(), bound);
+        assert_eq!(c.task_order.len(), bound);
+        let (_, owner, records) = registry.versioned_records();
+        assert_eq!(records.len(), bound);
+        let cut = c.check_snapshot(owner.as_deref(), &records);
+        assert_eq!(cut.observed.len(), bound);
+        assert!(cut.report.unresolved.is_empty());
+        assert!(cut.actions.is_empty());
+        assert!(c.prepare_task_evidence(&registry).is_empty());
+
+        // A sidecar alone still cannot authorize finishing. Exhaust the
+        // reminder budget on that cut, then submit the validated one.
+        let log = store.record_snapshot(&ids[0]).unwrap();
+        assert!(log.observed.is_some());
+        let unverified = SessionTaskCoordinator::new().check_snapshot(Some("s"), &[log]);
+        let mut turn = BackgroundTurnState::new(crate::session::TurnKey {
+            prompt_id: "prompt".into(),
+            generation: 1,
+        });
+        let limits = TurnLimits::default();
+        let finish = |sample| CheckCause::Finish {
+            sample,
+            final_text: Some("Tasks failed"),
+        };
+        let max = u64::from(MAX_BACKGROUND_TASK_REMINDERS_PER_TURN);
+        for sample in 1..=max {
+            let CheckDecision::Remind(r) = evaluate(&turn, &unverified, &finish(sample), &limits)
+            else {
+                panic!("unverified log should require a reminder");
+            };
+            assert!(turn.reserve(&r.id));
+            turn.submitted(sample, Some(&r.id), &unverified);
+        }
+        turn.submitted(max + 1, None, &cut);
+        assert_eq!(
+            evaluate(&turn, &cut, &finish(max + 1), &limits),
+            CheckDecision::Allow
+        );
+
+        c.on_rewind_committed(
+            2,
+            &[protocol::ConversationItem::indexed_user("one", 1)],
+            &registry,
+        );
+        assert_eq!(registry.undelivered_count(), bound);
+        assert_eq!(c.pending_count(), bound);
+        let rewound = c.check_snapshot(owner.as_deref(), &registry.record_snapshots());
+        assert!(rewound.observed.is_empty());
+        assert_eq!(rewound.actions.len(), bound);
+    }
 
     #[test]
     fn delivered_history_is_bounded_without_dropping_pending_tasks() {
@@ -3206,7 +3352,7 @@ impl SessionTaskCoordinator {
             return vec![];
         }
         self.pending_observation = None;
-        self.waiter_registry = Some(registry.clone());
+        self.history_registry = Some(registry.clone());
         let mut ids = vec![];
         for proof in &batch.deliveries {
             let Some(record) = self.tasks.get_mut(&proof.task_id) else {
