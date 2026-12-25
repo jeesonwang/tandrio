@@ -307,7 +307,7 @@ By default, a completed background command can wake an idle interactive root ses
 
 If Tandrio restarts and can no longer manage a command, the next request can receive an interruption warning. The original process may still be running. Check its effects before retrying. Once the model receives the warning, the task no longer blocks later turns. Its result remains unverified.
 
-Headless `-p` runs one turn. If the prompt is rejected before sampling starts, Tandrio reports the error on `stderr` and exits with code 1. A normal answer goes to `stdout`. A verification error leaves the proposed answer off `stdout`, prints the reason and task list to `stderr` and exits with code 1. Detached services appear on `stderr` when still running or finished with an unread result. On exit Tandrio attempts to stop tasks across the entire agent tree, including detached services. Unconfirmed cleanup also changes a successful exit to code 1.
+Headless `-p` runs one turn. If the prompt is rejected before sampling starts, Tandrio reports the error on `stderr` and exits with code 1. A normal answer goes to `stdout`. Slow progress output on `stderr` preserves an already queued completion for the same prompt. A verification error leaves the proposed answer off `stdout`, prints the reason and task list to `stderr` and exits with code 1. Detached services appear on `stderr` when still running or finished with an unread result. On exit Tandrio attempts to stop tasks across the entire agent tree, including detached services. Unconfirmed cleanup also changes a successful exit to code 1.
 
 ## Subagent transcript view
 

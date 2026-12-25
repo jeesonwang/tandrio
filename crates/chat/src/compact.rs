@@ -51,6 +51,10 @@ pub(crate) struct ForkBoundary {
 }
 
 impl ForkBoundary {
+    pub(crate) fn session_id(&self) -> Option<String> {
+        extract_fork_context_attr(&self.original, "session_id")
+    }
+
     pub fn locate(&self, items: &[ConversationItem]) -> Option<usize> {
         let mut matches = items
             .iter()

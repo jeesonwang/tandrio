@@ -715,7 +715,7 @@ impl ChatStateHandle {
         ledger: TokenLedger,
         next_prompt_index: u64,
         history_epoch: u64,
-        notices: NoticeBook,
+        mut notices: NoticeBook,
         cache_lineage: CacheLineage,
         lease: Option<SessionWriteLease>,
         budget: Option<Arc<protocol::ContentBudget>>,
@@ -761,6 +761,24 @@ impl ChatStateHandle {
             )?,
             None => crate::history_items::HistoryItems::adopt(Vec::new(), budget.as_ref())?,
         };
+        if let Some(session) = persistent_path.as_deref() {
+            let mut changed = crate::session_transactions::migrate_fork_notices(
+                session,
+                &items,
+                &rewind_history,
+                &mut notices,
+                budget.clone(),
+            )?;
+            changed |= notices.drop_inherited_claims();
+            if changed {
+                // Publish under the writer lease before exposing the mailbox.
+                let meta =
+                    usage::SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone())
+                        .with_book(history_epoch, &notices)
+                        .with_cache_lineage(cache_lineage.clone());
+                usage::write_meta_atomic(&usage::meta_path_for(session), &meta)?;
+            }
+        }
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let state = actor::WriterInitialState {
             archive_failed,

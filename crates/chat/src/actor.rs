@@ -1218,12 +1218,56 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
             ChatCommand::BindForkBoundary { boundary, reply } => {
-                let result = if fork_boundary.is_some() || boundary.locate(&items).is_none() {
-                    Err(ChatError::PreconditionRejected)
-                } else {
+                let result = (|| {
+                    if fork_boundary.is_some() || boundary.locate(&items).is_none() {
+                        return Err(ChatError::PreconditionRejected);
+                    }
+                    // The host has verified this child's boundary. Compaction
+                    // can move it, so classify the original prefix only.
+                    if let Some(id) = boundary.session_id().filter(|id| {
+                        persistence
+                            .session_path()
+                            .and_then(|p| p.file_stem())
+                            .and_then(|s| s.to_str())
+                            == Some(id.as_str())
+                    }) {
+                        let original = if rewind_history.is_empty() {
+                            &items
+                        } else {
+                            &rewind_history
+                        };
+                        let end = boundary
+                            .locate(original)
+                            .ok_or(ChatError::PreconditionRejected)?;
+                        let mut next = None;
+                        for item in &original[..end] {
+                            if let ConversationItem::AgentMessage(row) = item {
+                                if row.background_tasks.is_some()
+                                    && row.recipient_session_id != id
+                                    && !notices.is_inherited_result(row)
+                                {
+                                    next.get_or_insert_with(|| notices.clone())
+                                        .mark_inherited_result(row);
+                                }
+                            }
+                        }
+                        if let Some(mut migrated) = next {
+                            migrated.drop_inherited_claims();
+                            persist_meta(
+                                &persistence,
+                                &items,
+                                &ledger,
+                                next_prompt_index,
+                                &mut meta_state,
+                                history_epoch,
+                                &migrated,
+                            )?;
+                            notices = migrated;
+                        }
+                    }
                     fork_boundary = Some(boundary);
                     Ok(())
-                };
+                })();
                 let _ = reply.send(result);
             }
             ChatCommand::BuildRequest {
@@ -1890,6 +1934,7 @@ pub(crate) async fn run(
                         draft.turn_id.as_deref(),
                     );
                     let seq = notices.receipts.get(&key);
+                    let inherited = notices.inherited_seq(&draft.message_id).is_some();
                     let saved = notices.result_receipts.get(&draft.message_id);
                     if let Some(receipt) = saved {
                         if seq != Some(&receipt.notice_seq)
@@ -1903,8 +1948,9 @@ pub(crate) async fn run(
                         }
                     }
                     Ok(crate::usage::ResultInspection {
-                        has_key: seq.is_some(),
-                        confirmed: saved.is_some(),
+                        inherited,
+                        has_key: inherited || seq.is_some(),
+                        confirmed: !inherited && saved.is_some(),
                         budget: items.budget().cloned(),
                     })
                 })());
@@ -4627,6 +4673,9 @@ async fn append_agent_message(
         &draft.sender_session_id,
         draft.turn_id.as_deref(),
     );
+    if notices.inherited_seq(&draft.message_id).is_some() {
+        return Err(ChatError::PreconditionRejected);
+    }
     let prior = notices.receipts.get(&key).copied();
     let notice_seq = prior.unwrap_or_else(|| notices.high_water.saturating_add(1));
     let row = draft.into_item(notice_seq);

@@ -484,13 +484,18 @@ impl SessionMeta {
         self.observations = None;
         self.notice_receipts.clear();
         for item in items {
-            if let ConversationItem::AgentMessage(row) = item {
-                self.notice_seq_high_water = self.notice_seq_high_water.max(row.notice_seq);
-                if row.background_tasks.is_some() {
-                    self.notice_receipts
-                        .insert(inherited_result_key(&row.message_id), row.notice_seq);
+            let seq = match item {
+                ConversationItem::AgentMessage(row) => {
+                    if row.background_tasks.is_some() {
+                        self.notice_receipts
+                            .insert(inherited_result_key(&row.message_id), row.notice_seq);
+                    }
+                    row.notice_seq
                 }
-            }
+                ConversationItem::BackgroundTaskNotice(row) => row.notice_seq,
+                _ => continue,
+            };
+            self.notice_seq_high_water = self.notice_seq_high_water.max(seq);
         }
     }
 
@@ -600,8 +605,41 @@ fn inherited_result_key(message_id: &str) -> String {
 }
 
 impl NoticeBook {
+    // Keep the id reserved even after the inherited row leaves the live tail.
+    pub(crate) fn inherited_seq(&self, message_id: &str) -> Option<u64> {
+        self.receipts
+            .get(&inherited_result_key(message_id))
+            .copied()
+    }
+
+    pub(crate) fn mark_inherited_result(&mut self, row: &protocol::AgentMessageItem) -> bool {
+        if row.background_tasks.is_none()
+            || row.kind != AgentMessageKind::TurnResult
+            || self.inherited_seq(&row.message_id).is_some()
+        {
+            return false;
+        }
+        self.high_water = self.high_water.max(row.notice_seq);
+        self.receipts
+            .insert(inherited_result_key(&row.message_id), row.notice_seq);
+        true
+    }
+
+    // Earlier versions could repair a copied row as if it were local.
+    // Never discard a different receipt just because its id collides.
+    pub(crate) fn drop_inherited_claims(&mut self) -> bool {
+        let old = (self.pending_results.len(), self.result_receipts.len());
+        let inherited =
+            |id: &str, seq: u64| self.receipts.get(&inherited_result_key(id)) == Some(&seq);
+        self.pending_results
+            .retain(|id, row| !inherited(id, row.notice_seq));
+        self.result_receipts
+            .retain(|id, row| !inherited(id, row.notice_seq));
+        old != (self.pending_results.len(), self.result_receipts.len())
+    }
+
     pub(crate) fn is_inherited_result(&self, row: &protocol::AgentMessageItem) -> bool {
-        self.receipts.get(&inherited_result_key(&row.message_id)) == Some(&row.notice_seq)
+        self.inherited_seq(&row.message_id) == Some(row.notice_seq)
     }
 }
 
@@ -629,6 +667,8 @@ pub(crate) fn agent_message_dedup_key(
 
 /// The writer distinguishes an exact receipt from a legacy key requiring row repair.
 pub struct ResultInspection {
+    /// Historical rows can neither acknowledge nor repair a local delivery.
+    pub inherited: bool,
     pub has_key: bool,
     pub confirmed: bool,
     pub budget: Option<std::sync::Arc<protocol::ContentBudget>>,

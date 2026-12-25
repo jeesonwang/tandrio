@@ -98,15 +98,28 @@ pub async fn run_headless_with_event_observer_exit(
     let mut deadline = None;
     let mut cancel_ack = None::<oneshot::Receiver<Vec<RestoredQueueItem>>>;
     let mut sent_cancel = false;
+    let mut present = |event: &SessionEvent| {
+        on_event(event);
+        let _ = write_headless_event(
+            stderr,
+            event,
+            &mut latest_todo_generation,
+            &mut images_omitted_noted,
+            &mut last_subagent_status,
+        );
+        matches!(event,
+            SessionEvent::TurnEnded { prompt_id: id, .. }
+            | SessionEvent::PromptCompletedBeforeStart { prompt_id: id, .. }
+            if id == &prompt_id
+        )
+    };
     while outcome.is_none() || !saw_terminal || cancel_ack.is_some() {
         if outcome.is_some() || saw_terminal || sent_cancel {
             deadline.get_or_insert_with(|| tokio::time::Instant::now() + handle.receipt_timeout());
         }
         tokio::select! {
-            _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                terminal_error = Some("timed out waiting for prompt completion");
-                break;
-            }
+            // Check the one-shot replies before an already expired timer.
+            biased;
             _ = interrupt.cancelled(), if !sent_cancel => {
                 let (tx, rx) = oneshot::channel();
                 handle.send(SessionCommand::Cancel {
@@ -131,21 +144,25 @@ pub async fn run_headless_with_event_observer_exit(
                     message: "session actor dropped prompt reply. Reopen the session and check the last response before retrying.".into(),
                 }));
             }
+            _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                // Slow stderr or observers can leave a published completion
+                // behind progress events. Never chase newly arriving events.
+                if !saw_terminal && outcome.is_some() && cancel_ack.is_none() {
+                    for _ in 0..events.queued_len() {
+                        let Ok(event) = events.try_recv() else { break };
+                        saw_terminal = present(&event);
+                        events.finish_write();
+                        if saw_terminal { break; }
+                    }
+                }
+                if !saw_terminal || outcome.is_none() || cancel_ack.is_some() {
+                    terminal_error = Some("timed out waiting for prompt completion");
+                }
+                break;
+            }
             event = events.recv(), if !saw_terminal => match event {
                 Some(event) => {
-                    on_event(&event);
-                    saw_terminal = matches!(&event,
-                        SessionEvent::TurnEnded { prompt_id: id, .. }
-                        | SessionEvent::PromptCompletedBeforeStart { prompt_id: id, .. }
-                        if id == &prompt_id
-                    );
-                    let _ = write_headless_event(
-                        stderr,
-                        &event,
-                        &mut latest_todo_generation,
-                        &mut images_omitted_noted,
-                        &mut last_subagent_status,
-                    );
+                    saw_terminal = present(&event);
                     events.finish_write();
                 }
                 None => {
@@ -238,7 +255,8 @@ pub async fn run_headless_with_event_observer_exit(
 
     // Drain any buffered events (including child transitions emitted during shutdown)
     // and sync with final agent snapshots without duplicating already-emitted status lines.
-    while let Ok(event) = events.try_recv() {
+    for _ in 0..events.queued_len() {
+        let Ok(event) = events.try_recv() else { break };
         on_event(&event);
         let _ = write_headless_event(
             stderr,
@@ -922,6 +940,75 @@ mod tests {
             );
             assert_eq!(stderr.contains("admission denied"), error);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn bg_contract_headless_slow_stderr_drains_already_queued_terminal() {
+        use std::time::Duration;
+        #[derive(Default)]
+        struct SlowStderr(Vec<u8>);
+        impl Write for SlowStderr {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(8));
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let calls = (0..16)
+            .map(|i| protocol::ToolCall {
+                id: format!("c-{i}"),
+                name: "bash".into(),
+                arguments: r#"{"command":"printf ok"}"#.into(),
+            })
+            .collect();
+        let (sampler, _) = sampler::scripted_handle(vec![
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("", calls),
+            }]),
+            scripted_text("done"),
+        ]);
+        let handle = shell::AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler,
+            chat,
+            std::sync::Arc::new(crate::HeadlessPermission::new(true)),
+            crate::headless_session_wiring(test_wiring().with_subagents(false)),
+        )
+        .with_receipt_timeout(Duration::from_millis(120));
+        let mut out = Vec::new();
+        let mut err = SlowStderr::default();
+        let mut ends = 0;
+        let code = run_headless_with_event_observer(
+            handle,
+            "go".into(),
+            &mut out,
+            &mut err,
+            CancellationToken::new(),
+            |event| {
+                if matches!(
+                    event,
+                    SessionEvent::TurnEnded {
+                        outcome: TurnOutcome::Completed { .. },
+                        ..
+                    }
+                ) {
+                    ends += 1;
+                }
+            },
+        )
+        .await;
+        let err = String::from_utf8(err.0).unwrap();
+        assert_eq!(ends, 1);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, b"done\n");
+        assert!(!err.contains("timed out"));
     }
 
     fn test_sampler_config() -> sampler::SamplerConfig {

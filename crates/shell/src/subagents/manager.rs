@@ -2235,6 +2235,9 @@ async fn deliver_report(
         .inspect_result(draft.clone())
         .await
         .map_err(|e| e.to_string())?;
+    if inspection.inherited {
+        return Err("inherited history cannot acknowledge a local result".into());
+    }
     if inspection.confirmed {
         return Ok(true);
     }

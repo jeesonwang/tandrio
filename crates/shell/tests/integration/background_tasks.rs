@@ -4029,6 +4029,20 @@ async fn bg_contract_e2e_input_and_cleanup() {
 
 #[tokio::test]
 async fn bg_contract_fork_copies_history_without_result_or_observation_ownership() {
+    check_fork_ownership(false, false).await;
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_root_fork_migrates_before_first_request() {
+    check_fork_ownership(true, false).await;
+}
+
+#[tokio::test]
+async fn bg_contract_fork_reseeds_unsupported_source_schema() {
+    check_fork_ownership(false, true).await;
+}
+
+async fn check_fork_ownership(legacy: bool, old_schema: bool) {
     use chat::usage::{meta_path_for, read_meta, write_meta_atomic, ObservationBook};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
@@ -4067,6 +4081,10 @@ async fn bg_contract_fork_copies_history_without_result_or_observation_ownership
         high_water: 7,
         ..Default::default()
     });
+    let current_schema = source.schema_version;
+    if old_schema {
+        source.schema_version -= 1;
+    }
     write_meta_atomic(&meta_path_for(&path), &source).unwrap();
     let target = chat::SessionDescriptor {
         session_id: uuid::Uuid::now_v7().to_string(),
@@ -4078,8 +4096,81 @@ async fn bg_contract_fork_copies_history_without_result_or_observation_ownership
         .fork(&id, target)
         .await
         .unwrap();
-    let meta = read_meta(&meta_path_for(&copy.path)).unwrap().unwrap();
-    assert!(meta.pending_results.is_empty() && meta.result_receipts.is_empty());
+    let copied_meta = meta_path_for(&copy.path);
+    if legacy {
+        // Older forks cleared only the notice dedup keys, leaving the
+        // source's pending reports, receipts and observation book behind.
+        let before = ChatStateHandle::load(copy.path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let rows = before.items().await.unwrap();
+        let sender = rows
+            .iter()
+            .find_map(|i| match i {
+                ConversationItem::AgentMessage(m) => Some(m.sender_session_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        // A local JSONL append can lose its receipt in the same history.
+        // A sender mapping alone must never authorize compaction of this row.
+        let local = protocol::AgentMessageDraft {
+            message_id: "local-report".into(),
+            sender_session_id: sender,
+            sender_path: "/root/child".into(),
+            recipient_session_id: copy.id.clone(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("local".into()),
+            status: Some(protocol::AgentTurnStatus::Errored),
+            body: "local".into(),
+            truncated: false,
+            background_tasks: Some(protocol::BackgroundTaskReport {
+                reason: Some(protocol::BackgroundReportReason::MissingReport),
+                owner_agent_path: "/root/child".into(),
+                ..Default::default()
+            }),
+        };
+        before.append_agent_message(local.clone()).await.unwrap();
+        before.shutdown_history().await.unwrap();
+        drop(before);
+        let mut old = read_meta(&copied_meta).unwrap().unwrap();
+        old.notice_receipts.clear();
+        old.pending_results = source.pending_results.clone();
+        old.result_receipts = source.result_receipts.clone();
+        old.observations = source.observations.clone();
+        write_meta_atomic(&copied_meta, &old).unwrap();
+        let first = ChatStateHandle::load(copy.path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert!(first.pending_results().await.unwrap().is_empty());
+        let snap = first.snapshot_for_compact().await.unwrap();
+        let candidate = chat::assemble_compacted_history(&snap.items, "summary").unwrap();
+        assert!(matches!(
+            first
+                .commit_compact(
+                    snap,
+                    candidate,
+                    chat::CompactCommitBudget {
+                        context_window: 100_000,
+                        estimate: Arc::new(|_| 1)
+                    }
+                )
+                .await,
+            Err(chat::ChatError::PreconditionRejected)
+        ));
+        first.append_agent_message(local.clone()).await.unwrap();
+        assert!(first.inspect_result(local).await.unwrap().confirmed);
+        first.shutdown_history().await.unwrap();
+        drop(first);
+    }
+    let meta = read_meta(&copied_meta).unwrap().unwrap();
+    assert_eq!(meta.schema_version, current_schema);
+    assert_eq!(meta.pending_results.len(), usize::from(legacy));
+    assert_eq!(meta.result_receipts.len(), usize::from(legacy));
+    assert!(meta
+        .pending_results
+        .values()
+        .all(|row| row.recipient_session_id == copy.id));
     assert!(meta.observations.is_none());
     let original = read_meta(&meta_path_for(&path)).unwrap().unwrap();
     assert_eq!(original.pending_results.len(), 1);

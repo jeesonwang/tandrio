@@ -3974,6 +3974,12 @@ impl SessionEventReceiver {
         Some(event)
     }
 
+    /// Capture a finite prefix for a nonblocking drain. Events published
+    /// afterwards cannot extend a caller's acknowledgement deadline.
+    pub fn queued_len(&self) -> usize {
+        self.rx.len()
+    }
+
     pub fn try_recv(&mut self) -> Result<SessionEvent, mpsc::error::TryRecvError> {
         let (event, usage_origin, inline) = self.rx.try_recv()?.into_parts();
         self.last_usage_origin = usage_origin;

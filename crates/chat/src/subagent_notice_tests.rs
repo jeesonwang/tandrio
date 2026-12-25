@@ -3353,3 +3353,159 @@ async fn bg_contract_fork_all_inherited_result_compacts_after_reload() {
         chat.shutdown_history().await.unwrap();
     }
 }
+
+fn report_draft(sender: &str, turn: &str) -> AgentMessageDraft {
+    let mut msg = draft(sender, turn, "verification incomplete");
+    msg.message_id = format!("turn-result:{}:{turn}", msg.sender_session_id);
+    msg.background_tasks = Some(protocol::BackgroundTaskReport {
+        reason: Some(protocol::BackgroundReportReason::MissingReport),
+        owner_agent_path: msg.sender_path.clone(),
+        ..Default::default()
+    });
+    msg
+}
+
+#[tokio::test]
+async fn bg_contract_inherited_result_cannot_be_claimed_by_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child.jsonl");
+    let msg = report_draft("agent", "T1");
+    let items = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("earlier"),
+        ConversationItem::AgentMessage(msg.clone().into_item(9)),
+        ConversationItem::user("last"),
+    ];
+    let mut chat = ChatStateHandle::spawn_forked(path.clone(), items)
+        .await
+        .unwrap();
+    for round in 0..2 {
+        let inspection = chat.inspect_result(msg.clone()).await.unwrap();
+        assert!(inspection.inherited && inspection.has_key && !inspection.confirmed);
+        let mut alias = msg.clone();
+        alias.sender_session_id = "other".into();
+        for replay in [msg.clone(), alias] {
+            assert!(matches!(
+                chat.append_agent_message(replay).await,
+                Err(ChatError::PreconditionRejected)
+            ));
+        }
+        assert!(chat.pending_results().await.unwrap().is_empty());
+        assert!(!chat.inspect_result(msg.clone()).await.unwrap().confirmed);
+        if round == 0 {
+            let snap = chat.snapshot_for_compact().await.unwrap();
+            let candidate = assemble_compacted_history(&snap.items, "summary").unwrap();
+            chat.commit_compact(snap, candidate, budget(100_000, 1))
+                .await
+                .unwrap();
+            chat.shutdown_history().await.unwrap();
+            drop(chat);
+            chat = ChatStateHandle::load(path.clone(), "sys".into())
+                .await
+                .unwrap();
+        }
+    }
+    let mut local = report_draft("worker", "T1");
+    local.recipient_session_id = "child".into();
+    chat.append_agent_message(local.clone()).await.unwrap();
+    assert!(chat.inspect_result(local.clone()).await.unwrap().confirmed);
+    assert_eq!(chat.pending_results().await.unwrap().len(), 1);
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+
+    // Simulate a prior release accepting the same inherited message as
+    // local. Repair only the matching stale claim and keep the local one.
+    let sidecar = crate::usage::meta_path_for(&path);
+    let mut bad = crate::usage::read_meta(&sidecar).unwrap().unwrap();
+    let copied = msg.clone().into_item(9);
+    bad.result_receipts
+        .insert(msg.message_id.clone(), copied.result_receipt().unwrap());
+    bad.pending_results.insert(msg.message_id.clone(), copied);
+    crate::usage::write_meta_atomic(&sidecar, &bad).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(!chat.inspect_result(msg.clone()).await.unwrap().confirmed);
+    assert!(chat.inspect_result(local.clone()).await.unwrap().confirmed);
+    let pending = chat.pending_results().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message_id, local.message_id);
+    let repaired = crate::usage::read_meta(&sidecar).unwrap().unwrap();
+    assert!(!repaired.result_receipts.contains_key(&msg.message_id));
+    assert!(!repaired.pending_results.contains_key(&msg.message_id));
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_child_only_migrates_the_verified_prefix() {
+    use crate::usage::{meta_path_for, read_meta, write_meta_atomic};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child.jsonl");
+    let meta_path = meta_path_for(&path);
+    let boundary = "<fork_context agent_path=\"/root/child\" session_id=\"child\" role=\"worker\">\nInherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n</fork_context>";
+    let msg = report_draft("agent", "inherited");
+    let mut local = report_draft("worker", "local");
+    local.recipient_session_id = "child".into();
+    let mut followup = draft("parent", "first", "run");
+    followup.kind = AgentMessageKind::Followup;
+    followup.recipient_session_id = "child".into();
+    let items = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("earlier"),
+        ConversationItem::AgentMessage(msg.clone().into_item(9)),
+        ConversationItem::system_reminder(boundary),
+        ConversationItem::AgentMessage(followup.into_item(10)),
+    ];
+    let chat = ChatStateHandle::spawn_forked(path.clone(), items)
+        .await
+        .unwrap();
+    chat.append_agent_message(local.clone()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let mut legacy = read_meta(&meta_path).unwrap().unwrap();
+    legacy
+        .notice_receipts
+        .retain(|k, _| !k.starts_with("inherited_result\0"));
+    legacy.pending_results.clear();
+    legacy.result_receipts.clear();
+    write_meta_atomic(&meta_path, &legacy).unwrap();
+
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.bind_fork_boundary(boundary.into(), boundary.into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        chat.append_agent_message(msg.clone()).await,
+        Err(ChatError::PreconditionRejected)
+    ));
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    let candidate = assemble_compacted_history(&snap.items, "summary").unwrap();
+    assert!(matches!(
+        chat.commit_compact(snap, candidate, budget(100_000, 1))
+            .await,
+        Err(ChatError::PreconditionRejected)
+    ));
+    chat.append_agent_message(local.clone()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let meta = read_meta(&meta_path).unwrap().unwrap();
+    assert_eq!(meta.pending_results.len(), 1);
+    assert_eq!(
+        meta.notice_receipts
+            .get(&format!("inherited_result\0{}", msg.message_id)),
+        Some(&9)
+    );
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    chat.bind_fork_boundary(boundary.into(), boundary.into())
+        .await
+        .unwrap();
+    assert!(chat.inspect_result(local).await.unwrap().confirmed);
+    assert!(!chat.inspect_result(msg).await.unwrap().confirmed);
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    let candidate = assemble_compacted_history(&snap.items, "summary").unwrap();
+    assert!(
+        chat.commit_compact(snap, candidate, budget(100_000, 1))
+            .await
+            .unwrap()
+            .applied
+    );
+}
