@@ -863,11 +863,9 @@ impl SessionTaskCoordinator {
         let total_pending = pending_ids.len();
         let mut included_ids = Vec::new();
         let mut entries = Vec::new();
-        let reusable_delivery_id = self
-            .tasks
-            .get(*pending_ids.first()?)?
-            .failed_delivery_id
-            .clone();
+        let first = self.tasks.get(*pending_ids.first()?)?;
+        let detached = first.completion.as_ref()?.snapshot.detached;
+        let reusable_delivery_id = first.failed_delivery_id.clone();
         let retry_size = reusable_delivery_id.as_ref().map(|delivery| {
             self.tasks
                 .values()
@@ -883,7 +881,13 @@ impl SessionTaskCoordinator {
                 }
                 break;
             }
-            let mut entry = completion_to_notice_entry(id, record.completion.as_ref().unwrap());
+            // Finish retries only ordinary tasks. Keep each receipt wholly
+            // inside one class so the retry can reproduce its full membership.
+            let completion = record.completion.as_ref()?;
+            if completion.snapshot.detached != detached {
+                break;
+            }
+            let mut entry = completion_to_notice_entry(id, completion);
 
             if !entries.is_empty() && entries.len() >= max_entries {
                 break;
@@ -1378,7 +1382,10 @@ pub fn completion_to_notice_entry(
         Some(TerminationReason::InterruptedOnRestart) => {
             (BackgroundTaskNoticeStatus::InterruptedOnRestart, None, None)
         }
-        Some(TerminationReason::WaitError(_)) | Some(TerminationReason::Unknown) | None => {
+        Some(TerminationReason::WaitError(_)) => {
+            (BackgroundTaskNoticeStatus::WaitError, None, None)
+        }
+        Some(TerminationReason::Unknown) | None => {
             (BackgroundTaskNoticeStatus::Unknown, None, None)
         }
     };
@@ -2193,6 +2200,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn bg_contract_legacy_exit_rejects_inconsistent_footer() {
+        for content in [
+            "exit: 0\ntermination_reason: exited (7)",
+            "exit: 7\ntermination_reason: exited (0)",
+            "exit: 0\ntermination_reason: exited (0)\ncleanup_unconfirmed: true\nlog_availability: available",
+            "exit: 0\ntermination_reason: exited (0)\nrunning",
+        ] {
+            let result = protocol::ToolResultItem {
+                tool_call_id: "query".into(),
+                content: content.into(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: Some(make_task_display("task")),
+                control: None,
+            };
+            assert_eq!(chat::usage::legacy_task_exit(&result), None, "{content}");
+        }
+    }
+
+    #[test]
     fn bg_contract_rewind_proofs_reused_legacy_call_id() {
         use protocol::{ConversationItem as Item, ToolCall};
         let mut history = vec![
@@ -2228,7 +2256,8 @@ pub(super) mod tests {
             ));
             history.push(Item::ToolResult(protocol::ToolResultItem {
                 tool_call_id: "reused".into(),
-                content: format!("=== {task} ===\nexit: 0"),
+                // 2e2d3051 snapshot_text, persistent log and incomplete output drain.
+                content: "exit: 0\ntermination_reason: exited (0)\noutput_drain_incomplete: true\nlog_availability: available\noutput_file: /tmp/task.log".into(),
                 images: vec![],
                 ok: Some(true),
                 outcome: Some(protocol::InvocationOutcome::Succeeded),
@@ -2241,6 +2270,8 @@ pub(super) mod tests {
             c.get_task("target").unwrap().delivery,
             DeliveryState::Delivered { .. }
         ));
+        c.on_rewind_committed(3, &history, &registry);
+        assert!(c.pending_tasks().is_empty());
         c.on_rewind_committed(2, &history[..cut], &registry);
         assert_eq!(
             c.get_task("target").unwrap().delivery,
@@ -2300,7 +2331,9 @@ pub(super) mod tests {
             ),
             protocol::ConversationItem::ToolResult(protocol::ToolResultItem {
                 tool_call_id: String::new(),
-                content: format!("=== {id_bridged} ===\nexit: 0"),
+                // 2e2d3051 snapshot_text, in-memory log.
+                content: "exit: 0\ntermination_reason: exited (0)\nlog_availability: unavailable"
+                    .into(),
                 images: vec![],
                 ok: Some(true),
                 outcome: Some(protocol::InvocationOutcome::Succeeded),
@@ -2427,7 +2460,9 @@ mod notice_budget_regression {
         let mut c = SessionTaskCoordinator::new();
         let registry = TaskRegistry::new();
         complete(&mut c, "ordinary", false, 0);
-        complete(&mut c, "service", true, 1);
+        // Calibrate the combined byte limit with two ordinary entries.
+        // Detachment is not serialized in a notice entry.
+        complete(&mut c, "service", false, 1);
         let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
         assert_eq!(ids.len(), 2);
         c.rollback_reservation(&ids, &draft.delivery_id);
@@ -2512,6 +2547,105 @@ mod notice_budget_regression {
         assert!(notices
             .iter()
             .all(|n| serde_json::to_vec(n).unwrap().len() <= 16384));
+    }
+
+    #[tokio::test]
+    async fn bg_contract_mixed_failure_same_turn_verification() {
+        use crate::session::actor::{flush_input_notices, NoticeFlush};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let tasks = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        complete(&mut c, "service", true, 0);
+        complete(&mut c, "ordinary", false, 0);
+        let fixed = c.input_tasks();
+        let state = std::sync::Mutex::new(c);
+        chat::persist_fault::fail_stream_partial_write_for(path.clone());
+        let initial = flush_input_notices(&state, &chat, &tasks, fixed, usize::MAX, false).await;
+        let NoticeFlush::WriteFailed { delivery_id, .. } = initial.stop else {
+            panic!("expected a failed input write")
+        };
+        let _ = chat.shutdown_history().await;
+        let chat = chat::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        // Same coordinator and turn, but the finish check requires only ordinary tasks.
+        let retry = flush_input_notices(
+            &state,
+            &chat,
+            &tasks,
+            vec!["ordinary".into()],
+            usize::MAX,
+            false,
+        )
+        .await;
+        assert_eq!(retry.committed, ["ordinary"]);
+        assert!(retry.undelivered.is_empty());
+        let history = chat.items().await.unwrap();
+        assert!(history.iter().any(|item| matches!(
+            item, protocol::ConversationItem::BackgroundTaskNotice(n)
+            if n.delivery_id == delivery_id && n.entries.len() == 1
+        )));
+        let mut c = state.lock().unwrap();
+        assert_eq!(c.pending_tasks(), ["service"]);
+        let evidence = c.prepare_task_evidence(&tasks);
+        let visible = visible_task_proofs(&evidence, &history);
+        let batch = c.begin_observation("s", "turn", "retry", visible).unwrap();
+        let mut ack = batch.anchor.clone();
+        ack.submit_seq = 1;
+        assert_eq!(c.settle_observation(&batch, ack, &tasks), ["ordinary"]);
+        let records = ["ordinary", "service"].map(|id| {
+            c.get_task(id)
+                .unwrap()
+                .completion
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .clone()
+        });
+        let check = c.check_snapshot(None, &records);
+        assert!(check.actions.is_empty());
+        assert_eq!(check.report.detached_finished[0].task_id, "service");
+    }
+
+    #[test]
+    fn bg_contract_wait_error_requires_specific_notice() {
+        let registry = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        c.on_task_completed(TaskCompleteEvent {
+            id: "wait".into(),
+            snapshot: super::tests::dummy_snapshot(
+                "wait",
+                TerminationReason::WaitError("private detail".into()),
+            ),
+        });
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        c.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, &registry);
+        let evidence = c.prepare_task_evidence(&registry);
+        let mut notice = protocol::BackgroundTaskNoticeItem {
+            delivery_id: draft.delivery_id,
+            notice_seq: 1,
+            entries: draft.entries,
+            remaining_pending: 0,
+            summary: draft.summary,
+        };
+        let item = protocol::ConversationItem::BackgroundTaskNotice(notice.clone());
+        assert_eq!(
+            visible_task_proofs(&evidence, std::slice::from_ref(&item)).len(),
+            1
+        );
+        notice.entries[0].status = BackgroundTaskNoticeStatus::Unknown;
+        assert!(visible_task_proofs(
+            &evidence,
+            &[protocol::ConversationItem::BackgroundTaskNotice(notice)]
+        )
+        .is_empty());
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(json.contains("wait_error"));
+        assert!(!json.contains("private detail"));
     }
 
     #[tokio::test]

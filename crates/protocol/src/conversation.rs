@@ -87,6 +87,16 @@ pub enum BackgroundReportStatus {
     Unknown,
 }
 
+/// Exact lifecycle phase at the time the host froze a task report.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundReportPhase {
+    Starting,
+    Running,
+    Draining,
+    Terminal,
+}
+
 /// Stop source without raw wait errors or command output.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +117,8 @@ pub enum BackgroundReportTermination {
 pub struct BackgroundTaskReportEntry {
     pub task_id: String,
     pub status: BackgroundReportStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<BackgroundReportPhase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +330,7 @@ pub enum BackgroundTaskNoticeStatus {
     StoppedByModel,
     SessionClosed,
     InterruptedOnRestart,
+    WaitError,
     Unknown,
 }
 

@@ -546,12 +546,14 @@ pub fn legacy_task_exit(result: &protocol::ToolResultItem) -> Option<(String, i3
         _ => return None,
     };
     let status = format!("exit: {code}");
-    let terminal = result
-        .content
-        .lines()
-        .rev()
-        .find(|l| !l.starts_with("log_availability: ") && !l.starts_with("output_file: "))?;
-    (terminal == status).then(|| (task.id.clone(), code))
+    // Walk only the historical host footer, never search task stdout for an exit.
+    let mut footer = result.content.lines().rev().peekable();
+    footer.next_if(|line| line.starts_with("output_file: "));
+    footer.next_if(|line| line.starts_with("log_availability: "));
+    footer.next_if_eq(&"output_drain_incomplete: true");
+    let reason = format!("termination_reason: exited ({code})");
+    footer.next_if_eq(&reason.as_str());
+    (footer.next()? == status).then(|| (task.id.clone(), code))
 }
 
 pub fn bg_task_notice_key(delivery_id: &str) -> String {

@@ -244,6 +244,7 @@ fn format_task_status(status: &BackgroundTaskNoticeStatus) -> &'static str {
         BackgroundTaskNoticeStatus::InterruptedOnRestart => {
             "interrupted on restart. Check the command’s effects before retrying"
         }
+        BackgroundTaskNoticeStatus::WaitError => "wait_error",
         BackgroundTaskNoticeStatus::Unknown => "unknown",
     }
 }

@@ -592,6 +592,8 @@ impl Drop for TaskReservation {
 struct RegistryInner {
     revision: u64,
     tasks: HashMap<String, BackgroundTask>,
+    // Process-local publication times, pruned with the pinned in-memory records.
+    terminal_at: HashMap<String, tokio::time::Instant>,
     active_count: usize,
     undelivered_count: usize,
     // Reservations count before registration. Afterwards a single ID owns
@@ -622,6 +624,7 @@ impl TaskRegistry {
             inner: Arc::new(Mutex::new(RegistryInner {
                 revision: 0,
                 tasks: HashMap::new(),
+                terminal_at: HashMap::new(),
                 active_count: 0,
                 undelivered_count: 0,
                 unobserved: Default::default(),
@@ -1057,6 +1060,13 @@ impl TaskRegistry {
                         let _ = store.sync_meta().await;
                     });
                 }
+            }
+            // This is the publication boundary under the same lock as wait sampling.
+            // A duplicate commit returns above and cannot move this timestamp.
+            if inner.tasks.contains_key(id) {
+                inner
+                    .terminal_at
+                    .insert(id.to_owned(), tokio::time::Instant::now());
             }
             if let Some(sink) = inner.event_sink.as_ref() {
                 sink.emit_completed(TaskCompleteEvent {
@@ -1700,6 +1710,10 @@ impl TaskRegistry {
                                 WaitReason::Unconfirmed
                             } else if timeout_ms == 0 {
                                 WaitReason::Snapshot
+                            } else if inner.terminal_at.get(id).is_some_and(|at| *at > deadline) {
+                                // The waiter may not be polled until after both the timer
+                                // and a later terminal notification have become ready.
+                                pending.unwrap_or(WaitReason::Deadline)
                             } else {
                                 WaitReason::Completed
                             }
@@ -2203,6 +2217,7 @@ fn prune_completed_locked(inner: &mut RegistryInner) {
     }
     for (id, _) in eligible.into_iter().take(remove_count) {
         inner.tasks.remove(&id);
+        inner.terminal_at.remove(&id);
     }
     // The log index outlives the in-memory task. Keep confirmations for
     // the union of both stores without retaining an unbounded session log.
@@ -2638,6 +2653,36 @@ mod tests {
         for id in &unprunable_ids {
             assert!(known.contains(id), "unprunable id {id} must not be evicted");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_contract_delayed_waiter_uses_publication_deadline() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let tasks = TaskRegistry::new();
+        let ids = ["early", "late"].map(|command| {
+            tasks.register_reserved(
+                tasks.reserve_capacity().unwrap(),
+                command.into(),
+                1,
+                Arc::new(Mutex::new(String::new())),
+                None,
+            )
+        });
+        let cancel = CancellationToken::new();
+        let mut wait = std::pin::pin!(tasks.wait_all_with_reason(&ids, 10, &cancel));
+        // Manual polling holds the waiter behind a barrier across both publications.
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        tasks.commit_terminal(&ids[0], TerminationReason::Exited(0), false, false, None);
+        tokio::time::advance(Duration::from_millis(11)).await;
+        tasks.commit_terminal(&ids[1], TerminationReason::Exited(0), false, false, None);
+        let batch = wait.await;
+        assert_eq!(batch.items[0].reason, WaitReason::Completed);
+        assert_eq!(batch.items[1].reason, WaitReason::Deadline);
     }
 
     #[tokio::test]

@@ -94,6 +94,22 @@ fn assert_wrapped_notice(body: &str, message: &str) {
 }
 
 #[test]
+fn bg_contract_wait_error_encodes_sanitized_status() {
+    let mut item = bg_notice(1, "task ended");
+    let ConversationItem::BackgroundTaskNotice(n) = &mut item else {
+        unreachable!()
+    };
+    n.entries[0].status = serde_json::from_str(r#""wait_error""#).unwrap();
+    n.entries[0].exit_code = None;
+    for encoded in encode_all(
+        ApiBackend::Responses,
+        &[ConversationItem::user("check"), item],
+    ) {
+        assert!(blob(&encoded.unwrap()).contains("status: wait_error"));
+    }
+}
+
+#[test]
 fn agent_message_encodes_with_tool_results() {
     let items = vec![
         ConversationItem::user("before"),

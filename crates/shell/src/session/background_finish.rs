@@ -127,6 +127,7 @@ impl TaskCheckSnapshot {
 }
 
 fn report_entry(t: &TaskRecordSnapshot) -> BackgroundTaskReportEntry {
+    use protocol::BackgroundReportPhase as P;
     use BackgroundReportStatus as S;
     use BackgroundReportTermination as T;
     use TerminationReason as R;
@@ -161,6 +162,12 @@ fn report_entry(t: &TaskRecordSnapshot) -> BackgroundTaskReportEntry {
     BackgroundTaskReportEntry {
         task_id: t.id.clone(),
         status,
+        phase: Some(match t.phase {
+            TaskPhase::Starting => P::Starting,
+            TaskPhase::Running => P::Running,
+            TaskPhase::Draining => P::Draining,
+            TaskPhase::Terminal => P::Terminal,
+        }),
         command_summary: Some(protocol::background_command_summary(&t.command)),
         exit_code,
         signal,
@@ -565,6 +572,23 @@ mod tests {
     }
 
     #[test]
+    fn bg_contract_detached_frozen_phase() {
+        for (phase, expected) in [
+            (TaskPhase::Starting, "starting"),
+            (TaskPhase::Running, "running"),
+            (TaskPhase::Draining, "draining"),
+        ] {
+            let snap = snapshot(&[task("service", phase, true)]);
+            let mut entry = serde_json::to_value(&snap.report.detached_running[0]).unwrap();
+            assert_eq!(entry["phase"], expected);
+            assert_eq!(entry["status"], "running");
+            entry.as_object_mut().unwrap().remove("phase");
+            let legacy: BackgroundTaskReportEntry = serde_json::from_value(entry.clone()).unwrap();
+            assert_eq!(serde_json::to_value(legacy).unwrap(), entry);
+        }
+    }
+
+    #[test]
     fn bg_contract_decision_table() {
         use TaskPhase::*;
         let mut turn = state("turn");
@@ -661,6 +685,10 @@ mod tests {
             TaskAction::AwaitDelivery
         );
         c.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, &registry);
+        assert_eq!(ids, ["job"]);
+        let (service_draft, service_ids) = c.reserve_next_batch(16, 16384).unwrap();
+        assert_eq!(service_ids, ["service"]);
+        c.commit_batch_delivered(&service_ids, &service_draft.delivery_id, 2, None, &registry);
         let delivered = c.check_snapshot(None, &done);
         assert_eq!(delivered.actions["job"], TaskAction::Show);
         assert_ne!(pending, delivered);
@@ -668,6 +696,7 @@ mod tests {
         turn.submitted(2, None, &delivered);
         let proofs = ids
             .iter()
+            .chain(&service_ids)
             .map(|id| match &c.get_task(id).unwrap().delivery {
                 DeliveryState::Delivered { proof } => proof.clone(),
                 _ => panic!(),
