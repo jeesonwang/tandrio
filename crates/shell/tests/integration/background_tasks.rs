@@ -1492,6 +1492,7 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
         test_wiring(),
     );
 
+    prompt_and_wait(&h1, "origin", "first").await;
     let tasks1 = h1.tasks().unwrap();
     let store1 = tasks1.log_store().unwrap();
     let task_id = tasks1.insert_test_task(
@@ -1514,6 +1515,30 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
         snap.termination,
         Some(TerminationReason::InterruptedOnRestart)
     );
+    assert!(snap.needs_model_delivery && snap.cleanup_unconfirmed);
+    h1.shutdown_history().await.unwrap();
+    for round in 1..=2 {
+        let chat = ChatStateHandle::load(session_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle(vec![completed_text("ok")]);
+        let h = AgentHost::new_session_with_handles(
+            cwd.clone(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring(),
+        );
+        prompt_and_wait(&h, &format!("resume-{round}"), "continue").await;
+        let reqs = probe.captured_requests();
+        assert_eq!(reqs.len(), 1);
+        let notices = reqs[0].items.iter().filter(|i| matches!(i,
+            ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|entry|
+                entry.task_id == task_id && entry.status == BackgroundTaskNoticeStatus::InterruptedOnRestart
+                    && entry.cleanup_unconfirmed))).count();
+        assert_eq!(notices, 1, "exactly one notice across repeated restarts");
+        h.retire().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1765,6 +1790,26 @@ async fn item8_concurrent_workspace_write_and_kill_task_mutation_lock_none() {
     drop(guard2);
 }
 
+async fn wait_for_task_start(rx: &mut shell::SessionEventReceiver, call: &str) -> String {
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if let SessionEvent::TaskStarted {
+                task_id,
+                tool_call_id,
+                ..
+            } = event
+            {
+                assert_eq!(tool_call_id.as_deref(), Some(call));
+                assert!(!task_id.is_empty());
+                return task_id;
+            }
+        }
+        panic!("session closed before TaskStarted");
+    })
+    .await
+    .expect("TaskStarted timeout")
+}
+
 #[tokio::test]
 async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_call_id() {
     let s = spawn_session(vec![
@@ -1773,7 +1818,7 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
             vec![tool_call(
                 "call-ui-123",
                 "bash",
-                r#"{"command":"sleep 30"}"#,
+                r#"{"command":"sleep 30","block_until_ms":0}"#,
             )],
         ),
         completed_text("done"),
@@ -1793,44 +1838,7 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
         client_submission: None,
     });
 
-    let spawned_call_id = loop {
-        match timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("event timeout")
-        {
-            Some(SessionEvent::ForegroundBashSpawned { call_id }) => break call_id,
-            _ => continue,
-        }
-    };
-    assert_eq!(
-        spawned_call_id, "call-ui-123",
-        "ForegroundBashSpawned must carry real call_id"
-    );
-
-    let transfer = s
-        .handle
-        .background_active_bash()
-        .await
-        .expect("background_active_bash ok");
-    assert_eq!(transfer.task_ids.len(), 1);
-    assert_eq!(transfer.remaining_foreground, 0);
-    let task_id = transfer.task_ids[0].clone();
-    assert!(!task_id.is_empty());
-
-    let cleared_call_id = loop {
-        match timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("event timeout")
-        {
-            Some(SessionEvent::ForegroundBashCleared { call_id }) => break call_id,
-            _ => continue,
-        }
-    };
-    assert_eq!(
-        cleared_call_id, "call-ui-123",
-        "ForegroundBashCleared must be emitted on transfer"
-    );
-
+    let task_id = wait_for_task_start(&mut rx, "call-ui-123").await;
     let list = s.handle.list_tasks().await.expect("list_tasks ok");
     assert!(list.iter().any(|t| t.id == task_id));
 
@@ -1868,36 +1876,41 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
             final_text: "done".into()
         }
     );
-
-    let post_turn_transfer = s.handle.background_active_bash().await;
-    assert_eq!(
-        post_turn_transfer,
-        Err(tools::TransferError::NoActiveSpawnedBash),
-        "after foreground call completes, background_active_bash must return NoActiveSpawnedBash"
-    );
 }
 
 #[tokio::test]
-async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
-    let temp_dir = std::env::temp_dir();
-    let before_files: std::collections::HashSet<_> = std::fs::read_dir(&temp_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|s| s.starts_with("shell-"))
-        })
-        .collect();
+async fn e2e_delayed_background_tasks_panel_inspects_and_kills() {
+    // Isolate the private shell state file from other concurrently running tests.
+    const CHILD: &str = "TANDRIO_TASK_PANEL_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "background_tasks::e2e_delayed_background_tasks_panel_inspects_and_kills",
+            ])
+            .env(CHILD, "1")
+            .env("TMPDIR", dir.path())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
 
     let s = spawn_session(vec![
         completed_with_calls(
             "",
             vec![tool_call(
-                "call-e2e-transfer",
+                "call-e2e-delayed",
                 "bash",
-                r#"{"command":"echo live_marker && sleep 600"}"#,
+                r#"{"command":"echo live_marker && sleep 600","block_until_ms":100}"#,
             )],
         ),
         completed_text("done"),
@@ -1917,72 +1930,23 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
         client_submission: None,
     });
 
-    let spawned_call_id = loop {
-        match timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("event timeout")
-        {
-            Some(SessionEvent::ForegroundBashSpawned { call_id }) => break call_id,
-            _ => continue,
-        }
-    };
-    assert_eq!(spawned_call_id, "call-e2e-transfer");
-
-    // Locate the newly created private_state_file
-    let mut state_file_path = None;
-    for _ in 0..50 {
-        if let Ok(entries) = std::fs::read_dir(&temp_dir) {
-            let current: Vec<_> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|s| s.starts_with("shell-"))
-                        && !before_files.contains(p)
-                })
-                .collect();
-            if current.len() == 1 {
-                state_file_path = Some(current[0].clone());
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let state_file_path =
-        state_file_path.expect("exactly one private_state_file should exist for running bash");
-    assert!(
-        state_file_path.exists(),
-        "private_state_file must exist while running in foreground"
+    let task_id = wait_for_task_start(&mut rx, "call-e2e-delayed").await;
+    let state_files: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("shell-")
+        })
+        .collect();
+    assert_eq!(
+        state_files.len(),
+        1,
+        "shell state must survive while the background task runs"
     );
-
-    // Live background transfer
-    let transfer = s
-        .handle
-        .background_active_bash()
-        .await
-        .expect("background_active_bash must succeed");
-    assert_eq!(transfer.task_ids.len(), 1);
-    assert_eq!(transfer.remaining_foreground, 0);
-    let task_id = transfer.task_ids[0].clone();
-    assert!(!task_id.is_empty());
-
-    let cleared_call_id = loop {
-        match timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("event timeout")
-        {
-            Some(SessionEvent::ForegroundBashCleared { call_id }) => break call_id,
-            _ => continue,
-        }
-    };
-    assert_eq!(cleared_call_id, "call-e2e-transfer");
-
-    // While task is running in background, private_state_file survives (not cleaned up yet)
-    assert!(
-        state_file_path.exists(),
-        "private_state_file must survive transfer while background task runs"
-    );
+    let state_file_path = &state_files[0];
 
     // Verify task is in list_tasks
     let tasks = s.handle.list_tasks().await.expect("list_tasks ok");
@@ -2005,7 +1969,7 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
     }
     assert!(
         saw_output,
-        "read_task_log_page must contain output from before transfer"
+        "read_task_log_page must contain the initial output"
     );
 
     // Kill task from UI

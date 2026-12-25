@@ -33,6 +33,7 @@ pub enum OverlayKind {
     Queue,
     Rewind,
     Delete,
+    NewSessionConfirm,
     Settings,
     Tasks,
     Changes,
@@ -183,6 +184,14 @@ pub struct WorktreeRow {
     pub details: String,
 }
 
+/// The worktree choice stays tied to the session that displayed the warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSessionChoice {
+    pub source_session_id: String,
+    pub worktree: bool,
+    pub remember: Option<crate::config::WorktreePreference>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayOpen {
     Help {
@@ -247,6 +256,7 @@ pub enum OverlayOpen {
         preview: String,
     },
     Delete,
+    NewSessionConfirm(NewSessionChoice),
     Settings {
         snapshot: SettingsSnapshot,
     },

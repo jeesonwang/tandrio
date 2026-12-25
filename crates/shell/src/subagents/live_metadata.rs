@@ -74,7 +74,6 @@ impl From<MinimalRecord> for LiveRecord {
                 segment_started_at: None,
                 segment_elapsed_ms: None,
                 waiting_for_approval: false,
-                can_background_bash: true,
             },
         }
     }

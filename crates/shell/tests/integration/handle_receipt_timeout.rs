@@ -24,7 +24,6 @@ async fn unresponsive_actor_receipts_time_out() {
     timeout_error!(handle.list_tasks());
     timeout_error!(handle.read_task_log_page("id", 0, 1));
     timeout_error!(handle.kill_task_from_ui("id"));
-    timeout_error!(handle.background_active_bash());
     timeout_error!(handle.snapshot_for_subagent());
     timeout_error!(handle.items());
     timeout_error!(handle.delete());

@@ -31,7 +31,7 @@ impl AgentControlView {
         caller_path: AgentPath,
     ) -> Self {
         Self {
-            manager,
+            manager: manager.for_tool_calls(),
             caller_session_id: caller_session_id.into(),
             caller_path,
         }
@@ -295,21 +295,6 @@ impl AgentControl for AgentControlView {
         task_id: &str,
     ) -> Result<KillOutcome, SubagentError> {
         self.manager.kill_tree_task(owner_session_id, task_id).await
-    }
-
-    async fn background_subagent_bash(
-        &self,
-        root_session_id: &str,
-        target_session_id: &str,
-    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
-        if !self.caller_path.is_root() {
-            return Err(tools::TransferError::Other(
-                "host subagent action requires root control".into(),
-            ));
-        }
-        self.manager
-            .background_agent_bash(root_session_id, target_session_id)
-            .await
     }
 
     async fn association(

@@ -74,56 +74,6 @@ fn restore_edit_stash(view: &mut dyn SessionView, stash: &Option<ComposerDraft>)
     }
 }
 
-fn report_background_bash_outcome(
-    view: &mut dyn SessionView,
-    result: Result<tools::BackgroundTransferOutcome, tools::TransferError>,
-) {
-    match result {
-        Ok(outcome) if outcome.remaining_foreground == 0 => match outcome.task_ids.len() {
-            0 => session_operation_error(
-                view,
-                "failed to background bash: no active spawned bash process to background",
-            ),
-            1 => ephemeral_info(
-                view,
-                &format!("backgrounded task {}", outcome.task_ids[0]),
-                ToastKind::Info,
-            ),
-            count => ephemeral_info(
-                view,
-                &format!("{count} commands moved to background"),
-                ToastKind::Info,
-            ),
-        },
-        Ok(outcome) => {
-            let moved = outcome.task_ids.len();
-            let stayed = outcome.remaining_foreground;
-            let reason = outcome
-                .failure_reason
-                .as_deref()
-                .unwrap_or("background task limit reached");
-            let msg = if moved == 0 {
-                if stayed == 1 {
-                    format!("failed to background bash: {reason}")
-                } else {
-                    format!(
-                        "0 commands moved to background; {stayed} stayed in foreground ({reason})"
-                    )
-                }
-            } else {
-                let moved_noun = if moved == 1 { "command" } else { "commands" };
-                format!(
-                    "{moved} {moved_noun} moved to background; {stayed} stayed in foreground ({reason})"
-                )
-            };
-            session_operation_error(view, &msg);
-        }
-        Err(err) => {
-            session_operation_error(view, &format!("failed to background bash: {err}"));
-        }
-    }
-}
-
 fn abort_queued_edit(
     handle: &shell::SessionHandle,
     view: &mut dyn SessionView,
@@ -138,9 +88,15 @@ fn abort_queued_edit(
 
 impl SessionRuntime {
     fn route_input_is_control(input: &InputEvent) -> bool {
+        // Child submissions must reach their session guard immediately.
+        // Replaying them after a model switch can target a stale turn.
         matches!(
             input,
-            InputEvent::CtrlC { .. } | InputEvent::Eof | InputEvent::Error(_)
+            InputEvent::CtrlC { .. }
+                | InputEvent::Eof
+                | InputEvent::Error(_)
+                | InputEvent::SubagentSubmit { .. }
+                | InputEvent::SubagentSkillInvoke { .. }
         ) || matches!(
             input,
             InputEvent::Line(line)
@@ -223,10 +179,10 @@ impl SessionRuntime {
     }
 
     fn subagent_submit_blocked_reason(&self) -> Option<&'static str> {
+        // Manual compaction only rewrites the root session's history.
         if self.replace_phase.is_some()
             || delete_pending(&self.delete_rx, &self.after_cancel)
             || self.rewind_rx.is_some()
-            || self.compact_rx.is_some()
             || self.reload_rx.is_some()
             || self.route_receipt.is_some()
         {
@@ -234,6 +190,44 @@ impl SessionRuntime {
         } else {
             None
         }
+    }
+
+    async fn apply_new_session_choice(
+        &mut self,
+        worktree: bool,
+        remember: Option<crate::config::WorktreePreference>,
+        confirmed: bool,
+        view: &mut dyn SessionView,
+    ) {
+        if self.replace_phase.is_some() || delete_pending(&self.delete_rx, &self.after_cancel) {
+            session_operation_error(
+                view,
+                "session operation in progress. Wait for it to finish and try again.",
+            );
+            return;
+        }
+        if self.reload_rx.is_some() {
+            session_operation_error(
+                view,
+                "cannot start a new session while reload is running. Wait for it to finish and try again.",
+            );
+            return;
+        }
+        let dirty = if worktree {
+            let (in_git, dirty) = SessionRuntime::probe_git_state(self.handle.cwd()).await;
+            if !in_git {
+                session_operation_error(
+                    view,
+                    "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.",
+                );
+                return;
+            }
+            dirty
+        } else {
+            false
+        };
+        self.new_session_with_preference(worktree, dirty, remember, confirmed, view)
+            .await;
     }
 
     pub(crate) async fn dispatch_input(
@@ -576,6 +570,15 @@ impl SessionRuntime {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
                 None
             }
+            InputEvent::NewSessionDecision(choice) => {
+                if let Some(choice) = choice {
+                    if choice.source_session_id == self.handle.session_id() {
+                        self.apply_new_session_choice(choice.worktree, choice.remember, true, view)
+                            .await;
+                    }
+                }
+                None
+            }
             InputEvent::ForkCancel => {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
                 None
@@ -623,34 +626,7 @@ impl SessionRuntime {
                         }
                     }
                     crate::ui::WorktreeChoiceKind::New => {
-                        if self.replace_phase.is_some()
-                            || delete_pending(&self.delete_rx, &self.after_cancel)
-                        {
-                            session_operation_error(view, "session operation in progress. Wait for it to finish and try again.");
-                            return None;
-                        }
-                        if self.reload_rx.is_some() {
-                            session_operation_error(
-                                view,
-                                "cannot start a new session while reload is running. Wait for it to finish and try again.",
-                            );
-                            return None;
-                        }
-                        let dirty = if worktree {
-                            let (in_git, dirty) =
-                                SessionRuntime::probe_git_state(self.handle.cwd()).await;
-                            if !in_git {
-                                session_operation_error(
-                                    view,
-                                    "cannot create worktree: not in a git repository. Open a Git repository or omit --worktree.",
-                                );
-                                return None;
-                            }
-                            dirty
-                        } else {
-                            false
-                        };
-                        self.new_session_with_preference(worktree, dirty, remember, view)
+                        self.apply_new_session_choice(worktree, remember, false, view)
                             .await;
                     }
                 }
@@ -1056,25 +1032,6 @@ impl SessionRuntime {
                 }
                 None
             }
-            InputEvent::BackgroundActiveBash => {
-                let result = self.handle.background_active_bash().await;
-                report_background_bash_outcome(view, result);
-                None
-            }
-            InputEvent::BackgroundSubagentBash {
-                root_session_id,
-                session_id,
-            } => {
-                if !root_session_id.is_empty() && root_session_id != self.handle.session_id() {
-                    return None;
-                }
-                let result = self
-                    .handle
-                    .background_subagent_bash(&self.handle.session_id(), &session_id)
-                    .await;
-                report_background_bash_outcome(view, result);
-                None
-            }
             InputEvent::CtrlC {
                 queue_edit_aborted,
                 editing_prompt_id,
@@ -1139,17 +1096,6 @@ impl SessionRuntime {
                     || self.active_question.is_some()
                     || !self.queued_questions.is_empty();
                 self.cancel_route_input_replay(view);
-                if self.compact_rx.is_some() {
-                    self.queue.clear_unconfirmed();
-                    if queue_edit_aborted {
-                        restore_edit_stash(view, &edit_stash);
-                    }
-                    drop_root_permission_asks(self, view);
-                    cancel_all_question_asks(self, view);
-                    handle_ctrl_c(&self.handle, &mut self.cancel_wait, true, true, false, None);
-                    view.set_cancelling();
-                    return None;
-                }
                 let connecting = self.handle.extension_snapshot().in_flight.is_some();
                 let extension_busy = connecting
                     || self.mcp_rx.is_some()

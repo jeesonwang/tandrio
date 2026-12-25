@@ -24,7 +24,7 @@ pub struct ChildOwnershipGuard {
     leader_pid: i32,
     pgid: i32,
     ownership_valid: bool,
-    reaped: bool,
+    reaped: tokio_util::sync::CancellationToken,
 }
 
 impl ChildOwnershipGuard {
@@ -35,7 +35,7 @@ impl ChildOwnershipGuard {
             leader_pid,
             pgid: leader_pid,
             ownership_valid: true,
-            reaped: false,
+            reaped: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -46,7 +46,7 @@ impl ChildOwnershipGuard {
             leader_pid,
             pgid,
             ownership_valid,
-            reaped: false,
+            reaped: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -66,23 +66,44 @@ impl ChildOwnershipGuard {
         self.ownership_valid = false;
     }
 
+    // A process stalled in kernel I/O may outlive SIGKILL. Transfer ownership
+    // before returning so neither Drop nor another cleanup path waits or
+    // signals a PGID that the reaper may already have released.
+    fn defer_reap(&mut self) {
+        self.mark_ownership_lost();
+        if let Some(mut child) = self.child.take() {
+            let reaped = self.reap_notification();
+            if let Err(error) = std::thread::Builder::new()
+                .name("bash-reaper".into())
+                .spawn(move || {
+                    if child.wait().is_ok() {
+                        reaped.cancel();
+                    }
+                })
+            {
+                tracing::warn!(pid = self.leader_pid, %error, "failed to start child reaper");
+            }
+        }
+    }
+
     pub fn is_reaped(&self) -> bool {
-        self.reaped
+        self.reaped.is_cancelled()
+    }
+
+    pub(crate) fn reap_notification(&self) -> tokio_util::sync::CancellationToken {
+        self.reaped.clone()
     }
 }
 
 impl Drop for ChildOwnershipGuard {
     fn drop(&mut self) {
-        if self.ownership_valid && !self.reaped {
+        if self.ownership_valid && !self.is_reaped() {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
         }
-        if !self.reaped {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.wait();
-            }
-            self.reaped = true;
+        if !self.is_reaped() && self.child.is_some() {
+            let _ = reap_leader(self);
         }
     }
 }
@@ -107,11 +128,22 @@ pub fn spawn_pgid_leader_with_pipes(
     tokio::net::unix::pipe::Receiver,
     tokio::net::unix::pipe::Receiver,
 )> {
-    command.process_group(0);
+    // setsid makes the child both session and group leader. Calling setpgid
+    // first would make setsid fail and leave /dev/tty attached to the UI.
+    // SAFETY: the post-fork hook only calls async-signal-safe setsid and
+    // reads errno on failure. It takes no locks and allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-
+    let mut guard = ChildOwnershipGuard::new(command.spawn()?);
+    let child = guard.child.as_mut().expect("new guard owns the child");
     let stdout = child
         .stdout
         .take()
@@ -128,7 +160,6 @@ pub fn spawn_pgid_leader_with_pipes(
 
     let rx_stdout = tokio::net::unix::pipe::Receiver::from_owned_fd(stdout_fd)?;
     let rx_stderr = tokio::net::unix::pipe::Receiver::from_owned_fd(stderr_fd)?;
-    let guard = ChildOwnershipGuard::new(child);
     Ok((guard, rx_stdout, rx_stderr))
 }
 
@@ -170,30 +201,74 @@ pub fn poll_leader_unreaped(guard: &mut ChildOwnershipGuard) -> Option<LeaderExi
     }
 }
 
-pub async fn wait_leader_unreaped(
-    guard: &mut ChildOwnershipGuard,
-    mut stop_rx: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> LeaderExit {
+// A saved PGID can be reused. Never send a terminating signal to it, and
+// treat permission errors or missing metadata as unknown rather than dead.
+pub(crate) fn group_is_gone(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    // SAFETY: signal zero probes the existence of a process group only.
+    unsafe {
+        libc::kill(-pgid, 0) != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+
+const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn observe_exit(guard: &mut ChildOwnershipGuard) -> LeaderExit {
     loop {
         if let Some(exit) = poll_leader_unreaped(guard) {
             return exit;
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-            _ = async {
-                if let Some(stop) = &mut stop_rx { let _ = stop.await; }
-                else { std::future::pending::<()>().await; }
-            } => {
-                if guard.ownership_valid() {
-                    unsafe { libc::kill(-guard.pgid(), libc::SIGTERM); }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if poll_leader_unreaped(guard).is_none() {
-                        unsafe { libc::kill(-guard.pgid(), libc::SIGKILL); }
-                    }
-                }
-                stop_rx = None;
-            }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_after_kill(guard: &mut ChildOwnershipGuard, limit: Duration) -> LeaderExit {
+    match tokio::time::timeout(limit, observe_exit(guard)).await {
+        Ok(status) => status,
+        Err(_) => {
+            tracing::warn!(
+                pid = guard.leader_pid(),
+                "SIGKILL not confirmed, deferring reap"
+            );
+            guard.defer_reap();
+            LeaderExit::WaitError("SIGKILL not confirmed, process may still be running".into())
         }
+    }
+}
+
+/// Stop the controlled group and retain the leader until descendant cleanup.
+pub(crate) async fn stop_leader(guard: &mut ChildOwnershipGuard) -> LeaderExit {
+    if !guard.ownership_valid() {
+        return LeaderExit::OwnershipLost;
+    }
+    // SAFETY: the unreaped leader anchors this private process group.
+    unsafe {
+        libc::kill(-guard.pgid(), libc::SIGTERM);
+    }
+    if let Ok(status) = tokio::time::timeout(crate::tasks::SIGTERM_GRACE, observe_exit(guard)).await
+    {
+        return status;
+    }
+    // SAFETY: observe_exit has not reaped the leader.
+    unsafe {
+        libc::kill(-guard.pgid(), libc::SIGKILL);
+    }
+    wait_after_kill(guard, KILL_REAP_TIMEOUT).await
+}
+
+pub async fn wait_leader_unreaped(
+    guard: &mut ChildOwnershipGuard,
+    stop_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> LeaderExit {
+    let Some(stop) = stop_rx else {
+        return observe_exit(guard).await;
+    };
+    tokio::select! {
+        biased;
+        status = observe_exit(guard) => status,
+        _ = stop => stop_leader(guard).await,
     }
 }
 
@@ -347,20 +422,86 @@ pub async fn terminate_controlled_pgid(
 }
 
 pub fn reap_leader(guard: &mut ChildOwnershipGuard) -> io::Result<ExitStatus> {
-    if guard.reaped {
+    if guard.is_reaped() {
         return Err(io::Error::other("already reaped"));
     }
-    guard.reaped = true;
-    if let Some(mut child) = guard.child.take() {
-        child.wait()
-    } else {
-        Err(io::Error::other("child process handle missing or consumed"))
+    let child = guard
+        .child
+        .as_mut()
+        .ok_or_else(|| io::Error::other("child process handle missing or consumed"))?;
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            guard.reaped.cancel();
+            guard.ownership_valid = false;
+            guard.child.take();
+            Ok(status)
+        }
+        Ok(None) => {
+            guard.defer_reap();
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "child reap deferred",
+            ))
+        }
+        Err(err) => {
+            guard.defer_reap();
+            Err(err)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shell_leader_runs_in_a_private_session_and_process_group() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("read -r line").stdin(Stdio::piped());
+        let (mut guard, _stdout, _stderr) = spawn_pgid_leader_with_pipes(command).unwrap();
+        let pid = guard.leader_pid();
+        // SAFETY: both calls only query the identity of our own child.
+        assert_eq!(unsafe { libc::getsid(pid) }, pid);
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        drop(guard.child.as_mut().unwrap().stdin.take());
+        wait_leader_unreaped(&mut guard, None).await;
+        reap_leader(&mut guard).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_kill_hands_off_without_blocking_drop() {
+        // A live child stands in for a leader that is still not waitable after KILL.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("1").process_group(0);
+        let mut guard = ChildOwnershipGuard::new(cmd.spawn().unwrap());
+        let pid = guard.leader_pid();
+        let started = std::time::Instant::now();
+        let reaped = guard.reap_notification();
+        let result = wait_after_kill(&mut guard, Duration::from_millis(20)).await;
+        assert!(!reaped.is_cancelled());
+        assert!(matches!(result, LeaderExit::WaitError(_)));
+        assert!(!guard.ownership_valid());
+        assert!(guard.child.is_none());
+        assert!(
+            terminate_controlled_pgid(&mut guard, true)
+                .await
+                .cleanup_unconfirmed
+        );
+        drop(guard);
+        assert!(started.elapsed() < Duration::from_millis(800));
+        tokio::time::timeout(Duration::from_secs(3), reaped.cancelled())
+            .await
+            .unwrap();
+        assert!(group_is_gone(pid));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            // SAFETY: signal zero only checks for existence.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("detached thread must finish reaping");
+    }
 
     #[test]
     fn cancelled_leader_waits_do_not_occupy_blocking_pool() {

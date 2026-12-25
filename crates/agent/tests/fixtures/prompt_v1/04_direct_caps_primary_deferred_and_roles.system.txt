@@ -46,6 +46,7 @@ When working in a git repository (which may have uncommitted changes):
 - Explore with `read_file` instead of `cat`/`head`/`tail` in the shell.
 - If a long line is truncated, use `bash` to inspect a slice only when permitted. Search results and shell output do not count as prior reads.
 - Use `bash` only when a real shell is required. Never use shell output (`echo`, `printf`) to talk to the user; reply directly.
+- For long or unpredictable `bash` commands, set `block_until_ms` by default. Use `30000` to wait up to 30 seconds before continuing in the background or `0` to start in the background immediately.
 - File tools run immediately without waiting for background jobs; check completion before reading files a background job is still writing.
 - When a specialized tool exists for an action, use it instead of shell.
 

@@ -5294,6 +5294,8 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     let sk_tasks = f1.observed(&sk_sid).tasks.clone().unwrap();
     assert_eq!(sk_tasks.running_snapshots().len(), 1);
 
+    let victim_task_id = iw_tasks.running_snapshots()[0].id.clone();
+    let sibling_task_id = sk_tasks.running_snapshots()[0].id.clone();
     // Spawn /root/newcomer -> Tier 2 evicts /root/int_w (oldest LRU), stopping int_w's bg bash while sib_keep's continues!
     c1.spawn_agent(
         "newcomer",
@@ -5319,6 +5321,25 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         1,
         "sibling bg bash must continue after victim eviction"
     );
+    // The parent should learn which task stopped even if it never queries
+    // the evicted worker again. No command contents or sibling IDs are needed.
+    wait_until_async("eviction notice reached parent history", || async {
+        f1.read_agent_messages_on_root().await.iter().any(|m| {
+            m.kind == AgentMessageKind::Message
+                && m.sender_path == "/root/int_w"
+                && m.body.contains(&victim_task_id)
+        })
+    })
+    .await;
+    let mail = f1.read_agent_messages_on_root().await;
+    let notices = mail
+        .iter()
+        .filter(|m| m.kind == AgentMessageKind::Message && m.body.contains(&victim_task_id))
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].body.contains("resident limit"));
+    assert!(notices[0].body.contains("stopped"));
+    assert!(!notices[0].body.contains(&sibling_task_id));
     std::fs::write(&sib_go, b"go").unwrap();
     std::fs::write(&bg_keep_go, b"go").unwrap();
     f1.root_handle.shutdown().await.unwrap();
@@ -10855,14 +10876,18 @@ async fn bash_only_role_cannot_start_unobservable_background_tasks() {
     .await;
     let _ = prompt_outcome(&f.root_handle, "fg", "check").await;
     let child = wait_for_status(f.control().as_ref(), "/root/fg", AgentStatus::Completed).await;
-    assert!(!child.can_background_bash);
+    let record = f.store().read_record(&child.session_id).unwrap();
+    assert!(!record.creation_config.can_background_bash);
     let reqs = f.child_probes.lock().unwrap()["foreground"][0].captured_requests();
     let spec = reqs[0].tools.iter().find(|t| t.name == "bash").unwrap();
     assert!(!spec.description.contains("get_task_output"));
     assert!(spec.parameters["properties"]
         .get("block_until_ms")
         .is_none());
-    assert!(reqs[1].items.iter().any(|i|matches!(i,ConversationItem::ToolResult(t) if t.tool_call_id=="attempt" && t.ok==Some(false))));
+    assert!(reqs[1].items.iter().any(|item| matches!(
+        item, ConversationItem::ToolResult(t) if t.tool_call_id == "attempt" && t.ok == Some(false)
+    )));
+    assert!(f.root_handle.list_tree_tasks().await.unwrap().is_empty());
     f.root_handle.shutdown_tree_with_report().await.unwrap();
 }
 
@@ -11245,4 +11270,135 @@ async fn check_human_interrupt_before_release(host: bool) {
             && !context.contains("discard followup")
     );
     gf.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_parallel_kill_preserves_the_confirmed_stop_receipt() {
+    let start = Arc::new(Notify::new());
+    let (tx, rx) = oneshot::channel();
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call(
+                "bg",
+                "bash",
+                json!({
+                    "command":"trap '' TERM; echo ready > started; sleep 9", "block_until_ms":0
+                }),
+            )]),
+            ScriptedResponse::DeferredEvents {
+                started: start.clone(),
+                events: rx,
+            },
+            ScriptedResponse::HangUntilCancel,
+        ],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    let h = &f.root_handle;
+    let tasks = h.tasks().unwrap();
+    let turn = begin_prompt(h, "p", "go");
+    timeout(Duration::from_secs(5), start.notified())
+        .await
+        .unwrap();
+    wait_until("child has installed its TERM trap", || {
+        f.cwd.join("started").exists()
+    })
+    .await;
+    let id = tasks.running_snapshots()[0].id.clone();
+    let ScriptedResponse::Events(events) = calls_response(vec![
+        tool_call("kill", "kill_task", json!({"task_id":id})),
+        tool_call("read", "read_file", json!({"file_path":"started"})),
+    ]) else {
+        unreachable!()
+    };
+    tx.send(events).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while tasks.stop_reason(&id).is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (respond_to, ack) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to,
+    });
+    timeout(Duration::from_secs(5), ack).await.unwrap().unwrap();
+    assert_eq!(turn.await.unwrap(), TurnOutcome::Cancelled);
+    assert!(h.items().await.unwrap().iter().any(|row| matches!(row,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "kill" && r.outcome == Some(InvocationOutcome::Succeeded)
+    )));
+    assert_eq!(
+        tasks.record_snapshot(&id).unwrap().termination,
+        Some(tools::TerminationReason::ModelStopped)
+    );
+    h.retire().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_parallel_spawn_preserves_accepted_child_receipt() {
+    let release = Arc::new(Notify::new());
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![
+                tool_call(
+                    "spawn",
+                    "spawn_agent",
+                    json!({"task_name":"worker","message":"go","fork_turns":"none"}),
+                ),
+                tool_call("read", "read_file", json!({"file_path":"missing"})),
+            ]),
+            ScriptedResponse::HangUntilCancel,
+        ],
+        vec![(
+            "default",
+            vec![vec![gated_text(
+                Arc::new(Notify::new()),
+                release.clone(),
+                "child finished",
+            )]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    // Cancel on the first published Running event, before the coordinator
+    // necessarily sees the spawn receipt.
+    let mut events = f.root_handle.subscribe().unwrap();
+    let h = f.root_handle.clone();
+    let (respond_to, ack) = oneshot::channel();
+    let watcher = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if matches!(event,SessionEvent::SubagentUpdated{snapshot} if snapshot.status == AgentStatus::Running && snapshot.canonical_path == "/root/worker")
+            {
+                h.send(SessionCommand::Cancel {
+                    drop_queue: true,
+                    quiet_drop: true,
+                    respond_to,
+                });
+                return;
+            }
+        }
+    });
+    let turn = begin_prompt(&f.root_handle, "p", "go");
+    timeout(Duration::from_secs(5), ack).await.unwrap().unwrap();
+    watcher.await.unwrap();
+    assert_eq!(turn.await.unwrap(), TurnOutcome::Cancelled);
+    release.notify_one();
+    wait_for_settled_message(
+        f.control().as_ref(),
+        "/root/worker",
+        AgentStatus::Completed,
+        "child finished",
+    )
+    .await;
+    assert!(f.root_handle.items().await.unwrap().iter().any(|i|matches!(i,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "spawn" && r.outcome == Some(InvocationOutcome::Succeeded)
+        && r.content.contains("/root/worker")
+    )));
+    f.root_handle.retire().await.unwrap();
 }

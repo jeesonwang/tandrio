@@ -195,12 +195,6 @@ pub trait SessionView: Send {
         let _ = (session_id, agent_path);
     }
     fn clear_todos(&mut self) {}
-    fn foreground_bash_spawned(&mut self, call_id: &str) {
-        let _ = call_id;
-    }
-    fn foreground_bash_cleared(&mut self, call_id: &str) {
-        let _ = call_id;
-    }
     fn set_history_notice(&mut self, _notice: Option<HistoryNotice>) {}
     fn reset_for_session(&mut self) {}
     fn reset_usage(&mut self);

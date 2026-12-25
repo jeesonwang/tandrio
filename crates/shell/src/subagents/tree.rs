@@ -340,10 +340,6 @@ impl TreeNode {
                 self.segment_elapsed_ms
             },
             waiting_for_approval: resident && waiting_for_approval,
-            can_background_bash: self
-                .creation_config
-                .as_ref()
-                .is_none_or(|cfg| cfg.can_background_bash),
         }
     }
 }
@@ -1184,6 +1180,10 @@ pub(super) type ClaimedWake = (
     NextAgentTurn,
 );
 
+// The actor and the event stream can both observe the same terminal turn.
+// Serialize the first durable write without holding the tree across file I/O.
+pub(super) type TerminalMailSlot = Arc<Mutex<Option<uuid::Uuid>>>;
+
 /// Shared in-memory state of one agent tree; mutations hold `std::sync::Mutex<TreeState>` briefly
 /// and never across `.await`.
 #[derive(Debug)]
@@ -1203,6 +1203,7 @@ pub struct TreeState {
     pub runtimes_by_session: HashMap<String, ResidentRuntime>,
     pub(crate) pending_initial_turns: HashMap<String, PendingInitialTurn>,
     admitted_turns: HashMap<(String, String), AdmittedTurn>,
+    terminal_mail: HashMap<(String, String), TerminalMailSlot>,
     ops_table: HashMap<IdempotencyKey, OpEntry>,
 }
 
@@ -1239,6 +1240,7 @@ impl TreeState {
             runtimes_by_session,
             pending_initial_turns: HashMap::new(),
             admitted_turns: HashMap::new(),
+            terminal_mail: HashMap::new(),
             ops_table: HashMap::new(),
         }
     }
@@ -1780,6 +1782,28 @@ impl TreeState {
         Ok(())
     }
 
+    pub(super) fn terminal_mail_slot(
+        &mut self,
+        sid: &str,
+        generation: u64,
+        turn: &str,
+    ) -> Option<TerminalMailSlot> {
+        let key = (sid.to_owned(), turn.to_owned());
+        let eligible = match self.admitted_turns.get(&key) {
+            Some(entry) => {
+                entry.runtime_gen == generation
+                    && !entry.result_delivered
+                    && entry.initiator_session_id.is_some()
+            }
+            // A newly spawned child can finish before its acceptance is committed.
+            None => self
+                .pending_initial_turns
+                .get(sid)
+                .is_some_and(|entry| entry.runtime_gen == generation && entry.turn_id == turn),
+        };
+        eligible.then(|| self.terminal_mail.entry(key).or_default().clone())
+    }
+
     pub(super) fn settled_status(&self, sid: &str, turn_id: &str) -> Option<AgentStatus> {
         self.admitted_turns
             .get(&(sid.into(), turn_id.into()))?
@@ -1941,6 +1965,7 @@ impl TreeState {
             return TerminalDisposition::Duplicate;
         }
         admitted.result_delivered = true;
+        self.terminal_mail.remove(&key);
         let initiator_session_id = admitted.initiator_session_id.clone();
         let agent_status = agent_status_from_turn_status(status);
         let committed = admitted.committed_assistant_message.take();

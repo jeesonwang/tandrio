@@ -40,7 +40,7 @@ fn normalize_recent_session_path(cwd: &Path, raw: &str) -> Option<String> {
 impl TuiView {
     pub(super) fn slash_card_open(&self) -> bool {
         self.permission.is_none()
-            && self.overlays.delete.is_none()
+            && self.overlays.session_confirm.is_none()
             && self.overlays.resume.is_none()
             && self.overlays.prompt_history.is_none()
             && self.overlays.rewind.is_none()

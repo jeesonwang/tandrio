@@ -35,7 +35,9 @@ Call `send_agent_message` with `target`, `message` and `mode`. The response incl
 | `queue` | Give the child another task to process after the current one. |
 | `note` | Provide information without starting a turn. Only this mode can target `/root`. |
 
-Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input can interrupt a wait at `/root` with `timed_out = false`, so check the message before treating the work as complete. Use `get_task_output` separately for background Bash tasks.
+Tandrio saves pending child results and notes accepted for unloaded agents. When you resume the original session, the recipient can receive these messages on its next turn. A restored note does not start a turn. Cancelling a turn after a coordination tool has taken effect keeps the tool’s receipt in the conversation.
+
+Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input in the waiting agent’s own session can interrupt its wait with `timed_out = false`, so check the message before treating the work as complete. Use `get_task_output` separately for background Bash tasks.
 
 By default, omitting `timeout_ms` waits up to **30 seconds**. Tandrio raises values from 0 through 9,999 to **10 seconds**. It rejects negative values and values above **3,600,000 ms** (1 hour). A message or completion can end the wait earlier. See [subagent limits](configuration.md#subagent-limits) to change these defaults.
 
@@ -45,7 +47,7 @@ Use `list_agents` to inspect resident agents. For finished turns it includes `la
 
 A child can delegate when its [role](configuration.md#custom-subagent-roles) permits delegation and it has access to `spawn_agent`. A grandchild such as `/root/review/tests` shares the same capacity limit as its parent.
 
-The default is **6 resident subagents** across the tree. The root is excluded. Idle residents and pending slot reservations count toward the limit. Tandrio can unload an eligible idle agent to make room. If no slot is available and no agent can be unloaded, a new spawn can fail. Set `[subagents]` → `max_resident = 0` to disable spawning.
+The default is **6 resident subagents** across the tree. The root is excluded. Idle residents and pending slot reservations count toward the limit. Tandrio can unload an eligible idle agent to make room. It prefers agents without active background tasks. The agent’s parent receives a note listing the background Bash tasks stopped by eviction. If cleanup only partially succeeds, the note also identifies tasks that may still be running. If no slot is available and no agent can be unloaded, a new spawn can fail. Set `[subagents]` → `max_resident = 0` to disable spawning.
 
 An unloaded agent can resume on a follow-up if Tandrio can rebuild its saved configuration and obtain a slot. If the saved configuration can no longer be restored, start a new child and include the context it needs.
 

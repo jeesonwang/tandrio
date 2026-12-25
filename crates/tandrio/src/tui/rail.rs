@@ -543,7 +543,6 @@ mod tests {
             segment_started_at: started.map(str::to_string),
             segment_elapsed_ms: None,
             waiting_for_approval: false,
-            can_background_bash: true,
         }
     }
 

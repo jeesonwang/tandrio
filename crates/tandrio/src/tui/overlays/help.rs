@@ -668,6 +668,23 @@ mod tests {
     }
 
     #[test]
+    fn help_search_finds_ctrl_backspace_by_key_and_modifier() {
+        let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows("sess");
+        let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
+        for query in ["Ctrl+Backspace", "ctrl+", "Backspace"] {
+            let mut list = ModalListState::new();
+            push_query_paste(&mut list, query.chars());
+            assert!(
+                visible_rows(&groups, &list).iter().any(|row| matches!(
+                    row,
+                    VisibleRow::Leaf { item_id, .. } if item_id == "Ctrl+Backspace"
+                )),
+                "missing delete-previous-word shortcut for {query}"
+            );
+        }
+    }
+
+    #[test]
     fn help_right_expands_enter_and_left_collapses_it() {
         let mut state = HelpState {
             session_id: "sess".into(),

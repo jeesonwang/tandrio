@@ -519,18 +519,6 @@ impl SessionActor {
                     correlation,
                 });
             }
-            tools::TaskLifecycleEvent::ForegroundSpawned { call_id } => {
-                let _ = self
-                    .turn_ctx
-                    .events
-                    .send(SessionEvent::ForegroundBashSpawned { call_id });
-            }
-            tools::TaskLifecycleEvent::ForegroundCleared { call_id } => {
-                let _ = self
-                    .turn_ctx
-                    .events
-                    .send(SessionEvent::ForegroundBashCleared { call_id });
-            }
         }
     }
 
@@ -559,8 +547,6 @@ impl SessionActor {
             tools::TaskLifecycleEvent::Completed(complete) => {
                 self.coordinator.lock().unwrap().on_task_completed(complete);
             }
-            tools::TaskLifecycleEvent::ForegroundSpawned { .. }
-            | tools::TaskLifecycleEvent::ForegroundCleared { .. } => {}
         }
     }
 
@@ -6523,10 +6509,6 @@ impl SessionActor {
             SessionCommand::KillSessionTask { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
-            SessionCommand::BackgroundActiveBash { respond_to } => {
-                let _ =
-                    respond_to.send(Err(tools::TransferError::Other("session shut down".into())));
-            }
             SessionCommand::DrainAgentInbox { accept, .. } => {
                 let _ = accept.send(Err("session shut down".into()));
             }
@@ -9418,10 +9400,6 @@ impl SessionActor {
                 });
                 None
             }
-            Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
-                let _ = respond_to.send(Err(tools::TransferError::NoActiveSpawnedBash));
-                None
-            }
             Some(SessionCommand::ExtensionCompleted {
                 operation_id,
                 epoch,
@@ -9900,9 +9878,6 @@ impl SessionActor {
                                 tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
                             let _ = respond_to.send(Ok(outcome));
                         });
-                    }
-                    Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
-                        let _ = respond_to.send(Err(tools::TransferError::NoActiveSpawnedBash));
                     }
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,
@@ -11017,24 +10992,6 @@ impl SessionActor {
                             .kill_with_origin(&task_id, tools::StopOrigin::User)
                             .await;
                         let _ = respond_to.send(Ok(outcome));
-                    });
-                }
-                Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
-                    let effective = self.turn_ctx.effective_policy();
-                    let (_, denied) = super::tool_calls::evaluate_effective_policy(
-                        &effective,
-                        "bash",
-                        &[tools::ToolAccess::Bash(String::new())],
-                        &self.turn_ctx.cwd,
-                    );
-                    if let Some(reason) = denied {
-                        let _ = respond_to.send(Err(tools::TransferError::Other(reason)));
-                        continue;
-                    }
-                    let bash = self.turn_ctx.bridge.bash.clone();
-                    tokio::spawn(async move {
-                        let result = bash.transfer_all().await;
-                        let _ = respond_to.send(result);
                     });
                 }
                 Some(SessionCommand::Shutdown) => {

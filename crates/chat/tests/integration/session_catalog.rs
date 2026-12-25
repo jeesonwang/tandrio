@@ -1093,3 +1093,90 @@ fn inspect_resume_candidate_skips_headless_even_with_corrupt_trailing_records() 
         )))
     ));
 }
+
+#[tokio::test]
+async fn damaged_manifest_recovers_only_with_a_proven_local_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let workspace = workspace_for(&cwd);
+    let layout = SessionStorageLayout { root: cwd.clone() };
+    let (id, path) = create_session(&layout, &workspace).unwrap();
+    write_transcript(&path, Some(&cwd), Some("local transcript"));
+    let manifest = session_manifest_path(&path);
+    let catalog = SessionCatalog::new(layout);
+    fs::write(&manifest, b"{broken").unwrap();
+    let snapshot = catalog.snapshot_workspace(&workspace).unwrap();
+    assert_eq!(snapshot.session_ids, [id.clone()]);
+    assert_eq!(snapshot.diagnostics.len(), 1);
+    assert_eq!(fs::read(&manifest).unwrap(), b"{broken");
+    let handle = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    handle.shutdown_history().await.unwrap();
+    let healed = catalog.snapshot_workspace(&workspace).unwrap();
+    assert_eq!(healed.session_ids, [id.clone()]);
+    assert!(healed.diagnostics.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(json["session_id"], id);
+    assert_eq!(json["directory_hash"], cwd_hash(&cwd).unwrap());
+    // An incomplete document with an explicit foreign namespace must stay hidden.
+    let foreign = br#"{"namespace":"remote-1"}"#;
+    fs::write(&manifest, foreign).unwrap();
+    assert!(catalog
+        .snapshot_workspace(&workspace)
+        .unwrap()
+        .session_ids
+        .is_empty());
+    let handle = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    handle.shutdown_history().await.unwrap();
+    assert_eq!(fs::read(manifest).unwrap(), foreign);
+}
+
+#[tokio::test]
+async fn partial_manifest_repair_keeps_lineage_title_and_valid_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let extra = cwd.join("extra");
+    fs::create_dir(&extra).unwrap();
+    let workspace =
+        WorkspaceIdentity::new("native".into(), cwd.clone(), vec![extra.clone()]).unwrap();
+    let layout = SessionStorageLayout { root: cwd.clone() };
+    let (id, path) = create_session(&layout, &workspace).unwrap();
+    write_transcript(&path, Some(&cwd), None);
+    let manifest = session_manifest_path(&path);
+    let parent = Uuid::now_v7().to_string();
+    chat::set_manifest_parent_session_id(&path, &parent).unwrap();
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    for bad_title in [true, false] {
+        let mut damaged = original.clone();
+        damaged["title"] = if bad_title {
+            serde_json::json!(42)
+        } else {
+            serde_json::json!("fork title")
+        };
+        damaged["updated_at"] = serde_json::json!(false);
+        damaged["roots"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("relative"));
+        fs::write(&manifest, serde_json::to_vec(&damaged).unwrap()).unwrap();
+        let handle = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        handle.shutdown_history().await.unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(saved["session_id"], id);
+        assert_eq!(saved["namespace"], "native");
+        assert_eq!(saved["roots"], serde_json::json!([cwd, extra]));
+        assert_eq!(
+            saved["title"].as_str(),
+            (!bad_title).then_some("fork title")
+        );
+        assert_eq!(
+            chat::read_manifest_parent_session_id(&path).as_deref(),
+            Some(parent.as_str())
+        );
+    }
+}

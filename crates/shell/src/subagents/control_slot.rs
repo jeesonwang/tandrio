@@ -252,19 +252,6 @@ impl AgentControl for AgentControlSlot {
             .await
     }
 
-    async fn background_subagent_bash(
-        &self,
-        root_session_id: &str,
-        target_session_id: &str,
-    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
-        let control = self
-            .bound()
-            .map_err(|err| tools::TransferError::Other(err.to_string()))?;
-        control
-            .background_subagent_bash(root_session_id, target_session_id)
-            .await
-    }
-
     async fn association(
         &self,
         parent: &std::path::Path,

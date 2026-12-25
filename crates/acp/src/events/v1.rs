@@ -540,8 +540,6 @@ impl V1Events {
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
             | SessionEvent::BackgroundWakeStarted { .. }
-            | SessionEvent::ForegroundBashSpawned { .. }
-            | SessionEvent::ForegroundBashCleared { .. }
             | SessionEvent::EffectivePermissionModeChanged { .. } => Vec::new(),
         };
         Ok((updates, refs))

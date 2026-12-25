@@ -12,6 +12,7 @@ use std::{
 
 pub struct SessionPage {
     pub items: Vec<SessionDescriptor>,
+    pub diagnostics: Vec<String>,
     pub next_cursor: Option<String>,
 }
 
@@ -82,7 +83,7 @@ impl SessionCatalogService {
         if cwd.is_some_and(|path| !path.is_absolute()) {
             return Err(ProtocolError::invalid_params("cwd must be absolute"));
         }
-        let (snapshot, offset) = if let Some(cursor) = cursor {
+        let (snapshot, offset, diagnostics) = if let Some(cursor) = cursor {
             let cursors = self.cursors.lock().expect("catalog cursors");
             let (bound, snapshot, offset) = cursors
                 .get(cursor)
@@ -92,18 +93,22 @@ impl SessionCatalogService {
                     "catalog cursor belongs to another connection",
                 ));
             }
-            (snapshot.clone(), *offset)
+            (snapshot.clone(), *offset, Vec::new())
         } else {
-            (
-                workspace
-                    .map_or_else(
-                        || self.catalog.snapshot_namespace(namespace),
-                        |workspace| self.catalog.snapshot_workspace(workspace),
-                    )
-                    .map_err(|_| ProtocolError::invalid_params("catalog workspace unavailable"))?
-                    .snapshot_id,
-                0,
-            )
+            let snapshot = workspace
+                .map_or_else(
+                    || self.catalog.snapshot_namespace(namespace),
+                    |workspace| self.catalog.snapshot_workspace(workspace),
+                )
+                .map_err(|_| ProtocolError::invalid_params("catalog workspace unavailable"))?;
+            // Unscoped scans can encounter files outside this connection's
+            // namespace. Never disclose their session IDs or directory hashes.
+            let diagnostics = if workspace.is_none() && !snapshot.diagnostics.is_empty() {
+                vec!["Some session manifests could not be verified. List a specific workspace for details.".into()]
+            } else {
+                snapshot.diagnostics
+            };
+            (snapshot.snapshot_id, 0, diagnostics)
         };
         let page = self
             .catalog
@@ -123,6 +128,7 @@ impl SessionCatalogService {
         };
         Ok(SessionPage {
             items: page.items,
+            diagnostics,
             next_cursor,
         })
     }

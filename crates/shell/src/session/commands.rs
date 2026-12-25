@@ -716,9 +716,6 @@ pub enum SessionCommand {
         task_id: String,
         respond_to: oneshot::Sender<Result<tools::KillOutcome, String>>,
     },
-    BackgroundActiveBash {
-        respond_to: oneshot::Sender<Result<tools::BackgroundTransferOutcome, tools::TransferError>>,
-    },
     DrainAgentInbox {
         wake_if_idle: bool,
         turn_id: Option<String>,

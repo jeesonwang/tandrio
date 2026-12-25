@@ -27,27 +27,6 @@ impl TuiView {
     }
 
     pub(super) fn handle_input_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
-        let is_exact_ctrl_b = (key.code == KeyCode::Char('\u{0002}') && key.modifiers.is_empty())
-            || (matches!(key.code, KeyCode::Char('b' | 'B'))
-                && key.modifiers == KeyModifiers::CONTROL);
-        if is_exact_ctrl_b && self.can_ctrl_b_background() {
-            if self.subagent_view_stack.is_empty() {
-                return Some(InputEvent::BackgroundActiveBash);
-            }
-            let (root_session_id, session_id, _, _) = self.active_subagent_target()?;
-            if session_id.is_empty() {
-                self.toast(
-                    "Subagent session unavailable",
-                    Duration::from_secs(2),
-                    ToastKind::Info,
-                );
-                return None;
-            }
-            return Some(InputEvent::BackgroundSubagentBash {
-                root_session_id,
-                session_id,
-            });
-        }
         if image_paste_key(&key) {
             self.begin_clipboard_image_paste();
             return None;

@@ -11,8 +11,7 @@ pub enum DeliveryProofKind {
     NoticeSeq(u64),
     ToolResultCallId(String),
     /// Settled before restart without an inline proof in live history
-    /// (e.g. `InterruptedOnRestart` or already absorbed into a compaction
-    /// summary); must not be re-queued on rewind.
+    /// (e.g. already absorbed into a compaction summary). Do not requeue on rewind.
     RestoredSettled,
 }
 
@@ -81,6 +80,35 @@ impl SessionTaskCoordinator {
             last_committed_prompt_index: None,
             auto_wake_suppressed: false,
         }
+    }
+
+    // Keep rewind proofs for the same bounded history as the log store.
+    // A tool result can precede its completion event; keep that binding
+    // until the event arrives so it cannot trigger a duplicate notice.
+    fn prune_history(&mut self) {
+        let limit = tools::task_logs::MAX_DELIVERED_HISTORY;
+        if self.task_order.len() <= limit {
+            return;
+        }
+        let mut settled: Vec<_> = self
+            .task_order
+            .iter()
+            .filter_map(|id| {
+                let record = &self.tasks[id];
+                let completion = record.completion.as_ref()?;
+                matches!(
+                    record.delivery,
+                    DeliveryState::Delivered { .. } | DeliveryState::DiscardedBranch
+                )
+                .then_some((completion.snapshot.finished_at_ms, id))
+            })
+            .collect();
+        settled.sort_by_key(|(finished, _)| *finished);
+        let excess = settled.len().saturating_sub(limit);
+        for (_, id) in settled.into_iter().take(excess) {
+            self.tasks.remove(id);
+        }
+        self.task_order.retain(|id| self.tasks.contains_key(id));
     }
 
     /// Restore task ownership and delivery proofs from durable records and
@@ -267,6 +295,7 @@ impl SessionTaskCoordinator {
         if !snapshots.is_empty() {
             self.auto_wake_suppressed = true;
         }
+        self.prune_history();
     }
 
     pub fn on_task_started(
@@ -325,6 +354,7 @@ impl SessionTaskCoordinator {
                 },
             );
         }
+        self.prune_history();
     }
 
     pub fn on_terminal_tool_result_persisted(
@@ -366,6 +396,7 @@ impl SessionTaskCoordinator {
                 registry.mark_delivered(task_id);
             }
         }
+        self.prune_history();
     }
 
     pub fn reserve_next_batch(
@@ -512,6 +543,7 @@ impl SessionTaskCoordinator {
                 }
             }
         }
+        self.prune_history();
     }
 
     pub fn rollback_reservation(&mut self, batch_ids: &[String], delivery_id: &str) {
@@ -664,6 +696,7 @@ impl SessionTaskCoordinator {
         self.last_committed_prompt_index = chat::rewind::indexed_prompt_indices(surviving_items)
             .last()
             .copied();
+        self.prune_history();
     }
 }
 
@@ -736,6 +769,27 @@ pub fn completion_to_notice_entry(
 mod tests {
     use super::*;
     use tools::{TaskPhase, TaskRecordSnapshot, TaskRegistry};
+
+    #[test]
+    fn delivered_history_is_bounded_without_dropping_pending_tasks() {
+        let mut coordinator = SessionTaskCoordinator::new();
+        let registry = TaskRegistry::new();
+        let limit = tools::task_logs::MAX_DELIVERED_HISTORY;
+        let mut history = (0..=limit)
+            .map(|i| dummy_snapshot(&format!("t{i}"), TerminationReason::Exited(0)))
+            .collect::<Vec<_>>();
+        let mut pending = dummy_snapshot("pending", TerminationReason::InterruptedOnRestart);
+        pending.needs_model_delivery = true;
+        history.insert(0, pending);
+        coordinator.restore_from_history(&history, &[], &registry);
+        assert_eq!(coordinator.task_order.len(), limit + 1);
+        assert_eq!(coordinator.tasks.len(), limit + 1);
+        assert!(coordinator.get_task("t0").is_none());
+        assert!(matches!(
+            coordinator.get_task("pending").unwrap().delivery,
+            DeliveryState::Pending
+        ));
+    }
 
     fn dummy_snapshot(id: &str, termination: TerminationReason) -> TaskRecordSnapshot {
         TaskRecordSnapshot {

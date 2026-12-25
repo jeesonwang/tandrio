@@ -458,10 +458,7 @@ impl CommandExecutor {
             None,
             cell.connection_id(),
         )?;
-        if page.items.is_empty() {
-            return Ok(done("no resumable sessions".into()));
-        }
-        let lines: Vec<_> = page
+        let mut lines: Vec<_> = page
             .items
             .iter()
             .map(|item| {
@@ -472,6 +469,10 @@ impl CommandExecutor {
                 )
             })
             .collect();
+        if lines.is_empty() {
+            lines.push("no resumable sessions".into());
+        }
+        lines.extend(page.diagnostics);
         Ok(done(lines.join("\n")))
     }
 

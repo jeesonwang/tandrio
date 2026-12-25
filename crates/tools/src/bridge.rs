@@ -36,129 +36,28 @@ struct ForegroundSlot {
     cancel: CancellationToken,
 }
 
-enum ForegroundBashEntry {
-    Spawned {
-        call_id: String,
-        pgid: i32,
-        transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
-    },
-    Transferring {
-        call_id: String,
-    },
-    Transferred {
-        call_id: String,
-    },
-    Finishing {
-        call_id: String,
-        pgid: i32,
-    },
-}
-
-impl ForegroundBashEntry {
-    fn call_id(&self) -> &str {
-        match self {
-            Self::Spawned { call_id, .. }
-            | Self::Transferring { call_id }
-            | Self::Transferred { call_id }
-            | Self::Finishing { call_id, .. } => call_id,
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub enum ActiveBashCallState {
-    #[default]
-    Idle,
-    Spawned {
-        call_id: String,
-        pgid: i32,
-        transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
-    },
-    Transferring {
-        call_id: String,
-    },
-    Transferred {
-        call_id: String,
-    },
-    Finishing {
-        call_id: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BackgroundTransferOutcome {
-    pub task_ids: Vec<String>,
-    pub remaining_foreground: usize,
-    pub failure_reason: Option<String>,
-}
-
-#[derive(Debug)]
-pub struct TransferRequest {
-    pub reply_to: tokio::sync::oneshot::Sender<Result<String, TransferError>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TransferError {
-    #[error("no active spawned bash process to background")]
-    NoActiveSpawnedBash,
-    #[error("bash process is already finishing")]
-    AlreadyFinishing,
-    #[error("bash process was already transferred")]
-    AlreadyTransferred,
-    #[error("capacity full: {0}")]
-    CapacityFull(String),
-    #[error("{0}")]
-    Other(String),
-}
-
-impl From<&str> for TransferError {
-    fn from(s: &str) -> Self {
-        Self::Other(s.to_string())
-    }
-}
-
-impl From<String> for TransferError {
-    fn from(s: String) -> Self {
-        Self::Other(s)
-    }
-}
-
-impl From<crate::tasks::CapacityError> for TransferError {
-    fn from(err: crate::tasks::CapacityError) -> Self {
-        Self::CapacityFull(err.to_string())
-    }
-}
-
-pub struct ForegroundBashGuard {
-    registry: Arc<BashRegistry>,
+struct ForegroundBashEntry {
     call_id: String,
-    transferred: bool,
+    pgid: i32,
 }
 
-impl ForegroundBashGuard {
-    pub fn mark_transferred(&mut self) {
-        self.transferred = true;
-    }
+/// Unregister before reaping the leader or handing the process to a background waiter.
+pub(crate) struct ForegroundBashGuard {
+    registry: Arc<BashRegistry>,
+    pgid: i32,
 }
 
 impl Drop for ForegroundBashGuard {
     fn drop(&mut self) {
-        if self.transferred {
-            self.registry.finish_transferred(&self.call_id);
-        } else {
-            self.registry.clear_foreground(&self.call_id);
-        }
+        self.registry.clear(self.pgid);
     }
 }
 
 #[derive(Clone)]
 pub struct BashRegistry {
     entries: Arc<Mutex<Vec<ForegroundBashEntry>>>,
-    event_sink: Arc<Mutex<Option<crate::tasks::TaskEventSink>>>,
-    can_background_bash: Arc<AtomicBool>,
     slots: Arc<Mutex<Vec<ForegroundSlot>>>,
     next: Arc<AtomicU64>,
-    transfer_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for BashRegistry {
@@ -171,11 +70,8 @@ impl BashRegistry {
     pub fn new() -> Self {
         Self {
             entries: Arc::new(Mutex::new(Vec::new())),
-            event_sink: Arc::new(Mutex::new(None)),
-            can_background_bash: Arc::new(AtomicBool::new(true)),
             slots: Arc::new(Mutex::new(Vec::new())),
             next: Arc::new(AtomicU64::new(0)),
-            transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -199,221 +95,45 @@ impl BashRegistry {
             .retain(|item| item.generation != generation);
     }
 
-    pub fn set_can_background_bash(&self, enabled: bool) {
-        self.can_background_bash.store(enabled, Ordering::Release);
-    }
-
-    pub fn can_background_bash(&self) -> bool {
-        self.can_background_bash.load(Ordering::Acquire)
-    }
-
-    pub fn set_event_sink(&self, sink: crate::tasks::TaskEventSink) {
-        *self.event_sink.lock().expect("bash registry") = Some(sink);
-    }
-
-    pub fn emit_spawned(&self, call_id: &str) {
-        if let Some(sink) = self.event_sink.lock().expect("bash registry").as_ref() {
-            sink.emit_foreground_spawned(call_id.to_string());
-        }
-    }
-
-    pub fn emit_cleared(&self, call_id: &str) {
-        if let Some(sink) = self.event_sink.lock().expect("bash registry").as_ref() {
-            sink.emit_foreground_cleared(call_id.to_string());
-        }
-    }
-
-    pub fn register_foreground(
+    pub(crate) fn register_foreground(
         self: &Arc<Self>,
         call_id: String,
         pgid: i32,
-    ) -> (
-        tokio::sync::oneshot::Receiver<TransferRequest>,
-        ForegroundBashGuard,
-    ) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut entries = self.entries.lock().expect("bash registry");
-            entries.retain(|entry| entry.call_id() != call_id);
-            entries.push(ForegroundBashEntry::Spawned {
-                call_id: call_id.clone(),
-                pgid,
-                transfer_tx: tx,
-            });
-        }
-        self.emit_spawned(&call_id);
-        (
-            rx,
-            ForegroundBashGuard {
-                registry: Arc::clone(self),
-                call_id,
-                transferred: false,
-            },
-        )
-    }
-
-    pub fn mark_finishing(&self, call_id: &str) -> bool {
-        let mut entries = self.entries.lock().expect("bash registry");
-        for entry in entries.iter_mut() {
-            if let ForegroundBashEntry::Spawned {
-                call_id: ref active_id,
-                pgid,
-                ..
-            } = *entry
-            {
-                if active_id == call_id {
-                    *entry = ForegroundBashEntry::Finishing {
-                        call_id: call_id.to_string(),
-                        pgid,
-                    };
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    pub fn rollback_transfer(
-        &self,
-        call_id: &str,
-        pgid: i32,
-        new_transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
-    ) {
-        let mut entries = self.entries.lock().expect("bash registry");
-        for entry in entries.iter_mut() {
-            if let ForegroundBashEntry::Transferring { call_id: ref id } = *entry {
-                if id == call_id {
-                    *entry = ForegroundBashEntry::Spawned {
-                        call_id: call_id.to_string(),
-                        pgid,
-                        transfer_tx: new_transfer_tx,
-                    };
-                    break;
-                }
-            }
-        }
-    }
-
-    pub fn mark_transferred(&self, call_id: &str) {
-        let should_emit = {
-            let mut entries = self.entries.lock().expect("bash registry");
-            let mut matched = false;
-            for entry in entries.iter_mut() {
-                match entry {
-                    ForegroundBashEntry::Transferring { call_id: id }
-                    | ForegroundBashEntry::Spawned { call_id: id, .. }
-                        if id == call_id =>
-                    {
-                        *entry = ForegroundBashEntry::Transferred {
-                            call_id: call_id.to_string(),
-                        };
-                        matched = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            matched
-        };
-        if should_emit {
-            self.emit_cleared(call_id);
-        }
-    }
-
-    pub fn finish_transferred(&self, call_id: &str) {
-        let mut entries = self.entries.lock().expect("bash registry");
-        if let Some(pos) = entries.iter().position(|entry| {
-            matches!(entry, ForegroundBashEntry::Transferred { call_id: id } if id == call_id)
-        }) {
-            entries.remove(pos);
-        }
-    }
-
-    pub fn clear_foreground(&self, call_id: &str) {
-        let cleared = {
-            let mut entries = self.entries.lock().expect("bash registry");
-            if let Some(pos) = entries.iter().position(|entry| match entry {
-                ForegroundBashEntry::Spawned { call_id: id, .. }
-                | ForegroundBashEntry::Finishing { call_id: id, .. }
-                | ForegroundBashEntry::Transferring { call_id: id } => id == call_id,
-                ForegroundBashEntry::Transferred { .. } => false,
-            }) {
-                entries.remove(pos);
-                true
-            } else {
-                false
-            }
-        };
-        if cleared {
-            self.emit_cleared(call_id);
+    ) -> ForegroundBashGuard {
+        self.entries
+            .lock()
+            .expect("bash registry")
+            .push(ForegroundBashEntry { call_id, pgid });
+        ForegroundBashGuard {
+            registry: Arc::clone(self),
+            pgid,
         }
     }
 
     pub fn register(&self, pgid: i32) {
-        let (tx, _rx) = tokio::sync::oneshot::channel();
         let mut entries = self.entries.lock().expect("bash registry");
-        entries.retain(|entry| {
-            !matches!(
-                entry,
-                ForegroundBashEntry::Spawned {
-                    call_id,
-                    pgid: existing,
-                    ..
-                } if call_id.is_empty() && *existing == pgid
-            )
-        });
-        entries.push(ForegroundBashEntry::Spawned {
-            call_id: String::new(),
-            pgid,
-            transfer_tx: tx,
-        });
+        if !entries.iter().any(|entry| entry.pgid == pgid) {
+            entries.push(ForegroundBashEntry {
+                call_id: String::new(),
+                pgid,
+            });
+        }
     }
 
     pub fn clear(&self, pgid: i32) {
-        let cleared_call_id = {
-            let mut entries = self.entries.lock().expect("bash registry");
-            if let Some(pos) = entries.iter().position(|entry| {
-                matches!(
-                    entry,
-                    ForegroundBashEntry::Spawned {
-                        pgid: current_pgid,
-                        ..
-                    } if *current_pgid == pgid
-                )
-            }) {
-                let removed = entries.remove(pos);
-                Some(removed.call_id().to_string())
-            } else if let Some(pos) = entries.iter().position(|entry| {
-                matches!(
-                    entry,
-                    ForegroundBashEntry::Finishing {
-                        pgid: current_pgid,
-                        ..
-                    } if *current_pgid == pgid
-                )
-            }) {
-                let removed = entries.remove(pos);
-                Some(removed.call_id().to_string())
-            } else {
-                None
-            }
-        };
-        if let Some(id) = cleared_call_id {
-            if !id.is_empty() {
-                self.emit_cleared(&id);
-            }
-        }
+        self.entries
+            .lock()
+            .expect("bash registry")
+            .retain(|entry| entry.pgid != pgid);
     }
 
     pub fn kill(&self) {
         {
             let entries = self.entries.lock().expect("bash registry");
             for entry in entries.iter() {
-                if let ForegroundBashEntry::Spawned { pgid, .. } = entry {
-                    // Keep the entries lock through the signal: the owner must acquire it
-                    // before it can enter Finishing and reap the process-group leader.
-                    let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
-                }
+                // Hold the lock until signaling finishes so the owner cannot reap
+                // the leader (and allow its PGID to be reused) in between.
+                let _ = unsafe { libc::kill(-entry.pgid, libc::SIGTERM) };
             }
         }
         let cancels: Vec<CancellationToken> = self
@@ -430,188 +150,8 @@ impl BashRegistry {
 
     pub fn active_calls(&self) -> Vec<String> {
         let entries = self.entries.lock().expect("bash registry");
-        entries
-            .iter()
-            .filter_map(|entry| match entry {
-                ForegroundBashEntry::Spawned { call_id, .. } => Some(call_id.clone()),
-                _ => None,
-            })
-            .collect()
+        entries.iter().map(|entry| entry.call_id.clone()).collect()
     }
-
-    pub async fn transfer(&self) -> Result<String, TransferError> {
-        if !self.can_background_bash() {
-            return Err(TransferError::Other(
-                "background bash is disabled for this role".into(),
-            ));
-        }
-        let _transfer_guard = self.transfer_lock.lock().await;
-        let rx = {
-            let mut entries = self.entries.lock().expect("bash registry");
-            let spawned_count = entries
-                .iter()
-                .filter(|entry| matches!(entry, ForegroundBashEntry::Spawned { .. }))
-                .count();
-            if spawned_count > 1 {
-                return Err(TransferError::Other(
-                    "multiple foreground bash commands are running".into(),
-                ));
-            }
-            if spawned_count == 0 {
-                return Err(no_spawned_error(&entries));
-            }
-            let idx = entries
-                .iter()
-                .position(|entry| matches!(entry, ForegroundBashEntry::Spawned { .. }))
-                .expect("spawned_count == 1");
-            begin_transfer_at(&mut entries, idx)?
-        };
-        match rx.await {
-            Ok(res) => res,
-            Err(_) => Err(TransferError::AlreadyFinishing),
-        }
-    }
-
-    /// Move all currently spawned foreground bash commands to the background one by one.
-    /// Items that cannot be moved (for example because the background task limit is full)
-    /// stay in the foreground without rolling back already-moved items.
-    pub async fn transfer_all(&self) -> Result<BackgroundTransferOutcome, TransferError> {
-        if !self.can_background_bash() {
-            return Err(TransferError::Other(
-                "background bash is disabled for this role".into(),
-            ));
-        }
-        let _transfer_guard = self.transfer_lock.lock().await;
-        let target_call_ids: Vec<String> = {
-            let entries = self.entries.lock().expect("bash registry");
-            let ids: Vec<String> = entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    ForegroundBashEntry::Spawned { call_id, .. } => Some(call_id.clone()),
-                    _ => None,
-                })
-                .collect();
-            if ids.is_empty() {
-                return Err(no_spawned_error(&entries));
-            }
-            ids
-        };
-
-        let mut task_ids = Vec::new();
-        let mut remaining_foreground = 0usize;
-        let mut failure_reason: Option<String> = None;
-        let mut last_non_foreground_err: Option<TransferError> = None;
-
-        for target_call_id in target_call_ids {
-            let rx = {
-                let mut entries = self.entries.lock().expect("bash registry");
-                match entries
-                    .iter()
-                    .position(|entry| entry.call_id() == target_call_id)
-                {
-                    Some(idx) if matches!(entries[idx], ForegroundBashEntry::Spawned { .. }) => {
-                        match begin_transfer_at(&mut entries, idx) {
-                            Ok(rx) => rx,
-                            Err(err) => {
-                                last_non_foreground_err = Some(err);
-                                continue;
-                            }
-                        }
-                    }
-                    Some(idx)
-                        if matches!(
-                            entries[idx],
-                            ForegroundBashEntry::Transferring { .. }
-                                | ForegroundBashEntry::Transferred { .. }
-                        ) =>
-                    {
-                        last_non_foreground_err = Some(TransferError::AlreadyTransferred);
-                        continue;
-                    }
-                    _ => {
-                        last_non_foreground_err = Some(TransferError::AlreadyFinishing);
-                        continue;
-                    }
-                }
-            };
-
-            match rx.await {
-                Ok(Ok(task_id)) => task_ids.push(task_id),
-                Ok(Err(
-                    err @ (TransferError::AlreadyFinishing
-                    | TransferError::AlreadyTransferred
-                    | TransferError::NoActiveSpawnedBash),
-                )) => {
-                    last_non_foreground_err = Some(err);
-                }
-                Err(_) => {
-                    last_non_foreground_err = Some(TransferError::AlreadyFinishing);
-                }
-                Ok(Err(err)) => {
-                    remaining_foreground += 1;
-                    if failure_reason.is_none() {
-                        failure_reason = Some(err.to_string());
-                    }
-                }
-            }
-        }
-
-        if task_ids.is_empty() && remaining_foreground == 0 {
-            return Err(last_non_foreground_err.unwrap_or(TransferError::AlreadyFinishing));
-        }
-
-        Ok(BackgroundTransferOutcome {
-            task_ids,
-            remaining_foreground,
-            failure_reason,
-        })
-    }
-}
-
-fn no_spawned_error(entries: &[ForegroundBashEntry]) -> TransferError {
-    if entries.iter().any(|entry| {
-        matches!(
-            entry,
-            ForegroundBashEntry::Transferring { .. } | ForegroundBashEntry::Transferred { .. }
-        )
-    }) {
-        return TransferError::AlreadyTransferred;
-    }
-    if entries
-        .iter()
-        .any(|entry| matches!(entry, ForegroundBashEntry::Finishing { .. }))
-    {
-        return TransferError::AlreadyFinishing;
-    }
-    TransferError::NoActiveSpawnedBash
-}
-
-fn begin_transfer_at(
-    entries: &mut [ForegroundBashEntry],
-    idx: usize,
-) -> Result<tokio::sync::oneshot::Receiver<Result<String, TransferError>>, TransferError> {
-    let placeholder = ForegroundBashEntry::Finishing {
-        call_id: String::new(),
-        pgid: 0,
-    };
-    let ForegroundBashEntry::Spawned {
-        call_id,
-        pgid,
-        transfer_tx,
-    } = std::mem::replace(&mut entries[idx], placeholder)
-    else {
-        unreachable!("position matched Spawned");
-    };
-    entries[idx] = ForegroundBashEntry::Transferring {
-        call_id: call_id.clone(),
-    };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let req = TransferRequest { reply_to: tx };
-    if transfer_tx.send(req).is_err() {
-        entries[idx] = ForegroundBashEntry::Finishing { call_id, pgid };
-        return Err(TransferError::AlreadyFinishing);
-    }
-    Ok(rx)
 }
 
 /// Whether the committed session evidence can seed another tool batch.
@@ -764,7 +304,6 @@ impl ToolBridge {
 
     pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
         self.can_background_bash = enabled;
-        self.bash.set_can_background_bash(enabled);
         {
             let mut registry = self.registry.write().expect("tool registry");
             let mut next = registry.clone();

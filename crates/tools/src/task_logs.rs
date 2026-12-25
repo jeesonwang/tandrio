@@ -9,12 +9,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::process_group::group_is_gone;
 use crate::tasks::{LogAvailability, TaskPhase, TaskRecordSnapshot, TerminationReason};
 
 pub const MAX_LOG_PAGE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_SAFE_LOG_PAGE_BYTES: usize = 8_192;
 pub const DEFAULT_TASK_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_SESSION_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+/// Retain more history than the live registry so recently retired tasks
+/// remain queryable. Foreground spills have an independent window.
+pub const MAX_DELIVERED_HISTORY: usize = 256;
 pub const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 1024;
 
 const DIR_MODE: u32 = 0o700;
@@ -325,8 +329,14 @@ pub struct PersistedTasksMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum PersistedTasksFormat {
-    Wrapped { tasks: Vec<TaskRecordSnapshot> },
-    Map(HashMap<String, TaskRecordSnapshot>),
+    Wrapped {
+        tasks: Vec<TaskRecordSnapshot>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        local_groups: HashMap<String, i32>,
+    },
+    // Legacy maps have no insertion order. Break timestamp ties consistently
+    // across independent list, read and reopen calls.
+    Map(std::collections::BTreeMap<String, TaskRecordSnapshot>),
     List(Vec<TaskRecordSnapshot>),
 }
 
@@ -343,6 +353,7 @@ enum WriterMsg {
         task_id: String,
         reserved_bytes: u64,
     },
+    RetireLogs(Vec<(String, u64)>),
     SyncMeta {
         content: Vec<u8>,
         ack: oneshot::Sender<io::Result<()>>,
@@ -358,6 +369,7 @@ enum WriterMsg {
 #[derive(Debug, Clone)]
 struct TaskEntry {
     _task_id: String,
+    local_group: Option<i32>,
     snapshot: Option<TaskRecordSnapshot>,
     foreground: bool,
     finished_at_ms: Option<u64>,
@@ -385,6 +397,7 @@ impl TaskEntry {
         };
         Self {
             _task_id: task_id.to_string(),
+            local_group: None,
             snapshot,
             foreground: false,
             finished_at_ms,
@@ -406,7 +419,26 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// Preserve insertion order for equal timestamps, including across restart.
+fn expired_ids<'a>(entries: impl Iterator<Item = (&'a String, Option<u64>, bool)>) -> Vec<String> {
+    let mut finished: Vec<_> = entries.collect();
+    finished.sort_by_key(|(_, time, _)| *time);
+    let mut counts = [0, 0];
+    finished
+        .into_iter()
+        .rev()
+        .filter_map(|(id, _, foreground)| {
+            let count = &mut counts[usize::from(foreground)];
+            *count += 1;
+            (*count > MAX_DELIVERED_HISTORY).then(|| id.clone())
+        })
+        .collect()
+}
+
+#[derive(Default)]
 struct Ledger {
+    // Charged until the FIFO accepts the deletion. Failed unlinks return here.
+    pending_unlinks: Vec<(String, u64)>,
     tasks: HashMap<String, TaskEntry>,
     order: Vec<String>,
 }
@@ -447,7 +479,7 @@ impl TaskLogStore {
         let session_path = session_path.into();
         let sidecar_dir = task_dir_for(&session_path);
         create_private_dir(&sidecar_dir)?;
-        let recovered = Self::recover_persisted_tasks(&session_path)?;
+        let recovered = Self::load_persisted_tasks(&session_path, true)?;
 
         let (writer_tx, mut writer_rx) =
             mpsc::channel::<WriterMsg>(config.writer_queue_capacity.max(1));
@@ -458,16 +490,9 @@ impl TaskLogStore {
         let sidecar_dir_worker = sidecar_dir.clone();
         let session_path_worker = session_path.clone();
 
-        let mut restored = Ledger {
-            tasks: HashMap::new(),
-            order: Vec::new(),
-        };
+        let mut restored = Ledger::default();
         let mut restored_bytes = 0u64;
-        for mut snapshot in recovered {
-            // Interrupted processes are not automatically retried or delivered.
-            if snapshot.termination == Some(TerminationReason::InterruptedOnRestart) {
-                snapshot.needs_model_delivery = false;
-            }
+        for snapshot in recovered {
             let id = snapshot.id.clone();
             let total_stream_bytes = snapshot.output_bytes;
             let delivered = !snapshot.needs_model_delivery;
@@ -489,7 +514,7 @@ impl TaskLogStore {
             restored.order.push(id.clone());
             restored.tasks.insert(id, entry);
         }
-        let recovered_ids = restored.order.clone();
+        let background_count = restored.order.len();
         // Orphan logs can exist after a crash between log and metadata writes.
         // Retain them but include their actual size in the session quota.
         for item in std::fs::read_dir(&sidecar_dir)? {
@@ -528,6 +553,7 @@ impl TaskLogStore {
                 }
             }
         }
+        restored.order[background_count..].sort_by_key(|id| restored.tasks[id].finished_at_ms);
         let ledger = Arc::new(Mutex::new(restored));
         let session_used = Arc::new(AtomicU64::new(restored_bytes));
 
@@ -536,7 +562,6 @@ impl TaskLogStore {
         let session_limit = config.session_limit_bytes;
 
         let worker = async move {
-            let mut open_files: HashMap<String, File> = HashMap::new();
             while let Some(msg) = writer_rx.recv().await {
                 if simulate_slow_worker.load(Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -562,7 +587,6 @@ impl TaskLogStore {
                             }
                         }
                         if simulate_write_error_worker.load(Ordering::Acquire) {
-                            open_files.remove(&task_id);
                             let mut l = ledger_worker.lock().unwrap();
                             if let Some(task) = l.tasks.get_mut(&task_id) {
                                 task.writer_stopped = true;
@@ -579,39 +603,15 @@ impl TaskLogStore {
                             continue;
                         }
 
-                        let file = if let Some(f) = open_files.get_mut(&task_id) {
-                            f
-                        } else if let Some(path) = log_file_path(&sidecar_dir_worker, &task_id) {
-                            match open_log_file_append(&path) {
-                                Ok(f) => {
-                                    open_files.insert(task_id.clone(), f);
-                                    open_files.get_mut(&task_id).unwrap()
-                                }
-                                Err(_) => {
-                                    let mut l = ledger_worker.lock().unwrap();
-                                    if let Some(task) = l.tasks.get_mut(&task_id) {
-                                        task.writer_stopped = true;
-                                        task.log_availability = LogAvailability::Incomplete(
-                                            "disk_write_error".to_string(),
-                                        );
-                                        if let Some(ref mut snap) = task.snapshot {
-                                            snap.log_availability = LogAvailability::Incomplete(
-                                                "disk_write_error".to_string(),
-                                            );
-                                        }
-                                        session_used_worker
-                                            .fetch_sub(data.len() as u64, Ordering::AcqRel);
-                                        task.total_log_bytes =
-                                            task.total_log_bytes.saturating_sub(data.len() as u64);
-                                    }
-                                    continue;
-                                }
-                            }
-                        } else {
+                        // Open in append mode for this queued chunk only. File is
+                        // unbuffered, and the FIFO flush barrier still waits for write_all.
+                        let Some(path) = log_file_path(&sidecar_dir_worker, &task_id) else {
                             continue;
                         };
-                        if file.write_all(&data).is_err() {
-                            open_files.remove(&task_id);
+                        if open_log_file_append(&path)
+                            .and_then(|mut f| f.write_all(&data))
+                            .is_err()
+                        {
                             let mut l = ledger_worker.lock().unwrap();
                             if let Some(task) = l.tasks.get_mut(&task_id) {
                                 task.writer_stopped = true;
@@ -628,14 +628,6 @@ impl TaskLogStore {
                         }
                     }
                     WriterMsg::RenameLog { from_id, to_id } => {
-                        if let Some(mut f) = open_files.remove(&from_id) {
-                            let _ = f.flush();
-                            drop(f);
-                        }
-                        if let Some(mut f) = open_files.remove(&to_id) {
-                            let _ = f.flush();
-                            drop(f);
-                        }
                         if let (Some(from_path), Some(to_path)) = (
                             log_file_path(&sidecar_dir_worker, &from_id),
                             log_file_path(&sidecar_dir_worker, &to_id),
@@ -662,10 +654,6 @@ impl TaskLogStore {
                         task_id,
                         reserved_bytes,
                     } => {
-                        if let Some(mut f) = open_files.remove(&task_id) {
-                            let _ = f.flush();
-                            drop(f);
-                        }
                         if let Some(path) = log_file_path(&sidecar_dir_worker, &task_id) {
                             if let Err(error) = std::fs::remove_file(path) {
                                 if error.kind() != io::ErrorKind::NotFound {
@@ -674,9 +662,27 @@ impl TaskLogStore {
                                         task.total_log_bytes = reserved_bytes;
                                         task.log_availability =
                                             LogAvailability::Incomplete("eviction_failed".into());
-                                        session_used_worker
-                                            .fetch_add(reserved_bytes, Ordering::AcqRel);
+                                    } else {
+                                        ledger.pending_unlinks.push((task_id, reserved_bytes));
                                     }
+                                    session_used_worker.fetch_add(reserved_bytes, Ordering::AcqRel);
+                                }
+                            }
+                        }
+                    }
+                    WriterMsg::RetireLogs(logs) => {
+                        for (id, bytes) in logs {
+                            let Some(path) = log_file_path(&sidecar_dir_worker, &id) else {
+                                continue;
+                            };
+                            match std::fs::remove_file(path) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    tracing::warn!(%id, %e, "could not remove retired task log");
+                                    let mut ledger = ledger_worker.lock().unwrap();
+                                    session_used_worker.fetch_add(bytes, Ordering::AcqRel);
+                                    ledger.pending_unlinks.push((id, bytes));
                                 }
                             }
                         }
@@ -687,19 +693,9 @@ impl TaskLogStore {
                         let _ = ack.send(res);
                     }
                     WriterMsg::Flush { ack } => {
-                        let mut result = Ok(());
-                        for f in open_files.values_mut() {
-                            if let Err(error) = f.flush() {
-                                result = Err(error);
-                            }
-                        }
-                        let _ = ack.send(result);
+                        let _ = ack.send(Ok(()));
                     }
                     WriterMsg::FlushAndStop { ack } => {
-                        for f in open_files.values_mut() {
-                            let _ = f.flush();
-                        }
-                        open_files.clear();
                         let _ = ack.send(());
                         break;
                     }
@@ -720,7 +716,7 @@ impl TaskLogStore {
             }))
         };
 
-        Ok(Self {
+        let mut store = Self {
             config,
             backend: StoreBackend::Persistent {
                 session_path,
@@ -735,18 +731,86 @@ impl TaskLogStore {
             meta_sync_lock: tokio::sync::Mutex::new(()),
             metadata_error: AtomicBool::new(false),
             append_lock: Mutex::new(()),
-            recovered_ids,
-        })
+            recovered_ids: Vec::new(),
+        };
+        {
+            let mut ledger = store.ledger.lock().unwrap();
+            store.prune_history(&mut ledger);
+            store.recovered_ids = ledger
+                .order
+                .iter()
+                .filter(|id| !ledger.tasks[*id].foreground)
+                .cloned()
+                .collect();
+        }
+        Ok(store)
+    }
+
+    fn prune_history(&self, ledger: &mut Ledger) {
+        if ledger.order.len() <= MAX_DELIVERED_HISTORY && ledger.pending_unlinks.is_empty() {
+            return;
+        }
+        let permit = match &self.backend {
+            StoreBackend::Persistent { writer_tx, .. } => writer_tx.try_reserve().ok(),
+            StoreBackend::InMemory => None,
+        };
+        self.retire_history(ledger, permit);
+    }
+
+    // Flush and metadata snapshots must make progress even when the last
+    // append filled the channel. Never wait for capacity with the ledger locked.
+    async fn retirement_permit(&self) -> Option<mpsc::Permit<'_, WriterMsg>> {
+        match &self.backend {
+            StoreBackend::Persistent { writer_tx, .. } => writer_tx.reserve().await.ok(),
+            StoreBackend::InMemory => None,
+        }
+    }
+
+    fn retire_history(&self, ledger: &mut Ledger, permit: Option<mpsc::Permit<'_, WriterMsg>>) {
+        if ledger.order.len() > MAX_DELIVERED_HISTORY {
+            let expired = expired_ids(ledger.order.iter().filter_map(|id| {
+                let entry = &ledger.tasks[id];
+                (entry.terminal && entry.delivered).then_some((
+                    id,
+                    entry.finished_at_ms,
+                    entry.foreground,
+                ))
+            }));
+            for id in expired {
+                let task = ledger.tasks.remove(&id).unwrap();
+                if task.total_log_bytes > 0 {
+                    ledger.pending_unlinks.push((id, task.total_log_bytes));
+                }
+            }
+            ledger.order.retain(|id| ledger.tasks.contains_key(id));
+        }
+        if let Some(permit) = permit {
+            if !ledger.pending_unlinks.is_empty() {
+                // The reservation guarantees these unlinks precede writes
+                // admitted against the reclaimed space, even on a slow disk.
+                let logs = std::mem::take(&mut ledger.pending_unlinks);
+                let bytes = logs.iter().map(|(_, bytes)| bytes).sum();
+                self.session_used.fetch_sub(bytes, Ordering::AcqRel);
+                permit.send(WriterMsg::RetireLogs(logs));
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_ids(&self) -> Vec<String> {
+        let ledger = self.ledger.lock().unwrap();
+        ledger
+            .order
+            .iter()
+            .filter(|id| ledger.tasks[*id].snapshot.is_some())
+            .cloned()
+            .collect()
     }
 
     pub fn in_memory(config: TaskLogConfig) -> Self {
         Self {
             config,
             backend: StoreBackend::InMemory,
-            ledger: Arc::new(Mutex::new(Ledger {
-                tasks: HashMap::new(),
-                order: Vec::new(),
-            })),
+            ledger: Arc::new(Mutex::new(Ledger::default())),
             session_used: Arc::new(AtomicU64::new(0)),
             meta_sync_lock: tokio::sync::Mutex::new(()),
             metadata_error: AtomicBool::new(false),
@@ -790,7 +854,9 @@ impl TaskLogStore {
             entry.delivered = true;
             entry.writer_stopped = true;
             entry.finished_at_ms = Some(now_epoch_ms());
-            entry.log_availability.clone()
+            let availability = entry.log_availability.clone();
+            self.prune_history(&mut ledger);
+            availability
         };
         Some((path, avail))
     }
@@ -853,9 +919,19 @@ impl TaskLogStore {
     }
 
     pub fn register_task(&self, task_id: &str, snapshot: Option<TaskRecordSnapshot>) {
+        self.register_task_with_group(task_id, snapshot, None);
+    }
+
+    pub(crate) fn register_task_with_group(
+        &self,
+        task_id: &str,
+        snapshot: Option<TaskRecordSnapshot>,
+        local_group: Option<i32>,
+    ) {
         let mut ledger = self.ledger.lock().unwrap();
         if !ledger.tasks.contains_key(task_id) {
             let mut entry = TaskEntry::new(task_id, snapshot);
+            entry.local_group = local_group;
             if matches!(self.backend, StoreBackend::InMemory) {
                 entry.log_availability = LogAvailability::Unavailable;
             }
@@ -866,6 +942,7 @@ impl TaskLogStore {
                 task.snapshot = Some(s);
             }
         }
+        self.prune_history(&mut ledger);
     }
 
     pub fn record_snapshot(&self, task_id: &str) -> Option<TaskRecordSnapshot> {
@@ -916,6 +993,9 @@ impl TaskLogStore {
         match &self.backend {
             StoreBackend::InMemory => {
                 let mut ledger = self.ledger.lock().unwrap();
+                if !ledger.tasks.contains_key(task_id) {
+                    ledger.order.push(task_id.to_owned());
+                }
                 let task = ledger
                     .tasks
                     .entry(task_id.to_string())
@@ -929,7 +1009,10 @@ impl TaskLogStore {
                 let _append = self.append_lock.lock().unwrap();
                 // Reclaim completed, delivered logs before truncating new data.
                 let wanted = {
-                    let ledger = self.ledger.lock().unwrap();
+                    let mut ledger = self.ledger.lock().unwrap();
+                    if !ledger.pending_unlinks.is_empty() {
+                        self.prune_history(&mut ledger);
+                    }
                     match ledger.tasks.get(task_id) {
                         Some(task) if task.writer_stopped => 0,
                         Some(task) => (chunk.len() as u64).min(
@@ -1036,6 +1119,8 @@ impl TaskLogStore {
     }
 
     pub async fn flush(&self) -> io::Result<()> {
+        let permit = self.retirement_permit().await;
+        self.retire_history(&mut self.ledger.lock().unwrap(), permit);
         if let StoreBackend::Persistent { ref writer_tx, .. } = self.backend {
             let (ack_tx, ack_rx) = oneshot::channel();
             writer_tx
@@ -1053,9 +1138,12 @@ impl TaskLogStore {
 
     pub async fn sync_meta(&self) -> io::Result<()> {
         let _sync = self.meta_sync_lock.lock().await;
-        let snapshots = {
-            let ledger = self.ledger.lock().unwrap();
+        let permit = self.retirement_permit().await;
+        let meta = {
+            let mut ledger = self.ledger.lock().unwrap();
+            self.retire_history(&mut ledger, permit);
             let mut list = Vec::new();
+            let mut local_groups = HashMap::new();
             for task_id in &ledger.order {
                 if let Some(entry) = ledger.tasks.get(task_id) {
                     if entry.foreground {
@@ -1092,13 +1180,19 @@ impl TaskLogStore {
                             origin_branch_active: true,
                         }
                     };
+                    if snap.phase != TaskPhase::Terminal {
+                        if let Some(group) = entry.local_group {
+                            local_groups.insert(task_id.clone(), group);
+                        }
+                    }
                     list.push(snap);
                 }
             }
-            list
+            PersistedTasksFormat::Wrapped {
+                tasks: list,
+                local_groups,
+            }
         };
-
-        let meta = PersistedTasksMeta { tasks: snapshots };
         let content = serde_json::to_vec_pretty(&meta)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -1139,6 +1233,7 @@ impl TaskLogStore {
             task.termination_reason = snapshot.termination.clone();
             task.snapshot = Some(snapshot);
         }
+        self.prune_history(&mut ledger);
     }
 
     pub fn mark_terminal(&self, task_id: &str, reason: TerminationReason) {
@@ -1151,6 +1246,7 @@ impl TaskLogStore {
                 snap.termination = Some(reason);
             }
         }
+        self.prune_history(&mut ledger);
     }
 
     pub fn mark_delivered(&self, task_id: &str) -> bool {
@@ -1161,6 +1257,7 @@ impl TaskLogStore {
             if let Some(snapshot) = &mut task.snapshot {
                 snapshot.needs_model_delivery = false;
             }
+            self.prune_history(&mut ledger);
             return changed;
         }
         false
@@ -1176,6 +1273,7 @@ impl TaskLogStore {
         if let Some(snapshot) = &mut task.snapshot {
             snapshot.needs_model_delivery = pending;
         }
+        self.prune_history(&mut ledger);
         changed
     }
 
@@ -1287,11 +1385,6 @@ impl TaskLogStore {
         offset: u64,
         requested_len: usize,
     ) -> Result<TaskLogRawPage, TaskLogError> {
-        let empty_raw = |page: TaskLogPage, file_len: u64| TaskLogRawPage {
-            page,
-            raw_buf: Vec::new(),
-            file_len,
-        };
         let (task_snap, sidecar_dir) = {
             let ledger = self.ledger.lock().unwrap();
             let task = ledger
@@ -1305,6 +1398,45 @@ impl TaskLogStore {
             (task.clone(), dir)
         };
 
+        Self::read_page(task_snap, sidecar_dir, task_id, offset, requested_len)
+    }
+
+    /// Inspect an unloaded session without starting a writer or retiring files.
+    pub fn read_persisted_log_page(
+        session_path: &Path,
+        task_id: &str,
+        offset: u64,
+        requested_len: usize,
+    ) -> Result<TaskLogPage, TaskLogError> {
+        let snapshot = Self::recover_persisted_tasks(session_path)?
+            .into_iter()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| TaskLogError::NotFound(task_id.to_string()))?;
+        let bytes = snapshot.output_bytes;
+        let mut entry = TaskEntry::new(task_id, Some(snapshot));
+        entry.total_stream_bytes = bytes;
+        Self::read_page(
+            entry,
+            Some(task_dir_for(session_path)),
+            task_id,
+            offset,
+            requested_len,
+        )
+        .map(|raw| raw.page)
+    }
+
+    fn read_page(
+        task_snap: TaskEntry,
+        sidecar_dir: Option<PathBuf>,
+        task_id: &str,
+        offset: u64,
+        requested_len: usize,
+    ) -> Result<TaskLogRawPage, TaskLogError> {
+        let empty_raw = |page: TaskLogPage, file_len: u64| TaskLogRawPage {
+            page,
+            raw_buf: Vec::new(),
+            file_len,
+        };
         if task_snap.log_availability == LogAvailability::Evicted {
             return Ok(empty_raw(
                 TaskLogPage {
@@ -1495,6 +1627,8 @@ impl TaskLogStore {
             ..
         } = self.backend
         {
+            let permit = self.retirement_permit().await;
+            self.retire_history(&mut self.ledger.lock().unwrap(), permit);
             let (ack_tx, ack_rx) = oneshot::channel();
             if writer_tx
                 .send(WriterMsg::FlushAndStop { ack: ack_tx })
@@ -1517,7 +1651,15 @@ impl TaskLogStore {
         }
     }
 
+    /// Return the same visible history as a reopened session, without changing its sidecar.
     pub fn recover_persisted_tasks(session_path: &Path) -> io::Result<Vec<TaskRecordSnapshot>> {
+        Self::load_persisted_tasks(session_path, false)
+    }
+
+    fn load_persisted_tasks(
+        session_path: &Path,
+        owner: bool,
+    ) -> io::Result<Vec<TaskRecordSnapshot>> {
         let sidecar_dir = task_dir_for(session_path);
         let dir_meta = match std::fs::symlink_metadata(&sidecar_dir) {
             Ok(m) => m,
@@ -1551,29 +1693,59 @@ impl TaskLogStore {
         let parsed: PersistedTasksFormat = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut tasks = match parsed {
-            PersistedTasksFormat::Wrapped { tasks } => tasks,
-            PersistedTasksFormat::List(tasks) => tasks,
-            PersistedTasksFormat::Map(map) => map.into_values().collect(),
+        let (mut tasks, local_groups) = match parsed {
+            PersistedTasksFormat::Wrapped {
+                tasks,
+                local_groups,
+            } => (tasks, local_groups),
+            PersistedTasksFormat::List(tasks) => (tasks, HashMap::new()),
+            PersistedTasksFormat::Map(map) => (map.into_values().collect(), HashMap::new()),
         };
 
+        let mut seen = std::collections::HashSet::new();
+        if tasks.iter().any(|task| !seen.insert(&task.id)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate task id in tasks.meta.json",
+            ));
+        }
         let mut modified = false;
         for task in &mut tasks {
             if task.phase != TaskPhase::Terminal {
                 task.phase = TaskPhase::Terminal;
                 task.termination = Some(TerminationReason::InterruptedOnRestart);
-                task.needs_model_delivery = false;
+                // Only the supervisor is known to have stopped. Its process group
+                // may still be writing, so notify the original active branch once.
+                task.cleanup_unconfirmed |= !local_groups
+                    .get(&task.id)
+                    .is_some_and(|&pgid| group_is_gone(pgid));
+                task.needs_model_delivery = task.origin_branch_active;
                 modified = true;
             }
         }
 
-        if modified {
+        let expired: std::collections::HashSet<_> = expired_ids(
+            tasks
+                .iter()
+                .filter(|task| !task.needs_model_delivery)
+                .map(|task| (&task.id, task.finished_at_ms, false)),
+        )
+        .into_iter()
+        .collect();
+        if !owner {
+            tasks.retain(|task| !expired.contains(&task.id));
+        } else if modified || !expired.is_empty() {
+            // Commit the bounded view before the owning writer can unlink
+            // expired files. It needs the full list to account for their bytes.
             let updated = PersistedTasksMeta {
-                tasks: tasks.clone(),
+                tasks: tasks
+                    .iter()
+                    .filter(|task| !expired.contains(&task.id))
+                    .cloned()
+                    .collect(),
             };
-            if let Ok(serialized) = serde_json::to_vec_pretty(&updated) {
-                let _ = write_atomic_private(&meta_path, &serialized);
-            }
+            let bytes = serde_json::to_vec_pretty(&updated)?;
+            write_atomic_private(&meta_path, &bytes)?;
         }
 
         Ok(tasks)
@@ -1584,6 +1756,179 @@ impl TaskLogStore {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn queued_retirement_releases_quota_before_writer_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TaskLogStore::new_persistent(
+            dir.path().join("s.jsonl"),
+            TaskLogConfig {
+                task_limit_bytes: 2048,
+                session_limit_bytes: 2048 + MAX_DELIVERED_HISTORY as u64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut paths = Vec::new();
+        for i in 0..=MAX_DELIVERED_HISTORY {
+            let id = store.begin_foreground_log().unwrap();
+            store.append_chunk(&id, &vec![b'x'; if i == 0 { 2048 } else { 1 }]);
+            paths.push(store.finish_foreground_log(&id).unwrap().0);
+        }
+        // No yield on this current-thread runtime: deletion is still queued.
+        let id = store.begin_foreground_log().unwrap();
+        store.append_chunk(&id, &[b'y'; 2048]);
+        store.flush().await.unwrap();
+        assert!(!paths[0].exists());
+        assert!(paths[1..].iter().all(|path| path.exists()));
+        let (path, availability) = store.finish_foreground_log(&id).unwrap();
+        assert_eq!(availability, LogAvailability::Available);
+        assert_eq!(std::fs::read(path).unwrap(), vec![b'y'; 2048]);
+        store.quiesce_for_delete().await;
+    }
+
+    #[tokio::test]
+    async fn failed_retirement_recharges_quota_and_retries_on_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            TaskLogStore::new_persistent(dir.path().join("s.jsonl"), Default::default()).unwrap();
+        let oldest = store.begin_foreground_log().unwrap();
+        store.append_chunk(&oldest, b"log");
+        let path = store.finish_foreground_log(&oldest).unwrap().0;
+        store.flush().await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..MAX_DELIVERED_HISTORY {
+            let id = store.begin_foreground_log().unwrap();
+            store.finish_foreground_log(&id).unwrap();
+        }
+        store.flush().await.unwrap();
+        assert_eq!(store.session_used.load(Ordering::Acquire), 3);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"log").unwrap();
+        store.flush().await.unwrap();
+        assert!(!path.exists());
+        assert_eq!(store.session_used.load(Ordering::Acquire), 0);
+        store.quiesce_for_delete().await;
+    }
+
+    #[tokio::test]
+    async fn sync_meta_retires_history_even_when_last_write_fills_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let store = TaskLogStore::new_persistent(
+            &path,
+            TaskLogConfig {
+                writer_queue_capacity: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for i in 0..=MAX_DELIVERED_HISTORY {
+            let id = format!("task-{i}");
+            store.register_task(&id, None);
+            if i == 0 || i == MAX_DELIVERED_HISTORY {
+                store.append_chunk(&id, b"x");
+            }
+            store.mark_terminal(&id, TerminationReason::Exited(0));
+            store.mark_delivered(&id);
+            if i == 0 {
+                store.flush().await.unwrap();
+            }
+        }
+        store.sync_meta().await.unwrap();
+        let meta: PersistedTasksMeta =
+            serde_json::from_slice(&std::fs::read(tasks_meta_path_for(&path)).unwrap()).unwrap();
+        assert_eq!(meta.tasks.len(), MAX_DELIVERED_HISTORY);
+        assert!(!store.log_path_for("task-0").unwrap().exists());
+        store.quiesce_for_delete().await;
+    }
+
+    #[tokio::test]
+    async fn unloaded_history_is_read_only_until_owner_migrates_oversized_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let store = TaskLogStore::new_persistent(&path, Default::default()).unwrap();
+        store.register_task("old", None);
+        store.append_chunk("old", b"log");
+        store.mark_terminal("old", TerminationReason::Exited(0));
+        store.mark_delivered("old");
+        store.sync_meta().await.unwrap();
+        store.quiesce_for_delete().await;
+        let meta_path = tasks_meta_path_for(&path);
+        let mut meta: PersistedTasksMeta =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        for i in 0..MAX_DELIVERED_HISTORY {
+            let mut task = meta.tasks[0].clone();
+            task.id = format!("task-{i}");
+            meta.tasks.push(task);
+        }
+        let old = store.log_path_for("old").unwrap();
+        std::fs::copy(&old, store.log_path_for("task-0").unwrap()).unwrap();
+        let legacy = PersistedTasksFormat::Map(
+            meta.tasks
+                .iter()
+                .map(|task| (task.id.clone(), task.clone()))
+                .collect(),
+        );
+        std::fs::write(&meta_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        for _ in 0..2 {
+            let visible = TaskLogStore::recover_persisted_tasks(&path).unwrap();
+            assert_eq!(visible.len(), MAX_DELIVERED_HISTORY);
+            assert!(!visible.iter().any(|task| task.id == "old"));
+        }
+        let original = serde_json::to_vec(&meta).unwrap();
+        std::fs::write(&meta_path, &original).unwrap();
+        let visible = TaskLogStore::recover_persisted_tasks(&path).unwrap();
+        assert_eq!(visible.len(), MAX_DELIVERED_HISTORY);
+        assert!(!visible.iter().any(|t| t.id == "old"));
+        assert!(matches!(
+            TaskLogStore::read_persisted_log_page(&path, "old", 0, 8),
+            Err(TaskLogError::NotFound(_))
+        ));
+        assert_eq!(
+            TaskLogStore::read_persisted_log_page(&path, "task-0", 0, 8)
+                .unwrap()
+                .content,
+            "log"
+        );
+        assert_eq!(std::fs::read(&meta_path).unwrap(), original);
+        assert!(old.exists());
+        let owner = TaskLogStore::new_persistent(&path, Default::default()).unwrap();
+        owner.quiesce_for_delete().await;
+        let saved: PersistedTasksMeta =
+            serde_json::from_slice(&std::fs::read(meta_path).unwrap()).unwrap();
+        assert_eq!(saved.tasks.len(), MAX_DELIVERED_HISTORY);
+        assert!(!saved.tasks.iter().any(|task| task.id == "old"));
+        assert!(!old.exists());
+    }
+
+    #[tokio::test]
+    async fn foreground_history_is_bounded_and_completed_files_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            TaskLogStore::new_persistent(dir.path().join("s.jsonl"), Default::default()).unwrap();
+        let live = store.begin_foreground_log().unwrap();
+        let mut paths = Vec::new();
+        for _ in 0..=MAX_DELIVERED_HISTORY {
+            let id = store.begin_foreground_log().unwrap();
+            store.append_chunk(&id, b"log");
+            let (path, _) = store.finish_foreground_log(&id).unwrap();
+            paths.push(path);
+        }
+        store.flush().await.unwrap();
+        assert_eq!(
+            store.ledger.lock().unwrap().tasks.len(),
+            MAX_DELIVERED_HISTORY + 1
+        );
+        assert!(!paths[0].exists());
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"log");
+        store.append_chunk(&live, b"late");
+        let (late_path, _) = store.finish_foreground_log(&live).unwrap();
+        store.flush().await.unwrap();
+        assert_eq!(std::fs::read(late_path).unwrap(), b"late");
+        store.quiesce_for_delete().await;
+    }
 
     #[tokio::test]
     async fn enforces_private_permissions_and_rejects_symlinks() {
@@ -1815,6 +2160,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_probes_local_groups_without_terminating_their_processes() {
+        use std::os::unix::process::CommandExt;
+        async fn recover(path: PathBuf, pgid: i32) -> TaskRecordSnapshot {
+            let store = TaskLogStore::new_persistent(&path, TaskLogConfig::default()).unwrap();
+            store.register_task_with_group("job", None, Some(pgid));
+            store.sync_meta().await.unwrap();
+            store.quiesce_for_delete().await;
+            TaskLogStore::recover_persisted_tasks(&path)
+                .unwrap()
+                .remove(0)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("9")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        let live = recover(dir.path().join("live.jsonl"), pgid).await;
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let gone = recover(dir.path().join("gone.jsonl"), pgid).await;
+        assert!(live.needs_model_delivery && live.cleanup_unconfirmed);
+        assert!(gone.needs_model_delivery && !gone.cleanup_unconfirmed);
+        assert!(!group_is_gone(0));
+        assert!(!group_is_gone(i32::MIN));
+    }
+
+    #[tokio::test]
     async fn quiesce_for_delete_drains_writer_and_restart_marks_interrupted() {
         let dir = tempfile::tempdir().unwrap();
         let session_path = dir.path().join("session_quiesce.jsonl");
@@ -1848,6 +2224,13 @@ mod tests {
 
         let recovered_store =
             TaskLogStore::new_persistent(&session_restart, TaskLogConfig::default()).unwrap();
+        assert!(task.needs_model_delivery && task.cleanup_unconfirmed);
+        assert!(
+            recovered_store
+                .record_snapshot("task-interrupted")
+                .unwrap()
+                .needs_model_delivery
+        );
         recovered_store.register_task("task-interrupted", Some(task.clone()));
         let page = recovered_store
             .read_log_page("task-interrupted", 0, 1024)

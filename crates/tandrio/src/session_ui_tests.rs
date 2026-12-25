@@ -1313,9 +1313,6 @@ fn spawn_idle_handle_with_command_results(
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(kill_result.clone());
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -1496,9 +1493,6 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -2682,54 +2676,41 @@ async fn idle_ctrl_c_restores_queue_without_ack() {
 }
 
 #[tokio::test]
-async fn manual_compact_ctrl_c_drops_without_restore() {
-    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
-    let (_tx, rx) = oneshot::channel();
-    rt.compact_rx = Some(rx);
-    rt.queue.queued = vec![wait_item("A", "a")];
-    let mut view = RecordingView::new();
-    view.set_input("D");
-    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
-        .await;
-    assert_eq!(view.input_text(), "D");
-    assert!(matches!(
-        cmd_rx.try_recv(),
-        Ok(SessionCommand::Cancel {
-            drop_queue: true,
-            quiet_drop: false,
-            ..
-        })
-    ));
-    assert!(rt
-        .cancel_wait
-        .as_ref()
-        .is_some_and(|wait| wait.restore.is_none() && wait.exit_ack));
-}
-
-#[tokio::test]
-async fn manual_compact_ctrl_c_editing_restores_stash_then_drops() {
-    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
-    let (_tx, rx) = oneshot::channel();
-    rt.compact_rx = Some(rx);
-    rt.queue.queued = vec![wait_item("A", "saved-a"), wait_item("B", "b")];
-    let mut view = RecordingView::new();
-    view.set_input("A2");
-    rt.dispatch_input(ctrl_c(true, Some("A"), Some("D")), &mut view)
-        .await;
-    assert_eq!(view.input_text(), "D");
-    assert!(matches!(
-        cmd_rx.try_recv(),
-        Ok(SessionCommand::Cancel {
-            drop_queue: true,
-            quiet_drop: false,
-            ..
-        })
-    ));
-    assert!(cmd_rx.try_recv().is_err());
-    assert!(rt
-        .cancel_wait
-        .as_ref()
-        .is_some_and(|wait| wait.restore.is_none()));
+async fn manual_compact_ctrl_c_restores_queued_text_and_unsaved_edits() {
+    for editing in [false, true] {
+        let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+        let (_tx, rx) = oneshot::channel();
+        rt.compact_rx = Some(rx);
+        rt.queue.queued = vec![wait_item("A", "a"), wait_item("B", "b")];
+        let mut view = RecordingView::new();
+        view.set_input(if editing { "A2" } else { "D" });
+        let event = if editing {
+            ctrl_c(true, Some("A"), Some("D"))
+        } else {
+            ctrl_c(false, None, None)
+        };
+        rt.dispatch_input(event, &mut view).await;
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(SessionCommand::Cancel {
+                drop_queue: true,
+                quiet_drop: true,
+                ..
+            })
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(rt.cancel_wait.as_ref().unwrap().exit_ack);
+        let rows = [("A", "a"), ("B", "b")].map(|(id, text)| shell::RestoredQueueItem {
+            prompt_id: id.into(),
+            text: text.into(),
+            image_spans: vec![],
+        });
+        apply_restore_rows_from_wait(&mut rt.cancel_wait, &mut view, rows.into());
+        assert_eq!(
+            view.input_text(),
+            if editing { "A2\nb\nD" } else { "a\nb\nD" }
+        );
+    }
 }
 
 #[tokio::test]
@@ -3088,9 +3069,6 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -3267,9 +3245,6 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -3475,9 +3450,6 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -6208,9 +6180,6 @@ fn spawn_latched_compact_handle(
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -6599,9 +6568,6 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -7455,9 +7421,6 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -7628,9 +7591,6 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -7809,9 +7769,6 @@ fn spawn_gated_delete_handle(
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -7986,9 +7943,6 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -8155,9 +8109,6 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -8652,9 +8603,6 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -8916,9 +8864,6 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
@@ -9394,9 +9339,6 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::KillSessionTask { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
-                }
                 SessionCommand::DrainAgentInbox { accept, .. } => {
                     let _ = accept.send(Err("session shut down".into()));
                 }
@@ -9718,7 +9660,11 @@ headers = {{ "User-Agent" = "test/old" }}
 models = [
     {{ id = "team/current", context_window = 96000, reasoning = false }},
     {{ id = "other" }},
+    {{ id = "new-small" }},
 ]
+[small_model]
+provider = "relay"
+model = "other"
 "#,
         server.uri()
     );
@@ -9752,6 +9698,7 @@ models = [
     let mut view = RecordingView::new();
     view.hosted = true;
     let toasts = view.toasts.clone();
+    let systems = view.systems.clone();
     let ended = view.turn_ended.clone();
     let config_path = path.clone();
     let route_memory = memory.clone();
@@ -9785,7 +9732,11 @@ models = [
         .await
     });
 
+    assert!(
+        matches!(memory.small_model(), shell::SmallModelRoute::Available(route) if route.model_id == "other")
+    );
     let updated = config
+        .replace("model = \"other\"", "model = \"new-small\"")
         .replace("/old", "/new")
         .replace("96000", "128000")
         .replace("relay/team/current", "relay/other");
@@ -9793,14 +9744,24 @@ models = [
         "reasoning = false",
         r#"reasoning = true, thinking_level_map = { low = "low" }"#,
     );
-    let removed = updated.replace("team/current", "replacement");
-    for (text, notice, expected_reasoning) in [
-        (updated.as_str(), "providers and models", false),
-        (reasoning_only.as_str(), "providers and models", true),
-        ("[[broken", "config.toml", true),
+    let removed = updated
+        .replace("team/current", "replacement")
+        .replace("new-small", "replacement-small")
+        .replace("/new", "/uncommitted");
+    let cleared = updated.split_once("[small_model]").unwrap().0;
+    let invalid = updated.replace("model = \"new-small\"", "model = \"unknown-small\"");
+    for (text, notice, expected_reasoning, expected_small) in [
+        (updated.as_str(), "providers and models", false, true),
+        // Keep the main route unchanged while only the auxiliary selection changes.
+        (cleared, "providers and models", false, false),
+        (updated.as_str(), "providers and models", false, true),
+        (invalid.as_str(), "providers and models", false, false),
+        (reasoning_only.as_str(), "providers and models", true, true),
+        ("[[broken", "config.toml", true, true),
         (
             removed.as_str(),
             "current model missing. Use /model to select another model.",
+            true,
             true,
         ),
     ] {
@@ -9818,6 +9779,19 @@ models = [
             notice,
         )
         .await;
+        if expected_small {
+            let shell::SmallModelRoute::Available(small) = memory.small_model() else {
+                panic!("expected configured auxiliary model")
+            };
+            assert_eq!(small.route_name, "relay");
+            assert_eq!(small.model_id, "new-small");
+            assert!(small.endpoint.base_url.ends_with("/new"));
+        } else {
+            assert!(matches!(
+                memory.small_model(),
+                shell::SmallModelRoute::Unconfigured
+            ));
+        }
         let live = memory.live.lock().unwrap();
         assert_eq!(live.route_name, "relay");
         assert_eq!(live.model_id, "team/current");
@@ -9827,9 +9801,42 @@ models = [
     assert!(memory
         .routes()
         .iter()
-        .any(|route| route.model_id == "replacement"));
+        .any(|route| route.model_id == "new-small"));
+    input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    wait_until(
+        || {
+            systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.ends_with("relay/new-small"))
+        },
+        "retained small model in /status",
+    )
+    .await;
     input_tx.send(InputEvent::Line("hello".into())).unwrap();
     wait_until(|| ended.load(Ordering::SeqCst) == 1, "HTTP turn").await;
+    // Auto-title uses the actor's live auxiliary slot, independently of
+    // the UI snapshot and RouteMemory.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    request.url.path() == "/new/chat/completions"
+                        && request.body_json::<serde_json::Value>().unwrap()["model"] == "new-small"
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("auto-title retained the previous small route");
     let requests = server.received_requests().await.unwrap();
     let request = requests
         .iter()
@@ -9849,6 +9856,17 @@ models = [
         request.body_json::<serde_json::Value>().unwrap()["model"],
         "team/current"
     );
+    input_tx.send(InputEvent::Line("/model".into())).unwrap();
+    wait_until(
+        || {
+            memory
+                .routes()
+                .iter()
+                .any(|route| route.model_id == "replacement")
+        },
+        "picker offers replacements",
+    )
+    .await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     assert_eq!(
         timeout(Duration::from_secs(5), ui).await.unwrap().unwrap(),
@@ -12327,13 +12345,69 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
 }
 
 #[tokio::test]
-async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill() {
+async fn cursor_left_leaves_a_live_foreground_command_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let call = tool_call(
+        "foreground",
+        "bash",
+        r#"{"command":"echo ready; while [ ! -f release ]; do sleep 0.02; done; touch finished"}"#,
+    );
+    let handle = spawn_image_session(
+        dir.path(),
+        vec![completed_with_calls("", vec![call]), completed_text("done")],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let mut view = TuiView::headless_for_test(100, 24);
+    view.begin_turn();
+    let _turn = handle.submit_prompt("run the command".into()).unwrap();
+    timeout(Duration::from_secs(10), async {
+        let mut pressed = false;
+        while let Some(event) = events.recv().await {
+            view.apply_event(&event);
+            match event {
+                SessionEvent::ToolOutputDelta { text, .. }
+                | SessionEvent::ToolOutputBytes { text, .. }
+                    if !pressed && text.contains("ready") =>
+                {
+                    for draft in ["", "hello"] {
+                        view.input.set_text(draft);
+                        let key = crate::tui::test_support::key_mod(
+                            KeyCode::Char('b'),
+                            KeyModifiers::CONTROL,
+                        );
+                        assert_eq!(view.handle_crossterm(key), None);
+                        assert_eq!(view.input.cursor(), draft.len().saturating_sub(1));
+                        assert!(view.toast.is_none());
+                    }
+                    assert!(handle.list_tasks().await.unwrap().is_empty());
+                    pressed = true;
+                    std::fs::write(dir.path().join("release"), "").unwrap();
+                }
+                SessionEvent::TaskStarted { .. } => panic!("unexpected background task"),
+                SessionEvent::TurnEnded { outcome, .. } => {
+                    assert!(pressed);
+                    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+                    assert!(dir.path().join("finished").exists());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("session closed before the command finished");
+    })
+    .await
+    .expect("foreground command did not finish");
+}
+
+#[tokio::test]
+async fn tasks_overlay_inspects_and_kills_background_task() {
     let mut rt = test_runtime();
     let mut view = TuiView::headless_for_test(100, 24);
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     let (_event_tx, event_rx) = session_event_channel();
-    let active_session_id = "session-ctrl-b";
+    let active_session_id = "session-tasks";
     let handle = SessionHandle::from_parts(
         cmd_tx,
         event_rx,
@@ -12346,25 +12420,15 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
 
     let killed = Arc::new(Mutex::new(Vec::new()));
     let killed_clone = killed.clone();
-    let transfer_called = Arc::new(AtomicBool::new(false));
-    let transfer_clone = transfer_called.clone();
 
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::BackgroundActiveBash { respond_to } => {
-                    transfer_clone.store(true, Ordering::SeqCst);
-                    let _ = respond_to.send(Ok(tools::BackgroundTransferOutcome {
-                        task_ids: vec!["task-ctrl-b-1".into()],
-                        remaining_foreground: 0,
-                        failure_reason: None,
-                    }));
-                }
                 SessionCommand::ListTasks { respond_to } => {
                     let _ = respond_to.send(Ok(vec![tools::TaskRecordSnapshot {
-                        id: "task-ctrl-b-1".into(),
+                        id: "task-ui-1".into(),
                         tool_call_id: Some("call-bg-1".into()),
-                        owner_session_id: Some("session-ctrl-b".into()),
+                        owner_session_id: Some("session-tasks".into()),
                         owner_agent_path: None,
                         command: "sleep 600".into(),
                         description: Some("Slow task".into()),
@@ -12413,201 +12477,33 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
         }
     });
 
-    // 1. Simulate foreground bash spawning
-    let spawn_ev = SessionEvent::ForegroundBashSpawned {
-        call_id: "call-bg-1".into(),
-    };
-    view.apply_event(&spawn_ev);
-
-    // 2. Drive real TuiView keystroke Ctrl+B
-    let ev = view.handle_crossterm(crate::tui::test_support::key_mod(
-        KeyCode::Char('b'),
-        KeyModifiers::CONTROL,
-    ));
-    assert_eq!(ev, Some(InputEvent::BackgroundActiveBash));
-
-    // 3. Dispatch BackgroundActiveBash in SessionUI
-    let res = rt.dispatch_input(ev.unwrap(), &mut view).await;
-    assert_eq!(res, None);
-    assert!(
-        transfer_called.load(Ordering::SeqCst),
-        "SessionHandle::background_active_bash must be called"
-    );
-
-    // Simulate ForegroundBashCleared after transfer
-    let clear_ev = SessionEvent::ForegroundBashCleared {
-        call_id: "call-bg-1".into(),
-    };
-    view.apply_event(&clear_ev);
-    assert!(
-        !view.can_ctrl_b_background(),
-        "can_ctrl_b_background is false once cleared"
-    );
-
-    // 4. Inspect via /tasks overlay
+    // Inspect via /tasks overlay
     let _ = rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
     assert!(view.overlay_open(OverlayKind::Tasks));
 
-    // 5. Select log page
+    // Select log page
     let _ = rt
         .dispatch_input(
             InputEvent::TasksSelectPage {
                 owner_session_id: None,
-                task_id: "task-ctrl-b-1".into(),
+                task_id: "task-ui-1".into(),
                 offset: 0,
             },
             &mut view,
         )
         .await;
 
-    // 6. Kill task from overlay
+    // Kill task from overlay
     let _ = rt
         .dispatch_input(
             InputEvent::TasksKill {
                 owner_session_id: None,
-                task_id: "task-ctrl-b-1".into(),
+                task_id: "task-ui-1".into(),
             },
             &mut view,
         )
         .await;
-    assert!(killed
-        .lock()
-        .unwrap()
-        .contains(&"task-ctrl-b-1".to_string()));
-}
-
-#[tokio::test]
-async fn ctrl_b_toasts_multi_command_background_and_partial_capacity_outcomes() {
-    let mut rt = test_runtime();
-    let mut view = RecordingView::new();
-    view.hosted = true;
-    let (tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let (_events, events_rx) = session_event_channel();
-    rt.handle = SessionHandle::from_parts(
-        tx,
-        events_rx,
-        "session-ctrl-b-multi".into(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/ctrl-b-multi.jsonl"),
-        Arc::new(AtomicPermission::allow_all()),
-    );
-
-    let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
-        Ok(tools::BackgroundTransferOutcome {
-            task_ids: vec!["t1".into(), "t2".into(), "t3".into()],
-            remaining_foreground: 0,
-            failure_reason: None,
-        }),
-        Ok(tools::BackgroundTransferOutcome {
-            task_ids: vec!["t4".into(), "t5".into()],
-            remaining_foreground: 1,
-            failure_reason: Some(
-                "capacity full: Maximum active background tasks (32) reached".into(),
-            ),
-        }),
-        Ok(tools::BackgroundTransferOutcome {
-            task_ids: vec![],
-            remaining_foreground: 0,
-            failure_reason: None,
-        }),
-    ])));
-    let responses_clone = Arc::clone(&responses);
-    tokio::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
-            if let SessionCommand::BackgroundActiveBash { respond_to } = cmd {
-                let next = responses_clone.lock().unwrap().pop_front().unwrap();
-                let _ = respond_to.send(next);
-            }
-        }
-    });
-
-    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
-        .await;
-    assert_eq!(
-        view.toasts.lock().unwrap().as_slice(),
-        ["3 commands moved to background"]
-    );
-    assert_eq!(
-        view.toast_kinds.lock().unwrap().as_slice(),
-        [ToastKind::Info]
-    );
-
-    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
-        .await;
-    let toasts = view.toasts.lock().unwrap().clone();
-    assert_eq!(toasts.len(), 2);
-    assert!(
-        toasts[1].starts_with("2 commands moved to background; 1 stayed in foreground"),
-        "{toasts:?}"
-    );
-    assert_eq!(view.toast_kinds.lock().unwrap()[1], ToastKind::Danger);
-
-    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
-        .await;
-    let toasts = view.toasts.lock().unwrap().clone();
-    assert_eq!(toasts.len(), 3);
-    assert_eq!(
-        toasts[2],
-        "failed to background bash: no active spawned bash process to background"
-    );
-    assert_eq!(view.toast_kinds.lock().unwrap()[2], ToastKind::Danger);
-}
-
-#[tokio::test]
-async fn ctrl_b_in_subagent_view_routes_to_subagent_and_reports_toast() {
-    let snap = test_subagent_snapshot(
-        "root-bg-sub",
-        "sid-worker",
-        "/root/worker",
-        tools::AgentStatus::Running,
-        Some("turn-w1"),
-    );
-    let control = Arc::new(MockSubagentControl::new(vec![snap]));
-    control
-        .bg_bash_results
-        .lock()
-        .unwrap()
-        .push_back(Ok(tools::BackgroundTransferOutcome {
-            task_ids: vec!["sub-t1".into(), "sub-t2".into(), "sub-t3".into()],
-            remaining_foreground: 0,
-            failure_reason: None,
-        }));
-    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-    let (_event_tx, event_rx) = session_event_channel();
-    let handle = SessionHandle::from_parts(
-        cmd_tx,
-        event_rx,
-        "root-bg-sub".into(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/root-bg-sub.jsonl"),
-        Arc::new(AtomicPermission::allow_all()),
-    )
-    .with_test_agent_control(Arc::clone(&control) as Arc<dyn tools::AgentControl>);
-
-    let mut rt = runtime_with_handle(handle);
-    let mut view = RecordingView::new();
-    view.hosted = true;
-    rt.dispatch_input(
-        InputEvent::BackgroundSubagentBash {
-            root_session_id: "root-bg-sub".into(),
-            session_id: "sid-worker".into(),
-        },
-        &mut view,
-    )
-    .await;
-
-    assert_eq!(
-        control.bg_bash_calls.lock().unwrap().as_slice(),
-        [("root-bg-sub".to_string(), "sid-worker".to_string())]
-    );
-    assert_eq!(
-        view.toasts.lock().unwrap().as_slice(),
-        ["3 commands moved to background"]
-    );
-    assert_eq!(
-        view.toast_kinds.lock().unwrap().as_slice(),
-        [ToastKind::Info]
-    );
+    assert!(killed.lock().unwrap().contains(&"task-ui-1".to_string()));
 }
 
 #[tokio::test]
@@ -14557,6 +14453,23 @@ async fn fork_rejects_running_background_task() {
         "background task fork rejection",
     )
     .await;
+    // This view cannot show the /new confirmation. It must keep the
+    // session and its running command intact instead of assuming consent.
+    h.input_tx
+        .send(InputEvent::Line("/new --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("Starting a new session would stop"))
+        },
+        "active background task prevented an unconfirmed session switch",
+    )
+    .await;
+    assert!(h.tasks.has_active_tasks());
     assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
 
     finish_fork_harness(h).await;
@@ -17992,10 +17905,6 @@ struct MockSubagentControl {
         >,
     >,
     cancel_entered: Notify,
-    bg_bash_calls: Mutex<Vec<(String, String)>>,
-    bg_bash_results: Mutex<
-        std::collections::VecDeque<Result<tools::BackgroundTransferOutcome, tools::TransferError>>,
-    >,
 }
 
 impl MockSubagentControl {
@@ -18009,8 +17918,6 @@ impl MockSubagentControl {
             cancel_args: Mutex::new(Vec::new()),
             cancel_rx: Mutex::new(std::collections::VecDeque::new()),
             cancel_entered: Notify::new(),
-            bg_bash_calls: Mutex::new(Vec::new()),
-            bg_bash_results: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -18160,30 +18067,79 @@ impl tools::AgentControl for MockSubagentControl {
     ) -> Result<tools::KillOutcome, tools::SubagentError> {
         Err(tools::SubagentError::Runtime("unused".into()))
     }
-    async fn background_subagent_bash(
-        &self,
-        root_session_id: &str,
-        target_session_id: &str,
-    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
-        self.bg_bash_calls
-            .lock()
-            .unwrap()
-            .push((root_session_id.to_string(), target_session_id.to_string()));
-        self.bg_bash_results
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| {
-                Ok(tools::BackgroundTransferOutcome {
-                    task_ids: vec!["sub-t1".into()],
-                    remaining_foreground: 0,
-                    failure_reason: None,
-                })
-            })
-    }
 }
 
-fn test_subagent_snapshot(
+#[tokio::test]
+async fn new_session_does_not_cancel_active_work_before_confirmation() {
+    use crate::tui::test_support::{key, key_enter};
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("original.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().to_path_buf(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    );
+    handle
+        .push_item(ConversationItem::user("earlier question"))
+        .await
+        .unwrap();
+    let control = Arc::new(MockSubagentControl::new(vec![test_subagent_snapshot(
+        &handle.session_id(),
+        "worker",
+        "/root/worker",
+        tools::AgentStatus::Running,
+        Some("turn"),
+    )]));
+    let mut rt = runtime_with_handle(handle.with_test_agent_control(control));
+    let mut view = TuiView::headless_for_test(80, 24);
+    rt.queue.running_prompt_id = Some("busy".into());
+    rt.dispatch_input(InputEvent::Line("/new --no-worktree".into()), &mut view)
+        .await;
+    assert!(rt.replace_phase.is_none() && rt.cancel_wait.is_none());
+    view.draw().unwrap();
+    let cancel = view.handle_crossterm(key_enter()).unwrap();
+    assert_eq!(cancel, InputEvent::NewSessionDecision(None));
+    rt.dispatch_input(cancel, &mut view).await;
+    assert!(rt.replace_phase.is_none() && rt.cancel_wait.is_none());
+
+    // The worktree picker must reach the same guard. A delayed confirmation
+    // from a different session cannot apply to this one.
+    rt.dispatch_input(
+        InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::New,
+            worktree: false,
+            remember: Some(crate::config::WorktreePreference::Never),
+            title: None,
+        },
+        &mut view,
+    )
+    .await;
+    assert!(rt.replace_phase.is_none() && rt.cancel_wait.is_none());
+    view.draw().unwrap();
+    let Some(InputEvent::NewSessionDecision(Some(choice))) = view.handle_crossterm(key('y')) else {
+        panic!("missing new session confirmation")
+    };
+    assert_eq!(
+        choice.remember,
+        Some(crate::config::WorktreePreference::Never)
+    );
+    let mut stale = choice.clone();
+    stale.source_session_id = "old".into();
+    rt.dispatch_input(InputEvent::NewSessionDecision(Some(stale)), &mut view)
+        .await;
+    assert!(rt.replace_phase.is_none() && rt.cancel_wait.is_none());
+    rt.dispatch_input(InputEvent::NewSessionDecision(Some(choice)), &mut view)
+        .await;
+    assert!(rt.replace_phase.is_some() && rt.cancel_wait.is_some());
+    rt.handle.retire().await.unwrap();
+}
+
+pub(crate) fn test_subagent_snapshot(
     root_session_id: &str,
     session_id: &str,
     canonical_path: &str,
@@ -18212,8 +18168,213 @@ fn test_subagent_snapshot(
         segment_started_at: None,
         segment_elapsed_ms: None,
         waiting_for_approval: false,
-        can_background_bash: true,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_manual_compact_allows_child_steer_at_safe_point_and_idle_skill() {
+    use tools::SubagentUserSubmitOutcome::{StartedTurn, SteeredTurn};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let skill = cwd.join(".tandrio/skills/check");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: check\ndescription: Check files\n---\nCHECK-FILE $ARGUMENTS\n",
+    )
+    .unwrap();
+    let roots = DiscoveryRoots {
+        cwd: cwd.clone(),
+        ..Default::default()
+    };
+    let catalog = discover(&roots, &SkillsConfig::default()).unwrap();
+
+    let steer_accepted = Arc::new(Notify::new());
+    let child_started = Arc::new(Notify::new());
+    let child_release = Arc::new(Notify::new());
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let gated =
+        |started: &Arc<Notify>, release: &Arc<Notify>, text: &str| ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(text, vec![]),
+            }],
+        };
+    let (root, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "spawn",
+                "spawn_agent",
+                r#"{"task_name":"worker","message":"review","fork_turns":"none"}"#,
+            )],
+        ),
+        completed_text("worker started"),
+        gated(
+            &compact_started,
+            &compact_release,
+            &"summary of the work ".repeat(50),
+        ),
+    ]);
+    let (child, probe) = scripted_handle(vec![
+        gated(&child_started, &child_release, "first sample"),
+        completed_text("review updated"),
+        completed_text("skill ran"),
+    ]);
+    let child = Mutex::new(Some(child));
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_subagents(true)
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_child_sampler_factory(move |_| child.lock().unwrap().take().unwrap())
+        .with_child_observer({
+            let accepted = steer_accepted.clone();
+            move |child| {
+                child.set_subagent_taint_test_hold(Some(shell::session::SubagentTaintTestHold {
+                    started: accepted.clone(),
+                    release: Arc::new(Notify::new()),
+                }));
+            }
+        })
+        .with_sampler_override(root);
+    let handle = AgentHost::new_session(
+        cwd,
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    handle
+        .extensions()
+        .configure_skills(SkillsConfig::default(), roots, Arc::new(catalog));
+    let control = handle.agent_control().unwrap();
+    let spawn = handle.submit_prompt("launch worker".into()).unwrap();
+    timeout(Duration::from_secs(5), child_started.notified())
+        .await
+        .unwrap();
+    assert!(matches!(
+        spawn.completion.await.unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let worker = control
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.canonical_path == "/root/worker")
+        .unwrap();
+    let turn = worker.active_turn_id.unwrap();
+    let mut rt = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+    rt.dispatch_input(InputEvent::Line("/compact".into()), &mut view)
+        .await;
+    timeout(Duration::from_secs(5), compact_started.notified())
+        .await
+        .expect("root summarizer started");
+    let steer = "inspect this file first";
+    rt.dispatch_input(
+        InputEvent::SubagentSubmit {
+            root_session_id: rt.handle.session_id(),
+            session_id: worker.session_id.clone(),
+            agent_path: worker.canonical_path.clone(),
+            expected_turn_id: Some(turn.clone()),
+            draft_generation: 1,
+            submission: crate::ui::Submission {
+                text: steer.into(),
+                command_text: steer.into(),
+                image_spans: vec![],
+            },
+        },
+        &mut view,
+    )
+    .await;
+    // Acceptance precedes injection. The submit receipt is sent only after
+    // the running sample finishes and the child drains the steer.
+    timeout(Duration::from_secs(3), steer_accepted.notified())
+        .await
+        .unwrap();
+    assert_eq!(probe.captured_requests().len(), 1);
+    assert!(rt.subagent_submit_rx.try_recv().is_err());
+    child_release.notify_one();
+    let receipt = timeout(Duration::from_secs(3), rt.subagent_submit_rx.recv())
+        .await
+        .expect("steer accepted before root compaction finishes")
+        .unwrap();
+    assert_eq!(
+        receipt.outcome.unwrap(),
+        SteeredTurn {
+            turn_id: turn.clone()
+        }
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if control.snapshots().await.unwrap().iter().any(|row| {
+                row.session_id == worker.session_id
+                    && row.status == tools::AgentStatus::Completed
+                    && row.last_turn_id.as_ref() == Some(&turn)
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("steered child finished its original turn");
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].items.iter().any(|item| matches!(item,
+        ConversationItem::User(user) if user.content == steer)));
+
+    rt.dispatch_input(
+        InputEvent::SubagentSkillInvoke {
+            root_session_id: rt.handle.session_id(),
+            session_id: worker.session_id,
+            agent_path: worker.canonical_path,
+            expected_turn_id: None,
+            draft_generation: 2,
+            name: "check".into(),
+            args: "src/lib.rs".into(),
+            original_input: "/check src/lib.rs".into(),
+            image_spans: vec![],
+        },
+        &mut view,
+    )
+    .await;
+    let receipt = timeout(Duration::from_secs(3), rt.subagent_submit_rx.recv())
+        .await
+        .expect("skill accepted before root compaction finishes")
+        .unwrap();
+    assert!(matches!(receipt.outcome.unwrap(), StartedTurn { turn_id } if turn_id != turn));
+    wait_until(
+        || probe.captured_requests().len() >= 3,
+        "child skill sample",
+    )
+    .await;
+    assert!(probe.captured_requests()[2]
+        .items
+        .iter()
+        .any(|item| matches!(item,
+        ConversationItem::User(user) if user.content.contains("CHECK-FILE src/lib.rs"))));
+    assert!(matches!(
+        rt.compact_rx.as_mut().unwrap().try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    compact_release.notify_one();
+    timeout(Duration::from_secs(5), rt.compact_rx.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    rt.handle.retire().await.unwrap();
 }
 
 #[tokio::test]
@@ -18380,32 +18541,25 @@ async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_ro
     .unwrap();
     assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
 
-    // Start root /compact and verify subagent submit is rejected while keeping draft.
-    {
-        tui.lock().unwrap().toast = None;
-    }
+    // The root actor is still waiting on /compact when the idle child accepts the draft.
+    tui.lock().unwrap().toast = None;
     input_tx.send(InputEvent::Line("/compact".into())).unwrap();
     timeout(Duration::from_secs(1), compact_entered.notified())
         .await
         .unwrap();
     term_tx
-        .send(unprompted_terminal_event(crossterm::event::Event::Key(
-            crossterm::event::KeyEvent::from(KeyCode::Enter),
-        )))
+        .send(unprompted_terminal_event(enter_key()))
         .unwrap();
-    timeout(Duration::from_secs(1), async {
-        while tui.lock().unwrap().toast.is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        control.submit_calls.load(Ordering::SeqCst),
-        1,
-        "subagent submit must be rejected while root /compact is running"
-    );
-    assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
+    timeout(Duration::from_secs(1), control.submit_entered.notified())
+        .await
+        .expect("child submit during root compact");
+    wait_until(
+        || tui.lock().unwrap().input.is_empty(),
+        "accepted child draft cleared",
+    )
+    .await;
+    assert_eq!(control.submit_calls.load(Ordering::SeqCst), 2);
+    assert!(tui.lock().unwrap().toast.is_none());
 
     compact_hold.notify_waiters();
     timeout(Duration::from_secs(1), async {
@@ -18416,7 +18570,7 @@ async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_ro
 
     // Also verify RewindConfirm (rewind_rx) blocks subagent submit while keeping draft.
     {
-        tui.lock().unwrap().toast = None;
+        tui.lock().unwrap().set_input("retry after rewind");
     }
     input_tx
         .send(InputEvent::RewindConfirm { target: 0 })
@@ -18438,10 +18592,10 @@ async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_ro
     .unwrap();
     assert_eq!(
         control.submit_calls.load(Ordering::SeqCst),
-        1,
+        2,
         "subagent submit must be rejected while root /rewind is running"
     );
-    assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
+    assert_eq!(tui.lock().unwrap().input.buffer(), "retry after rewind");
 
     rewind_hold.notify_waiters();
     input_tx.send(InputEvent::Eof).unwrap();
@@ -23457,7 +23611,6 @@ mod resume_live_source_tests {
                 segment_started_at: None,
                 segment_elapsed_ms: None,
                 waiting_for_approval: false,
-                can_background_bash: true,
             }]);
             assert!(!tui.overlay_open(OverlayKind::Changes));
             tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
@@ -23649,7 +23802,6 @@ mod resume_live_source_tests {
             segment_started_at: None,
             segment_elapsed_ms: None,
             waiting_for_approval: false,
-            can_background_bash: true,
         }]);
         tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
         assert!(tui.handle_crossterm(enter_key()).is_none());

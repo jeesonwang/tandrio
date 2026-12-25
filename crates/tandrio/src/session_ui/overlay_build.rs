@@ -761,6 +761,7 @@ pub(crate) fn session_operation_error(view: &mut dyn SessionView, text: &str) {
 }
 
 pub(super) struct ReloadedCatalog {
+    small_model: Option<SmallModelRoute>,
     catalog: ProviderCatalog,
     origins: BTreeMap<String, ProviderOrigin>,
     pub(super) preserved_endpoint: Option<sampler::EndpointUpdate>,
@@ -844,7 +845,7 @@ pub(super) fn reload_model_catalog_with_origins(
         }
         let catalog = fallback;
         let origins = ConfigSources::ephemeral_provider_origins(&catalog);
-        (catalog, origins, preserved)
+        (catalog, origins, preserved, None)
     };
     let loaded = match path {
         None => Ok(current_only()),
@@ -857,7 +858,7 @@ pub(super) fn reload_model_catalog_with_origins(
             Ok(text) => ConfigDocument::parse_with_path(Some(&text), Some(path))
                 .map_err(crate::config::LoadError::from)
                 .and_then(|doc| {
-                    let catalog = load_catalog_for_display(
+                    let mut catalog = load_catalog_for_display(
                         &doc,
                         &cli,
                         &env,
@@ -866,19 +867,25 @@ pub(super) fn reload_model_catalog_with_origins(
                     )?;
                     let origins =
                         ConfigSources::new(&doc).provider_origins(Some(path), &catalog, &env, &cli);
-                    Ok((catalog, origins, None))
+                    let small_model = crate::config::resolve_small_model(
+                        doc.values()?.get("small_model").cloned(),
+                        &mut catalog,
+                    )
+                    .map_or(SmallModelRoute::Unconfigured, SmallModelRoute::Available);
+                    Ok((catalog, origins, None, Some(small_model)))
                 })
                 .map_err(|err| err.to_string()),
         },
     };
     match loaded {
-        Ok((loaded, origins, preserved_endpoint)) => {
+        Ok((loaded, origins, preserved_endpoint, small_model)) => {
             for warning in &loaded.warnings {
                 if shown_warnings.insert(warning.clone()) {
                     model_notice(view, &crate::config::catalog_warning(warning));
                 }
             }
             Some(ReloadedCatalog {
+                small_model,
                 catalog: loaded,
                 origins,
                 preserved_endpoint,
@@ -986,9 +993,16 @@ pub(crate) async fn handle_model_command(
     }
 }
 
+enum CatalogRefresh {
+    Reload,
+    Picker,
+}
+
 /// Publish the picker and child routes only after the session accepts the catalog.
 /// The active endpoint is bound separately by a confirmed model switch.
+#[allow(clippy::too_many_arguments)]
 async fn refresh_model_routes<'a>(
+    purpose: CatalogRefresh,
     handle: &SessionHandle,
     config_path: Option<&Path>,
     catalog: &'a mut ProviderCatalog,
@@ -996,7 +1010,7 @@ async fn refresh_model_routes<'a>(
     memory: &RouteMemory,
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
-) -> Option<&'a ModelCapabilities> {
+) -> Option<(&'a ModelCapabilities, Option<SmallModelRoute>)> {
     let inputs = &memory.endpoint_inputs;
     let reloaded = reload_model_catalog_with_origins(
         config_path,
@@ -1008,6 +1022,20 @@ async fn refresh_model_routes<'a>(
         view,
     )?;
     let mut routes = route_snapshots_from_catalog(&reloaded.catalog);
+    // Replacing the actor catalog also rebinds its auxiliary route. Reject
+    // an unusable reload before either route changes. The picker must still
+    // be able to offer replacements for a model removed from the file.
+    if matches!(purpose, CatalogRefresh::Reload)
+        && !routes
+            .iter()
+            .any(|route| route.route_name == status.route_name && route.model_id == status.model_id)
+    {
+        model_notice(
+            view,
+            "current model missing. Use /model to select another model.",
+        );
+        return None;
+    }
     // A missing file projects the active route, including session-only fields.
     if let (Some(endpoint), Some(route)) = (reloaded.preserved_endpoint, routes.first_mut()) {
         route.endpoint = endpoint;
@@ -1063,7 +1091,7 @@ async fn refresh_model_routes<'a>(
             "current model missing. Use /model to select another model.",
         );
     }
-    current
+    current.map(|model| (model, reloaded.small_model))
 }
 
 impl SessionRuntime {
@@ -1093,7 +1121,8 @@ impl SessionRuntime {
             );
             return;
         }
-        let Some(model) = refresh_model_routes(
+        let Some((model, small_model)) = refresh_model_routes(
+            CatalogRefresh::Reload,
             &self.handle,
             Some(path),
             &mut self.catalog,
@@ -1122,6 +1151,9 @@ impl SessionRuntime {
             self.route_request_sequence,
             view,
         );
+        if let Some(receipt) = &mut self.route_receipt {
+            receipt.reload_small_model = small_model.map(Box::new);
+        }
         self.route_input_replay_cancelled = false;
     }
 }
@@ -1153,6 +1185,7 @@ pub(crate) async fn start_model_switch(
     }
     let Some(id) = id else {
         refresh_model_routes(
+            CatalogRefresh::Picker,
             handle,
             config_path,
             catalog,
@@ -1284,6 +1317,7 @@ pub(crate) async fn handle_small_model_command(
         || reload_rx.is_some();
     if !busy && config_path.is_some_and(Path::exists) {
         let _ = refresh_model_routes(
+            CatalogRefresh::Picker,
             handle,
             config_path,
             catalog,
@@ -1416,6 +1450,7 @@ fn submit_model_switch(
         endpoint_changed,
         matched_route: matched.cloned(),
         reload_summary,
+        reload_small_model: None,
         rx,
         health: None,
         session_id: handle.session_id(),

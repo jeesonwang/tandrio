@@ -1078,6 +1078,10 @@ fn foreground_only_bash_prompt_and_schema_agree() {
     assert!(!bash_only_bundle.system_prompt.contains("foreground only"));
     assert!(bash_only_bundle
         .system_prompt
+        .contains("set `block_until_ms` by default"));
+    assert!(bash_only_bundle.system_prompt.contains("`30000`"));
+    assert!(bash_only_bundle
+        .system_prompt
         .contains("File tools run immediately"));
     assert!(!bash_only_bundle.system_prompt.contains("get_task_output"));
     assert!(!bash_only_bundle.system_prompt.contains("kill_task"));

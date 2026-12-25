@@ -314,12 +314,6 @@ async fn turn_ctx(
                         correlation: None,
                     });
                 }
-                tools::TaskLifecycleEvent::ForegroundSpawned { call_id } => {
-                    let _ = events_clone.send(SessionEvent::ForegroundBashSpawned { call_id });
-                }
-                tools::TaskLifecycleEvent::ForegroundCleared { call_id } => {
-                    let _ = events_clone.send(SessionEvent::ForegroundBashCleared { call_id });
-                }
             }
         }
     });

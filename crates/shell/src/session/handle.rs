@@ -1157,28 +1157,6 @@ impl SubagentHostHandle {
             )
             .await
     }
-
-    pub async fn background_subagent_bash(
-        &self,
-        root_session_id: &str,
-        target_session_id: &str,
-    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
-        if let Some(manager) = self.cleanup_coordinator.manager() {
-            return manager
-                .background_agent_bash(root_session_id, target_session_id)
-                .await;
-        }
-        match &self.control {
-            Some(control) => {
-                control
-                    .background_subagent_bash(root_session_id, target_session_id)
-                    .await
-            }
-            None => Err(tools::TransferError::Other(
-                "agent tree manager unavailable".into(),
-            )),
-        }
-    }
 }
 
 impl fmt::Debug for SessionHandle {
@@ -1720,16 +1698,6 @@ impl SessionHandle {
             .await
     }
 
-    pub async fn background_subagent_bash(
-        &self,
-        root_session_id: &str,
-        target_session_id: &str,
-    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
-        self.subagent_host()
-            .background_subagent_bash(root_session_id, target_session_id)
-            .await
-    }
-
     pub async fn submit_subagent_user_message(
         &self,
         root_session_id: &str,
@@ -2209,18 +2177,6 @@ impl SessionHandle {
             })
             .map_err(|_| "session actor closed".to_string())?;
         self.receipt(rx, "kill_task_from_ui", true).await?
-    }
-
-    pub async fn background_active_bash(
-        &self,
-    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(SessionCommand::BackgroundActiveBash { respond_to: tx })
-            .map_err(|_| tools::TransferError::Other("session actor closed".to_string()))?;
-        self.receipt(rx, "background_active_bash", false)
-            .await
-            .map_err(tools::TransferError::Other)?
     }
 
     pub async fn snapshot_for_subagent(&self) -> Result<ChildSessionConfig, String> {

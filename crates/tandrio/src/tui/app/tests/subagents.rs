@@ -68,7 +68,6 @@ pub(super) fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
         segment_started_at: None,
         segment_elapsed_ms: None,
         waiting_for_approval: false,
-        can_background_bash: true,
     }
 }
 
@@ -7702,7 +7701,6 @@ fn subagent_composer_ignores_empty_enter_ctrl_o_and_up_and_blocks_root_shortcuts
             leased: false,
         }],
     });
-    v.foreground_bash_spawned("bash-1");
 
     let mut snap_a = snapshot("/root/a", AgentStatus::Running);
     snap_a.root_session_id = "root-session-1".into();
@@ -7778,40 +7776,14 @@ fn subagent_composer_ignores_empty_enter_ctrl_o_and_up_and_blocks_root_shortcuts
         .as_ref()
         .is_some_and(|t| t.text.contains("Only available in root session")));
     v.toast = None;
-    // Root's foreground bash ("bash-1") does not trigger Ctrl+B in subagent view; without child
-    // foreground bashes Ctrl+B is a silent no-op (cursor left) with no root-only warning.
+    v.input.set_text("hello");
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
     );
+    assert_eq!(v.input.cursor(), 4);
     assert!(v.toast.is_none());
-
-    // Once the viewed subagent spawns a foreground bash, Ctrl+B targets that subagent.
-    v.apply_event(&SessionEvent::SubagentTranscript {
-        written: None,
-        source: None,
-        generation: 0,
-        agent_id: "sid-a".into(),
-        correlation: shell::AgentEventCorrelation {
-            root_session_id: "root-session-1".into(),
-            parent_session_id: Some("root-session-1".into()),
-            session_id: "sid-a".into(),
-            agent_path: "/root/a".into(),
-            turn_id: Some("turn-a".into()),
-            tool_call_id: None,
-        },
-        event: Box::new(SessionEvent::ForegroundBashSpawned {
-            call_id: "child-bash-1".into(),
-        }),
-    });
-    assert_eq!(
-        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        Some(InputEvent::BackgroundSubagentBash {
-            root_session_id: "root-session-1".into(),
-            session_id: "sid-a".into(),
-        })
-    );
-
+    v.clear_input();
     // Ctrl+. and ? remain available for help.
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('.'), KeyModifiers::CONTROL)),

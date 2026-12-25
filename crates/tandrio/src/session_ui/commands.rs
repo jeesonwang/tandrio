@@ -433,7 +433,7 @@ impl SessionRuntime {
         source_dirty: bool,
         view: &mut dyn SessionView,
     ) {
-        self.new_session_with_preference(worktree, source_dirty, None, view)
+        self.new_session_with_preference(worktree, source_dirty, None, false, view)
             .await;
     }
 
@@ -442,6 +442,7 @@ impl SessionRuntime {
         worktree: bool,
         source_dirty: bool,
         remember: Option<WorktreePreference>,
+        confirmed: bool,
         view: &mut dyn SessionView,
     ) {
         let current_empty = session_is_empty(&self.handle).await;
@@ -464,6 +465,29 @@ impl SessionRuntime {
                 }
             } else {
                 ephemeral_info(view, "Already in a new session", ToastKind::Info);
+            }
+            return;
+        }
+        if !confirmed
+            && (self
+                .handle
+                .subagent_control()
+                .is_some_and(|c| c.has_open_agents())
+                || has_active_background_tasks(&self.handle)
+                || !self.handle.running_descendant_task_ids().is_empty())
+        {
+            let choice = crate::ui::NewSessionChoice {
+                source_session_id: self.handle.session_id(),
+                worktree,
+                remember,
+            };
+            if view.overlay(OverlayCommand::Open(OverlayOpen::NewSessionConfirm(choice)))
+                == OverlayAck::Unhosted
+            {
+                session_operation_error(
+                    view,
+                    "Starting a new session would stop active subagents or background tasks. Wait for them to finish or stop them first.",
+                );
             }
             return;
         }

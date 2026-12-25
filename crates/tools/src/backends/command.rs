@@ -257,6 +257,12 @@ pub struct CommandCompletion {
 
 #[async_trait]
 pub trait CommandHandle: Send + Sync {
+    /// Local group for a read-only liveness check after a supervisor restart.
+    /// Remote backends must never return a remote PID here.
+    fn local_process_group(&self) -> Option<i32> {
+        None
+    }
+
     async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput>;
     async fn wait(&self) -> BackendResult<CommandExit>;
     async fn wait_completion(&self) -> BackendResult<CommandCompletion> {

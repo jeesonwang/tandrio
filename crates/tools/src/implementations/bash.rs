@@ -22,12 +22,11 @@ use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::process_group::{
     pgid_has_live_members, poll_leader_unreaped, reap_leader, spawn_pgid_leader_with_pipes,
-    terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard, LeaderExit,
+    stop_leader, terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard, LeaderExit,
 };
 use crate::shell_state::{private_state_file, ShellState, READONLY_STARTUP_ENV_KEYS};
 use crate::tasks::{
-    TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, SIGTERM_GRACE,
-    STOP_POST_KILL_DRAIN,
+    TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, STOP_POST_KILL_DRAIN,
 };
 use crate::tool::{
     ClassifierProjection, ShellDispatchCheck, Tool, ToolContext, ToolControl, ToolOutputDelta,
@@ -860,6 +859,26 @@ fn take_pipes(
     (stdout_task, stderr_task)
 }
 
+async fn stop_foreground(
+    guard: &mut ChildOwnershipGuard,
+    stdout: JoinHandle<Capped>,
+    stderr: JoinHandle<Capped>,
+    output: &Mutex<String>,
+    mut outcome: String,
+) -> (String, String) {
+    let _ = stop_leader(guard).await;
+    let (_, stdout, stderr) = drain_pipes_bounded(stdout, stderr, STOP_POST_KILL_DRAIN).await;
+    let cleanup = terminate_controlled_pgid(guard, true).await;
+    if reap_leader(guard).is_err() || cleanup.cleanup_unconfirmed {
+        outcome.push_str("\ncleanup_unconfirmed: the command may still be running");
+    }
+    let combined = match (stdout, stderr) {
+        (Some(out), Some(err)) => combined_output(&out, &err),
+        _ => output.lock().expect("task output").clone(),
+    };
+    (combined, outcome)
+}
+
 async fn drain_pipes_bounded(
     stdout_task: JoinHandle<Capped>,
     stderr_task: JoinHandle<Capped>,
@@ -1364,8 +1383,36 @@ impl BashTool {
         result
     }
 
+    // Install the waiter first so an unsuccessful registration can stop the
+    // command through its owner. Never publish a task ID as durable before the
+    // writer has acknowledged a snapshot containing the registration.
+    async fn confirm_background(&self, id: &str) -> Result<(), String> {
+        let Some(store) = self
+            .tasks
+            .log_store()
+            .filter(|s| s.session_path().is_some())
+        else {
+            return Ok(());
+        };
+        let error =
+            match tokio::time::timeout(crate::tasks::SHUTDOWN_BUDGET, store.sync_meta()).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "metadata write timed out".to_owned(),
+            };
+        let stopped = match self.tasks.kill(id).await {
+            crate::tasks::KillOutcome::Killed | crate::tasks::KillOutcome::AlreadyExited => {
+                "The command stopped or finished. Check its effects before retrying."
+            }
+            _ => "The command may still be running. Check before retrying.",
+        };
+        Err(format!(
+            "Failed to save background task {id}: {error}. {stopped}"
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn register_external_background(
+    async fn register_external_background(
         &self,
         reservation: crate::tasks::TaskReservation,
         ctx: &ToolContext,
@@ -1410,6 +1457,9 @@ impl BashTool {
             fg_sink,
         );
         self.tasks.attach_waiter(&id, waiter);
+        if let Err(error) = self.confirm_background(&id).await {
+            return ToolRunResult::new(false, error, summary);
+        }
         let existing = output.lock().expect("task output").clone();
         let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
         ToolRunResult::new(
@@ -1840,16 +1890,18 @@ impl BashTool {
                     }
                     BlockStep::Background => {
                         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
-                        return self.register_external_background(
-                            reservation.expect("block_ms reserves capacity"),
-                            ctx,
-                            args,
-                            summary,
-                            spawned,
-                            output,
-                            fg_sink,
-                            timeout_ms,
-                        );
+                        return self
+                            .register_external_background(
+                                reservation.expect("block_ms reserves capacity"),
+                                ctx,
+                                args,
+                                summary,
+                                spawned,
+                                output,
+                                fg_sink,
+                                timeout_ms,
+                            )
+                            .await;
                     }
                 };
                 if let Some(res) = reservation {
@@ -1934,6 +1986,7 @@ impl BashTool {
             fg_sink,
             timeout_ms,
         )
+        .await
     }
 }
 
@@ -2045,18 +2098,7 @@ async fn run_background_waiter(
         }
         WaiterExit::TimedOut => {
             tasks.transition_to_draining(&id, TerminationReason::TimedOut);
-            unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
-            }
-            let term_wait = tokio::time::sleep(SIGTERM_GRACE);
-            tokio::pin!(term_wait);
-            tokio::select! {
-                _ = wait_leader_unreaped(&mut guard, None) => {}
-                _ = &mut term_wait => {
-                    unsafe { libc::kill(-pgid, libc::SIGKILL); }
-                    let _ = wait_leader_unreaped(&mut guard, None).await;
-                }
-            }
+            let _ = stop_leader(&mut guard).await;
             (TerminationReason::TimedOut, true, STOP_POST_KILL_DRAIN)
         }
         WaiterExit::Stopped => {
@@ -2064,18 +2106,7 @@ async fn run_background_waiter(
                 .stop_reason(&id)
                 .unwrap_or(TerminationReason::UserStopped);
             tasks.transition_to_draining(&id, candidate.clone());
-            unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
-            }
-            let term_wait = tokio::time::sleep(SIGTERM_GRACE);
-            tokio::pin!(term_wait);
-            tokio::select! {
-                _ = wait_leader_unreaped(&mut guard, None) => {}
-                _ = &mut term_wait => {
-                    unsafe { libc::kill(-pgid, libc::SIGKILL); }
-                    let _ = wait_leader_unreaped(&mut guard, None).await;
-                }
-            }
+            let _ = stop_leader(&mut guard).await;
             (candidate, true, STOP_POST_KILL_DRAIN)
         }
     };
@@ -2401,6 +2432,9 @@ impl Tool for BashTool {
 
             let existing = output.lock().expect("task output").clone();
             let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
+            if let Err(error) = self.confirm_background(&id).await {
+                return ToolRunResult::new(false, error, summary);
+            }
             return ToolRunResult::new(
                 true,
                 background_prompt(&existing, &id, output_file.as_deref()),
@@ -2443,8 +2477,7 @@ impl Tool for BashTool {
             .call_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-        let (mut transfer_rx, mut foreground_guard) =
-            self.registry.register_foreground(call_id.clone(), pgid);
+        let foreground_guard = self.registry.register_foreground(call_id, pgid);
 
         let spawned_at = tokio::time::Instant::now();
         let deadline_at = Some(
@@ -2478,94 +2511,14 @@ impl Tool for BashTool {
         if has_wait {
             let reservation = reservation.unwrap();
             let block_dur = Duration::from_millis(args.block_until_ms.unwrap());
-            let mut transfer_rx_active = true;
-            let wait = loop {
-                tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => {
-                        self.registry.mark_finishing(&call_id);
-                        break WaitHandoff::Cancelled;
-                    }
-                    _ = &mut deadline_sleep => {
-                        self.registry.mark_finishing(&call_id);
-                        break WaitHandoff::TimedOut;
-                    }
-                    req = &mut transfer_rx, if transfer_rx_active => {
-                        match req {
-                            Ok(req) => {
-                                self.registry.mark_transferred(&call_id);
-                                foreground_guard.mark_transferred();
-
-                                let has_explicit_timeout = args.timeout.is_some_and(|t| t > 0);
-                                let explicit_deadline = if has_explicit_timeout {
-                                    deadline_at
-                                } else {
-                                    Some(spawned_at + self.background_max_runtime)
-                                };
-
-                                let pump_handle = ctx
-                                    .output_pump_slot
-                                    .as_ref()
-                                    .and_then(|slot| slot.lock().ok()?.take());
-                                let id = self.tasks.register_reserved_full(
-                                    reservation,
-                                    args.command.clone(),
-                                    pgid,
-                                    output.clone(),
-                                    args.description.clone(),
-                                    ctx.call_id.clone(),
-                                    Some(ctx.cwd.to_string_lossy().to_string()),
-                                );
-                                {
-                                    log_sink.lock().unwrap().attach_background(&self.tasks, &id);
-                                }
-                                let existing = output.lock().expect("task output").clone();
-                                let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
-
-                                let tasks_clone = self.tasks.clone();
-                                let pipe_drain_timeout = self.pipe_drain_timeout;
-                                let out_tx = ctx.output.clone();
-                                let waiter_id = id.clone();
-                                let waiter_output = output.clone();
-                                tokio::spawn(async move {
-                                    run_background_waiter(
-                                        waiter_id,
-                                        guard,
-                                        stdout_task,
-                                        stderr_task,
-                                        waiter_output,
-                                        explicit_deadline,
-                                        tasks_clone,
-                                        pipe_drain_timeout,
-                                        pump_handle,
-                                        out_tx,
-                                        state_file,
-                                    )
-                                    .await;
-                                });
-
-                                let _ = req.reply_to.send(Ok(id.clone()));
-                                return ToolRunResult::new(
-                                    true,
-                                    background_prompt(&existing, &id, output_file.as_deref()),
-                                    summary,
-                                )
-                                .with_display(execute_display(&args.command, Some(id), None));
-                            }
-                            Err(_) => {
-                                transfer_rx_active = false;
-                            }
-                        }
-                    }
-                    res = wait_leader_unreaped(&mut guard, None) => {
-                        self.registry.mark_finishing(&call_id);
-                        break WaitHandoff::Leader(res);
-                    }
-                    _ = tokio::time::sleep(block_dur) => {
-                        break WaitHandoff::Background;
-                    }
-                }
+            let wait = tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => WaitHandoff::Cancelled,
+                _ = &mut deadline_sleep => WaitHandoff::TimedOut,
+                res = wait_leader_unreaped(&mut guard, None) => WaitHandoff::Leader(res),
+                _ = tokio::time::sleep(block_dur) => WaitHandoff::Background,
             };
+            drop(foreground_guard);
 
             match wait {
                 WaitHandoff::Leader(leader_exit) => {
@@ -2709,70 +2662,33 @@ impl Tool for BashTool {
                 }
                 WaitHandoff::TimedOut => {
                     reservation.release_foreground_completed();
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGTERM);
-                    }
-                    let term_wait = tokio::time::sleep(SIGTERM_GRACE);
-                    tokio::pin!(term_wait);
-                    tokio::select! {
-                        _ = wait_leader_unreaped(&mut guard, None) => {}
-                        _ = &mut term_wait => {
-                            unsafe { libc::kill(-pgid, libc::SIGKILL); }
-                            let _ = wait_leader_unreaped(&mut guard, None).await;
-                        }
-                    }
-
-                    let (_drain_incomplete, stdout_opt, stderr_opt) =
-                        drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
-
-                    let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
-                    let _ = reap_leader(&mut guard);
-
+                    let (combined, outcome) = stop_foreground(
+                        &mut guard,
+                        stdout_task,
+                        stderr_task,
+                        &output,
+                        self.timeout_message(timeout_ms),
+                    )
+                    .await;
                     drop(state_file);
-
-                    let combined = match (stdout_opt, stderr_opt) {
-                        (Some(out), Some(err)) => combined_output(&out, &err),
-                        _ => output.lock().expect("task output").clone(),
-                    };
                     let prompt = self
-                        .finalize_foreground_prompt(
-                            &log_sink,
-                            combined,
-                            &self.timeout_message(timeout_ms),
-                            false,
-                        )
+                        .finalize_foreground_prompt(&log_sink, combined, &outcome, false)
                         .await;
                     return ToolRunResult::new(false, prompt, summary);
                 }
                 WaitHandoff::Cancelled => {
                     reservation.release_foreground_completed();
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGTERM);
-                    }
-                    let term_wait = tokio::time::sleep(SIGTERM_GRACE);
-                    tokio::pin!(term_wait);
-                    tokio::select! {
-                        _ = wait_leader_unreaped(&mut guard, None) => {}
-                        _ = &mut term_wait => {
-                            unsafe { libc::kill(-pgid, libc::SIGKILL); }
-                            let _ = wait_leader_unreaped(&mut guard, None).await;
-                        }
-                    }
-
-                    let (_drain_incomplete, stdout_opt, stderr_opt) =
-                        drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
-
-                    let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
-                    let _ = reap_leader(&mut guard);
-
+                    let (combined, outcome) = stop_foreground(
+                        &mut guard,
+                        stdout_task,
+                        stderr_task,
+                        &output,
+                        "cancelled".into(),
+                    )
+                    .await;
                     drop(state_file);
-
-                    let combined = match (stdout_opt, stderr_opt) {
-                        (Some(out), Some(err)) => combined_output(&out, &err),
-                        _ => output.lock().expect("task output").clone(),
-                    };
                     let prompt = self
-                        .finalize_foreground_prompt(&log_sink, combined, "cancelled", false)
+                        .finalize_foreground_prompt(&log_sink, combined, &outcome, false)
                         .await;
                     return ToolRunResult::from_outcome(
                         protocol::InvocationOutcome::Cancelled,
@@ -2781,8 +2697,6 @@ impl Tool for BashTool {
                     );
                 }
                 WaitHandoff::Background => {
-                    self.registry.mark_transferred(&call_id);
-                    foreground_guard.mark_transferred();
                     let pump_handle = ctx
                         .output_pump_slot
                         .as_ref()
@@ -2824,6 +2738,9 @@ impl Tool for BashTool {
                         .await;
                     });
 
+                    if let Err(error) = self.confirm_background(&id).await {
+                        return ToolRunResult::new(false, error, summary);
+                    }
                     return ToolRunResult::new(
                         true,
                         background_prompt(&existing, &id, output_file.as_deref()),
@@ -2838,102 +2755,13 @@ impl Tool for BashTool {
             }
         }
 
-        let mut transfer_rx_active = true;
-        let exit = loop {
-            tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => {
-                    self.registry.mark_finishing(&call_id);
-                    break ForegroundExit::Cancelled;
-                }
-                _ = &mut deadline_sleep => {
-                    self.registry.mark_finishing(&call_id);
-                    break ForegroundExit::TimedOut;
-                }
-                req = &mut transfer_rx, if transfer_rx_active => {
-                    match req {
-                        Ok(req) => {
-                            match self.tasks.reserve_capacity() {
-                                Ok(reservation) => {
-                                    self.registry.mark_transferred(&call_id);
-                                    foreground_guard.mark_transferred();
-
-                                    let has_explicit_timeout = args.timeout.is_some_and(|t| t > 0);
-                                    let explicit_deadline = if has_explicit_timeout {
-                                        deadline_at
-                                    } else {
-                                        Some(spawned_at + self.background_max_runtime)
-                                    };
-
-                                    let pump_handle = ctx
-                                        .output_pump_slot
-                                        .as_ref()
-                                        .and_then(|slot| slot.lock().ok()?.take());
-                                    let id = self.tasks.register_reserved_full(
-                                        reservation,
-                                        args.command.clone(),
-                                        pgid,
-                                        output.clone(),
-                                        args.description.clone(),
-                                        ctx.call_id.clone(),
-                                        Some(ctx.cwd.to_string_lossy().to_string()),
-                                    );
-                                    {
-                                        log_sink.lock().unwrap().attach_background(&self.tasks, &id);
-                                    }
-                                    let existing = output.lock().expect("task output").clone();
-                                    let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
-
-                                    let tasks_clone = self.tasks.clone();
-                                    let pipe_drain_timeout = self.pipe_drain_timeout;
-                                    let out_tx = ctx.output.clone();
-                                    let waiter_id = id.clone();
-                                    let waiter_output = output.clone();
-                                    tokio::spawn(async move {
-                                        run_background_waiter(
-                                            waiter_id,
-                                            guard,
-                                            stdout_task,
-                                            stderr_task,
-                                            waiter_output,
-                                            explicit_deadline,
-                                            tasks_clone,
-                                            pipe_drain_timeout,
-                                            pump_handle,
-                                            out_tx,
-                                            state_file,
-                                        )
-                                        .await;
-                                    });
-
-                                    let _ = req.reply_to.send(Ok(id.clone()));
-                                    return ToolRunResult::new(
-                                        true,
-                                        background_prompt(&existing, &id, output_file.as_deref()),
-                                        summary,
-                                    )
-                                    .with_display(execute_display(&args.command, Some(id), None));
-                                }
-                                Err(cap_err) => {
-                                    let (new_tx, new_rx) = tokio::sync::oneshot::channel();
-                                    transfer_rx = new_rx;
-                                    transfer_rx_active = true;
-                                    self.registry.rollback_transfer(&call_id, pgid, new_tx);
-                                    let _ = req.reply_to.send(Err(crate::bridge::TransferError::CapacityFull(cap_err.to_string())));
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            transfer_rx_active = false;
-                        }
-                    }
-                }
-                res = wait_leader_unreaped(&mut guard, None) => {
-                    self.registry.mark_finishing(&call_id);
-                    break ForegroundExit::Leader(res);
-                }
-            }
+        let exit = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => ForegroundExit::Cancelled,
+            _ = &mut deadline_sleep => ForegroundExit::TimedOut,
+            res = wait_leader_unreaped(&mut guard, None) => ForegroundExit::Leader(res),
         };
+        drop(foreground_guard);
 
         match exit {
             ForegroundExit::Leader(leader_exit) => {
@@ -3068,69 +2896,32 @@ impl Tool for BashTool {
                 }
             }
             ForegroundExit::TimedOut => {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGTERM);
-                }
-                let term_wait = tokio::time::sleep(SIGTERM_GRACE);
-                tokio::pin!(term_wait);
-                tokio::select! {
-                    _ = wait_leader_unreaped(&mut guard, None) => {}
-                    _ = &mut term_wait => {
-                        unsafe { libc::kill(-pgid, libc::SIGKILL); }
-                        let _ = wait_leader_unreaped(&mut guard, None).await;
-                    }
-                }
-
-                let (_drain_incomplete, stdout_opt, stderr_opt) =
-                    drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
-
-                let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
-                let _ = reap_leader(&mut guard);
-
+                let (combined, outcome) = stop_foreground(
+                    &mut guard,
+                    stdout_task,
+                    stderr_task,
+                    &output,
+                    self.timeout_message(timeout_ms),
+                )
+                .await;
                 drop(state_file);
-
-                let combined = match (stdout_opt, stderr_opt) {
-                    (Some(out), Some(err)) => combined_output(&out, &err),
-                    _ => output.lock().expect("task output").clone(),
-                };
                 let prompt = self
-                    .finalize_foreground_prompt(
-                        &log_sink,
-                        combined,
-                        &self.timeout_message(timeout_ms),
-                        false,
-                    )
+                    .finalize_foreground_prompt(&log_sink, combined, &outcome, false)
                     .await;
                 ToolRunResult::new(false, prompt, summary)
             }
             ForegroundExit::Cancelled => {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGTERM);
-                }
-                let term_wait = tokio::time::sleep(SIGTERM_GRACE);
-                tokio::pin!(term_wait);
-                tokio::select! {
-                    _ = wait_leader_unreaped(&mut guard, None) => {}
-                    _ = &mut term_wait => {
-                        unsafe { libc::kill(-pgid, libc::SIGKILL); }
-                        let _ = wait_leader_unreaped(&mut guard, None).await;
-                    }
-                }
-
-                let (_drain_incomplete, stdout_opt, stderr_opt) =
-                    drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
-
-                let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
-                let _ = reap_leader(&mut guard);
-
+                let (combined, outcome) = stop_foreground(
+                    &mut guard,
+                    stdout_task,
+                    stderr_task,
+                    &output,
+                    "cancelled".into(),
+                )
+                .await;
                 drop(state_file);
-
-                let combined = match (stdout_opt, stderr_opt) {
-                    (Some(out), Some(err)) => combined_output(&out, &err),
-                    _ => output.lock().expect("task output").clone(),
-                };
                 let prompt = self
-                    .finalize_foreground_prompt(&log_sink, combined, "cancelled", false)
+                    .finalize_foreground_prompt(&log_sink, combined, &outcome, false)
                     .await;
                 ToolRunResult::from_outcome(protocol::InvocationOutcome::Cancelled, prompt, summary)
             }

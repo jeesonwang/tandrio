@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -64,6 +66,14 @@ fn nearest_match_hint(src: &str, old_string: &str) -> String {
         .unwrap_or_default()
 }
 
+fn with_lf(text: &str) -> Cow<'_, str> {
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 impl EditFileArgs {
     /// Apply the builtin's exact, unique-or-replace-all matching contract.
     pub fn apply_exact(&self, src: &str) -> Result<String, String> {
@@ -80,18 +90,60 @@ impl EditFileArgs {
                 "old_string must not be empty; use write_file to replace the whole file".into(),
             );
         }
-        let count = src.matches(&self.old_string).count();
+        let text = with_lf(src);
+        let old = with_lf(&self.old_string);
+        let count = text.matches(old.as_ref()).count();
         if count == 0 {
             return Err(format_zero_match_error(src, &self.old_string, display_path));
         }
         if !self.replace_all && count > 1 {
             return Err(format!("old_string matched {count} times; pass replace_all=true or provide a larger unique string"));
         }
-        Ok(if self.replace_all {
-            src.replace(&self.old_string, &self.new_string)
-        } else {
-            src.replacen(&self.old_string, &self.new_string, 1)
-        })
+
+        let new = with_lf(&self.new_string);
+        if matches!(text, Cow::Borrowed(_)) {
+            let replacement = if src.contains('\n') {
+                new.as_ref()
+            } else {
+                &self.new_string
+            };
+            return Ok(src.replace(old.as_ref(), replacement));
+        }
+
+        // Walk the original line breaks once, translating ascending match
+        // boundaries back to byte offsets. Unmatched spans stay byte-exact
+        // even in files with mixed line endings.
+        let mut endings = src
+            .match_indices('\n')
+            .map(|(lf, _)| {
+                let crlf = lf > 0 && src.as_bytes()[lf - 1] == b'\r';
+                (lf - usize::from(crlf), crlf)
+            })
+            .peekable();
+        let mut extra = 0;
+        let mut last_crlf = false;
+        let mut original = |offset: usize| {
+            while let Some((_, crlf)) = endings.next_if(|(at, _)| *at < offset + extra) {
+                extra += usize::from(crlf);
+                last_crlf = crlf;
+            }
+            // A final unterminated line inherits the preceding ending.
+            (
+                offset + extra,
+                endings.peek().map_or(last_crlf, |&(_, crlf)| crlf),
+            )
+        };
+        let windows = new.replace('\n', "\r\n");
+        let mut result = String::with_capacity(src.len());
+        let mut cursor = 0;
+        for (offset, matched) in text.match_indices(old.as_ref()) {
+            let (start, crlf) = original(offset);
+            result.push_str(&src[cursor..start]);
+            result.push_str(if crlf { &windows } else { &new });
+            cursor = original(offset + matched.len()).0;
+        }
+        result.push_str(&src[cursor..]);
+        Ok(result)
     }
 }
 
@@ -426,6 +478,47 @@ fn truncated_diff_line() -> DiffLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crlf_matching_preserves_unedited_bytes_and_uses_local_line_endings() {
+        let edit = |src: &str, old: &str, new: &str, replace_all| {
+            EditFileArgs {
+                file_path: "a.txt".into(),
+                old_string: old.into(),
+                new_string: new.into(),
+                replace_all,
+            }
+            .apply_exact(src)
+        };
+        let src = "\u{feff}头\r\none\r\ntwo\r\n尾";
+        assert_eq!(
+            edit(src, "one\ntwo", "x\ny", false).unwrap(),
+            "\u{feff}头\r\nx\r\ny\r\n尾"
+        );
+        assert_eq!(
+            edit(src, "one", "x\r\ny\nz", false).unwrap(),
+            "\u{feff}头\r\nx\r\ny\r\nz\r\ntwo\r\n尾"
+        );
+        assert_eq!(
+            edit(src, "尾", "三\n四", false).unwrap(),
+            "\u{feff}头\r\none\r\ntwo\r\n三\r\n四"
+        );
+        assert_eq!(
+            edit(src, "one\r\ntwo\n", "", false).unwrap(),
+            "\u{feff}头\r\n尾"
+        );
+        let mixed = "a\r\nb\r\nkeep\nx\ra\na\nb\n";
+        assert!(edit(mixed, "a\nb", "q", false)
+            .unwrap_err()
+            .contains("matched 2 times"));
+        assert_eq!(
+            edit(mixed, "a\nb", "y\nz", true).unwrap(),
+            "y\r\nz\r\nkeep\nx\ra\ny\nz\n"
+        );
+        assert_eq!(edit("A\nB\n", "A\r\nB", "Q\r\nR", false).unwrap(), "Q\nR\n");
+        assert_eq!(edit("a\r\nb\r\n", "\n", "", true).unwrap(), "ab");
+        assert!(edit("a\rb", "a\nb", "x", false).is_err());
+    }
 
     #[test]
     fn long_context_keeps_modifications_and_marks_truncation() {

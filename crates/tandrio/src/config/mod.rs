@@ -81,7 +81,8 @@ use schema::{
     parse_show_timestamps, parse_theme, parse_tools_config, parse_worktree_config,
     KNOWN_TOP_LEVEL_KEYS,
 };
-use small_model::{resolve_small_model, sanitize_small_model_warning_ident};
+pub(crate) use small_model::resolve_small_model;
+use small_model::sanitize_small_model_warning_ident;
 use subagents::{ephemeral_origins, parse_subagents_config};
 
 const ENDPOINT_OVERRIDE_NOTICE: &str = "endpoint override applies to provider default";

@@ -119,6 +119,73 @@ impl SubagentStore {
         self.directory.file_name().and_then(|name| name.to_str())
     }
 
+    // Journal each unacknowledged passive delivery separately. Turn IDs are
+    // opaque and never used in a path. UUIDv7 preserves enqueue order across
+    // restarts, including when several child turns finish before one drain.
+    fn mail_path(&self, id: uuid::Uuid) -> PathBuf {
+        self.directory.join(format!("pending-{id}.mail"))
+    }
+
+    pub(super) fn save_mail(
+        &self,
+        id: uuid::Uuid,
+        draft: &protocol::AgentMessageDraft,
+    ) -> Result<(), SubagentError> {
+        self.verify_store_dirs_no_symlinks()?;
+        let bytes =
+            serde_json::to_vec(draft).map_err(|e| SubagentError::Persistence(e.to_string()))?;
+        write_private_atomic(&self.mail_path(id), &bytes).map_err(|e| {
+            SubagentError::Persistence(format!("cannot persist pending agent message: {e}"))
+        })
+    }
+
+    pub(super) fn acknowledge_mail(&self, id: uuid::Uuid) {
+        let path = self.mail_path(id);
+        let result = self.verify_store_dirs_no_symlinks().and_then(|()| {
+            match std::fs::remove_file(&path) {
+                Ok(()) => sync_parent_dir(&path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+            .map_err(|err| SubagentError::Persistence(err.to_string()))
+        });
+        if let Err(error) = result {
+            // Replaying the same message ID is safe. ChatActor deduplicates it.
+            tracing::warn!(%id, %error, "could not retire pending agent message");
+        }
+    }
+
+    pub(super) fn pending_mail(
+        &self,
+    ) -> Result<Vec<(uuid::Uuid, protocol::AgentMessageDraft)>, SubagentError> {
+        self.verify_store_dirs_no_symlinks()?;
+        let mut entries = Vec::new();
+        let io_error = |e: std::io::Error| SubagentError::Persistence(e.to_string());
+        for entry in std::fs::read_dir(&self.directory).map_err(io_error)? {
+            let name = entry.map_err(io_error)?.file_name();
+            let Some(raw) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("pending-"))
+                .and_then(|s| s.strip_suffix(".mail"))
+            else {
+                continue;
+            };
+            let id = uuid::Uuid::try_parse(raw)
+                .map_err(|_| SubagentError::Persistence("invalid pending mail filename".into()))?;
+            let bytes = match read_file_nofollow(&self.directory, &self.mail_path(id)) {
+                Ok(bytes) => bytes,
+                Err(SubagentError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            let draft = serde_json::from_slice(&bytes).map_err(|e| {
+                SubagentError::Persistence(format!("invalid pending agent message {id}: {e}"))
+            })?;
+            entries.push((id, draft));
+        }
+        entries.sort_by_key(|(id, _)| *id);
+        Ok(entries)
+    }
+
     pub fn write_record(&self, record: &AgentRecord) -> Result<(), SubagentError> {
         if record.version != AGENT_RECORD_VERSION {
             return Err(SubagentError::Persistence(format!(
@@ -1132,7 +1199,6 @@ mod tests {
                 segment_started_at: None,
                 segment_elapsed_ms: None,
                 waiting_for_approval: false,
-                can_background_bash: true,
             },
             created_at: "2026-11-24T00:00:00.000Z".to_string(),
             updated_at: "2026-11-24T00:00:00.000Z".to_string(),

@@ -700,12 +700,6 @@ pub enum SessionEvent {
         turn_id: String,
         task_ids: Vec<String>,
     },
-    ForegroundBashSpawned {
-        call_id: String,
-    },
-    ForegroundBashCleared {
-        call_id: String,
-    },
     EffectivePermissionModeChanged {
         executor_session_id: String,
         workspace: Option<protocol::WorkspaceIdentity>,
@@ -4195,8 +4189,6 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::InteractionOpened { .. }
         | SessionEvent::InteractionClosed { .. }
         | SessionEvent::SubagentStatusChanged { .. }
-        | SessionEvent::ForegroundBashSpawned { .. }
-        | SessionEvent::ForegroundBashCleared { .. }
         | SessionEvent::EffectivePermissionModeChanged { .. } => true,
         // Prompt text, queue bodies, task notifications, and subagent status carry payload.
         // They are not exempted by labeling them control events.
@@ -4512,8 +4504,6 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::OperationFinished { .. }
         | SessionEvent::CompactionCompleted { .. }
         | SessionEvent::ImagesOmitted
-        | SessionEvent::ForegroundBashSpawned { .. }
-        | SessionEvent::ForegroundBashCleared { .. }
         | SessionEvent::EffectivePermissionModeChanged { .. } => return 0,
     };
     std::mem::size_of::<SessionEvent>().saturating_add(heap)
@@ -4728,8 +4718,6 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::Stopped { .. }
         | SessionEvent::InteractionOpened { .. }
         | SessionEvent::InteractionClosed { .. }
-        | SessionEvent::ForegroundBashSpawned { .. }
-        | SessionEvent::ForegroundBashCleared { .. }
         | SessionEvent::EffectivePermissionModeChanged { .. } => 0,
     }
 }

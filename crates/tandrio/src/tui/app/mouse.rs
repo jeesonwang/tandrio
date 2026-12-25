@@ -153,7 +153,7 @@ impl TuiView {
                     self.begin_text_selection(mouse.column, mouse.row);
                     return permission_overlay::handle_click(self, pos, captured_at);
                 }
-                if self.overlays.delete.is_some() || self.overlays.rewind.is_some() {
+                if self.overlays.session_confirm.is_some() || self.overlays.rewind.is_some() {
                     self.modal_pointer_capture = true;
                     return self.handle_click(mouse.column, mouse.row);
                 }
@@ -232,7 +232,7 @@ impl TuiView {
                 if self.modal_pointer_capture
                     || (self.modal_is_open()
                         && self.permission.is_none()
-                        && self.overlays.delete.is_none()
+                        && self.overlays.session_confirm.is_none()
                         && self.overlays.rewind.is_none())
                 {
                     return None;
@@ -263,7 +263,7 @@ impl TuiView {
                 }
                 if self.modal_is_open()
                     && self.permission.is_none()
-                    && self.overlays.delete.is_none()
+                    && self.overlays.session_confirm.is_none()
                     && self.overlays.rewind.is_none()
                 {
                     self.header_toggle_arm = None;
@@ -312,7 +312,7 @@ impl TuiView {
         }
         if self.modal_is_open()
             && self.permission.is_none()
-            && self.overlays.delete.is_none()
+            && self.overlays.session_confirm.is_none()
             && self.overlays.rewind.is_none()
         {
             return false;
@@ -502,8 +502,8 @@ impl TuiView {
             permission_overlay::scroll(self, dir.saturating_mul(3));
             return true;
         }
-        if let Some(state) = self.overlays.delete.as_mut() {
-            delete_overlay::move_selection(state, dir);
+        if let Some(state) = self.overlays.session_confirm.as_mut() {
+            session_confirm_overlay::move_selection(state, dir);
             return true;
         }
         if let Some(state) = self.overlays.rewind.as_mut() {
@@ -616,7 +616,7 @@ impl TuiView {
         }
         if let Some(layout) = &self.geometry.card_layout {
             if layout.outer.contains(pos) {
-                if let Some(overlay) = self.overlays.delete.as_mut() {
+                if let Some(overlay) = self.overlays.session_confirm.as_mut() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {

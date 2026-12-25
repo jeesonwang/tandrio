@@ -341,6 +341,7 @@ impl Tool for TaskOutputTool {
             .checked_div(total.max(1))
             .unwrap_or(0)
             .max(256);
+        let mut suggested_ids = false;
         for (id, snap) in &results {
             match snap {
                 Some(snap) => {
@@ -351,9 +352,15 @@ impl Tool for TaskOutputTool {
                     tasks.push(task_item(id, Some(snap), String::new()));
                 }
                 None => {
-                    let message = self.tasks.not_found_message(id, false);
-                    sections.push(format!("=== {id} ===\n{message}"));
-                    tasks.push(task_item(id, None, message));
+                    let message = if suggested_ids {
+                        "Task not found.".to_owned()
+                    } else {
+                        suggested_ids = true;
+                        self.tasks.not_found_message(id, false)
+                    };
+                    let label = clamp_display_text(id, 80);
+                    sections.push(format!("=== {label} ===\n{message}"));
+                    tasks.push(task_item(&label, None, message));
                 }
             }
         }
@@ -521,6 +528,33 @@ mod tests {
             "{}",
             out.prompt_text
         );
+    }
+
+    #[tokio::test]
+    async fn missing_ids_share_one_bounded_hint() {
+        let tasks = Arc::new(TaskRegistry::new());
+        for _ in 0..16 {
+            tasks.insert_test_task(
+                "done",
+                Arc::new(std::sync::Mutex::new(String::new())),
+                crate::TaskStatus::Exited(0),
+            );
+        }
+        let out = TaskOutputTool { tasks }
+            .run(
+                &ctx(),
+                TaskOutputArgs {
+                    task_ids: (0..MAX_MULTI_WAIT_IDS)
+                        .map(|n| format!("missing-{n}"))
+                        .collect(),
+                    timeout: None,
+                },
+            )
+            .await;
+        assert_eq!(out.prompt_text.matches("Known task IDs").count(), 1);
+        assert!(out.prompt_text.contains("8 more"));
+        assert!(out.prompt_text.contains("missing-19"));
+        assert!(out.prompt_text.len() < 2048);
     }
 
     #[tokio::test]

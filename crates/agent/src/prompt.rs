@@ -230,29 +230,14 @@ fn render_tools_section(
                 "- Use `bash` only when a real shell is required. Never use shell output (`echo`, `printf`) to talk to the user; reply directly."
                     .to_string(),
             );
-            let has_get_task_output = active_tools.contains("get_task_output");
-            let has_kill_task = active_tools.contains("kill_task");
-            match (has_get_task_output, has_kill_task) {
-                (true, true) => {
-                    bullets.push(
-                        "- Long jobs: use `block_until_ms` on `bash` to start in background, `get_task_output` to inspect output, and `kill_task` to stop."
-                            .to_string(),
-                    );
-                }
-                (true, false) => {
-                    bullets.push(
-                        "- Long jobs: use `block_until_ms` on `bash` to start in background and `get_task_output` to inspect output."
-                            .to_string(),
-                    );
-                }
-                (false, true) => {
-                    bullets.push(
-                        "- Long jobs: use `block_until_ms` on `bash` to start in background and `kill_task` to stop."
-                            .to_string(),
-                    );
-                }
-                (false, false) => {}
+            let mut long_jobs = "- For long or unpredictable `bash` commands, set `block_until_ms` by default. Use `30000` to wait up to 30 seconds before continuing in the background or `0` to start in the background immediately.".to_string();
+            if active_tools.contains("get_task_output") {
+                long_jobs.push_str(" Use `get_task_output` to inspect output.");
             }
+            if active_tools.contains("kill_task") {
+                long_jobs.push_str(" Use `kill_task` to stop a task.");
+            }
+            bullets.push(long_jobs);
             bullets.push(
                 "- File tools run immediately without waiting for background jobs; check completion before reading files a background job is still writing."
                     .to_string(),

@@ -944,7 +944,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
 #[tokio::test]
 async fn tool_scope_intersection_restricts_definitions_and_calls() {
     use std::collections::BTreeSet;
-    use tools::{ToolScope, TransferError, AGENT_COORDINATION_TOOLS};
+    use tools::{ToolScope, AGENT_COORDINATION_TOOLS};
 
     let scoped = ToolBridge::mvp()
         .with_tool_scope(ToolScope::AllowSet(BTreeSet::from(["read_file".into()])));
@@ -977,7 +977,7 @@ async fn tool_scope_intersection_restricts_definitions_and_calls() {
     assert!(!allow_no_coord.allows("spawn_agent"));
 
     // Foreground-only bash mode: no panic, strips block_until_ms, removes get_task_output/kill_task,
-    // rejects block_until_ms in run, and rejects transfer().
+    // rejects block_until_ms in run.
     let fg_bridge = ToolBridge::mvp().with_can_background_bash(false);
     let fg_defs = fg_bridge.tool_definitions();
     let fg_names: Vec<&str> = fg_defs.iter().map(|s| s.name.as_str()).collect();
@@ -1025,12 +1025,6 @@ async fn tool_scope_intersection_restricts_definitions_and_calls() {
         )
         .await;
     assert!(!bg_arg.ok);
-    assert_eq!(
-        fg_bridge.bash.transfer().await,
-        Err(TransferError::Other(
-            "background bash is disabled for this role".into()
-        ))
-    );
 
     // ToolLookupError distinguishes disallowed, unavailable (absent after refresh), and unknown tools.
     let declared = BTreeSet::from([

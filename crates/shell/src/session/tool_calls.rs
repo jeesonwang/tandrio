@@ -391,8 +391,19 @@ impl MutationLockKey {
     }
 }
 
-fn is_mutating_slot(tool_name: &str, lock_key: &MutationLockKey) -> bool {
-    tool_name == "todo_write" || tool_name == "bash" || lock_key.is_mutating()
+fn must_join_on_cancel(tool_name: &str, lock_key: &MutationLockKey) -> bool {
+    // Cancellation is cooperative once a side effect may have started. These
+    // tools can run concurrently without file locks, but still owe a receipt.
+    lock_key.is_mutating()
+        || matches!(
+            tool_name,
+            "todo_write"
+                | "bash"
+                | "spawn_agent"
+                | "send_agent_message"
+                | "interrupt_agent"
+                | "kill_task"
+        )
 }
 
 #[derive(Clone)]
@@ -937,7 +948,7 @@ struct Slot {
     outcome: Option<ExecutedCall>,
     handle: Option<JoinHandle<()>>,
     lock_releaser: Option<FileOpLockReleaser>,
-    mutating: bool,
+    join_on_cancel: bool,
     finished: bool,
 }
 
@@ -1025,7 +1036,7 @@ impl Slot {
             outcome: None,
             handle: None,
             lock_releaser: None,
-            mutating: false,
+            join_on_cancel: false,
             finished: false,
         }
     }
@@ -1779,9 +1790,9 @@ fn spawn_prepared_call(
     target: CompletionTarget,
     prepared: Box<PreparedCall>,
 ) -> (JoinHandle<()>, Option<FileOpLockReleaser>, bool) {
-    let mutating = is_mutating_slot(&prepared.effective_name, &prepared.lock_key);
+    let join_on_cancel = must_join_on_cancel(&prepared.effective_name, &prepared.lock_key);
     let pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
-    let lock_releaser = (!mutating)
+    let lock_releaser = (!join_on_cancel)
         .then(|| pending_lock.as_ref().map(PendingFileOpLock::releaser))
         .flatten();
 
@@ -1816,7 +1827,7 @@ fn spawn_prepared_call(
     if let Ok(mut handles) = running_handles.lock() {
         handles.push((handle.abort_handle(), lock_releaser.clone()));
     }
-    (handle, lock_releaser, mutating)
+    (handle, lock_releaser, join_on_cancel)
 }
 
 pub struct StreamToolDispatcher {
@@ -2001,7 +2012,7 @@ impl StreamToolDispatcher {
                     }
                     Preflight::Run(prepared) => {
                         let lock_key = prepared.lock_key.clone();
-                        let (handle, lock_releaser, _mutating) = spawn_prepared_call(
+                        let (handle, lock_releaser, _join_on_cancel) = spawn_prepared_call(
                             &worker_ctx,
                             &worker_cancel,
                             &worker_rejection,
@@ -3082,7 +3093,7 @@ impl Coordinator<'_> {
                     slot.origin = Some(prepared.origin.clone());
                     slot.args = prepared.args.clone();
                     slot.lock_key = prepared.lock_key.clone();
-                    let (handle, lock_releaser, mutating) = spawn_prepared_call(
+                    let (handle, lock_releaser, join_on_cancel) = spawn_prepared_call(
                         self.ctx,
                         self.cancel,
                         &self.batch_rejection,
@@ -3093,7 +3104,7 @@ impl Coordinator<'_> {
                         CompletionTarget::Final(index),
                         prepared,
                     );
-                    slot.mutating = mutating;
+                    slot.join_on_cancel = join_on_cancel;
                     slot.lock_releaser = lock_releaser;
                     slot.handle = Some(handle);
                     if ordered_todo || ask_user {
@@ -3304,7 +3315,7 @@ impl Coordinator<'_> {
             let _ = handle.await;
             return;
         }
-        if self.slots[index].mutating {
+        if self.slots[index].join_on_cancel {
             let joined = handle.await;
             self.ingest_join(index, joined).await;
             return;
@@ -10924,16 +10935,16 @@ pub(super) mod tests {
             false,
         );
         assert_eq!(key, super::MutationLockKey::SharedPath(norm("src/a.rs")));
-        assert!(!super::is_mutating_slot("read_file", &key));
+        assert!(!super::must_join_on_cancel("read_file", &key));
 
         let key = super::mutation_lock_key(&read_file, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::None);
-        assert!(!super::is_mutating_slot("read_file", &key));
+        assert!(!super::must_join_on_cancel("read_file", &key));
 
         let key =
             super::mutation_lock_key(&read_file, cwd, &serde_json::json!({"file_path":""}), false);
         assert_eq!(key, super::MutationLockKey::None);
-        assert!(!super::is_mutating_slot("read_file", &key));
+        assert!(!super::must_join_on_cancel("read_file", &key));
 
         // 2. list_dir
         let key = super::mutation_lock_key(
@@ -10943,16 +10954,16 @@ pub(super) mod tests {
             false,
         );
         assert_eq!(key, super::MutationLockKey::SharedPath(norm("src")));
-        assert!(!super::is_mutating_slot("list_dir", &key));
+        assert!(!super::must_join_on_cancel("list_dir", &key));
 
         let key = super::mutation_lock_key(&list_dir, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::None);
-        assert!(!super::is_mutating_slot("list_dir", &key));
+        assert!(!super::must_join_on_cancel("list_dir", &key));
 
         let key =
             super::mutation_lock_key(&list_dir, cwd, &serde_json::json!({"file_path":""}), false);
         assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
-        assert!(!super::is_mutating_slot("list_dir", &key));
+        assert!(!super::must_join_on_cancel("list_dir", &key));
 
         // 3. grep
         let key = super::mutation_lock_key(
@@ -10962,11 +10973,11 @@ pub(super) mod tests {
             false,
         );
         assert_eq!(key, super::MutationLockKey::SharedPath(norm("src")));
-        assert!(!super::is_mutating_slot("grep", &key));
+        assert!(!super::must_join_on_cancel("grep", &key));
 
         let key = super::mutation_lock_key(&grep, cwd, &serde_json::json!({"pattern":"x"}), false);
         assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
-        assert!(!super::is_mutating_slot("grep", &key));
+        assert!(!super::must_join_on_cancel("grep", &key));
 
         let key = super::mutation_lock_key(
             &grep,
@@ -10975,7 +10986,7 @@ pub(super) mod tests {
             false,
         );
         assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
-        assert!(!super::is_mutating_slot("grep", &key));
+        assert!(!super::must_join_on_cancel("grep", &key));
 
         // 4. write_file & edit_file
         let key = super::mutation_lock_key(
@@ -10985,11 +10996,11 @@ pub(super) mod tests {
             false,
         );
         assert_eq!(key, super::MutationLockKey::WritePath(norm("a.txt")));
-        assert!(super::is_mutating_slot("write_file", &key));
+        assert!(super::must_join_on_cancel("write_file", &key));
 
         let key = super::mutation_lock_key(&write_file, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("write_file", &key));
+        assert!(super::must_join_on_cancel("write_file", &key));
 
         let key = super::mutation_lock_key(
             &edit_file,
@@ -10998,21 +11009,21 @@ pub(super) mod tests {
             false,
         );
         assert_eq!(key, super::MutationLockKey::WritePath(norm("b.txt")));
-        assert!(super::is_mutating_slot("edit_file", &key));
+        assert!(super::must_join_on_cancel("edit_file", &key));
 
         let key =
             super::mutation_lock_key(&edit_file, cwd, &serde_json::json!({"path":"c.txt"}), false);
         assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("edit_file", &key));
+        assert!(super::must_join_on_cancel("edit_file", &key));
 
         let key = super::mutation_lock_key(&edit_file, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("edit_file", &key));
+        assert!(super::must_join_on_cancel("edit_file", &key));
 
         // 5. bash, kill_task, MCP, unknown builtin
         let key = super::mutation_lock_key(&bash, cwd, &serde_json::json!({"command":"ls"}), false);
         assert_eq!(key, super::MutationLockKey::SharedRead);
-        assert!(super::is_mutating_slot("bash", &key));
+        assert!(super::must_join_on_cancel("bash", &key));
 
         let key = super::mutation_lock_key(
             &bash,
@@ -11021,16 +11032,16 @@ pub(super) mod tests {
             false,
         );
         assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("bash", &key));
+        assert!(super::must_join_on_cancel("bash", &key));
 
         let key = super::mutation_lock_key(&bash, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("bash", &key));
+        assert!(super::must_join_on_cancel("bash", &key));
 
         let key =
             super::mutation_lock_key(&kill_task, cwd, &serde_json::json!({"task_id":"1"}), false);
         assert_eq!(key, super::MutationLockKey::None);
-        assert!(!super::is_mutating_slot("kill_task", &key));
+        assert!(super::must_join_on_cancel("kill_task", &key));
 
         let mcp_tool = tools::RegisteredTool {
             tool: Arc::new(DummyTool("custom_mcp")),
@@ -11043,7 +11054,7 @@ pub(super) mod tests {
         };
         let key = super::mutation_lock_key(&mcp_tool, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("custom_mcp", &key));
+        assert!(super::must_join_on_cancel("custom_mcp", &key));
 
         let unknown_builtin = tools::RegisteredTool {
             tool: Arc::new(DummyTool("mystery_tool")),
@@ -11052,16 +11063,16 @@ pub(super) mod tests {
         };
         let key = super::mutation_lock_key(&unknown_builtin, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("mystery_tool", &key));
+        assert!(super::must_join_on_cancel("mystery_tool", &key));
 
         // 6. todo_write
         let key = super::mutation_lock_key(&todo_write, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::None);
-        assert!(super::is_mutating_slot("todo_write", &key));
+        assert!(super::must_join_on_cancel("todo_write", &key));
 
         let key = super::mutation_lock_key(&get_task_output, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::None);
-        assert!(!super::is_mutating_slot("get_task_output", &key));
+        assert!(!super::must_join_on_cancel("get_task_output", &key));
 
         // 7. load_skill, get_task_output, V2 agent coordination tools
         let outside_tools = [
@@ -11083,9 +11094,13 @@ pub(super) mod tests {
                 super::MutationLockKey::None,
                 "tool {name} should be None"
             );
-            assert!(
-                !super::is_mutating_slot(name, &key),
-                "tool {name} should not be mutating"
+            assert_eq!(
+                super::must_join_on_cancel(name, &key),
+                matches!(
+                    name,
+                    "spawn_agent" | "send_agent_message" | "interrupt_agent"
+                ),
+                "cancellation policy for {name}"
             );
         }
 
@@ -13173,9 +13188,6 @@ pub(super) mod tests {
             let permission = Arc::new(AtomicPermission::allow_all());
             let (ctx, _chat, _event_rx) =
                 turn_ctx_with_events(cwd, permission, empty_policy()).await;
-            let (sink, mut task_rx) = tools::TaskEventSink::channel();
-            ctx.bridge.bash.set_event_sink(sink);
-
             let cancel = CancellationToken::new();
             let batch_handle = tokio::spawn({
                 let ctx = ctx.clone();
@@ -13193,25 +13205,19 @@ pub(super) mod tests {
                 }
             });
 
-            let mut spawned_ids = std::collections::BTreeSet::new();
-            timeout(Duration::from_secs(5), async {
-                while spawned_ids.len() < 2 {
-                    match task_rx.recv().await {
-                        Some(tools::TaskLifecycleEvent::ForegroundSpawned { call_id }) => {
-                            spawned_ids.insert(call_id);
-                        }
-                        Some(_) => {}
-                        None => panic!("task event sink closed early"),
+            let mut spawned_ids = timeout(Duration::from_secs(5), async {
+                loop {
+                    let calls = ctx.bridge.bash.active_calls();
+                    if calls.len() == 2 {
+                        break calls;
                     }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .expect("both read-only bash calls must spawn concurrently");
-            assert_eq!(
-                spawned_ids,
-                ["b1".to_string(), "b2".to_string()].into_iter().collect()
-            );
-            assert_eq!(ctx.bridge.bash.active_calls().len(), 2);
+            spawned_ids.sort();
+            assert_eq!(spawned_ids, ["b1", "b2"]);
 
             cancel.cancel();
 
@@ -13223,25 +13229,6 @@ pub(super) mod tests {
             assert!(
                 ctx.bridge.bash.active_calls().is_empty(),
                 "active_calls must be empty after cancellation cleanup"
-            );
-
-            let mut cleared_ids = std::collections::BTreeSet::new();
-            timeout(Duration::from_secs(5), async {
-                while cleared_ids.len() < 2 {
-                    match task_rx.recv().await {
-                        Some(tools::TaskLifecycleEvent::ForegroundCleared { call_id }) => {
-                            cleared_ids.insert(call_id);
-                        }
-                        Some(_) => {}
-                        None => break,
-                    }
-                }
-            })
-            .await
-            .expect("both ForegroundCleared events must arrive");
-            assert_eq!(
-                cleared_ids,
-                ["b1".to_string(), "b2".to_string()].into_iter().collect()
             );
 
             let _excl = timeout(
@@ -14786,7 +14773,7 @@ pub(super) mod tests {
             outcome: Some(exec),
             handle: None,
             lock_releaser: None,
-            mutating: false,
+            join_on_cancel: false,
             finished: true,
         };
         super::persist_slots(vec![slot], &ctx, &CancellationToken::new(), false, false).await;
@@ -14920,7 +14907,7 @@ pub(super) mod tests {
             outcome: Some(exec),
             handle: None,
             lock_releaser: None,
-            mutating: false,
+            join_on_cancel: false,
             finished: true,
         };
         let pre_cancelled = CancellationToken::new();
