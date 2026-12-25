@@ -6026,6 +6026,23 @@ async fn rewind_across_interrupted_subagent_checkpoint_succeeds_with_advisory_ta
     .await;
     assert!(!f.manager.has_open_agents());
 
+    // Interrupted can be visible before terminal routing queues the result.
+    // Rewind an existing receipt so the truncation assertion exercises it.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let items = f.root_handle.items().await.unwrap();
+            if items.iter().any(|item| {
+                matches!(item, ConversationItem::AgentMessage(m)
+                    if m.sender_session_id == reviewer_sid && m.kind == AgentMessageKind::TurnResult)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("interrupted reviewer result must reach the parent before rewind");
+
     let rewound = rewind_outcome(&f.root_handle, Some(1)).await;
     assert_eq!(rewound.message, "rewound", "{rewound:?}");
     assert!(
