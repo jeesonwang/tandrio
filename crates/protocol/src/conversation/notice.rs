@@ -226,7 +226,9 @@ fn format_task_entry_row(entry: &BackgroundTaskNoticeEntry) -> String {
         } else {
             "warning: cleanup unconfirmed; child processes may remain"
         };
-        parts.push(warning.to_string());
+        parts.push(format!(
+            "{warning}. Verification is incomplete. Do not assume success."
+        ));
     }
     parts.join(" | ")
 }

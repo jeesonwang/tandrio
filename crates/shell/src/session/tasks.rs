@@ -43,6 +43,9 @@ pub struct SessionTaskCoordinator {
     pending_observation: Option<tools::ObservationBatch>,
     deferred: Option<Vec<DeferredEvent>>,
     quarantined: std::collections::HashSet<String>,
+    // A verified, log-only failure can be acknowledged as unverified. It
+    // never becomes a confirmed termination or a successful tool result.
+    recovered_failures: std::collections::HashSet<String>,
     waiter_registry: Option<TaskRegistry>,
     settled: tokio::sync::watch::Sender<()>,
     tasks: HashMap<String, SessionTaskRecord>,
@@ -226,6 +229,7 @@ impl SessionTaskCoordinator {
             pending_observation: None,
             deferred: None,
             quarantined: Default::default(),
+            recovered_failures: Default::default(),
             waiter_registry: None,
             settled: tokio::sync::watch::channel(()).0,
             tasks: HashMap::new(),
@@ -266,6 +270,7 @@ impl SessionTaskCoordinator {
         let excess = settled.len().saturating_sub(limit);
         for (_, id) in settled.into_iter().take(excess) {
             self.tasks.remove(id);
+            self.recovered_failures.remove(id);
         }
         self.task_order.retain(|id| self.tasks.contains_key(id));
     }
@@ -383,9 +388,10 @@ impl SessionTaskCoordinator {
                         for proof in validated_tool_proofs(result, rows) {
                             if proof.owner_session_id == self.owner_session_id
                                 && proof.branch <= self.branch
-                                && records
-                                    .get(proof.task_id.as_str())
-                                    .is_some_and(|snap| typed_terminal_matches(result, snap))
+                                && records.get(proof.task_id.as_str()).is_some_and(|snap| {
+                                    snap.confirmed_termination().is_some()
+                                        && typed_terminal_matches(result, snap)
+                                })
                             {
                                 proofs.entry(proof.task_id.clone()).or_insert(proof);
                             }
@@ -451,6 +457,14 @@ impl SessionTaskCoordinator {
                     store.promote_recovered_background(&snap.id);
                 }
             }
+            if !discarded
+                && self.owner_session_id.is_some()
+                && snap.phase == tools::TaskPhase::Terminal
+                && snap.confirmed_termination().is_none()
+                && registry.is_log_only(&snap.id)
+            {
+                self.recovered_failures.insert(snap.id.clone());
+            }
             let origin_active = !discarded;
             let mut observed = None;
             let delivery = if discarded {
@@ -462,9 +476,7 @@ impl SessionTaskCoordinator {
                 .remove(&snap.id)
                 .filter(|_| snap.phase == tools::TaskPhase::Terminal)
             {
-                if !snap.cleanup_unconfirmed
-                    && !matches!(snap.termination, None | Some(TerminationReason::Unknown))
-                {
+                if self.can_observe(snap, Some(&proof)) {
                     observed = retained_observation(view, &proof);
                 }
                 if let Some(o) = &observed {
@@ -767,7 +779,18 @@ impl SessionTaskCoordinator {
         max_entries: usize,
         max_bytes: usize,
     ) -> Option<(BackgroundTaskNoticeDraft, Vec<String>)> {
-        self.reserve_from(&self.pending_tasks(), max_entries, max_bytes)
+        self.reserve_from(&self.pending_tasks(), max_entries, max_bytes, false)
+    }
+
+    pub(super) fn reserve_wake_batch(
+        &mut self,
+    ) -> Option<(BackgroundTaskNoticeDraft, Vec<String>)> {
+        self.reserve_from(
+            &self.pending_tasks(),
+            DEFAULT_MAX_NOTICE_ENTRIES,
+            DEFAULT_MAX_NOTICE_BYTES,
+            true,
+        )
     }
 
     pub(super) fn pending_tasks(&self) -> Vec<String> {
@@ -841,6 +864,7 @@ impl SessionTaskCoordinator {
         fixed: &[String],
         max_entries: usize,
         max_bytes: usize,
+        auto_wake: bool,
     ) -> Option<(BackgroundTaskNoticeDraft, Vec<String>)> {
         if self.deferred.is_some() || max_entries == 0 || self.in_flight().is_some() {
             return None;
@@ -881,10 +905,10 @@ impl SessionTaskCoordinator {
                 }
                 break;
             }
-            // Finish retries only ordinary tasks. Keep each receipt wholly
-            // inside one class so the retry can reproduce its full membership.
+            // Only checked turns can retry just the ordinary tasks at finish.
+            // Interactive wakes and input flushes share one ordered queue.
             let completion = record.completion.as_ref()?;
-            if completion.snapshot.detached != detached {
+            if !auto_wake && completion.snapshot.detached != detached {
                 break;
             }
             let mut entry = completion_to_notice_entry(id, completion);
@@ -1098,6 +1122,15 @@ impl SessionTaskCoordinator {
             })
     }
 
+    // Only a host notice can convey an unrecoverable failure. A tool
+    // returning AlreadyExited has no knowledge of the old process group.
+    fn can_observe(&self, task: &tools::TaskRecordSnapshot, proof: Option<&DeliveryProof>) -> bool {
+        task.confirmed_termination().is_some()
+            || (task.phase == tools::TaskPhase::Terminal
+                && self.recovered_failures.contains(&task.id)
+                && proof.is_none_or(|p| matches!(p.kind, DeliveryProofKind::Notice { .. })))
+    }
+
     /// Project one registry cut, including registrations whose events are in flight.
     pub(super) fn check_snapshot(
         &self,
@@ -1120,7 +1153,11 @@ impl SessionTaskCoordinator {
             }) {
                 continue;
             }
-            snapshot.push(task, local);
+            let proof = local.and_then(|r| match &r.delivery {
+                DeliveryState::Delivered { proof } => Some(proof),
+                _ => None,
+            });
+            snapshot.push(task, local, self.can_observe(task, proof));
         }
         snapshot
     }
@@ -2455,6 +2492,37 @@ mod notice_budget_regression {
         });
     }
 
+    #[tokio::test]
+    async fn bg_contract_mixed_wake_retry_on_real_input_keeps_membership() {
+        use crate::session::actor::{flush_input_notices, NoticeFlush};
+        let dir = tempfile::tempdir().unwrap();
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("mixed.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let tasks = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        for i in 0..8 {
+            complete(&mut c, &format!("task-{i}"), i % 2 != 0, 3000);
+        }
+        let (draft, ids) = c.reserve_wake_batch().unwrap();
+        assert!(ids.len() > 1 && ids.len() < 8);
+        assert!(
+            serde_json::to_vec(&draft).unwrap().len() + NOTICE_SEQ_BYTES
+                <= DEFAULT_MAX_NOTICE_BYTES
+        );
+        c.rollback_reservation(&ids, &draft.delivery_id);
+        complete(&mut c, "late", false, 0);
+        let fixed = c.pending_tasks();
+        let state = std::sync::Mutex::new(c);
+        let report = flush_input_notices(&state, &chat, &tasks, fixed, usize::MAX, true).await;
+        let NoticeFlush::Committed { receipt, .. } = report.stop else {
+            panic!("mixed retry lost")
+        };
+        assert_eq!(receipt.delivery_id, draft.delivery_id);
+        assert_eq!(report.committed, ids);
+        assert_eq!(report.undelivered.len(), 9 - ids.len());
+    }
+
     #[test]
     fn bg_contract_submit_observation_service_budget() {
         let mut c = SessionTaskCoordinator::new();
@@ -2875,6 +2943,68 @@ mod notice_budget_regression {
 
 #[cfg(test)]
 #[test]
+fn bg_contract_recovered_failure_requires_full_notice_and_excludes_live_cleanup() {
+    let registry = TaskRegistry::new();
+    for termination in [
+        TerminationReason::InterruptedOnRestart,
+        TerminationReason::Unknown,
+    ] {
+        let mut c = SessionTaskCoordinator::new();
+        let mut snapshot = tests::dummy_snapshot("b", termination);
+        snapshot.cleanup_unconfirmed = true;
+        snapshot.owner_session_id = Some("s".into());
+        c.on_task_completed(TaskCompleteEvent {
+            id: "b".into(),
+            snapshot: snapshot.clone(),
+        });
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        c.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, &registry);
+        // A live task, even with a notice, still needs real cleanup.
+        assert!(c.prepare_task_evidence(&registry).is_empty());
+        assert_eq!(
+            c.check_snapshot(Some("s"), std::slice::from_ref(&snapshot))
+                .report
+                .unresolved
+                .len(),
+            1
+        );
+        c.recovered_failures.insert("b".into());
+        let evidence = c.prepare_task_evidence(&registry);
+        assert_eq!(evidence.len(), 1);
+        let mut notice = protocol::BackgroundTaskNoticeItem {
+            delivery_id: draft.delivery_id,
+            notice_seq: 1,
+            entries: draft.entries,
+            remaining_pending: 0,
+            summary: draft.summary,
+        };
+        notice.entries[0].cleanup_unconfirmed = false;
+        assert!(visible_task_proofs(
+            &evidence,
+            &[protocol::ConversationItem::BackgroundTaskNotice(
+                notice.clone()
+            )]
+        )
+        .is_empty());
+        notice.entries[0].cleanup_unconfirmed = true;
+        assert_eq!(
+            visible_task_proofs(
+                &evidence,
+                &[protocol::ConversationItem::BackgroundTaskNotice(notice)]
+            )
+            .len(),
+            1
+        );
+        let lookup = c.proof(
+            "b",
+            None,
+            DeliveryProofKind::ToolResultCallId("kill".into()),
+        );
+        assert!(!c.can_observe(&snapshot, Some(&lookup)));
+    }
+}
+
+#[test]
 fn bg_contract_submit_observation() {
     let mut c = SessionTaskCoordinator::new();
     let registry = TaskRegistry::new();
@@ -2964,7 +3094,7 @@ impl TaskEvidence {
             && self.entry.status == entry.status
             && self.entry.exit_code == entry.exit_code
             && self.entry.signal == entry.signal
-            && !entry.cleanup_unconfirmed
+            && self.entry.cleanup_unconfirmed == entry.cleanup_unconfirmed
     }
 }
 
@@ -2997,13 +3127,8 @@ impl SessionTaskCoordinator {
             else {
                 continue;
             };
-            if snapshot.phase != tools::TaskPhase::Terminal
-                || snapshot.cleanup_unconfirmed
+            if !self.can_observe(&snapshot, Some(proof))
                 || !snapshot.origin_branch_active
-                || matches!(
-                    snapshot.termination,
-                    None | Some(TerminationReason::Unknown)
-                )
                 || snapshot
                     .owner_session_id
                     .as_ref()

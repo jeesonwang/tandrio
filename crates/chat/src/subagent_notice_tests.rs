@@ -3285,10 +3285,71 @@ async fn bg_contract_parent_receipt_meta_write_failure() {
     assert_eq!(notices(&chat.items().await.unwrap()).len(), 2);
     let state = chat.inspect_result(msg.clone()).await.unwrap();
     assert!(state.has_key && !state.confirmed);
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    assert!(matches!(
+        chat.commit_compact(snap.clone(), snap.items.to_vec(), budget(100_000, 1))
+            .await,
+        Err(ChatError::PreconditionRejected)
+    ));
     std::fs::remove_dir(&meta).unwrap();
     std::fs::rename(saved, meta).unwrap();
     chat.append_agent_message(msg.clone()).await.unwrap();
     assert!(chat.inspect_result(msg).await.unwrap().confirmed);
     assert_eq!(notices(&chat.items().await.unwrap()).len(), 2);
     assert_eq!(chat.pending_results().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn bg_contract_fork_all_inherited_result_compacts_after_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut inherited = draft("agent", "t1", "report");
+    inherited.background_tasks = Some(protocol::BackgroundTaskReport {
+        reason: Some(protocol::BackgroundReportReason::MissingReport),
+        owner_agent_path: "/root/agent".into(),
+        ..Default::default()
+    });
+    let mut items = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("earlier"),
+        ConversationItem::AgentMessage(inherited.clone().into_item(9)),
+        ConversationItem::user("last"),
+    ];
+    for child in ["child", "grandchild"] {
+        let path = dir.path().join(format!("{child}.jsonl"));
+        let chat = ChatStateHandle::spawn_forked(path.clone(), items)
+            .await
+            .unwrap();
+        assert!(chat.pending_results().await.unwrap().is_empty());
+        items = chat.items().await.unwrap().to_vec();
+        assert_eq!(
+            notices(&items)[0].background_tasks,
+            inherited.background_tasks
+        );
+        chat.shutdown_history().await.unwrap();
+        drop(chat);
+        let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        assert!(
+            !chat
+                .inspect_result(inherited.clone())
+                .await
+                .unwrap()
+                .confirmed
+        );
+        let snap = chat.snapshot_for_compact().await.unwrap();
+        let candidate = assemble_compacted_history(&snap.items, "summary").unwrap();
+        assert!(
+            chat.commit_compact(snap, candidate, budget(100_000, 1))
+                .await
+                .unwrap()
+                .applied
+        );
+        assert!(
+            chat.append_agent_message(draft("fresh", "t2", "result"))
+                .await
+                .unwrap()
+                .notice_seq
+                > 9
+        );
+        chat.shutdown_history().await.unwrap();
+    }
 }

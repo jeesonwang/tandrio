@@ -4026,3 +4026,257 @@ async fn bg_contract_e2e_input_and_cleanup() {
         assert_eq!(s._probe.captured_requests().len(), 2);
     }
 }
+
+#[tokio::test]
+async fn bg_contract_fork_copies_history_without_result_or_observation_ownership() {
+    use chat::usage::{meta_path_for, read_meta, write_meta_atomic, ObservationBook};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let workspace = protocol::WorkspaceIdentity::new("test".into(), root.clone(), vec![]).unwrap();
+    let layout = chat::SessionStorageLayout { root: root.clone() };
+    let (id, path) = chat::create_session(&layout, &workspace).unwrap();
+    let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    writer.push_user_message("earlier".into()).await.unwrap();
+    writer
+        .append_agent_message(protocol::AgentMessageDraft {
+            message_id: "turn-result:child:T1".into(),
+            sender_session_id: "child".into(),
+            sender_path: "/root/child".into(),
+            recipient_session_id: id.clone(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("T1".into()),
+            status: Some(protocol::AgentTurnStatus::Errored),
+            body: "report".into(),
+            truncated: false,
+            background_tasks: Some(protocol::BackgroundTaskReport {
+                reason: Some(protocol::BackgroundReportReason::MissingReport),
+                owner_agent_path: "/root/child".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    writer.push_user_message("last".into()).await.unwrap();
+    writer.shutdown_history().await.unwrap();
+    drop(writer);
+    let mut source = read_meta(&meta_path_for(&path)).unwrap().unwrap();
+    source.observations = Some(ObservationBook {
+        high_water: 7,
+        ..Default::default()
+    });
+    write_meta_atomic(&meta_path_for(&path), &source).unwrap();
+    let target = chat::SessionDescriptor {
+        session_id: uuid::Uuid::now_v7().to_string(),
+        workspace,
+        title: None,
+        updated_at: "2026-10-20T00:00:00Z".into(),
+    };
+    let copy = chat::SessionTransactions::new(layout)
+        .fork(&id, target)
+        .await
+        .unwrap();
+    let meta = read_meta(&meta_path_for(&copy.path)).unwrap().unwrap();
+    assert!(meta.pending_results.is_empty() && meta.result_receipts.is_empty());
+    assert!(meta.observations.is_none());
+    let original = read_meta(&meta_path_for(&path)).unwrap().unwrap();
+    assert_eq!(original.pending_results.len(), 1);
+    assert_eq!(original.observations.unwrap().high_water, 7);
+    let chat = ChatStateHandle::load(copy.path, "sys".into())
+        .await
+        .unwrap();
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    assert!(snap
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::AgentMessage(m)
+        if m.background_tasks.is_some() && m.recipient_session_id == copy.id)));
+    let candidate = chat::assemble_compacted_history(&snap.items, "summary").unwrap();
+    assert!(
+        chat.commit_compact(
+            snap,
+            candidate,
+            chat::CompactCommitBudget {
+                context_window: 100_000,
+                estimate: Arc::new(|_| 1)
+            }
+        )
+        .await
+        .unwrap()
+        .applied
+    );
+    let (sampler, probe) = scripted_handle(vec![completed_text("one"), completed_text("two")]);
+    let handle = AgentHost::new_session_with_handles(
+        root,
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    for prompt in ["first", "second"] {
+        let out = prompt_and_wait(&handle, prompt, "check").await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    }
+    assert_eq!(probe.captured_requests().len(), 2);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_recovered_unconfirmed_failure_is_observed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    writer.push_user_message("run".into()).await.unwrap();
+    writer
+        .push_item(ConversationItem::assistant(
+            "",
+            vec![tool_call(
+                "c-0",
+                "bash",
+                r#"{"command":"sleep 1","block_until_ms":0}"#,
+            )],
+        ))
+        .await
+        .unwrap();
+    let tasks = TaskRegistry::new();
+    tasks.set_owner_session_id("s");
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "sleep 1".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let mut snap = tasks.record_snapshot(&id).unwrap();
+    snap.tool_call_id = Some("c-0".into());
+    snap.needs_model_delivery = true;
+    std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
+    std::fs::write(
+        tools::tasks_meta_path_for(&path),
+        serde_json::to_vec(&[snap]).unwrap(),
+    )
+    .unwrap();
+    writer.shutdown_history().await.unwrap();
+    drop(writer);
+    for restart in [false, true] {
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) =
+            scripted_handle(vec![completed_text("unverified"), completed_text("answer")]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler.clone(),
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring().with_background_task_auto_wake(false),
+        );
+        handle.list_tasks().await.unwrap();
+        let registry = handle.tasks().unwrap();
+        assert_eq!(registry.undelivered_count(), usize::from(!restart));
+        if !restart {
+            assert_eq!(registry.kill(&id).await, KillOutcome::AlreadyExited);
+            // Reject submission after delivery. Neither a log lookup nor the
+            // durable notice alone can release the observation slot.
+            sampler.set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
+            let rejected = prompt_and_wait(&handle, "rejected", "check").await;
+            assert!(matches!(rejected, TurnOutcome::Error { .. }));
+            assert!(probe.captured_requests().is_empty());
+            assert_eq!(registry.undelivered_count(), 1);
+            assert!(registry.record_snapshot(&id).unwrap().observed.is_none());
+            sampler.set_content_budget(None);
+        }
+        for prompt in ["first", "unrelated"] {
+            let out = prompt_and_wait(&handle, prompt, "check").await;
+            assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+            assert_eq!(registry.undelivered_count(), 0);
+        }
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 2);
+        let entries: Vec<_> = requests[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ConversationItem::BackgroundTaskNotice(n) => Some(&n.entries),
+                _ => None,
+            })
+            .flatten()
+            .filter(|e| e.task_id == id)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].cleanup_unconfirmed);
+        assert_eq!(
+            entries[0].status,
+            BackgroundTaskNoticeStatus::InterruptedOnRestart
+        );
+        let restored = registry.record_snapshot(&id).unwrap();
+        assert!(restored.cleanup_unconfirmed && restored.confirmed_termination().is_none());
+        handle.retire().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_interactive_mixed_wakes_preserve_order_and_batch_limits() {
+    for count in [8, 16, 32] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut scripts = vec![ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: release.clone(),
+            response: Box::new(completed_text("ready")),
+        }];
+        scripts.extend((0..count).map(|_| completed_text("ack")));
+        let s = spawn_session(scripts).await;
+        let mut events = s.handle.subscribe().unwrap();
+        let enqueue = async {
+            started.notified().await;
+            let tasks = s.handle.tasks().unwrap();
+            let mut ids = Vec::new();
+            for i in 0..count {
+                let mut task = tools::BackgroundTask::new_test(
+                    format!("task {i}"),
+                    1,
+                    Default::default(),
+                    TaskStatus::Running,
+                );
+                task.registration = tools::TaskRegistration::background(i % 2 == 1);
+                let id = tasks.insert(task);
+                tasks
+                    .commit_terminal(&id, TerminationReason::Exited(0), false, false, None)
+                    .unwrap();
+                ids.push(id);
+            }
+            release.notify_one();
+            ids
+        };
+        let (_, ids) = tokio::join!(prompt_and_wait(&s.handle, "first", "start"), enqueue);
+        let batches = timeout(Duration::from_secs(8), async {
+            let mut seen = Vec::new();
+            let mut last = None;
+            loop {
+                match events.recv().await.unwrap() {
+                    SessionEvent::BackgroundWakeStarted { turn_id, task_ids } => {
+                        seen.push(task_ids);
+                        last = Some(turn_id);
+                    }
+                    SessionEvent::TurnEnded { prompt_id, .. }
+                        if last.as_ref() == Some(&prompt_id)
+                            && seen.iter().map(Vec::len).sum::<usize>() >= count =>
+                    {
+                        break seen
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(batches, ids.chunks(16).collect::<Vec<_>>());
+        assert_eq!(s._probe.captured_requests().len(), 1 + batches.len());
+        s.handle.shutdown().await.unwrap();
+    }
+}

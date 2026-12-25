@@ -1515,32 +1515,27 @@ impl SessionActor {
             self.insert_client_and_start(queued, false).await;
             return;
         }
-        let queue_prepared =
-            match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
-                Ok(prepared) => prepared,
-                Err(()) => {
-                    if let Some(accepted) = accepted_to {
-                        let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
-                    }
-                    let _ = respond_to.send(TurnOutcome::Error {
-                        message: "content budget exceeded".into(),
-                    });
-                    return;
-                }
+        let prepared = self
+            .prepare_queue_change(Some((&prompt_id, &request, false, false)), false)
+            .and_then(|queue| {
+                self.turn_ctx
+                    .events
+                    .prepare_completion(&prompt_id)
+                    .map(|completion| (queue, completion))
+            });
+        let Ok((queue_prepared, completion)) = prepared else {
+            let outcome = TurnOutcome::Error {
+                message: "content budget exceeded".into(),
             };
-        let completion = {
-            match self.turn_ctx.events.prepare_completion(&prompt_id) {
-                Ok(prepared) => Some(prepared),
-                Err(()) => {
-                    if let Some(accepted) = accepted_to {
-                        let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
-                    }
-                    let _ = respond_to.send(TurnOutcome::Error {
-                        message: "content budget exceeded".into(),
-                    });
-                    return;
-                }
+            if let Some(accepted) = accepted_to {
+                // An unaccepted client submission owns no completion frame.
+                self.turn_ctx.events.settle_report(&prompt_id, None);
+                let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+            } else {
+                self.complete_before_start(&prompt_id, &outcome);
             }
+            let _ = respond_to.send(outcome);
+            return;
         };
         if !strict_steer {
             if let Some(accepted_to) = accepted_to {
@@ -1575,9 +1570,7 @@ impl SessionActor {
             }
         }
         self.commit_queue_change(queue_prepared);
-        if let Some(completion) = completion {
-            completion.commit();
-        }
+        completion.commit();
         if self.sampler_gate_closed() || !start_if_idle {
             self.enqueue_prompt_with_opts(
                 prompt_id,
@@ -3950,10 +3943,7 @@ impl SessionActor {
         let generation = self.allocate_turn_generation();
         let chat = self.turn_ctx.chat.clone();
         let _delivery = chat.lock_task_delivery().await;
-        let reservation = self.coordinator.lock().unwrap().reserve_next_batch(
-            super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
-            super::tasks::DEFAULT_MAX_NOTICE_BYTES,
-        );
+        let reservation = self.coordinator.lock().unwrap().reserve_wake_batch();
         let Some((draft, task_ids)) = reservation else {
             return;
         };
@@ -12067,11 +12057,12 @@ pub(super) async fn flush_input_notices(
     tasks: &tools::TaskRegistry,
     mut fixed: Vec<String>,
     mut budget: usize,
-    single_batch: bool,
+    auto_wake: bool,
 ) -> InputNoticeFlush {
     let mut committed = Vec::new();
     let stop = loop {
-        let result = flush_pending_task_notices(coordinator, chat, tasks, &fixed, budget).await;
+        let result =
+            flush_pending_task_notices(coordinator, chat, tasks, &fixed, budget, auto_wake).await;
         let before = fixed.len();
         {
             let state = coordinator.lock().unwrap();
@@ -12091,7 +12082,7 @@ pub(super) async fn flush_input_notices(
                 }
             }
             NoticeFlush::Committed { bytes, ref receipt }
-                if !single_batch
+                if !auto_wake
                     && !fixed.is_empty()
                     && fixed.len() < before
                     && !receipt.task_ids.is_empty() =>
@@ -12137,6 +12128,7 @@ pub(super) async fn flush_pending_task_notices(
     tasks: &tools::TaskRegistry,
     fixed: &[String],
     budget: usize,
+    auto_wake: bool,
 ) -> NoticeFlush {
     let _delivery = chat.lock_task_delivery().await;
     // Receipt lookup is read-only and precedes all budget checks. Compaction
@@ -12189,8 +12181,12 @@ pub(super) async fn flush_pending_task_notices(
         }) {
             return NoticeFlush::Empty;
         }
-        let Some(batch) = c.reserve_from(fixed, super::tasks::DEFAULT_MAX_NOTICE_ENTRIES, budget)
-        else {
+        let Some(batch) = c.reserve_from(
+            fixed,
+            super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
+            budget,
+            auto_wake,
+        ) else {
             return NoticeFlush::BudgetBlocked;
         };
         batch

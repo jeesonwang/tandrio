@@ -303,9 +303,11 @@ For a dev server intended to run across turns, the agent can call Bash with thes
 
 ### When a turn ends
 
-By default, a completed background command can wake an idle interactive root session. With [automatic wake-up](configuration.md#background-tasks) disabled, including in child sessions and headless runs, the model must receive ordinary tasks’ final results before finishing. Tandrio can remind it up to 3 times in that turn. If verification remains incomplete or the model fails to provide a fresh report after a rejected answer, Tandrio reports an error. An earlier streamed answer may be superseded.
+By default, a completed background command can wake an idle interactive root session. One wake can report both ordinary and detached tasks, up to 16 entries or 16 KiB. With [automatic wake-up](configuration.md#background-tasks) disabled, including in child sessions and headless runs, the model must receive ordinary tasks’ final results before finishing. Tandrio can remind it up to 3 times in that turn. If verification remains incomplete or the model fails to provide a fresh report after a rejected answer, Tandrio reports an error. An earlier streamed answer may be superseded.
 
-Headless `-p` runs one turn. A normal answer goes to `stdout`. A verification error leaves the proposed answer off `stdout`, prints the reason and task list to `stderr` and exits with code 1. Detached services appear on `stderr` when still running or finished with an unread result. On exit Tandrio attempts to stop tasks across the entire agent tree, including detached services. Unconfirmed cleanup also changes a successful exit to code 1.
+If Tandrio restarts and can no longer manage a command, the next request can receive an interruption warning. The original process may still be running. Check its effects before retrying. Once the model receives the warning, the task no longer blocks later turns. Its result remains unverified.
+
+Headless `-p` runs one turn. If the prompt is rejected before sampling starts, Tandrio reports the error on `stderr` and exits with code 1. A normal answer goes to `stdout`. A verification error leaves the proposed answer off `stdout`, prints the reason and task list to `stderr` and exits with code 1. Detached services appear on `stderr` when still running or finished with an unread result. On exit Tandrio attempts to stop tasks across the entire agent tree, including detached services. Unconfirmed cleanup also changes a successful exit to code 1.
 
 ## Subagent transcript view
 

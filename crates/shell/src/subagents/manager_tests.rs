@@ -7146,8 +7146,11 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
                     "c-bg-bash",
                     "bash",
                     serde_json::json!({
+                        // This turn reports launch only. The host below waits
+                        // for terminal output and checks the inherited cap.
                         "command": "printf '%01024d' 0",
-                        "block_until_ms": 0
+                        "block_until_ms": 0,
+                        "detach": true
                     }),
                 )]),
                 completed_text_response("worker-bg-launched"),
@@ -7258,6 +7261,7 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     };
+    assert!(task_snap.detached);
     let page = root_handle
         .read_tree_task_log_page(Some(&worker_sid), &task_snap.id, 0, 1024)
         .await
@@ -14168,19 +14172,23 @@ async fn wait_agent_photo_finish_preserves_winner_class_boundary() {
             )
             .await
             .unwrap();
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            &format!("/root/{name}"),
-            AgentStatus::Completed,
-        )
-        .await;
+        // Idle status can precede publication. Drain both initial results
+        // before arming before_claim, or it can intercept a setup result.
+        let sid = h
+            .manager
+            .resolve_target(&h.root_id, &format!("/root/{name}"))
+            .unwrap();
+        wait_for_published_result(&h.manager, &sid, "child-ok").await;
     }
-    let _ = h
+    let setup = h
         .manager
         .wait_agent(&h.root_id, Some(20), &cancel)
         .await
         .unwrap();
+    assert!(
+        setup.message.contains("/root/c1") && setup.message.contains("/root/c2"),
+        "{setup:?}"
+    );
 
     let c1_sid = h.manager.resolve_target(&h.root_id, "/root/c1").unwrap();
     let c2_sid = h.manager.resolve_target(&h.root_id, "/root/c2").unwrap();

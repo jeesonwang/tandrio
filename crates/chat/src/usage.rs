@@ -475,6 +475,25 @@ impl SessionMeta {
         }
     }
 
+    /// A history fork copies display rows, never the source session's mailbox
+    /// or task ownership. Mark only copied reports, including the rewind archive.
+    /// A compaction may shorten their bodies but preserves message id and seq.
+    pub(crate) fn reset_for_history_fork(&mut self, items: &[ConversationItem]) {
+        self.pending_results.clear();
+        self.result_receipts.clear();
+        self.observations = None;
+        self.notice_receipts.clear();
+        for item in items {
+            if let ConversationItem::AgentMessage(row) = item {
+                self.notice_seq_high_water = self.notice_seq_high_water.max(row.notice_seq);
+                if row.background_tasks.is_some() {
+                    self.notice_receipts
+                        .insert(inherited_result_key(&row.message_id), row.notice_seq);
+                }
+            }
+        }
+    }
+
     pub(crate) fn with_cache_lineage(mut self, cache_lineage: CacheLineage) -> Self {
         self.cache_lineage = cache_lineage;
         self
@@ -573,6 +592,17 @@ pub(crate) fn bg_members_key<'a>(
         digest.update(id.as_bytes());
     }
     format!("bg_members\0{delivery_id}\0{:x}", digest.finalize())
+}
+
+// Distinct from both the normal dedup key and an acknowledgement to a sender.
+fn inherited_result_key(message_id: &str) -> String {
+    format!("inherited_result\0{message_id}")
+}
+
+impl NoticeBook {
+    pub(crate) fn is_inherited_result(&self, row: &protocol::AgentMessageItem) -> bool {
+        self.receipts.get(&inherited_result_key(&row.message_id)) == Some(&row.notice_seq)
+    }
 }
 
 pub fn agent_message_key(message_id: &str) -> String {

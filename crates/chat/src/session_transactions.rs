@@ -3259,7 +3259,7 @@ async fn prepare_history_copy_with_creation_source(
                 crate::usage::TokenLedger::reseeded_for_items(output_items),
             )
         });
-    meta.notice_receipts.clear();
+    meta.reset_for_history_fork(items);
     meta.usage.reset_cache_usage_for_fork();
     if meta.schema_version == crate::persist::META_SCHEMA_VERSION {
         let source_stem = source.file_stem().and_then(|stem| stem.to_str());

@@ -429,11 +429,15 @@ impl ChatStateHandle {
                         skipped_raw_lines: Vec::new(),
                     };
                     let next_prompt_index = crate::rewind::next_index_from_items(&items).max(1);
-                    let meta = usage::SessionMeta::new(
+                    let mut meta = usage::SessionMeta::new(
                         next_prompt_index,
                         items.len() as u64,
                         TokenLedger::default(),
                     );
+                    meta.reset_for_history_fork(&items);
+                    if !meta.notice_receipts.is_empty() {
+                        usage::write_meta_atomic(&usage::meta_path_for(&path), &meta)?;
+                    }
                     let (notices, _) = usage::reconcile_notice_book(&meta, &items);
                     Self::start(
                         path.clone(),

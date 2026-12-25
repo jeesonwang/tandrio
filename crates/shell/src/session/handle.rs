@@ -1353,7 +1353,8 @@ impl SessionHandle {
         self.cleanup_timeout_nanos.store(nanos, Ordering::Release);
     }
 
-    fn receipt_timeout(&self) -> Duration {
+    /// Time allowed for missing acknowledgements once an operation settles.
+    pub fn receipt_timeout(&self) -> Duration {
         Duration::from_nanos(self.receipt_timeout_nanos.load(Ordering::Acquire))
     }
 

@@ -245,7 +245,7 @@ pub struct TaskRecordSnapshot {
 }
 
 impl TaskRecordSnapshot {
-    pub(crate) fn confirmed_termination(&self) -> Option<&TerminationReason> {
+    pub fn confirmed_termination(&self) -> Option<&TerminationReason> {
         if self.phase != TaskPhase::Terminal || self.cleanup_unconfirmed {
             return None;
         }
@@ -1461,6 +1461,16 @@ impl TaskRegistry {
         if let Some(store) = &inner.log_store {
             store.set_origin_branch_active(id, active);
         }
+    }
+
+    /// A restored log has no process handle for this registry to manage.
+    pub fn is_log_only(&self, id: &str) -> bool {
+        let inner = self.inner.lock().expect("task registry");
+        !inner.tasks.contains_key(id)
+            && inner
+                .log_store
+                .as_ref()
+                .is_some_and(|store| store.record_snapshot(id).is_some())
     }
 
     pub fn record_snapshot(&self, id: &str) -> Option<TaskRecordSnapshot> {

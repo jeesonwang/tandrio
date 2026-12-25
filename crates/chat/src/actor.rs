@@ -2004,6 +2004,7 @@ pub(crate) async fn run(
                     ConversationItem::AgentMessage(row) => {
                         row.background_tasks.is_some()
                             && !notices.result_receipts.contains_key(&row.message_id)
+                            && !notices.is_inherited_result(row)
                     }
                     _ => false,
                 }) {

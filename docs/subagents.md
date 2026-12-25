@@ -47,6 +47,8 @@ Use `list_agents` to inspect resident agents. For finished turns it includes `la
 
 Children always run with automatic wake-up disabled. For ordinary [background commands](user-guide.md#background-commands), the child must receive the final status before finishing. A completed turn can still report failed tests. Read the result and check the exit code.
 
+A history fork may show earlier task reports. The original session keeps responsibility for unread results and running processes. A child that inherits the transcript can summarize those reports without taking over the tasks.
+
 A child can start a long-lived service with `block_until_ms` and `detach: true`. The direct parent receives a host-generated `background_tasks` report when applicable, even if the child omits the service from its reply. Check `owner_agent_path` and the task IDs. At turn end, `detached_running` lists live services, `detached_finished` lists services with unread final results and `unresolved` lists outstanding verification work. A later service exit does not trigger another child completion for `wait_agent`.
 
 The parent cannot read or stop a child's task directly. To stop a detached server, pass the reported owner and ID to `send_agent_message` as in this example.

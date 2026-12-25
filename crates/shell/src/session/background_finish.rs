@@ -39,16 +39,17 @@ pub(super) struct TaskCheckSnapshot {
 }
 
 impl TaskCheckSnapshot {
-    pub(super) fn push(&mut self, t: &TaskRecordSnapshot, local: Option<&SessionTaskRecord>) {
+    pub(super) fn push(
+        &mut self,
+        t: &TaskRecordSnapshot,
+        local: Option<&SessionTaskRecord>,
+        can_observe: bool,
+    ) {
         let delivery = local.map_or(DeliveryState::Pending, |r| r.delivery.clone());
         self.task_version
             .insert(t.id.clone(), (t.phase, t.detached, delivery.clone()));
         let terminal = t.phase == TaskPhase::Terminal;
-        // Match tools::TaskRecordSnapshot::confirmed_termination.
-        let confirmed = terminal
-            && !t.cleanup_unconfirmed
-            && !matches!(t.termination, None | Some(TerminationReason::Unknown));
-        if confirmed {
+        if can_observe {
             // Sidecars mirror observations. Only the coordinator has validated
             // them against the current branch and durable submission receipts.
             let observed = local.and_then(|r| r.observed.as_ref()).filter(
@@ -80,7 +81,7 @@ impl TaskCheckSnapshot {
             return;
         }
         self.report.unresolved.push(entry);
-        let action = if !confirmed {
+        let action = if !can_observe {
             TaskAction::Wait(t.phase)
         } else {
             match delivery {
