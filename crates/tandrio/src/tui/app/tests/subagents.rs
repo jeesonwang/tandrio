@@ -3999,6 +3999,78 @@ async fn subagent_transcript_replays_file() {
     assert!(control
         .last_turn_background_report(OPEN_AGENT, OPEN_AGENT_SID, "turn-1")
         .is_some());
+    // A parent follow-up can reload the child before the user opens it.
+    // Neither direct entry nor upgrading an open frozen view may lose T1.
+    let original = std::fs::read(&transcript_path).unwrap();
+    for (upgrade, persisted) in [(false, false), (false, true), (true, true)] {
+        std::fs::write(&transcript_path, &original).unwrap();
+        let mut live = TuiView::headless_for_test(100, 36);
+        live.bind_subagent_reader(Some(Arc::clone(&control)));
+        let mut unloaded = running_snapshot(AgentStatus::Completed);
+        unloaded.resident = false;
+        live.set_subagents(&[unloaded]);
+        if upgrade {
+            live.subagent_open_request = Some(OPEN_AGENT.into());
+            live.draw().unwrap();
+            assert_background_report_once(&live);
+        }
+        if persisted {
+            let mut disk = original.clone();
+            disk.extend(serde_json::to_vec(&ConversationItem::user("FOLLOWUP")).unwrap());
+            disk.push(b'\n');
+            std::fs::write(&transcript_path, disk).unwrap();
+        }
+        let mut running = running_snapshot(AgentStatus::Running);
+        running.active_turn_id = Some("turn-2".into());
+        live.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
+        live.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+            prompt_id: "turn-2".into(),
+            text: "FOLLOWUP".into(),
+            skill_name: None,
+        }));
+        if upgrade {
+            live.upgrade_replayed_subagent_view_to_live(OPEN_AGENT_SID, OPEN_AGENT);
+        } else {
+            live.subagent_open_request = Some(OPEN_AGENT.into());
+        }
+        live.draw().unwrap();
+        assert_background_report_once(&live);
+        let screen = buffer_text(&live);
+        assert_eq!(screen.matches("FILE-ASSIST").count(), 1, "{screen}");
+        assert_eq!(screen.matches("FOLLOWUP").count(), 1, "{screen}");
+        assert!(
+            screen.find("b-service").unwrap() < screen.find("FOLLOWUP").unwrap(),
+            "{screen}"
+        );
+    }
+
+    std::fs::write(&transcript_path, original).unwrap();
+    // Freeze a failed live view, then upgrade it without closing it first.
+    let mut frozen = TuiView::headless_for_test(100, 36);
+    frozen.bind_subagent_reader(Some(Arc::clone(&control)));
+    frozen.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    frozen.open_live_subagent(OPEN_AGENT.into());
+    frozen.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "turn-1".into(),
+        outcome: TurnOutcome::Error {
+            message: "Verification failed".into(),
+        },
+        report: Some(Arc::new(child_background_report())),
+    }));
+    let mut unloaded = running_snapshot(AgentStatus::Errored);
+    unloaded.resident = false;
+    frozen.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    frozen.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    frozen.upgrade_replayed_subagent_view_to_live(OPEN_AGENT_SID, OPEN_AGENT);
+    frozen.draw().unwrap();
+    assert_background_report_once(&frozen);
+    assert_eq!(
+        buffer_text(&frozen).matches("Verification failed").count(),
+        1
+    );
+
     // A cold file view has no child stream or prior in-memory mirror. An
     // error diagnostic must coexist with the independent host report.
     let mut cold = TuiView::headless_for_test(100, 36);

@@ -1549,7 +1549,8 @@ pub(crate) async fn run(
                                 &mut meta_state,
                                 &rewind_pause,
                                 &mut history_epoch,
-                                &notices,
+                                &mut notices,
+                                &rewind_history,
                                 next_prompt_index,
                                 next.0,
                                 precondition.as_deref(),
@@ -1575,7 +1576,8 @@ pub(crate) async fn run(
                     &mut meta_state,
                     &rewind_pause,
                     &mut history_epoch,
-                    &notices,
+                    &mut notices,
+                    &rewind_history,
                     next_prompt_index,
                     next,
                     None,
@@ -1631,7 +1633,8 @@ pub(crate) async fn run(
                         &mut meta_state,
                         &rewind_pause,
                         &mut history_epoch,
-                        &notices,
+                        &mut notices,
+                        &rewind_history,
                         next_prompt_index,
                         previous_items,
                         None,
@@ -2070,7 +2073,8 @@ pub(crate) async fn run(
                     &mut meta_state,
                     &rewind_pause,
                     &mut history_epoch,
-                    &notices,
+                    &mut notices,
+                    &rewind_history,
                     next_prompt_index,
                     &extension_context,
                     snapshot,
@@ -3091,7 +3095,8 @@ async fn replace(
     meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: &mut u64,
-    notices: &NoticeBook,
+    notices: &mut NoticeBook,
+    rewind_history: &HistoryItems,
     next_prompt_index: u64,
     next: HistoryItems,
     precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
@@ -3111,6 +3116,7 @@ async fn replace(
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
             *items = next;
+            notices.retain_recoverable_members(rewind_history, items);
             *history_epoch = next_epoch;
             persistence.sync_watermark_epoch(next_epoch);
             let _ = persist_meta(
@@ -3649,6 +3655,7 @@ fn rewind_notices(
     });
     next.background_task_ids
         .retain(|id, _| next.receipts.contains_key(&bg_task_notice_key(id)));
+    next.retain_recoverable_members(&[], kept);
     Ok(next)
 }
 
@@ -5136,7 +5143,8 @@ async fn commit_compact(
     meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: &mut u64,
-    notices: &NoticeBook,
+    notices: &mut NoticeBook,
+    rewind_history: &HistoryItems,
     next_prompt_index: u64,
     extension_context: &str,
     snapshot_value: CompactSnapshot,
@@ -5188,6 +5196,7 @@ async fn commit_compact(
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
             *items = next;
+            notices.retain_recoverable_members(rewind_history, items);
             *history_epoch = next_epoch;
             persistence.sync_watermark_epoch(next_epoch);
             ledger.reseed_after_compaction(

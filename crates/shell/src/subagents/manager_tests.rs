@@ -21691,6 +21691,58 @@ async fn bg_contract_parent_budget_minimum_and_failed_delete() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_guidance_handoff_persists_frozen_report_without_parent_mail() {
+    use crate::{FrozenTurn, TurnKey, TurnOutcome};
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
+    let manager = &h.manager;
+    let drainer = manager.drainer_for_session(&sid);
+    let generation = drainer.runtime_generation();
+    let turn = "denied";
+    let permit = {
+        let mut tree = manager.shared.tree.lock().unwrap();
+        let permit = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(&sid, generation, turn, None, Some(&permit), None)
+            .unwrap();
+        permit
+    };
+    let report = protocol::BackgroundTaskReport {
+        owner_agent_path: "/root/worker".into(),
+        reason: Some(protocol::BackgroundReportReason::DeliveryError),
+        ..Default::default()
+    };
+    drainer.finalize_background_turn(
+        Arc::new(FrozenTurn {
+            key: TurnKey {
+                prompt_id: turn.into(),
+                generation: 1,
+            },
+            candidate: TurnOutcome::PermissionDenied,
+            report: Some(Arc::new(report.clone())),
+            original_stop: None,
+            vetoed_through: None,
+        }),
+        TurnOutcome::PermissionDenied,
+    );
+    let super::GuidanceHandoff::Handoff(next) = drainer.on_turn_denied_with_guidance(turn) else {
+        panic!("missing handoff")
+    };
+    let record = manager.shared.store.read_record(&sid).unwrap();
+    assert_eq!(record.last_turn_id.as_deref(), Some(turn));
+    assert_eq!(record.status, AgentStatus::Running);
+    assert_eq!(record.last_turn_background_report.as_ref(), Some(&report));
+    assert!(!manager
+        .shared
+        .store
+        .pending_mail()
+        .unwrap()
+        .iter()
+        .any(|mail| mail.original.turn_id.as_deref() == Some(turn)));
+    drop(permit);
+    drainer.on_turn_finished_and_claim_next(&next.turn_id, &TurnOutcome::Cancelled, false, true);
+    manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bg_contract_finalize_once_role_and_queued_successor() {
     use crate::{FrozenTurn, TurnKey, TurnOutcome};
     let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
@@ -21799,6 +21851,10 @@ async fn bg_contract_finalize_once_role_and_queued_successor() {
     let next = slot
         .on_turn_finished_and_claim_next(turn, &settled.outcome, true, false)
         .unwrap();
+    let handoff = manager.shared.store.read_record(&sid).unwrap();
+    assert_eq!(handoff.status, AgentStatus::Running);
+    assert_eq!(handoff.last_turn_id.as_deref(), Some(turn));
+    assert_eq!(handoff.last_turn_background_report.as_ref(), Some(&report));
     manager
         .route_turn_terminal(
             &sid,
@@ -21839,7 +21895,21 @@ async fn bg_contract_finalize_once_role_and_queued_successor() {
         assert_eq!(tree.nodes_by_session[&sid].status, AgentStatus::Running);
         assert_eq!(tree.active_turn_count(), 1);
         assert!(tree.finalized_turn(&sid, generation, turn).is_none());
+        assert_eq!(
+            tree.runtimes_by_session[&sid].active_turn_id.as_deref(),
+            Some(next.turn_id.as_str())
+        );
     }
+    let reboot = h.reboot_manager().await;
+    assert_eq!(
+        reboot
+            .last_turn_background_report("/root/worker", &sid, turn)
+            .as_ref(),
+        Some(&report)
+    );
+    assert!(reboot
+        .last_turn_background_report("/root/worker", &sid, &next.turn_id)
+        .is_none());
     drop(permit);
     slot.on_turn_finished_and_claim_next(&next.turn_id, &TurnOutcome::Cancelled, false, true);
     manager.shutdown_descendants().await.unwrap();

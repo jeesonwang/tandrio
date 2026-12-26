@@ -2239,6 +2239,25 @@ impl TreeState {
         )
     }
 
+    // A successor may be published and persisted before terminal routing.
+    // Bind the same evidence as the first terminal producer while the tree
+    // is locked, before handing off the slot or clearing the frozen turn.
+    fn retain_turn_report(&mut self, key: &(String, String)) {
+        let Some(node) = self.nodes_by_session.get_mut(&key.0) else {
+            return;
+        };
+        let report = match self.terminal_mail.get(key) {
+            Some(slot) => slot.mail.original.background_tasks.clone(),
+            None => self
+                .finalized
+                .get(key)
+                .and_then(|result| result.frozen.report.as_deref())
+                .cloned()
+                .and_then(|r| r.for_owner(&node.canonical_path)),
+        };
+        node.last_turn_background_report = report.map(|r| (key.1.clone(), r));
+    }
+
     pub fn finish_turn_and_claim_next_with_terminal(
         &mut self,
         session_id: &str,
@@ -2311,6 +2330,9 @@ impl TreeState {
             )
         };
 
+        if !was_result_delivered {
+            self.retain_turn_report(&turn_key);
+        }
         let (full_message, full_truncated) = committed_assistant_message
             .map_or((None, false), |(text, truncated)| (Some(text), truncated));
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
@@ -2479,6 +2501,7 @@ impl TreeState {
             .handoff_or_acquire(session_id, finished_turn_id, &next_turn_id)
             .ok()?;
 
+        self.retain_turn_report(&turn_key);
         if let Some(admitted) = self.admitted_turns.get_mut(&turn_key) {
             admitted.claim_next_handled = true;
             admitted.terminal_status = Some(AgentStatus::Interrupted);

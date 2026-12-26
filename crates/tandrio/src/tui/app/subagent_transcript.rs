@@ -120,6 +120,16 @@ impl ChildMirror {
         let mut boundary = items.len();
         let mut frozen = Vec::new();
         for (index, event) in self.events.iter().enumerate().rev() {
+            // Only the failure text survives freezing. A removed terminal
+            // cannot suppress the host's persisted report on reactivation.
+            if let SessionEvent::TurnEnded {
+                prompt_id,
+                report: Some(_),
+                ..
+            } = event
+            {
+                self.reported_turns.remove(prompt_id);
+            }
             if let Some(message) = self.failure(index) {
                 frozen.push((boundary, message.to_owned()));
             }
@@ -1446,20 +1456,22 @@ impl TuiView {
             || (!session_id.is_empty() && self.subagent_reloaded_needs_disk.contains(&session_id))
             || self.subagent_reloaded_needs_disk.contains(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
-        let mut overlaid_from_disk = false;
-        if needs_disk {
-            if let Some(items) = self
-                .subagent_reader
-                .as_ref()
-                .and_then(|reader| reader.read_transcript(&agent_path).ok())
-            {
-                if !items.is_empty() {
-                    replay_timed_mirror_events(&mut transcript, &items, mirror, &self.subagents);
-                    overlaid_from_disk = true;
-                }
-            }
-        }
-        if !overlaid_from_disk {
+        let loaded = self
+            .subagent_reader
+            .as_ref()
+            .filter(|_| needs_disk)
+            .and_then(|reader| reader.read_transcript(&agent_path).ok());
+        if let Some(items) = loaded {
+            replay_child_history(
+                &mut transcript,
+                &items,
+                &mut self.subagent_mirrors,
+                self.subagent_reader.as_deref(),
+                &self.subagents,
+                &session_id,
+                &agent_path,
+            );
+        } else {
             for (_, reason) in &mirror.restored_failures {
                 transcript.system(reason, SystemKind::Error);
             }
@@ -1480,30 +1492,15 @@ impl TuiView {
         }
         self.subagent_mirrors.remove(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
-        transcript.replace_items_with_subagents(&items, &self.subagents);
-        // The model transcript has no host terminal. Bind its separate
-        // snapshot to this exact session and turn before painting it.
-        if let Some((turn, report)) = self
-            .subagents
-            .iter()
-            .find(|row| row.canonical_path == agent_path && row.session_id == session_id)
-            .and_then(|row| row.last_turn_id.as_deref())
-            .and_then(|turn| {
-                let report = self.subagent_reader.as_ref()?.last_turn_background_report(
-                    &agent_path,
-                    &session_id,
-                    turn,
-                )?;
-                (report.owner_agent_path == agent_path).then_some((turn, report))
-            })
-        {
-            for line in report.display_lines(false) {
-                transcript.system(&line, SystemKind::Info);
-            }
-            let mirror = self.subagent_mirrors.entry(session_id.clone()).or_default();
-            mirror.reported_turns.insert(turn.to_owned());
-            mirror.restored_report = Some((items.len(), Arc::new(report)));
-        }
+        replay_child_history(
+            &mut transcript,
+            &items,
+            &mut self.subagent_mirrors,
+            self.subagent_reader.as_deref(),
+            &self.subagents,
+            &session_id,
+            &agent_path,
+        );
         // Seed the new mirror with the sanitized failure if present.
         if let Some((row, message)) = self
             .subagents
@@ -1728,6 +1725,10 @@ impl TuiView {
             if view.live && !view.missing {
                 continue;
             }
+            if view.session_id.is_empty() && !session_id.is_empty() {
+                migrated_from = Some(view.agent_path.clone());
+                view.session_id = session_id.to_string();
+            }
             let mirror_sid = if !session_id.is_empty() {
                 session_id
             } else {
@@ -1738,36 +1739,30 @@ impl TuiView {
             } else {
                 view.agent_path.as_str()
             };
-            let empty = ChildMirror::default();
-            let mirror = self
-                .subagent_mirrors
-                .get(mirror_sid)
-                .filter(|_| !mirror_sid.is_empty())
-                .or_else(|| self.subagent_mirrors.get(mirror_path))
-                .unwrap_or(&empty);
-            if view.session_id.is_empty() && !session_id.is_empty() {
-                migrated_from = Some(view.agent_path.clone());
-                view.session_id = session_id.to_string();
-            }
-            let read_path = if !agent_path.is_empty() {
-                agent_path
-            } else {
-                view.agent_path.as_str()
-            };
             let loaded = self
                 .subagent_reader
                 .as_ref()
-                .and_then(|reader| reader.read_transcript(read_path).ok());
+                .and_then(|reader| reader.read_transcript(mirror_path).ok());
             match loaded {
-                Some(items) if !items.is_empty() => {
-                    replay_timed_mirror_events(
+                Some(items) => {
+                    replay_child_history(
                         &mut view.transcript,
                         &items,
-                        mirror,
+                        &mut self.subagent_mirrors,
+                        self.subagent_reader.as_deref(),
                         &self.subagents,
+                        mirror_sid,
+                        mirror_path,
                     );
                 }
-                _ => {
+                None => {
+                    let empty = ChildMirror::default();
+                    let mirror = self
+                        .subagent_mirrors
+                        .get(mirror_sid)
+                        .filter(|_| !mirror_sid.is_empty())
+                        .or_else(|| self.subagent_mirrors.get(mirror_path))
+                        .unwrap_or(&empty);
                     if view.missing {
                         let mut transcript = TranscriptModel::default();
                         transcript.set_cwd(&child_cwd);
@@ -2751,6 +2746,65 @@ pub(super) fn replay_post_persisted_mirror_events(
         let _ = mirror.push(event, ChildEventTime::now());
     }
     replay_timed_mirror_events(transcript, items, &mirror, rows);
+}
+
+// The host terminal is outside model history. A follow-up may have made
+// the session resident again before the first view opens.
+fn replay_child_history(
+    transcript: &mut TranscriptModel,
+    items: &[ConversationItem],
+    mirrors: &mut HashMap<String, ChildMirror>,
+    reader: Option<&dyn tools::AgentControl>,
+    rows: &[tools::AgentSnapshot],
+    session_id: &str,
+    agent_path: &str,
+) {
+    let key = if session_id.is_empty()
+        || (!mirrors.contains_key(session_id) && mirrors.contains_key(agent_path))
+    {
+        agent_path
+    } else {
+        session_id
+    };
+    let row = rows
+        .iter()
+        .find(|r| r.session_id == session_id && r.canonical_path == agent_path);
+    if let Some((row, turn, report)) = row.and_then(|row| {
+        let turn = row.last_turn_id.as_deref()?;
+        if session_id.is_empty()
+            || mirrors
+                .get(key)
+                .is_some_and(|m| m.reported_turns.contains(turn))
+        {
+            return None;
+        }
+        let report = reader?.last_turn_background_report(agent_path, session_id, turn)?;
+        (report.owner_agent_path == agent_path).then_some((row, turn, report))
+    }) {
+        let mirror = mirrors.entry(key.to_owned()).or_default();
+        // Keep the active prompt on the live side of the boundary even if
+        // the writer already appended it before we read the transcript.
+        let at = row
+            .active_turn_id
+            .as_deref()
+            .and_then(|active| {
+                let text = mirror.events.iter().rev().find_map(|event| match event {
+                    SessionEvent::PromptStarted {
+                        prompt_id, text, ..
+                    } if prompt_id == active => Some(text),
+                    _ => None,
+                })?;
+                items
+                    .iter()
+                    .rposition(is_turn_starter_item)
+                    .filter(|&pos| starter_matches_prompt(&items[pos], text))
+            })
+            .unwrap_or(items.len());
+        mirror.reported_turns.insert(turn.to_owned());
+        mirror.restored_report = Some((at, Arc::new(report)));
+    }
+    let empty = ChildMirror::default();
+    replay_timed_mirror_events(transcript, items, mirrors.get(key).unwrap_or(&empty), rows);
 }
 
 fn replay_timed_mirror_events(

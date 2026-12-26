@@ -3170,6 +3170,11 @@ async fn bg_contract_legacy_short_tail_waits_for_full_archive_or_redelivery() {
                     )),
                     "an ambiguous prefix must not settle coordinator delivery"
                 );
+                // The next compaction archives the remaining live prefix.
+                // Changing the row's storage location cannot promote it.
+                chat.capture_rewind_history(&chat.items().await.unwrap())
+                    .await
+                    .unwrap();
             }
             for ids in [&receipt.task_ids[..1], &receipt.task_ids[..]] {
                 assert_eq!(
@@ -3263,6 +3268,82 @@ async fn bg_contract_legacy_repair_near_meta_cap_preserves_receipts_and_observat
             padding
         );
         assert_eq!(saved.observations.unwrap().submissions.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_repair_rechecks_redundant_members_after_restart() {
+    use crate::usage::{meta_path_for, read_meta, write_meta_atomic};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fits.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    for i in 0..24 {
+        if i == 23 {
+            // Only the live history can reconstruct the final batch.
+            chat.capture_rewind_history(&chat.items().await.unwrap())
+                .await
+                .unwrap();
+        }
+        let mut draft = bg_draft(&format!("d{i}"), &format!("task-{i}"), "done");
+        draft
+            .entries
+            .extend(bg_draft("unused", &format!("second-{i}"), "").entries);
+        chat.append_background_task_notice(draft).await.unwrap();
+    }
+    chat.shutdown_history().await.unwrap();
+    let sidecar = meta_path_for(&path);
+    let mut old = read_meta(&sidecar).unwrap().unwrap();
+    // The backfill fits on the first load, but leaves less room than the
+    // first observation. Keep the original digests for a later comparison.
+    const CAP: usize = 16 * 1024 * 1024;
+    old.cache_lineage.task_prompt_cache_key = Some(String::new());
+    let padding = CAP - 100 - serde_json::to_vec(&old).unwrap().len();
+    old.cache_lineage.task_prompt_cache_key = Some("x".repeat(padding));
+    let receipts = old.notice_receipts.clone();
+    old.background_task_ids.clear();
+    old.notice_receipts
+        .retain(|key, _| !key.starts_with("bg_members\0"));
+    write_meta_atomic(&sidecar, &old).unwrap();
+    drop(old);
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    assert_eq!(
+        std::fs::metadata(&sidecar).unwrap().len(),
+        (CAP - 100) as u64
+    );
+    for _ in 0..2 {
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert!(chat
+            .lookup_background_task_notice("d0", &["task-0".into()])
+            .await
+            .is_err());
+        assert!(chat
+            .record_observation(notice_observation("wrong", &[("d0", 1, "second-1")]))
+            .await
+            .is_err());
+        // Once the last row leaves the live history its list must remain
+        // on disk. The other 23 lists can still be derived from the archive.
+        chat.replace_items(vec![ConversationItem::system("sys")])
+            .await
+            .unwrap();
+        let valid = notice_observation("valid", &[("d0", 1, "second-0")]);
+        assert_eq!(chat.record_observation(valid).await.unwrap().submit_seq, 1);
+        chat.shutdown_history().await.unwrap();
+        let saved = read_meta(&sidecar).unwrap().unwrap();
+        assert_eq!(saved.notice_receipts, receipts);
+        assert_eq!(saved.background_task_ids["d23"], ["task-23", "second-23"]);
+        assert_eq!(saved.observations.unwrap().submissions.len(), 1);
+        assert_eq!(
+            saved.cache_lineage.task_prompt_cache_key.unwrap().len(),
+            padding
+        );
+        assert!(std::fs::metadata(&sidecar).unwrap().len() <= CAP as u64);
     }
 }
 

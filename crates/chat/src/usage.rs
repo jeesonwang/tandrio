@@ -457,8 +457,8 @@ pub struct SessionMeta {
     // Ordered task IDs checked against bg_members before use.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub background_task_ids: BTreeMap<String, Vec<String>>,
-    // Only membership data rebuilt from history during this load is optional
-    // on disk. Never discard a pre-existing digest or a fresh delivery.
+    // Recompute which lists are recoverable on each load. Existing digests
+    // and fresh delivery receipts are never optional.
     #[serde(skip)]
     rebuilt_members: BTreeMap<String, RebuiltMembership>,
     #[serde(flatten)]
@@ -675,33 +675,34 @@ impl NoticeBook {
         live: &[ConversationItem],
     ) -> bool {
         let mut changed = false;
-        for (item, archived) in archive
-            .iter()
-            .map(|item| (item, true))
-            .chain(live.iter().map(|item| (item, false)))
-        {
+        for item in archive.iter().chain(live) {
             let ConversationItem::BackgroundTaskNotice(row) = item else {
                 continue;
             };
             let id = &row.delivery_id;
             if row.notice_seq == 0
+                || row.entries.is_empty()
                 || self.receipts.get(&bg_task_notice_key(id)) != Some(&row.notice_seq)
-                || self.background_task_ids.contains_key(id)
+                || self.rebuilt_members.contains_key(id)
             {
                 continue;
             }
-            let key = bg_members_key(id, row.entries.iter().map(|e| &e.task_id));
+            // A new archive can itself be a copy of a shortened live row.
+            // Without an independent digest a nonzero remainder is ambiguous.
             let new_digest = self.bg_memberships(id).next().is_none();
-            if new_digest {
-                // Compaction increments remaining_pending for every popped
-                // entry. A live prefix alone cannot certify the original batch.
-                if row.entries.is_empty() || (!archived && row.remaining_pending != 0) {
-                    continue;
-                }
-                self.receipts.insert(key, row.notice_seq);
-            } else if self.receipts.get(&key) != Some(&row.notice_seq) {
+            if new_digest && row.remaining_pending != 0 {
                 continue;
             }
+            let key = bg_members_key(id, row.entries.iter().map(|e| &e.task_id));
+            if new_digest {
+                self.receipts.insert(key, row.notice_seq);
+            } else if self.receipts.get(&key) != Some(&row.notice_seq)
+                || self.bg_memberships(id).nth(1).is_some()
+            {
+                continue;
+            }
+            // Even a previously persisted list is redundant if this exact
+            // ordered batch still exists. A prefix cannot replace that list.
             self.rebuilt_members.insert(
                 id.clone(),
                 RebuiltMembership {
@@ -709,13 +710,60 @@ impl NoticeBook {
                     new_digest,
                 },
             );
-            self.background_task_ids.insert(
-                id.clone(),
-                row.entries.iter().map(|e| e.task_id.clone()).collect(),
-            );
-            changed = true;
+            self.background_task_ids
+                .entry(id.clone())
+                .or_insert_with(|| {
+                    changed = true;
+                    row.entries.iter().map(|e| e.task_id.clone()).collect()
+                });
         }
         changed
+    }
+
+    // A rewrite can remove the only complete row after load. Revoke the
+    // space-saving flag before writing metadata if it can no longer be rebuilt.
+    pub(crate) fn retain_recoverable_members(
+        &mut self,
+        archive: &[ConversationItem],
+        live: &[ConversationItem],
+    ) {
+        if self.rebuilt_members.is_empty() {
+            return;
+        }
+        let mut recoverable = std::collections::BTreeSet::new();
+        for item in archive.iter().chain(live) {
+            let ConversationItem::BackgroundTaskNotice(row) = item else {
+                continue;
+            };
+            let id = &row.delivery_id;
+            if self.rebuilt_members.get(id).is_some_and(|source| {
+                source.seq == row.notice_seq && (!source.new_digest || row.remaining_pending == 0)
+            }) && self.background_task_ids.get(id).is_some_and(|ids| {
+                ids.iter()
+                    .eq(row.entries.iter().map(|entry| &entry.task_id))
+            }) {
+                recoverable.insert(id.as_str());
+            }
+        }
+        if let Some(book) = &self.observations {
+            for batch in book.submissions.values() {
+                for ((id, seq), tasks) in notice_groups(batch) {
+                    if self
+                        .rebuilt_members
+                        .get(id)
+                        .is_some_and(|source| !source.new_digest && source.seq == seq)
+                        && self
+                            .background_task_ids
+                            .get(id)
+                            .is_some_and(|ids| ids.iter().eq(tasks))
+                    {
+                        recoverable.insert(id);
+                    }
+                }
+            }
+        }
+        self.rebuilt_members
+            .retain(|id, _| recoverable.contains(id.as_str()));
     }
 
     // Keep the id reserved even after the inherited row leaves the live tail.
@@ -841,7 +889,7 @@ pub(crate) fn reconcile_notice_keys(
         for batch in observations.submissions.values() {
             for ((id, seq), tasks) in notice_groups(batch) {
                 if seq != 0
-                    && !book.background_task_ids.contains_key(id)
+                    && !book.rebuilt_members.contains_key(id)
                     && book.receipts.get(&bg_task_notice_key(id)) == Some(&seq)
                     && book
                         .receipts
@@ -856,7 +904,8 @@ pub(crate) fn reconcile_notice_keys(
                         },
                     );
                     book.background_task_ids
-                        .insert(id.to_owned(), tasks.into_iter().cloned().collect());
+                        .entry(id.to_owned())
+                        .or_insert_with(|| tasks.into_iter().cloned().collect());
                 }
             }
         }
