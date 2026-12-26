@@ -2,6 +2,46 @@
 
 use chat::PreparedContent;
 use protocol::ClientMessageMeta;
+use tokio_util::sync::CancellationToken;
+
+use super::CancelRecordPolicy;
+
+/// A client turn can be cancelled before its submission reaches the actor.
+/// Publish the cause before waking any child token, including waiting answers.
+#[derive(Clone, Default)]
+pub struct ClientTurnCancel {
+    token: CancellationToken,
+    pub(super) policy: CancelRecordPolicy,
+}
+
+impl ClientTurnCancel {
+    /// Pass a clone to preflight and other cancellable operations.
+    pub fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+
+    /// Interrupt a turn at the client's request.
+    pub fn cancel(&self) {
+        self.policy.mark_record_aborted();
+        self.token.cancel();
+    }
+
+    /// Stop work during teardown without adding an interruption to history.
+    pub fn cancel_silent(&self) {
+        self.policy.mark_silent();
+        self.token.cancel();
+    }
+}
+
+impl From<CancellationToken> for ClientTurnCancel {
+    fn from(token: CancellationToken) -> Self {
+        // A bare token is the original client interrupt API. Callers that also
+        // signal teardown use ClientTurnCancel to distinguish the two causes.
+        let policy = CancelRecordPolicy::new();
+        policy.mark_record_aborted();
+        Self { token, policy }
+    }
+}
 
 /// Owns the published sidecar and the identity that will be stored on the user item.
 ///
@@ -10,7 +50,7 @@ use protocol::ClientMessageMeta;
 pub struct ClientSubmission {
     prepared: PreparedContent,
     meta: ClientMessageMeta,
-    turn_cancel: Option<tokio_util::sync::CancellationToken>,
+    turn_cancel: Option<ClientTurnCancel>,
     user_authored_text: Option<String>,
     legacy_file_mentions: bool,
 }
@@ -53,13 +93,17 @@ impl ClientSubmission {
     }
 
     /// Carry the original client turn cancellation through queued actor work.
-    pub fn with_turn_cancel(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
-        self.turn_cancel = Some(cancel);
+    pub fn with_turn_cancel(mut self, cancel: impl Into<ClientTurnCancel>) -> Self {
+        self.turn_cancel = Some(cancel.into());
         self
     }
 
-    pub(crate) fn turn_cancel(&self) -> Option<tokio_util::sync::CancellationToken> {
+    pub(super) fn client_cancel(&self) -> Option<ClientTurnCancel> {
         self.turn_cancel.clone()
+    }
+
+    pub(crate) fn turn_cancel(&self) -> Option<CancellationToken> {
+        self.turn_cancel.as_ref().map(ClientTurnCancel::token)
     }
 
     pub fn with_content_reservation(mut self, reservation: protocol::ContentReservation) -> Self {

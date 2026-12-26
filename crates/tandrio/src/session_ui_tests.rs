@@ -1320,7 +1320,8 @@ fn spawn_idle_handle_with_command_results(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Delete { respond_to } => {
@@ -1450,7 +1451,8 @@ fn spawn_latched_handle_at(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
@@ -3029,7 +3031,8 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                         ]);
                     });
                 }
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::ForkBarrier { .. } => {
@@ -3207,7 +3210,8 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                         }]);
                     });
                 }
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::ForkBarrier { .. } => {
@@ -3376,7 +3380,8 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let n = cancels_for_actor.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
                         saw_for_actor.notify_one();
@@ -3788,7 +3793,7 @@ async fn eof_without_cancel_ack_still_requests_shutdown_and_exits() {
     assert_eq!(code, Some(0));
     assert!(matches!(
         mailbox.try_recv(),
-        Ok(SessionCommand::Cancel { .. })
+        Ok(SessionCommand::CancelForShutdown { .. })
     ));
     assert!(matches!(
         mailbox.try_recv(),
@@ -6040,6 +6045,50 @@ async fn exit_without_user_turn_deletes_session() {
 }
 
 #[tokio::test]
+async fn slash_exit_during_stream_skips_partial_and_cancel_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exit.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let started = Arc::new(Notify::new());
+    let (sampler, _) = scripted_handle(vec![ScriptedResponse::PrefixGated {
+        prefix: vec![SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "partial before exit".into(),
+        }],
+        started: started.clone(),
+        release: Arc::new(Notify::new()),
+        suffix: vec![],
+    }]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().to_owned(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+    );
+    let (ui, input_tx, ..) = spawn_recording_ui(
+        handle,
+        hanging_factory(Arc::new(AtomicUsize::new(0))),
+        Some("keep this".into()),
+    )
+    .await;
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), ui).await.unwrap().unwrap(),
+        0
+    );
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(log.contains("keep this"));
+    assert!(!log.contains("turn_aborted"));
+    assert!(!log.contains("partial before exit"));
+}
+
+#[tokio::test]
 async fn exit_after_user_turn_keeps_session() {
     let dir = tempfile::tempdir().unwrap();
     let (_, path) = chat::create_session_file(dir.path()).unwrap();
@@ -6103,6 +6152,13 @@ fn spawn_latched_compact_handle(
         let mut gate = Some(cancel_open);
         let mut compact_respond = None;
         while let Some(cmd) = cmd_rx.recv().await {
+            let drop_queue = !matches!(
+                cmd,
+                SessionCommand::Cancel {
+                    drop_queue: false,
+                    ..
+                }
+            );
             match cmd {
                 SessionCommand::Compact {
                     focus: _,
@@ -6117,11 +6173,8 @@ fn spawn_latched_compact_handle(
                         "compact is already running. Wait for it to finish and try again.",
                     ));
                 }
-                SessionCommand::Cancel {
-                    drop_queue,
-                    respond_to,
-                    ..
-                } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     *last_drop_queue.lock().unwrap() = Some(drop_queue);
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     if let Some(rx) = gate.take() {
@@ -6505,7 +6558,8 @@ fn spawn_latched_rewind_handle_at(
                     }
                     let _ = respond_to.send(report.clone());
                 }
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(Vec::new());
                 }
@@ -7024,6 +7078,21 @@ async fn failed_delete_exits_tui_without_unexpected_actor_exit() {
 }
 
 #[tokio::test]
+async fn busy_delete_requests_silent_cancellation() {
+    let (mut rt, mut mailbox) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("busy".into());
+    rt.pending_delete = true;
+    let mut view = RecordingView::new();
+    rt.dispatch_input(InputEvent::DeleteConfirm, &mut view)
+        .await;
+    assert!(matches!(
+        mailbox.try_recv(),
+        Ok(SessionCommand::CancelForShutdown { .. })
+    ));
+    assert!(matches!(rt.after_cancel, AfterCancel::Delete));
+}
+
+#[tokio::test]
 async fn busy_delete_then_exit_still_deletes() {
     let (open_tx, open_rx) = oneshot::channel::<()>();
     let delete_count = Arc::new(AtomicUsize::new(0));
@@ -7431,7 +7500,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Compact {
@@ -7551,7 +7621,8 @@ fn spawn_latched_counted_handle(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
@@ -7730,7 +7801,8 @@ fn spawn_gated_delete_handle(
         let mut gate = Some(open);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::ForkBarrier { .. } => {
@@ -7953,7 +8025,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Prompt { respond_to, .. }
@@ -8124,7 +8197,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     shutdown.fetch_add(1, Ordering::SeqCst);
                     break;
                 }
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Prompt { respond_to, .. }
@@ -8613,7 +8687,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Compact {
@@ -8877,7 +8952,8 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(Vec::new());
                 }
@@ -9350,7 +9426,8 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                 }
                 SessionCommand::Compact { respond_to, .. } => {
@@ -17012,7 +17089,8 @@ async fn prompt_queue_state_idle_clears_cancelling_when_cancel_wait_already_sett
         });
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Cancel { respond_to, .. } => {
+                SessionCommand::Cancel { respond_to, .. }
+                | SessionCommand::CancelForShutdown { respond_to } => {
                     let _ = respond_to.send(Vec::new());
                     // Deliberately emit idle PromptQueueState after Cancel ack resolves.
                     let _ = event_tx.send(SessionEvent::PromptQueueState {

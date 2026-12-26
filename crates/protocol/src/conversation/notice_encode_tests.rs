@@ -1068,3 +1068,114 @@ fn bg_contract_report_wire_empty_and_reasons() {
         );
     }
 }
+
+#[test]
+fn turn_aborted_cancelled_renders_guidance_and_keeps_fork_boundary_self_closing() {
+    let fork = super::notice::turn_aborted_fragment(&TurnAbortedItem {
+        reason: "fork_boundary".into(),
+    });
+    assert_eq!(fork, "<turn_aborted reason=\"fork_boundary\" />");
+
+    let cancelled = TurnAbortedItem {
+        reason: "cancelled".into(),
+    };
+    let frag = super::notice::turn_aborted_fragment(&cancelled);
+    assert!(frag.starts_with("<turn_aborted reason=\"cancelled\">\n"));
+    assert!(frag.ends_with("\n</turn_aborted>"));
+    assert!(!frag.contains("The user interrupted"));
+    assert!(frag.contains("previous turn was interrupted"));
+    assert!(frag.contains("cut off mid-stream"));
+
+    let items = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("write a long plan"),
+        ConversationItem::Assistant(super::AssistantItem {
+            content: "Step 1: half-written".into(),
+            tool_calls: vec![],
+            created_at: None,
+            display: None,
+            phase: Some(super::AssistantPhase::PartialAnswer),
+            responses_tool_ids_paired: None,
+        }),
+        ConversationItem::TurnAborted(cancelled),
+        ConversationItem::user("switch approach"),
+    ];
+
+    let cc = encode_chat_completions(&ConversationRequest::new(
+        ProviderScope::new(ApiBackend::ChatCompletions, "p", "m"),
+        items.clone(),
+        vec![],
+    ))
+    .unwrap();
+    let cc_msgs = cc["messages"].as_array().unwrap();
+    let partial_pos = cc_msgs
+        .iter()
+        .position(|m| m["role"] == "assistant" && m["content"] == "Step 1: half-written")
+        .unwrap();
+    let aborted_pos = cc_msgs
+        .iter()
+        .position(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("<turn_aborted reason=\"cancelled\">"))
+        })
+        .unwrap();
+    let next_pos = cc_msgs
+        .iter()
+        .position(|m| m["role"] == "user" && m["content"] == "switch approach")
+        .unwrap();
+    assert!(partial_pos < aborted_pos && aborted_pos < next_pos);
+
+    let anth = messages::encode_messages(&ConversationRequest::new(
+        ProviderScope::new(ApiBackend::Messages, "p", "m"),
+        items.clone(),
+        vec![],
+    ))
+    .unwrap();
+    let anth_msgs = anth["messages"].as_array().unwrap();
+    let anth_partial = anth_msgs
+        .iter()
+        .position(|m| m["role"] == "assistant" && m.to_string().contains("Step 1: half-written"))
+        .unwrap();
+    let anth_aborted = anth_msgs
+        .iter()
+        .position(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .to_string()
+                    .contains("<turn_aborted reason=\\\"cancelled\\\">")
+        })
+        .unwrap();
+    let anth_next = anth_msgs
+        .iter()
+        .position(|m| m["role"] == "user" && m["content"].to_string().contains("switch approach"))
+        .unwrap();
+    assert!(anth_partial < anth_aborted && anth_aborted < anth_next);
+
+    let resp = responses::encode_responses(&ConversationRequest::new(
+        ProviderScope::new(ApiBackend::Responses, "p", "m"),
+        items,
+        vec![],
+    ))
+    .unwrap();
+    let resp_in = resp["input"].as_array().unwrap();
+    let resp_partial = resp_in
+        .iter()
+        .position(|m| m["role"] == "assistant" && m.to_string().contains("Step 1: half-written"))
+        .unwrap();
+    let resp_aborted = resp_in
+        .iter()
+        .position(|m| {
+            m["role"] == "user"
+                && m.to_string()
+                    .contains("<turn_aborted reason=\\\"cancelled\\\">")
+        })
+        .unwrap();
+    let resp_next = resp_in
+        .iter()
+        .position(|m| m["role"] == "user" && m.to_string().contains("switch approach"))
+        .unwrap();
+    assert!(resp_partial < resp_aborted && resp_aborted < resp_next);
+    assert!(resp_in[resp_partial].get("phase").is_none());
+}

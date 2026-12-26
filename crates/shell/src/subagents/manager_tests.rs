@@ -6652,6 +6652,16 @@ async fn reboot_redelivers_unsaved_result_and_deduplicates_committed_history() {
 
 #[tokio::test]
 async fn root_list_agents_cancelled_sample_replaces_earlier_commit() {
+    check_cancelled_root_sample("partial ".into(), "answer").await;
+}
+
+#[tokio::test]
+async fn root_list_agents_cancelled_sample_keeps_tail_beyond_history_cap() {
+    check_cancelled_root_sample("界".repeat(100_000), "REAL_END").await;
+}
+
+async fn check_cancelled_root_sample(first_chunk: String, last_chunk: &str) {
+    let expected = tools::cap_list_agent_message_tail(&format!("{first_chunk}{last_chunk}"));
     let first = ConversationResponse {
         stop_reason: Some(protocol::StopReason::PauseTurn),
         ..ConversationResponse::assistant("previous sample", vec![])
@@ -6666,8 +6676,8 @@ async fn root_list_agents_cancelled_sample_replaces_earlier_commit() {
             }]),
             ScriptedResponse::PrefixGated {
                 prefix: vec![
-                    root_text_delta("partial "),
-                    root_text_delta("answer"),
+                    root_text_delta(first_chunk),
+                    root_text_delta(last_chunk),
                     SamplingEvent::ReasoningDelta {
                         request_id: String::new(),
                         text: "after text".into(),
@@ -6709,8 +6719,8 @@ async fn root_list_agents_cancelled_sample_replaces_earlier_commit() {
     let row = root_list_row(&h).await;
     assert_eq!(row.agent_status, AgentStatus::Interrupted);
     assert_eq!(row.last_turn_id.as_deref(), Some("cancel"));
-    assert_eq!(row.last_message.as_deref(), Some("partial answer"));
-    assert_eq!(row.truncated, Some(false));
+    assert_eq!(row.truncated, Some(expected.1));
+    assert!(row.last_message.as_deref() == Some(expected.0.as_str()));
     h.root_handle.shutdown().await.unwrap();
 }
 

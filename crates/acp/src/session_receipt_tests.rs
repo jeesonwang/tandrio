@@ -7888,6 +7888,9 @@ async fn local_finish_cancel_observation(version: u64, in_reload: bool) {
     let mut cleanup = AbortTaskOnDrop(Some(driver.abort_handle()));
     let extensions = cell.handle().extensions();
     let (command, reload_baseline) = if in_reload {
+        // The gateway installs a discovery backend. This fixture gates the
+        // native blocking reload worker so cancellation races its publication.
+        extensions.set_discovery_source(None);
         assert!(
             extensions.discovery_source().is_none(),
             "local skills reload fixture requires native discovery"
@@ -7946,7 +7949,7 @@ async fn local_finish_cancel_observation(version: u64, in_reload: bool) {
         client.get_mut().write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while gateway.cancel_count() == prior_cancels
-                || !cell.inner.turn_cancel.lock().unwrap().is_cancelled()
+                || !cell.inner.turn_cancel.lock().unwrap().token().is_cancelled()
             {
                 tokio::task::yield_now().await;
             }

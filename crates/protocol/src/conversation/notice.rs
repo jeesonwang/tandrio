@@ -70,10 +70,19 @@ pub fn agent_message_fragment(msg: &AgentMessageItem) -> String {
 }
 
 pub fn turn_aborted_fragment(aborted: &TurnAbortedItem) -> String {
-    format!(
-        "<turn_aborted reason=\"{}\" />",
-        escape_xml_attr(&aborted.reason)
-    )
+    let escaped_reason = escape_xml_attr(&aborted.reason);
+    if aborted.reason == "cancelled" {
+        format!(
+            "<turn_aborted reason=\"{escaped_reason}\">\n\
+             The previous turn was interrupted before completion. \
+             Any partial assistant output above was cut off mid-stream. \
+             Follow the next instruction and do not continue the aborted approach unless asked. \
+             If any tools or commands were aborted, verify current state before retrying.\n\
+             </turn_aborted>"
+        )
+    } else {
+        format!("<turn_aborted reason=\"{escaped_reason}\" />")
+    }
 }
 
 pub fn escape_xml_attr(value: &str) -> String {

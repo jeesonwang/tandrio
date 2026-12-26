@@ -2340,14 +2340,15 @@ impl SessionHandle {
     }
 
     pub fn send(&self, cmd: SessionCommand) {
-        if matches!(
-            &cmd,
-            SessionCommand::Cancel { .. }
-                | SessionCommand::Shutdown
-                | SessionCommand::ConfirmShutdown { .. }
-                | SessionCommand::ConfirmShutdownWithReport { .. }
-        ) {
-            self.hub.cancel_immediate_turn();
+        match &cmd {
+            SessionCommand::Cancel { .. } => self.hub.cancel_immediate_turn_for_user_cancel(),
+            SessionCommand::CancelForShutdown { .. }
+            | SessionCommand::Shutdown
+            | SessionCommand::ConfirmShutdown { .. }
+            | SessionCommand::ConfirmShutdownWithReport { .. } => {
+                self.hub.cancel_immediate_turn();
+            }
+            _ => {}
         }
         let _ = self.cmd_tx.send(cmd);
     }

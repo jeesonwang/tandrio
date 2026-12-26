@@ -11,8 +11,8 @@ use agent_client_protocol::RequestCancellation;
 use async_trait::async_trait;
 use chat::{ClientContentStore, PromptInsertError};
 use shell::{
-    EventWriteToken, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, StopCause,
-    TurnOutcome,
+    ClientTurnCancel, EventWriteToken, SessionCommand, SessionEvent, SessionEventReceiver,
+    SessionHandle, StopCause, TurnOutcome,
 };
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
@@ -358,7 +358,7 @@ struct SessionInner {
     events: Mutex<Option<SessionEventReceiver>>,
     busy: AtomicBool,
     prompt_lock: tokio::sync::Mutex<()>,
-    turn_cancel: Mutex<CancellationToken>,
+    turn_cancel: Mutex<ClientTurnCancel>,
     generation: AtomicU64,
     active_generation: AtomicU64,
     links: SessionLinks,
@@ -844,7 +844,11 @@ impl SessionCell {
         close_interaction_permit(&self.inner);
         self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.cancel.cancel();
-        self.inner.turn_cancel.lock().expect("turn cancel").cancel();
+        self.inner
+            .turn_cancel
+            .lock()
+            .expect("turn cancel")
+            .cancel_silent();
         self.inner
             .handle
             .shutdown_subagents()
@@ -919,7 +923,11 @@ impl SessionCell {
         close_interaction_permit(&self.inner);
         self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.cancel.cancel();
-        self.inner.turn_cancel.lock().expect("turn cancel").cancel();
+        self.inner
+            .turn_cancel
+            .lock()
+            .expect("turn cancel")
+            .cancel_silent();
         let (generation, start) = {
             let mut state = self.inner.close_state.lock().expect("close state");
             if let Some((_, Ok(report))) = &state.result {
@@ -1385,7 +1393,7 @@ impl SessionCell {
                 events: Mutex::new(None),
                 busy: AtomicBool::new(false),
                 prompt_lock: tokio::sync::Mutex::new(()),
-                turn_cancel: Mutex::new(CancellationToken::new()),
+                turn_cancel: Mutex::new(ClientTurnCancel::default()),
                 generation: AtomicU64::new(0),
                 active_generation: AtomicU64::new(0),
                 links,
@@ -1434,7 +1442,7 @@ impl SessionCell {
             self.inner.busy.store(false, Ordering::SeqCst);
             return Err(ProtocolError::invalid_request("foreground turn limit"));
         }
-        *self.inner.turn_cancel.lock().expect("turn cancel") = CancellationToken::new();
+        *self.inner.turn_cancel.lock().expect("turn cancel") = ClientTurnCancel::default();
         let generation = self.inner.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.inner
             .active_generation
@@ -1532,7 +1540,8 @@ impl SessionCell {
         let _prompt = self.inner.prompt_lock.lock().await;
         let generation = self.inner.active_generation.load(Ordering::SeqCst);
         let prompt_id = format!("p-{generation}");
-        let turn_cancel = self.inner.turn_cancel.lock().expect("turn cancel").clone();
+        let client_cancel = self.inner.turn_cancel.lock().expect("turn cancel").clone();
+        let turn_cancel = client_cancel.token();
         let intake = if self.inner.handle.skills_dirty()
             && Self::matches_unknown_skill_slash(&request.prompt)
         {
@@ -1621,9 +1630,7 @@ impl SessionCell {
                 .await;
         }
         let mut events = EventHold::take(&self.inner)?;
-        let client_submission = prepared
-            .client_submission
-            .with_turn_cancel(turn_cancel.clone());
+        let client_submission = prepared.client_submission.with_turn_cancel(client_cancel);
         let (accepted_rx, outcome_rx) = if let Intake::Skill { name, args } = intake {
             self.inner
                 .handle
@@ -1685,7 +1692,8 @@ impl SessionCell {
         // Queued prompts share the session's one slot. A new slot is taken only
         // when this prompt is the one that will run.
         let share = self.share_foreground_for_response(rpc)?;
-        let turn_cancel = self.inner.turn_cancel.lock().expect("turn cancel").clone();
+        let client_cancel = self.inner.turn_cancel.lock().expect("turn cancel").clone();
+        let turn_cancel = client_cancel.token();
         self.receipt_service()?.bind_receipt_batch(share.rpc, batch);
         if self.v2_cancelled(rpc) {
             self.reply_v2(rpc, Err(cancelled_error()))?;
@@ -1806,7 +1814,7 @@ impl SessionCell {
             .lock()
             .expect("pump waiters")
             .insert(message_id.clone(), TurnWaiter::Standard(done_tx));
-        let client_submission = prepared.client_submission.with_turn_cancel(turn_cancel);
+        let client_submission = prepared.client_submission.with_turn_cancel(client_cancel);
         let (accepted_rx, _outcome_rx) = if let Intake::Skill { name, args } = intake {
             self.inner
                 .handle
@@ -1947,7 +1955,7 @@ impl SessionCell {
         }
         gate.inflight = 1;
         self.inner.busy.store(true, Ordering::SeqCst);
-        *self.inner.turn_cancel.lock().expect("turn cancel") = CancellationToken::new();
+        *self.inner.turn_cancel.lock().expect("turn cancel") = ClientTurnCancel::default();
         drop(gate);
         service.retain_receipt(
             rpc,
@@ -6217,7 +6225,11 @@ fn consumer_fault_inner(inner: &SessionInner, error: ProtocolError, event: Optio
     close_interaction_permit(inner);
     inner.closed.store(true, Ordering::SeqCst);
     inner.cancel.cancel();
-    inner.turn_cancel.lock().expect("turn cancel").cancel();
+    inner
+        .turn_cancel
+        .lock()
+        .expect("turn cancel")
+        .cancel_silent();
     inner.handle.send(SessionCommand::Shutdown);
 }
 

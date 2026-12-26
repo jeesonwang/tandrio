@@ -1441,7 +1441,11 @@ impl SessionRuntime {
                 if self.rewind_rx.is_some() {
                     remember_exit_after_cancel(&mut self.after_cancel, 0);
                 } else if cancellable_busy(&self.queue, &self.compact_rx, &self.route_receipt) {
-                    request_cancel(&self.handle, &mut self.cancel_wait);
+                    request_cancel(
+                        &self.handle,
+                        &mut self.cancel_wait,
+                        super::session_ops::CancelPurpose::Shutdown,
+                    );
                     if self.queue.busy() || self.route_receipt.is_some() {
                         view.set_cancelling();
                     }

@@ -2708,7 +2708,7 @@ fn agent_turn_status_to_agent_status(status: Option<AgentTurnStatus>) -> tools::
 
 fn format_turn_aborted(reason: &str) -> String {
     let clean = sanitize_user_visible(reason.trim());
-    if clean.is_empty() || clean == "interrupted" {
+    if clean.is_empty() || clean == "interrupted" || clean == "cancelled" {
         "Turn interrupted".to_string()
     } else {
         format!("Turn interrupted ({clean})")
@@ -9366,5 +9366,53 @@ mod tests {
             TranscriptEntry::Tool { summary, status: ToolStatus::Failed, .. }
                 if summary == "src/dir (tool 'list_dir' is currently unavailable in this session)"
         ));
+    }
+
+    #[test]
+    fn format_turn_aborted_unifies_cancelled_and_reload_renders_partial_once() {
+        assert_eq!(format_turn_aborted("cancelled"), "Turn interrupted");
+        assert_eq!(format_turn_aborted("interrupted"), "Turn interrupted");
+        assert_eq!(format_turn_aborted(""), "Turn interrupted");
+        assert_eq!(
+            format_turn_aborted("fork_boundary"),
+            "Turn interrupted (fork_boundary)"
+        );
+
+        let mut model = TranscriptModel::default();
+        let items = vec![
+            ConversationItem::user("write a plan"),
+            ConversationItem::Assistant(protocol::AssistantItem {
+                content: "Step 1: partial".into(),
+                tool_calls: vec![],
+                created_at: None,
+                display: None,
+                phase: Some(protocol::AssistantPhase::PartialAnswer),
+                responses_tool_ids_paired: None,
+            }),
+            ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+                reason: "cancelled".into(),
+            }),
+        ];
+        model.replace_items(&items);
+        let assistants: Vec<&str> = model
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants, vec!["Step 1: partial"]);
+        let aborted: Vec<&str> = model
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::System { text, .. } if text.contains("Turn interrupted") => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(aborted, vec!["Turn interrupted"]);
     }
 }

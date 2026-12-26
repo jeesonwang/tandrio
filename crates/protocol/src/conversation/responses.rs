@@ -145,7 +145,12 @@ pub fn encode_responses_with_options(
                         "content": [{ "type": "output_text", "text": a.content }],
                     });
                     if can_replay_phase {
-                        if let Some(phase) = a.phase.as_ref().filter(|phase| phase.is_known()) {
+                        // PartialAnswer is a local transcript state, not a Responses wire phase.
+                        if let Some(
+                            phase @ (super::AssistantPhase::Commentary
+                            | super::AssistantPhase::FinalAnswer),
+                        ) = &a.phase
+                        {
                             msg["phase"] = json!(phase);
                         }
                     }

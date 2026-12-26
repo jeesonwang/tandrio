@@ -444,7 +444,7 @@ pub(crate) fn request_session_replace(
     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
     let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx, route_receipt);
     if (busy.queue || busy.compact || busy.model_switch) && !busy.rewind {
-        request_cancel(handle, cancel_wait);
+        request_cancel(handle, cancel_wait, CancelPurpose::Replace);
     }
     let phase = start_session_replace(request, busy, factory);
     apply_replace_phase_to_view(&phase, view);
@@ -1136,7 +1136,7 @@ async fn bounded_exit(
 ) -> Vec<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let shutdown = async {
-        let acknowledged = !turn_running || wait_cancel_ack(handle).await;
+        let acknowledged = !turn_running || CancelPurpose::Shutdown.wait_for_ack(handle).await;
         if delete_empty && acknowledged {
             // Give a timed-out Git process time to be reaped before runtime shutdown.
             return retire_or_delete_empty(handle, deadline - Duration::from_millis(150)).await;
@@ -1275,18 +1275,42 @@ pub(crate) async fn session_is_empty(handle: &SessionHandle) -> bool {
         .is_some_and(|items| chat::conversation_is_unused(&items))
 }
 
-pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) -> bool {
-    const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(1);
-    let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Cancel {
-        drop_queue: true,
-        quiet_drop: false,
-        respond_to: tx,
-    });
-    matches!(timeout(CANCEL_ACK_TIMEOUT, rx).await, Ok(Ok(_)))
+pub(crate) enum CancelPurpose {
+    Replace,
+    Shutdown,
 }
 
-pub(crate) fn request_cancel(handle: &SessionHandle, cancel_wait: &mut Option<CancelWait>) {
+impl CancelPurpose {
+    fn send(self, handle: &SessionHandle) -> oneshot::Receiver<Vec<RestoredQueueItem>> {
+        let (respond_to, rx) = oneshot::channel();
+        handle.send(match self {
+            Self::Shutdown => SessionCommand::CancelForShutdown { respond_to },
+            Self::Replace => SessionCommand::Cancel {
+                drop_queue: true,
+                quiet_drop: false,
+                respond_to,
+            },
+        });
+        rx
+    }
+
+    async fn wait_for_ack(self, handle: &SessionHandle) -> bool {
+        matches!(
+            timeout(Duration::from_secs(1), self.send(handle)).await,
+            Ok(Ok(_))
+        )
+    }
+}
+
+pub(crate) async fn wait_cancel_ack(handle: &SessionHandle) -> bool {
+    CancelPurpose::Replace.wait_for_ack(handle).await
+}
+
+pub(crate) fn request_cancel(
+    handle: &SessionHandle,
+    cancel_wait: &mut Option<CancelWait>,
+    purpose: CancelPurpose,
+) {
     if let Some(wait) = cancel_wait.as_mut() {
         // /clear and /new must finish the in-flight quiet wait without splicing.
         // ack_clears_unconfirmed stays as the original wait set it.
@@ -1294,14 +1318,8 @@ pub(crate) fn request_cancel(handle: &SessionHandle, cancel_wait: &mut Option<Ca
         wait.exit_ack = true;
         return;
     }
-    let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Cancel {
-        drop_queue: true,
-        quiet_drop: false,
-        respond_to: tx,
-    });
     *cancel_wait = Some(CancelWait {
-        rx,
+        rx: purpose.send(handle),
         restore: None,
         exit_ack: true,
         ack_clears_unconfirmed: false,

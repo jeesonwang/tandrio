@@ -1042,6 +1042,7 @@ impl SessionActor {
 
     fn signal_cancel_worker(&mut self) {
         if let Some(run) = self.running.as_mut() {
+            run.cancel_policy.mark_silent();
             run.cancel.cancel();
             self.turn_ctx.cancel_active_requests(true);
             self.turn_ctx.bridge.kill_foreground_bash();
@@ -1304,7 +1305,7 @@ impl SessionActor {
         }
         let immediate = self.waiting_user.then(|| {
             self.hub
-                .register_immediate_turn_cancel(client_submission.turn_cancel())
+                .register_immediate_turn_cancel(client_submission.client_cancel())
         });
         let cancel = immediate
             .as_ref()
@@ -1715,7 +1716,7 @@ impl SessionActor {
         };
         let immediate = (self.waiting_user && !queued.local_only).then(|| {
             self.hub
-                .register_immediate_turn_cancel(submission.turn_cancel())
+                .register_immediate_turn_cancel(submission.client_cancel())
         });
         if self.turn_ctx.sampling_blocked && self.running.is_none() {
             if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
@@ -3105,8 +3106,14 @@ impl SessionActor {
     ) -> bool {
         let has_host_permit = opts.execution_permit.is_some();
         let immediate = immediate.unwrap_or_else(|| self.hub.register_immediate_turn_cancel(None));
+        self.turn_ctx.events.clear_budget_failure();
         if immediate.token.is_cancelled() {
-            let outcome = TurnOutcome::Cancelled;
+            let outcome = super::turn::finish_cancelled_turn(
+                &self.turn_ctx,
+                &immediate.record_policy,
+                start_input.persisted_prompt_index.is_some(),
+            )
+            .await;
             drop(opts.execution_permit.take());
             self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
             self.notify_unspawned_admitted_turn_end(
@@ -3119,7 +3126,6 @@ impl SessionActor {
             return false;
         }
         let request = &start_input.request;
-        self.turn_ctx.events.clear_budget_failure();
         let error = if self
             .unavailable_providers()
             .contains(&self.turn_ctx.route_name)
@@ -3265,7 +3271,12 @@ impl SessionActor {
             Ok(sampling) => sampling,
             Err(error) => {
                 let outcome = if immediate.token.is_cancelled() {
-                    TurnOutcome::Cancelled
+                    super::turn::finish_cancelled_turn(
+                        &self.turn_ctx,
+                        &immediate.record_policy,
+                        start_input.persisted_prompt_index.is_some(),
+                    )
+                    .await
                 } else {
                     TurnOutcome::Error {
                         message: waiting_question_error(&error).into(),
@@ -3691,6 +3702,10 @@ impl SessionActor {
             .as_ref()
             .map(|owner| owner.token.clone())
             .unwrap_or_default();
+        let cancel_policy = immediate
+            .as_ref()
+            .map(|owner| owner.record_policy.clone())
+            .unwrap_or_default();
         let turn_cancel = cancel.child_token();
         let (start_tx, start_rx) = oneshot::channel();
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
@@ -3699,6 +3714,7 @@ impl SessionActor {
             TurnCancel {
                 turn: turn_cancel.clone(),
                 compact: cancel.clone(),
+                record_policy: cancel_policy.clone(),
             },
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
@@ -3711,6 +3727,7 @@ impl SessionActor {
             prompt_reply: Some(respond_to),
             cancel,
             turn_cancel,
+            cancel_policy,
             _immediate_cancel: immediate,
             supervisor_join,
             worker_abort,
@@ -4734,6 +4751,13 @@ impl SessionActor {
         let _ = respond_to.send(Vec::new());
     }
 
+    fn handle_shutdown_cancel(&mut self, respond_to: oneshot::Sender<Vec<RestoredQueueItem>>) {
+        if let Some(run) = &self.running {
+            run.cancel_policy.mark_silent();
+        }
+        self.handle_cancel(true, false, respond_to);
+    }
+
     fn handle_cancel(
         &mut self,
         drop_queue: bool,
@@ -4925,6 +4949,7 @@ impl SessionActor {
             }
         }
         if let Some(run) = self.running.as_mut() {
+            run.cancel_policy.mark_record_aborted();
             run.cancel.cancel();
             self.turn_ctx.cancel_active_requests(true);
             self.turn_ctx.bridge.kill_foreground_bash();
@@ -4939,6 +4964,7 @@ impl SessionActor {
 
     fn cancel_running(&mut self, respond_to: oneshot::Sender<Vec<RestoredQueueItem>>) {
         if let Some(run) = self.running.as_mut() {
+            run.cancel_policy.mark_record_aborted();
             run.cancel.cancel();
             self.turn_ctx.cancel_active_requests(true);
             self.turn_ctx.bridge.kill_foreground_bash();
@@ -4956,6 +4982,7 @@ impl SessionActor {
 
     fn cancel_running_preserve_compact(&mut self) {
         if let Some(run) = self.running.as_mut() {
+            run.cancel_policy.mark_record_aborted();
             run.turn_cancel.cancel();
             self.turn_ctx.cancel_active_requests(false);
             self.turn_ctx.bridge.kill_foreground_bash();
@@ -5196,6 +5223,12 @@ impl SessionActor {
         let mut controls = Vec::new();
         for command in boundary {
             match command {
+                SessionCommand::CancelForShutdown { .. } => {
+                    block_guidance = true;
+                    cancel_seen_at_settlement = true;
+                    drop_queue_from_cancel = true;
+                    controls.push(command);
+                }
                 SessionCommand::Cancel { drop_queue, .. } => {
                     block_guidance = true;
                     cancel_seen_at_settlement = true;
@@ -5278,6 +5311,9 @@ impl SessionActor {
     async fn apply_boundary_controls(&mut self, controls: Vec<SessionCommand>) {
         for command in controls {
             match command {
+                SessionCommand::CancelForShutdown { respond_to } => {
+                    self.handle_shutdown_cancel(respond_to);
+                }
                 SessionCommand::Cancel {
                     drop_queue,
                     quiet_drop,
@@ -5870,6 +5906,7 @@ impl SessionActor {
         if let Some(taint) = &self.turn_ctx.caller_taint {
             taint.note_turn_finished(&run.prompt_id);
         }
+        run.cancel_policy.mark_silent();
         run.cancel.cancel();
         self.turn_ctx.cancel_active_requests(true);
         self.turn_ctx.bridge.kill_foreground_bash();
@@ -7009,6 +7046,7 @@ impl SessionActor {
                 let _ = respond_to.send(None);
             }
             SessionCommand::Cancel { respond_to, .. }
+            | SessionCommand::CancelForShutdown { respond_to }
             | SessionCommand::InterruptAgent { respond_to, .. } => {
                 let _ = respond_to.send(Vec::new());
             }
@@ -7880,6 +7918,12 @@ impl SessionActor {
                     cancel,
                     reply: respond_to,
                 }),
+            SessionCommand::CancelForShutdown { respond_to } => {
+                if self.committing_prompt.is_some() {
+                    self.settlement_cancel = Some(true);
+                }
+                self.handle_shutdown_cancel(respond_to);
+            }
             SessionCommand::Cancel {
                 drop_queue,
                 quiet_drop,
@@ -9607,6 +9651,10 @@ impl SessionActor {
                 .await;
                 None
             }
+            Some(SessionCommand::CancelForShutdown { respond_to }) => {
+                self.handle_nested_cancel_with_mode(nested, true, false, respond_to, allow_cancel);
+                None
+            }
             Some(SessionCommand::Cancel {
                 drop_queue,
                 quiet_drop,
@@ -10171,6 +10219,9 @@ impl SessionActor {
                             false,
                         )
                         .await;
+                    }
+                    Some(SessionCommand::CancelForShutdown { respond_to }) => {
+                        self.handle_nested_cancel(&mut nested, true, false, respond_to);
                     }
                     Some(SessionCommand::Cancel {
                         drop_queue,
@@ -11018,6 +11069,9 @@ impl SessionActor {
                     if self.begin_shutdown_or_delete(Some(respond_to)).await {
                         stop = true;
                     }
+                }
+                Some(SessionCommand::CancelForShutdown { respond_to }) => {
+                    self.handle_shutdown_cancel(respond_to);
                 }
                 Some(SessionCommand::Cancel {
                     drop_queue,
@@ -14000,6 +14054,29 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn waiting_client_cancelled_before_actor_admission_keeps_question() {
+        check_waiting_client_cancel(WaitCancel::BeforeAdmission).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_client_cancel_after_accept_records_interruption_before_worker_start() {
+        check_waiting_client_cancel(WaitCancel::AfterReceipt).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_client_cancel_before_mailbox_preserves_text_and_shutdown_is_silent() {
+        check_waiting_client_cancel(WaitCancel::Streaming).await;
+        check_waiting_client_cancel(WaitCancel::Shutdown).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WaitCancel {
+        BeforeAdmission,
+        AfterReceipt,
+        Streaming,
+        Shutdown,
+    }
+
+    async fn check_waiting_client_cancel(when: WaitCancel) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
@@ -14024,13 +14101,23 @@ mod tests {
             });
         }
         chat.push_item(question).await.unwrap();
+        let streaming = matches!(when, WaitCancel::Streaming | WaitCancel::Shutdown);
         let (sampler, probe) =
-            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
-                sampler::SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: protocol::ConversationResponse::assistant("unexpected", vec![]),
-                },
-            ])]);
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::PrefixGated {
+                prefix: vec![
+                    sampler::SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "visible".into(),
+                    },
+                    sampler::SamplingEvent::ReasoningFinished {
+                        request_id: String::new(),
+                        duration_ms: Some(1),
+                    },
+                ],
+                started: Default::default(),
+                release: Default::default(),
+                suffix: vec![],
+            }]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
             sampler,
@@ -14046,10 +14133,15 @@ mod tests {
         let mut events = handle.subscribe().unwrap();
         let started = Arc::new(AtomicBool::new(false));
         let observed = started.clone();
+        let visible = Arc::new(tokio::sync::Notify::new());
+        let signal = visible.clone();
         let drain = tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 if matches!(event, SessionEvent::PromptStarted { .. }) {
                     observed.store(true, Ordering::SeqCst);
+                }
+                if matches!(event, SessionEvent::TextDelta { .. }) {
+                    signal.notify_one();
                 }
                 events.finish_write();
             }
@@ -14065,10 +14157,15 @@ mod tests {
             content_ref: prepared.content_ref().clone(),
             history_epoch: 0,
         };
-        let original_cancel = CancellationToken::new();
-        original_cancel.cancel();
+        let original_cancel = crate::ClientTurnCancel::default();
+        let gate = (when == WaitCancel::AfterReceipt).then(|| {
+            chat::arm_writer_pause_for_test(&path, chat::WriterPause::RewriteAfterAdmission)
+        });
+        if when == WaitCancel::BeforeAdmission {
+            original_cancel.cancel();
+        }
         let submission =
-            crate::ClientSubmission::new(prepared, meta).with_turn_cancel(original_cancel);
+            crate::ClientSubmission::new(prepared, meta).with_turn_cancel(original_cancel.clone());
         let (accepted, outcome) = handle
             .prompt_client("answer".into(), "answer".into(), submission)
             .unwrap();
@@ -14077,6 +14174,33 @@ mod tests {
             .unwrap()
             .unwrap()
             .is_ok());
+        if streaming {
+            tokio::time::timeout(Duration::from_secs(5), visible.notified())
+                .await
+                .unwrap();
+            // Wake the worker without any actor Cancel command. This is the
+            // ordering that can occur before ACP gets to its mailbox send.
+            if when == WaitCancel::Shutdown {
+                original_cancel.cancel_silent();
+            } else {
+                original_cancel.cancel();
+            }
+        }
+        if let Some(gate) = gate {
+            let paused = tokio::time::timeout(Duration::from_secs(5), gate.wait_entered()).await;
+            let (respond_to, ack) = oneshot::channel();
+            handle.send(SessionCommand::Cancel {
+                drop_queue: false,
+                quiet_drop: false,
+                respond_to,
+            });
+            gate.release();
+            paused.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), ack)
+                .await
+                .unwrap()
+                .unwrap();
+        }
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), outcome)
                 .await
@@ -14087,7 +14211,7 @@ mod tests {
         let items = chat.items().await.unwrap();
         assert!(items.iter().any(
             |item| matches!(item, protocol::ConversationItem::ToolResult(result)
-            if result.control.as_ref().is_some_and(|control| !control.consumed))
+            if result.control.as_ref().is_some_and(|control| control.consumed == streaming))
         ));
         assert_eq!(
             items
@@ -14097,9 +14221,21 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, protocol::ConversationItem::TurnAborted(_)))
+                .count(),
+            usize::from(when != WaitCancel::Shutdown)
+        );
+        let has_partial = items.iter().any(|item| {
+            matches!(item, protocol::ConversationItem::Assistant(a)
+                if a.content == "visible" && a.phase == Some(protocol::AssistantPhase::PartialAnswer))
+        });
+        assert_eq!(has_partial, when == WaitCancel::Streaming);
         drop(items);
-        assert!(!started.load(Ordering::SeqCst));
-        assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+        assert_eq!(started.load(Ordering::SeqCst), streaming);
+        assert_eq!(probe.submits.load(Ordering::SeqCst), u32::from(streaming));
         handle.shutdown().await.unwrap();
         handle.shutdown_history().await.unwrap();
         drop(handle);
@@ -15052,6 +15188,69 @@ mod tests {
             expected_submits
         );
         assert!(!dir.path().join("denied").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_before_worker_start_marks_only_persisted_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, _tx, _, probe, _events) = build_actor_for_test(
+            dir.path().join("cancel.jsonl"),
+            dir.path().to_owned(),
+            vec![],
+            "test",
+            SubagentOrigins::default(),
+            Default::default(),
+            Default::default(),
+            vec![],
+        );
+        let chat = &actor.turn_ctx.chat;
+        let index = chat.reserve_prompt_index().await.unwrap();
+        let mut item = protocol::ConversationItem::user("accepted");
+        if let protocol::ConversationItem::User(user) = &mut item {
+            user.prompt_index = Some(index);
+        }
+        chat.push_item(item).await.unwrap();
+        for persisted_prompt_index in [None, Some(index)] {
+            let (start_tx, start_rx) = oneshot::channel();
+            let (finished_tx, mut finished_rx) = mpsc::unbounded_channel();
+            let cancel = TurnCancel::from(CancellationToken::new());
+            cancel.record_policy.mark_record_aborted();
+            cancel.turn.cancel();
+            let (supervisor, _) = spawn_turn_supervisor(
+                TurnKey {
+                    prompt_id: "early".into(),
+                    generation: 1,
+                },
+                TurnStart {
+                    request: TurnRequest::Prompt {
+                        text: "accepted".into(),
+                        image_spans: vec![],
+                        mention_source: MentionSource::Prompt,
+                    },
+                    persisted_prompt_index,
+                },
+                cancel,
+                finished_tx,
+                actor.turn_ctx.clone(),
+                start_rx,
+                None,
+            );
+            start_tx.send(()).unwrap();
+            supervisor.await.unwrap();
+            assert_eq!(
+                finished_rx.recv().await.unwrap().outcome,
+                TurnOutcome::Cancelled
+            );
+            let items = chat.items().await.unwrap();
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|i| matches!(i, protocol::ConversationItem::TurnAborted(_)))
+                    .count(),
+                usize::from(persisted_prompt_index.is_some())
+            );
+        }
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

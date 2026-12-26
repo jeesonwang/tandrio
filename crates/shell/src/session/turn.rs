@@ -122,6 +122,10 @@ pub(crate) enum SampleOut {
         response: ConversationResponse,
         opened_text: bool,
     },
+    Cancelled {
+        partial: PartialSample,
+        opened_text: bool,
+    },
     Outcome(TurnOutcome),
     Error(SamplingError),
 }
@@ -222,6 +226,84 @@ async fn persist_sample_response(
         .native_history_position(committed.next_assistant_ordinal)
         .map_err(ChatError::PersistenceFailed)?;
     Ok(committed.tool_batch)
+}
+
+fn cancelled_marker() -> ConversationItem {
+    ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+        reason: "cancelled".into(),
+    })
+}
+
+/// Finish an interruption without a partial sample, including accepted prompts
+/// cancelled before the worker was created.
+pub(super) async fn finish_cancelled_turn(
+    ctx: &TurnCtx,
+    policy: &super::CancelRecordPolicy,
+    needs_marker: bool,
+) -> TurnOutcome {
+    if needs_marker && policy.should_record_aborted() && !ctx.events.budget_failed() {
+        if let Err(error) = ctx.chat.push_item(cancelled_marker()).await {
+            return persistence_outcome(&ctx.events, error);
+        }
+    }
+    TurnOutcome::Cancelled
+}
+
+async fn persist_cancelled_sample(
+    ctx: &TurnCtx,
+    anchor: chat::RequestAnchor,
+    partial: PartialSample,
+    opened_text: bool,
+) -> Result<(), ChatError> {
+    let PartialSample {
+        text, reservation, ..
+    } = partial;
+    // A partial answer without its boundary would look complete on replay.
+    let mut items = vec![
+        ConversationItem::assistant_with_phase(
+            text,
+            vec![],
+            Some(protocol::AssistantPhase::PartialAnswer),
+        ),
+        cancelled_marker(),
+    ];
+    chat::validate_jsonl_items(&items)?;
+    let mut display_content = ctx
+        .events
+        .prepare_native_assistants(&mut items, opened_text)
+        .map_err(ChatError::PersistenceFailed)?;
+    // Transfer the stream copy's ownership through the actor mailbox.
+    if let Some(mut hold) = reservation {
+        if let Some(display) = display_content.as_mut() {
+            display
+                .merge_owned(&mut hold)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        } else {
+            display_content = Some(hold);
+        }
+    }
+    let extension = if ctx.inherited_fork_surface.is_some() {
+        String::new()
+    } else {
+        ctx.extensions.extension_context(&ctx.bridge)
+    };
+    let committed = ctx
+        .chat
+        .commit_sample_with_batch_policy(
+            anchor,
+            items,
+            protocol::TokenUsage::default(),
+            &extension,
+            display_content,
+            None,
+        )
+        .await?;
+    // Leave the live capture intact. The agent tree needs the real stream
+    // tail for interrupted turns, even when the history prefix was truncated.
+    ctx.events
+        .native_history_position(committed.next_assistant_ordinal)
+        .map_err(ChatError::PersistenceFailed)?;
+    Ok(())
 }
 
 enum HardCompactAction {
@@ -1329,6 +1411,7 @@ fn empty_or_last_paused(last_paused_text: &Option<String>) -> TurnOutcome {
 pub(crate) struct TurnCancel {
     pub(crate) turn: CancellationToken,
     pub(crate) compact: CancellationToken,
+    pub(crate) record_policy: super::CancelRecordPolicy,
 }
 
 impl From<CancellationToken> for TurnCancel {
@@ -1337,34 +1420,9 @@ impl From<CancellationToken> for TurnCancel {
         Self {
             turn,
             compact: cancel,
+            record_policy: super::CancelRecordPolicy::new(),
         }
     }
-}
-
-pub(crate) async fn process_conversation_turn(
-    input: PreparedTurnInput,
-    cancel: CancellationToken,
-    compact_cancel: CancellationToken,
-    ctx: TurnCtx,
-    exec: TurnExecution,
-    target: TurnKey,
-    sampling: Option<SamplingPermit>,
-) -> TurnOutcome {
-    let is_background_wake = input.is_background_wake;
-    let outcome = process_conversation_turn_inner(
-        input,
-        cancel,
-        compact_cancel,
-        ctx.clone(),
-        exec,
-        target,
-        sampling,
-    )
-    .await;
-    if matches!(outcome, TurnOutcome::Completed { .. }) && !is_background_wake {
-        maybe_spawn_auto_title(&ctx).await;
-    }
-    outcome
 }
 
 use super::background_finish::{
@@ -1586,10 +1644,13 @@ impl BackgroundWorker {
     }
 }
 
-async fn process_conversation_turn_inner(
+#[allow(clippy::too_many_arguments)]
+async fn process_conversation_turn(
     input: PreparedTurnInput,
     cancel: CancellationToken,
     compact_cancel: CancellationToken,
+    record_policy: &super::CancelRecordPolicy,
+    needs_abort_marker: &mut bool,
     ctx: TurnCtx,
     exec: TurnExecution,
     target: TurnKey,
@@ -1739,6 +1800,7 @@ async fn process_conversation_turn_inner(
                 }
                 return persistence_outcome(&ctx.events, error);
             }
+            *needs_abort_marker = true;
         } else if exec.tools.contains("spawn_agent") {
             let items = tokio::select! {
                 biased;
@@ -2423,7 +2485,7 @@ async fn process_conversation_turn_inner(
                 }
                 request_failure!(error);
             }
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() && !matches!(&sample, SampleOut::Cancelled { .. }) {
                 return TurnOutcome::Cancelled;
             }
             sample
@@ -2442,6 +2504,24 @@ async fn process_conversation_turn_inner(
                 response,
                 opened_text,
             } => (response, opened_text),
+            SampleOut::Cancelled {
+                partial,
+                opened_text,
+            } => {
+                if record_policy.should_record_aborted()
+                    && !ctx.events.budget_failed()
+                    && !partial.text.trim().is_empty()
+                {
+                    if let Err(error) =
+                        persist_cancelled_sample(&ctx, sample_anchor, partial, opened_text).await
+                    {
+                        return persistence_outcome(&ctx.events, error);
+                    }
+                    *needs_abort_marker = false;
+                    ctx.context_state.confirm(sample_projection, false);
+                }
+                return TurnOutcome::Cancelled;
+            }
             SampleOut::Outcome(outcome) => {
                 if let Some(d) = stream_dispatcher.take() {
                     d.abort_discard().await;
@@ -3314,6 +3394,57 @@ async fn drain_with_observation<T>(
     tokio::join!(drain, ack)
 }
 
+const MAX_PARTIAL_ASSISTANT_BYTES: usize = 256 * 1024;
+const PARTIAL_TRUNCATED_SUFFIX: &str = "\n... [truncated]";
+
+#[derive(Default)]
+pub(crate) struct PartialSample {
+    text: String,
+    truncated: bool,
+    reservation: Option<protocol::ContentReservation>,
+}
+
+impl PartialSample {
+    fn append(&mut self, events: &SessionEventSender, delta: &str) -> Result<(), ()> {
+        if self.truncated || delta.is_empty() {
+            return Ok(());
+        }
+        let limit = MAX_PARTIAL_ASSISTANT_BYTES - PARTIAL_TRUNCATED_SUFFIX.len();
+        let mut end = (limit - self.text.len()).min(delta.len());
+        while !delta.is_char_boundary(end) {
+            end -= 1;
+        }
+        let truncated = end < delta.len();
+        let required = self.text.len()
+            + end
+            + if truncated {
+                PARTIAL_TRUNCATED_SUFFIX.len()
+            } else {
+                0
+            };
+        if required > self.text.capacity() {
+            // Pay for geometric growth before allocating the independent copy.
+            let capacity = required
+                .max(self.text.capacity().saturating_mul(2))
+                .min(MAX_PARTIAL_ASSISTANT_BYTES);
+            if let Some(mut extra) = events.reserve_content(0, capacity - self.text.capacity())? {
+                if let Some(current) = self.reservation.as_mut() {
+                    current.merge_owned(&mut extra).map_err(|_| ())?;
+                } else {
+                    self.reservation = Some(extra);
+                }
+            }
+            self.text.reserve_exact(capacity - self.text.len());
+        }
+        self.text.push_str(&delta[..end]);
+        if truncated {
+            self.text.push_str(PARTIAL_TRUNCATED_SUFFIX);
+            self.truncated = true;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn drain_sample(
     sampler: SamplerHandle,
     sampler_events: SharedSamplerEvents,
@@ -3324,6 +3455,7 @@ pub(crate) async fn drain_sample(
 ) -> SampleOut {
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
+    let mut partial = main_streams.as_ref().map(|_| PartialSample::default());
     let MainSampleStreams {
         drain_cancel,
         mut stream_dispatch,
@@ -3333,50 +3465,9 @@ pub(crate) async fn drain_sample(
     let mut pending_text: Option<HeldText> = None;
     let mut opened_text = false;
     let mut opened_thought = false;
-    loop {
+    let drain_cancel = loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
-                // submit and this cancel are sent sequentially by the same worker;
-                // even if the actor's best-effort cancel ran before registration,
-                // this cancellation happens after submit.
-                let _ = flush_text(
-                    events,
-                    &sampler,
-                    cancel,
-                    request_id,
-                    &mut pending_text,
-                    &mut opened_text,
-                );
-                if let Some(outcome) = budget_turn_outcome(events) {
-                    return SampleOut::Outcome(outcome);
-                }
-                sampler.cancel(request_id);
-                if drain_cancel {
-                    // A cancelled producer can still enqueue its terminal event.
-                    // Finish this FIFO before a later request acquires the receiver.
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
-                        loop {
-                            match rx.recv().await {
-                                Ok(event) => {
-                                    drop(sampler.take_delivered());
-                                    if sampling_request_id(&event) == request_id &&
-                                        matches!(event,SamplingEvent::Completed{..}|SamplingEvent::Error{..}) {
-                                        break;
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Lagged(n))=>sampler.release_lagged(n),
-                                Err(broadcast::error::RecvError::Closed)=>break,
-                            }
-                        }
-                    }).await;
-                }
-                if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
-                    if let Some(d) = dispatcher.take() {
-                        d.abort_discard().await;
-                    }
-                }
-                return SampleOut::Outcome(TurnOutcome::Cancelled);
-            }
+            _ = cancel.cancelled() => break drain_cancel,
             event = rx.recv() => match event {
                 Ok(event) => {
                     let reservation = sampler.take_delivered();
@@ -3384,8 +3475,23 @@ pub(crate) async fn drain_sample(
                         drop(reservation);
                         continue;
                     }
-                    if let (Some(capture), SamplingEvent::TextDelta { text, .. }) = (&root_text, &event) {
-                        capture.lock().unwrap_or_else(|p| p.into_inner()).push(text);
+                    // The sampler may acknowledge cancellation before this task polls
+                    // the token. Both paths must flush and return the same text.
+                    if matches!(event, SamplingEvent::Error { error: SamplingError::Cancelled, .. }) {
+                        break false;
+                    }
+                    if let SamplingEvent::TextDelta { text, .. } = &event {
+                        if let Some(sample) = &mut partial {
+                            if sample.append(events, text).is_err() {
+                                events.note_budget_failure();
+                                sampler.cancel(request_id);
+                                cancel.cancel();
+                                return SampleOut::Outcome(TurnOutcome::Error { message: "content budget exceeded".into() });
+                            }
+                        }
+                        if let Some(capture) = &root_text {
+                            capture.lock().unwrap_or_else(|p| p.into_inner()).push(text);
+                        }
                     }
                     if events.is_reliable() {
                         if let SamplingEvent::TextDelta { text, .. } = &event {
@@ -3470,6 +3576,12 @@ pub(crate) async fn drain_sample(
                             }
                         }
                         SamplingEvent::Retrying { .. } => {
+                            if let Some(sample) = &mut partial {
+                                *sample = PartialSample::default();
+                            }
+                            if let Some(capture) = &root_text {
+                                *capture.lock().unwrap_or_else(|p| p.into_inner()) = RootSampleText::default();
+                            }
                             if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                                 if let Some(d) = dispatcher.take() {
                                     d.abort_discard().await;
@@ -3509,6 +3621,56 @@ pub(crate) async fn drain_sample(
                 }
             }
         }
+    };
+    let _ = flush_text(
+        events,
+        &sampler,
+        cancel,
+        request_id,
+        &mut pending_text,
+        &mut opened_text,
+    );
+    if let Some(outcome) = budget_turn_outcome(events) {
+        return SampleOut::Outcome(outcome);
+    }
+    // Send after submit even if the actor's best-effort cancel raced registration.
+    sampler.cancel(request_id);
+    if drain_cancel {
+        // A cancelled producer can still enqueue its terminal event.
+        // Finish this FIFO before a later request acquires the receiver.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        drop(sampler.take_delivered());
+                        if sampling_request_id(&event) == request_id
+                            && matches!(
+                                event,
+                                SamplingEvent::Completed { .. } | SamplingEvent::Error { .. }
+                            )
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => sampler.release_lagged(n),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .await;
+    }
+    drop(rx);
+    if let Some((_, _, _, dispatcher)) = stream_dispatch {
+        if let Some(d) = dispatcher.take() {
+            d.abort_discard().await;
+        }
+    }
+    match partial {
+        Some(partial) => SampleOut::Cancelled {
+            partial,
+            opened_text,
+        },
+        None => SampleOut::Outcome(TurnOutcome::Cancelled),
     }
 }
 
@@ -3841,6 +4003,7 @@ impl SampleOut {
     fn into_outcome(self) -> TurnOutcome {
         match self {
             Self::Outcome(outcome) => outcome,
+            Self::Cancelled { .. } => TurnOutcome::Cancelled,
             Self::Error(error) => TurnOutcome::Error {
                 message: error.to_string(),
             },
@@ -3974,6 +4137,7 @@ pub(crate) fn spawn_turn_supervisor(
     let TurnCancel {
         turn: cancel,
         compact: compact_cancel,
+        record_policy,
     } = cancel.into();
     let prompt_id = key.prompt_id.clone();
     let mut ctx = ctx;
@@ -4013,158 +4177,190 @@ pub(crate) fn spawn_turn_supervisor(
         };
         let _turn_id_guard = CurrentTurnIdGuard::enter(&ctx, active_turn_id, is_user_turn);
 
-        if start.await.is_err() || cancel.is_cancelled() {
-            return TurnOutcome::Cancelled;
-        }
-        let _turn_diff = ctx.changes.as_ref().and_then(|ledger| {
-            ledger.begin_turn_diff(&ctx.executor_session_id, &_turn_id_guard.turn_id)
-        });
-        #[cfg(test)]
-        if matches!(&request, TurnRequest::Prompt { text, .. } if text == "__panic__") {
-            panic!("test panic");
-        }
-        if take_armed_turn_panic(&request) {
-            panic!("armed turn panic");
-        }
-        match prepare_turn(&worker_prompt_id, &ctx, &cancel).await {
-            PrepareOutcome::Ready => {}
-            PrepareOutcome::Cancelled => return TurnOutcome::Cancelled,
-            PrepareOutcome::Failed(message) => return TurnOutcome::Error { message },
-        }
-        let mention_input = request.mention_input();
-        let input = match request {
-            TurnRequest::Prompt {
-                text, image_spans, ..
-            } => PreparedTurnInput {
-                persisted_prompt_index,
-                mention_input,
-                user_authored_text: (!image_spans.is_empty())
-                    .then(|| protocol::text_without_image_spans(&text, &image_spans)),
-                content: text,
-                images: super::commands::image_refs_in_span_order(&image_spans),
-                skill_invocation: None,
-                is_background_wake: false,
-            },
-            TurnRequest::Skill {
-                name,
-                args,
-                original_input,
-                image_spans,
-                ..
-            } => {
-                if persisted_prompt_index.is_some() {
-                    PreparedTurnInput {
-                        persisted_prompt_index,
-                        mention_input,
-                        content: String::new(),
-                        user_authored_text: None,
-                        images: super::commands::image_refs_in_span_order(&image_spans),
-                        skill_invocation: None,
-                        is_background_wake: false,
-                    }
-                } else {
-                    match load_user_skill(
-                        &worker_prompt_id,
-                        &name,
-                        &args,
-                        &original_input,
-                        &ctx,
-                        &cancel,
-                    )
-                    .await
-                    {
-                        Ok(input) => PreparedTurnInput {
-                            mention_input,
-                            user_authored_text: (!image_spans.is_empty()).then(|| {
-                                protocol::text_without_image_spans(&original_input, &image_spans)
-                            }),
-                            images: super::commands::image_refs_in_span_order(&image_spans),
-                            is_background_wake: false,
-                            ..input
-                        },
-                        Err(outcome) => return outcome,
-                    }
-                }
+        // Client submissions can already be durable while preparation is waiting.
+        // Keep cancellation finalization inside the turn guard and before rewind finalization.
+        let is_prompt = matches!(
+            request,
+            TurnRequest::Prompt { .. } | TurnRequest::Skill { .. }
+        );
+        let mut needs_abort_marker = is_prompt && persisted_prompt_index.is_some();
+        let outcome = async {
+            if start.await.is_err() || cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
             }
-            TurnRequest::BackgroundWake => PreparedTurnInput {
-                persisted_prompt_index,
-                mention_input: None,
-                content: String::new(),
-                user_authored_text: None,
-                images: Vec::new(),
-                skill_invocation: None,
-                is_background_wake: true,
-            },
-            TurnRequest::AgentWake { turn_id, .. } => {
-                let Some(drainer) = ctx.inbox_drainer.as_ref() else {
-                    return TurnOutcome::Error {
-                        message: "agent inbox drainer is not configured".into(),
-                    };
-                };
-                let drained = match drainer.drain_ready(false, false, &turn_id).await {
-                    Ok(count) => count,
-                    Err(message) => return TurnOutcome::Error { message },
-                };
-                if drainer.interrupt_requested(&turn_id) {
-                    return TurnOutcome::Cancelled;
-                }
-                if drained == 0 {
-                    match chat_has_unsampled_tail(&ctx).await {
-                        Ok(true) => {}
-                        Ok(false) => return TurnOutcome::Empty,
-                        Err(error) => return persistence_outcome(&ctx.events, error),
+            let _turn_diff = ctx.changes.as_ref().and_then(|ledger| {
+                ledger.begin_turn_diff(&ctx.executor_session_id, &_turn_id_guard.turn_id)
+            });
+            #[cfg(test)]
+            if matches!(&request, TurnRequest::Prompt { text, .. } if text == "__panic__") {
+                panic!("test panic");
+            }
+            if take_armed_turn_panic(&request) {
+                panic!("armed turn panic");
+            }
+            match prepare_turn(&worker_prompt_id, &ctx, &cancel).await {
+                PrepareOutcome::Ready => {}
+                PrepareOutcome::Cancelled => return TurnOutcome::Cancelled,
+                PrepareOutcome::Failed(message) => return TurnOutcome::Error { message },
+            }
+            let mention_input = request.mention_input();
+            let input = match request {
+                TurnRequest::Prompt {
+                    text, image_spans, ..
+                } => PreparedTurnInput {
+                    persisted_prompt_index,
+                    mention_input,
+                    user_authored_text: (!image_spans.is_empty())
+                        .then(|| protocol::text_without_image_spans(&text, &image_spans)),
+                    content: text,
+                    images: super::commands::image_refs_in_span_order(&image_spans),
+                    skill_invocation: None,
+                    is_background_wake: false,
+                },
+                TurnRequest::Skill {
+                    name,
+                    args,
+                    original_input,
+                    image_spans,
+                    ..
+                } => {
+                    if persisted_prompt_index.is_some() {
+                        PreparedTurnInput {
+                            persisted_prompt_index,
+                            mention_input,
+                            content: String::new(),
+                            user_authored_text: None,
+                            images: super::commands::image_refs_in_span_order(&image_spans),
+                            skill_invocation: None,
+                            is_background_wake: false,
+                        }
+                    } else {
+                        match load_user_skill(
+                            &worker_prompt_id,
+                            &name,
+                            &args,
+                            &original_input,
+                            &ctx,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            Ok(input) => PreparedTurnInput {
+                                mention_input,
+                                user_authored_text: (!image_spans.is_empty()).then(|| {
+                                    protocol::text_without_image_spans(
+                                        &original_input,
+                                        &image_spans,
+                                    )
+                                }),
+                                images: super::commands::image_refs_in_span_order(&image_spans),
+                                is_background_wake: false,
+                                ..input
+                            },
+                            Err(outcome) => return outcome,
+                        }
                     }
                 }
-                super::actor::flush_turn_notices(&ctx).await;
-                PreparedTurnInput {
-                    persisted_prompt_index: None,
+                TurnRequest::BackgroundWake => PreparedTurnInput {
+                    persisted_prompt_index,
                     mention_input: None,
                     content: String::new(),
                     user_authored_text: None,
                     images: Vec::new(),
                     skill_invocation: None,
                     is_background_wake: true,
+                },
+                TurnRequest::AgentWake { turn_id, .. } => {
+                    let Some(drainer) = ctx.inbox_drainer.as_ref() else {
+                        return TurnOutcome::Error {
+                            message: "agent inbox drainer is not configured".into(),
+                        };
+                    };
+                    let drained = match drainer.drain_ready(false, false, &turn_id).await {
+                        Ok(count) => count,
+                        Err(message) => return TurnOutcome::Error { message },
+                    };
+                    if drainer.interrupt_requested(&turn_id) {
+                        return TurnOutcome::Cancelled;
+                    }
+                    if drained == 0 {
+                        match chat_has_unsampled_tail(&ctx).await {
+                            Ok(true) => {}
+                            Ok(false) => return TurnOutcome::Empty,
+                            Err(error) => return persistence_outcome(&ctx.events, error),
+                        }
+                    }
+                    super::actor::flush_turn_notices(&ctx).await;
+                    PreparedTurnInput {
+                        persisted_prompt_index: None,
+                        mention_input: None,
+                        content: String::new(),
+                        user_authored_text: None,
+                        images: Vec::new(),
+                        skill_invocation: None,
+                        is_background_wake: true,
+                    }
                 }
+            };
+            if cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
             }
-        };
-        if cancel.is_cancelled() {
-            return TurnOutcome::Cancelled;
-        }
-        let spawn_models = SpawnModels::for_session(&ctx);
-        let spawn_before = ctx.bridge.tool_definitions();
-        ctx.bridge.refresh_spawn_grades(spawn_models.has_grades());
-        let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
-        if spawn_before != snapshot.tools.definitions() {
-            ctx.context_state.invalidate();
-        }
-        let extension_context = if ctx.inherited_fork_surface.is_some() {
-            String::new()
-        } else {
-            snapshot.extension_context
-        };
-        let exec = TurnExecution {
-            spawn_models,
-            tools: snapshot.tools,
-            extension_context,
-            extension_spans: if ctx.inherited_fork_surface.is_some() {
-                Vec::new()
+            let spawn_models = SpawnModels::for_session(&ctx);
+            let spawn_before = ctx.bridge.tool_definitions();
+            ctx.bridge.refresh_spawn_grades(spawn_models.has_grades());
+            let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
+            if spawn_before != snapshot.tools.definitions() {
+                ctx.context_state.invalidate();
+            }
+            let extension_context = if ctx.inherited_fork_surface.is_some() {
+                String::new()
             } else {
-                snapshot.spans
-            },
-        };
-        let sampling = match admitted_sampling
-            .map(Ok)
-            .unwrap_or_else(|| ctx.sampler.begin_execution())
-        {
-            Ok(TurnSampling::Native) => None,
-            Ok(TurnSampling::Guarded(permit)) => Some(permit),
-            Err(_) => {
-                return TurnOutcome::Error {
-                    message: "authentication required".into(),
-                };
-            }
-        };
-        process_conversation_turn(input, cancel, compact_cancel, ctx, exec, key, sampling).await
+                snapshot.extension_context
+            };
+            let exec = TurnExecution {
+                spawn_models,
+                tools: snapshot.tools,
+                extension_context,
+                extension_spans: if ctx.inherited_fork_surface.is_some() {
+                    Vec::new()
+                } else {
+                    snapshot.spans
+                },
+            };
+            let sampling = match admitted_sampling
+                .map(Ok)
+                .unwrap_or_else(|| ctx.sampler.begin_execution())
+            {
+                Ok(TurnSampling::Native) => None,
+                Ok(TurnSampling::Guarded(permit)) => Some(permit),
+                Err(_) => {
+                    return TurnOutcome::Error {
+                        message: "authentication required".into(),
+                    };
+                }
+            };
+            needs_abort_marker |= input.is_background_wake;
+            process_conversation_turn(
+                input,
+                cancel,
+                compact_cancel,
+                &record_policy,
+                &mut needs_abort_marker,
+                ctx.clone(),
+                exec,
+                key,
+                sampling,
+            )
+            .await
+        }
+        .await;
+        if matches!(outcome, TurnOutcome::Cancelled) {
+            return finish_cancelled_turn(&ctx, &record_policy, needs_abort_marker).await;
+        }
+        if matches!(outcome, TurnOutcome::Completed { .. }) && is_prompt {
+            maybe_spawn_auto_title(&ctx).await;
+        }
+        outcome
     });
     let worker_abort = worker.abort_handle();
     let supervisor = tokio::spawn(async move {
@@ -7768,6 +7964,8 @@ mod tests {
             },
             CancellationToken::new(),
             CancellationToken::new(),
+            &crate::session::CancelRecordPolicy::new(),
+            &mut false,
             ctx,
             super::TurnExecution {
                 spawn_models: Default::default(),
@@ -7917,6 +8115,744 @@ mod tests {
         };
         let tools_out = exec.request_tools(&ctx);
         assert_eq!(tools_out, vec![spawn_spec]);
+    }
+
+    async fn wait_for_text_delta(events: &mut crate::SessionEventReceiver, expected_substr: &str) {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await {
+                    Some(SessionEvent::TextDelta { text }) if text.contains(expected_substr) => {
+                        return;
+                    }
+                    Some(_) => continue,
+                    None => panic!("event channel ended before TextDelta"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for TextDelta");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn streaming_cancel_persists_partial_answer_and_turn_aborted_for_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (sampler, probe) = scripted_handle(vec![
+            ScriptedResponse::PrefixGated {
+                prefix: vec![SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "Step 1: long wrong plan...".into(),
+                }],
+                started: started.clone(),
+                release: release.clone(),
+                suffix: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        "Step 1: long wrong plan... done",
+                        vec![],
+                    ),
+                }],
+            },
+            completed_text("Okay, switching approach."),
+        ]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let mut events = handle.subscribe().unwrap();
+
+        let (tx1, rx1) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p1".into(),
+            text: "write a long plan".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx1,
+            image_spans: Vec::new(),
+        });
+        wait_for_text_delta(&mut events, "Step 1: long wrong plan...").await;
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: false,
+            quiet_drop: false,
+            respond_to: cancel_tx,
+        });
+        let _ = timeout(Duration::from_secs(3), cancel_rx).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx1).await.unwrap().unwrap(),
+            TurnOutcome::Cancelled
+        );
+
+        let after_cancel = chat.items().await.unwrap();
+        let partial_idx = after_cancel
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    ConversationItem::Assistant(a)
+                        if a.content == "Step 1: long wrong plan..."
+                            && a.tool_calls.is_empty()
+                            && a.phase == Some(protocol::AssistantPhase::PartialAnswer)
+                )
+            })
+            .expect("partial assistant must be persisted on cancel");
+        let aborted_idx = after_cancel
+            .iter()
+            .position(
+                |item| matches!(item, ConversationItem::TurnAborted(t) if t.reason == "cancelled"),
+            )
+            .expect("turn_aborted marker must be persisted on cancel");
+        assert!(
+            partial_idx < aborted_idx,
+            "partial assistant must precede turn_aborted: {after_cancel:?}"
+        );
+
+        let (tx2, rx2) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p2".into(),
+            text: "switch approach".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx2,
+            image_spans: Vec::new(),
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "Okay, switching approach.".into()
+            }
+        );
+
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 2);
+        let encoded = protocol::encode_chat_completions(&requests[1]).unwrap();
+        let body = encoded.to_string();
+        assert!(body.contains("Step 1: long wrong plan..."), "{body}");
+        assert!(
+            body.contains("<turn_aborted reason=\\\"cancelled\\\">"),
+            "{body}"
+        );
+        assert!(body.contains("switch approach"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn sampler_cancel_event_keeps_partial_even_before_token_is_polled() {
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "already shown".into(),
+            },
+            SamplingEvent::Error {
+                request_id: String::new(),
+                error: sampler::SamplingError::Cancelled,
+            },
+        ])]);
+        let rx = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
+        let (events, _events_rx) = crate::session::session_event_channel();
+        sampler.submit(
+            "sample".into(),
+            protocol::ConversationRequest::new(
+                scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
+                vec![ConversationItem::user("go")],
+                vec![],
+            ),
+        );
+        let out = timeout(
+            Duration::from_secs(3),
+            super::drain_sample(
+                sampler,
+                rx,
+                &events,
+                &super::CancellationToken::new(),
+                "sample",
+                Some(super::MainSampleStreams::default()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, super::SampleOut::Cancelled { partial, .. }
+            if partial.text == "already shown"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_sample_commits_both_rows_or_reports_failure() {
+        for (with_text, fail_first) in [(true, true), (false, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cancel.jsonl");
+            let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+                .await
+                .unwrap();
+            let started = Arc::new(tokio::sync::Notify::new());
+            let (sampler, _) = scripted_handle(vec![ScriptedResponse::PrefixGated {
+                prefix: if with_text {
+                    vec![SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "partial".into(),
+                    }]
+                } else {
+                    vec![]
+                },
+                started: started.clone(),
+                release: Arc::new(tokio::sync::Notify::new()),
+                suffix: vec![],
+            }]);
+            let handle = AgentHost::new_session_with_handles(
+                dir.path().to_owned(),
+                sampler,
+                chat.clone(),
+                Arc::new(AtomicPermission::deny_by_default()),
+                test_wiring(),
+            );
+            let mut events = handle.subscribe().unwrap();
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
+                prompt_id: "p".into(),
+                text: "go".into(),
+                route: FollowUpRoute::Queue,
+                respond_to: tx,
+                image_spans: vec![],
+            });
+            timeout(Duration::from_secs(3), started.notified())
+                .await
+                .unwrap();
+            if with_text {
+                wait_for_text_delta(&mut events, "partial").await;
+            }
+            // A fault on the second replacement must never split the pair.
+            chat::persist_fault::fail_atomic_replace_after(path.clone(), usize::from(!fail_first));
+            let (respond_to, ack) = oneshot::channel();
+            handle.send(SessionCommand::Cancel {
+                drop_queue: false,
+                quiet_drop: false,
+                respond_to,
+            });
+            timeout(Duration::from_secs(3), ack).await.unwrap().unwrap();
+            let outcome = rx.await.unwrap();
+            let log = std::fs::read_to_string(&path).unwrap();
+            if fail_first {
+                assert!(matches!(outcome, TurnOutcome::Error { .. }), "{outcome:?}");
+                assert!(
+                    !log.contains("partial_answer") && !log.contains("turn_aborted"),
+                    "{log}"
+                );
+                timeout(Duration::from_secs(3), async {
+                    while let Some(ev) = events.recv().await {
+                        if matches!(ev, SessionEvent::Error { .. }) {
+                            return;
+                        }
+                    }
+                    panic!("missing persistence error");
+                })
+                .await
+                .unwrap();
+            } else {
+                assert_eq!(outcome, TurnOutcome::Cancelled);
+                assert_eq!(log.matches("partial_answer").count(), 1);
+                assert_eq!(log.matches("turn_aborted").count(), 1);
+                assert!(chat::persist_fault::take_fail_atomic_replace(&path));
+            }
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelled_sample_budget_covers_capacity_and_releases_on_drop() {
+        let budget = protocol::ContentBudget::new(4, 64);
+        let (events, _rx) = crate::session::session_event_channel();
+        let events = events.with_policy(crate::EventDeliveryPolicy::Reliable(budget.clone()));
+        let mut sample = super::PartialSample::default();
+        sample.append(&events, "some").unwrap();
+        sample.append(&events, " more").unwrap();
+        assert_eq!(budget.snapshot().bytes, sample.text.capacity());
+        assert!(sample.append(&events, &"z".repeat(64)).is_err());
+        assert_eq!(sample.text, "some more");
+        drop(sample);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn cancelled_sample_truncates_once_at_utf8_boundary() {
+        let (events, _rx) = crate::session::session_event_channel();
+        let mut sample = super::PartialSample::default();
+        let limit = super::MAX_PARTIAL_ASSISTANT_BYTES - super::PARTIAL_TRUNCATED_SUFFIX.len();
+        sample.append(&events, &"x".repeat(limit - 1)).unwrap();
+        sample.append(&events, "界").unwrap();
+        sample.append(&events, "later").unwrap();
+        assert_eq!(sample.text.len(), super::MAX_PARTIAL_ASSISTANT_BYTES - 1);
+        assert!(sample.text.ends_with(super::PARTIAL_TRUNCATED_SUFFIX));
+    }
+
+    #[tokio::test]
+    async fn compact_cancel_never_captures_partial_text() {
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "hidden summary".into(),
+            },
+            SamplingEvent::Error {
+                request_id: String::new(),
+                error: sampler::SamplingError::Cancelled,
+            },
+        ])]);
+        let rx = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
+        let (events, _events_rx) = crate::session::session_event_channel();
+        sampler.submit(
+            "compact".into(),
+            protocol::ConversationRequest::new(
+                scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
+                vec![ConversationItem::user("summarize")],
+                vec![],
+            ),
+        );
+        let out = super::drain_sample(
+            sampler,
+            rx,
+            &events,
+            &super::CancellationToken::new(),
+            "compact",
+            None,
+        )
+        .await;
+        assert!(matches!(
+            out,
+            super::SampleOut::Outcome(TurnOutcome::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn ttft_cancel_persists_turn_aborted_without_empty_assistant() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("never sent", vec![]),
+            }],
+        }]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p1".into(),
+            text: "hello".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+            image_spans: Vec::new(),
+        });
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: false,
+            quiet_drop: false,
+            respond_to: cancel_tx,
+        });
+        let _ = timeout(Duration::from_secs(3), cancel_rx).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
+            TurnOutcome::Cancelled
+        );
+
+        let items = chat.items().await.unwrap();
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Assistant(_))),
+            "TTFT cancel must not persist empty assistant: {items:?}"
+        );
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                ConversationItem::TurnAborted(t) if t.reason == "cancelled"
+            )),
+            "TTFT cancel must persist turn_aborted: {items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retrying_clears_partial_text_before_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::PrefixGated {
+            prefix: vec![
+                SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "stale-before-retry".into(),
+                },
+                SamplingEvent::Retrying {
+                    request_id: String::new(),
+                    attempt: 1,
+                    max_retries: 2,
+                    delay: Duration::from_millis(10),
+                    reason: sampler::RetryReasonKind::TransientError,
+                },
+                SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "fresh-after-retry".into(),
+                },
+            ],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("fresh-after-retry done", vec![]),
+            }],
+        }]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let mut events = handle.subscribe().unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p1".into(),
+            text: "retry test".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+            image_spans: Vec::new(),
+        });
+        wait_for_text_delta(&mut events, "fresh-after-retry").await;
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: false,
+            quiet_drop: false,
+            respond_to: cancel_tx,
+        });
+        let _ = timeout(Duration::from_secs(3), cancel_rx).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
+            TurnOutcome::Cancelled
+        );
+
+        let items = chat.items().await.unwrap();
+        let assistant = items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::Assistant(a) => Some(a),
+                _ => None,
+            })
+            .expect("fresh partial assistant must be persisted");
+        assert_eq!(assistant.content, "fresh-after-retry");
+        assert_eq!(
+            assistant.phase,
+            Some(protocol::AssistantPhase::PartialAnswer)
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_send_now_mid_stream_persists_partial_and_turn_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (sampler, _) = scripted_handle(vec![
+            ScriptedResponse::PrefixGated {
+                prefix: vec![SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "partial before send-now".into(),
+                }],
+                started: started.clone(),
+                release: release.clone(),
+                suffix: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("should not finish", vec![]),
+                }],
+            },
+            completed_text("handled send-now"),
+        ]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let mut events = handle.subscribe().unwrap();
+
+        let (tx1, rx1) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p1".into(),
+            text: "first".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx1,
+            image_spans: Vec::new(),
+        });
+        wait_for_text_delta(&mut events, "partial before send-now").await;
+
+        let (tx2, rx2) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p2".into(),
+            text: "urgent redirect".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx2,
+            image_spans: Vec::new(),
+        });
+        handle.send(SessionCommand::QueueSendNow {
+            prompt_id: "p2".into(),
+        });
+
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx1).await.unwrap().unwrap(),
+            TurnOutcome::Cancelled
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap(),
+            TurnOutcome::Completed {
+                final_text: "handled send-now".into()
+            }
+        );
+
+        let items = chat.items().await.unwrap();
+        let partial_idx = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    ConversationItem::Assistant(a)
+                        if a.content == "partial before send-now"
+                            && a.phase == Some(protocol::AssistantPhase::PartialAnswer)
+                )
+            })
+            .expect("send-now must persist partial assistant");
+        let aborted_idx = items
+            .iter()
+            .position(
+                |item| matches!(item, ConversationItem::TurnAborted(t) if t.reason == "cancelled"),
+            )
+            .expect("send-now must persist turn_aborted");
+        let p2_idx = items
+            .iter()
+            .position(
+                |item| matches!(item, ConversationItem::User(u) if u.content == "urgent redirect"),
+            )
+            .expect("queued prompt must follow turn_aborted");
+        assert!(partial_idx < aborted_idx && aborted_idx < p2_idx);
+    }
+
+    #[tokio::test]
+    async fn shutdown_mid_stream_skips_partial_and_turn_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::PrefixGated {
+            prefix: vec![SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "partial before shutdown".into(),
+            }],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("should not persist", vec![]),
+            }],
+        }]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let mut events = handle.subscribe().unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p1".into(),
+            text: "hello".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+            image_spans: Vec::new(),
+        });
+        wait_for_text_delta(&mut events, "partial before shutdown").await;
+
+        let _ = timeout(Duration::from_secs(3), handle.shutdown()).await;
+        let _ = timeout(Duration::from_secs(3), rx).await;
+
+        let items = chat.items().await.unwrap();
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Assistant(_))),
+            "shutdown must not persist partial assistant: {items:?}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::TurnAborted(_))),
+            "shutdown must not persist turn_aborted: {items:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reliable_streaming_cancel_binds_native_display_and_history_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::PrefixGated {
+            prefix: vec![
+                SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "reliable partial".into(),
+                },
+                SamplingEvent::ReasoningFinished {
+                    request_id: String::new(),
+                    duration_ms: Some(1),
+                },
+            ],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("reliable partial done", vec![]),
+            }],
+        }]);
+        let budget = protocol::ContentBudget::new(1024, 16 * 1024 * 1024);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring().with_delivery_policy(crate::EventDeliveryPolicy::Reliable(budget)),
+        );
+        let mut events = handle.subscribe().unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p1".into(),
+            text: "reliable cancel".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+            image_spans: Vec::new(),
+        });
+
+        let mut displayed_id = None;
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    SessionEvent::DisplayStarted {
+                        id,
+                        kind: protocol::DisplayKind::Assistant,
+                        ..
+                    } => {
+                        displayed_id = Some(id);
+                    }
+                    SessionEvent::TextDelta { text } if text.contains("reliable partial") => {
+                        return;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for reliable assistant stream");
+        let displayed_id = displayed_id.expect("DisplayStarted(Assistant) must precede TextDelta");
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: false,
+            quiet_drop: false,
+            respond_to: cancel_tx,
+        });
+        let _ = timeout(Duration::from_secs(3), cancel_rx).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
+            TurnOutcome::Cancelled
+        );
+
+        let mut saw_history_position = None;
+        let _ = timeout(Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Some(SessionEvent::HistoryPosition {
+                        before_assistant_ordinal,
+                    }) => {
+                        saw_history_position = Some(before_assistant_ordinal);
+                        return;
+                    }
+                    Some(SessionEvent::TurnEnded { .. }) => return,
+                    Some(_) => continue,
+                    None => return,
+                }
+            }
+        })
+        .await;
+        assert_eq!(saw_history_position, Some(1));
+
+        let items = chat.items().await.unwrap();
+        let assistant = items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::Assistant(a) => Some(a),
+                _ => None,
+            })
+            .expect("partial assistant must be persisted in reliable mode");
+        assert_eq!(assistant.content, "reliable partial");
+        assert_eq!(
+            assistant.phase,
+            Some(protocol::AssistantPhase::PartialAnswer)
+        );
+        assert_eq!(
+            assistant.display.as_ref().map(|d| d.id.as_str()),
+            Some(displayed_id.as_str())
+        );
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::TurnAborted(t) if t.reason == "cancelled"
+        )));
     }
 }
 

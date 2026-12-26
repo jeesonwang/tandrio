@@ -50,7 +50,7 @@ pub async fn initialize_empty_changes_ledger(
 ) -> Result<(), String> {
     ChangesLedger::initialize_empty_store(parent_session_id, cwd, session_path).await
 }
-pub use client_prompt::ClientSubmission;
+pub use client_prompt::{ClientSubmission, ClientTurnCancel};
 #[cfg(feature = "test-local-accepted")]
 pub use commands::LocalAcceptedSnapshot;
 pub use commands::{
@@ -348,21 +348,71 @@ type SteerResolveTestHold = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)
 
 pub type DisabledProviderReader = dyn Fn(&mut dyn FnMut(&BTreeSet<String>)) + Send + Sync;
 
+const CANCEL_POLICY_UNSET: u8 = 0;
+const CANCEL_POLICY_RECORD_ABORTED: u8 = 1;
+const CANCEL_POLICY_SILENT: u8 = 2;
+
+/// Shared atomic cancellation recording policy for one turn.
+///
+/// Writers must store the policy before cancelling the associated token so the
+/// worker reads a consistent decision with `Acquire` ordering. `Silent`
+/// (shutdown/delete/budget failure) always wins over `RecordAborted`.
+#[derive(Clone, Debug)]
+pub(crate) struct CancelRecordPolicy(Arc<std::sync::atomic::AtomicU8>);
+
+impl Default for CancelRecordPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelRecordPolicy {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU8::new(
+            CANCEL_POLICY_UNSET,
+        )))
+    }
+
+    pub(crate) fn mark_record_aborted(&self) {
+        let _ = self.0.compare_exchange(
+            CANCEL_POLICY_UNSET,
+            CANCEL_POLICY_RECORD_ABORTED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    pub(crate) fn mark_silent(&self) {
+        self.0
+            .store(CANCEL_POLICY_SILENT, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn should_record_aborted(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == CANCEL_POLICY_RECORD_ABORTED
+    }
+}
+
 /// Cancellation races a short filesystem rename, not the session actor mailbox.
 /// The lock defines whether cancellation or the durable start commits first;
 /// cancellation itself never waits for the filesystem operation.
 pub(crate) struct ImmediateTurnCancel {
     gate: Mutex<()>,
     pub(crate) token: CancellationToken,
+    pub(crate) record_policy: CancelRecordPolicy,
 }
 impl ImmediateTurnCancel {
-    fn new(parent: Option<CancellationToken>) -> Self {
+    fn new(parent: Option<ClientTurnCancel>) -> Self {
+        let (token, record_policy) = match parent {
+            Some(parent) => (parent.token().child_token(), parent.policy),
+            None => (CancellationToken::new(), CancelRecordPolicy::new()),
+        };
         Self {
             gate: Mutex::new(()),
-            token: parent.map_or_else(CancellationToken::new, |parent| parent.child_token()),
+            token,
+            record_policy,
         }
     }
-    fn cancel(&self) {
+    fn cancel_token(&self) {
         match self.gate.try_lock() {
             Ok(_gate) => self.token.cancel(),
             Err(std::sync::TryLockError::Poisoned(error)) => {
@@ -371,6 +421,14 @@ impl ImmediateTurnCancel {
             }
             Err(std::sync::TryLockError::WouldBlock) => self.token.cancel(),
         }
+    }
+    fn cancel_for_user_cancel(&self) {
+        self.record_policy.mark_record_aborted();
+        self.cancel_token();
+    }
+    fn cancel_silent(&self) {
+        self.record_policy.mark_silent();
+        self.cancel_token();
     }
     pub(crate) fn commit(
         &self,
@@ -401,7 +459,7 @@ impl std::ops::Deref for ImmediateTurnOwner {
 }
 impl Drop for ImmediateTurnOwner {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.0.cancel_silent();
     }
 }
 
@@ -426,7 +484,7 @@ pub(crate) struct SessionHub {
 impl SessionHub {
     pub(crate) fn register_immediate_turn_cancel(
         &self,
-        parent: Option<CancellationToken>,
+        parent: Option<ClientTurnCancel>,
     ) -> ImmediateTurnOwner {
         let owner = Arc::new(ImmediateTurnCancel::new(parent));
         *self
@@ -442,7 +500,17 @@ impl SessionHub {
             .unwrap_or_else(|e| e.into_inner())
             .upgrade();
         if let Some(owner) = owner {
-            owner.cancel();
+            owner.cancel_silent();
+        }
+    }
+    pub(crate) fn cancel_immediate_turn_for_user_cancel(&self) {
+        let owner = self
+            .immediate_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade();
+        if let Some(owner) = owner {
+            owner.cancel_for_user_cancel();
         }
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -937,6 +1005,7 @@ pub struct RunningTurn {
     pub prompt_reply: Option<oneshot::Sender<TurnOutcome>>,
     pub cancel: CancellationToken,
     pub(crate) turn_cancel: CancellationToken,
+    pub(crate) cancel_policy: CancelRecordPolicy,
     pub(crate) _immediate_cancel: Option<ImmediateTurnOwner>,
     pub supervisor_join: JoinHandle<()>,
     pub worker_abort: tokio::task::AbortHandle,

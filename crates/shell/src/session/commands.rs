@@ -560,6 +560,11 @@ pub enum SessionCommand {
         quiet_drop: bool,
         respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
     },
+    /// Cancel the active turn and drop queued prompts before retiring or deleting
+    /// this session. Acknowledge after settlement without recording an interruption.
+    CancelForShutdown {
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+    },
     QueueRemove {
         prompt_id: String,
     },

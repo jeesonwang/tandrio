@@ -1548,6 +1548,7 @@ async fn compact_full_replace(
                 ));
                 match sampled {
                     SampleOut::Outcome(TurnOutcome::Cancelled)
+                    | SampleOut::Cancelled { .. }
                     | SampleOut::Error(sampler::SamplingError::Cancelled) => {
                         return Ok(CompactOutcome::Cancelled);
                     }

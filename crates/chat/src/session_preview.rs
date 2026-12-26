@@ -1122,6 +1122,17 @@ mod tests {
                 LastTurn::NoFinalReply,
             ),
             (
+                ConversationItem::Assistant(protocol::AssistantItem {
+                    content: "half-written".into(),
+                    tool_calls: vec![],
+                    created_at: None,
+                    display: None,
+                    phase: Some(protocol::AssistantPhase::PartialAnswer),
+                    responses_tool_ids_paired: None,
+                }),
+                LastTurn::NoFinalReply,
+            ),
+            (
                 ConversationItem::TurnAborted(protocol::TurnAbortedItem {
                     reason: "cancelled".into(),
                 }),

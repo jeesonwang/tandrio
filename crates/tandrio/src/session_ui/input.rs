@@ -555,7 +555,11 @@ impl SessionRuntime {
                     return None;
                 }
                 if cancellable_busy(&self.queue, &self.compact_rx, &self.route_receipt) {
-                    request_cancel(&self.handle, &mut self.cancel_wait);
+                    request_cancel(
+                        &self.handle,
+                        &mut self.cancel_wait,
+                        super::session_ops::CancelPurpose::Shutdown,
+                    );
                     self.after_cancel = AfterCancel::Delete;
                     if self.queue.busy() || self.route_receipt.is_some() {
                         view.set_cancelling();
