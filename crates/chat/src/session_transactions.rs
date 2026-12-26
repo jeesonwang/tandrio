@@ -274,6 +274,132 @@ impl SessionTransactions {
     }
 }
 
+/// Resolve the transaction manifest that published this transcript. Copied
+/// descendants share the manifest of the root that owns the transaction.
+fn fork_manifest_for_history(
+    path: &Path,
+    budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+) -> ChatResult<Option<ForkIdentityManifest>> {
+    let mut owner = path.to_owned();
+    loop {
+        if let Some(manifest) = SessionTransactions::read_fork_identities(&owner, budget.clone())? {
+            return Ok(Some(manifest));
+        }
+        let Some(parent) = owner.parent() else {
+            return Ok(None);
+        };
+        let Some(dir) = parent.parent().filter(|p| p.ends_with("subagents")) else {
+            return Ok(None);
+        };
+        let Some(root) = dir.parent() else {
+            return Ok(None);
+        };
+        let Some(id) = parent.file_name() else {
+            return Ok(None);
+        };
+        owner = root.join(id).with_extension("jsonl");
+    }
+}
+
+/// Old /fork builds copied mailbox and observation state but remapped the
+/// history sender and recipient. Use the transaction's path-scoped identities,
+/// never the message text or the absence of a receipt, to recognize those rows.
+pub(crate) fn migrate_fork_notices(
+    path: &Path,
+    items: &[ConversationItem],
+    archive: &[ConversationItem],
+    book: &mut crate::usage::NoticeBook,
+    budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+) -> ChatResult<bool> {
+    let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(false);
+    };
+    let reports = archive.iter().chain(items).filter_map(|item| match item {
+        ConversationItem::AgentMessage(row) if row.background_tasks.is_some() => Some(row),
+        _ => None,
+    });
+    if !reports.clone().any(|row| !book.is_inherited_result(row))
+        && !book
+            .pending_results
+            .values()
+            .any(|m| m.recipient_session_id != id)
+        && !book
+            .result_receipts
+            .values()
+            .any(|m| m.recipient_session_id != id)
+        && !book
+            .observations
+            .as_ref()
+            .is_some_and(|b| b.submissions.values().any(|s| s.anchor.session_id != id))
+    {
+        return Ok(false);
+    }
+    let Some(manifest) = fork_manifest_for_history(path, budget)? else {
+        return Ok(false);
+    };
+    let mut candidates = manifest
+        .native_sessions
+        .iter()
+        .filter(|n| n.target_path == path && n.target_native == id);
+    let Some(node) = candidates.next() else {
+        return Ok(false);
+    };
+    if candidates.next().is_some() || node.source_native == id {
+        return Err(invalid("ambiguous fork identity"));
+    }
+    let senders: BTreeMap<_, _> = manifest
+        .identity_map
+        .iter()
+        .filter_map(|(key, mapped)| {
+            (key.kind == ForkIdentityKind::ManagerAgent
+                && key.history_path == node.source_path
+                && key.session == node.source_native
+                && key.id != *mapped)
+                .then_some((mapped.as_str(), key.id.as_str()))
+        })
+        .collect();
+    let mut changed = false;
+    for row in reports {
+        let Some(sender) = senders.get(row.sender_session_id.as_str()) else {
+            continue;
+        };
+        // A mapped child can have sent new mail since the fork. Require
+        // the original sender-bound id or an exact source receipt as well.
+        let copied = row
+            .message_id
+            .starts_with(&format!("turn-result:{sender}:"))
+            || book
+                .result_receipts
+                .get(&row.message_id)
+                .is_some_and(|receipt| {
+                    receipt.recipient_session_id == node.source_native
+                        && receipt.sender_session_id == *sender
+                        && receipt.notice_seq == row.notice_seq
+                });
+        if row.recipient_session_id == id && copied {
+            changed |= book.mark_inherited_result(row);
+        }
+    }
+    // A pending body can outlive the visible row after compaction. Clear only
+    // the source's copies, retaining work submitted after the fork.
+    let before = (book.pending_results.len(), book.result_receipts.len());
+    book.pending_results
+        .retain(|_, row| row.recipient_session_id != node.source_native);
+    book.result_receipts
+        .retain(|_, receipt| receipt.recipient_session_id != node.source_native);
+    changed |= before != (book.pending_results.len(), book.result_receipts.len());
+    if let Some(obs) = &mut book.observations {
+        let count = obs.submissions.len();
+        obs.submissions
+            .retain(|_, s| s.anchor.session_id != node.source_native);
+        changed |= count != obs.submissions.len();
+        if changed && obs.submissions.is_empty() {
+            book.observations = None;
+        }
+    }
+    Ok(changed)
+}
+
 struct ForkCopyPlan {
     epochs: BTreeMap<PathBuf, u64>,
     agents: BTreeMap<(PathBuf, String), (String, BTreeMap<String, String>)>,
@@ -3251,22 +3377,19 @@ async fn prepare_history_copy_with_creation_source(
         .await?;
     }
 
-    let mut meta =
-        crate::usage::read_meta(&crate::usage::meta_path_for(source))?.unwrap_or_else(|| {
+    let mut meta = crate::usage::read_meta(&crate::usage::meta_path_for(source))?
+        .filter(|meta| meta.schema_version == crate::persist::META_SCHEMA_VERSION)
+        .unwrap_or_else(|| {
             crate::usage::SessionMeta::new(
                 crate::rewind::next_index_from_items(output_items).max(1),
                 output_items.len() as u64,
                 crate::usage::TokenLedger::reseeded_for_items(output_items),
             )
         });
-    meta.notice_receipts.clear();
+    meta.reset_for_history_fork(items);
     meta.usage.reset_cache_usage_for_fork();
-    if meta.schema_version == crate::persist::META_SCHEMA_VERSION {
-        let source_stem = source.file_stem().and_then(|stem| stem.to_str());
-        meta.cache_lineage = meta.cache_lineage.for_history_fork(source_stem);
-    } else {
-        meta.cache_lineage = Default::default();
-    }
+    let source_stem = source.file_stem().and_then(|stem| stem.to_str());
+    meta.cache_lineage = meta.cache_lineage.for_history_fork(source_stem);
     crate::usage::write_meta_file(&crate::usage::meta_path_for(staged), &meta)?;
     Ok(mappings)
 }
@@ -3655,6 +3778,10 @@ mod task21_bounded_read_tests {
                     .unwrap(),
                 )
                 .unwrap();
+            } else {
+                // User appends now persist observation cuts. Exercise the
+                // legacy no-sidecar fork explicitly after the writer stops.
+                std::fs::remove_file(crate::usage::meta_path_for(&source)).unwrap();
             }
 
             let mut items = crate::persist::read_jsonl_transcript(&source)

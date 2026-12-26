@@ -2106,6 +2106,7 @@ fn classifier_keeps_current_user_scope_and_labels_agent_delegation_after_a_long_
             turn_id: Some("review".into()),
             status: None,
             body: task.into(),
+            background_tasks: None,
             truncated: false,
         }),
     ];
@@ -2559,7 +2560,12 @@ fn classifier_transcript_preserves_only_host_verified_local_answers() {
     let mut items = vec![ConversationItem::user("Check my approved folder.")];
     items.extend(answer("parent", "parent-only folder", Some("builtin")));
     items.push(ConversationItem::system_reminder(
-        "<fork_context agent_path=\"/root/reviewer\">",
+        agent::render_fork_boundary_message(
+            "/root/reviewer",
+            "review-session",
+            "reviewer",
+            "Review",
+        ),
     ));
     items.extend(answer("unproved", "unproved folder", None));
     items.extend(answer("external", "external folder", Some("mcp")));

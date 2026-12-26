@@ -72,7 +72,7 @@ pub use backends::{
     TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_START, TOOL_STATE,
     TOOL_STATUS,
 };
-pub use bridge::{BashRegistry, FileReadInitialization, ToolBridge};
+pub use bridge::{BackgroundTaskPolicy, BashRegistry, FileReadInitialization, ToolBridge};
 #[cfg(any(test, feature = "test-support"))]
 pub use changes::inject_write_fault;
 pub use changes::{
@@ -152,9 +152,9 @@ pub use process_group::{
 };
 pub use protocol::{ExecutionOwner, WorkspaceError, WorkspaceIdentity};
 pub use registry::{
-    is_valid_mcp_qualified_tool_name, PrepareError, PreparedAccess, PreparedInvocation,
-    RegisteredTool, RegistrationAccess, RegistrationError, ToolLookupError, ToolOrigin,
-    ToolSnapshot,
+    is_valid_mcp_qualified_tool_name, matches_legacy_bash, PrepareError, PreparedAccess,
+    PreparedInvocation, RegisteredTool, RegistrationAccess, RegistrationError, ToolLookupError,
+    ToolOrigin, ToolSnapshot,
 };
 pub use rules::shell_policy::{
     materialize_shell_accesses, LocalShellPathEvidence, ResolvedShellAccess,
@@ -201,14 +201,17 @@ pub use task_logs::{
     DEFAULT_WRITER_QUEUE_CAPACITY, MAX_LOG_PAGE_BYTES,
 };
 pub use tasks::{
-    BackgroundTask, CapacityError, KillOutcome, LogAvailability, RunningTaskSnapshot,
-    ShutdownCleanupReport, StopOrigin, TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent,
-    TaskPhase, TaskRecordSnapshot, TaskRegistry, TaskReservation, TaskSnapshot, TaskStartEvent,
-    TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS,
-    MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
+    BackgroundTask, CapacityError, DeliveryProof, DeliveryProofKind, KillOutcome, LogAvailability,
+    ObservationBatch, ObservationProof, RunningTaskSnapshot, ShutdownCleanupReport, StopOrigin,
+    SubmissionAnchor, TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent, TaskOrigin, TaskPhase,
+    TaskRecordSnapshot, TaskRegistration, TaskRegistry, TaskReservation, TaskSnapshot,
+    TaskStartEvent, TaskStatus, TerminationReason, WaitBatch, WaitItem, WaitReason,
+    DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS, MAX_UNDELIVERED_TASKS,
+    SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ClassifierProjection, ImageStore,
-    MutationIntent, ShellDispatchCheck, SnapshotObserver, Tool, ToolContext, ToolControl,
-    ToolOutputDelta, ToolOutputObserver, ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
+    MutationIntent, ShellDispatchCheck, SnapshotObserver, TaskObservation, TaskOperation,
+    TaskVisibleProof, Tool, ToolContext, ToolControl, ToolOutputDelta, ToolOutputObserver,
+    ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
 };

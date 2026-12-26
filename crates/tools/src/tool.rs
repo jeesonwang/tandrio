@@ -1243,8 +1243,88 @@ fn map_local_io(err: std::io::Error) -> BackendError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TaskOperation {
+    GetTaskOutput,
+    KillTask,
+}
+
+/// Byte position of a host-rendered status, never discovered by searching stdout.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaskVisibleProof {
+    pub offset: usize,
+    pub line: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaskObservation {
+    pub operation: TaskOperation,
+    pub task_id: String,
+    /// Effective wait after clamping. Zero means a poll for GetTaskOutput.
+    pub timeout_ms: u64,
+    pub reason: crate::WaitReason,
+    pub wait_timed_out: bool,
+    pub detached: bool,
+    pub cleanup_unconfirmed: bool,
+    pub output_drain_incomplete: bool,
+    pub terminal: Option<crate::TerminationReason>,
+    pub exit_code: Option<i32>,
+    pub visible_proof: Option<TaskVisibleProof>,
+    pub tool_call_id: Option<String>,
+    pub bridged: bool,
+    pub display_id: Option<String>,
+    pub batch_id: Option<String>,
+    pub assistant_offset: Option<usize>,
+    pub raw_index: Option<usize>,
+}
+
+impl TaskObservation {
+    pub(crate) fn new(
+        ctx: &ToolContext,
+        operation: TaskOperation,
+        id: &str,
+        timeout_ms: u64,
+        reason: crate::WaitReason,
+        record: Option<&crate::TaskRecordSnapshot>,
+    ) -> Self {
+        let terminal = record
+            .filter(|_| {
+                matches!(
+                    reason,
+                    crate::WaitReason::Completed | crate::WaitReason::Snapshot
+                )
+            })
+            .and_then(crate::TaskRecordSnapshot::confirmed_termination)
+            .cloned();
+        let exit_code = match terminal {
+            Some(crate::TerminationReason::Exited(c)) => Some(c),
+            _ => None,
+        };
+        Self {
+            operation,
+            task_id: id.to_owned(),
+            timeout_ms,
+            reason,
+            wait_timed_out: reason == crate::WaitReason::Deadline,
+            detached: record.is_some_and(|r| r.detached),
+            cleanup_unconfirmed: record.is_some_and(|r| r.cleanup_unconfirmed),
+            output_drain_incomplete: record.is_some_and(|r| r.output_drain_incomplete),
+            terminal,
+            exit_code,
+            visible_proof: None,
+            tool_call_id: ctx.call_id.clone(),
+            bridged: false,
+            display_id: None,
+            batch_id: None,
+            assistant_offset: None,
+            raw_index: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRunResult {
+    pub task_observations: Vec<TaskObservation>,
     /// Applied by the session only when it accepts this successful result.
     pub file_read_evidence: Option<crate::FileReadEvidence>,
     pub ok: bool,
@@ -1282,6 +1362,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
+            task_observations: Vec::new(),
             outcome: if ok {
                 InvocationOutcome::Succeeded
             } else {
@@ -1322,6 +1403,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
+            task_observations: Vec::new(),
             outcome,
             todo_list: None,
             images: Vec::new(),
@@ -1356,6 +1438,11 @@ pub trait Tool: Send + Sync + 'static {
     fn dynamic_description(&self) -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed(self.description())
     }
+    /// Check execution constraints before permission review, independently of the declared schema.
+    fn validate_preflight(&self, _args: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
+
     fn should_defer(&self) -> bool {
         false
     }

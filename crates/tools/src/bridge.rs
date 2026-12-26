@@ -162,6 +162,36 @@ pub enum FileReadInitialization {
     UnconfirmedRewind,
 }
 
+/// Effective session policy, independent of temporary wake suppression.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundTaskPolicy {
+    pub can_background_bash: bool,
+    pub auto_wake: bool,
+}
+
+impl BackgroundTaskPolicy {
+    pub fn wake_guidance(self) -> &'static str {
+        if self.auto_wake {
+            "Completion may wake an eligible idle session."
+        } else {
+            "Completion will not wake this session."
+        }
+    }
+
+    pub fn guidance(self) -> String {
+        let wake = self.wake_guidance();
+        if !self.can_background_bash {
+            return format!("{wake} Shell commands are foreground only where permitted.");
+        }
+        let check = if self.auto_wake {
+            ""
+        } else {
+            " Before reporting in this turn, wait for ordinary tasks and check terminal status and exit code. Unresolved tasks block normal completion."
+        };
+        format!("{wake}{check} Use detach=true with block_until_ms only for services intended to run across turns. Never detach verification work.")
+    }
+}
+
 pub struct ToolBridge {
     registry: Arc<RwLock<ToolSnapshot>>,
     reviewed_declarations: ReviewedDeclarations,
@@ -178,7 +208,7 @@ pub struct ToolBridge {
     commands: Arc<dyn CommandBackend>,
     interaction: Arc<Mutex<Option<Arc<dyn InteractionHandle>>>>,
     agents: Option<Arc<dyn AgentControl>>,
-    can_background_bash: bool,
+    policy: BackgroundTaskPolicy,
 }
 
 impl ToolBridge {
@@ -199,7 +229,10 @@ impl ToolBridge {
             commands: Arc::new(NativeCommandBackend::new()),
             interaction: Arc::new(Mutex::new(None)),
             agents: None,
-            can_background_bash: true,
+            policy: BackgroundTaskPolicy {
+                can_background_bash: true,
+                auto_wake: true,
+            },
         }
     }
 
@@ -281,6 +314,13 @@ impl ToolBridge {
         self
     }
 
+    /// Bind once during child assembly, before publishing the bridge.
+    pub fn bind_inherited_task_specs(&mut self, specs: Vec<ToolSpec>) {
+        let mut registry = self.registry.write().expect("tool registry");
+        assert!(registry.inherited_task_specs.is_empty());
+        registry.inherited_task_specs = specs.into();
+    }
+
     pub fn reviewed_declarations(&self) -> &ReviewedDeclarations {
         &self.reviewed_declarations
     }
@@ -299,11 +339,24 @@ impl ToolBridge {
     }
 
     pub fn can_background_bash(&self) -> bool {
-        self.can_background_bash
+        self.policy.can_background_bash
     }
 
-    pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
-        self.can_background_bash = enabled;
+    pub fn background_policy(&self) -> BackgroundTaskPolicy {
+        self.policy
+    }
+
+    pub fn with_can_background_bash(self, enabled: bool) -> Self {
+        let policy = BackgroundTaskPolicy {
+            can_background_bash: enabled,
+            ..self.policy
+        };
+        self.with_background_policy(policy)
+    }
+
+    pub fn with_background_policy(mut self, policy: BackgroundTaskPolicy) -> Self {
+        self.policy = policy;
+        let enabled = policy.can_background_bash;
         {
             let mut registry = self.registry.write().expect("tool registry");
             let mut next = registry.clone();
@@ -318,6 +371,7 @@ impl ToolBridge {
                             crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
                         pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
                         can_background_bash: enabled,
+                        auto_wake: policy.auto_wake,
                         defaults_seeded: AtomicBool::new(false),
                     })),
                     origin: ToolOrigin::Builtin,
@@ -548,6 +602,7 @@ impl ToolBridge {
             background_max_runtime: crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
             pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
             can_background_bash: true,
+            auto_wake: true,
             defaults_seeded: AtomicBool::new(false),
         });
         b.register(crate::implementations::task_output::TaskOutputTool {

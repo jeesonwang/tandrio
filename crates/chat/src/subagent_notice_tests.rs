@@ -31,6 +31,7 @@ fn draft(agent: &str, submission: &str, message: impl Into<String>) -> AgentMess
         turn_id: Some(submission.into()),
         status: Some(AgentTurnStatus::Completed),
         body: message.into(),
+        background_tasks: None,
         truncated: false,
     }
 }
@@ -665,6 +666,7 @@ async fn subagent_notice_survives_commit_rules() {
             turn_id: Some("lossy".into()),
             status: Some(AgentTurnStatus::Interrupted),
             body: "keep-me".into(),
+            background_tasks: None,
             truncated: false,
         }),
     ]);
@@ -686,6 +688,7 @@ fn subagent_notice_tail_rules() {
             turn_id: Some("before".into()),
             status: Some(AgentTurnStatus::Errored),
             body: "before-user".into(),
+            background_tasks: None,
             truncated: false,
         }),
         ConversationItem::user("only-user"),
@@ -710,6 +713,7 @@ fn subagent_notice_tail_rules() {
             turn_id: Some("after".into()),
             status: Some(AgentTurnStatus::Completed),
             body: "after-user".into(),
+            background_tasks: None,
             truncated: false,
         }),
     ];
@@ -1219,6 +1223,7 @@ fn agent_msg_draft(
         turn_id: turn_id.map(str::to_string),
         status: (kind == AgentMessageKind::TurnResult).then_some(AgentTurnStatus::Completed),
         body: body.into(),
+        background_tasks: None,
         truncated: false,
     }
 }
@@ -1430,6 +1435,7 @@ async fn append_agent_message_dedups_by_message_id_and_turn_result_and_upgrades_
         turn_id: inflight_draft.turn_id,
         status: inflight_draft.status,
         body: inflight_draft.body,
+        background_tasks: inflight_draft.background_tasks,
         truncated: inflight_draft.truncated,
     });
     let expected_agent_msg_tokens =
@@ -1510,6 +1516,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
         turn_id: None,
         status: None,
         body: "first task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let peer_msg = ConversationItem::AgentMessage(AgentMessageItem {
@@ -1523,6 +1530,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
         turn_id: None,
         status: None,
         body: "peer note".into(),
+        background_tasks: None,
         truncated: false,
     });
     let followup_2 = ConversationItem::AgentMessage(AgentMessageItem {
@@ -1536,6 +1544,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
         turn_id: None,
         status: None,
         body: "second task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let (old_asst, old_tool) = (
@@ -1739,6 +1748,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
         turn_id: None,
         status: None,
         body: "stale parent followup".into(),
+        background_tasks: None,
         truncated: false,
     });
     let fork_all_before_child_task = vec![
@@ -1788,6 +1798,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
         turn_id: Some("p-turn-1".into()),
         status: None,
         body: "inherited parent followup".into(),
+        background_tasks: None,
         truncated: false,
     });
     let unclosed_asst = ConversationItem::assistant("calling spawn", vec![call("c-spawn")]);
@@ -1822,6 +1833,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
         turn_id: None,
         status: None,
         body: "context note".into(),
+        background_tasks: None,
         truncated: false,
     }));
     assert_eq!(last_turn_anchor_index(&mid_turn_fork_items), None);
@@ -1837,6 +1849,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
         turn_id: Some("c-turn-1".into()),
         status: None,
         body: "child initial task".into(),
+        background_tasks: None,
         truncated: false,
     });
     mid_turn_fork_items.push(child_followup.clone());
@@ -1877,6 +1890,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
         turn_id: Some("gc-turn-1".into()),
         status: None,
         body: "grandchild task".into(),
+        background_tasks: None,
         truncated: false,
     });
     idle_gc_items.push(gc_followup);
@@ -1914,6 +1928,7 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
         turn_id: Some("t1".into()),
         status: None,
         body: "turn 1 task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let asst1 = ConversationItem::assistant("running turn 1 tool", vec![call("c-t1")]);
@@ -1930,6 +1945,7 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
         turn_id: Some("t2".into()),
         status: None,
         body: "turn 2 task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let asst2 = ConversationItem::assistant("running turn 2 tool", vec![call("c-t2")]);
@@ -2077,6 +2093,7 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
         turn_id: Some("c-t1".into()),
         status: None,
         body: "child task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let gc_followup_1 = ConversationItem::AgentMessage(AgentMessageItem {
@@ -2090,6 +2107,7 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
         turn_id: Some("gc-t1".into()),
         status: None,
         body: "grandchild task 1".into(),
+        background_tasks: None,
         truncated: false,
     });
     let gc_asst = ConversationItem::assistant("gc work", vec![call("c-gc-1")]);
@@ -2145,6 +2163,7 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
         turn_id: Some("gc-t2".into()),
         status: None,
         body: "grandchild task 2".into(),
+        background_tasks: None,
         truncated: false,
     });
     overlaid.push(gc_followup_2);
@@ -2179,6 +2198,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
         turn_id: Some("t1".into()),
         status: None,
         body: "turn 1 task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let mid_msg = ConversationItem::AgentMessage(AgentMessageItem {
@@ -2192,6 +2212,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
         turn_id: None,
         status: None,
         body: "x".repeat(400),
+        background_tasks: None,
         truncated: false,
     });
     let (kept_asst, kept_tool) = (
@@ -2276,6 +2297,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
         turn_id: Some("t2".into()),
         status: None,
         body: "turn 2 task".into(),
+        background_tasks: None,
         truncated: false,
     });
     let (asst2, tool2) = (
@@ -2347,6 +2369,7 @@ async fn forked_aborted_unpaired_tool_call_compacts_without_concurrent_mutation(
         turn_id: None,
         status: None,
         body: "continue work".into(),
+        background_tasks: None,
         truncated: false,
     })
     .await
@@ -2524,6 +2547,7 @@ fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
         turn_id: Some("turn-m1".into()),
         status: None,
         body: "agent wakeup 1".into(),
+        background_tasks: None,
         truncated: false,
     });
     let a2 = ConversationItem::assistant("a2", vec![call("c2")]);
@@ -2540,6 +2564,7 @@ fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
         turn_id: Some("turn-m2".into()),
         status: None,
         body: "agent wakeup 2".into(),
+        background_tasks: None,
         truncated: false,
     });
     let a3 = ConversationItem::assistant("a3", Vec::new());
@@ -2623,6 +2648,7 @@ fn merge_rewind_history_mixed_compact_then_new_user_preserves_intermediate_agent
         turn_id: Some("turn-m1".into()),
         status: None,
         body: "agent wakeup 1".into(),
+        background_tasks: None,
         truncated: false,
     });
     let a2 = ConversationItem::assistant("a2", Vec::new());
@@ -2637,6 +2663,7 @@ fn merge_rewind_history_mixed_compact_then_new_user_preserves_intermediate_agent
         turn_id: Some("turn-m2".into()),
         status: None,
         body: "agent wakeup 2".into(),
+        background_tasks: None,
         truncated: false,
     });
     let a3 = ConversationItem::assistant("a3", Vec::new());
@@ -2902,4 +2929,1184 @@ async fn poisoned_reopen_failure_preserves_meta_sidecar_and_returns_errors_acros
         .await
         .expect_err("double reopen failure in v4 upgrade push must return Err");
     assert!(matches!(upgrade_err, ChatError::PersistenceFailed(_)));
+}
+
+#[tokio::test]
+async fn bg_contract_delivery_proof_receipt_cannot_confirm_a_different_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("proof.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let first = bg_draft("delivery", "first", "done");
+    let receipt = chat
+        .append_background_task_notice(first.clone())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(chat
+        .append_background_task_notice(bg_draft("delivery", "other", "done"))
+        .await
+        .is_err());
+    assert_eq!(
+        chat.append_background_task_notice(first).await.unwrap(),
+        receipt
+    );
+    assert_eq!(
+        chat.items()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::BackgroundTaskNotice(_)))
+            .count(),
+        1
+    );
+}
+
+fn notice_observation(request: &str, proofs: &[(&str, u64, &str)]) -> tools::ObservationBatch {
+    tools::ObservationBatch {
+        anchor: tools::SubmissionAnchor {
+            session_id: "legacy".into(),
+            branch_id: 0,
+            turn_id: "turn".into(),
+            request_id: request.into(),
+            submit_seq: 0,
+        },
+        deliveries: proofs
+            .iter()
+            .map(|&(delivery, seq, task)| tools::DeliveryProof {
+                owner_session_id: Some("legacy".into()),
+                task_id: task.into(),
+                branch: 0,
+                prompt_index: None,
+                kind: tools::DeliveryProofKind::Notice {
+                    delivery_id: delivery.into(),
+                    notice_seq: seq,
+                },
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_receipt_recovers_members_from_live_or_archived_row() {
+    use crate::usage::{bg_members_key, meta_path_for, read_meta, write_meta_atomic};
+
+    for archive_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let draft = bg_draft("delivery", "a", "done");
+        let receipt = chat
+            .append_background_task_notice(draft.clone())
+            .await
+            .unwrap();
+        if archive_only {
+            chat.capture_rewind_history(&chat.items().await.unwrap())
+                .await
+                .unwrap();
+        }
+        chat.shutdown_history().await.unwrap();
+        if archive_only {
+            let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+            std::fs::write(&path, format!("{system}\n")).unwrap();
+        }
+        let sidecar = meta_path_for(&path);
+        let mut old = read_meta(&sidecar).unwrap().unwrap();
+        old.background_task_ids.clear();
+        let key = bg_members_key("delivery", &receipt.task_ids);
+        assert_eq!(old.notice_receipts.remove(&key), Some(receipt.notice_seq));
+        write_meta_atomic(&sidecar, &old).unwrap();
+
+        let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let before = chat.items().await.unwrap();
+        assert!(chat
+            .lookup_background_task_notice("delivery", &["b".into()])
+            .await
+            .is_err());
+        assert!(chat
+            .append_background_task_notice(bg_draft("delivery", "b", "done"))
+            .await
+            .is_err());
+        assert_eq!(
+            chat.append_background_task_notice(draft).await.unwrap(),
+            receipt
+        );
+        assert_eq!(chat.items().await.unwrap(), before);
+        chat.shutdown_history().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_compacted_receipt_requires_fresh_full_delivery() {
+    use crate::usage::{bg_task_notice_key, meta_path_for, write_meta_atomic, SessionMeta};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.jsonl");
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    std::fs::write(&path, format!("{system}\n")).unwrap();
+    let sidecar = meta_path_for(&path);
+    let mut old = SessionMeta::new(1, 1, Default::default());
+    old.notice_seq_high_water = 7;
+    old.notice_receipts
+        .insert(bg_task_notice_key("delivery"), 7);
+    write_meta_atomic(&sidecar, &old).unwrap();
+
+    let mut draft = bg_draft("delivery", "a", "two tasks");
+    draft.entries.extend(bg_draft("delivery", "b", "").entries);
+    let ids = vec!["a".to_string(), "b".to_string()];
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    for candidate in [&ids[..1], &ids[..]] {
+        assert_eq!(
+            chat.lookup_background_task_notice("delivery", candidate)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    let unverified = notice_observation("request", &[("delivery", 7, "a")]);
+    assert!(matches!(
+        chat.record_observation(unverified).await,
+        Err(ChatError::PreconditionRejected)
+    ));
+    let receipt = chat
+        .append_background_task_notice(draft.clone())
+        .await
+        .unwrap();
+    assert_eq!(receipt.notice_seq, 8);
+    assert_eq!(receipt.task_ids, ids);
+    chat.shutdown_history().await.unwrap();
+
+    // Also recover if the process died after JSONL append but before meta replacement.
+    for stale_meta in [false, true] {
+        if stale_meta {
+            write_meta_atomic(&sidecar, &old).unwrap();
+        }
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            chat.lookup_background_task_notice("delivery", &ids)
+                .await
+                .unwrap(),
+            Some(receipt.notice_seq)
+        );
+        assert!(chat
+            .lookup_background_task_notice("delivery", &["b".into(), "a".into()])
+            .await
+            .is_err());
+        assert!(chat
+            .append_background_task_notice(bg_draft("delivery", "a", "partial"))
+            .await
+            .is_err());
+        assert_eq!(
+            chat.append_background_task_notice(draft.clone())
+                .await
+                .unwrap(),
+            receipt
+        );
+        let items = chat.items().await.unwrap();
+        assert!(matches!(
+            &items[..],
+            [ConversationItem::System(_), ConversationItem::BackgroundTaskNotice(row)]
+                if row.notice_seq == receipt.notice_seq && row.entries == draft.entries
+        ));
+        chat.shutdown_history().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_short_tail_waits_for_full_archive_or_redelivery() {
+    use crate::usage::{bg_members_key, meta_path_for, read_meta, write_meta_atomic};
+    for damaged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let mut draft = bg_draft("delivery", "a", "two tasks");
+        draft.entries.extend(bg_draft("delivery", "b", "").entries);
+        let receipt = chat
+            .append_background_task_notice(draft.clone())
+            .await
+            .unwrap();
+        let mut items = chat.items().await.unwrap().to_vec();
+        chat.capture_rewind_history(&items).await.unwrap();
+        let ConversationItem::BackgroundTaskNotice(row) = items.last_mut().unwrap() else {
+            unreachable!()
+        };
+        row.entries.pop();
+        row.remaining_pending += 1;
+        chat.replace_items(items).await.unwrap();
+        chat.shutdown_history().await.unwrap();
+
+        let archive = crate::persist::rewind_history_path(&path);
+        let original = std::fs::read(&archive).unwrap();
+        if damaged {
+            std::fs::write(&archive, b"invalid json\n").unwrap();
+        } else {
+            std::fs::remove_file(&archive).unwrap();
+        }
+        let sidecar = meta_path_for(&path);
+        let mut old = read_meta(&sidecar).unwrap().unwrap();
+        old.background_task_ids.clear();
+        old.notice_receipts
+            .remove(&bg_members_key("delivery", &receipt.task_ids));
+        write_meta_atomic(&sidecar, &old).unwrap();
+        for _ in 0..2 {
+            let chat = ChatStateHandle::load(path.clone(), "sys".into())
+                .await
+                .unwrap();
+            if !damaged {
+                let (history, _) = chat.task_history().await.unwrap();
+                assert!(
+                    !history.iter().any(|item| matches!(item,
+                        ConversationItem::BackgroundTaskNotice(n) if !n.entries.is_empty()
+                    )),
+                    "an ambiguous prefix must not settle coordinator delivery"
+                );
+                // The next compaction archives the remaining live prefix.
+                // Changing the row's storage location cannot promote it.
+                chat.capture_rewind_history(&chat.items().await.unwrap())
+                    .await
+                    .unwrap();
+            }
+            for ids in [&receipt.task_ids[..1], &receipt.task_ids[..]] {
+                assert_eq!(
+                    chat.lookup_background_task_notice("delivery", ids)
+                        .await
+                        .unwrap(),
+                    None
+                );
+            }
+            chat.shutdown_history().await.unwrap();
+        }
+        if damaged {
+            std::fs::write(&archive, original).unwrap();
+        }
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let confirmed = chat.append_background_task_notice(draft).await.unwrap();
+        assert_eq!(
+            confirmed.notice_seq,
+            receipt.notice_seq + u64::from(!damaged)
+        );
+        chat.shutdown_history().await.unwrap();
+        let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        assert_eq!(
+            chat.lookup_background_task_notice("delivery", &receipt.task_ids)
+                .await
+                .unwrap(),
+            Some(confirmed.notice_seq)
+        );
+        assert!(chat
+            .lookup_background_task_notice("delivery", &receipt.task_ids[..1])
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_repair_near_meta_cap_preserves_receipts_and_observation() {
+    use crate::usage::{meta_path_for, read_meta, write_meta_atomic};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    for i in 0..24 {
+        chat.append_background_task_notice(bg_draft(&format!("delivery-{i}"), "a", "done"))
+            .await
+            .unwrap();
+    }
+    chat.capture_rewind_history(&chat.items().await.unwrap())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    let sidecar = meta_path_for(&path);
+    let mut old = read_meta(&sidecar).unwrap().unwrap();
+    old.background_task_ids.clear();
+    old.notice_receipts
+        .retain(|key, _| !key.starts_with("bg_members\0"));
+    old.cache_lineage.task_prompt_cache_key = Some(String::new());
+    let padding = 16 * 1024 * 1024 - 1024 - serde_json::to_vec(&old).unwrap().len();
+    old.cache_lineage.task_prompt_cache_key = Some("x".repeat(padding));
+    write_meta_atomic(&sidecar, &old).unwrap();
+    drop(old);
+    for _ in 0..2 {
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            chat.lookup_background_task_notice("delivery-0", &["a".into()])
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(chat
+            .lookup_background_task_notice("delivery-0", &["b".into()])
+            .await
+            .is_err());
+        assert_eq!(
+            chat.record_observation(notice_observation("valid", &[("delivery-0", 1, "a")]))
+                .await
+                .unwrap()
+                .submit_seq,
+            1
+        );
+        chat.shutdown_history().await.unwrap();
+        assert!(std::fs::metadata(&sidecar).unwrap().len() <= 16 * 1024 * 1024);
+        let saved = read_meta(&sidecar).unwrap().unwrap();
+        assert_eq!(
+            saved.cache_lineage.task_prompt_cache_key.unwrap().len(),
+            padding
+        );
+        assert_eq!(saved.observations.unwrap().submissions.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_repair_rechecks_redundant_members_after_restart() {
+    use crate::usage::{meta_path_for, read_meta, write_meta_atomic};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fits.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    for i in 0..24 {
+        if i == 23 {
+            // Only the live history can reconstruct the final batch.
+            chat.capture_rewind_history(&chat.items().await.unwrap())
+                .await
+                .unwrap();
+        }
+        let mut draft = bg_draft(&format!("d{i}"), &format!("task-{i}"), "done");
+        draft
+            .entries
+            .extend(bg_draft("unused", &format!("second-{i}"), "").entries);
+        chat.append_background_task_notice(draft).await.unwrap();
+    }
+    chat.shutdown_history().await.unwrap();
+    let sidecar = meta_path_for(&path);
+    let mut old = read_meta(&sidecar).unwrap().unwrap();
+    // The backfill fits on the first load, but leaves less room than the
+    // first observation. Keep the original digests for a later comparison.
+    const CAP: usize = 16 * 1024 * 1024;
+    old.cache_lineage.task_prompt_cache_key = Some(String::new());
+    let padding = CAP - 100 - serde_json::to_vec(&old).unwrap().len();
+    old.cache_lineage.task_prompt_cache_key = Some("x".repeat(padding));
+    let receipts = old.notice_receipts.clone();
+    old.background_task_ids.clear();
+    old.notice_receipts
+        .retain(|key, _| !key.starts_with("bg_members\0"));
+    write_meta_atomic(&sidecar, &old).unwrap();
+    drop(old);
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    assert_eq!(
+        std::fs::metadata(&sidecar).unwrap().len(),
+        (CAP - 100) as u64
+    );
+    for _ in 0..2 {
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert!(chat
+            .lookup_background_task_notice("d0", &["task-0".into()])
+            .await
+            .is_err());
+        assert!(chat
+            .record_observation(notice_observation("wrong", &[("d0", 1, "second-1")]))
+            .await
+            .is_err());
+        // Once the last row leaves the live history its list must remain
+        // on disk. The other 23 lists can still be derived from the archive.
+        chat.replace_items(vec![ConversationItem::system("sys")])
+            .await
+            .unwrap();
+        let valid = notice_observation("valid", &[("d0", 1, "second-0")]);
+        assert_eq!(chat.record_observation(valid).await.unwrap().submit_seq, 1);
+        chat.shutdown_history().await.unwrap();
+        let saved = read_meta(&sidecar).unwrap().unwrap();
+        assert_eq!(saved.notice_receipts, receipts);
+        assert_eq!(saved.background_task_ids["d23"], ["task-23", "second-23"]);
+        assert_eq!(saved.observations.unwrap().submissions.len(), 1);
+        assert_eq!(
+            saved.cache_lineage.task_prompt_cache_key.unwrap().len(),
+            padding
+        );
+        assert!(std::fs::metadata(&sidecar).unwrap().len() <= CAP as u64);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_archive_precedes_shortened_live_row_across_reopens() {
+    use crate::usage::{bg_members_key, meta_path_for, read_meta, write_meta_atomic};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let mut draft = bg_draft("delivery", "a", "two tasks");
+    draft.entries.extend(bg_draft("delivery", "b", "").entries);
+    let receipt = chat
+        .append_background_task_notice(draft.clone())
+        .await
+        .unwrap();
+    let mut items = chat.items().await.unwrap().to_vec();
+    chat.capture_rewind_history(&items).await.unwrap();
+    let ConversationItem::BackgroundTaskNotice(row) = items.last_mut().unwrap() else {
+        panic!("missing notice");
+    };
+    row.entries.pop();
+    row.remaining_pending += 1;
+    chat.replace_items(items).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    let sidecar = meta_path_for(&path);
+    let mut old = read_meta(&sidecar).unwrap().unwrap();
+    old.background_task_ids.clear();
+    let key = bg_members_key("delivery", &receipt.task_ids);
+    assert_eq!(old.notice_receipts.remove(&key), Some(receipt.notice_seq));
+    write_meta_atomic(&sidecar, &old).unwrap();
+
+    for _ in 0..2 {
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert!(chat
+            .lookup_background_task_notice("delivery", &receipt.task_ids[..1])
+            .await
+            .is_err());
+        assert!(chat
+            .append_background_task_notice(bg_draft("delivery", "a", "partial"))
+            .await
+            .is_err());
+        assert_eq!(
+            chat.append_background_task_notice(draft.clone())
+                .await
+                .unwrap(),
+            receipt
+        );
+        chat.shutdown_history().await.unwrap();
+        let saved = read_meta(&sidecar).unwrap().unwrap();
+        assert_eq!(saved.notice_receipts.get(&key), Some(&receipt.notice_seq));
+        assert_eq!(saved.background_task_ids["delivery"], receipt.task_ids);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_shortened_row_cannot_add_a_second_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shortened.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let mut draft = bg_draft("delivery", "a", "two tasks");
+    draft.entries.extend(bg_draft("delivery", "b", "").entries);
+    let receipt = chat
+        .append_background_task_notice(draft.clone())
+        .await
+        .unwrap();
+    let mut items = chat.items().await.unwrap().to_vec();
+    let ConversationItem::BackgroundTaskNotice(row) = items.last_mut().unwrap() else {
+        panic!("missing notice");
+    };
+    row.entries.pop();
+    row.remaining_pending += 1;
+    chat.replace_items(items).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(chat
+        .append_background_task_notice(bg_draft("delivery", "a", "partial"))
+        .await
+        .is_err());
+    assert_eq!(
+        chat.append_background_task_notice(draft).await.unwrap(),
+        receipt
+    );
+}
+
+#[tokio::test]
+async fn bg_contract_delivery_proof_compacted_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("compacted.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let first = bg_draft("delivery", "a", "done");
+    let receipt = chat
+        .append_background_task_notice(first.clone())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    // Model a compacted transcript with only the durable receipt remaining.
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    std::fs::write(&path, format!("{system}\n")).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert_eq!(
+        chat.append_background_task_notice(first).await.unwrap(),
+        receipt
+    );
+    assert!(chat
+        .append_background_task_notice(bg_draft("delivery", "b", "done"))
+        .await
+        .is_err());
+    assert!(!chat
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(_))));
+}
+
+#[tokio::test]
+async fn bg_contract_observation_requires_membership_before_and_after_compaction() {
+    use crate::usage::{meta_path_for, read_meta};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.append_background_task_notice(bg_draft("one", "a", "done"))
+        .await
+        .unwrap();
+    let mut pair = bg_draft("pair", "b", "two tasks");
+    pair.entries.extend(bg_draft("pair", "c", "").entries);
+    chat.append_background_task_notice(pair).await.unwrap();
+    let wrong = notice_observation("wrong", &[("one", 1, "b")]);
+    assert!(matches!(
+        chat.record_observation(wrong.clone()).await,
+        Err(ChatError::PreconditionRejected)
+    ));
+    chat.replace_items(vec![ConversationItem::system("sys")])
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let valid = notice_observation("valid", &[("one", 1, "a"), ("pair", 2, "c")]);
+    assert_eq!(chat.record_observation(valid).await.unwrap().submit_seq, 1);
+    for forged in [
+        wrong,
+        notice_observation("mixed", &[("pair", 2, "b"), ("pair", 2, "a")]),
+        notice_observation("seq", &[("pair", 1, "b")]),
+    ] {
+        assert!(matches!(
+            chat.record_observation(forged).await,
+            Err(ChatError::PreconditionRejected)
+        ));
+    }
+    let saved = read_meta(&meta_path_for(&path)).unwrap().unwrap();
+    let observations = saved.observations.unwrap();
+    assert_eq!(observations.high_water, 1);
+    assert_eq!(observations.submissions.len(), 1);
+    let reordered = notice_observation("reordered", &[("pair", 2, "c"), ("pair", 2, "b")]);
+    assert_eq!(
+        chat.record_observation(reordered).await.unwrap().submit_seq,
+        2
+    );
+}
+
+#[tokio::test]
+async fn bg_contract_digest_only_observation_needs_verified_ordered_group() {
+    use crate::usage::{
+        bg_members_key, bg_task_notice_key, meta_path_for, read_meta, write_meta_atomic,
+        SessionMeta,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.jsonl");
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    std::fs::write(&path, format!("{system}\n")).unwrap();
+    let sidecar = meta_path_for(&path);
+    let mut old = SessionMeta::new(1, 1, Default::default());
+    old.notice_seq_high_water = 3;
+    for (delivery, seq, ids) in [
+        ("pair", 1, vec!["a".to_string(), "b".to_string()]),
+        ("one", 2, vec!["c".to_string()]),
+        ("retry", 3, vec!["d".to_string(), "e".to_string()]),
+    ] {
+        old.notice_receipts
+            .insert(bg_task_notice_key(delivery), seq);
+        old.notice_receipts
+            .insert(bg_members_key(delivery, &ids), seq);
+    }
+    write_meta_atomic(&sidecar, &old).unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let subset = notice_observation("subset", &[("pair", 1, "b")]);
+    for invalid in [
+        subset.clone(),
+        notice_observation("wrong", &[("one", 2, "b")]),
+        notice_observation("reversed", &[("pair", 1, "b"), ("pair", 1, "a")]),
+    ] {
+        assert!(matches!(
+            chat.record_observation(invalid).await,
+            Err(ChatError::PreconditionRejected)
+        ));
+    }
+    assert_eq!(
+        chat.lookup_background_task_notice("retry", &["d".into(), "e".into()])
+            .await
+            .unwrap(),
+        Some(3)
+    );
+    let full = notice_observation(
+        "full",
+        &[
+            ("pair", 1, "a"),
+            ("one", 2, "c"),
+            ("pair", 1, "b"),
+            ("retry", 3, "e"),
+        ],
+    );
+    assert_eq!(chat.record_observation(full).await.unwrap().submit_seq, 1);
+    chat.shutdown_history().await.unwrap();
+
+    let mut saved = read_meta(&sidecar).unwrap().unwrap();
+    assert_eq!(saved.background_task_ids["pair"], ["a", "b"]);
+    // A mismatching list and an old unverified observation cannot prove "x".
+    saved
+        .background_task_ids
+        .insert("pair".into(), vec!["x".into()]);
+    let mut forged = notice_observation("forged", &[("pair", 1, "x")]);
+    forged.anchor.submit_seq = 1;
+    saved
+        .observations
+        .as_mut()
+        .unwrap()
+        .submissions
+        .insert("forged".into(), forged.clone());
+    write_meta_atomic(&sidecar, &saved).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(chat.lookup_observation(forged).await.is_err());
+    // Recover the original group from the matching historical submission.
+    assert_eq!(chat.record_observation(subset).await.unwrap().submit_seq, 2);
+}
+
+#[tokio::test]
+async fn bg_contract_submit_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.append_background_task_notice(bg_draft("d", "b", "ok"))
+        .await
+        .unwrap();
+    let batch = |id: &str| tools::ObservationBatch {
+        anchor: tools::SubmissionAnchor {
+            session_id: "s".into(),
+            branch_id: 0,
+            turn_id: "synthetic".into(),
+            request_id: id.into(),
+            submit_seq: 0,
+        },
+        deliveries: vec![tools::DeliveryProof {
+            owner_session_id: Some("s".into()),
+            task_id: "b".into(),
+            branch: 0,
+            prompt_index: None,
+            kind: tools::DeliveryProofKind::Notice {
+                delivery_id: "d".into(),
+                notice_seq: 1,
+            },
+        }],
+    };
+    let first = chat.record_observation(batch("a")).await.unwrap();
+    let second = chat.record_observation(batch("b")).await.unwrap();
+    assert_ne!(first.submit_seq, second.submit_seq);
+    let prefix = chat.rewind_history().await.unwrap().to_vec();
+    let mut steer = ConversationItem::indexed_user("steer", 1);
+    if let ConversationItem::User(user) = &mut steer {
+        user.interjection = true;
+    }
+    chat.push_items_batch(vec![steer]).await.unwrap();
+    chat.record_observation(batch("c")).await.unwrap();
+    let later = chat.rewind_history().await.unwrap().to_vec();
+    chat.push_indexed_user_message("next".into(), 2)
+        .await
+        .unwrap();
+    chat.record_observation(batch("d")).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    for (items, n) in [(prefix, 2), (later, 3)] {
+        let guard = chat.prepare_rewind(items, format!("cut{n}")).await.unwrap();
+        let view = crate::usage::read_meta(guard.meta_tmp())
+            .unwrap()
+            .unwrap()
+            .observations
+            .unwrap();
+        assert_eq!(view.high_water, 4);
+        assert_eq!(view.submissions.len(), n);
+        guard.abort().await.unwrap();
+        assert!(chat.lookup_observation(batch("d")).await.is_ok());
+    }
+    let (history, book) = chat.task_history().await.unwrap();
+    assert_eq!(book.cuts.len(), 2);
+    let cut = history
+        .iter()
+        .position(|i| matches!(i, ConversationItem::User(_)))
+        .unwrap();
+    let guard = chat
+        .prepare_rewind(history[..cut].to_vec(), "branch".into())
+        .await
+        .unwrap();
+    let mut txn = crate::rewind::prepare_rewind_transaction(
+        &path,
+        dir.path(),
+        "branch".into(),
+        1,
+        &[],
+        &[],
+        guard.conversation_tmp().into(),
+        guard.meta_tmp().into(),
+        guard.history_tmp().into(),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    txn.set_phase(crate::rewind::RewindPhase::Applying)
+        .await
+        .unwrap();
+    guard.commit().await.unwrap();
+    txn.note_session_artifacts_applied();
+    txn.finish_committed().await.unwrap();
+    assert!(chat.record_observation(batch("stale")).await.is_err());
+    let mut next = batch("new");
+    next.anchor.branch_id = 1;
+    assert_eq!(chat.record_observation(next).await.unwrap().submit_seq, 5);
+    chat.shutdown_history().await.unwrap();
+}
+
+#[test]
+fn bg_contract_rewind_proofs_partial_compaction() {
+    let notice = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+        notice_seq: 1,
+        delivery_id: "d".into(),
+        entries: (0..16)
+            .map(|i| bg_draft("d", &format!("b-{i}"), "done").entries.remove(0))
+            .collect(),
+        remaining_pending: 0,
+        summary: String::new(),
+    });
+    let live = crate::fit_conversation_to_budget(vec![notice.clone()], 64);
+    assert!(
+        matches!(live.first(),Some(ConversationItem::BackgroundTaskNotice(n)) if n.entries.len()<16)
+    );
+    for mut archive in [vec![], vec![ConversationItem::indexed_user("first", 1)]] {
+        archive.push(notice.clone());
+        let merged = merge_rewind_history(&archive, &live);
+        assert_eq!(merged, archive);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_report_wire_history() {
+    let chat = open_chat().await;
+    let mut message = draft("agent", "t1", "{}");
+    message.background_tasks = Some(
+        serde_json::from_value(
+            serde_json::json!({"owner_agent_path":"/root/agent","reason":"missing_report"}),
+        )
+        .unwrap(),
+    );
+    chat.append_agent_message(message.clone()).await.unwrap();
+    let mut note = message.clone();
+    note.kind = AgentMessageKind::Message;
+    note.message_id = "ordinary".into();
+    chat.append_agent_message(note).await.unwrap();
+    let path = chat.path();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let restored = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let items = restored.items().await.unwrap();
+    let stored = notices(&items);
+    assert_eq!(stored[0].background_tasks, message.background_tasks);
+    assert!(stored[1].background_tasks.is_none());
+    assert_eq!(
+        crate::usage::estimate_items_tokens(&items[items.len() - 2..]),
+        stored
+            .iter()
+            .map(|m| protocol::agent_message_fragment(m).len())
+            .sum::<usize>()
+            .div_ceil(4) as u64
+    );
+}
+
+#[tokio::test]
+async fn bg_contract_parent_receipt() {
+    let chat = open_chat().await;
+    let mut message = draft("agent", "t1", "{}");
+    message.background_tasks = Some(
+        serde_json::from_value(
+            serde_json::json!({"owner_agent_path":"/root/agent","reason":"missing_report"}),
+        )
+        .unwrap(),
+    );
+    let first = chat.append_agent_message(message.clone()).await.unwrap();
+    assert_eq!(
+        chat.append_agent_message(message.clone())
+            .await
+            .unwrap()
+            .notice_seq,
+        first.notice_seq
+    );
+    message.body.push('!');
+    assert!(chat.append_agent_message(message).await.is_err());
+    assert_eq!(notices(&chat.items().await.unwrap()).len(), 1);
+}
+
+#[tokio::test]
+async fn bg_contract_parent_receipt_restart_repair_and_conflicts() {
+    use crate::usage::{meta_path_for, read_meta, write_meta_atomic};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parent.jsonl");
+    let meta_path = meta_path_for(&path);
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let prefix = chat.rewind_history().await.unwrap().to_vec();
+    let mut message = draft("worker", "t", "{\"result\":true}");
+    message.message_id = "turn-result:sess-worker:t".into();
+    message.background_tasks = Some(
+        serde_json::from_value(
+            serde_json::json!({"owner_agent_path":"/root/worker","reason":"missing_report"}),
+        )
+        .unwrap(),
+    );
+    let seq = chat
+        .append_agent_message(message.clone())
+        .await
+        .unwrap()
+        .notice_seq;
+    let guard = chat
+        .prepare_rewind(prefix, "drop-report".into())
+        .await
+        .unwrap();
+    let candidate = read_meta(guard.meta_tmp()).unwrap().unwrap();
+    assert!(candidate.pending_results.is_empty());
+    assert!(candidate.result_receipts.contains_key(&message.message_id));
+    guard.abort().await.unwrap();
+    assert_eq!(chat.pending_results().await.unwrap().len(), 1);
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let mut meta = read_meta(&meta_path).unwrap().unwrap();
+    meta.result_receipts.clear();
+    meta.pending_results.clear();
+    write_meta_atomic(&meta_path, &meta).unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let mut wrong = message.clone();
+    wrong.recipient_session_id = "other".into();
+    assert!(chat.append_agent_message(wrong).await.is_err());
+    assert_eq!(
+        chat.append_agent_message(message.clone())
+            .await
+            .unwrap()
+            .notice_seq,
+        seq
+    );
+    assert_eq!(notices(&chat.items().await.unwrap()).len(), 1);
+    let pending = chat.pending_results().await.unwrap();
+    assert_eq!(pending, [message.clone().into_item(seq)]);
+    let receipt = pending[0].result_receipt().unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    std::fs::write(&path, format!("{system}\n")).unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    assert_eq!(chat.pending_results().await.unwrap(), pending);
+    let mut wrong = receipt.clone();
+    wrong.version += 1;
+    assert!(chat.observe_results(vec![wrong]).await.is_err());
+    assert_eq!(chat.pending_results().await.unwrap(), pending);
+    chat.observe_results(vec![receipt]).await.unwrap();
+    assert!(chat.pending_results().await.unwrap().is_empty());
+    assert_eq!(
+        chat.append_agent_message(message.clone())
+            .await
+            .unwrap()
+            .notice_seq,
+        seq
+    );
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let mut meta = read_meta(&meta_path).unwrap().unwrap();
+    meta.result_receipts.clear();
+    write_meta_atomic(&meta_path, &meta).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(chat.append_agent_message(message).await.is_err());
+    assert!(notices(&chat.items().await.unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn bg_contract_parent_receipt_meta_write_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parent.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let meta = crate::usage::meta_path_for(&path);
+    let mut msg = draft("child", "t", "正文");
+    msg.background_tasks = Some(
+        serde_json::from_value(
+            serde_json::json!({"owner_agent_path":"/root/child","reason":"missing_report"}),
+        )
+        .unwrap(),
+    );
+    // Upgrade first so the failing replacement targets the receipt, not schema migration.
+    chat.append_agent_message(draft("child", "earlier", "note"))
+        .await
+        .unwrap();
+    let saved = dir.path().join("saved");
+    std::fs::rename(&meta, &saved).unwrap();
+    std::fs::create_dir(&meta).unwrap();
+    assert!(chat.append_agent_message(msg.clone()).await.is_err());
+    assert_eq!(notices(&chat.items().await.unwrap()).len(), 2);
+    let state = chat.inspect_result(msg.clone()).await.unwrap();
+    assert!(state.has_key && !state.confirmed);
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    assert!(matches!(
+        chat.commit_compact(snap.clone(), snap.items.to_vec(), budget(100_000, 1))
+            .await,
+        Err(ChatError::PreconditionRejected)
+    ));
+    std::fs::remove_dir(&meta).unwrap();
+    std::fs::rename(saved, meta).unwrap();
+    chat.append_agent_message(msg.clone()).await.unwrap();
+    assert!(chat.inspect_result(msg).await.unwrap().confirmed);
+    assert_eq!(notices(&chat.items().await.unwrap()).len(), 2);
+    assert_eq!(chat.pending_results().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn bg_contract_fork_all_inherited_result_compacts_after_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut inherited = draft("agent", "t1", "report");
+    inherited.background_tasks = Some(protocol::BackgroundTaskReport {
+        reason: Some(protocol::BackgroundReportReason::MissingReport),
+        owner_agent_path: "/root/agent".into(),
+        ..Default::default()
+    });
+    let mut items = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("earlier"),
+        ConversationItem::AgentMessage(inherited.clone().into_item(9)),
+        ConversationItem::user("last"),
+    ];
+    for child in ["child", "grandchild"] {
+        let path = dir.path().join(format!("{child}.jsonl"));
+        let chat = ChatStateHandle::spawn_forked(path.clone(), items)
+            .await
+            .unwrap();
+        assert!(chat.pending_results().await.unwrap().is_empty());
+        items = chat.items().await.unwrap().to_vec();
+        assert_eq!(
+            notices(&items)[0].background_tasks,
+            inherited.background_tasks
+        );
+        chat.shutdown_history().await.unwrap();
+        drop(chat);
+        let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        assert!(
+            !chat
+                .inspect_result(inherited.clone())
+                .await
+                .unwrap()
+                .confirmed
+        );
+        let snap = chat.snapshot_for_compact().await.unwrap();
+        let candidate = assemble_compacted_history(&snap.items, "summary").unwrap();
+        assert!(
+            chat.commit_compact(snap, candidate, budget(100_000, 1))
+                .await
+                .unwrap()
+                .applied
+        );
+        assert!(
+            chat.append_agent_message(draft("fresh", "t2", "result"))
+                .await
+                .unwrap()
+                .notice_seq
+                > 9
+        );
+        chat.shutdown_history().await.unwrap();
+    }
+}
+
+fn report_draft(sender: &str, turn: &str) -> AgentMessageDraft {
+    let mut msg = draft(sender, turn, "verification incomplete");
+    msg.message_id = format!("turn-result:{}:{turn}", msg.sender_session_id);
+    msg.background_tasks = Some(protocol::BackgroundTaskReport {
+        reason: Some(protocol::BackgroundReportReason::MissingReport),
+        owner_agent_path: msg.sender_path.clone(),
+        ..Default::default()
+    });
+    msg
+}
+
+#[tokio::test]
+async fn bg_contract_inherited_result_cannot_be_claimed_by_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child.jsonl");
+    let msg = report_draft("agent", "T1");
+    let items = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("earlier"),
+        ConversationItem::AgentMessage(msg.clone().into_item(9)),
+        ConversationItem::user("last"),
+    ];
+    let mut chat = ChatStateHandle::spawn_forked(path.clone(), items)
+        .await
+        .unwrap();
+    for round in 0..2 {
+        let inspection = chat.inspect_result(msg.clone()).await.unwrap();
+        assert!(inspection.inherited && inspection.has_key && !inspection.confirmed);
+        let mut alias = msg.clone();
+        alias.sender_session_id = "other".into();
+        for replay in [msg.clone(), alias] {
+            assert!(matches!(
+                chat.append_agent_message(replay).await,
+                Err(ChatError::PreconditionRejected)
+            ));
+        }
+        assert!(chat.pending_results().await.unwrap().is_empty());
+        assert!(!chat.inspect_result(msg.clone()).await.unwrap().confirmed);
+        if round == 0 {
+            let snap = chat.snapshot_for_compact().await.unwrap();
+            let candidate = assemble_compacted_history(&snap.items, "summary").unwrap();
+            chat.commit_compact(snap, candidate, budget(100_000, 1))
+                .await
+                .unwrap();
+            chat.shutdown_history().await.unwrap();
+            drop(chat);
+            chat = ChatStateHandle::load(path.clone(), "sys".into())
+                .await
+                .unwrap();
+        }
+    }
+    let mut local = report_draft("worker", "T1");
+    local.recipient_session_id = "child".into();
+    chat.append_agent_message(local.clone()).await.unwrap();
+    assert!(chat.inspect_result(local.clone()).await.unwrap().confirmed);
+    assert_eq!(chat.pending_results().await.unwrap().len(), 1);
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+
+    // Simulate a prior release accepting the same inherited message as
+    // local. Repair only the matching stale claim and keep the local one.
+    let sidecar = crate::usage::meta_path_for(&path);
+    let mut bad = crate::usage::read_meta(&sidecar).unwrap().unwrap();
+    let copied = msg.clone().into_item(9);
+    bad.result_receipts
+        .insert(msg.message_id.clone(), copied.result_receipt().unwrap());
+    bad.pending_results.insert(msg.message_id.clone(), copied);
+    crate::usage::write_meta_atomic(&sidecar, &bad).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(!chat.inspect_result(msg.clone()).await.unwrap().confirmed);
+    assert!(chat.inspect_result(local.clone()).await.unwrap().confirmed);
+    let pending = chat.pending_results().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message_id, local.message_id);
+    let repaired = crate::usage::read_meta(&sidecar).unwrap().unwrap();
+    assert!(!repaired.result_receipts.contains_key(&msg.message_id));
+    assert!(!repaired.pending_results.contains_key(&msg.message_id));
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_child_only_migrates_the_verified_prefix() {
+    use crate::usage::{meta_path_for, read_meta, write_meta_atomic};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child.jsonl");
+    let meta_path = meta_path_for(&path);
+    let boundary = "<fork_context agent_path=\"/root/child\" session_id=\"child\" role=\"worker\">\nInherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n</fork_context>";
+    let msg = report_draft("agent", "inherited");
+    let mut local = report_draft("worker", "local");
+    local.recipient_session_id = "child".into();
+    let mut followup = draft("parent", "first", "run");
+    followup.kind = AgentMessageKind::Followup;
+    followup.recipient_session_id = "child".into();
+    let items = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("earlier"),
+        ConversationItem::AgentMessage(msg.clone().into_item(9)),
+        ConversationItem::system_reminder(boundary),
+        ConversationItem::AgentMessage(followup.into_item(10)),
+    ];
+    let chat = ChatStateHandle::spawn_forked(path.clone(), items)
+        .await
+        .unwrap();
+    chat.append_agent_message(local.clone()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let mut legacy = read_meta(&meta_path).unwrap().unwrap();
+    legacy
+        .notice_receipts
+        .retain(|k, _| !k.starts_with("inherited_result\0"));
+    legacy.pending_results.clear();
+    legacy.result_receipts.clear();
+    write_meta_atomic(&meta_path, &legacy).unwrap();
+
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.bind_fork_boundary(boundary.into(), boundary.into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        chat.append_agent_message(msg.clone()).await,
+        Err(ChatError::PreconditionRejected)
+    ));
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    let candidate = assemble_compacted_history(&snap.items, "summary").unwrap();
+    assert!(matches!(
+        chat.commit_compact(snap, candidate, budget(100_000, 1))
+            .await,
+        Err(ChatError::PreconditionRejected)
+    ));
+    chat.append_agent_message(local.clone()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    let meta = read_meta(&meta_path).unwrap().unwrap();
+    assert_eq!(meta.pending_results.len(), 1);
+    assert_eq!(
+        meta.notice_receipts
+            .get(&format!("inherited_result\0{}", msg.message_id)),
+        Some(&9)
+    );
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    chat.bind_fork_boundary(boundary.into(), boundary.into())
+        .await
+        .unwrap();
+    assert!(chat.inspect_result(local).await.unwrap().confirmed);
+    assert!(!chat.inspect_result(msg).await.unwrap().confirmed);
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    let candidate = assemble_compacted_history(&snap.items, "summary").unwrap();
+    assert!(
+        chat.commit_compact(snap, candidate, budget(100_000, 1))
+            .await
+            .unwrap()
+            .applied
+    );
 }

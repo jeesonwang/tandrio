@@ -60,6 +60,212 @@ pub enum AgentTurnStatus {
     Interrupted,
 }
 
+/// Why the host could not complete verification or obtain a fresh report.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundReportReason {
+    ReminderLimit,
+    MaxTurns,
+    Stationarity,
+    ContextLimit,
+    DeliveryError,
+    MissingReport,
+}
+
+/// Frozen task state, separate from the outcome of the agent turn.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundReportStatus {
+    Running,
+    Completed,
+    Failed,
+    TimedOut,
+    StoppedByUser,
+    StoppedByModel,
+    SessionClosed,
+    InterruptedOnRestart,
+    Unknown,
+}
+
+/// Exact lifecycle phase at the time the host froze a task report.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundReportPhase {
+    Starting,
+    Running,
+    Draining,
+    Terminal,
+}
+
+/// Stop source without raw wait errors or command output.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundReportTermination {
+    Exited,
+    Signaled,
+    TimedOut,
+    UserStopped,
+    ModelStopped,
+    SessionClosed,
+    InterruptedOnRestart,
+    WaitError,
+    Unknown,
+}
+
+/// One task from a host snapshot. Use background_command_summary for commands.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskReportEntry {
+    pub task_id: String,
+    pub status: BackgroundReportStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<BackgroundReportPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<BackgroundReportTermination>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cleanup_unconfirmed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub output_drain_incomplete: bool,
+}
+
+/// Host-owned verification result, also usable by a root session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskReport {
+    pub owner_agent_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<BackgroundReportReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_running: Vec<BackgroundTaskReportEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_finished: Vec<BackgroundTaskReportEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<BackgroundTaskReportEntry>,
+}
+
+impl BackgroundTaskReport {
+    /// Plain host diagnostics for human displays. Recheck summaries on replay.
+    pub fn display_lines(&self, closing: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(reason) = self.reason {
+            lines.push(format!(
+                "Background verification: {}",
+                json!(reason).as_str().unwrap_or("unknown")
+            ));
+        }
+        for (label, tasks) in [
+            ("Unresolved", &self.unresolved),
+            (
+                if closing {
+                    "Detached, will stop when this session closes"
+                } else {
+                    "Detached, still running"
+                },
+                &self.detached_running,
+            ),
+            (
+                "Detached, finished but not yet observed",
+                &self.detached_finished,
+            ),
+        ] {
+            for task in tasks {
+                let id: String = task.task_id.chars().filter(|c| !c.is_control()).collect();
+                let mut line = format!("{label} · {id} · {:?}", task.status);
+                if let Some(reason) = task.termination_reason {
+                    line.push_str(&format!(" ({reason:?})"));
+                }
+                if let Some(code) = task.exit_code {
+                    line.push_str(&format!(" exit {code}"));
+                }
+                if let Some(signal) = task.signal {
+                    line.push_str(&format!(" signal {signal}"));
+                }
+                if task.cleanup_unconfirmed {
+                    line.push_str(" · cleanup unconfirmed");
+                }
+                if task.output_drain_incomplete {
+                    line.push_str(" · output drain incomplete");
+                }
+                if let Some(summary) = &task.command_summary {
+                    line.push_str(" · ");
+                    line.push_str(&background_command_summary(summary));
+                }
+                lines.push(line);
+            }
+        }
+        lines
+    }
+
+    /// Bind the tree path and prefer blocking evidence and finished services
+    /// over stale running entries if a snapshot repeats an ID.
+    pub fn for_owner(mut self, path: &str) -> Option<Self> {
+        let mut seen = std::collections::HashSet::new();
+        for group in [
+            &mut self.unresolved,
+            &mut self.detached_finished,
+            &mut self.detached_running,
+        ] {
+            group.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+            group.retain_mut(|entry| {
+                if !seen.insert(entry.task_id.clone()) {
+                    return false;
+                }
+                if let Some(summary) = &mut entry.command_summary {
+                    *summary = background_command_summary(summary);
+                }
+                true
+            });
+        }
+        if seen.is_empty() && self.reason.is_none() {
+            return None;
+        }
+        self.owner_agent_path = path.to_owned();
+        Some(self)
+    }
+}
+
+impl AgentMessageDraft {
+    /// Only host turn results may carry reports. Never derive them from body text.
+    pub fn with_background_tasks(mut self, report: Option<BackgroundTaskReport>) -> Self {
+        self.background_tasks = match self.kind {
+            AgentMessageKind::TurnResult => report.and_then(|r| r.for_owner(&self.sender_path)),
+            AgentMessageKind::Message | AgentMessageKind::Followup => None,
+        };
+        self
+    }
+}
+
+/// Summarize a registered shell command using only known public words.
+/// Never echo arbitrary executable names, environment assignments or arguments.
+pub fn background_command_summary(command: &str) -> String {
+    let mut words = command.split_ascii_whitespace();
+    let program = words.next().unwrap_or_default();
+    let summary = match (program, words.next()) {
+        ("cargo", Some(action @ ("test" | "check" | "build" | "run" | "clippy" | "fmt"))) => {
+            format!("cargo {action}")
+        }
+        ("npm" | "pnpm" | "yarn", Some("run")) => match words.next() {
+            Some(script @ ("dev" | "watch" | "test" | "build" | "start")) => {
+                format!("{program} run {script}")
+            }
+            _ => program.to_owned(),
+        },
+        (
+            "npm" | "pnpm" | "yarn" | "cargo" | "python" | "python3" | "pytest" | "node" | "rustc"
+            | "go" | "make" | "bash" | "sh" | "zsh" | "sleep" | "curl" | "git" | "docker" | "uv",
+            _,
+        ) => program.to_owned(),
+        _ => "[redacted]".to_owned(),
+    };
+    // The vocabulary above is ASCII and each allowed combination fits in 128 bytes.
+    debug_assert!(summary.len() <= 128);
+    summary
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentMessageItem {
     pub notice_seq: u64,
@@ -74,8 +280,66 @@ pub struct AgentMessageItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentTurnStatus>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<BackgroundTaskReport>,
     #[serde(default)]
     pub truncated: bool,
+}
+
+/// Content-bound acknowledgement of one host report in the recipient history.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResultReceipt {
+    pub recipient_session_id: String,
+    pub message_id: String,
+    pub sender_session_id: String,
+    pub turn_id: String,
+    pub status: AgentTurnStatus,
+    pub notice_seq: u64,
+    pub version: u32,
+    pub digest: String,
+}
+
+impl AgentMessageItem {
+    /// Version one hashes the ordered serde struct, including both paths and the complete report.
+    pub fn result_receipt(&self) -> Option<ResultReceipt> {
+        use sha2::{Digest, Sha256};
+        if self.kind != AgentMessageKind::TurnResult || self.notice_seq == 0 {
+            return None;
+        }
+        self.background_tasks.as_ref()?;
+        let version = 1u32;
+        let digest = Sha256::digest(serde_json::to_vec(&(version, self)).ok()?);
+        Some(ResultReceipt {
+            recipient_session_id: self.recipient_session_id.clone(),
+            message_id: self.message_id.clone(),
+            sender_session_id: self.sender_session_id.clone(),
+            turn_id: self.turn_id.clone()?,
+            status: self.status?,
+            notice_seq: self.notice_seq,
+            version,
+            digest: format!("{digest:x}"),
+        })
+    }
+}
+
+impl AgentMessageDraft {
+    /// Bind the exact transport version to the recipient's history sequence.
+    pub fn into_item(self, notice_seq: u64) -> AgentMessageItem {
+        AgentMessageItem {
+            notice_seq,
+            message_id: self.message_id,
+            sender_session_id: self.sender_session_id,
+            sender_path: self.sender_path,
+            recipient_session_id: self.recipient_session_id,
+            recipient_path: self.recipient_path,
+            kind: self.kind,
+            turn_id: self.turn_id,
+            status: self.status,
+            body: self.body,
+            background_tasks: self.background_tasks,
+            truncated: self.truncated,
+        }
+    }
 }
 
 /// Agent message fields before the recipient chat actor assigns `notice_seq`.
@@ -92,6 +356,8 @@ pub struct AgentMessageDraft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentTurnStatus>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<BackgroundTaskReport>,
     #[serde(default)]
     pub truncated: bool,
 }
@@ -116,6 +382,7 @@ pub enum BackgroundTaskNoticeStatus {
     StoppedByModel,
     SessionClosed,
     InterruptedOnRestart,
+    WaitError,
     Unknown,
 }
 
@@ -175,6 +442,8 @@ pub struct BackgroundTaskNoticeDraft {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundTaskNoticeReceipt {
+    pub delivery_id: String,
+    pub task_ids: Vec<String>,
     pub notice_seq: u64,
 }
 

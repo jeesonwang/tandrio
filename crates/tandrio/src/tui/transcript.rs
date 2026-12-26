@@ -101,6 +101,7 @@ pub enum TranscriptEntry {
         message_id: String,
         sender: String,
         body: String,
+        report_lines: Vec<String>,
         collapsed: bool,
     },
     SubagentRow {
@@ -220,6 +221,7 @@ enum PendingPermission {
 pub(super) enum MirroredEntry {
     Thought(String),
     Assistant(String, DateTime<Local>),
+    BackgroundReport(std::sync::Arc<protocol::BackgroundTaskReport>),
     Error(String),
 }
 
@@ -547,6 +549,7 @@ impl TranscriptModel {
                 body,
                 truncated,
                 is_result,
+                background_tasks,
             } => {
                 if !message_id.is_empty()
                     && self.entries.iter().any(|entry| {
@@ -556,8 +559,19 @@ impl TranscriptModel {
                 {
                     return;
                 }
-                let entry =
-                    agent_message_entry(self.alloc_id(), message_id, sender_path, body, *truncated);
+                let report_lines = background_tasks
+                    .as_ref()
+                    .filter(|_| *is_result)
+                    .map(|report| report.display_lines(false))
+                    .unwrap_or_default();
+                let entry = agent_message_entry(
+                    self.alloc_id(),
+                    message_id,
+                    sender_path,
+                    body,
+                    *truncated,
+                    report_lines,
+                );
                 let position = is_result
                     .then(|| {
                         self.entries.iter().position(|entry| match entry {
@@ -704,7 +718,9 @@ impl TranscriptModel {
             SessionEvent::Error { message } => {
                 self.system(message, SystemKind::Error);
             }
-            SessionEvent::TurnEnded { outcome, .. } => {
+            SessionEvent::TurnEnded {
+                outcome, report, ..
+            } => {
                 self.finish_thought(tick);
                 self.finish_assistant();
                 self.settle_unfinished_tools(match outcome {
@@ -712,6 +728,27 @@ impl TranscriptModel {
                     _ => InvocationOutcome::Failed,
                 });
                 self.apply_turn_ended(outcome, tick);
+                if let Some(report) = report
+                    .as_deref()
+                    .filter(|r| r.owner_agent_path == self.owner_agent_path.as_str())
+                {
+                    // A provider refusal carries its own stop cause. Its frozen
+                    // report can have blockers without a background reason.
+                    if let TurnOutcome::Error { message } = outcome {
+                        let already_shown = matches!(self.entries.last(),
+                            Some(TranscriptEntry::System { text, kind: SystemKind::Error, .. }) if text == message);
+                        // ChildMirror adds its own sanitized failure exactly once.
+                        if report.owner_agent_path == "/root"
+                            && !already_shown
+                            && (report.reason.is_some() || !report.unresolved.is_empty())
+                        {
+                            self.system(message, SystemKind::Error);
+                        }
+                    }
+                    for line in report.display_lines(false) {
+                        self.system(&line, SystemKind::Info);
+                    }
+                }
                 self.turn_started = None;
                 self.live_tool_start = EntryId(self.next_entry_id);
                 self.replay_tools_in_active_turn.clear();
@@ -1247,7 +1284,7 @@ impl TranscriptModel {
         for index in 0..=items.len() {
             if let Some(extra) = mirrored_before.remove(&index) {
                 for row in extra {
-                    entries.push(match row {
+                    let entry = match row {
                         MirroredEntry::Thought(text) => self.history_thought(Some(text), None),
                         MirroredEntry::Assistant(text, time) => TranscriptEntry::Assistant {
                             id: self.alloc_id(),
@@ -1255,12 +1292,25 @@ impl TranscriptModel {
                             time: Some(format_timestamp(time)),
                             live: false,
                         },
+                        MirroredEntry::BackgroundReport(report) => {
+                            if report.owner_agent_path == self.owner_agent_path.as_str() {
+                                for text in report.display_lines(false) {
+                                    entries.push(TranscriptEntry::System {
+                                        id: self.alloc_id(),
+                                        text,
+                                        kind: SystemKind::Info,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
                         MirroredEntry::Error(text) => TranscriptEntry::System {
                             id: self.alloc_id(),
                             text,
                             kind: SystemKind::Error,
                         },
-                    });
+                    };
+                    entries.push(entry);
                 }
             }
             let Some(item) = items.get(index) else { break };
@@ -1289,7 +1339,12 @@ impl TranscriptModel {
                                 if sender.is_empty() || sender == self.owner_agent_path.as_str() {
                                     continue;
                                 }
-                                if !msg.body.trim().is_empty() {
+                                let report_lines = msg
+                                    .background_tasks
+                                    .as_ref()
+                                    .map(|report| report.display_lines(false))
+                                    .unwrap_or_default();
+                                if !msg.body.trim().is_empty() || !report_lines.is_empty() {
                                     replies.entry(sender.clone()).or_default().push(
                                         agent_message_entry(
                                             self.alloc_id(),
@@ -1297,6 +1352,7 @@ impl TranscriptModel {
                                             &sender,
                                             &msg.body,
                                             msg.truncated,
+                                            report_lines,
                                         ),
                                     );
                                 }
@@ -1333,6 +1389,7 @@ impl TranscriptModel {
                                             &msg.sender_path,
                                             &msg.body,
                                             msg.truncated,
+                                            Vec::new(),
                                         ));
                                     }
                                     continue;
@@ -3094,6 +3151,7 @@ fn agent_message_entry(
     path: &str,
     body: &str,
     truncated: bool,
+    report_lines: Vec<String>,
 ) -> TranscriptEntry {
     let mut body = sanitize_user_visible(body.trim());
     if truncated {
@@ -3107,6 +3165,7 @@ fn agent_message_entry(
                 .unwrap_or(path.trim_start_matches('/')),
         ),
         body,
+        report_lines,
         collapsed: true,
     }
 }
@@ -4126,6 +4185,7 @@ mod tests {
         );
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "Hi".into(),
@@ -4492,12 +4552,73 @@ mod tests {
     }
 
     #[test]
+    fn bg_contract_refusal_shows_unresolved_error_once() {
+        let report: protocol::BackgroundTaskReport = serde_json::from_value(serde_json::json!({
+            "owner_agent_path": "/root",
+            "unresolved": [{"task_id":"b-42","status":"running"}]
+        }))
+        .unwrap();
+        let message = "后台任务验证未完成，模型拒绝继续。";
+        let mut t = TranscriptModel::default();
+        t.begin_turn(tick());
+        t.apply_event(
+            &SessionEvent::TurnEnded {
+                report: Some(std::sync::Arc::new(report)),
+                prompt_id: "original".into(),
+                outcome: TurnOutcome::Error {
+                    message: message.into(),
+                },
+            },
+            now(),
+            tick(),
+        );
+        assert_eq!(
+            t.entries()
+                .iter()
+                .filter(|entry| matches!(entry,TranscriptEntry::System{text,..} if text==message))
+                .count(),
+            1
+        );
+        assert!(t.entries().iter().any(
+            |entry| matches!(entry,TranscriptEntry::System{text,..} if text.contains("b-42"))
+        ));
+    }
+
+    #[test]
+    fn bg_contract_headless_and_root_report_use_same_frozen_reason() {
+        let mut t = TranscriptModel::default();
+        t.begin_turn(tick());
+        let report = protocol::BackgroundTaskReport {
+            owner_agent_path: "/root".into(),
+            reason: Some(protocol::BackgroundReportReason::MissingReport),
+            ..Default::default()
+        };
+        t.apply_event(
+            &SessionEvent::TurnEnded {
+                report: Some(std::sync::Arc::new(report)),
+                prompt_id: "original".into(),
+                outcome: TurnOutcome::Error {
+                    message: "后台任务验证未完成，缺少重新评估后的报告。".into(),
+                },
+            },
+            now(),
+            tick(),
+        );
+        let count = |needle: &str| {
+            t.entries().iter().filter(|entry| matches!(entry,TranscriptEntry::System{text,..} if text.contains(needle))).count()
+        };
+        assert_eq!(count("missing_report"), 1);
+        assert_eq!(count("后台任务验证未完成"), 1);
+    }
+
+    #[test]
     fn completed_adds_worked_cancelled_does_not() {
         let mut t = TranscriptModel::default();
         t.begin_turn(tick());
         t.echo_user("hi", now());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),
@@ -4516,6 +4637,7 @@ mod tests {
         t.echo_user("hi", now());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Cancelled,
             },
@@ -5047,6 +5169,7 @@ mod tests {
         t.echo_user("queued", now());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),
@@ -5588,6 +5711,7 @@ mod tests {
         t.begin_turn(start);
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),
@@ -5619,6 +5743,7 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::StationarityEnded,
             },
@@ -5634,6 +5759,7 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::MaxTurnsReached { limit: 3 },
             },
@@ -5648,6 +5774,7 @@ mod tests {
         t.begin_turn(tick());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Error {
                     message: "nope".into(),
@@ -5722,6 +5849,7 @@ mod tests {
         t.begin_turn(tick());
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Empty,
             },
@@ -5736,6 +5864,7 @@ mod tests {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: "x".into(),
@@ -6984,6 +7113,7 @@ mod tests {
             ),
             (
                 SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: "p".into(),
                     outcome: TurnOutcome::Cancelled,
                 },
@@ -6991,6 +7121,7 @@ mod tests {
             ),
             (
                 SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: "p".into(),
                     outcome: TurnOutcome::Empty,
                 },

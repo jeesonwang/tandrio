@@ -9,7 +9,8 @@ use super::store::{valid_session_id, AgentRecord, SubagentStore, AGENT_RECORD_VE
 pub struct SubagentBoot {
     pub store: SubagentStore,
     pub records: Vec<AgentRecord>,
-    pub(super) pending_mail: Vec<(uuid::Uuid, protocol::AgentMessageDraft)>,
+    pub(super) pending_mail: Vec<super::store::PendingResultMail>,
+    pub(super) high_water: HashMap<String, u64>,
 }
 
 impl SubagentBoot {
@@ -18,6 +19,7 @@ impl SubagentBoot {
             store,
             records: Vec::new(),
             pending_mail: Vec::new(),
+            high_water: HashMap::new(),
         }
     }
 
@@ -121,10 +123,18 @@ impl SubagentBoot {
         }
 
         let pending_mail = store.pending_mail()?;
+        let mut high_water = store.mail_high_water()?;
+        for mail in &pending_mail {
+            let entry = high_water
+                .entry(mail.identity.recipient_session_id.clone())
+                .or_default();
+            *entry = (*entry).max(mail.identity.inbox_seq);
+        }
         Ok(Self {
             store,
             records,
             pending_mail,
+            high_water,
         })
     }
 }
@@ -655,6 +665,7 @@ mod tests {
 
     fn write_test_fork_surface(store: &SubagentStore, record: &AgentRecord) {
         let surface = crate::subagents::config::ForkRequestSurface {
+            origins: None,
             effective_system_prompt: "SYSTEM".to_string(),
             system_spans: Vec::new(),
             tool_specs: Vec::new(),
@@ -752,6 +763,7 @@ mod tests {
             uninitialized_tombstone: false,
             undelivered_result_reason: None,
             last_turn_full_message: None,
+            last_turn_background_report: None,
             last_turn_full_truncated: false,
         }
     }

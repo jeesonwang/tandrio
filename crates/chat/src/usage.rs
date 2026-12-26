@@ -414,8 +414,33 @@ impl CacheLineage {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationCut {
+    pub branch_id: u64,
+    pub user_id: String,
+    pub submit_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationBook {
+    #[serde(default)]
+    pub branch_id: u64,
+    #[serde(default)]
+    pub cuts: BTreeMap<String, ObservationCut>,
+    #[serde(default)]
+    pub discarded_tasks: std::collections::BTreeSet<String>,
+    pub high_water: u64,
+    pub submissions: BTreeMap<String, tools::ObservationBatch>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_results: BTreeMap<String, protocol::AgentMessageItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub result_receipts: BTreeMap<String, protocol::ResultReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observations: Option<ObservationBook>,
     pub schema_version: u32,
     #[serde(default)]
     pub next_prompt_index: u64,
@@ -429,6 +454,13 @@ pub struct SessionMeta {
     pub notice_seq_high_water: u64,
     #[serde(default)]
     pub notice_receipts: BTreeMap<String, u64>,
+    // Ordered task IDs checked against bg_members before use.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub background_task_ids: BTreeMap<String, Vec<String>>,
+    // Recompute which lists are recoverable on each load. Existing digests
+    // and fresh delivery receipts are never optional.
+    #[serde(skip)]
+    rebuilt_members: BTreeMap<String, RebuiltMembership>,
     #[serde(flatten)]
     pub cache_lineage: CacheLineage,
 }
@@ -436,6 +468,9 @@ pub struct SessionMeta {
 impl SessionMeta {
     pub fn new(next_prompt_index: u64, jsonl_item_count: u64, usage: TokenLedger) -> Self {
         Self {
+            result_receipts: BTreeMap::new(),
+            pending_results: BTreeMap::new(),
+            observations: None,
             schema_version: persist::META_SCHEMA_VERSION,
             next_prompt_index,
             jsonl_item_count,
@@ -443,13 +478,50 @@ impl SessionMeta {
             history_epoch: 0,
             notice_seq_high_water: 0,
             notice_receipts: BTreeMap::new(),
+            background_task_ids: BTreeMap::new(),
+            rebuilt_members: BTreeMap::new(),
             cache_lineage: CacheLineage::default(),
+        }
+    }
+
+    /// A history fork copies display rows, never the source session's mailbox
+    /// or task ownership. Mark only copied reports, including the rewind archive.
+    /// A compaction may shorten their bodies but preserves message id and seq.
+    pub(crate) fn reset_for_history_fork(&mut self, items: &[ConversationItem]) {
+        self.pending_results.clear();
+        self.result_receipts.clear();
+        self.observations = None;
+        self.notice_receipts.clear();
+        self.background_task_ids.clear();
+        self.rebuilt_members.clear();
+        for item in items {
+            let seq = match item {
+                ConversationItem::AgentMessage(row) => {
+                    if row.background_tasks.is_some() {
+                        self.notice_receipts
+                            .insert(inherited_result_key(&row.message_id), row.notice_seq);
+                    }
+                    row.notice_seq
+                }
+                ConversationItem::BackgroundTaskNotice(row) => row.notice_seq,
+                _ => continue,
+            };
+            self.notice_seq_high_water = self.notice_seq_high_water.max(seq);
         }
     }
 
     pub(crate) fn with_cache_lineage(mut self, cache_lineage: CacheLineage) -> Self {
         self.cache_lineage = cache_lineage;
         self
+    }
+
+    pub(crate) fn with_book(mut self, epoch: u64, book: &NoticeBook) -> Self {
+        self.result_receipts = book.result_receipts.clone();
+        self.pending_results = book.pending_results.clone();
+        self.observations = book.observations.clone();
+        self.background_task_ids = book.background_task_ids.clone();
+        self.rebuilt_members = book.rebuilt_members.clone();
+        self.with_notice_state(epoch, book.high_water, book.receipts.clone())
     }
 
     pub fn with_notice_state(
@@ -465,8 +537,271 @@ impl SessionMeta {
     }
 }
 
+/// Durable launch identity, independent of provider call-ID reuse.
+pub fn background_launch(result: &protocol::ToolResultItem) -> Option<tools::ExecuteDisplay> {
+    let meta = tools::parse_executed_tool_metadata(result.display.as_ref())?;
+    if meta.origin != tools::ExecutedToolOrigin::Builtin
+        || meta.name != "bash"
+        || result.ok != Some(true)
+    {
+        return None;
+    }
+    let tools::ToolDisplayData::Execute(display) =
+        serde_json::from_value(result.display.clone()?).ok()?
+    else {
+        return None;
+    };
+    let id = display.task_id.as_ref()?;
+    let line = format!("task_id: {id}");
+    (!id.is_empty() && result.content.lines().any(|l| l == line)).then_some(display)
+}
+
+/// Pre-proof history can establish delivery only from a confirmed builtin
+/// with one matching terminal status line. Display hints alone are insufficient.
+pub fn legacy_task_exit(result: &protocol::ToolResultItem) -> Option<(String, i32)> {
+    let meta = tools::parse_executed_tool_metadata(result.display.as_ref())?;
+    if result.ok == Some(false)
+        || meta.origin != tools::ExecutedToolOrigin::Builtin
+        || !matches!(meta.name.as_str(), "get_task_output" | "kill_task")
+    {
+        return None;
+    }
+    let display = result.display.as_ref()?;
+    if display.get("task_delivery").is_some() {
+        return None;
+    }
+    let tools::ToolDisplayData::Task(display) = serde_json::from_value(display.clone()).ok()?
+    else {
+        return None;
+    };
+    let [task] = display.tasks.as_slice() else {
+        return None;
+    };
+    let code = match task.status {
+        tools::ToolDisplayStatus::Completed { exit_code: Some(0) } => 0,
+        tools::ToolDisplayStatus::Failed { exit_code: Some(c) } if c != 0 => c,
+        _ => return None,
+    };
+    let status = format!("exit: {code}");
+    // Walk only the historical host footer, never search task stdout for an exit.
+    let mut footer = result.content.lines().rev().peekable();
+    footer.next_if(|line| line.starts_with("output_file: "));
+    footer.next_if(|line| line.starts_with("log_availability: "));
+    footer.next_if_eq(&"output_drain_incomplete: true");
+    let reason = format!("termination_reason: exited ({code})");
+    footer.next_if_eq(&reason.as_str());
+    (footer.next()? == status).then(|| (task.id.clone(), code))
+}
+
 pub fn bg_task_notice_key(delivery_id: &str) -> String {
     format!("bg_task\0{delivery_id}")
+}
+
+fn bg_members_prefix(delivery_id: &str) -> String {
+    format!("bg_members\0{delivery_id}\0")
+}
+
+pub(crate) fn notice_groups(
+    batch: &tools::ObservationBatch,
+) -> BTreeMap<(&str, u64), Vec<&String>> {
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for proof in &batch.deliveries {
+        if let tools::DeliveryProofKind::Notice {
+            delivery_id,
+            notice_seq,
+        } = &proof.kind
+        {
+            groups
+                .entry((delivery_id.as_str(), *notice_seq))
+                .or_default()
+                .push(&proof.task_id);
+        }
+    }
+    groups
+}
+
+/// Keep ordered membership alongside the delivery receipt even after compact
+/// removes the row. Length prefixes disambiguate identifiers containing separators.
+pub(crate) fn bg_members_key<'a>(
+    delivery_id: &str,
+    task_ids: impl IntoIterator<Item = &'a String>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for id in task_ids {
+        digest.update((id.len() as u64).to_be_bytes());
+        digest.update(id.as_bytes());
+    }
+    format!("{}{:x}", bg_members_prefix(delivery_id), digest.finalize())
+}
+
+// Distinct from both the normal dedup key and an acknowledgement to a sender.
+fn inherited_result_key(message_id: &str) -> String {
+    format!("inherited_result\0{message_id}")
+}
+
+impl NoticeBook {
+    pub(crate) fn bg_memberships(&self, delivery_id: &str) -> impl Iterator<Item = (&str, u64)> {
+        let prefix = bg_members_prefix(delivery_id);
+        let start = prefix.len();
+        self.receipts
+            .range(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            // A longer delivery id may itself contain a separator.
+            .filter(move |(key, _)| !key[start..].contains('\0'))
+            .map(|(key, &seq)| (key.as_str(), seq))
+    }
+
+    pub(crate) fn verifies_notice(&self, row: &protocol::BackgroundTaskNoticeItem) -> bool {
+        let id = &row.delivery_id;
+        let Some(ids) = self.background_task_ids.get(id) else {
+            return false;
+        };
+        let mut proofs = self.bg_memberships(id);
+        self.receipts.get(&bg_task_notice_key(id)) == Some(&row.notice_seq)
+            && proofs.next().is_some_and(|(_, seq)| seq == row.notice_seq)
+            && proofs.next().is_none()
+            && ids
+                .iter()
+                .take(row.entries.len())
+                .eq(row.entries.iter().map(|e| &e.task_id))
+    }
+
+    // Only repair active receipts. The working tail can be a shorter prefix
+    // of the archived batch, so consult the original before the live row.
+    pub(crate) fn repair_bg_memberships(
+        &mut self,
+        archive: &[ConversationItem],
+        live: &[ConversationItem],
+    ) -> bool {
+        let mut changed = false;
+        for item in archive.iter().chain(live) {
+            let ConversationItem::BackgroundTaskNotice(row) = item else {
+                continue;
+            };
+            let id = &row.delivery_id;
+            if row.notice_seq == 0
+                || row.entries.is_empty()
+                || self.receipts.get(&bg_task_notice_key(id)) != Some(&row.notice_seq)
+                || self.rebuilt_members.contains_key(id)
+            {
+                continue;
+            }
+            // A new archive can itself be a copy of a shortened live row.
+            // Without an independent digest a nonzero remainder is ambiguous.
+            let new_digest = self.bg_memberships(id).next().is_none();
+            if new_digest && row.remaining_pending != 0 {
+                continue;
+            }
+            let key = bg_members_key(id, row.entries.iter().map(|e| &e.task_id));
+            if new_digest {
+                self.receipts.insert(key, row.notice_seq);
+            } else if self.receipts.get(&key) != Some(&row.notice_seq)
+                || self.bg_memberships(id).nth(1).is_some()
+            {
+                continue;
+            }
+            // Even a previously persisted list is redundant if this exact
+            // ordered batch still exists. A prefix cannot replace that list.
+            self.rebuilt_members.insert(
+                id.clone(),
+                RebuiltMembership {
+                    seq: row.notice_seq,
+                    new_digest,
+                },
+            );
+            self.background_task_ids
+                .entry(id.clone())
+                .or_insert_with(|| {
+                    changed = true;
+                    row.entries.iter().map(|e| e.task_id.clone()).collect()
+                });
+        }
+        changed
+    }
+
+    // A rewrite can remove the only complete row after load. Revoke the
+    // space-saving flag before writing metadata if it can no longer be rebuilt.
+    pub(crate) fn retain_recoverable_members(
+        &mut self,
+        archive: &[ConversationItem],
+        live: &[ConversationItem],
+    ) {
+        if self.rebuilt_members.is_empty() {
+            return;
+        }
+        let mut recoverable = std::collections::BTreeSet::new();
+        for item in archive.iter().chain(live) {
+            let ConversationItem::BackgroundTaskNotice(row) = item else {
+                continue;
+            };
+            let id = &row.delivery_id;
+            if self.rebuilt_members.get(id).is_some_and(|source| {
+                source.seq == row.notice_seq && (!source.new_digest || row.remaining_pending == 0)
+            }) && self.background_task_ids.get(id).is_some_and(|ids| {
+                ids.iter()
+                    .eq(row.entries.iter().map(|entry| &entry.task_id))
+            }) {
+                recoverable.insert(id.as_str());
+            }
+        }
+        if let Some(book) = &self.observations {
+            for batch in book.submissions.values() {
+                for ((id, seq), tasks) in notice_groups(batch) {
+                    if self
+                        .rebuilt_members
+                        .get(id)
+                        .is_some_and(|source| !source.new_digest && source.seq == seq)
+                        && self
+                            .background_task_ids
+                            .get(id)
+                            .is_some_and(|ids| ids.iter().eq(tasks))
+                    {
+                        recoverable.insert(id);
+                    }
+                }
+            }
+        }
+        self.rebuilt_members
+            .retain(|id, _| recoverable.contains(id.as_str()));
+    }
+
+    // Keep the id reserved even after the inherited row leaves the live tail.
+    pub(crate) fn inherited_seq(&self, message_id: &str) -> Option<u64> {
+        self.receipts
+            .get(&inherited_result_key(message_id))
+            .copied()
+    }
+
+    pub(crate) fn mark_inherited_result(&mut self, row: &protocol::AgentMessageItem) -> bool {
+        if row.background_tasks.is_none()
+            || row.kind != AgentMessageKind::TurnResult
+            || self.inherited_seq(&row.message_id).is_some()
+        {
+            return false;
+        }
+        self.high_water = self.high_water.max(row.notice_seq);
+        self.receipts
+            .insert(inherited_result_key(&row.message_id), row.notice_seq);
+        true
+    }
+
+    // Earlier versions could repair a copied row as if it were local.
+    // Never discard a different receipt just because its id collides.
+    pub(crate) fn drop_inherited_claims(&mut self) -> bool {
+        let old = (self.pending_results.len(), self.result_receipts.len());
+        let inherited =
+            |id: &str, seq: u64| self.receipts.get(&inherited_result_key(id)) == Some(&seq);
+        self.pending_results
+            .retain(|id, row| !inherited(id, row.notice_seq));
+        self.result_receipts
+            .retain(|id, row| !inherited(id, row.notice_seq));
+        old != (self.pending_results.len(), self.result_receipts.len())
+    }
+
+    pub(crate) fn is_inherited_result(&self, row: &protocol::AgentMessageItem) -> bool {
+        self.inherited_seq(&row.message_id) == Some(row.notice_seq)
+    }
 }
 
 pub fn agent_message_key(message_id: &str) -> String {
@@ -491,26 +826,98 @@ pub(crate) fn agent_message_dedup_key(
     agent_message_key(message_id)
 }
 
+/// The writer distinguishes an exact receipt from a legacy key requiring row repair.
+pub struct ResultInspection {
+    /// Historical rows can neither acknowledge nor repair a local delivery.
+    pub inherited: bool,
+    pub has_key: bool,
+    pub confirmed: bool,
+    pub budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RebuiltMembership {
+    seq: u64,
+    new_digest: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoticeBook {
+    rebuilt_members: BTreeMap<String, RebuiltMembership>,
+    pub pending_results: BTreeMap<String, protocol::AgentMessageItem>,
+    pub result_receipts: BTreeMap<String, protocol::ResultReceipt>,
+    pub observations: Option<ObservationBook>,
     pub high_water: u64,
     pub receipts: BTreeMap<String, u64>,
+    pub background_task_ids: BTreeMap<String, Vec<String>>,
 }
 
 /// Raise the high-water to the JSONL and add missing keys. Keys absent from the
 /// JSONL stay, because compact may have summarized those notices. A seq conflict
 /// for the same key invalidates the authoritative usage baseline.
 pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> (NoticeBook, bool) {
+    let (mut book, invalidate) = reconcile_notice_keys(meta, items);
+    book.repair_bg_memberships(&[], items);
+    (book, invalidate)
+}
+
+// Startup may persist prompt-index repairs before loading rewind history.
+// Defer reconstructing missing membership until both histories are available.
+pub(crate) fn reconcile_notice_keys(
+    meta: &SessionMeta,
+    items: &[ConversationItem],
+) -> (NoticeBook, bool) {
     let mut book = NoticeBook {
+        rebuilt_members: BTreeMap::new(),
+        result_receipts: meta.result_receipts.clone(),
+        pending_results: meta.pending_results.clone(),
+        observations: meta.observations.clone(),
         high_water: meta.notice_seq_high_water,
         receipts: meta.notice_receipts.clone(),
+        background_task_ids: BTreeMap::new(),
     };
+    for (id, ids) in &meta.background_task_ids {
+        if let Some(&seq) = book.receipts.get(&bg_task_notice_key(id)) {
+            if seq != 0 && book.receipts.get(&bg_members_key(id, ids)) == Some(&seq) {
+                book.background_task_ids.insert(id.clone(), ids.clone());
+            }
+        }
+    }
+    // Older submissions did not check individual tasks. Only a complete
+    // group matching both the original sequence and digest is evidence.
+    if let Some(observations) = &meta.observations {
+        for batch in observations.submissions.values() {
+            for ((id, seq), tasks) in notice_groups(batch) {
+                if seq != 0
+                    && !book.rebuilt_members.contains_key(id)
+                    && book.receipts.get(&bg_task_notice_key(id)) == Some(&seq)
+                    && book
+                        .receipts
+                        .get(&bg_members_key(id, tasks.iter().copied()))
+                        == Some(&seq)
+                {
+                    book.rebuilt_members.insert(
+                        id.to_owned(),
+                        RebuiltMembership {
+                            seq,
+                            new_digest: false,
+                        },
+                    );
+                    book.background_task_ids
+                        .entry(id.to_owned())
+                        .or_insert_with(|| tasks.into_iter().cloned().collect());
+                }
+            }
+        }
+    }
     let mut invalidate = false;
     for item in items {
-        let (key, notice_seq) = match item {
-            ConversationItem::BackgroundTaskNotice(notice) => {
-                (bg_task_notice_key(&notice.delivery_id), notice.notice_seq)
-            }
+        let (key, notice_seq, legacy) = match item {
+            ConversationItem::BackgroundTaskNotice(notice) => (
+                bg_task_notice_key(&notice.delivery_id),
+                notice.notice_seq,
+                book.bg_memberships(&notice.delivery_id).next().is_none(),
+            ),
             ConversationItem::AgentMessage(msg) => (
                 agent_message_dedup_key(
                     msg.kind,
@@ -519,12 +926,18 @@ pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> 
                     msg.turn_id.as_deref(),
                 ),
                 msg.notice_seq,
+                false,
             ),
             _ => continue,
         };
-        if let Some(existing) = book.receipts.get(&key) {
+        if let Some(existing) = book.receipts.get_mut(&key) {
             if *existing != notice_seq {
                 invalidate = true;
+                // A fresh retry may have reached JSONL before replacing
+                // the legacy delivery-only receipt in the sidecar.
+                if legacy && notice_seq > *existing {
+                    *existing = notice_seq;
+                }
             }
         } else {
             book.receipts.insert(key, notice_seq);
@@ -552,12 +965,61 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<Option<SessionMeta>>
     Ok(Some(meta))
 }
 
+pub(crate) fn encoded_meta(meta: &SessionMeta) -> std::io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    if bytes.len() > MAX_META_FILE_BYTES && !meta.rebuilt_members.is_empty() {
+        // Keep verified members in the writer. Defer only the redundant
+        // backfill, including on later observation writes in this session.
+        drop(bytes);
+        let mut compact = meta.clone();
+        for (id, rebuilt) in &meta.rebuilt_members {
+            if compact.notice_receipts.get(&bg_task_notice_key(id)) != Some(&rebuilt.seq) {
+                continue;
+            }
+            if let Some(ids) = compact.background_task_ids.remove(id) {
+                if rebuilt.new_digest {
+                    compact.notice_receipts.remove(&bg_members_key(id, &ids));
+                }
+            }
+        }
+        bytes = serde_json::to_vec(&compact).map_err(std::io::Error::other)?;
+    }
+    if bytes.len() > MAX_META_FILE_BYTES {
+        return Err(std::io::Error::other("session meta exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
 pub fn write_meta_file(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    let bytes = encoded_meta(meta)?;
     persist::write_private_bytes(path, &bytes)
+}
+
+/// Preparation may outlive a dropped receiver. Only the serial actor
+/// can publish the staged file, never the blocking worker.
+pub(crate) struct StagedObservation(std::path::PathBuf);
+
+impl Drop for StagedObservation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl StagedObservation {
+    pub(crate) fn prepare(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<Self> {
+        let tmp = Self(path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7())));
+        let bytes = encoded_meta(meta)?;
+        persist::write_private_bytes(&tmp.0, &bytes)?;
+        Ok(tmp)
+    }
+
+    pub(crate) fn publish(self, path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::rename(&self.0, path)?;
+        persist::sync_parent_dir(path)
+    }
 }
 
 pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {
@@ -571,7 +1033,7 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
         name.push(".tmp");
         path.with_file_name(name)
     };
-    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    let bytes = encoded_meta(meta)?;
     let staged = {
         use std::io::Write;
         let mut file = persist::open_private_create_sync(&tmp)?;

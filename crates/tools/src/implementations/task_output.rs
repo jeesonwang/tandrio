@@ -74,11 +74,16 @@ fn trim_output_tail_for_budget(output: &str, budget: usize) -> &str {
     tail
 }
 
-fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot, max_bytes: usize) -> String {
-    let rec = tasks.record_snapshot(id);
-    let output_file = task_output_file(tasks, id, rec.as_ref());
+fn snapshot_text(
+    tasks: &TaskRegistry,
+    id: &str,
+    snap: &TaskSnapshot,
+    rec: Option<&crate::TaskRecordSnapshot>,
+    max_bytes: usize,
+) -> String {
+    let output_file = task_output_file(tasks, id, rec);
     let has_persistent_store = tasks.log_store().is_some_and(|store| store.is_persistent());
-    let effective_avail = rec.as_ref().map(|r| {
+    let effective_avail = rec.map(|r| {
         if !has_persistent_store && r.log_availability == crate::tasks::LogAvailability::Available {
             crate::tasks::LogAvailability::Unavailable
         } else {
@@ -86,41 +91,14 @@ fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot, max_bytes:
         }
     });
 
-    let mut meta = String::new();
-    let status_line = if let Some(ref r) = rec {
-        if r.phase == crate::tasks::TaskPhase::Draining {
-            "draining".to_string()
-        } else {
-            snap.status.as_line()
+    let mut meta = match rec {
+        Some(r) if r.phase == crate::TaskPhase::Draining => "draining".to_owned(),
+        Some(r) if r.phase == crate::TaskPhase::Terminal && r.confirmed_termination().is_none() => {
+            "unconfirmed".to_owned()
         }
-    } else {
-        snap.status.as_line()
+        _ => snap.status.as_line(),
     };
-    meta.push_str(&status_line);
-
-    if let Some(ref r) = rec {
-        if let Some(ref term) = r.termination {
-            let term_str = match term {
-                crate::tasks::TerminationReason::Exited(c) => format!("exited ({c})"),
-                crate::tasks::TerminationReason::Signaled(s) => format!("signaled ({s})"),
-                crate::tasks::TerminationReason::TimedOut => "timed_out".to_string(),
-                crate::tasks::TerminationReason::UserStopped => "user_stopped".to_string(),
-                crate::tasks::TerminationReason::ModelStopped => "model_stopped".to_string(),
-                crate::tasks::TerminationReason::SessionClosed => "session_closed".to_string(),
-                crate::tasks::TerminationReason::InterruptedOnRestart => {
-                    "interrupted_on_restart".to_string()
-                }
-                crate::tasks::TerminationReason::WaitError(e) => format!("wait_error: {e}"),
-                crate::tasks::TerminationReason::Unknown => "unknown".to_string(),
-            };
-            meta.push_str(&format!("\ntermination_reason: {term_str}"));
-        }
-        if r.cleanup_unconfirmed {
-            meta.push_str("\ncleanup_unconfirmed: true");
-        }
-        if r.output_drain_incomplete {
-            meta.push_str("\noutput_drain_incomplete: true");
-        }
+    if let Some(r) = rec {
         let log_avail_str = match effective_avail.as_ref().unwrap_or(&r.log_availability) {
             crate::tasks::LogAvailability::Available => "available",
             crate::tasks::LogAvailability::Unavailable => "unavailable",
@@ -133,9 +111,7 @@ fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot, max_bytes:
         meta.push_str(&format!("\noutput_file: {}", path.display()));
     }
 
-    let already_truncated = rec
-        .as_ref()
-        .is_some_and(|r| r.output_bytes > snap.output.len() as u64)
+    let already_truncated = rec.is_some_and(|r| r.output_bytes > snap.output.len() as u64)
         || snap.output.contains("\n\n[truncated ");
 
     let plain = if snap.output.is_empty() {
@@ -191,14 +167,6 @@ fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot, max_bytes:
         out.truncate(end);
     }
     out
-}
-
-fn is_finished(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot) -> bool {
-    if let Some(rec) = tasks.record_snapshot(id) {
-        rec.phase == crate::tasks::TaskPhase::Terminal
-    } else {
-        !snap.status.is_running()
-    }
 }
 
 fn task_item(id: &str, snap: Option<&TaskSnapshot>, not_found: String) -> TaskItem {
@@ -265,7 +233,7 @@ impl Tool for TaskOutputTool {
         "task output log poll wait background bash status"
     }
 
-    async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
+    async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let ids = resolve_task_ids(&args.task_ids);
         if ids.is_empty() {
             return ToolRunResult::new(
@@ -286,13 +254,11 @@ impl Tool for TaskOutputTool {
 
         let waits = args.timeout.is_some_and(|ms| ms > 0);
         let timeout = args.timeout.unwrap_or(0).min(MAX_WAIT_MS);
-        let results = if waits {
-            self.tasks.wait_all(&ids, timeout).await
-        } else {
-            ids.iter()
-                .map(|id| (id.clone(), self.tasks.snapshot(id)))
-                .collect()
-        };
+        let results = self
+            .tasks
+            .wait_all_with_reason(&ids, timeout, &ctx.cancel)
+            .await
+            .items;
 
         if let Some(store) = self.tasks.log_store() {
             if store.is_persistent() {
@@ -301,38 +267,19 @@ impl Tool for TaskOutputTool {
             }
         }
 
-        if ids.len() == 1 {
-            let id = &ids[0];
-            return match results.into_iter().next().and_then(|(_, snap)| snap) {
-                Some(snap) => with_task_display(
-                    ToolRunResult::new(
-                        true,
-                        snapshot_text(&self.tasks, id, &snap, MAX_DISPLAY_BYTES),
-                        format!("get_task_output {id}"),
-                    ),
-                    vec![task_item(id, Some(&snap), String::new())],
-                ),
-                None => {
-                    let message = self.tasks.not_found_message(id, false);
-                    with_task_display(
-                        ToolRunResult::new(false, message.clone(), "unknown task"),
-                        vec![task_item(id, None, message)],
-                    )
-                }
-            };
-        }
-
         let total = results.len();
         let completed = results
             .iter()
-            .filter(|(id, snap)| {
-                snap.as_ref()
-                    .is_some_and(|s| is_finished(&self.tasks, id, s))
+            .filter(|item| {
+                item.record
+                    .as_ref()
+                    .is_some_and(|r| r.phase == crate::TaskPhase::Terminal)
             })
             .count();
         let mode = if waits { "wait_all" } else { "poll" };
         let summary_line = format!("{completed}/{total} tasks completed ({mode})");
-        let mut sections = Vec::new();
+        let mut text = String::new();
+        let mut observations = Vec::with_capacity(total);
         let mut tasks = Vec::with_capacity(results.len());
         // Reserve room for headers, separators, and summary so every task fits in 16 KiB.
         let fixed_overhead = total * 80 + summary_line.len() + 32;
@@ -342,33 +289,74 @@ impl Tool for TaskOutputTool {
             .unwrap_or(0)
             .max(256);
         let mut suggested_ids = false;
-        for (id, snap) in &results {
-            match snap {
+        let mut ok = true;
+        let mut summary = summary_line;
+        for item in results {
+            let id = &item.task_id;
+            let mut observation = crate::TaskObservation::new(
+                ctx,
+                crate::TaskOperation::GetTaskOutput,
+                id,
+                timeout,
+                item.reason,
+                item.record.as_ref(),
+            );
+            let label = clamp_display_text(id, 80);
+            if total > 1 {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!("=== {label} ===\n"));
+            }
+            match item.snapshot {
                 Some(snap) => {
-                    sections.push(format!(
-                        "=== {id} ===\n{}",
-                        snapshot_text(&self.tasks, id, snap, per_task_budget)
+                    let budget = if total == 1 {
+                        summary = format!("get_task_output {id}");
+                        MAX_DISPLAY_BYTES
+                    } else {
+                        per_task_budget
+                    };
+                    let start = text.len();
+                    crate::presentation::append_terminal_line(
+                        &mut text,
+                        &mut observation,
+                        item.record.as_ref(),
+                        budget,
+                    );
+                    let remaining = budget - (text.len() - start);
+                    text.push_str(&snapshot_text(
+                        &self.tasks,
+                        id,
+                        &snap,
+                        item.record.as_ref(),
+                        remaining,
                     ));
-                    tasks.push(task_item(id, Some(snap), String::new()));
+                    tasks.push(task_item(id, Some(&snap), String::new()));
                 }
                 None => {
+                    if total == 1 {
+                        ok = false;
+                        summary = "unknown task".into();
+                    }
                     let message = if suggested_ids {
                         "Task not found.".to_owned()
                     } else {
                         suggested_ids = true;
                         self.tasks.not_found_message(id, false)
                     };
-                    let label = clamp_display_text(id, 80);
-                    sections.push(format!("=== {label} ===\n{message}"));
+                    text.push_str(&message);
                     tasks.push(task_item(&label, None, message));
                 }
             }
+            observations.push(observation);
         }
-        sections.push(summary_line.clone());
-        with_task_display(
-            ToolRunResult::new(true, sections.join("\n\n"), summary_line),
-            tasks,
-        )
+        if total > 1 {
+            text.push_str("\n\n");
+            text.push_str(&summary);
+        }
+        let mut result = with_task_display(ToolRunResult::new(ok, text, summary), tasks);
+        result.task_observations = observations;
+        result
     }
 }
 
@@ -485,6 +473,61 @@ mod tests {
             std::env::temp_dir(),
             tokio_util::sync::CancellationToken::new(),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_contract_late_exit_shows_snapshot_without_wait_proof() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        for (cancel, exit, wait) in [(false, 0, "deadline"), (true, 7, "cancelled")] {
+            let tasks = Arc::new(TaskRegistry::new());
+            let id = tasks.register_reserved(
+                tasks.reserve_capacity().unwrap(),
+                "test".into(),
+                0,
+                Default::default(),
+                None,
+            );
+            let tool = TaskOutputTool {
+                tasks: tasks.clone(),
+            };
+            let context = ctx();
+            let args = |ms| TaskOutputArgs {
+                task_ids: vec![id.clone()],
+                timeout: Some(ms),
+            };
+            let mut query = std::pin::pin!(tool.run(&context, args(10)));
+            assert!(query
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            tokio::time::advance(std::time::Duration::from_millis(11)).await;
+            if cancel {
+                context.cancel.cancel();
+            }
+            tasks
+                .commit_terminal(
+                    &id,
+                    crate::TerminationReason::Exited(exit),
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+            let result = query.await;
+            let obs = &result.task_observations[0];
+            assert!(result.prompt_text.contains(&format!("wait_reason: {wait}")));
+            assert!(result
+                .prompt_text
+                .contains(&format!("termination_reason: exited ({exit})")));
+            assert!(result.prompt_text.contains("timeout:0"));
+            assert!(obs.terminal.is_none() && obs.visible_proof.is_none());
+            assert_eq!(obs.wait_timed_out, !cancel);
+            let poll = tool.run(&ctx(), args(0)).await;
+            assert_eq!(poll.task_observations[0].exit_code, Some(exit));
+            assert!(poll.task_observations[0].visible_proof.is_some());
+        }
     }
 
     #[tokio::test]
@@ -725,7 +768,9 @@ mod tests {
         );
 
         // Evicted log omits output_file and explains eviction.
-        let _ = store.mark_delivered(&id_b);
+        tasks.mark_delivered(&id_b);
+        assert!(!store.evict_delivered_log(&id_b));
+        tasks.mark_observed(crate::ObservationProof::for_test(&id_b));
         assert!(store.evict_delivered_log(&id_b));
         let evicted = tool
             .run(

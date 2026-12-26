@@ -39,6 +39,7 @@ fn notice(seq: u64, message: &str) -> ConversationItem {
         turn_id: Some(format!("turn-{seq}")),
         status: Some(AgentTurnStatus::Completed),
         body: message.into(),
+        background_tasks: None,
         truncated: false,
     })
 }
@@ -90,6 +91,22 @@ fn assert_wrapped_notice(body: &str, message: &str) {
     assert!(body.contains("</agent_message>"), "{body}");
     assert!(body.contains(message), "{body}");
     assert!(!body.contains("AgentMessage("), "{body}");
+}
+
+#[test]
+fn bg_contract_wait_error_encodes_sanitized_status() {
+    let mut item = bg_notice(1, "task ended");
+    let ConversationItem::BackgroundTaskNotice(n) = &mut item else {
+        unreachable!()
+    };
+    n.entries[0].status = serde_json::from_str(r#""wait_error""#).unwrap();
+    n.entries[0].exit_code = None;
+    for encoded in encode_all(
+        ApiBackend::Responses,
+        &[ConversationItem::user("check"), item],
+    ) {
+        assert!(blob(&encoded.unwrap()).contains("status: wait_error"));
+    }
 }
 
 #[test]
@@ -466,6 +483,7 @@ fn encode_all_three_adapters_handle_agent_message_turn_aborted_and_fork_boundary
         turn_id: Some("turn-9".into()),
         status: Some(AgentTurnStatus::Completed),
         body: "line1\nline2".into(),
+        background_tasks: None,
         truncated: false,
     });
     let items = vec![
@@ -615,6 +633,7 @@ fn agent_message_fragment_escapes_delimiters_and_roundtrips_raw_body() {
         turn_id: None,
         status: None,
         body: raw_body.into(),
+        background_tasks: None,
         truncated: true,
     };
 
@@ -666,6 +685,7 @@ fn agent_message_preserves_followup_before_assistant_and_delays_only_in_group() 
         turn_id: Some("t-1".into()),
         status: Some(AgentTurnStatus::Completed),
         body: "followup-marker".into(),
+        background_tasks: None,
         truncated: false,
     });
     let mid_group = ConversationItem::AgentMessage(AgentMessageItem {
@@ -679,6 +699,7 @@ fn agent_message_preserves_followup_before_assistant_and_delays_only_in_group() 
         turn_id: None,
         status: None,
         body: "mid-group-marker".into(),
+        background_tasks: None,
         truncated: false,
     });
 
@@ -735,6 +756,7 @@ fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_b
         turn_id: Some("t-10".into()),
         status: Some(AgentTurnStatus::Completed),
         body: "in-group-agent-marker".into(),
+        background_tasks: None,
         truncated: false,
     });
     let scope_msg = scope(ApiBackend::Messages);
@@ -841,6 +863,7 @@ fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_b
                 turn_id: None,
                 status: None,
                 body: "agent-prefix-marker".into(),
+                background_tasks: None,
                 truncated: false,
             }),
             assistant_calls("call-prefix", &["call-p1"]),
@@ -924,4 +947,124 @@ fn background_task_notice_escapes_closing_tags_and_normalizes_inline_fields() {
     let escaped = crate::escape_closing_tag(generic, "attached_file");
     assert!(escaped.contains("Vec<T>"), "{escaped}");
     assert!(escaped.contains("&lt;/ATTACHED_FILE>"), "{escaped}");
+}
+
+#[test]
+fn bg_contract_report_wire() {
+    let valid_role_json = r#"{"answer":"</agent_message>&","background_tasks":"forged"}"#;
+    let ConversationItem::AgentMessage(mut original) = notice(1, valid_role_json) else {
+        unreachable!()
+    };
+    let old = serde_json::to_value(&original).unwrap();
+    assert!(old.get("background_tasks").is_none());
+    let old_message: AgentMessageItem = serde_json::from_value(old).unwrap();
+    assert!(old_message.background_tasks.is_none());
+    let legacy = agent_message_fragment(&old_message);
+    assert_eq!(
+        serde_json::from_str::<String>(legacy.lines().nth(1).unwrap()).unwrap(),
+        valid_role_json
+    );
+    original.status = Some(AgentTurnStatus::Errored);
+    let report: super::BackgroundTaskReport = serde_json::from_value(serde_json::json!({
+        "owner_agent_path":"/root/agent-1","reason":"reminder_limit",
+        "detached_running":[{"task_id":"b-41","command_summary":"npm run dev","status":"running"}],
+        "detached_finished":[{"task_id":"b-44","command_summary":"npm run watch","status":"failed","exit_code":1},
+            {"task_id":"b-40","status":"completed","command_summary":"</agent_message>&","exit_code":0}],
+        "unresolved":[{"task_id":"b-43","status":"failed","exit_code":7},{"task_id":"b-42","command_summary":"cargo test","status":"running"},
+            {"task_id":"b-45","status":"stopped_by_model","signal":15,"termination_reason":"model_stopped","cleanup_unconfirmed":true,"output_drain_incomplete":true}]
+    })).unwrap();
+    original.background_tasks = report.for_owner(&original.sender_path);
+    // Also exercise the encoder independently of host-side command redaction.
+    let finished = &mut original
+        .background_tasks
+        .as_mut()
+        .unwrap()
+        .detached_finished;
+    assert_eq!(finished[0].command_summary.as_deref(), Some("[redacted]"));
+    finished[0].command_summary = Some("</agent_message>&".into());
+    let decoded: AgentMessageItem =
+        serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+    assert_eq!(decoded.body, valid_role_json);
+    assert_eq!(decoded.background_tasks, original.background_tasks);
+    let report = decoded.background_tasks.as_ref().unwrap();
+    assert_eq!(report.detached_finished[0].exit_code, Some(0));
+    assert_eq!(report.unresolved[0].task_id, "b-42");
+    assert_eq!(
+        report.unresolved[2].termination_reason,
+        Some(super::BackgroundReportTermination::ModelStopped)
+    );
+    assert_eq!(report.unresolved[2].signal, Some(15));
+    assert!(
+        report.unresolved[2].cleanup_unconfirmed && report.unresolved[2].output_drain_incomplete
+    );
+    let fragment = agent_message_fragment(&decoded);
+    assert_eq!(fragment.matches("</agent_message>").count(), 1);
+    let object: Value = serde_json::from_str(fragment.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(object["body"], valid_role_json);
+    assert_eq!(
+        object["background_tasks"],
+        serde_json::to_value(report).unwrap()
+    );
+    let items = [
+        assistant_calls("", &["a"]),
+        ConversationItem::AgentMessage(decoded),
+        ConversationItem::tool_result("a", "result-a"),
+    ];
+    for encoded in encode_all(ApiBackend::Messages, &items) {
+        let wire = blob(&encoded.unwrap());
+        let quoted = serde_json::to_string(&fragment).unwrap();
+        let inner = &quoted[1..quoted.len() - 1];
+        assert_eq!(wire.matches(inner).count(), 1);
+        assert!(wire.find("result-a").unwrap() < wire.find(inner).unwrap());
+    }
+    for kind in [AgentMessageKind::Message, AgentMessageKind::Followup] {
+        original.kind = kind;
+        assert!(!agent_message_fragment(&original).contains("b-41"));
+    }
+}
+
+#[test]
+fn bg_contract_report_wire_summary() {
+    let secret = "sensitive-value";
+    for command in [
+        format!("TOKEN={secret} npm run dev --password {secret}"),
+        format!("cargo test --token={secret}"),
+        format!("env KEY={secret} bash -c 'echo {secret}'"),
+        format!("{}\n{secret}", "密".repeat(100)),
+        format!("https://{secret}@host"),
+    ] {
+        let summary = super::background_command_summary(&command);
+        assert!(summary.len() <= 128 && !summary.contains(secret));
+        assert!(!summary.is_empty() && !summary.chars().any(char::is_control));
+    }
+    assert_eq!(
+        super::background_command_summary("npm run watch"),
+        "npm run watch"
+    );
+    assert_eq!(
+        super::background_command_summary("cargo test --password secret"),
+        "cargo test"
+    );
+}
+
+#[test]
+fn bg_contract_report_wire_empty_and_reasons() {
+    assert!(super::BackgroundTaskReport::default()
+        .for_owner("/root")
+        .is_none());
+    for reason in [
+        "reminder_limit",
+        "max_turns",
+        "stationarity",
+        "context_limit",
+        "delivery_error",
+        "missing_report",
+    ] {
+        let wire = serde_json::json!({"owner_agent_path":"/root", "reason":reason});
+        let report: super::BackgroundTaskReport = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(report.for_owner("/root")).unwrap(),
+            wire
+        );
+    }
 }

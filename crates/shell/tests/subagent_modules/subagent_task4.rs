@@ -13,9 +13,9 @@ use protocol::{
 };
 use sampler::{SamplingEvent, ScriptedResponse};
 use shell::{
-    AgentHost, AgentTreeManager, ChildConfigResolver, ChildSessionConfig, InjectTestPause,
-    PersistedChildConfig, ReloadConfigError, SessionCommand, SessionWiring, SpawnPause,
-    SpawnTestGate, SubagentBoot, SubagentError, SubagentStore, WaitTestHooks,
+    AgentHost, AgentTreeManager, ChildConfigResolver, ChildSessionConfig, PersistedChildConfig,
+    ReloadConfigError, SessionCommand, SessionWiring, SpawnPause, SpawnTestGate, SubagentBoot,
+    SubagentError, SubagentStore, WaitTestHooks,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -166,6 +166,7 @@ fn msg_draft(
         turn_id: turn_id.map(str::to_string),
         status: Some(AgentTurnStatus::Completed),
         body: body.into(),
+        background_tasks: None,
         truncated: false,
     }
 }
@@ -2389,21 +2390,11 @@ async fn subagent_steer_after_last_inject_keeps_its_own_id() {
         .expect("child sampling");
     let pause_at = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
-    manager.set_child_inject_test_pause(
-        &child_sid,
-        Some(InjectTestPause {
-            after_lease: None,
-            after_persist: None,
-            after_empty_lease: Some(Arc::clone(&pause_at)),
-            after_usage: None,
-            after_config_commit: None,
-            resume: Arc::clone(&resume),
-        }),
-    );
+    manager.hold_child_input_closed(&child_sid, Arc::clone(&pause_at), Arc::clone(&resume));
     running_release.notify_waiters();
     timeout(Duration::from_secs(3), pause_at.notified())
         .await
-        .expect("final empty lease");
+        .expect("input closure");
     let late = manager
         .send_agent_message(
             &root_id,
@@ -2416,7 +2407,6 @@ async fn subagent_steer_after_last_inject_keeps_its_own_id() {
         )
         .await
         .expect("late steer");
-    manager.set_child_inject_test_pause(&child_sid, None);
     resume.notify_waiters();
     wait_status(&manager, "/root/late_steer", AgentStatus::Completed).await;
     let msgs = timeout(Duration::from_secs(3), async {

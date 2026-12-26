@@ -75,6 +75,34 @@ pub struct BashArgs {
         description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
+    /// Allow a long-lived service to survive turn end. Requires block_until_ms.
+    #[serde(default)]
+    pub detach: bool,
+}
+
+impl BashArgs {
+    fn validate(&self, can_background_bash: bool) -> Result<(), &'static str> {
+        if self.detach && self.block_until_ms.is_none() {
+            return Err("detach=true requires block_until_ms");
+        }
+        if !can_background_bash && self.block_until_ms.is_some() {
+            return Err("background bash is disabled for this role");
+        }
+        Ok(())
+    }
+
+    /// Rebuild and validate the exact arguments before approval or reapproval.
+    pub fn parse_for_role(
+        raw: &serde_json::Value,
+        can_background_bash: bool,
+    ) -> Result<Self, String> {
+        let args = Self::deserialize(raw).map_err(|err| {
+            let clean = crate::sanitize_display_text(&err.to_string());
+            clean[..crate::floor_char_boundary(&clean, 512)].to_owned()
+        })?;
+        args.validate(can_background_bash)?;
+        Ok(args)
+    }
 }
 
 pub struct BashTool {
@@ -85,6 +113,7 @@ pub struct BashTool {
     pub pipe_drain_timeout: Duration,
     pub background_max_runtime: Duration,
     pub can_background_bash: bool,
+    pub auto_wake: bool,
     pub defaults_seeded: AtomicBool,
 }
 
@@ -102,6 +131,7 @@ impl BashTool {
             pipe_drain_timeout: DEFAULT_PIPE_DRAIN,
             background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
             can_background_bash: true,
+            auto_wake: true,
             defaults_seeded: AtomicBool::new(false),
         }
     }
@@ -140,6 +170,13 @@ impl BashTool {
     pub fn with_backend(mut self, backend: Arc<dyn CommandBackend>) -> Self {
         self.backend = backend;
         self
+    }
+
+    fn background_policy(&self) -> crate::BackgroundTaskPolicy {
+        crate::BackgroundTaskPolicy {
+            can_background_bash: self.can_background_bash,
+            auto_wake: self.auto_wake,
+        }
     }
 
     pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
@@ -740,8 +777,36 @@ fn render_truncated_foreground_prompt(
     assembled
 }
 
-fn background_prompt(output: &str, id: &str, output_file: Option<&std::path::Path>) -> String {
-    let suffix = format!("task_id: {id}\n");
+fn background_prompt(
+    output: &str,
+    id: &str,
+    output_file: Option<&std::path::Path>,
+    policy: crate::BackgroundTaskPolicy,
+    detached: bool,
+) -> String {
+    let guidance = if detached {
+        "This service may run across turns under this session's management. Readiness and survival beyond this session are not guaranteed."
+    } else if policy.auto_wake {
+        "Check terminal status before claiming success."
+    } else {
+        "Before reporting in this turn, wait with get_task_output and check terminal status and exit code."
+    };
+    let example = if detached {
+        format!(
+            r#"get_task_output({{"task_ids":["{id}"],"timeout":0}}) checks a snapshot without waiting."#
+        )
+    } else {
+        format!(
+            "get_task_output({{\"task_ids\":[\"{id}\"],\"timeout\":300000}}) waits up to 300 seconds. \
+             Omit timeout or use timeout:0 for a snapshot."
+        )
+    };
+    let suffix = format!(
+        "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n{} {guidance}\n\
+         {example} Tool success does not imply a successful command exit.\n",
+        policy.auto_wake,
+        policy.wake_guidance()
+    );
     let full_sep = if !output.is_empty() && !output.ends_with('\n') {
         "\n"
     } else {
@@ -752,10 +817,10 @@ fn background_prompt(output: &str, id: &str, output_file: Option<&std::path::Pat
     }
     let notice = match output_file {
         Some(path) => format!(
-            "[truncated - use read_file on output_file for full content]\ntask_id: {id}\noutput_file: {}\n",
+            "[truncated - use read_file on output_file for full content]\n{suffix}output_file: {}\n",
             path.display()
         ),
-        None => format!("[truncated - full output file unavailable]\ntask_id: {id}\n"),
+        None => format!("[truncated - full output file unavailable]\n{suffix}"),
     };
     let budget = MAX_DISPLAY_BYTES.saturating_sub(notice.len().saturating_add(1));
     if budget == 0 {
@@ -1353,10 +1418,16 @@ impl BashTool {
         handle: Arc<dyn CommandHandle>,
         output: Arc<Mutex<String>>,
         command: &str,
+        call_id: Option<&str>,
         status: TaskStatus,
     ) -> String {
-        self.tasks
-            .retain_external_task(command.to_string(), handle, output, status)
+        self.tasks.retain_external_task_for_call(
+            command.to_string(),
+            handle,
+            output,
+            status,
+            call_id.map(str::to_owned),
+        )
     }
 
     fn retain_unconfirmed(
@@ -1364,6 +1435,7 @@ impl BashTool {
         handle: Arc<dyn CommandHandle>,
         output: Option<Arc<Mutex<String>>>,
         command: &str,
+        call_id: Option<&str>,
         summary: String,
         error: crate::BackendError,
     ) -> ToolRunResult {
@@ -1375,7 +1447,7 @@ impl BashTool {
             }
             text.push_str("command completion unconfirmed");
         }
-        let id = self.retain_task(handle, output, command, TaskStatus::Unconfirmed);
+        let id = self.retain_task(handle, output, command, call_id, TaskStatus::Unconfirmed);
         let mut result = backend_failure(summary, "wait for", error);
         result
             .prompt_text
@@ -1439,6 +1511,7 @@ impl BashTool {
             args.description.clone(),
             ctx.call_id.clone(),
             Some(ctx.cwd.to_string_lossy().to_string()),
+            crate::TaskRegistration::background(args.detach),
         );
         fg_sink.lock().unwrap().attach_background(&self.tasks, &id);
         let pump_handle = ctx
@@ -1464,7 +1537,13 @@ impl BashTool {
         let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
         ToolRunResult::new(
             true,
-            background_prompt(&existing, &id, output_file.as_deref()),
+            background_prompt(
+                &existing,
+                &id,
+                output_file.as_deref(),
+                self.background_policy(),
+                args.detach,
+            ),
             summary,
         )
         .with_display(execute_display(&args.command, Some(id), terminal_id))
@@ -1588,6 +1667,7 @@ impl BashTool {
                 handle,
                 Arc::new(Mutex::new(command_model_text(&output))),
                 opts.command,
+                opts.call_id,
                 TaskStatus::CleanupUnconfirmed {
                     code: exit.code,
                     signal: exit.signal,
@@ -1914,6 +1994,7 @@ impl BashTool {
                             exit,
                             summary,
                             ForegroundFinish {
+                                call_id: ctx.call_id.as_deref(),
                                 command: &args.command,
                                 timeout_ms,
                                 read_only_bash: ctx.read_only_bash,
@@ -1922,9 +2003,14 @@ impl BashTool {
                         )
                         .await
                     }
-                    Err(err) => {
-                        self.retain_unconfirmed(spawned, live.clone(), &args.command, summary, err)
-                    }
+                    Err(err) => self.retain_unconfirmed(
+                        spawned,
+                        live.clone(),
+                        &args.command,
+                        ctx.call_id.as_deref(),
+                        summary,
+                        err,
+                    ),
                 };
             }
             let exit = match spawned.wait_completion().await {
@@ -1934,6 +2020,7 @@ impl BashTool {
                         spawned,
                         live.clone(),
                         &args.command,
+                        ctx.call_id.as_deref(),
                         summary,
                         err,
                     );
@@ -1945,6 +2032,7 @@ impl BashTool {
                     exit,
                     summary,
                     ForegroundFinish {
+                        call_id: ctx.call_id.as_deref(),
                         command: &args.command,
                         timeout_ms,
                         read_only_bash: ctx.read_only_bash,
@@ -1991,6 +2079,7 @@ impl BashTool {
 }
 
 struct ForegroundFinish<'a> {
+    call_id: Option<&'a str>,
     command: &'a str,
     timeout_ms: Option<u64>,
     read_only_bash: bool,
@@ -2218,6 +2307,7 @@ impl Tool for BashTool {
                     .to_string()
             }
         };
+        let guidance = self.background_policy().guidance();
         let scope_hint = "Prefer built-in tools for reading, searching and editing files. Use simple commands with explicit workspace paths and avoid redundant cd or shell wrappers.";
         if self.can_background_bash {
             format!(
@@ -2228,7 +2318,7 @@ impl Tool for BashTool {
                  - Timeout: optional ms up to 300000. Foreground defaults to 120000ms; commands using block_until_ms default to 10 hours total when timeout is omitted (explicit positive timeout caps total runtime end-to-end).\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
                  - Model-visible foreground output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit).\n\
-                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. If available, check status with get_task_output and inspect the reported output_file with read_file.\n\
+                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. For long or unpredictable commands set block_until_ms to 30000 (30 seconds). {guidance} If available, check status with get_task_output and inspect the reported output_file with read_file.\n\
                  - Concurrency: AST-verified read-only commands without unsafe startup env overrides (such as BASH_ENV/ENV) may run concurrently without mutating persisted shell state; background tasks release the execution lock."
             )
             .into()
@@ -2237,13 +2327,17 @@ impl Tool for BashTool {
                 "Run a foreground shell command and return its output.\n\n\
                  Usage notes:\n\
                  - {scope_hint}\n\
-                 - {runs_line} (avoid interactive prompts).\n\
+                 - {runs_line} (avoid interactive prompts). {guidance}\n\
                  - Optional timeout in milliseconds (max 300000, default 120000ms).\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
                  - Model-visible output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit)."
             )
             .into()
         }
+    }
+
+    fn validate_preflight(&self, args: &serde_json::Value) -> Result<(), String> {
+        BashArgs::parse_for_role(args, self.can_background_bash).map(|_| ())
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -2276,6 +2370,7 @@ impl Tool for BashTool {
                 .and_then(serde_json::Value::as_object_mut)
             {
                 props.remove("block_until_ms");
+                props.remove("detach");
                 if let Some(timeout) = props
                     .get_mut("timeout")
                     .and_then(serde_json::Value::as_object_mut)
@@ -2294,7 +2389,7 @@ impl Tool for BashTool {
                 .get_mut("required")
                 .and_then(serde_json::Value::as_array_mut)
             {
-                required.retain(|item| item.as_str() != Some("block_until_ms"));
+                required.retain(|item| !matches!(item.as_str(), Some("block_until_ms" | "detach")));
             }
         }
         schema
@@ -2313,6 +2408,9 @@ impl Tool for BashTool {
         if let Some(timeout) = args.timeout {
             obj.insert("timeout".into(), serde_json::json!(timeout));
         }
+        if args.detach {
+            obj.insert("detach".into(), serde_json::Value::Bool(true));
+        }
         if let Some(block_until_ms) = args.block_until_ms {
             obj.insert("block_until_ms".into(), serde_json::json!(block_until_ms));
         }
@@ -2324,8 +2422,8 @@ impl Tool for BashTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let summary = summary(&args);
-        if !self.can_background_bash && args.block_until_ms.is_some() {
-            return ToolRunResult::new(false, "background bash is disabled for this role", summary);
+        if let Err(message) = args.validate(self.can_background_bash) {
+            return ToolRunResult::new(false, message, summary);
         }
         let immediate_bg = args.block_until_ms == Some(0);
         let has_wait = args.block_until_ms.is_some_and(|ms| ms > 0);
@@ -2395,6 +2493,7 @@ impl Tool for BashTool {
                 args.description.clone(),
                 ctx.call_id.clone(),
                 Some(ctx.cwd.to_string_lossy().to_string()),
+                crate::TaskRegistration::background(args.detach),
             );
             let log_sink = Arc::new(Mutex::new(ForegroundOutputSink::new_attached(
                 self.tasks.clone(),
@@ -2437,7 +2536,13 @@ impl Tool for BashTool {
             }
             return ToolRunResult::new(
                 true,
-                background_prompt(&existing, &id, output_file.as_deref()),
+                background_prompt(
+                    &existing,
+                    &id,
+                    output_file.as_deref(),
+                    self.background_policy(),
+                    args.detach,
+                ),
                 summary,
             )
             .with_display(execute_display(&args.command, Some(id), None));
@@ -2709,6 +2814,7 @@ impl Tool for BashTool {
                         args.description.clone(),
                         ctx.call_id.clone(),
                         Some(ctx.cwd.to_string_lossy().to_string()),
+                        crate::TaskRegistration::background(args.detach),
                     );
                     {
                         log_sink.lock().unwrap().attach_background(&self.tasks, &id);
@@ -2743,7 +2849,13 @@ impl Tool for BashTool {
                     }
                     return ToolRunResult::new(
                         true,
-                        background_prompt(&existing, &id, output_file.as_deref()),
+                        background_prompt(
+                            &existing,
+                            &id,
+                            output_file.as_deref(),
+                            self.background_policy(),
+                            args.detach,
+                        ),
                         summary,
                     )
                     .with_display(execute_display(

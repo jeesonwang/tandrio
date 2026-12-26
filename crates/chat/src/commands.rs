@@ -42,7 +42,28 @@ struct ObservedResultRowStorage {
     _claim: Option<protocol::ContentReservation>,
 }
 
+fn mapped(map: &[Option<usize>], row: usize) -> ChatResult<Option<usize>> {
+    map.get(row)
+        .copied()
+        .ok_or(crate::ChatError::PreconditionRejected)
+}
+
 impl ObservedResultRows {
+    pub fn remap(
+        &self,
+        map: &[Option<usize>],
+        budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Self> {
+        let mut rows = Vec::new();
+        for &row in self.as_slice() {
+            if let Some(new) = mapped(map, row)? {
+                rows.push(new);
+            }
+        }
+        rows.sort_unstable();
+        Self::collect(rows, budget)
+    }
+
     pub(crate) fn collect(
         rows: Vec<usize>,
         budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
@@ -86,6 +107,28 @@ struct LiveRequestRowStorage {
 }
 
 impl LiveRequestRows {
+    pub fn remap(
+        &self,
+        map: &[Option<usize>],
+        budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Self> {
+        let mut rows = Vec::new();
+        for (row, marker) in self.as_slice() {
+            let Some(new) = mapped(map, *row)? else {
+                continue;
+            };
+            let mut marker = marker.clone();
+            if let crate::LiveRequestRow::RepeatedRead { source_row, .. } = &mut marker {
+                *source_row = mapped(map, *source_row)?
+                    .filter(|source| *source < new)
+                    .ok_or(crate::ChatError::PreconditionRejected)?;
+            }
+            rows.push((new, marker));
+        }
+        rows.sort_by_key(|r| r.0);
+        Self::collect(rows.into_iter(), budget)
+    }
+
     pub(crate) fn collect(
         rows: impl Iterator<Item = (usize, crate::LiveRequestRow)> + Clone,
         budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
@@ -118,6 +161,7 @@ impl LiveRequestRows {
 
 #[derive(Debug, Clone)]
 pub struct RewindPrepareInfo {
+    pub observations: crate::usage::ObservationBook,
     pub conversation_tmp: PathBuf,
     pub meta_tmp: PathBuf,
     pub history_tmp: PathBuf,
@@ -184,6 +228,10 @@ pub(crate) enum ChatCommand {
         steer_reads: Vec<crate::AttachedFileRead>,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    BindForkBoundary {
+        boundary: crate::compact::ForkBoundary,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     BuildRequest {
         tools: Vec<ToolSpec>,
         provider_scope: ProviderScope,
@@ -193,6 +241,9 @@ pub(crate) enum ChatCommand {
     },
     Items {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
+    },
+    TaskHistory {
+        reply: oneshot::Sender<ChatResult<(crate::HistorySnapshot, crate::usage::ObservationBook)>>,
     },
     RewindHistory {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
@@ -273,6 +324,7 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<u64>>,
     },
     PrepareRewind {
+        task_origins: Vec<(String, String)>,
         items: Vec<ConversationItem>,
         txn_id: String,
         reply: oneshot::Sender<ChatResult<RewindPrepareInfo>>,
@@ -288,9 +340,32 @@ pub(crate) enum ChatCommand {
     RestoreAfterRewindRollback {
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    RecordObservation {
+        batch: tools::ObservationBatch,
+        lookup_only: bool,
+        #[cfg(any(test, feature = "test-support"))]
+        gate: Option<oneshot::Receiver<bool>>,
+        reply: oneshot::Sender<ChatResult<tools::SubmissionAnchor>>,
+    },
+    LookupBackgroundTaskNotice {
+        delivery_id: String,
+        task_ids: Vec<String>,
+        reply: oneshot::Sender<ChatResult<Option<u64>>>,
+    },
     AppendBackgroundTaskNotice {
         notice: BackgroundTaskNoticeDraft,
         reply: oneshot::Sender<ChatResult<BackgroundTaskNoticeReceipt>>,
+    },
+    InspectResult {
+        draft: Box<protocol::AgentMessageDraft>,
+        reply: oneshot::Sender<ChatResult<crate::usage::ResultInspection>>,
+    },
+    PendingResults {
+        reply: oneshot::Sender<ChatResult<Vec<protocol::AgentMessageItem>>>,
+    },
+    ObserveResults {
+        receipts: Vec<protocol::ResultReceipt>,
+        reply: oneshot::Sender<ChatResult<()>>,
     },
     AppendAgentMessage {
         message: AgentMessagePayload,

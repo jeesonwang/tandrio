@@ -895,18 +895,27 @@ impl SessionRef {
         running_tasks_from_bridge(self.bridge.as_ref())
     }
 
+    pub(crate) fn result_chat(&self) -> chat::ChatResult<&ChatStateHandle> {
+        self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)
+    }
+
     pub(crate) async fn append_agent_message(
         &self,
         message: protocol::AgentMessageDraft,
     ) -> chat::ChatResult<protocol::AgentMessageReceipt> {
         let chat = self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)?;
+        let report = message
+            .background_tasks
+            .as_ref()
+            .filter(|_| message.kind == protocol::AgentMessageKind::TurnResult)
+            .and_then(|report| report.clone().for_owner(&message.sender_path));
         // Followups are prompts in the recipient, not replies to fold.
         let notification = self
             .events
             .as_ref()
             .filter(|_| {
                 message.kind != protocol::AgentMessageKind::Followup
-                    && !message.body.trim().is_empty()
+                    && (!message.body.trim().is_empty() || report.is_some())
             })
             .map(|events| {
                 (
@@ -915,6 +924,7 @@ impl SessionRef {
                         message_id: message.message_id.clone(),
                         sender_path: message.sender_path.clone(),
                         body: message.body.clone(),
+                        background_tasks: report,
                         truncated: message.truncated,
                         is_result: message.kind == protocol::AgentMessageKind::TurnResult,
                     },
@@ -1170,6 +1180,27 @@ impl fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// Subscribe before submitting the prompt. The actor settles this before
+    /// the prompt reply, including a None receipt for an empty report.
+    pub fn subscribe_turn_report(
+        &self,
+        prompt_id: &str,
+    ) -> oneshot::Receiver<Option<Arc<protocol::BackgroundTaskReport>>> {
+        let (tx, rx) = oneshot::channel();
+        if let Some(events) = &self.events {
+            events.subscribe_report(prompt_id, tx);
+        }
+        rx
+    }
+
+    /// Call only after the prompt has settled. This timeout never limits sampling.
+    pub async fn receive_turn_report(
+        &self,
+        rx: oneshot::Receiver<Option<Arc<protocol::BackgroundTaskReport>>>,
+    ) -> Result<Option<Arc<protocol::BackgroundTaskReport>>, String> {
+        self.receipt(rx, "turn report", false).await
+    }
+
     pub fn from_parts(
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
         event_rx: SessionEventReceiver,
@@ -1322,7 +1353,8 @@ impl SessionHandle {
         self.cleanup_timeout_nanos.store(nanos, Ordering::Release);
     }
 
-    fn receipt_timeout(&self) -> Duration {
+    /// Time allowed for missing acknowledgements once an operation settles.
+    pub fn receipt_timeout(&self) -> Duration {
         Duration::from_nanos(self.receipt_timeout_nanos.load(Ordering::Acquire))
     }
 
@@ -1490,6 +1522,11 @@ impl SessionHandle {
             .steer_resolve_hold
             .lock()
             .expect("steer resolve hold") = Some((started, release));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn hold_input_closed(&self, hold: super::InputClosedHold) {
+        *self.turn_hooks.input_closed.lock().unwrap() = Some(hold);
     }
 
     #[cfg(any(test, feature = "test-support"))]

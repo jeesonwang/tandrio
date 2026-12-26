@@ -73,6 +73,8 @@ pub struct TreeNode {
     pub last_turn_message: Option<String>,
     pub last_turn_truncated: bool,
     pub last_turn_full_message: Option<String>,
+    // A successor may advance last_turn_id before the prior event arrives.
+    pub last_turn_background_report: Option<(String, protocol::BackgroundTaskReport)>,
     pub last_turn_full_truncated: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -96,6 +98,12 @@ pub struct TreeNode {
 }
 
 impl TreeNode {
+    pub(super) fn current_background_report(&self) -> Option<&protocol::BackgroundTaskReport> {
+        let (turn, report) = self.last_turn_background_report.as_ref()?;
+        (self.last_turn_id.as_ref() == Some(turn) && report.owner_agent_path == self.canonical_path)
+            .then_some(report)
+    }
+
     pub fn root(root_session_id: impl Into<String>) -> Self {
         let root_id = root_session_id.into();
         Self {
@@ -116,6 +124,7 @@ impl TreeNode {
             last_turn_message: None,
             last_turn_truncated: false,
             last_turn_full_message: None,
+            last_turn_background_report: None,
             last_turn_full_truncated: false,
             created_at: String::new(),
             updated_at: String::new(),
@@ -167,6 +176,7 @@ impl TreeNode {
             last_turn_message: None,
             last_turn_truncated: false,
             last_turn_full_message: None,
+            last_turn_background_report: None,
             last_turn_full_truncated: false,
             created_at: String::new(),
             updated_at: String::new(),
@@ -209,6 +219,10 @@ impl TreeNode {
             last_turn_message: record.snapshot.message.clone(),
             last_turn_truncated: record.snapshot.result_truncated,
             last_turn_full_message: record.last_turn_full_message.clone(),
+            last_turn_background_report: record
+                .last_turn_id
+                .clone()
+                .zip(record.last_turn_background_report.clone()),
             last_turn_full_truncated: record.last_turn_full_truncated,
             created_at: record.created_at.clone(),
             updated_at: record.updated_at.clone(),
@@ -1182,7 +1196,11 @@ pub(super) type ClaimedWake = (
 
 // The actor and the event stream can both observe the same terminal turn.
 // Serialize the first durable write without holding the tree across file I/O.
-pub(super) type TerminalMailSlot = Arc<Mutex<Option<uuid::Uuid>>>;
+#[derive(Debug)]
+pub(super) struct TerminalMailSlot {
+    pub mail: super::store::PendingResultMail,
+    pub persisted: Mutex<bool>,
+}
 
 /// Shared in-memory state of one agent tree; mutations hold `std::sync::Mutex<TreeState>` briefly
 /// and never across `.await`.
@@ -1203,7 +1221,8 @@ pub struct TreeState {
     pub runtimes_by_session: HashMap<String, ResidentRuntime>,
     pub(crate) pending_initial_turns: HashMap<String, PendingInitialTurn>,
     admitted_turns: HashMap<(String, String), AdmittedTurn>,
-    terminal_mail: HashMap<(String, String), TerminalMailSlot>,
+    finalized: HashMap<(String, String), Arc<crate::FinalizedTurn>>,
+    terminal_mail: HashMap<(String, String), Arc<TerminalMailSlot>>,
     ops_table: HashMap<IdempotencyKey, OpEntry>,
 }
 
@@ -1240,6 +1259,7 @@ impl TreeState {
             runtimes_by_session,
             pending_initial_turns: HashMap::new(),
             admitted_turns: HashMap::new(),
+            finalized: Default::default(),
             terminal_mail: HashMap::new(),
             ops_table: HashMap::new(),
         }
@@ -1300,6 +1320,26 @@ impl TreeState {
                 node.last_turn_full_message = Some(text);
                 node.last_turn_full_truncated = truncated;
             }
+        }
+    }
+
+    /// After a veto the active stream and earlier committed text can no
+    /// longer supply a fallback for a failed or interrupted root turn.
+    pub(super) fn settle_root_report(&mut self, id: &str, outcome: &TurnOutcome) {
+        if !self.is_active_root_turn(id) {
+            return;
+        }
+        self.root_sample_text = None;
+        if let Some(node) = self.nodes_by_session.get_mut(&self.root_session_id) {
+            let (message, truncated) = match outcome {
+                TurnOutcome::Completed { final_text } => {
+                    let (text, truncated) = tools::cap_list_agent_message_tail(final_text);
+                    (Some(text), truncated)
+                }
+                _ => (None, false),
+            };
+            node.last_turn_full_message = message;
+            node.last_turn_full_truncated = truncated;
         }
     }
 
@@ -1602,6 +1642,23 @@ impl TreeState {
             .map(|candidate| candidate.session_id)
     }
 
+    /// The actor can settle a child before its terminal router publishes to
+    /// the parent. Keep the existing coalescing window open across that gap.
+    /// The router retires the slot and publishes activity under this same lock.
+    pub(super) fn has_coalescing_child(&self, caller_session_id: &str) -> bool {
+        self.has_running_direct_child(caller_session_id)
+            || self.terminal_mail.iter().any(|(key, slot)| {
+                slot.mail.original.recipient_session_id == caller_session_id
+                    && self.admitted_turns.get(key).is_some_and(|turn| {
+                        !turn.result_delivered
+                            && self
+                                .runtimes_by_session
+                                .get(&key.0)
+                                .is_some_and(|runtime| runtime.runtime_gen == turn.runtime_gen)
+                    })
+            })
+    }
+
     /// Returns true if `caller_session_id` has any direct child currently initializing (`PendingInit`)
     /// or `Running` (either as a node in `nodes_by_session` or a `ReservedPlaceholder` under caller's path).
     pub fn has_running_direct_child(&self, caller_session_id: &str) -> bool {
@@ -1782,12 +1839,83 @@ impl TreeState {
         Ok(())
     }
 
+    /// The first worker may finish before the spawn transaction installs
+    /// ResidentRuntime. Its reserved identity is authoritative until then.
+    pub(super) fn can_finish_turn(&self, sid: &str, generation: u64, turn: &str) -> bool {
+        if let Some(initial) = self.pending_initial_turns.get(sid) {
+            return initial.runtime_gen == generation
+                && initial.turn_id == turn
+                && initial.early_terminal.is_none();
+        }
+        self.runtimes_by_session
+            .get(sid)
+            .is_some_and(|rt| rt.runtime_gen == generation)
+            && self
+                .admitted_turns
+                .get(&(sid.into(), turn.into()))
+                .is_some_and(|t| t.runtime_gen == generation && !t.claim_next_handled)
+    }
+
+    pub(super) fn turn_pending(&self, sid: &str, generation: u64, turn: &str) -> bool {
+        self.admitted_turns
+            .get(&(sid.into(), turn.into()))
+            .is_some_and(|t| t.runtime_gen == generation && !t.result_delivered)
+            || self
+                .pending_initial_turns
+                .get(sid)
+                .is_some_and(|t| t.runtime_gen == generation && t.turn_id == turn)
+    }
+
+    pub(super) fn finalized_turn(
+        &self,
+        sid: &str,
+        generation: u64,
+        turn: &str,
+    ) -> Option<Arc<crate::FinalizedTurn>> {
+        let key = (sid.into(), turn.into());
+        if self
+            .admitted_turns
+            .get(&key)
+            .is_some_and(|t| t.runtime_gen == generation)
+            || self.turn_pending(sid, generation, turn)
+        {
+            return self.finalized.get(&key).cloned();
+        }
+        None
+    }
+
+    pub(super) fn stage_finalized(
+        &mut self,
+        sid: &str,
+        generation: u64,
+        result: Arc<crate::FinalizedTurn>,
+    ) -> Arc<crate::FinalizedTurn> {
+        let turn = &result.frozen.key.prompt_id;
+        if !self.turn_pending(sid, generation, turn) {
+            return result;
+        }
+        let key = (sid.into(), turn.clone());
+        if result.frozen.vetoed_through.is_some()
+            || result.role_output.is_some() && matches!(result.outcome, TurnOutcome::Error { .. })
+        {
+            if let Some(entry) = self.admitted_turns.get_mut(&key) {
+                entry.committed_assistant_message = None;
+            }
+            if let Some(entry) = self.pending_initial_turns.get_mut(sid) {
+                entry.committed_assistant_message = None;
+            }
+        }
+        self.finalized.entry(key).or_insert(result).clone()
+    }
+
     pub(super) fn terminal_mail_slot(
         &mut self,
         sid: &str,
         generation: u64,
         turn: &str,
-    ) -> Option<TerminalMailSlot> {
+        draft: protocol::AgentMessageDraft,
+        role_json: bool,
+    ) -> Option<Arc<TerminalMailSlot>> {
         let key = (sid.to_owned(), turn.to_owned());
         let eligible = match self.admitted_turns.get(&key) {
             Some(entry) => {
@@ -1801,7 +1929,25 @@ impl TreeState {
                 .get(sid)
                 .is_some_and(|entry| entry.runtime_gen == generation && entry.turn_id == turn),
         };
-        eligible.then(|| self.terminal_mail.entry(key).or_default().clone())
+        if !eligible {
+            return None;
+        }
+        if let Some(slot) = self.terminal_mail.get(&key) {
+            return Some(slot.clone());
+        }
+        let seq = self
+            .nodes_by_session
+            .get_mut(&draft.recipient_session_id)?
+            .inbox
+            .reserve_seq();
+        let mail =
+            super::store::PendingResultMail::new(uuid::Uuid::now_v7(), seq, draft, role_json);
+        let slot = Arc::new(TerminalMailSlot {
+            mail,
+            persisted: Default::default(),
+        });
+        self.terminal_mail.insert(key, slot.clone());
+        Some(slot)
     }
 
     pub(super) fn settled_status(&self, sid: &str, turn_id: &str) -> Option<AgentStatus> {
@@ -1917,6 +2063,29 @@ impl TreeState {
             .and_then(|turn| turn.origin_message_id.as_deref())
     }
 
+    pub(super) fn invalidate_report(&mut self, sid: &str, generation: u64, turn: &str) -> bool {
+        if sid == self.root_session_id {
+            self.settle_root_report(turn, &crate::TurnOutcome::Empty);
+            return false;
+        }
+        if !self.turn_pending(sid, generation, turn)
+            || self.finalized_turn(sid, generation, turn).is_some()
+        {
+            return false;
+        }
+        if let Some(entry) = self.admitted_turns.get_mut(&(sid.into(), turn.into())) {
+            entry.committed_assistant_message = None;
+        }
+        if let Some(entry) = self
+            .pending_initial_turns
+            .get_mut(sid)
+            .filter(|t| t.turn_id == turn)
+        {
+            entry.committed_assistant_message = None;
+        }
+        true
+    }
+
     pub fn record_committed_assistant_message(
         &mut self,
         session_id: &str,
@@ -1924,6 +2093,12 @@ impl TreeState {
         turn_id: &str,
         message: (String, bool),
     ) {
+        if self
+            .finalized
+            .contains_key(&(session_id.into(), turn_id.into()))
+        {
+            return;
+        }
         if session_id == self.root_session_id {
             self.commit_root_sample(turn_id, Some(message));
         } else if let Some(turn) = self
@@ -1965,6 +2140,9 @@ impl TreeState {
             return TerminalDisposition::Duplicate;
         }
         admitted.result_delivered = true;
+        if admitted.claim_next_handled {
+            self.finalized.remove(&key);
+        }
         self.terminal_mail.remove(&key);
         let initiator_session_id = admitted.initiator_session_id.clone();
         let agent_status = agent_status_from_turn_status(status);
@@ -2061,6 +2239,25 @@ impl TreeState {
         )
     }
 
+    // A successor may be published and persisted before terminal routing.
+    // Bind the same evidence as the first terminal producer while the tree
+    // is locked, before handing off the slot or clearing the frozen turn.
+    fn retain_turn_report(&mut self, key: &(String, String)) {
+        let Some(node) = self.nodes_by_session.get_mut(&key.0) else {
+            return;
+        };
+        let report = match self.terminal_mail.get(key) {
+            Some(slot) => slot.mail.original.background_tasks.clone(),
+            None => self
+                .finalized
+                .get(key)
+                .and_then(|result| result.frozen.report.as_deref())
+                .cloned()
+                .and_then(|r| r.for_owner(&node.canonical_path)),
+        };
+        node.last_turn_background_report = report.map(|r| (key.1.clone(), r));
+    }
+
     pub fn finish_turn_and_claim_next_with_terminal(
         &mut self,
         session_id: &str,
@@ -2100,6 +2297,9 @@ impl TreeState {
                 return None;
             }
             admitted.claim_next_handled = true;
+            if admitted.result_delivered {
+                self.finalized.remove(&turn_key);
+            }
             admitted.terminal_status.get_or_insert(settled_status);
             if admitted.admission == TurnAdmission::DroppedFollowup {
                 self.execution_pool
@@ -2130,6 +2330,9 @@ impl TreeState {
             )
         };
 
+        if !was_result_delivered {
+            self.retain_turn_report(&turn_key);
+        }
         let (full_message, full_truncated) = committed_assistant_message
             .map_or((None, false), |(text, truncated)| (Some(text), truncated));
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
@@ -2298,10 +2501,12 @@ impl TreeState {
             .handoff_or_acquire(session_id, finished_turn_id, &next_turn_id)
             .ok()?;
 
+        self.retain_turn_report(&turn_key);
         if let Some(admitted) = self.admitted_turns.get_mut(&turn_key) {
             admitted.claim_next_handled = true;
             admitted.terminal_status = Some(AgentStatus::Interrupted);
             admitted.result_delivered = true;
+            self.finalized.remove(&turn_key);
         }
         if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
             rt.active_turn_id = Some(next_turn_id.clone());
@@ -2814,6 +3019,7 @@ mod tests {
             turn_id: None,
             status: None,
             body: format!("body-{id}"),
+            background_tasks: None,
             truncated: false,
         }
     }
@@ -4065,6 +4271,7 @@ mod tests {
                 turn_id: None,
                 status: None,
                 body: "follow up".into(),
+                background_tasks: None,
                 truncated: false,
             },
             super::super::inbox::DeliveryTiming::Queue,

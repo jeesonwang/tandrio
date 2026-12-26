@@ -2380,7 +2380,10 @@ impl SessionCell {
                     if packet.root_rejected {
                         return false;
                     }
-                    if let SessionEvent::TurnEnded { prompt_id, outcome } = &packet.event {
+                    if let SessionEvent::TurnEnded {
+                        prompt_id, outcome, ..
+                    } = &packet.event
+                    {
                         if let Some(waiter) = take_waiter(&inner, prompt_id) {
                             let (ack_tx, ack_rx) = oneshot::channel();
                             let done = TurnDone::Finished(TurnTickets {
@@ -3095,7 +3098,7 @@ impl SessionCell {
                             if result.is_ok() && !packet.root_rejected {
                                 match &packet.event {
                                     SessionEvent::Stopped { prompt_id: id, cause: stopped } if id == prompt_id => cause = Some(stopped.clone()),
-                                    SessionEvent::TurnEnded { prompt_id: id, outcome: turn } if id == prompt_id => ended = Some(turn.clone()),
+                                    SessionEvent::TurnEnded { prompt_id: id, outcome: turn, ..} if id == prompt_id => ended = Some(turn.clone()),
                                     _ => {}
                                 }
                             }
@@ -4428,6 +4431,11 @@ fn root_global_event(event: &SessionEvent) -> bool {
             | SessionEvent::CompactionCompleted { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
+            | SessionEvent::AgentMessageReceived {
+                is_result: true,
+                background_tasks: Some(_),
+                ..
+            }
             | SessionEvent::Notice { .. }
             | SessionEvent::Error { .. }
             | SessionEvent::ImagesOmitted
@@ -4562,6 +4570,11 @@ impl RootSourceCursor {
                 | SessionEvent::McpServersUpdated { .. }
                 | SessionEvent::ModelWindows { .. }
                 | SessionEvent::Usage { .. }
+                | SessionEvent::AgentMessageReceived {
+                    is_result: true,
+                    background_tasks: Some(_),
+                    ..
+                }
                 | SessionEvent::Notice { .. }
                 | SessionEvent::Error { .. }
         );
@@ -4704,7 +4717,10 @@ mod packet_layout_check {
 }
 impl DequeuedEvent {
     fn completed_background_wake(&self, inner: &SessionInner) -> Option<(&str, &TurnOutcome)> {
-        let SessionEvent::TurnEnded { prompt_id, outcome } = &self.event else {
+        let SessionEvent::TurnEnded {
+            prompt_id, outcome, ..
+        } = &self.event
+        else {
             return None;
         };
         if self.root_rejected {
@@ -5751,9 +5767,17 @@ async fn admit_root_envelope(
                 packet.root_idle |= v2
                     && params["update"]["sessionUpdate"] == "state_update"
                     && params["update"]["state"] == "idle";
+                // A v1 host report is transient like a v2 notice. It must not
+                // claim the active assistant's journal ID or consume its skip.
+                let host_report = !v2
+                    && crate::events::background_report(&packet.event).is_some()
+                    && params["update"]["sessionUpdate"] == "agent_message_chunk";
                 rows.push_back(RootUpdate {
                     params,
-                    journal: None,
+                    journal: host_report.then_some(PublicJournalAdmission {
+                        row: None,
+                        skip_agent: false,
+                    }),
                 });
             }
             let bytes = std::mem::size_of::<RootPrepared>()
@@ -5866,8 +5890,22 @@ async fn admit_root_envelope(
             if !root_v1_echo {
                 // The outgoing value is independent of the immutable retry body.
                 let _copy = root_buffer_owner(inner, json_storage(&update.params))?;
-                let ticket = (inner.links.notify)("session/update", update.params.clone())?;
-                packet.writes.push(ticket);
+                let send = || (inner.links.notify)("session/update", update.params.clone());
+                let projection =
+                    if matches!(packet.event, SessionEvent::AgentMessageReceived { .. })
+                        && update.params["update"]["sessionUpdate"] == "agent_message_chunk"
+                    {
+                        inner.subagents.lock().expect("subagent projection").clone()
+                    } else {
+                        None
+                    };
+                if let Some(projection) = projection {
+                    packet
+                        .writes
+                        .extend(projection.send_report_once(&packet.event, None, send)?);
+                } else {
+                    packet.writes.push(send()?);
+                }
             }
             update
                 .journal

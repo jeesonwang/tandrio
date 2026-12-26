@@ -33,8 +33,44 @@ pub enum CompactAssembleError {
 pub fn is_fork_boundary_reminder(item: &ConversationItem) -> bool {
     matches!(
         item,
-        ConversationItem::SystemReminder(r) if r.content.starts_with("<fork_context")
+        ConversationItem::SystemReminder(r) if !r.compaction_summary && (
+            (r.content.strip_prefix("<fork_context agent_path=\"").is_some()
+             && r.content.ends_with("\n</fork_context>")
+             && r.content.contains(">\nInherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.")
+             && extract_fork_context_attr(&r.content,"session_id").is_some()
+             && extract_fork_context_attr(&r.content,"role").is_some())
+            || (r.content.strip_prefix("<fork_context source=\"").is_some() && r.content.ends_with("</fork_context>"))
+        )
     )
+}
+
+/// Bound after the host verifies the original transcript and retained row.
+pub(crate) struct ForkBoundary {
+    pub original: String,
+    pub projected: String,
+}
+
+impl ForkBoundary {
+    pub(crate) fn session_id(&self) -> Option<String> {
+        extract_fork_context_attr(&self.original, "session_id")
+    }
+
+    pub fn locate(&self, items: &[ConversationItem]) -> Option<usize> {
+        let mut matches = items
+            .iter()
+            .enumerate()
+            .filter_map(|(row, item)| match item {
+                ConversationItem::SystemReminder(r)
+                    if !r.compaction_summary && r.content == self.original =>
+                {
+                    Some(row)
+                }
+                _ => None,
+            });
+        let row = matches.next()?;
+        (matches.next().is_none() && items.iter().rposition(is_fork_boundary_reminder) == Some(row))
+            .then_some(row)
+    }
 }
 
 fn is_fork_boundary_turn_aborted(item: &ConversationItem) -> bool {
@@ -80,7 +116,7 @@ pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
 
 pub fn last_turn_anchor_index(items: &[ConversationItem]) -> Option<usize> {
     let own_fork_boundary = items.iter().rev().find_map(|item| match item {
-        ConversationItem::SystemReminder(r) if r.content.starts_with("<fork_context") => {
+        ConversationItem::SystemReminder(r) if is_fork_boundary_reminder(item) => {
             Some(r.content.as_str())
         }
         _ => None,
@@ -402,34 +438,17 @@ fn truncate_background_task_notice(
         return;
     }
 
-    for idx in (0..item.entries.len()).rev() {
-        let frag_len = protocol::background_task_notice_fragment(item).len();
-        if frag_len <= max_bytes {
-            break;
-        }
-        if item.entries[idx].output_note.is_some() {
-            let excess = frag_len.saturating_sub(max_bytes);
-            if let Some(note) = item.entries[idx].output_note.as_mut() {
-                if note.len() <= excess {
-                    note.clear();
-                } else {
-                    let keep = note.len().saturating_sub(excess);
-                    truncate_notice_field(note, keep);
-                }
+    // Drop optional log notes and labels across the whole batch before
+    // moving even one terminal row out of the working tail.
+    for logs in [true, false] {
+        for idx in (0..item.entries.len()).rev() {
+            if protocol::background_task_notice_fragment(item).len() <= max_bytes {
+                return;
             }
-        }
-        let frag_len = protocol::background_task_notice_fragment(item).len();
-        if frag_len <= max_bytes {
-            break;
-        }
-        if !item.entries[idx].label.is_empty() {
-            let excess = frag_len.saturating_sub(max_bytes);
-            let label = &mut item.entries[idx].label;
-            if label.len() <= excess {
-                label.clear();
+            if logs {
+                item.entries[idx].output_note = None;
             } else {
-                let keep = label.len().saturating_sub(excess);
-                truncate_notice_field(label, keep);
+                item.entries[idx].label.clear();
             }
         }
     }
@@ -866,6 +885,13 @@ fn rewind_positions_by_agent_message(
             .iter()
             .rposition(|item| rewind_user_index(item).is_some())
         else {
+            if archive.iter().any(task_history_item) {
+                let mut out = Vec::with_capacity(archive.len() + live.len() + 2);
+                let tail = collect_filtered_positions(archive, false, 0, archive.len());
+                let current = collect_filtered_positions(live, true, live_after_fork, live.len());
+                extend_merged_rewind_tail_positions(archive, live, &mut out, tail, current);
+                return out;
+            }
             return (0..live.len())
                 .map(|index| HistoryPosition {
                     live: true,
@@ -974,6 +1000,21 @@ fn rewind_positions_by_agent_message(
     out
 }
 
+fn task_history_item(item: &ConversationItem) -> bool {
+    match item {
+        ConversationItem::BackgroundTaskNotice(_) => true,
+        ConversationItem::Assistant(a) => a
+            .tool_calls
+            .iter()
+            .any(|c| matches!(c.name.as_str(), "bash" | "tool_call")),
+        ConversationItem::ToolResult(r) => r
+            .display
+            .as_ref()
+            .is_some_and(|d| d.get("task_delivery").is_some()),
+        _ => false,
+    }
+}
+
 pub(crate) fn rewind_positions(
     archive: &[ConversationItem],
     live: &[ConversationItem],
@@ -1029,7 +1070,20 @@ pub(crate) fn rewind_positions(
                     index,
                     environment: false,
                 }));
-                out.extend(archive_tail);
+                // Synthetic work may land after compaction but before the next
+                // user. Keep those rows at their actual side of the user cut.
+                if live[live_after_fork..start].iter().any(task_history_item) {
+                    let current = collect_filtered_positions(live, true, live_after_fork, start);
+                    extend_merged_rewind_tail_positions(
+                        archive,
+                        live,
+                        &mut out,
+                        archive_tail,
+                        current,
+                    );
+                } else {
+                    out.extend(archive_tail);
+                }
                 // No temporary third tail buffer: push directly into the fixed output.
                 for (index, item) in live.iter().enumerate().skip(start) {
                     if !skip_rewind_history_item(item) {
@@ -1048,6 +1102,14 @@ pub(crate) fn rewind_positions(
                 .any(|item| rewind_agent_message_id(item).is_some())
             {
                 out = rewind_positions_by_agent_message(archive, live);
+            } else if live[live_after_fork..].iter().any(task_history_item) {
+                out.extend((0..=a).map(|index| HistoryPosition {
+                    live: false,
+                    index,
+                    environment: false,
+                }));
+                let current = collect_filtered_positions(live, true, live_after_fork, live.len());
+                extend_merged_rewind_tail_positions(archive, live, &mut out, archive_tail, current);
             } else {
                 out.extend((0..archive.len()).map(|index| HistoryPosition {
                     live: false,
@@ -1058,6 +1120,16 @@ pub(crate) fn rewind_positions(
         }
     } else {
         out = rewind_positions_by_agent_message(archive, live);
+    }
+    // A shortened copy is not a second delivery. Preserve the original
+    // entries and their positions in the archive, even for synthetic turns.
+    if !archive.is_empty() {
+        out.retain(|p| {
+            let ConversationItem::BackgroundTaskNotice(n)=at(*p) else {return true;};
+            !p.live || !archive.iter().any(|item|{
+                matches!(item,ConversationItem::BackgroundTaskNotice(a) if a.delivery_id==n.delivery_id && a.notice_seq==n.notice_seq && a!=n)
+            })
+        });
     }
     if overlay {
         if let Some(index) = live
@@ -2074,6 +2146,7 @@ mod tests {
             turn_id: Some("sub".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "still here".into(),
+            background_tasks: None,
             truncated: false,
         });
         let notice_tokens = estimate_items_tokens(std::slice::from_ref(&notice));
@@ -2475,6 +2548,7 @@ mod tests {
             turn_id: Some("s1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "subagent msg".into(),
+            background_tasks: None,
             truncated: false,
         });
 
@@ -2550,6 +2624,7 @@ mod tests {
             turn_id: Some("turn-1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: big_body,
+            background_tasks: None,
             truncated: false,
         });
         let bg_notice =

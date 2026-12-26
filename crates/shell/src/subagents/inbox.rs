@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
+use super::store::PendingResultMail;
 use protocol::{AgentMessageDraft, AgentMessageKind};
 use tokio::sync::Notify;
 use tools::AgentMessageMode;
@@ -40,19 +41,37 @@ impl AgentEnvelope {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct BudgetWake {
+    pub _listener: Arc<dyn Fn() + Send + Sync>,
+}
+impl std::fmt::Debug for BudgetWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BudgetWake")
+    }
+}
+
 /// Per-node in-memory inbox that survives runtime eviction and reload within a process.
 #[derive(Debug, Clone)]
 pub struct NodeInbox {
+    pub(super) revision: u64,
     next_seq: u64,
     pending: VecDeque<AgentEnvelope>,
+    pub(super) reports: std::collections::BTreeMap<u64, PendingResultMail>,
+    pub(super) cleanup: HashSet<uuid::Uuid>,
+    pub(super) waiting: Option<BudgetWake>,
     task_preview: Option<u64>,
 }
 
 impl Default for NodeInbox {
     fn default() -> Self {
         Self {
+            revision: 0,
             next_seq: 1,
             pending: VecDeque::new(),
+            reports: Default::default(),
+            cleanup: Default::default(),
+            waiting: None,
             task_preview: None,
         }
     }
@@ -73,15 +92,81 @@ impl NodeInbox {
         timing: DeliveryTiming,
         mail_id: Option<uuid::Uuid>,
     ) -> u64 {
+        let seq = self.reserve_seq();
+        self.enqueue_reserved(seq, draft, timing, mail_id);
+        seq
+    }
+
+    pub(super) fn reserve_seq(&mut self) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        self.pending.push_back(AgentEnvelope {
-            seq,
-            timing,
-            draft,
-            mail_id,
-        });
         seq
+    }
+
+    pub(super) fn restore_high_water(&mut self, high: u64) {
+        self.next_seq = self.next_seq.max(high.saturating_add(1));
+    }
+
+    pub(super) fn enqueue_reserved(
+        &mut self,
+        seq: u64,
+        draft: AgentMessageDraft,
+        timing: DeliveryTiming,
+        mail_id: Option<uuid::Uuid>,
+    ) {
+        self.restore_high_water(seq);
+        let pos = self.pending.partition_point(|env| env.seq < seq);
+        if self.pending.get(pos).is_some_and(|e| e.seq == seq) {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.pending.insert(
+            pos,
+            AgentEnvelope {
+                seq,
+                draft,
+                timing,
+                mail_id,
+            },
+        );
+    }
+
+    pub(super) fn accept_mail(&mut self, mail: PendingResultMail, recovered: bool) {
+        let seq = mail.identity.inbox_seq;
+        if mail.original.background_tasks.is_some() {
+            self.reports.insert(seq, mail.clone());
+            // Recovered versions are reconciled by the live writer before delivery.
+            if recovered {
+                return;
+            }
+        }
+        self.enqueue_reserved(
+            seq,
+            mail.original,
+            DeliveryTiming::Note,
+            Some(mail.identity.uuid),
+        );
+    }
+
+    pub(super) fn park_report(&mut self, mail: PendingResultMail) {
+        let seq = mail.identity.inbox_seq;
+        self.revision = self.revision.wrapping_add(1);
+        self.pending.retain(|env| env.seq != seq);
+        self.reports.insert(seq, mail);
+    }
+
+    pub(super) fn include_retries(&self, batch: &mut Vec<AgentEnvelope>) {
+        for (&seq, mail) in &self.reports {
+            if !batch.iter().any(|e| e.seq == seq) && self.pending_message(seq).is_none() {
+                batch.push(AgentEnvelope {
+                    seq,
+                    draft: mail.original.clone(),
+                    timing: DeliveryTiming::Note,
+                    mail_id: Some(mail.identity.uuid),
+                });
+            }
+        }
+        batch.sort_by_key(|env| env.seq);
     }
 
     pub(crate) fn pending_message(&self, seq: u64) -> Option<&AgentMessageDraft> {
@@ -129,7 +214,11 @@ impl NodeInbox {
             return;
         }
         let delivered: HashSet<u64> = delivered_seqs.iter().copied().collect();
+        self.revision = self.revision.wrapping_add(1);
         self.pending.retain(|env| !delivered.contains(&env.seq));
+        for seq in delivered_seqs {
+            self.reports.remove(seq);
+        }
         if self
             .task_preview
             .is_some_and(|seq| delivered.contains(&seq))
@@ -206,6 +295,7 @@ impl NodeInbox {
         {
             self.task_preview = None;
         }
+        self.revision = self.revision.wrapping_add(1);
         self.pending.retain(|env| {
             env.draft.kind != AgentMessageKind::Followup || env.draft.message_id != message_id
         });
@@ -223,6 +313,7 @@ impl NodeInbox {
                 mail.push_back(env);
             }
         }
+        self.revision = self.revision.wrapping_add(1);
         self.pending = mail;
         tasks
     }
@@ -460,8 +551,38 @@ mod tests {
             turn_id: None,
             status: None,
             body: format!("body-{message_id}"),
+            background_tasks: None,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn bg_contract_mail_identity() {
+        let mut inbox = NodeInbox::new();
+        inbox.reserve_seq();
+        let seq = inbox.reserve_seq();
+        let later = inbox.enqueue(
+            draft("later", AgentMessageKind::Message),
+            DeliveryTiming::Note,
+        );
+        for _ in 0..2 {
+            inbox.enqueue_reserved(
+                seq,
+                draft("result", AgentMessageKind::TurnResult),
+                DeliveryTiming::Note,
+                None,
+            );
+        }
+        assert_eq!(
+            inbox
+                .pending_for_idle_non_wake_drain()
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            [2, later]
+        );
+        inbox.restore_high_water(90);
+        assert_eq!(inbox.reserve_seq(), 91);
     }
 
     #[test]

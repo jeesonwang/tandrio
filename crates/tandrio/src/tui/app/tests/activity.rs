@@ -1196,6 +1196,7 @@ fn cancelling_ignores_late_activity_until_turn_ends() {
     assert!(text.contains("Cancelling…"), "{text:?}");
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: shell::TurnOutcome::Cancelled,
     });
@@ -1235,6 +1236,7 @@ fn running_tool_returns_to_waiting_animation_until_turn_ends() {
     v.tick(started + TOOL_ANIMATION_INTERVAL * 2);
     assert!(v.needs_frame());
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: String::new(),
@@ -2634,6 +2636,7 @@ fn expand_live_thought_compact_and_tool_finish_keep_user_fold() {
 
     v.set_ui_operation(Some(UiOperation::Loading));
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: String::new(),

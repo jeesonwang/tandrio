@@ -1142,6 +1142,7 @@ mod tests {
         model.begin_turn(tick());
         model.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "p1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: String::new(),
@@ -2230,6 +2231,7 @@ mod tests {
         );
         model.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "p1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: String::new(),

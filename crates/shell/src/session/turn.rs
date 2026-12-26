@@ -111,7 +111,9 @@ pub enum CoreTurnPhase {
 }
 
 pub(crate) struct TurnFinished {
-    pub prompt_id: String,
+    pub key: TurnKey,
+    pub worker_error: Option<String>,
+    pub checkpoint_error: Option<String>,
     pub outcome: TurnOutcome,
 }
 
@@ -148,7 +150,7 @@ async fn persist_sample_response(
     cache_trace: &sampler::CacheTraceFields,
     request_id: &str,
     opened_text: bool,
-    turn_id: &str,
+    report_turn: Option<&str>,
 ) -> Result<Option<chat::ToolBatchRecord>, ChatError> {
     chat::validate_jsonl_items(&response.items)?;
     let display_content = ctx
@@ -188,7 +190,7 @@ async fn persist_sample_response(
     } else {
         ctx.extensions.extension_context(&ctx.bridge)
     };
-    let last_assistant_message = ctx.inbox_drainer.as_ref().and_then(|_| {
+    let last_assistant_message = ctx.inbox_drainer.as_ref().and(report_turn).and_then(|_| {
         response.items.iter().rev().find_map(|item| match item {
             ConversationItem::Assistant(assistant) if !assistant.content.is_empty() => {
                 Some(tools::cap_list_agent_message_tail(&assistant.content))
@@ -207,7 +209,7 @@ async fn persist_sample_response(
             batch_request,
         )
         .await?;
-    if let Some(drainer) = &ctx.inbox_drainer {
+    if let (Some(turn_id), Some(drainer)) = (report_turn, &ctx.inbox_drainer) {
         drainer.on_assistant_sample_committed(turn_id, last_assistant_message);
     }
     super::prompt_cache::record_completion(
@@ -933,23 +935,6 @@ pub(crate) fn stamp_parallel_tool_calls(request: &mut protocol::RequestBuilder, 
     request.set_parallel_tool_calls(ctx.sampler.parallel_tool_calls());
 }
 
-async fn budget_filtered_request(
-    mut req: protocol::RequestBuilder,
-    accepts_images: bool,
-) -> Result<
-    (
-        protocol::RequestBuilder,
-        sampler::RequestTokenEstimate,
-        bool,
-    ),
-    protocol::BudgetExceeded,
-> {
-    let omitted = req.filter_images(accepts_images)?;
-    let req = sampler::limit_request_images(req).await?;
-    let estimate = estimate_request_token_budget(&req);
-    Ok((req, estimate, omitted))
-}
-
 // The attachment blocks and target prompt are fixed for one turn. Only requests
 // that actually reinsert them can reuse usage from an attached sample.
 fn turn_usage_matches(
@@ -1017,6 +1002,43 @@ fn is_root_primary_session(ctx: &TurnCtx) -> bool {
             .is_some_and(|c| c.parent_session_id.is_none())
 }
 
+impl super::background_finish::CheckCause<'static> {
+    /// Classify the settled tool group against the cut taken before dispatch.
+    pub(super) fn after_batch(
+        before: &super::background_finish::TaskCheckSnapshot,
+        batch: &[tools::TaskObservation],
+    ) -> Self {
+        use tools::{TaskOperation, WaitReason};
+        let mut deadline = false;
+        for item in batch {
+            if item.detached
+                || !(before.actions.contains_key(&item.task_id)
+                    || before.observed.contains_key(&item.task_id))
+            {
+                continue;
+            }
+            deadline |= item.operation == TaskOperation::GetTaskOutput
+                && item.timeout_ms > 0
+                && item.wait_timed_out
+                && item.reason == WaitReason::Deadline;
+            if matches!(item.reason, WaitReason::Completed | WaitReason::Snapshot)
+                && item.visible_proof.is_some()
+                && !item.cleanup_unconfirmed
+                && !matches!(
+                    item.terminal,
+                    None | Some(tools::TerminationReason::Unknown)
+                )
+                && !before.observed.contains_key(&item.task_id)
+            {
+                return Self::Batch { no_progress: false };
+            }
+        }
+        Self::Batch {
+            no_progress: deadline,
+        }
+    }
+}
+
 pub(super) fn active_turn_id(ctx: &TurnCtx) -> Option<String> {
     let change_turn_id = ctx
         .change_turn
@@ -1043,6 +1065,7 @@ fn effective_thinking_level_for_request(
 }
 
 fn capture_fork_request_surface(
+    snapshot: &tools::ToolSnapshot,
     ctx: &TurnCtx,
     req: &protocol::RequestBuilder,
     binding: &super::prompt_cache::SampleBinding<'_>,
@@ -1125,14 +1148,17 @@ fn capture_fork_request_surface(
     effective_route.model_id = scope.model;
     effective_route.api_backend = scope.backend;
     effective_route.thinking_level = effective_thinking_level;
-    Arc::new(crate::subagents::ForkRequestSurface {
+    let mut surface = crate::subagents::ForkRequestSurface {
+        origins: None,
         effective_system_prompt,
         system_spans,
         tool_specs: req.tools.clone(),
         inherited_environment_context,
         effective_route,
         effective_thinking_level,
-    })
+    };
+    surface.capture_origins(snapshot, ctx.inherited_fork_surface.as_deref());
+    Arc::new(surface)
 }
 
 pub(crate) struct TurnStart {
@@ -1151,7 +1177,7 @@ pub(crate) struct PreparedTurnInput {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct SafePointInjection {
+pub(super) struct SafePointInjection {
     user_steer: bool,
     agent_message: bool,
 }
@@ -1160,6 +1186,53 @@ impl SafePointInjection {
     fn any(self) -> bool {
         self.user_steer || self.agent_message
     }
+}
+
+/// Called only once continuation has been selected. None asks the worker to
+/// recheck without charging a reminder or changing the repeated-call counter.
+pub(super) async fn continue_background_input(
+    ctx: &TurnCtx,
+    input: super::background_finish::InputTicket,
+    cancel: &CancellationToken,
+    identical_tool_calls: &mut IdenticalToolCallRun,
+    directives: &mut ModelDirectives,
+) -> Result<Option<SafePointInjection>, TurnOutcome> {
+    use super::background_finish::InputClaim;
+    let agent_steer = input.inbox.steer;
+    let target = input.key.clone();
+    let user_steer = match ctx.claim_background_input(input, cancel).await {
+        InputClaim::Retry => return Ok(None),
+        InputClaim::Interrupted => return Err(TurnOutcome::Cancelled),
+        InputClaim::BudgetDenied => {
+            return Err(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            })
+        }
+        InputClaim::Failed(message) => return Err(TurnOutcome::Error { message }),
+        InputClaim::Granted(lease) => {
+            super::steer::inject_steer_lease(ctx, lease, cancel, false, directives).await?
+        }
+        InputClaim::AgentOnly => false,
+    };
+    if cancel.is_cancelled() {
+        return Err(TurnOutcome::Cancelled);
+    }
+    let agent_message = if let Some(d) = &ctx.inbox_drainer {
+        d.drain_ready(true, false, &target.prompt_id)
+            .await
+            .map_err(|message| TurnOutcome::Error { message })?
+            > 0
+    } else {
+        false
+    };
+    let injected = SafePointInjection {
+        user_steer,
+        agent_message,
+    };
+    if user_steer || (agent_steer && agent_message) {
+        identical_tool_calls.reset();
+    }
+    Ok(Some(injected))
 }
 
 async fn inject_at_safe_point(
@@ -1292,6 +1365,225 @@ pub(crate) async fn process_conversation_turn(
         maybe_spawn_auto_title(&ctx).await;
     }
     outcome
+}
+
+use super::background_finish::{
+    BackgroundAnswer, BackgroundCheck, BackgroundTurnState, CheckCause, CommitAnswer, Reminder,
+    ReportChannel, TaskAction, TaskCheckSnapshot,
+};
+use protocol::BackgroundReportReason as Stop;
+
+struct BackgroundWorker {
+    turn: BackgroundTurnState,
+    sample: u64,
+    reminder: Option<Reminder>,
+}
+
+struct Boundary {
+    candidate: TurnOutcome,
+    channel: ReportChannel,
+    batch: Option<bool>,
+    hard_stop: Option<Stop>,
+}
+
+impl Boundary {
+    fn refusal(candidate: TurnOutcome) -> Self {
+        Self {
+            candidate,
+            channel: ReportChannel::Refusal,
+            batch: None,
+            hard_stop: None,
+        }
+    }
+
+    fn failure(candidate: TurnOutcome, reason: Stop) -> Self {
+        Self {
+            candidate,
+            hard_stop: Some(reason),
+            ..Self::continuing()
+        }
+    }
+
+    fn continuing() -> Self {
+        Self {
+            candidate: TurnOutcome::Empty,
+            channel: ReportChannel::Fallback,
+            batch: Some(false),
+            hard_stop: None,
+        }
+    }
+}
+
+fn worker_cut(ctx: &TurnCtx) -> TaskCheckSnapshot {
+    let coordinator = ctx.tasks_coordinator.lock().unwrap();
+    let (_, owner, records) = ctx.bridge.tasks.versioned_records();
+    coordinator.check_snapshot(owner.as_deref(), &records)
+}
+
+// These retries never trigger a model request or spend a task reminder.
+// A stale ticket can occur while a lease is being persisted. Back off and
+// give its owner time to settle instead of busy-polling the actor.
+const MAX_BOUNDARY_CONFLICTS: u32 = 64;
+const MAX_EMPTY_INTERVENTIONS: u8 = 3;
+
+async fn retry_boundary(
+    conflicts: &mut u32,
+    cancel: &CancellationToken,
+) -> Result<(), TurnOutcome> {
+    *conflicts += 1;
+    if cancel.is_cancelled() {
+        return Err(TurnOutcome::Cancelled);
+    }
+    if *conflicts >= MAX_BOUNDARY_CONFLICTS {
+        return Err(TurnOutcome::Error {
+            message: "回合结束检查持续冲突，无法确认输入与任务状态。".into(),
+        });
+    }
+    let delay = std::time::Duration::from_millis(1 << (*conflicts - 1).min(8));
+    tokio::select! {
+        _ = cancel.cancelled() => Err(TurnOutcome::Cancelled),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+impl BackgroundWorker {
+    /// Retry only the read-only decision on conflicts. A claimed continuation
+    /// owns its input and reminder through any request rebuild.
+    async fn check_background_boundary(
+        &mut self,
+        ctx: &TurnCtx,
+        cancel: &CancellationToken,
+        mut boundary: Boundary,
+        repeated: &mut IdenticalToolCallRun,
+        directives: &mut ModelDirectives,
+    ) -> Result<SafePointInjection, TurnOutcome> {
+        let mut conflicts = 0;
+        let mut empty_interventions = 0;
+        loop {
+            let mut request = BackgroundCheck::finish(
+                ctx,
+                self.turn.clone(),
+                self.sample,
+                boundary.candidate.clone(),
+                boundary.hard_stop,
+            );
+            request.batch = boundary.batch;
+            request.channel = boundary.channel;
+            let (input, reminder, cut) = match ctx.check_background_turn(request, cancel).await {
+                BackgroundAnswer::ContinueInput(input) => (input, None, None),
+                BackgroundAnswer::ContinueWithEvidence(e) => (e.input, e.reminder, Some(e.cut)),
+                BackgroundAnswer::Interrupted => return Err(TurnOutcome::Cancelled),
+                BackgroundAnswer::Failed(message) => return Err(TurnOutcome::Error { message }),
+                BackgroundAnswer::Ready(ticket) => match ctx
+                    .commit_background_turn(ticket, cancel)
+                    .await
+                {
+                    CommitAnswer::Retry => {
+                        if let Err(error) = retry_boundary(&mut conflicts, cancel).await {
+                            return Err(match boundary.candidate {
+                                prior @ TurnOutcome::Error { .. } if !cancel.is_cancelled() => {
+                                    prior
+                                }
+                                _ => error,
+                            });
+                        }
+                        continue;
+                    }
+                    CommitAnswer::Committed(frozen) => {
+                        // This is a committed close, independent of steer leases.
+                        #[cfg(any(test, feature = "test-support"))]
+                        {
+                            let hold = ctx.test_hooks.input_closed.lock().unwrap().take();
+                            if let Some((started, release)) = hold {
+                                let resumed = release.notified();
+                                tokio::pin!(resumed);
+                                resumed.as_mut().enable();
+                                started.notify_one();
+                                tokio::select! {
+                                    _ = cancel.cancelled() => {}
+                                    _ = resumed => {}
+                                }
+                            }
+                        }
+                        return Err(frozen.candidate.clone());
+                    }
+                    CommitAnswer::Interrupted => return Err(TurnOutcome::Cancelled),
+                    CommitAnswer::Failed(message) => return Err(TurnOutcome::Error { message }),
+                },
+            };
+            let intervention = cut.is_none();
+            let veto = input.veto;
+            let injected =
+                match continue_background_input(ctx, input, cancel, repeated, directives).await {
+                    Ok(Some(injected)) => injected,
+                    Ok(None) => {
+                        retry_boundary(&mut conflicts, cancel).await?;
+                        continue;
+                    }
+                    Err(error @ TurnOutcome::Error { .. }) => {
+                        if let Some(sample) = veto {
+                            self.turn.veto(sample);
+                        }
+                        boundary = Boundary::failure(error, Stop::DeliveryError);
+                        continue;
+                    }
+                    Err(other) => return Err(other),
+                };
+            if intervention && !injected.any() {
+                empty_interventions += 1;
+                if empty_interventions == MAX_EMPTY_INTERVENTIONS {
+                    self.turn.veto(self.sample);
+                    boundary = Boundary::failure(
+                        TurnOutcome::Error {
+                            message: "输入已就绪，但连续三次未能注入，已停止本轮。".into(),
+                        },
+                        Stop::DeliveryError,
+                    );
+                } else {
+                    tokio::task::yield_now().await;
+                }
+                continue;
+            }
+            if let Some(sample) = veto {
+                self.turn.veto(sample);
+            }
+            if let Some(reminder) = reminder {
+                if !self.turn.reserve(&reminder.id) {
+                    return Err(TurnOutcome::Error {
+                        message: "invalid background reminder reservation".into(),
+                    });
+                }
+                self.reminder = Some(reminder);
+            }
+            // Registry completion can precede the lifecycle event. Only
+            // reconcile IDs already selected on this branch by the actor.
+            let cut = cut.unwrap_or_else(|| worker_cut(ctx));
+            let mut required = Vec::new();
+            {
+                let mut c = ctx.tasks_coordinator.lock().unwrap();
+                for (id, action) in &cut.actions {
+                    if matches!(action, TaskAction::Deliver | TaskAction::AwaitDelivery) {
+                        if c.get_task(id).is_none_or(|r| r.completion.is_none()) {
+                            if let Some(snapshot) = ctx.bridge.tasks.record_snapshot(id) {
+                                c.on_task_completed(tools::TaskCompleteEvent {
+                                    id: id.clone(),
+                                    snapshot,
+                                });
+                            }
+                        }
+                        required.push(id.clone());
+                    }
+                }
+            }
+            if !required.is_empty() {
+                if let Err(error) = super::actor::flush_required_notices(ctx, required).await {
+                    boundary = Boundary::failure(error, Stop::DeliveryError);
+                    continue;
+                }
+            }
+            return Ok(injected);
+        }
+    }
 }
 
 async fn process_conversation_turn_inner(
@@ -1486,17 +1778,95 @@ async fn process_conversation_turn_inner(
         last_after: 0,
     };
     let images_omitted_emitted = AtomicBool::new(false);
-    loop {
-        match inject_at_safe_point(
-            &ctx,
-            &target,
-            &cancel,
-            &mut identical_tool_calls,
-            &mut directives,
-            false,
-        )
-        .await
-        {
+    let checking = !ctx.background_task_auto_wake;
+    let mut background = BackgroundWorker {
+        turn: BackgroundTurnState::new(target.clone()),
+        sample: 0,
+        reminder: None,
+    };
+    let mut boundary = Boundary::continuing();
+    'work: loop {
+        // Carry the actual error through the same atomic close. No lease or
+        // additional model request is permitted on this path.
+        macro_rules! stop_with {
+            ($outcome:expr, $reason:expr) => {{
+                let outcome = $outcome;
+                if !checking
+                    || !matches!(outcome, TurnOutcome::Error { .. })
+                    || cancel.is_cancelled()
+                {
+                    return outcome;
+                }
+                boundary = Boundary::failure(outcome, $reason);
+                continue 'work;
+            }};
+        }
+        macro_rules! request_failure {
+            ($error:expr) => {{
+                let error = $error;
+                let reason = if matches!(error, ChatError::ContentBudgetExceeded) {
+                    Stop::ContextLimit
+                } else {
+                    Stop::DeliveryError
+                };
+                stop_with!(persistence_outcome(&ctx.events, error), reason)
+            }};
+        }
+        // Apply both image limits before fitting task evidence. Estimate the
+        // final request only after any report restoration and row remapping.
+        macro_rules! filter_request_images {
+            ($req:ident) => {{
+                let omitted = match $req.filter_images(ctx.accepts_images) {
+                    Ok(omitted) => omitted,
+                    Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
+                };
+                let limited = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+                    result = sampler::limit_request_images($req) => result,
+                };
+                match limited {
+                    Ok(req) => (req, omitted),
+                    Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
+                }
+            }};
+        }
+        let stationary = identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold();
+        let injection = if checking {
+            if stationary && boundary.hard_stop.is_none() {
+                boundary.candidate = TurnOutcome::StationarityEnded;
+                boundary.hard_stop = Some(Stop::Stationarity);
+            }
+            let finishing = boundary.batch.is_none();
+            let next = std::mem::replace(&mut boundary, Boundary::continuing());
+            let result = background
+                .check_background_boundary(
+                    &ctx,
+                    &cancel,
+                    next,
+                    &mut identical_tool_calls,
+                    &mut directives,
+                )
+                .await;
+            if finishing && result.is_ok() {
+                loop_turn_count += 1;
+                if background.turn.vetoed.is_some() {
+                    last_paused_text = None;
+                }
+            }
+            result
+        } else {
+            inject_at_safe_point(
+                &ctx,
+                &target,
+                &cancel,
+                &mut identical_tool_calls,
+                &mut directives,
+                false,
+            )
+            .await
+        };
+        match injection {
             Ok(injection) if injection.user_steer => {
                 paused_turn_continuations = 0;
                 last_paused_text = None;
@@ -1504,7 +1874,7 @@ async fn process_conversation_turn_inner(
             Ok(_) => {}
             Err(outcome) => return outcome,
         }
-        if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
+        if !checking && identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
             return TurnOutcome::StationarityEnded;
         }
         if identical_tool_calls.take_nudge() {
@@ -1516,7 +1886,7 @@ async fn process_conversation_turn_inner(
                 ))
                 .await
             {
-                return persistence_outcome(&ctx.events, error);
+                request_failure!(error);
             }
         }
 
@@ -1550,19 +1920,115 @@ async fn process_conversation_turn_inner(
             .await
         {
             Ok(chat_request) => chat_request,
-            Err(error) => return persistence_outcome(&ctx.events, error),
+            Err(error) => request_failure!(error),
         };
         let sample_anchor = chat_request.anchor.clone();
         let mut req = match chat_request.request.into_builder() {
             Ok(req) => req,
-            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
         };
-        let attachment_row = match append_attachments(&mut req) {
+        if let Some(reminder) = &background.reminder {
+            let mut rows = req.items.clone();
+            rows.push(ConversationItem::system_reminder(reminder.content.clone()));
+            if req.replace_projected_items(rows).is_err() {
+                request_failure!(ChatError::ContentBudgetExceeded);
+            }
+        }
+        let mut attachment_row = match append_attachments(&mut req) {
             Ok(row) => row,
-            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
         };
-        let observed_search_results: Vec<&protocol::ToolResultItem> = chat_request
-            .observed_tool_search_rows
+        let evidence = ctx
+            .tasks_coordinator
+            .lock()
+            .unwrap()
+            .prepare_task_evidence(&ctx.bridge.tasks);
+        let mut live_rows = chat_request.live_rows;
+        let mut search_rows = chat_request.observed_tool_search_rows;
+        let (mut req, images_omitted) = filter_request_images!(req);
+        let protected = match ctx.chat.pending_results().await {
+            Ok(rows) => rows,
+            Err(error) => request_failure!(error),
+        };
+        let mut restored_reports = background.reminder.is_some();
+        if !protected.is_empty() {
+            let mut rows = req.items.clone();
+            for report in &protected {
+                if report.recipient_session_id != ctx.executor_session_id {
+                    request_failure!(ChatError::PreconditionRejected);
+                }
+                let existing = rows.iter_mut().find(|item| match item {
+                    ConversationItem::AgentMessage(m) => m.message_id == report.message_id,
+                    _ => false,
+                });
+                if let Some(existing) = existing {
+                    *existing = ConversationItem::AgentMessage(report.clone());
+                } else {
+                    rows.push(ConversationItem::AgentMessage(report.clone()));
+                }
+            }
+            restored_reports |= rows != req.items;
+            if restored_reports && req.replace_projected_items(rows).is_err() {
+                request_failure!(ChatError::ContentBudgetExceeded);
+            }
+        }
+        let has_evidence =
+            !evidence.is_empty() || !protected.is_empty() || background.reminder.is_some();
+        if has_evidence {
+            let valid = !restored_reports
+                && turn_usage_matches(
+                    &ctx.context_state,
+                    &sample_projection,
+                    attachment_anchor.as_ref(),
+                    attachment_row.is_some(),
+                );
+            let layout =
+                match super::tasks::layout_task_evidence(&mut req, &evidence, |candidate| {
+                    binding.window().is_none_or(|w| {
+                        super::context::occupancy(
+                            &chat_request.ledger,
+                            valid,
+                            ctx.accepts_images,
+                            estimate_request_token_budget(candidate),
+                        )
+                        .decision
+                            <= w
+                    })
+                }) {
+                    Ok(layout) => layout,
+                    Err(error) => request_failure!(error),
+                };
+            if layout.deferred > 0 {
+                let _ = ctx.events.send(SessionEvent::Error {
+                    message: format!(
+                        "Request budget deferred {} detached task results",
+                        layout.deferred
+                    ),
+                });
+            }
+            if !layout
+                .map
+                .iter()
+                .copied()
+                .eq((0..layout.map.len()).map(Some))
+            {
+                let budget = ctx.events.budget();
+                let mapped = live_rows
+                    .remap(&layout.map, budget.as_ref())
+                    .and_then(|live| Ok((live, search_rows.remap(&layout.map, budget.as_ref())?)));
+                (live_rows, search_rows) = match mapped {
+                    Ok(rows) => rows,
+                    Err(error) => request_failure!(error),
+                };
+                if let Some(old) = attachment_row {
+                    let Some(new) = layout.map.get(old) else {
+                        request_failure!(ChatError::PreconditionRejected);
+                    };
+                    attachment_row = *new;
+                }
+            }
+        }
+        let observed_search_results: Vec<&protocol::ToolResultItem> = search_rows
             .as_slice()
             .iter()
             .filter_map(|&row| match req.items.get(row) {
@@ -1574,14 +2040,7 @@ async fn process_conversation_turn_inner(
         ctx.bridge
             .reviewed_declarations()
             .sync_from_tool_search_results(observed_search_results);
-        let (mut req, token_estimate, images_omitted) = match tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return TurnOutcome::Cancelled,
-            result = budget_filtered_request(req, ctx.accepts_images) => result,
-        } {
-            Ok(estimate) => estimate,
-            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
-        };
+        let token_estimate = estimate_request_token_budget(&req);
         #[cfg(test)]
         {
             let (estimate, breakdown) = super::context::breakdown::collect(&req, &[], &exec.tools);
@@ -1589,12 +2048,13 @@ async fn process_conversation_turn_inner(
             super::context::breakdown::check_totals(&breakdown, estimate);
         }
         let context_build_ms = context_start.elapsed().as_millis() as u64;
-        let valid = turn_usage_matches(
-            &ctx.context_state,
-            &sample_projection,
-            attachment_anchor.as_ref(),
-            attachment_row.is_some(),
-        );
+        let valid = !restored_reports
+            && turn_usage_matches(
+                &ctx.context_state,
+                &sample_projection,
+                attachment_anchor.as_ref(),
+                attachment_row.is_some(),
+            );
         let estimated_input_tokens = super::context::occupancy(
             &chat_request.ledger,
             valid,
@@ -1685,7 +2145,7 @@ async fn process_conversation_turn_inner(
                     }
                     ctx.compact.suppress_turn();
                 }
-                Err(error) => return persistence_outcome(&ctx.events, error),
+                Err(error) => request_failure!(error),
             }
         }
         if let Some(outcome) = budget_turn_outcome(&ctx.events) {
@@ -1693,6 +2153,14 @@ async fn process_conversation_turn_inner(
         }
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
+        }
+        if has_evidence && binding.window().is_some_and(|w| estimated_input_tokens > w) {
+            stop_with!(
+                TurnOutcome::Error {
+                    message: "Background task results exceed the context window".into(),
+                },
+                Stop::ContextLimit
+            );
         }
         let request_uuid = uuid::Uuid::now_v7();
         let request_id = request_uuid.to_string();
@@ -1706,20 +2174,21 @@ async fn process_conversation_turn_inner(
             .then_some(turn_thinking_override)
             .flatten();
         if stamp_reasoning(&mut req, &ctx, effective_override).is_err() {
-            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            request_failure!(ChatError::ContentBudgetExceeded);
         }
         stamp_parallel_tool_calls(&mut req, &ctx);
         if req.set_route(binding.scope()).is_err() {
-            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            request_failure!(ChatError::ContentBudgetExceeded);
         }
         let cache_trace =
             match stamp_prompt_cache(&ctx, &mut req, &binding, CacheRequestKind::Main).await {
                 Ok(trace) => trace,
-                Err(error) => return persistence_outcome(&ctx.events, error),
+                Err(error) => request_failure!(error),
             };
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
         let step_surface = capture_fork_request_surface(
+            &exec.tools,
             &ctx,
             &req,
             &binding,
@@ -1733,14 +2202,6 @@ async fn process_conversation_turn_inner(
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         );
-        let agent_message_ids: Vec<String> = req
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                ConversationItem::AgentMessage(msg) => Some(msg.message_id.clone()),
-                _ => None,
-            })
-            .collect();
         let req = req.freeze();
         let mut trace = super::prompt_cache::trace_context(&ctx, &cache_trace, "main");
         trace
@@ -1769,55 +2230,214 @@ async fn process_conversation_turn_inner(
         } else {
             preparation!(debug);
         }
+        let submission_turn = trace
+            .turn_id
+            .clone()
+            .unwrap_or_else(|| target.prompt_id.clone());
         let outgoing = outgoing.with_trace_context(trace);
+        if let Some(reminder) = &background.reminder {
+            if !outgoing.items.iter().any(|row|matches!(row,ConversationItem::SystemReminder(r) if r.content==reminder.content)) {
+                request_failure!(ChatError::PreconditionRejected);
+            }
+        }
+        let visible = super::tasks::visible_task_proofs(&evidence, &outgoing.items);
+        let mut receipts = Vec::new();
+        for report in &protected {
+            let mut matching = outgoing.items.iter().filter_map(|item| match item {
+                ConversationItem::AgentMessage(m) if m.message_id == report.message_id => Some(m),
+                _ => None,
+            });
+            if matching.next() != Some(report) || matching.next().is_some() {
+                request_failure!(ChatError::PreconditionRejected);
+            }
+            let Some(receipt) = report.result_receipt() else {
+                request_failure!(ChatError::PreconditionRejected);
+            };
+            receipts.push(receipt);
+        }
+        let agent_message_ids: Vec<_> = outgoing
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(m)
+                    if m.background_tasks.is_none()
+                        || receipts.iter().any(|r| r.message_id == m.message_id) =>
+                {
+                    Some(m.message_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
         ctx.events
             .turn_stop_log()
             .request(target.generation, request_uuid);
+        // Snapshot before streaming can dispatch tools. Merge only evidence
+        // actually acknowledged for this request into this submission cut.
+        let mut submitted_cut = checking.then(|| worker_cut(&ctx));
         if let Err(error) = binding.submit(
             &ctx.sampler,
             request_id.clone(),
             outgoing,
             Some(token_estimate),
         ) {
+            if let Some(reminder) = background.reminder.take() {
+                background.turn.release(&reminder.id);
+            }
             if error == sampler::SamplingAccessError::ContentBudgetExceeded {
                 fail_content_budget(&ctx, &compact_cancel);
             }
-            return TurnOutcome::Error {
-                message: error.to_string(),
+            let reason = if error == sampler::SamplingAccessError::ContentBudgetExceeded {
+                Stop::ContextLimit
+            } else {
+                Stop::DeliveryError
             };
+            stop_with!(
+                TurnOutcome::Error {
+                    message: error.to_string()
+                },
+                reason
+            );
         }
+        background.sample += 1;
+        let observation = ctx
+            .tasks_coordinator
+            .lock()
+            .unwrap()
+            .begin_observation(
+                &ctx.executor_session_id,
+                &submission_turn,
+                &request_id,
+                visible,
+            )
+            .map(|batch| {
+                let receipt = ctx.chat.record_observation(batch.clone());
+                (batch, receipt)
+            });
         let reads = request_reads(
             ctx.bridge.file_reads(),
             &req.items,
-            chat_request.live_rows.as_slice(),
+            live_rows.as_slice(),
             attachment_row.map(|row| (row, attached.reads.as_slice())),
         );
         drop(req);
-        if let Some(drainer) = &ctx.inbox_drainer {
-            drainer.on_sampling_submitted(&agent_message_ids);
+        let require_ack = observation.is_some() || !receipts.is_empty();
+        if !require_ack {
+            if let Some(drainer) = &ctx.inbox_drainer {
+                drainer.on_sampling_submitted(&agent_message_ids);
+            }
         }
         let reads = BatchFileReads::new(&ctx, reads);
         let surface_batch_guard = super::ActiveSurfaceBatchGuard::enter(&ctx.request_surfaces);
         let batch_id = surface_batch_guard.batch_id();
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
-        let stream_dispatch =
-            (!ctx.events.is_reliable()).then_some((&ctx, &exec, &reads, &mut stream_dispatcher));
-        let (mut response, opened_text) = match drain_sample(
+        let stream_dispatch = (!require_ack && !ctx.events.is_reliable()).then_some((
+            &ctx,
+            &exec,
+            &reads,
+            &mut stream_dispatcher,
+        ));
+        let sample_cancel = if require_ack {
+            cancel.child_token()
+        } else {
+            cancel.clone()
+        };
+        let drain = drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
             &ctx.events,
-            &cancel,
+            &sample_cancel,
             &request_id,
             Some(MainSampleStreams {
+                drain_cancel: require_ack,
                 stream_dispatch,
                 root_text: ctx
                     .inbox_drainer
                     .as_ref()
+                    .filter(|_| background.turn.vetoed.is_none())
                     .and_then(|d| d.start_root_sample(&target.prompt_id)),
             }),
-        )
-        .await
-        {
+        );
+        let sample = if require_ack {
+            let pending_batch = observation.as_ref().map(|(batch, _)| batch.clone());
+            let confirm = async {
+                if let Some((batch, receipt)) = observation {
+                    let anchor = observation_receipt(&ctx.chat, &batch, receipt, &cancel).await?;
+                    let confirmed = ctx.tasks_coordinator.lock().unwrap().settle_observation(
+                        &batch,
+                        anchor.clone(),
+                        &ctx.bridge.tasks,
+                    );
+                    if confirmed.len() != batch.deliveries.len() {
+                        return Err(ChatError::PreconditionRejected);
+                    }
+                    if let Some(cut) = &mut submitted_cut {
+                        for proof in &batch.deliveries {
+                            if cut.actions.get(&proof.task_id) == Some(&TaskAction::Show) {
+                                cut.actions.remove(&proof.task_id);
+                                cut.observed.insert(
+                                    proof.task_id.clone(),
+                                    tools::ObservationProof {
+                                        delivery: proof.clone(),
+                                        anchor: anchor.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    if let Some(store) = ctx.bridge.tasks.log_store() {
+                        tokio::spawn(async move {
+                            if let Err(error) = store.sync_meta().await {
+                                tracing::warn!(%error,"failed to mirror task observation");
+                            }
+                        });
+                    }
+                }
+                if !receipts.is_empty() {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        ctx.chat.observe_results(receipts),
+                    )
+                    .await
+                    .map_err(|_| {
+                        ChatError::PersistenceFailed(
+                            "parent result acknowledgement timed out".into(),
+                        )
+                    })??;
+                }
+                if let Some(drainer) = &ctx.inbox_drainer {
+                    drainer.on_sampling_submitted(&agent_message_ids);
+                }
+                Ok(())
+            };
+            let (sample, ack) = drain_with_observation(drain, confirm, &sample_cancel).await;
+            if let Err(error) = ack {
+                if let Some(batch) = pending_batch {
+                    ctx.tasks_coordinator
+                        .lock()
+                        .unwrap()
+                        .abandon_observation(&batch);
+                }
+                ctx.sampler.cancel(&request_id);
+                if cancel.is_cancelled() {
+                    return TurnOutcome::Cancelled;
+                }
+                request_failure!(error);
+            }
+            if cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
+            }
+            sample
+        } else {
+            drain.await
+        };
+        if let Some(cut) = &submitted_cut {
+            let included = background.reminder.take();
+            background
+                .turn
+                .submitted(background.sample, included.as_ref().map(|r| &r.id), cut);
+        }
+        let at_limit = ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit);
+        let (mut response, opened_text) = match sample {
             SampleOut::Response {
                 response,
                 opened_text,
@@ -1825,6 +2445,16 @@ async fn process_conversation_turn_inner(
             SampleOut::Outcome(outcome) => {
                 if let Some(d) = stream_dispatcher.take() {
                     d.abort_discard().await;
+                }
+                if checking && matches!(outcome, TurnOutcome::Completed { .. } | TurnOutcome::Empty)
+                {
+                    boundary = Boundary {
+                        candidate: outcome,
+                        channel: ReportChannel::Fallback,
+                        batch: None,
+                        hard_stop: at_limit.then_some(Stop::MaxTurns),
+                    };
+                    continue;
                 }
                 return outcome;
             }
@@ -1853,9 +2483,12 @@ async fn process_conversation_turn_inner(
                 }
                 if matches!(error, SamplingError::BudgetExceeded { .. }) {
                     fail_content_budget(&ctx, &compact_cancel);
-                    return TurnOutcome::Error {
-                        message: error.to_string(),
-                    };
+                    stop_with!(
+                        TurnOutcome::Error {
+                            message: error.to_string()
+                        },
+                        Stop::ContextLimit
+                    );
                 }
                 if error.is_context_overflow_hint()
                     && turn.allow(
@@ -1885,21 +2518,52 @@ async fn process_conversation_turn_inner(
                             last_paused_text = None;
                             continue;
                         }
-                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::Return(outcome) => {
+                            stop_with!(outcome, Stop::ContextLimit)
+                        }
                         HardCompactAction::FallThrough => {
                             if cancel.is_cancelled() {
                                 return TurnOutcome::Cancelled;
                             }
-                            return bound_sample_error(&ctx, &binding, error).into_outcome();
+                            stop_with!(
+                                bound_sample_error(&ctx, &binding, error).into_outcome(),
+                                Stop::ContextLimit
+                            );
                         }
                     }
+                }
+                if error.is_context_overflow_hint() {
+                    stop_with!(
+                        bound_sample_error(&ctx, &binding, error).into_outcome(),
+                        Stop::ContextLimit
+                    );
                 }
                 return bound_sample_error(&ctx, &binding, error).into_outcome();
             }
         };
         drop(_current);
 
-        let answer_text = response.answer_text();
+        let answer_text = if background.turn.vetoed.is_some() {
+            // Only the new final channel (or a provider without phases)
+            // qualifies after a veto. Keep all phases in the transcript.
+            response
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::Assistant(a)
+                        if matches!(
+                            a.phase,
+                            None | Some(protocol::AssistantPhase::FinalAnswer)
+                        ) =>
+                    {
+                        Some(a.content.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<String>()
+        } else {
+            response.answer_text()
+        };
         let has_visible_answer = !answer_text.trim().is_empty();
         let is_commentary_only = !has_visible_answer
             && response.items.iter().any(|item| {
@@ -1915,6 +2579,13 @@ async fn process_conversation_turn_inner(
         repair_assistant_tool_arguments(&mut response.items);
         let tool_calls = response.tool_calls();
         let stop_reason = response.stop_reason;
+        let finish_limit = if at_limit {
+            Some(Stop::MaxTurns)
+        } else if stop_reason == Some(StopReason::ModelContextWindowExceeded) {
+            Some(Stop::ContextLimit)
+        } else {
+            None
+        };
         if tool_calls.is_empty() {
             ctx.events
                 .turn_stop_log()
@@ -1930,7 +2601,7 @@ async fn process_conversation_turn_inner(
             )
             .await
             {
-                return persistence_outcome(&ctx.events, error);
+                request_failure!(error);
             }
         } else if stop_reason == Some(StopReason::MaxTokens) && tool_calls.is_empty() {
             ctx.events
@@ -1950,10 +2621,11 @@ async fn process_conversation_turn_inner(
         // completion whose input already exceeds the window, or a length stop that
         // produced no output after filling at least 99% of it. Cached tokens are
         // already inside input_tokens. Compact before persisting either case.
+        let refused = checking && stop_reason == Some(StopReason::ProviderRefusal);
         let pause_turn_capped = stop_reason == Some(StopReason::PauseTurn)
             && (paused_turn_continuations >= MAX_PAUSED_TURN_CONTINUATIONS
                 || total_paused_turn_continuations >= MAX_TOTAL_PAUSED_TURN_CONTINUATIONS);
-        if !pause_turn_capped {
+        if !pause_turn_capped && !refused {
             if let Some(input) = window.and_then(|w| reported_overflow_input(&response, w)) {
                 if turn.allow(CompactTrigger::Hard, ctx.compact.load_for(window), input) {
                     if let Some(d) = stream_dispatcher.take() {
@@ -1980,7 +2652,9 @@ async fn process_conversation_turn_inner(
                             last_paused_text = None;
                             continue;
                         }
-                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::Return(outcome) => {
+                            stop_with!(outcome, Stop::ContextLimit)
+                        }
                         HardCompactAction::FallThrough => {
                             if cancel.is_cancelled() {
                                 return TurnOutcome::Cancelled;
@@ -1996,6 +2670,24 @@ async fn process_conversation_turn_inner(
         if response.items.is_empty() {
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
+            }
+            if refused {
+                boundary = Boundary::refusal(TurnOutcome::Empty);
+                continue;
+            }
+            if checking
+                && (stop_reason != Some(StopReason::PauseTurn) || pause_turn_capped || at_limit)
+            {
+                if pause_turn_capped {
+                    emit_pause_turn_cap_notice(&ctx);
+                }
+                boundary = Boundary {
+                    candidate: empty_or_last_paused(&last_paused_text),
+                    channel: ReportChannel::Fallback,
+                    batch: None,
+                    hard_stop: finish_limit,
+                };
+                continue;
             }
             if stop_reason == Some(StopReason::PauseTurn) && !pause_turn_capped {
                 if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
@@ -2057,7 +2749,11 @@ async fn process_conversation_turn_inner(
             &cache_trace,
             &request_id,
             opened_text,
-            &target.prompt_id,
+            background
+                .turn
+                .vetoed
+                .is_none()
+                .then_some(target.prompt_id.as_str()),
         )
         .await
         {
@@ -2074,7 +2770,7 @@ async fn process_conversation_turn_inner(
                 if let Some(d) = stream_dispatcher.take() {
                     d.abort_discard().await;
                 }
-                return persistence_outcome(&ctx.events, error);
+                request_failure!(error);
             }
         };
         if tool_calls.is_empty() {
@@ -2110,6 +2806,10 @@ async fn process_conversation_turn_inner(
                     }
                 }
             };
+            if refused {
+                boundary = Boundary::refusal(terminal_outcome(&None));
+                continue;
+            }
             if stop_reason != Some(StopReason::PauseTurn) {
                 let post_revision = ctx.context_state.revision();
                 let chat_request = match ctx
@@ -2123,30 +2823,22 @@ async fn process_conversation_turn_inner(
                     .await
                 {
                     Ok(chat_request) => chat_request,
-                    Err(error) => return persistence_outcome(&ctx.events, error),
+                    Err(error) => request_failure!(error),
                 };
                 let mut req = match chat_request.request.into_builder() {
                     Ok(req) => req,
                     Err(_) => {
-                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                        request_failure!(ChatError::ContentBudgetExceeded)
                     }
                 };
                 let post_attachment_row = match append_attachments(&mut req) {
                     Ok(row) => row,
                     Err(_) => {
-                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                        request_failure!(ChatError::ContentBudgetExceeded)
                     }
                 };
-                let (req, token_estimate, _images_omitted) = match tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return TurnOutcome::Cancelled,
-                    result = budget_filtered_request(req, ctx.accepts_images) => result,
-                } {
-                    Ok(estimate) => estimate,
-                    Err(_) => {
-                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
-                    }
-                };
+                let (req, _) = filter_request_images!(req);
+                let token_estimate = estimate_request_token_budget(&req);
                 let post_projection = Projection {
                     scope: binding.scope().clone(),
                     images: ctx.accepts_images,
@@ -2205,12 +2897,27 @@ async fn process_conversation_turn_inner(
                             let fallback = terminal_outcome(&last_paused_text);
                             last_paused_text = None;
                             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                                if checking {
+                                    boundary = Boundary {
+                                        candidate: fallback,
+                                        channel: if has_visible_answer {
+                                            ReportChannel::Final
+                                        } else {
+                                            ReportChannel::Fallback
+                                        },
+                                        batch: None,
+                                        hard_stop: Some(Stop::MaxTurns),
+                                    };
+                                    continue;
+                                }
                                 return fallback;
                             }
                             loop_turn_count += 1;
                             continue;
                         }
-                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::Return(outcome) => {
+                            stop_with!(outcome, Stop::ContextLimit)
+                        }
                         HardCompactAction::FallThrough => {
                             if cancel.is_cancelled() {
                                 return TurnOutcome::Cancelled;
@@ -2228,6 +2935,22 @@ async fn process_conversation_turn_inner(
                 && is_root_primary_session(&ctx)
             {
                 ctx.sampler.note_primary_success(binding.attempt());
+            }
+            if checking {
+                if pause_turn_capped {
+                    emit_pause_turn_cap_notice(&ctx);
+                }
+                boundary = Boundary {
+                    candidate: terminal_outcome(&last_paused_text),
+                    channel: if has_visible_answer && stop_reason != Some(StopReason::PauseTurn) {
+                        ReportChannel::Final
+                    } else {
+                        ReportChannel::Fallback
+                    },
+                    batch: None,
+                    hard_stop: finish_limit,
+                };
+                continue;
             }
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
                 if pause_turn_capped {
@@ -2414,6 +3137,7 @@ async fn process_conversation_turn_inner(
                 batch: ToolBatch::Continue,
                 any_succeeded,
                 succeeded_call_ids,
+                task_observations,
             } => {
                 for (call_id, taken) in consumed_ordered.into_iter().rev() {
                     if !succeeded_call_ids.contains(&call_id) {
@@ -2441,6 +3165,23 @@ async fn process_conversation_turn_inner(
                         },
                     }
                 }
+                if let Some(before) = &submitted_cut {
+                    boundary.batch = Some(matches!(
+                        CheckCause::after_batch(before, &task_observations),
+                        CheckCause::Batch { no_progress: true }
+                    ));
+                    if let Some(limit) = ctx.max_turns.filter(|_| at_limit) {
+                        boundary.candidate = TurnOutcome::MaxTurnsReached { limit };
+                        boundary.hard_stop = Some(Stop::MaxTurns);
+                        continue;
+                    }
+                }
+                // A settled tool group consumes its step even on refusal.
+                // Preserve an exhausted limit before closing without resampling.
+                if refused {
+                    boundary = Boundary::refusal(TurnOutcome::Empty);
+                    continue;
+                }
                 let next_turn = loop_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
                     if next_turn > limit {
@@ -2455,6 +3196,16 @@ async fn process_conversation_turn_inner(
             } => {
                 if let Some(outcome) = budget_turn_outcome(&ctx.events) {
                     return outcome;
+                }
+                if checking && matches!(outcome, TurnOutcome::Completed { .. } | TurnOutcome::Empty)
+                {
+                    boundary = Boundary {
+                        candidate: outcome,
+                        channel: ReportChannel::Fallback,
+                        batch: None,
+                        hard_stop: at_limit.then_some(Stop::MaxTurns),
+                    };
+                    continue;
                 }
                 return outcome;
             }
@@ -2517,8 +3268,50 @@ impl RootSampleText {
 
 #[derive(Default)]
 pub(crate) struct MainSampleStreams<'a> {
+    drain_cancel: bool,
     stream_dispatch: Option<StreamDispatchCtx<'a>>,
     root_text: Option<Arc<Mutex<RootSampleText>>>,
+}
+
+async fn observation_receipt(
+    chat: &chat::ChatStateHandle,
+    batch: &tools::ObservationBatch,
+    receipt: impl std::future::Future<Output = chat::ChatResult<tools::SubmissionAnchor>>,
+    cancel: &CancellationToken,
+) -> chat::ChatResult<tools::SubmissionAnchor> {
+    use std::time::Duration;
+    tokio::pin!(receipt);
+    let error = tokio::select! {
+        biased;
+        result=&mut receipt=>match result{Ok(anchor)=>return Ok(anchor),Err(error)=>error},
+        _=cancel.cancelled()=>ChatError::PersistenceFailed("task observation interrupted".into()),
+        _=tokio::time::sleep(Duration::from_secs(5))=>ChatError::PersistenceFailed("task observation timed out".into()),
+    };
+    // Reconcile uncertain completion using the original identity only.
+    match tokio::time::timeout(
+        Duration::from_millis(250),
+        chat.lookup_observation(batch.clone()),
+    )
+    .await
+    {
+        Ok(Ok(anchor)) => Ok(anchor),
+        _ => Err(error),
+    }
+}
+
+async fn drain_with_observation<T>(
+    drain: impl std::future::Future<Output = T>,
+    confirm: impl std::future::Future<Output = chat::ChatResult<()>>,
+    sample_cancel: &CancellationToken,
+) -> (T, chat::ChatResult<()>) {
+    let ack = async {
+        let result = confirm.await;
+        if result.is_err() {
+            sample_cancel.cancel();
+        }
+        result
+    };
+    tokio::join!(drain, ack)
 }
 
 pub(crate) async fn drain_sample(
@@ -2532,6 +3325,7 @@ pub(crate) async fn drain_sample(
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
     let MainSampleStreams {
+        drain_cancel,
         mut stream_dispatch,
         root_text,
     } = main_streams.unwrap_or_default();
@@ -2557,6 +3351,25 @@ pub(crate) async fn drain_sample(
                     return SampleOut::Outcome(outcome);
                 }
                 sampler.cancel(request_id);
+                if drain_cancel {
+                    // A cancelled producer can still enqueue its terminal event.
+                    // Finish this FIFO before a later request acquires the receiver.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                        loop {
+                            match rx.recv().await {
+                                Ok(event) => {
+                                    drop(sampler.take_delivered());
+                                    if sampling_request_id(&event) == request_id &&
+                                        matches!(event,SamplingEvent::Completed{..}|SamplingEvent::Error{..}) {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(n))=>sampler.release_lagged(n),
+                                Err(broadcast::error::RecvError::Closed)=>break,
+                            }
+                        }
+                    }).await;
+                }
                 if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                     if let Some(d) = dispatcher.take() {
                         d.abort_discard().await;
@@ -3055,15 +3868,22 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
 }
 
 struct FinishGuard {
-    prompt_id: String,
+    key: TurnKey,
     tx: mpsc::UnboundedSender<TurnFinished>,
     finished: bool,
 }
 
 impl FinishGuard {
-    fn finish(mut self, outcome: TurnOutcome) {
+    fn finish(
+        mut self,
+        outcome: TurnOutcome,
+        worker_error: Option<String>,
+        checkpoint_error: Option<String>,
+    ) {
         let _ = self.tx.send(TurnFinished {
-            prompt_id: self.prompt_id.clone(),
+            key: self.key.clone(),
+            worker_error,
+            checkpoint_error,
             outcome,
         });
         self.finished = true;
@@ -3074,7 +3894,9 @@ impl Drop for FinishGuard {
     fn drop(&mut self) {
         if !self.finished {
             let _ = self.tx.send(TurnFinished {
-                prompt_id: self.prompt_id.clone(),
+                key: self.key.clone(),
+                worker_error: Some("turn completion supervisor exited".into()),
+                checkpoint_error: None,
                 outcome: TurnOutcome::Error {
                     message: "turn completion supervisor exited".into(),
                 },
@@ -3166,6 +3988,11 @@ pub(crate) fn spawn_turn_supervisor(
     let tasks = ctx.bridge.tasks.clone();
     let worker_events = ctx.events.downgrade();
     let generation = key.generation;
+    let guard = FinishGuard {
+        key: key.clone(),
+        tx: finished_tx,
+        finished: false,
+    };
     let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
         let _execution_permit = match &request {
@@ -3288,13 +4115,7 @@ pub(crate) fn spawn_turn_supervisor(
                         Err(error) => return persistence_outcome(&ctx.events, error),
                     }
                 }
-                super::actor::flush_pending_task_notices(
-                    &ctx.tasks_coordinator,
-                    &ctx.chat,
-                    &ctx.bridge.tasks,
-                    &ctx.events,
-                )
-                .await;
+                super::actor::flush_turn_notices(&ctx).await;
                 PreparedTurnInput {
                     persisted_prompt_index: None,
                     mention_input: None,
@@ -3347,20 +4168,16 @@ pub(crate) fn spawn_turn_supervisor(
     });
     let worker_abort = worker.abort_handle();
     let supervisor = tokio::spawn(async move {
-        let guard = FinishGuard {
-            prompt_id: prompt_id.clone(),
-            tx: finished_tx,
-            finished: false,
-        };
+        let mut worker_error = None;
         let outcome = match worker.await {
             Ok(outcome) => outcome,
             Err(error) => {
                 if error.is_panic() {
                     worker_events.note_worker_panic(generation);
                 }
-                TurnOutcome::Error {
-                    message: format!("turn task exited: {error}"),
-                }
+                let message = format!("turn task exited: {error}");
+                worker_error = Some(message.clone());
+                TurnOutcome::Error { message }
             }
         };
         if !tasks.running_snapshots().is_empty() {
@@ -3371,13 +4188,12 @@ pub(crate) fn spawn_turn_supervisor(
                 reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
             });
         }
-        let outcome = match rewind.finalize().await {
-            Ok(()) => outcome,
-            Err(error) => TurnOutcome::Error {
-                message: format!("failed to persist rewind checkpoint: {error}"),
-            },
-        };
-        guard.finish(outcome);
+        let checkpoint_error = rewind
+            .finalize()
+            .await
+            .err()
+            .map(|error| format!("failed to persist rewind checkpoint: {error}"));
+        guard.finish(outcome, worker_error, checkpoint_error);
     });
     (supervisor, worker_abort)
 }
@@ -3635,6 +4451,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_finalize_once_guard_drop_and_root_receipts() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let key = super::TurnKey {
+            prompt_id: "same-id".into(),
+            generation: 42,
+        };
+        drop(super::FinishGuard {
+            key: key.clone(),
+            tx,
+            finished: false,
+        });
+        let failed = rx.recv().await.unwrap();
+        assert_eq!(failed.key, key);
+        assert!(failed.worker_error.is_some());
+        assert!(rx.recv().await.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text("hi")]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        let _events = handle.subscribe().unwrap();
+        for (id, route) in [
+            (
+                "stale",
+                FollowUpRoute::StrictSteer {
+                    expected_target: key,
+                },
+            ),
+            ("panic", FollowUpRoute::Queue),
+        ] {
+            drop(handle.subscribe_turn_report(id));
+            let mut receipt = handle.subscribe_turn_report(id);
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
+                prompt_id: id.into(),
+                text: "__panic__".into(),
+                route,
+                respond_to: tx,
+                image_spans: vec![],
+            });
+            assert!(matches!(
+                timeout(Duration::from_secs(5), rx).await.unwrap().unwrap(),
+                TurnOutcome::Error { .. }
+            ));
+            assert!(receipt.try_recv().unwrap().is_none());
+        }
+        handle.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -4124,9 +5000,12 @@ mod tests {
                     completed_compact_summary("summary"),
                     completed_text("after compact"),
                 ],
-                4800,
+                12_000,
                 8,
             );
+            // Leave room for the full tool schemas under conservative
+            // accounting, then cross the auto threshold with history alone.
+            sampler.set_auto_compact_threshold_percent(60);
             let handle = AgentHost::new_session_with_handles(
                 dir.path().to_path_buf(),
                 sampler,
@@ -4155,7 +5034,7 @@ mod tests {
                 None
             );
 
-            seed_user_turns(&chat, 5, &"x".repeat(1000)).await;
+            seed_user_turns(&chat, 5, &"x".repeat(3_200)).await;
 
             let (tx, rx) = oneshot::channel();
             handle.send(SessionCommand::Prompt {
@@ -4727,6 +5606,7 @@ mod tests {
             pub submitted_message_ids: Mutex<Vec<Vec<String>>>,
             pub finished_calls: Mutex<Vec<(String, TurnOutcome, bool)>>,
             pub fail_next_drain: AtomicBool,
+            pub stall_drain: AtomicBool,
             pub pop_one_per_drain: AtomicBool,
             pub auto_steer_on_submit: AtomicBool,
             pub auto_steer_seq: AtomicUsize,
@@ -4743,6 +5623,7 @@ mod tests {
                     submitted_message_ids: Mutex::new(Vec::new()),
                     finished_calls: Mutex::new(Vec::new()),
                     fail_next_drain: AtomicBool::new(false),
+                    stall_drain: AtomicBool::new(false),
                     pop_one_per_drain: AtomicBool::new(false),
                     auto_steer_on_submit: AtomicBool::new(false),
                     auto_steer_seq: AtomicUsize::new(0),
@@ -4772,6 +5653,7 @@ mod tests {
                         turn_id: None,
                         status: None,
                         body: body.to_string(),
+                        background_tasks: None,
                         truncated: false,
                     },
                 });
@@ -4787,8 +5669,90 @@ mod tests {
             }
         }
 
+        // Direct worker fixtures have no SessionActor. Model its no-user,
+        // no-blocker mailbox while keeping the real inbox timing and limits.
+        impl MockDrainer {
+            pub(super) fn worker_mailbox(
+                self: &Arc<Self>,
+            ) -> tokio::sync::mpsc::UnboundedSender<crate::SessionCommand> {
+                use crate::session::{
+                    background_finish::*, SessionCommand, SessionTaskCoordinator,
+                };
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let drainer = Arc::clone(self);
+                tokio::spawn(async move {
+                    while let Some(cmd) = rx.recv().await {
+                        match cmd {
+                            SessionCommand::CheckBackgroundTurn {
+                                request,
+                                respond_to,
+                            } => {
+                                let key = request.turn.key;
+                                let mut inbox = crate::InboxProbe::default();
+                                drainer.with_turn_input(&key.prompt_id, &mut |probe| inbox = probe);
+                                let input = InputTicket {
+                                    key: key.clone(),
+                                    session: request.session,
+                                    local: InputProbe {
+                                        version: 0,
+                                        state: InputState::Empty,
+                                    },
+                                    inbox,
+                                    veto: None,
+                                };
+                                let answer = if request.hard_stop.is_none() && input.inbox.steer {
+                                    BackgroundAnswer::ContinueInput(input)
+                                } else if request.hard_stop.is_none() && request.batch.is_some() {
+                                    BackgroundAnswer::ContinueWithEvidence(Box::new(Evidence {
+                                        input,
+                                        cut: TaskCheckSnapshot::default(),
+                                        reminder: None,
+                                    }))
+                                } else {
+                                    BackgroundAnswer::Ready(EndTicket {
+                                        input,
+                                        revision: 0,
+                                        observation: SessionTaskCoordinator::new()
+                                            .check_version(None, &[]),
+                                        frozen: Arc::new(crate::FrozenTurn {
+                                            key,
+                                            candidate: request.candidate,
+                                            report: None,
+                                            vetoed_through: None,
+                                            original_stop: request.hard_stop,
+                                        }),
+                                    })
+                                };
+                                let _ = respond_to.send(answer);
+                            }
+                            SessionCommand::ClaimBackgroundInput { respond_to, .. } => {
+                                let _ = respond_to.send(InputClaim::AgentOnly);
+                            }
+                            SessionCommand::CommitBackgroundTurn { ticket, respond_to } => {
+                                let _ = respond_to.send(CommitAnswer::Committed(ticket.frozen));
+                            }
+                            SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                                let _ = respond_to.send(None);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                tx
+            }
+        }
+
         #[async_trait::async_trait]
         impl AgentInboxDrainer for MockDrainer {
+            fn with_turn_input(&self, _: &str, visit: &mut dyn FnMut(crate::InboxProbe)) -> bool {
+                let inbox = self.inbox.lock().unwrap();
+                visit(crate::InboxProbe {
+                    steer: inbox.iter().any(|e| e.timing == MockTiming::Steer),
+                    owner: "/root/worker".into(),
+                    ..Default::default()
+                });
+                true
+            }
             async fn drain_ready(
                 &self,
                 for_running_turn: bool,
@@ -4802,6 +5766,9 @@ mod tests {
                 ));
                 if self.fail_next_drain.swap(false, Ordering::SeqCst) {
                     return Err("injected drain failure".into());
+                }
+                if self.stall_drain.load(Ordering::SeqCst) {
+                    return Ok(0);
                 }
                 let one_only = self.pop_one_per_drain.load(Ordering::SeqCst);
                 let to_drain: Vec<AgentMessageDraft> = {
@@ -4875,6 +5842,65 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn bg_contract_boundary_retries_are_bounded_and_cancellable() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut n = 0;
+        for _ in 1..super::MAX_BOUNDARY_CONFLICTS {
+            super::retry_boundary(&mut n, &token).await.unwrap();
+        }
+        assert!(matches!(
+            super::retry_boundary(&mut n, &token).await,
+            Err(TurnOutcome::Error { .. })
+        ));
+        token.cancel();
+        assert_eq!(
+            super::retry_boundary(&mut n, &token).await,
+            Err(TurnOutcome::Cancelled)
+        );
+    }
+
+    async fn check_stalled_intervention(mut ctx: super::TurnCtx) {
+        use mock_inbox::{MockDrainer, MockTiming};
+        let inbox = Arc::new(MockDrainer::new(ctx.chat.clone(), Default::default()));
+        inbox
+            .stall_drain
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        inbox.push(MockTiming::Steer, "held", "must not be consumed");
+        ctx.cmd_tx = inbox.worker_mailbox();
+        ctx.inbox_drainer = Some(inbox.clone());
+        let mut worker = super::BackgroundWorker {
+            turn: super::BackgroundTurnState::new(super::TurnKey {
+                generation: 1,
+                prompt_id: "stalled".into(),
+            }),
+            sample: 1,
+            reminder: None,
+        };
+        let result = timeout(
+            Duration::from_secs(2),
+            worker.check_background_boundary(
+                &ctx,
+                &tokio_util::sync::CancellationToken::new(),
+                super::Boundary {
+                    batch: None,
+                    ..super::Boundary::continuing()
+                },
+                &mut super::IdenticalToolCallRun::default(),
+                &mut super::ModelDirectives::default(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(TurnOutcome::Error { message }) if message.contains("未能注入"))
+        );
+        assert_eq!(inbox.drain_calls.lock().unwrap().len(), 3);
+        assert_eq!(inbox.remaining_ids(), ["held"]);
+        assert_eq!(worker.turn.vetoed, Some(1));
+        assert!(worker.reminder.is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn agent_wake_drains_inbox_with_delivery_timing_user_priority_idle_guard_and_budget() {
         use crate::session::NextAgentTurn;
@@ -4897,7 +5923,7 @@ mod tests {
                 completed_compact_summary("compacted-wake"),
                 completed_text("wake-done"),
             ],
-            4_000,
+            12_000,
             100,
         );
         let (events, _rx) = crate::session::session_event_channel();
@@ -4905,14 +5931,7 @@ mod tests {
         let rewind = Arc::new(crate::session::RewindState::new(jsonl.clone()));
         let current_turn_id = Arc::new(Mutex::new(None));
         let change_turn = crate::session::TurnCtx::idle_change_turn();
-        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                if let crate::session::SessionCommand::LeasePendingSteers { respond_to, .. } = cmd {
-                    let _ = respond_to.send(None);
-                }
-            }
-        });
+        let cmd_tx = drainer.worker_mailbox();
         let ctx = crate::session::TurnCtx {
             sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
             sampler,
@@ -4971,6 +5990,26 @@ mod tests {
             pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
             context_state: Default::default(),
         };
+
+        check_stalled_intervention(ctx.clone()).await;
+
+        // Empty and failed wakes must leave the service backlog for a real input.
+        let tasks = &ctx.bridge.tasks;
+        let mut task = tools::BackgroundTask::new_test(
+            "service".into(),
+            1,
+            Default::default(),
+            tools::TaskStatus::Running,
+        );
+        task.registration = tools::TaskRegistration::background(true);
+        let id = tasks.insert(task);
+        let snapshot = tasks
+            .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+            .unwrap();
+        ctx.tasks_coordinator
+            .lock()
+            .unwrap()
+            .on_task_completed(tools::TaskCompleteEvent { id, snapshot });
 
         // 1a. Empty drain returns Empty and drops permit
         let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5060,11 +6099,14 @@ mod tests {
         let _ = fin_rx.recv().await.unwrap();
         assert_eq!(active_permits.load(Ordering::SeqCst), 0);
 
+        assert_eq!(ctx.tasks_coordinator.lock().unwrap().pending_count(), 1);
         // 1d. Normal wake with huge history triggering auto-compact retry:
         // on_sampling_submitted MUST NOT be called before compaction retry, ONLY once at final submit.
         // Note: compact needs a prior user/assistant pair + Followup anchor to compact.
-        seed_user_turns(&chat, 5, &"x".repeat(1_200)).await;
-        ctx.sampler.set_auto_compact_threshold_percent(40);
+        // The compacted request must fit the conservative tool and notice
+        // budget while the uncompressed history triggers a summary.
+        seed_user_turns(&chat, 5, &"x".repeat(3_200)).await;
+        ctx.sampler.set_auto_compact_threshold_percent(60);
         drainer.push(MockTiming::Steer, "msg-wake-1", "do wake task");
         let (start_tx, start_rx) = oneshot::channel();
         let permit = drainer.mint_permit();
@@ -5100,6 +6142,7 @@ mod tests {
         assert_eq!(change_turn.lock().unwrap().as_str(), "");
         assert!(rewind.open_taints().is_none());
         assert!(probe.submits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(ctx.tasks_coordinator.lock().unwrap().delivered_count(), 1);
         let items_after = chat.items().await.unwrap();
         assert!(
             !items_after
@@ -5253,7 +6296,10 @@ mod tests {
         let mut ended = Vec::new();
         timeout(Duration::from_secs(5), async {
             while ended.len() < 2 {
-                if let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = ev2.recv().await {
+                if let Some(SessionEvent::TurnEnded {
+                    prompt_id, outcome, ..
+                }) = ev2.recv().await
+                {
                     ended.push((prompt_id, outcome));
                 }
             }
@@ -5389,9 +6435,9 @@ mod tests {
         let budget_end = timeout(Duration::from_secs(30), async {
             loop {
                 match ev3.recv().await {
-                    Some(SessionEvent::TurnEnded { prompt_id, outcome })
-                        if prompt_id == "turn-budget" =>
-                    {
+                    Some(SessionEvent::TurnEnded {
+                        prompt_id, outcome, ..
+                    }) if prompt_id == "turn-budget" => {
                         break outcome;
                     }
                     Some(_) => {}
@@ -5409,6 +6455,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actor_drain_inbox_nested_guards_user_steer_priority_fork_snapshot_and_bash_policy() {
+        check_nested_inbox(true).await;
+        check_nested_inbox(false).await;
+    }
+
+    async fn check_nested_inbox(background_task_auto_wake: bool) {
         use mock_inbox::{MockDrainer, MockTiming};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Mutex, RwLock};
@@ -5482,7 +6533,7 @@ mod tests {
             changes: None,
             executor_session_id: "sess-actor-2".into(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
-            background_task_auto_wake: false,
+            background_task_auto_wake,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
@@ -5570,7 +6621,7 @@ mod tests {
 
         // Queue a user steer AND push a Note + Queue into MockDrainer.
         // User steer must run BEFORE agent Note, leaving run.injection_closed false;
-        // then after step 2 only Queue remains -> empty lease fires ONCE to close cleanly.
+        // Only Queue remains at close. Checked turns probe it without a lease.
         let (steer_tx, steer_rx) = oneshot::channel();
         handle.send(crate::session::SessionCommand::Prompt {
             prompt_id: "steer-1".into(),
@@ -5610,11 +6661,19 @@ mod tests {
                 target_prompt_id: "p1".into()
             }
         );
-        assert_eq!(
-            empty_lease_count.load(Ordering::SeqCst),
-            3,
-            "after_empty_lease must fire exactly once per empty inject_at_safe_point (step 1 pre-sample, step 2 pre-sample, step 2 closing — never double-paused)"
-        );
+        if background_task_auto_wake {
+            assert_eq!(
+                empty_lease_count.load(Ordering::SeqCst),
+                3,
+                "one empty lease before each of two samples and one at close"
+            );
+        } else {
+            assert_eq!(
+                empty_lease_count.load(Ordering::SeqCst),
+                0,
+                "read-only background probes must never take empty leases"
+            );
+        }
         assert_eq!(drainer.remaining_ids(), vec!["m-queue-stay"]);
 
         // Check transcript ordering: user steer precedes agent Note
@@ -5775,17 +6834,7 @@ mod tests {
             drainer.auto_steer_on_submit.store(true, Ordering::SeqCst);
             let (sampler, probe) = scripted_handle(scripts);
             let (events, _ev_rx) = crate::session::session_event_channel();
-            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Some(cmd) = cmd_rx.recv().await {
-                    if let crate::session::SessionCommand::LeasePendingSteers {
-                        respond_to, ..
-                    } = cmd
-                    {
-                        let _ = respond_to.send(None);
-                    }
-                }
-            });
+            let cmd_tx = drainer.worker_mailbox();
             let ctx = crate::session::TurnCtx {
                 sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
                 sampler,
@@ -6184,6 +7233,7 @@ mod tests {
                 SessionEvent::TurnEnded {
                     ref prompt_id,
                     outcome: TurnOutcome::Cancelled,
+                    ..
                 } if prompt_id == "t-queued"
             ) {
                 saw_turn_ended = true;
@@ -6646,14 +7696,7 @@ mod tests {
         let rewind = Arc::new(crate::session::RewindState::new(jsonl.clone()));
         let current_turn_id = Arc::new(Mutex::new(None));
         let change_turn = crate::session::TurnCtx::idle_change_turn();
-        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                if let crate::session::SessionCommand::LeasePendingSteers { respond_to, .. } = cmd {
-                    let _ = respond_to.send(None);
-                }
-            }
-        });
+        let cmd_tx = drainer.worker_mailbox();
         let ctx = crate::session::TurnCtx {
             sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
             sampler,
@@ -6836,6 +7879,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: Some(Arc::new(crate::subagents::ForkRequestSurface {
+                origins: None,
                 effective_system_prompt: String::new(),
                 system_spans: Vec::new(),
                 tool_specs: vec![spawn_spec.clone()],
@@ -6874,4 +7918,23 @@ mod tests {
         let tools_out = exec.request_tools(&ctx);
         assert_eq!(tools_out, vec![spawn_spec]);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bg_contract_observation_stream() {
+    let token = CancellationToken::new();
+    let (tx, rx) = oneshot::channel();
+    let confirm = async {
+        rx.await.unwrap();
+        Err(ChatError::PreconditionRejected)
+    };
+    let drain = async {
+        tx.send(()).unwrap();
+        token.cancelled().await;
+        42
+    };
+    let (result, ack) = drain_with_observation(drain, confirm, &token).await;
+    assert_eq!(result, 42);
+    assert!(ack.is_err());
 }

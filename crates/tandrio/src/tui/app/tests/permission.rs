@@ -906,6 +906,7 @@ fn turn_end_clears_active_permission_text_selection() {
     assert!(v.permission_text_selection.is_some());
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: String::new(),
@@ -2023,6 +2024,7 @@ fn terminal_event_clears_permission_status_and_animation() {
     assert!(v.turn_status.animation_active());
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: shell::TurnOutcome::Cancelled,
     });

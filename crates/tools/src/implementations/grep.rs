@@ -147,6 +147,18 @@ fn stop_for_capped_output(
     signal.is_ok() && child.start_kill().is_ok()
 }
 
+// Closing a capped reader can make rg return 1 on a broken pipe before it
+// counts the first match. Only accept that exit with captured output and
+// no diagnostic. A normal EOF, a real rg error and a signal stay distinct.
+fn capped_pipe_exit(
+    status: &std::process::ExitStatus,
+    stopped_early: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> bool {
+    stopped_early && !stdout.is_empty() && stderr.is_empty() && status.code() == Some(1)
+}
+
 fn exited_on_signal(status: &std::process::ExitStatus, signal: i32) -> bool {
     #[cfg(unix)]
     {
@@ -769,6 +781,7 @@ async fn run_local_grep_with_program(
         stopped_early,
     } = read;
     let read_capped = stopped_early || match_capped || byte_capped;
+    let pipe_exit = capped_pipe_exit(&status, stopped_early, &stdout, &stderr);
     let mut stdout = String::from_utf8_lossy(&stdout).into_owned();
     if let Some(label) = stdin_label.as_deref() {
         stdout = relabel_stdin(&stdout, label);
@@ -802,7 +815,7 @@ async fn run_local_grep_with_program(
     let stopped_for_limit = read_capped
         && (exited_on_signal(&status, libc::SIGPIPE)
             || (killed_by_cap && exited_on_signal(&status, libc::SIGKILL)));
-    if code != 0 && !stopped_for_limit {
+    if code != 0 && !stopped_for_limit && !pipe_exit {
         return ToolRunResult::new(
             false,
             format!("Error calling tool: unknown error (exit {code})"),
@@ -1056,7 +1069,10 @@ async fn remote_rg_file(
         return Ok(None);
     }
     let stopped_for_limit = capped && exited_on_signal(&status, libc::SIGPIPE);
-    if code != 0 && !stopped_for_limit {
+    if code != 0
+        && !stopped_for_limit
+        && !capped_pipe_exit(&status, stopped_early, &output, &errors)
+    {
         let error = String::from_utf8_lossy(&errors);
         return Err(RemoteGrepError::failure(format!(
             "{} (exit {code})",
@@ -3994,6 +4010,34 @@ mod tests {
         assert!(read.stopped_early, "{read:?}");
         assert!(!read.byte_capped, "{read:?}");
         assert_eq!(String::from_utf8_lossy(&read.bytes), "a.rs\n1:hit1\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capped_pipe_exit_requires_an_early_stop_with_output_and_no_diagnostic() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        let data = b"file.txt\n1-leading context\n2-remaining context\n3:match\n";
+        let read = read_capped_matches(&mut &data[..], 25, 1, 3).await;
+        assert!(read.byte_capped && read.stopped_early);
+        assert!(capped_pipe_exit(
+            &exit(1),
+            read.stopped_early,
+            &read.bytes,
+            b""
+        ));
+        let rendered = format_content_output(
+            &String::from_utf8(read.bytes).unwrap(),
+            1,
+            3,
+            read.match_capped,
+            read.byte_capped,
+        );
+        assert!(rendered.0.contains("too much leading context"));
+        assert!(!capped_pipe_exit(&exit(1), false, data, b""));
+        assert!(!capped_pipe_exit(&exit(1), true, b"", b""));
+        assert!(!capped_pipe_exit(&exit(1), true, data, b"read failed"));
+        assert!(!capped_pipe_exit(&exit(2), true, data, b""));
     }
 
     #[tokio::test]

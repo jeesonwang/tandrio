@@ -74,6 +74,7 @@ impl SessionInner {
         let SessionEvent::TurnEnded {
             prompt_id,
             outcome: TurnOutcome::Empty,
+            ..
         } = event
         else {
             return;

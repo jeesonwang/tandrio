@@ -589,9 +589,10 @@ pub(crate) fn render_entry_painted_with_timestamps(
         TranscriptEntry::AgentMessage {
             sender,
             body,
+            report_lines,
             collapsed,
             ..
-        } => painted_agent_message(sender, body, *collapsed, width),
+        } => painted_agent_message(sender, body, report_lines, *collapsed, width),
         TranscriptEntry::SubagentRow { .. } => {
             painted_subagent_row(snapshot, width, chrono::Local::now())
         }
@@ -1337,6 +1338,7 @@ fn subagent_wait_header(phase: SubagentWaitPhase) -> HeaderPresentation {
 fn painted_agent_message(
     sender: &str,
     body: &str,
+    report_lines: &[String],
     collapsed: bool,
     width: usize,
 ) -> Vec<PaintedLine> {
@@ -1350,13 +1352,26 @@ fn painted_agent_message(
         md_role(truncate_middle(sender, budget), SpanRole::AgentLabel),
     ];
     let mut lines = painted_single_header(spans, ToolStatus::Ok, width);
-    if !collapsed {
-        let frame = tool_frame(ToolStatus::Ok, BODY_RAIL_INDENT);
-        let mut rows =
-            painted_assistant(body, None, width.saturating_sub(frame.cols()).max(1), false);
-        apply_frame_to_lines(&mut rows, frame);
-        lines.extend(rows);
+    // The reply can be folded or contain arbitrary Markdown. Keep host facts
+    // visible and outside its Markdown parser in either state.
+    let frame = tool_frame(ToolStatus::Ok, BODY_RAIL_INDENT);
+    let body_width = width.saturating_sub(frame.cols()).max(1);
+    let mut rows = Vec::new();
+    for line in report_lines {
+        rows.extend(wrap_plain(
+            line,
+            body_width,
+            SpanStyle::default(),
+            LineStyle::System(SystemKind::Info),
+            None,
+            false,
+        ));
     }
+    if !collapsed && !body.is_empty() {
+        rows.extend(painted_assistant(body, None, body_width, false));
+    }
+    apply_frame_to_lines(&mut rows, frame);
+    lines.extend(rows);
     lines
 }
 
@@ -5856,6 +5871,7 @@ diff --git a/script.sql b/script.sql
         );
         t.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "1".into(),
                 outcome: shell::TurnOutcome::Completed {
                     final_text: text.into(),

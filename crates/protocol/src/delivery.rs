@@ -49,11 +49,14 @@ struct BudgetInner {
     bytes: usize,
 }
 
+type ReliefListener = (BudgetSnapshot, std::sync::Weak<dyn Fn() + Send + Sync>);
+
 #[derive(Debug)]
 pub struct ContentBudget {
     max_items: usize,
     max_bytes: usize,
     inner: Mutex<BudgetInner>,
+    relief: Mutex<Vec<ReliefListener>>,
 }
 
 impl ContentBudget {
@@ -62,6 +65,7 @@ impl ContentBudget {
             max_items,
             max_bytes,
             inner: Mutex::new(BudgetInner { items: 0, bytes: 0 }),
+            relief: Default::default(),
         })
     }
 
@@ -143,6 +147,36 @@ impl ContentBudget {
         }
     }
 
+    /// One-shot, weak subscription. Register after temporary claims have dropped.
+    pub fn on_relief(&self, baseline: BudgetSnapshot, callback: &Arc<dyn Fn() + Send + Sync>) {
+        let mut listeners = self.relief.lock().unwrap_or_else(|p| p.into_inner());
+        listeners.retain(|(_, cb)| cb.strong_count() > 0);
+        listeners.push((baseline, Arc::downgrade(callback)));
+        drop(listeners);
+        self.notify_relief();
+    }
+
+    fn notify_relief(&self) {
+        let mut listeners = self.relief.lock().unwrap_or_else(|p| p.into_inner());
+        if listeners.is_empty() {
+            return;
+        }
+        let now = self.snapshot();
+        let mut ready = Vec::new();
+        listeners.retain(|(prior, cb)| {
+            let Some(cb) = cb.upgrade() else { return false };
+            if now.bytes < prior.bytes || now.items < prior.items {
+                ready.push(cb);
+                return false;
+            }
+            true
+        });
+        drop(listeners);
+        for cb in ready {
+            cb()
+        }
+    }
+
     fn release(&self, items: usize, bytes: usize) {
         let mut guard = self
             .inner
@@ -150,6 +184,8 @@ impl ContentBudget {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.items = guard.items.saturating_sub(items);
         guard.bytes = guard.bytes.saturating_sub(bytes);
+        drop(guard);
+        self.notify_relief();
     }
 }
 

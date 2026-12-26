@@ -26,8 +26,10 @@ pub(super) struct ChildMirror {
     events: Vec<SessionEvent>,
     times: Vec<ChildEventTime>,
     failed_turns: HashSet<String>,
+    reported_turns: HashSet<String>,
     // Keep diagnostics from before the last unload at their disk boundaries.
     restored_failures: Vec<(usize, String)>,
+    restored_report: Option<(usize, Arc<protocol::BackgroundTaskReport>)>,
     // The manager can reject a successful model response. Keep its reason
     // alongside the original TurnEnded so disk matching still sees final_text.
     validation_failures: HashMap<usize, String>,
@@ -38,11 +40,15 @@ pub(super) struct ChildMirror {
 
 impl ChildMirror {
     fn push(&mut self, event: &SessionEvent, time: ChildEventTime) -> Option<usize> {
-        if matches!(
-            event,
-            SessionEvent::TurnEnded { prompt_id, .. } if self.failed_turns.contains(prompt_id)
-        ) {
-            return None;
+        if let SessionEvent::TurnEnded {
+            prompt_id, report, ..
+        } = event
+        {
+            if self.failed_turns.contains(prompt_id)
+                || (report.is_some() && !self.reported_turns.insert(prompt_id.clone()))
+            {
+                return None;
+            }
         }
         let index = self.events.len();
         match event {
@@ -72,9 +78,11 @@ impl ChildMirror {
             SessionEvent::TurnEnded {
                 prompt_id,
                 outcome: shell::TurnOutcome::Error { message },
+                report,
             } => {
                 self.failed_turns.insert(prompt_id.clone());
                 SessionEvent::TurnEnded {
+                    report: report.clone(),
                     prompt_id: prompt_id.clone(),
                     outcome: shell::TurnOutcome::Error {
                         message: child_failure_reason(message),
@@ -101,8 +109,9 @@ impl ChildMirror {
             && !self.running_tools.iter().copied().any(matches_row)
     }
 
-    fn only_restored_failures(&self) -> bool {
-        self.events.is_empty() && !self.restored_failures.is_empty()
+    fn only_restored_diagnostics(&self) -> bool {
+        self.events.is_empty()
+            && (!self.restored_failures.is_empty() || self.restored_report.is_some())
     }
 
     // Keep only the already sanitized diagnostics and turn IDs when a live
@@ -111,6 +120,16 @@ impl ChildMirror {
         let mut boundary = items.len();
         let mut frozen = Vec::new();
         for (index, event) in self.events.iter().enumerate().rev() {
+            // Only the failure text survives freezing. A removed terminal
+            // cannot suppress the host's persisted report on reactivation.
+            if let SessionEvent::TurnEnded {
+                prompt_id,
+                report: Some(_),
+                ..
+            } = event
+            {
+                self.reported_turns.remove(prompt_id);
+            }
             if let Some(message) = self.failure(index) {
                 frozen.push((boundary, message.to_owned()));
             }
@@ -127,6 +146,8 @@ impl ChildMirror {
         *self = Self {
             failed_turns: std::mem::take(&mut self.failed_turns),
             restored_failures: std::mem::take(&mut self.restored_failures),
+            restored_report: self.restored_report.take(),
+            reported_turns: std::mem::take(&mut self.reported_turns),
             ..Self::default()
         };
     }
@@ -147,6 +168,7 @@ impl ChildMirror {
             SessionEvent::TurnEnded {
                 prompt_id,
                 outcome: shell::TurnOutcome::Completed { .. } | shell::TurnOutcome::Empty,
+                ..
             } if prompt_id == turn_id
         ) {
             return None;
@@ -239,25 +261,41 @@ impl ChildMirror {
 
     // Walk backwards from the last matched turn, keeping the prompt, saved
     // output, any interrupted sample and the diagnostic in that order.
-    fn persisted_failures(
+    fn persisted_diagnostics(
         &self,
         items: &[ConversationItem],
         turns: &[(usize, usize)],
         prompts: &[Option<&str>],
         mut boundary: Option<usize>,
     ) -> HashMap<usize, Vec<MirroredEntry>> {
-        let mut failures = HashMap::<usize, Vec<MirroredEntry>>::new();
-        if self.failed_turns.is_empty() && self.restored_failures.is_empty() {
-            return failures;
+        let mut diagnostics = HashMap::<usize, Vec<MirroredEntry>>::new();
+        if self.failed_turns.is_empty()
+            && self.restored_failures.is_empty()
+            && self.reported_turns.is_empty()
+        {
+            return diagnostics;
         }
         for (idx, &(event_start, end)) in turns.iter().enumerate().rev() {
             let start = boundary.and_then(|limit| {
                 let pos = items[..limit].iter().rposition(is_turn_starter_item)?;
                 starter_matches_prompt(&items[pos], prompts[idx]?).then_some(pos)
             });
+            let at = boundary.filter(|_| start.is_some() || idx + 1 == turns.len());
+            // A matched assistant response skips its live TurnEnded, but the
+            // host report isn't part of that response on disk.
+            if let SessionEvent::TurnEnded {
+                report: Some(report),
+                ..
+            } = &self.events[end]
+            {
+                diagnostics
+                    .entry(at.unwrap_or(items.len()))
+                    .or_default()
+                    .push(MirroredEntry::BackgroundReport(report.clone()));
+            }
             if let Some(message) = self.failure(end) {
-                if let Some(at) = boundary.filter(|_| start.is_some() || idx + 1 == turns.len()) {
-                    let rows = failures.entry(at).or_default();
+                if let Some(at) = at {
+                    let rows = diagnostics.entry(at).or_default();
                     rows.push(MirroredEntry::Error(message.to_owned()));
                     // Validation errors follow an already completed response.
                     // Its original output is authoritative on disk.
@@ -270,7 +308,7 @@ impl ChildMirror {
                 } else {
                     // A compacted or promptless history can lose the alignment.
                     let time = self.times[end].wall.format("%H:%M:%S");
-                    failures
+                    diagnostics
                         .entry(items.len())
                         .or_default()
                         .push(MirroredEntry::Error(format!(
@@ -280,16 +318,22 @@ impl ChildMirror {
             }
             boundary = start;
         }
+        if let Some((at, report)) = &self.restored_report {
+            diagnostics
+                .entry((*at).min(items.len()))
+                .or_default()
+                .push(MirroredEntry::BackgroundReport(report.clone()));
+        }
         for (at, reason) in self.restored_failures.iter().rev() {
-            failures
+            diagnostics
                 .entry((*at).min(items.len()))
                 .or_default()
                 .push(MirroredEntry::Error(reason.clone()));
         }
-        for messages in failures.values_mut() {
+        for messages in diagnostics.values_mut() {
             messages.reverse();
         }
-        failures
+        diagnostics
     }
 }
 
@@ -745,7 +789,7 @@ impl TuiView {
             {
                 Some(row) if row.resident => true,
                 Some(_) => {
-                    mirror.only_restored_failures() || !self.subagent_seen_resident.contains(key)
+                    mirror.only_restored_diagnostics() || !self.subagent_seen_resident.contains(key)
                 }
                 None => false,
             }
@@ -1364,7 +1408,7 @@ impl TuiView {
         }
         if let Some(mirror) = self.subagent_mirrors.get_mut(key) {
             // Repeated unloaded snapshots must not erase a restored diagnostic.
-            if mirror.only_restored_failures() {
+            if mirror.only_restored_diagnostics() {
                 return;
             }
             if freezing && (!mirror.failed_turns.is_empty() || !mirror.restored_failures.is_empty())
@@ -1407,24 +1451,27 @@ impl TuiView {
             .filter(|_| !session_id.is_empty())
             .or_else(|| self.subagent_mirrors.get(&agent_path))
             .unwrap_or(&empty);
-        let needs_disk = !mirror.restored_failures.is_empty()
+        let needs_disk = mirror.restored_report.is_some()
+            || !mirror.restored_failures.is_empty()
             || (!session_id.is_empty() && self.subagent_reloaded_needs_disk.contains(&session_id))
             || self.subagent_reloaded_needs_disk.contains(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
-        let mut overlaid_from_disk = false;
-        if needs_disk {
-            if let Some(items) = self
-                .subagent_reader
-                .as_ref()
-                .and_then(|reader| reader.read_transcript(&agent_path).ok())
-            {
-                if !items.is_empty() {
-                    replay_timed_mirror_events(&mut transcript, &items, mirror, &self.subagents);
-                    overlaid_from_disk = true;
-                }
-            }
-        }
-        if !overlaid_from_disk {
+        let loaded = self
+            .subagent_reader
+            .as_ref()
+            .filter(|_| needs_disk)
+            .and_then(|reader| reader.read_transcript(&agent_path).ok());
+        if let Some(items) = loaded {
+            replay_child_history(
+                &mut transcript,
+                &items,
+                &mut self.subagent_mirrors,
+                self.subagent_reader.as_deref(),
+                &self.subagents,
+                &session_id,
+                &agent_path,
+            );
+        } else {
             for (_, reason) in &mirror.restored_failures {
                 transcript.system(reason, SystemKind::Error);
             }
@@ -1445,8 +1492,16 @@ impl TuiView {
         }
         self.subagent_mirrors.remove(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
-        transcript.replace_items_with_subagents(&items, &self.subagents);
-        // Seed the new mirror with the one diagnostic persisted outside the conversation.
+        replay_child_history(
+            &mut transcript,
+            &items,
+            &mut self.subagent_mirrors,
+            self.subagent_reader.as_deref(),
+            &self.subagents,
+            &session_id,
+            &agent_path,
+        );
+        // Seed the new mirror with the sanitized failure if present.
         if let Some((row, message)) = self
             .subagents
             .iter()
@@ -1670,6 +1725,10 @@ impl TuiView {
             if view.live && !view.missing {
                 continue;
             }
+            if view.session_id.is_empty() && !session_id.is_empty() {
+                migrated_from = Some(view.agent_path.clone());
+                view.session_id = session_id.to_string();
+            }
             let mirror_sid = if !session_id.is_empty() {
                 session_id
             } else {
@@ -1680,36 +1739,30 @@ impl TuiView {
             } else {
                 view.agent_path.as_str()
             };
-            let empty = ChildMirror::default();
-            let mirror = self
-                .subagent_mirrors
-                .get(mirror_sid)
-                .filter(|_| !mirror_sid.is_empty())
-                .or_else(|| self.subagent_mirrors.get(mirror_path))
-                .unwrap_or(&empty);
-            if view.session_id.is_empty() && !session_id.is_empty() {
-                migrated_from = Some(view.agent_path.clone());
-                view.session_id = session_id.to_string();
-            }
-            let read_path = if !agent_path.is_empty() {
-                agent_path
-            } else {
-                view.agent_path.as_str()
-            };
             let loaded = self
                 .subagent_reader
                 .as_ref()
-                .and_then(|reader| reader.read_transcript(read_path).ok());
+                .and_then(|reader| reader.read_transcript(mirror_path).ok());
             match loaded {
-                Some(items) if !items.is_empty() => {
-                    replay_timed_mirror_events(
+                Some(items) => {
+                    replay_child_history(
                         &mut view.transcript,
                         &items,
-                        mirror,
+                        &mut self.subagent_mirrors,
+                        self.subagent_reader.as_deref(),
                         &self.subagents,
+                        mirror_sid,
+                        mirror_path,
                     );
                 }
-                _ => {
+                None => {
+                    let empty = ChildMirror::default();
+                    let mirror = self
+                        .subagent_mirrors
+                        .get(mirror_sid)
+                        .filter(|_| !mirror_sid.is_empty())
+                        .or_else(|| self.subagent_mirrors.get(mirror_path))
+                        .unwrap_or(&empty);
                     if view.missing {
                         let mut transcript = TranscriptModel::default();
                         transcript.set_cwd(&child_cwd);
@@ -2695,6 +2748,65 @@ pub(super) fn replay_post_persisted_mirror_events(
     replay_timed_mirror_events(transcript, items, &mirror, rows);
 }
 
+// The host terminal is outside model history. A follow-up may have made
+// the session resident again before the first view opens.
+fn replay_child_history(
+    transcript: &mut TranscriptModel,
+    items: &[ConversationItem],
+    mirrors: &mut HashMap<String, ChildMirror>,
+    reader: Option<&dyn tools::AgentControl>,
+    rows: &[tools::AgentSnapshot],
+    session_id: &str,
+    agent_path: &str,
+) {
+    let key = if session_id.is_empty()
+        || (!mirrors.contains_key(session_id) && mirrors.contains_key(agent_path))
+    {
+        agent_path
+    } else {
+        session_id
+    };
+    let row = rows
+        .iter()
+        .find(|r| r.session_id == session_id && r.canonical_path == agent_path);
+    if let Some((row, turn, report)) = row.and_then(|row| {
+        let turn = row.last_turn_id.as_deref()?;
+        if session_id.is_empty()
+            || mirrors
+                .get(key)
+                .is_some_and(|m| m.reported_turns.contains(turn))
+        {
+            return None;
+        }
+        let report = reader?.last_turn_background_report(agent_path, session_id, turn)?;
+        (report.owner_agent_path == agent_path).then_some((row, turn, report))
+    }) {
+        let mirror = mirrors.entry(key.to_owned()).or_default();
+        // Keep the active prompt on the live side of the boundary even if
+        // the writer already appended it before we read the transcript.
+        let at = row
+            .active_turn_id
+            .as_deref()
+            .and_then(|active| {
+                let text = mirror.events.iter().rev().find_map(|event| match event {
+                    SessionEvent::PromptStarted {
+                        prompt_id, text, ..
+                    } if prompt_id == active => Some(text),
+                    _ => None,
+                })?;
+                items
+                    .iter()
+                    .rposition(is_turn_starter_item)
+                    .filter(|&pos| starter_matches_prompt(&items[pos], text))
+            })
+            .unwrap_or(items.len());
+        mirror.reported_turns.insert(turn.to_owned());
+        mirror.restored_report = Some((at, Arc::new(report)));
+    }
+    let empty = ChildMirror::default();
+    replay_timed_mirror_events(transcript, items, mirrors.get(key).unwrap_or(&empty), rows);
+}
+
 fn replay_timed_mirror_events(
     transcript: &mut TranscriptModel,
     items: &[ConversationItem],
@@ -2707,7 +2819,13 @@ fn replay_timed_mirror_events(
     let restored_end = mirror
         .restored_failures
         .last()
-        .map_or(0, |(at, _)| (*at).min(items.len()));
+        .map_or(0, |(at, _)| (*at).min(items.len()))
+        .max(
+            mirror
+                .restored_report
+                .as_ref()
+                .map_or(0, |(at, _)| (*at).min(items.len())),
+        );
     let recent = &items[restored_end..];
     let mut replay_start = 0usize;
     let mut turn_start = 0usize;
@@ -2778,7 +2896,7 @@ fn replay_timed_mirror_events(
             (TurnPersistMatch::Unpersisted, _) => {}
         }
     }
-    let failures = mirror.persisted_failures(
+    let diagnostics = mirror.persisted_diagnostics(
         items,
         &turn_ranges[..skipped_turn_end_idx.map_or(0, |idx| idx + 1)],
         &turn_prompts,
@@ -2786,7 +2904,7 @@ fn replay_timed_mirror_events(
     );
     let replay_slice = &events[replay_start..];
     if replay_slice.is_empty() {
-        transcript.replace_items_with_mirror(items, rows, &HashMap::new(), failures);
+        transcript.replace_items_with_mirror(items, rows, &HashMap::new(), diagnostics);
         return;
     }
 
@@ -2917,7 +3035,7 @@ fn replay_timed_mirror_events(
         MatchedSampleSteps::default()
     };
 
-    transcript.replace_items_with_mirror(items, rows, &matched.mirrored_reasoning, failures);
+    transcript.replace_items_with_mirror(items, rows, &matched.mirrored_reasoning, diagnostics);
     if tail_starter_matches {
         let mut counts = HashMap::new();
         for item in tail_items {
@@ -3348,7 +3466,10 @@ fn check_turn_slice_persisted_with_end(
     same_prompt_count: usize,
     reserved_later_turn: bool,
 ) -> (TurnPersistMatch, Option<usize>) {
-    let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = turn_slice.last() else {
+    let Some(SessionEvent::TurnEnded {
+        prompt_id, outcome, ..
+    }) = turn_slice.last()
+    else {
         return (TurnPersistMatch::Unpersisted, None);
     };
 
@@ -3568,6 +3689,7 @@ mod tests {
         let elapsed = Duration::from_secs(64);
         let _ = mirror.push(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "p".into(),
                 outcome: shell::TurnOutcome::Empty,
             },

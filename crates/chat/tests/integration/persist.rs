@@ -892,6 +892,7 @@ async fn spawn_forked_preserves_unclosed_tools_until_first_build_request_fills_i
             turn_id: None,
             status: None,
             body: "inherited msg".into(),
+            background_tasks: None,
             truncated: false,
         }),
         ConversationItem::assistant(
@@ -928,6 +929,7 @@ async fn spawn_forked_preserves_unclosed_tools_until_first_build_request_fills_i
             turn_id: None,
             status: None,
             body: "child initial task".into(),
+            background_tasks: None,
             truncated: false,
         })
         .await

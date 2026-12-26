@@ -87,12 +87,15 @@ fn default_builtin_tools() -> BTreeSet<String> {
         .collect()
 }
 
-fn default_prompt_tool_surface() -> PromptToolSurface {
+fn default_prompt_tool_surface(profile: &PromptProfile) -> PromptToolSurface {
     let active_names = default_builtin_tools();
     PromptToolSurface {
         callable_names: active_names.clone(),
         active_names,
-        can_background_bash: true,
+        background_policy: tools::BackgroundTaskPolicy {
+            can_background_bash: true,
+            auto_wake: profile.interaction_mode != InteractionMode::Headless,
+        },
         ..PromptToolSurface::default()
     }
 }
@@ -145,7 +148,7 @@ fn render_tools_section(
     interaction_mode: InteractionMode,
     active_tools: &BTreeSet<String>,
     deferred_tools: &BTreeSet<String>,
-    can_background_bash: bool,
+    policy: tools::BackgroundTaskPolicy,
 ) -> String {
     let mut bullets = Vec::new();
     match (audience, interaction_mode) {
@@ -173,6 +176,29 @@ fn render_tools_section(
     }
     bullets.push("- Diagnose errors before retrying. Fix the cause or try another permitted approach. Do not repeat a failed call unchanged or abandon viable work after one failure.".to_string());
     let has_bash = active_tools.contains("bash");
+    let deferred_bash = deferred_tools.contains("bash");
+    if has_bash || deferred_bash {
+        let mut guidance = format!("- {}", policy.guidance());
+        if policy.can_background_bash {
+            if deferred_bash {
+                guidance.push_str(" For long or unpredictable commands explicitly set block_until_ms to 30000 (30 seconds).");
+            }
+            if deferred_bash
+                || deferred_tools.contains("get_task_output")
+                || deferred_tools.contains("kill_task")
+            {
+                guidance.push_str(
+                    " Review deferred tools with tool_search and invoke them through tool_call.",
+                );
+            }
+            if deferred_tools.contains("get_task_output") {
+                guidance.push_str(" Wait with get_task_output and inspect the exit status.");
+            }
+        }
+        bullets.push(guidance);
+    } else if !policy.auto_wake {
+        bullets.push(format!("- {}", policy.wake_guidance()));
+    }
     let explore_tools = [
         ("read_file", "`cat`/`head`/`tail`"),
         ("list_dir", "`ls`/`find`"),
@@ -225,7 +251,7 @@ fn render_tools_section(
         if active_tools.contains("read_file") {
             bullets.push("- If a long line is truncated, use `bash` to inspect a slice only when permitted. Search results and shell output do not count as prior reads.".to_string());
         }
-        if can_background_bash {
+        if policy.can_background_bash {
             bullets.push(
                 "- Use `bash` only when a real shell is required. Never use shell output (`echo`, `printf`) to talk to the user; reply directly."
                     .to_string(),
@@ -380,7 +406,7 @@ fn join_prompt_parts(parts: Vec<(PartKind, String, Vec<PromptSpan>)>) -> (String
 
 /// Render the system prompt with the default prompt tool surface and explicit instructions.
 pub fn render_system_prompt(profile: &PromptProfile, is_git_repo: bool, agents: &str) -> String {
-    let tool_surface = default_prompt_tool_surface();
+    let tool_surface = default_prompt_tool_surface(profile);
     render_system_prompt_with_tools_and_agents_and_git(
         profile,
         PromptAudience::Primary,
@@ -396,7 +422,7 @@ fn render_base_and_agents_parts_with_spans(
     audience: PromptAudience,
     active_tools: &BTreeSet<String>,
     deferred_tools: &BTreeSet<String>,
-    can_background_bash: bool,
+    policy: tools::BackgroundTaskPolicy,
     is_git_repo: bool,
     agents: &str,
     agent_ranges: &[(String, Range<usize>)],
@@ -435,7 +461,7 @@ fn render_base_and_agents_parts_with_spans(
             profile.interaction_mode,
             active_tools,
             deferred_tools,
-            can_background_bash,
+            policy,
         ),
         Vec::new(),
     ));
@@ -472,14 +498,17 @@ pub(crate) fn render_system_prompt_with_tools_and_agents_and_git_with_ranges(
     agents: &str,
     agent_ranges: &[(String, Range<usize>)],
 ) -> (String, Vec<PromptSpan>) {
-    let can_background_bash =
-        tool_surface.can_background_bash && tool_surface.callable_names.contains("bash");
+    let can_background_bash = tool_surface.background_policy.can_background_bash
+        && tool_surface.callable_names.contains("bash");
     join_prompt_parts(render_base_and_agents_parts_with_spans(
         profile,
         audience,
         &tool_surface.active_names,
         &tool_surface.hidden_deferred_names,
-        can_background_bash,
+        tools::BackgroundTaskPolicy {
+            can_background_bash,
+            ..tool_surface.background_policy
+        },
         is_git_repo,
         agents,
         agent_ranges,
@@ -673,7 +702,7 @@ fn render_multiagent_section(
     let shell_isolation = if active_tools.contains("wait_agent")
         || deferred_tools.contains("wait_agent")
     {
-        "- Per-session shell isolation: shell state and background tasks are local to each agent. `wait_agent` does not wait for background shell tasks."
+        "- Per-session shell isolation: shell state and background tasks are local to each agent. `wait_agent` does not wait for background shell tasks. It waits only for agent activity. To check or stop a service, send a follow-up to `owner_agent_path`."
     } else {
         "- Per-session shell isolation: shell state and background tasks are local to each agent."
     };
@@ -709,7 +738,7 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
     agent_ranges: &[(String, Range<usize>)],
 ) -> (String, Vec<PromptSpan>) {
     let Some(caps) = capabilities else {
-        let tool_surface = default_prompt_tool_surface();
+        let tool_surface = default_prompt_tool_surface(profile);
         return render_system_prompt_with_tools_and_agents_and_git_with_ranges(
             profile,
             PromptAudience::Primary,
@@ -735,7 +764,10 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
         audience,
         &active_tools,
         &deferred_tools,
-        caps.can_background_bash,
+        tools::BackgroundTaskPolicy {
+            can_background_bash: caps.can_background_bash,
+            auto_wake: caps.auto_wake,
+        },
         is_git_repo,
         agents,
         agent_ranges,
@@ -863,7 +895,7 @@ mod edit_prompt_tests {
                 InteractionMode::Interactive,
                 &names.iter().map(|name| name.to_string()).collect(),
                 &BTreeSet::new(),
-                false,
+                Default::default(),
             )
         };
         let reader = render(&["bash", "read_file"]);
@@ -904,7 +936,7 @@ mod edit_prompt_tests {
                 InteractionMode::Interactive,
                 &active,
                 &deferred,
-                false,
+                Default::default(),
             );
             assert!(!section.contains("without a prior read"), "{section}");
             assert_eq!(
@@ -936,7 +968,7 @@ mod edit_prompt_tests {
                 InteractionMode::Interactive,
                 &active,
                 &BTreeSet::new(),
-                false,
+                Default::default(),
             );
             assert_eq!(
                 section.contains("inspect a slice only when permitted"),

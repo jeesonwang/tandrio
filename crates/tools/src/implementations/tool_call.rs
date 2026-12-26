@@ -142,6 +142,12 @@ pub fn resolve_deferred_tool_call(
     }
 
     let Some(target) = snapshot.get(&target_name) else {
+        if !snapshot.matches_inherited_tasks(&target_name) {
+            return Err(bridge_refusal(
+                InvocationOutcome::Denied,
+                "The deferred task declaration no longer matches the inherited fork.",
+            ));
+        }
         return Err(unregistered_target(snapshot, &parsed.name));
     };
 
@@ -186,6 +192,18 @@ pub fn resolve_deferred_tool_call(
         registered: target,
         arguments: serde_json::Value::Object(parsed.arguments),
     })
+}
+
+impl crate::TaskOperation {
+    /// Validate typed results against the authorized target, including the
+    /// registered origin returned by resolve_deferred_tool_call.
+    pub fn matches_execution(self, name: &str, origin: &crate::ToolOrigin) -> bool {
+        matches!(origin, crate::ToolOrigin::Builtin)
+            && matches!(
+                (self, name),
+                (Self::GetTaskOutput, "get_task_output") | (Self::KillTask, "kill_task")
+            )
+    }
 }
 
 pub struct ToolCallTool;

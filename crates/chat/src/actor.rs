@@ -257,6 +257,7 @@ struct MetaWriteState {
 }
 
 pub(crate) struct WriterInitialState {
+    pub(crate) archive_failed: bool,
     pub(crate) items: HistoryItems,
     pub(crate) rewind_history: HistoryItems,
     pub(crate) ledger: TokenLedger,
@@ -346,6 +347,7 @@ pub(crate) enum ChatPersistence {
 }
 
 struct RewindPause {
+    notices: NoticeBook,
     txn_id: String,
     conversation_tmp: PathBuf,
     meta_tmp: PathBuf,
@@ -694,6 +696,7 @@ pub(crate) async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
 ) {
     let WriterInitialState {
+        archive_failed,
         mut items,
         mut rewind_history,
         mut ledger,
@@ -715,12 +718,17 @@ pub(crate) async fn run(
     let mut rewind_pause: Option<RewindPause> = None;
     let mut extension_context = RequestExtension::default();
     let mut compact_revision = 0u64;
+    let mut fork_boundary: Option<crate::compact::ForkBoundary> = None;
     let mut boundary = persistence
         .session_path()
         .map(crate::model_context::ModelContextBoundary::load)
         .unwrap_or_default();
 
+    let mut result_claims = ResultClaims::default();
     while let Some(cmd) = cmd_rx.recv().await {
+        result_claims.retain(|id, _| notices.pending_results.contains_key(id));
+        let funded = fund_results(&items, &notices, &mut result_claims);
+
         // A prepared delete is terminal for admission. Retain the actual writer
         // lease until the lifecycle owner confirms shutdown, including retries.
         if deleting
@@ -732,6 +740,7 @@ pub(crate) async fn run(
             drop(cmd);
             continue;
         }
+        let append_start = items.len();
         match cmd {
             ChatCommand::FreezeForFork {
                 budget,
@@ -975,22 +984,41 @@ pub(crate) async fn run(
                 if let Some(path) = persistence.session_path() {
                     crate::lease::pause_native_append_result(path).await;
                 }
+                record_user_cuts(
+                    append_start,
+                    &persistence,
+                    &items,
+                    &ledger,
+                    next_prompt_index,
+                    &mut meta_state,
+                    history_epoch,
+                    &mut notices,
+                );
                 drop(original);
                 drop(request);
                 let _ = reply.send(result);
             }
             ChatCommand::Push { item, reply } => {
-                let _ = reply.send(
-                    push(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut failed,
-                        &rewind_pause,
-                        item,
-                    )
-                    .await,
+                let result = push(
+                    &mut persistence,
+                    &mut items,
+                    &mut ledger,
+                    &mut failed,
+                    &rewind_pause,
+                    item,
+                )
+                .await;
+                record_user_cuts(
+                    append_start,
+                    &persistence,
+                    &items,
+                    &ledger,
+                    next_prompt_index,
+                    &mut meta_state,
+                    history_epoch,
+                    &mut notices,
                 );
+                let _ = reply.send(result);
             }
             ChatCommand::PushAutoTitleIfUnset {
                 title,
@@ -1014,11 +1042,22 @@ pub(crate) async fn run(
                 );
             }
             ChatCommand::PushToolResultWithBinding {
-                item,
+                mut item,
                 binding,
                 mark_live,
                 reply,
             } => {
+                // A tool row cannot change the trailing user index. Keep the
+                // exclusion durable even if display history is later replayed.
+                if !boundary.trailing_tool_is_visible(&items, history_epoch) {
+                    if let Some(rows) = item
+                        .display
+                        .as_mut()
+                        .and_then(|d| d.get_mut("task_delivery"))
+                    {
+                        *rows = serde_json::json!([]);
+                    }
+                }
                 let _ = reply.send(
                     push_tool_result_with_binding(
                         &mut persistence,
@@ -1052,23 +1091,32 @@ pub(crate) async fn run(
                 // returning its metadata reservation to the same budget.
                 let item = *item;
                 drop(allocation_hold);
-                let _ = reply.send(
-                    append_client_user(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut failed,
-                        &rewind_pause,
-                        &mut next_prompt_index,
-                        history_epoch,
-                        &notices,
-                        &mut meta_state,
-                        item,
-                        prepared,
-                        meta,
-                    )
-                    .await,
+                let result = append_client_user(
+                    &mut persistence,
+                    &mut items,
+                    &mut ledger,
+                    &mut failed,
+                    &rewind_pause,
+                    &mut next_prompt_index,
+                    history_epoch,
+                    &notices,
+                    &mut meta_state,
+                    item,
+                    prepared,
+                    meta,
+                )
+                .await;
+                record_user_cuts(
+                    append_start,
+                    &persistence,
+                    &items,
+                    &ledger,
+                    next_prompt_index,
+                    &mut meta_state,
+                    history_epoch,
+                    &mut notices,
                 );
+                let _ = reply.send(result);
             }
             ChatCommand::SealUncertainReceipt { reply } => {
                 if failed.is_none() {
@@ -1144,24 +1192,86 @@ pub(crate) async fn run(
                     None
                 };
                 let before = items.len();
-                let _ = reply.send(
-                    push_batch(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut failed,
-                        &rewind_pause,
-                        batch,
-                    )
-                    .await
-                    .map(|()| {
-                        if items.len() > before {
-                            if let Some(row) = steer {
-                                items.mark_last_live_row(row);
+                let result = push_batch(
+                    &mut persistence,
+                    &mut items,
+                    &mut ledger,
+                    &mut failed,
+                    &rewind_pause,
+                    batch,
+                )
+                .await
+                .map(|()| {
+                    if items.len() > before {
+                        if let Some(row) = steer {
+                            items.mark_last_live_row(row);
+                        }
+                    }
+                });
+                record_user_cuts(
+                    append_start,
+                    &persistence,
+                    &items,
+                    &ledger,
+                    next_prompt_index,
+                    &mut meta_state,
+                    history_epoch,
+                    &mut notices,
+                );
+                let _ = reply.send(result);
+            }
+            ChatCommand::BindForkBoundary { boundary, reply } => {
+                let result = (|| {
+                    if fork_boundary.is_some() || boundary.locate(&items).is_none() {
+                        return Err(ChatError::PreconditionRejected);
+                    }
+                    // The host has verified this child's boundary. Compaction
+                    // can move it, so classify the original prefix only.
+                    if let Some(id) = boundary.session_id().filter(|id| {
+                        persistence
+                            .session_path()
+                            .and_then(|p| p.file_stem())
+                            .and_then(|s| s.to_str())
+                            == Some(id.as_str())
+                    }) {
+                        let original = if rewind_history.is_empty() {
+                            &items
+                        } else {
+                            &rewind_history
+                        };
+                        let end = boundary
+                            .locate(original)
+                            .ok_or(ChatError::PreconditionRejected)?;
+                        let mut next = None;
+                        for item in &original[..end] {
+                            if let ConversationItem::AgentMessage(row) = item {
+                                if row.background_tasks.is_some()
+                                    && row.recipient_session_id != id
+                                    && !notices.is_inherited_result(row)
+                                {
+                                    next.get_or_insert_with(|| notices.clone())
+                                        .mark_inherited_result(row);
+                                }
                             }
                         }
-                    }),
-                );
+                        if let Some(mut migrated) = next {
+                            migrated.drop_inherited_claims();
+                            persist_meta(
+                                &persistence,
+                                &items,
+                                &ledger,
+                                next_prompt_index,
+                                &mut meta_state,
+                                history_epoch,
+                                &migrated,
+                            )?;
+                            notices = migrated;
+                        }
+                    }
+                    fork_boundary = Some(boundary);
+                    Ok(())
+                })();
+                let _ = reply.send(result);
             }
             ChatCommand::BuildRequest {
                 tools,
@@ -1196,6 +1306,7 @@ pub(crate) async fn run(
                         provider_scope,
                         context,
                         &boundary,
+                        fork_boundary.as_ref(),
                     )
                     .await,
                 );
@@ -1297,6 +1408,18 @@ pub(crate) async fn run(
             }
             ChatCommand::Items { reply } => {
                 let _ = reply.send(snapshot(&failed, || ()).and_then(|()| items.snapshot()));
+            }
+            ChatCommand::TaskHistory { reply } => {
+                if archive_failed {
+                    let _ = reply.send(Err(ChatError::PersistenceFailed(
+                        "rewind archive unavailable for task recovery".into(),
+                    )));
+                    continue;
+                }
+                let result = snapshot(&failed, || ())
+                    .and_then(|()| rewind_history.task_history_snapshot(&items, &notices))
+                    .map(|history| (history, notices.observations.clone().unwrap_or_default()));
+                let _ = reply.send(result);
             }
             ChatCommand::RewindHistory { reply } => {
                 let result =
@@ -1426,7 +1549,8 @@ pub(crate) async fn run(
                                 &mut meta_state,
                                 &rewind_pause,
                                 &mut history_epoch,
-                                &notices,
+                                &mut notices,
+                                &rewind_history,
                                 next_prompt_index,
                                 next.0,
                                 precondition.as_deref(),
@@ -1452,7 +1576,8 @@ pub(crate) async fn run(
                     &mut meta_state,
                     &rewind_pause,
                     &mut history_epoch,
-                    &notices,
+                    &mut notices,
+                    &rewind_history,
                     next_prompt_index,
                     next,
                     None,
@@ -1508,7 +1633,8 @@ pub(crate) async fn run(
                         &mut meta_state,
                         &rewind_pause,
                         &mut history_epoch,
-                        &notices,
+                        &mut notices,
+                        &rewind_history,
                         next_prompt_index,
                         previous_items,
                         None,
@@ -1685,6 +1811,7 @@ pub(crate) async fn run(
                 ));
             }
             ChatCommand::PrepareRewind {
+                task_origins,
                 items: next,
                 txn_id,
                 reply,
@@ -1703,6 +1830,7 @@ pub(crate) async fn run(
                         &meta_state.cache_lineage,
                         next,
                         txn_id,
+                        task_origins,
                     )
                     .await,
                 );
@@ -1716,6 +1844,7 @@ pub(crate) async fn run(
                     &mut failed,
                     &mut rewind_pause,
                     &mut history_epoch,
+                    &mut notices,
                     txn_id,
                 )
                 .await;
@@ -1732,6 +1861,7 @@ pub(crate) async fn run(
                     restore_after_rewind_rollback(
                         &mut persistence,
                         &mut items,
+                        &rewind_history,
                         &mut ledger,
                         &mut next_prompt_index,
                         &mut history_epoch,
@@ -1741,6 +1871,47 @@ pub(crate) async fn run(
                     )
                     .await,
                 );
+            }
+            ChatCommand::RecordObservation {
+                batch,
+                lookup_only,
+                mut reply,
+                #[cfg(any(test, feature = "test-support"))]
+                gate,
+            } => {
+                let state = rewind_blocked(&rewind_pause).and_then(|()| snapshot(&failed, || ()));
+                let result = match state {
+                    Err(error) => Err(error),
+                    Ok(()) => {
+                        record_observation(
+                            persistence.session_path().map(meta_path_for),
+                            &mut notices,
+                            (&items, &rewind_history),
+                            &mut meta_state,
+                            SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone()),
+                            history_epoch,
+                            batch,
+                            lookup_only,
+                            &mut reply,
+                            #[cfg(any(test, feature = "test-support"))]
+                            gate,
+                        )
+                        .await
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            ChatCommand::LookupBackgroundTaskNotice {
+                delivery_id,
+                task_ids,
+                reply,
+            } => {
+                let result = rewind_blocked(&rewind_pause)
+                    .and_then(|()| snapshot(&failed, || ()))
+                    .and_then(|()| {
+                        lookup_background_task_notice(&mut notices, &delivery_id, &task_ids)
+                    });
+                let _ = reply.send(result);
             }
             ChatCommand::AppendBackgroundTaskNotice { notice, reply } => {
                 let _ = reply.send(
@@ -1759,6 +1930,82 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::InspectResult { draft, reply } => {
+                let _ = reply.send((|| {
+                    rewind_blocked(&rewind_pause)?;
+                    snapshot(&failed, || ())?;
+                    let key = agent_message_dedup_key(
+                        draft.kind,
+                        &draft.message_id,
+                        &draft.sender_session_id,
+                        draft.turn_id.as_deref(),
+                    );
+                    let seq = notices.receipts.get(&key);
+                    let inherited = notices.inherited_seq(&draft.message_id).is_some();
+                    let saved = notices.result_receipts.get(&draft.message_id);
+                    if let Some(receipt) = saved {
+                        if seq != Some(&receipt.notice_seq)
+                            || draft
+                                .into_item(receipt.notice_seq)
+                                .result_receipt()
+                                .as_ref()
+                                != Some(receipt)
+                        {
+                            return Err(ChatError::PreconditionRejected);
+                        }
+                    }
+                    Ok(crate::usage::ResultInspection {
+                        inherited,
+                        has_key: inherited || seq.is_some(),
+                        confirmed: !inherited && saved.is_some(),
+                        budget: items.budget().cloned(),
+                    })
+                })());
+            }
+            ChatCommand::PendingResults { reply } => {
+                let _ = reply.send((|| {
+                    funded?;
+                    rewind_blocked(&rewind_pause)?;
+                    snapshot(&failed, || ())?;
+                    let mut rows = Vec::new();
+                    for (id, row) in &notices.pending_results {
+                        if row.message_id != *id
+                            || row.result_receipt().as_ref() != notices.result_receipts.get(id)
+                        {
+                            return Err(ChatError::PreconditionRejected);
+                        }
+                        rows.push(row.clone());
+                    }
+                    rows.sort_by_key(|row| row.notice_seq);
+                    Ok(rows)
+                })());
+            }
+            ChatCommand::ObserveResults { receipts, reply } => {
+                let _ = reply.send((|| {
+                    rewind_blocked(&rewind_pause)?;
+                    snapshot(&failed, || ())?;
+                    let mut next = notices.clone();
+                    for receipt in receipts {
+                        let id = &receipt.message_id;
+                        if next.result_receipts.get(id) != Some(&receipt) {
+                            return Err(ChatError::PreconditionRejected);
+                        }
+                        next.pending_results.remove(id);
+                    }
+                    persist_meta(
+                        &persistence,
+                        &items,
+                        &ledger,
+                        next_prompt_index,
+                        &mut meta_state,
+                        history_epoch,
+                        &next,
+                    )?;
+                    notices = next;
+                    result_claims.retain(|id, _| notices.pending_results.contains_key(id));
+                    Ok(())
+                })());
+            }
             ChatCommand::AppendAgentMessage { message, reply } => {
                 let _ = reply.send(
                     append_agent_message(
@@ -1771,6 +2018,7 @@ pub(crate) async fn run(
                         &mut notices,
                         next_prompt_index,
                         history_epoch,
+                        &mut result_claims,
                         message,
                     )
                     .await,
@@ -1796,6 +2044,26 @@ pub(crate) async fn run(
                 budget,
                 reply,
             } => {
+                if fork_boundary
+                    .as_ref()
+                    .is_some_and(|fork| fork.locate(&candidate).is_none())
+                {
+                    let _ = reply.send(Err(ChatError::PreconditionRejected));
+                    continue;
+                }
+                // A crash after the row append but before the receipt leaves the
+                // live row as the only authoritative copy until mail reconciliation.
+                if items.iter().any(|item| match item {
+                    ConversationItem::AgentMessage(row) => {
+                        row.background_tasks.is_some()
+                            && !notices.result_receipts.contains_key(&row.message_id)
+                            && !notices.is_inherited_result(row)
+                    }
+                    _ => false,
+                }) {
+                    let _ = reply.send(Err(ChatError::PreconditionRejected));
+                    continue;
+                }
                 let excluded_indexes = boundary.applicable_indexes(&items, history_epoch);
                 let mut result = commit_compact(
                     &mut persistence,
@@ -1805,7 +2073,8 @@ pub(crate) async fn run(
                     &mut meta_state,
                     &rewind_pause,
                     &mut history_epoch,
-                    &notices,
+                    &mut notices,
+                    &rewind_history,
                     next_prompt_index,
                     &extension_context,
                     snapshot,
@@ -1870,6 +2139,44 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
         }
+    }
+}
+
+// Called on the serial writer before acknowledging a real user append.
+// Failed writes keep the dirty flag. A missing cut on disk revokes observations.
+#[allow(clippy::too_many_arguments)]
+fn record_user_cuts(
+    start: usize,
+    persistence: &ChatPersistence,
+    items: &HistoryItems,
+    ledger: &TokenLedger,
+    next_prompt_index: u64,
+    meta_state: &mut MetaWriteState,
+    history_epoch: u64,
+    notices: &mut NoticeBook,
+) {
+    let mut changed = false;
+    for user_id in items.iter().skip(start).filter_map(user_identity) {
+        let book = notices.observations.get_or_insert_default();
+        let cut = crate::usage::ObservationCut {
+            branch_id: book.branch_id,
+            user_id: user_id.clone(),
+            submit_seq: book.high_water,
+        };
+        // Identical legacy rows are ambiguous. Never advance a cut on a collision.
+        book.cuts.entry(user_id).or_insert(cut);
+        changed = true;
+    }
+    if changed {
+        let _ = persist_meta(
+            persistence,
+            items,
+            ledger,
+            next_prompt_index,
+            meta_state,
+            history_epoch,
+            notices,
+        );
     }
 }
 
@@ -2788,7 +3095,8 @@ async fn replace(
     meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: &mut u64,
-    notices: &NoticeBook,
+    notices: &mut NoticeBook,
+    rewind_history: &HistoryItems,
     next_prompt_index: u64,
     next: HistoryItems,
     precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
@@ -2808,6 +3116,7 @@ async fn replace(
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
             *items = next;
+            notices.retain_recoverable_members(rewind_history, items);
             *history_epoch = next_epoch;
             persistence.sync_watermark_epoch(next_epoch);
             let _ = persist_meta(
@@ -2898,6 +3207,7 @@ async fn repair_and_build(
     provider_scope: protocol::ProviderScope,
     extension_context: String,
     boundary: &crate::model_context::ModelContextBoundary,
+    fork_boundary: Option<&crate::compact::ForkBoundary>,
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -2935,6 +3245,21 @@ async fn repair_and_build(
         items.budget(),
     )
     .map_err(|_| ChatError::ContentBudgetExceeded)?;
+    if let Some(fork) = fork_boundary {
+        let row = fork
+            .locate(&request.items)
+            .ok_or(ChatError::PreconditionRejected)?;
+        if fork.original != fork.projected {
+            let mut projected = request.items.clone();
+            let ConversationItem::SystemReminder(reminder) = &mut projected[row] else {
+                unreachable!()
+            };
+            reminder.content.clone_from(&fork.projected);
+            request
+                .replace_projected_items(projected)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        }
+    }
     let insert = usize::from(insert);
     let mut projection = RequestProjection::new(
         items,
@@ -3179,6 +3504,161 @@ fn sanitize_identities(dest: &mut HistoryItems) -> ChatResult<()> {
     Ok(())
 }
 
+fn user_identity(item: &ConversationItem) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !starts_prompt_user(item) {
+        return None;
+    }
+    // Include the persisted timestamp and client identity, not the row's position.
+    Some(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(item).ok()?)
+    ))
+}
+
+fn launch_calls(
+    items: &[ConversationItem],
+) -> (
+    std::collections::HashSet<&str>,
+    std::collections::HashSet<String>,
+) {
+    let mut tasks = std::collections::HashSet::new();
+    let mut calls = std::collections::HashSet::new();
+    for item in items {
+        match item {
+            ConversationItem::Assistant(a) => calls.extend(
+                a.tool_calls
+                    .iter()
+                    .filter(|c| matches!(c.name.as_str(), "bash" | "tool_call"))
+                    .map(|c| c.id.as_str()),
+            ),
+            ConversationItem::ToolResult(r) => {
+                if let Some(id) = crate::usage::background_launch(r).and_then(|d| d.task_id) {
+                    tasks.insert(id);
+                }
+            }
+            ConversationItem::BackendToolCall(c) => {
+                calls.insert(c.id.as_str());
+            }
+            _ => {}
+        }
+    }
+    (calls, tasks)
+}
+
+fn legacy_delivery(item: &ConversationItem, id: &str, task: &str) -> bool {
+    matches!(item,ConversationItem::ToolResult(r) if r.tool_call_id==id && crate::usage::legacy_task_exit(r).is_some_and(|(found,_)|found==task))
+}
+
+fn rewind_notices(
+    current: &NoticeBook,
+    history: &[ConversationItem],
+    kept: &[ConversationItem],
+    origins: Vec<(String, String)>,
+) -> ChatResult<NoticeBook> {
+    let mut next = current.clone();
+    let book = next.observations.get_or_insert_default();
+    let mut users = history.iter().filter_map(user_identity);
+    let mut retained = std::collections::HashSet::new();
+    let prefix = kept
+        .iter()
+        .filter_map(user_identity)
+        .all(|id| users.next().as_ref() == Some(&id) && retained.insert(id));
+    let cut = users.next().and_then(|id| {
+        book.cuts
+            .get(&id)
+            .filter(|cut| {
+                prefix
+                    && cut.user_id == id
+                    && cut.branch_id <= book.branch_id
+                    && cut.submit_seq <= book.high_water
+            })
+            .map(|c| c.submit_seq)
+    });
+    if cut.is_none() && !book.submissions.is_empty() {
+        tracing::warn!("missing trustworthy rewind cut, revoking task observations");
+    }
+    book.cuts.retain(|id, _| retained.contains(id));
+    let (before, launched) = launch_calls(history);
+    let (after, surviving) = launch_calls(kept);
+    book.discarded_tasks
+        .extend(launched.difference(&surviving).cloned());
+    for (id, call) in origins {
+        if !surviving.contains(&id)
+            && !call.is_empty()
+            && before.contains(call.as_str())
+            && !after.contains(call.as_str())
+        {
+            book.discarded_tasks.insert(id);
+        }
+    }
+    let mut notices = std::collections::HashSet::new();
+    let mut builtins = Vec::new();
+    for item in kept {
+        match item {
+            ConversationItem::BackgroundTaskNotice(n) => {
+                for entry in &n.entries {
+                    notices.insert((&n.delivery_id, n.notice_seq, &entry.task_id));
+                }
+            }
+            ConversationItem::ToolResult(r) => {
+                if let Some(rows) = r.display.as_ref().and_then(|v| v.get("task_delivery")) {
+                    builtins.extend(
+                        serde_json::from_value::<Vec<tools::DeliveryProof>>(rows.clone())
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    book.submissions.retain(|id, batch| {
+        let a = &batch.anchor;
+        if a.request_id != *id
+            || a.branch_id > book.branch_id
+            || a.submit_seq == 0
+            || a.submit_seq > cut.unwrap_or(0)
+        {
+            return false;
+        }
+        batch.deliveries.retain(|p| {
+            !book.discarded_tasks.contains(&p.task_id)
+                && match &p.kind {
+                    tools::DeliveryProofKind::Notice {
+                        delivery_id,
+                        notice_seq,
+                    } => notices.contains(&(delivery_id, *notice_seq, &p.task_id)),
+                    tools::DeliveryProofKind::Builtin { .. } => builtins.contains(p),
+                    tools::DeliveryProofKind::ToolResultCallId(id) => {
+                        kept.iter().any(|i| legacy_delivery(i, id, &p.task_id))
+                    }
+                    _ => false,
+                }
+        });
+        !batch.deliveries.is_empty()
+    });
+    book.branch_id = book
+        .branch_id
+        .checked_add(1)
+        .ok_or(ChatError::PreconditionRejected)?;
+    next.pending_results.retain(|id, row| {
+        kept.iter().any(|item| match item {
+            ConversationItem::AgentMessage(m) => {
+                m.message_id == *id && m.notice_seq == row.notice_seq
+            }
+            _ => false,
+        })
+    });
+    next.receipts.retain(|key, seq| {
+        !(key.starts_with("bg_task\0") || key.starts_with("bg_members\0"))
+            || notices.iter().any(|(_, s, _)| s == seq)
+    });
+    next.background_task_ids
+        .retain(|id, _| next.receipts.contains_key(&bg_task_notice_key(id)));
+    next.retain_recoverable_members(&[], kept);
+    Ok(next)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_rewind(
     persistence: &mut ChatPersistence,
@@ -3193,6 +3673,7 @@ async fn prepare_rewind(
     cache_lineage: &CacheLineage,
     new_items: Vec<ConversationItem>,
     txn_id: String,
+    task_origins: Vec<(String, String)>,
 ) -> ChatResult<RewindPrepareInfo> {
     snapshot(failed, || ())?;
     rewind_blocked(rewind_pause)?;
@@ -3202,8 +3683,9 @@ async fn prepare_rewind(
         ));
     };
     let mut new_items = HistoryItems::adopt(new_items, items.budget())?;
+    let merged = rewind_history.merged(items, true)?;
+    let retained = rewind_notices(notices, &merged, &new_items, task_origins)?;
     if items.has_v4_metadata() || rewind_history.has_v4_metadata() {
-        let merged = rewind_history.merged(items, true)?;
         if new_items.len() <= items.len() && new_items[..] == items[..new_items.len()] {
             attach_prefix_identities(items, &mut new_items)?;
         } else {
@@ -3256,7 +3738,7 @@ async fn prepare_rewind(
         new_items.len() as u64,
         new_ledger.clone(),
     )
-    .with_notice_state(next_epoch, notices.high_water, notices.receipts.clone())
+    .with_book(next_epoch, &retained)
     .with_cache_lineage(cache_lineage.clone());
     crate::usage::write_meta_file(&meta_tmp, &meta).map_err(ChatError::from)?;
     let history_tmp = sidecar_suffix(
@@ -3272,7 +3754,9 @@ async fn prepare_rewind(
         Some(&v4_view),
     )
     .await?;
+    let observations = retained.observations.clone().unwrap_or_default();
     *rewind_pause = Some(RewindPause {
+        notices: retained,
         txn_id,
         conversation_tmp: conversation_tmp.clone(),
         meta_tmp: meta_tmp.clone(),
@@ -3282,6 +3766,7 @@ async fn prepare_rewind(
         malformed_tail: rewritten_tail,
     });
     Ok(RewindPrepareInfo {
+        observations,
         conversation_tmp,
         meta_tmp,
         history_tmp,
@@ -3297,6 +3782,7 @@ async fn commit_rewind(
     failed: &mut Option<String>,
     rewind_pause: &mut Option<RewindPause>,
     history_epoch: &mut u64,
+    notices: &mut NoticeBook,
     txn_id: String,
 ) -> ChatResult<()> {
     snapshot(failed, || ())?;
@@ -3415,6 +3901,7 @@ async fn commit_rewind(
     }
     persist::tighten_file_mode(&history_path)?;
     persist::sync_parent_dir(&session_path)?;
+    *notices = pause.notices;
     *items = pause.new_items;
     *ledger = pause.new_ledger;
     *history_epoch = history_epoch.saturating_add(1);
@@ -3427,6 +3914,7 @@ async fn commit_rewind(
 async fn restore_after_rewind_rollback(
     persistence: &mut ChatPersistence,
     items: &mut HistoryItems,
+    rewind_history: &[ConversationItem],
     ledger: &mut TokenLedger,
     next_prompt_index: &mut u64,
     history_epoch: &mut u64,
@@ -3503,7 +3991,8 @@ async fn restore_after_rewind_rollback(
     *items = loaded;
     *ledger = ledger_from_disk(&session_path, items);
     if let Ok(Some(meta)) = read_meta(&meta_path_for(&session_path)) {
-        let (book, invalidate) = crate::usage::reconcile_notice_book(&meta, items);
+        let (mut book, invalidate) = crate::usage::reconcile_notice_keys(&meta, items);
+        book.repair_bg_memberships(rewind_history, items);
         *notices = book;
         *history_epoch = meta.history_epoch;
         if invalidate {
@@ -3607,7 +4096,7 @@ impl MetaWriteState {
         if let Some(path) = persistence.session_path() {
             let lineage = new_lineage.as_ref().unwrap_or(&self.cache_lineage);
             let meta = SessionMeta::new(next_prompt_index, item_count, ledger.clone())
-                .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone())
+                .with_book(history_epoch, notices)
                 .with_cache_lineage(lineage.clone());
             if let Err(error) = write_meta_atomic(&meta_path_for(path), &meta) {
                 tracing::error!(
@@ -3917,6 +4406,208 @@ async fn snapshot_for_compact(
     })
 }
 
+// Observations can cover any subset of a batch. Older compacted receipts
+// with only the digest need the complete ordered group once to recover it.
+fn verify_notice_observations(
+    notices: &NoticeBook,
+    batch: &tools::ObservationBatch,
+) -> ChatResult<std::collections::BTreeMap<String, Vec<String>>> {
+    let mut recovered = std::collections::BTreeMap::new();
+    for ((id, seq), tasks) in crate::usage::notice_groups(batch) {
+        let Ok(Some((stored, digest))) = background_task_receipt(notices, id) else {
+            return Err(ChatError::PreconditionRejected);
+        };
+        if stored != seq {
+            return Err(ChatError::PreconditionRejected);
+        }
+        if let Some(members) = notices.background_task_ids.get(id) {
+            if tasks.iter().any(|task| !members.contains(task)) {
+                return Err(ChatError::PreconditionRejected);
+            }
+        } else if digest == crate::usage::bg_members_key(id, tasks.iter().copied()) {
+            recovered.insert(id.to_owned(), tasks.into_iter().cloned().collect());
+        } else {
+            return Err(ChatError::PreconditionRejected);
+        }
+    }
+    Ok(recovered)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_observation(
+    path: Option<std::path::PathBuf>,
+    notices: &mut NoticeBook,
+    history: (&HistoryItems, &HistoryItems),
+    meta_state: &mut MetaWriteState,
+    meta: SessionMeta,
+    history_epoch: u64,
+    mut batch: tools::ObservationBatch,
+    lookup_only: bool,
+    reply: &mut tokio::sync::oneshot::Sender<ChatResult<tools::SubmissionAnchor>>,
+    #[cfg(any(test, feature = "test-support"))] gate: Option<tokio::sync::oneshot::Receiver<bool>>,
+) -> ChatResult<tools::SubmissionAnchor> {
+    let id = &batch.anchor.request_id;
+    let recovered = verify_notice_observations(notices, &batch)?;
+    if let Some(old) = notices
+        .observations
+        .as_ref()
+        .and_then(|book| book.submissions.get(id))
+    {
+        batch.anchor.submit_seq = old.anchor.submit_seq;
+        if old != &batch || old.anchor.submit_seq == 0 {
+            return Err(ChatError::PreconditionRejected);
+        }
+        return Ok(old.anchor.clone());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if lookup_only
+        || batch.anchor.branch_id
+            != notices
+                .observations
+                .as_ref()
+                .map_or(0, |book| book.branch_id)
+        || id.is_empty()
+        || batch.anchor.turn_id.is_empty()
+        || batch.anchor.session_id.is_empty()
+        || batch.deliveries.is_empty()
+        || batch.deliveries.iter().any(|p| {
+            p.task_id.is_empty()
+                || p.branch > batch.anchor.branch_id
+                || notices
+                    .observations
+                    .as_ref()
+                    .is_some_and(|b| b.discarded_tasks.contains(&p.task_id))
+                || !seen.insert(&p.task_id)
+                || p.owner_session_id
+                    .as_ref()
+                    .is_some_and(|owner| owner != &batch.anchor.session_id)
+                || match &p.kind {
+                    tools::DeliveryProofKind::Notice { .. } => false,
+                    tools::DeliveryProofKind::Builtin {
+                        batch_id,
+                        result_id,
+                        ..
+                    } => batch_id.is_empty() || result_id.is_empty(),
+                    tools::DeliveryProofKind::ToolResultCallId(id) => !history
+                        .0
+                        .iter()
+                        .chain(history.1.iter())
+                        .any(|item| legacy_delivery(item, id, &p.task_id)),
+                    _ => true,
+                }
+        })
+    {
+        return Err(ChatError::PreconditionRejected);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(gate) = gate {
+        let proceed = tokio::select! {
+            result=gate=>result.unwrap_or(false),
+            _=reply.closed()=>false,
+        };
+        if !proceed {
+            return Err(ChatError::PersistenceFailed(
+                "injected observation failure".into(),
+            ));
+        }
+    }
+
+    let mut candidate = notices.clone();
+    candidate.background_task_ids.extend(recovered);
+    let book = candidate.observations.get_or_insert_default();
+    book.high_water = book
+        .high_water
+        .checked_add(1)
+        .ok_or(ChatError::PreconditionRejected)?;
+    batch.anchor.submit_seq = book.high_water;
+    let anchor = batch.anchor.clone();
+    book.submissions.insert(id.clone(), batch);
+    if let Some(path) = path {
+        let base = meta.with_cache_lineage(meta_state.cache_lineage.clone());
+        let meta = base.clone().with_book(history_epoch, &candidate);
+        // A late blocking worker may finish staging but cannot publish over
+        // another turn. The actor alone owns the commit and its sequence.
+        let dest = path.clone();
+        let prepare = tokio::task::spawn_blocking(move || {
+            crate::usage::StagedObservation::prepare(&dest, &meta)
+        });
+        let staged = tokio::select! {
+            biased;
+            _=reply.closed()=>return Err(ChatError::ActorClosed),
+            result=prepare=>result.map_err(|e|ChatError::PersistenceFailed(e.to_string()))??,
+        };
+        if let Err(error) = staged.publish(&path) {
+            // Readback can identify a completed rename, but cannot confirm
+            // that the directory entry survived a crash.
+            if !matches!(read_meta(&path), Ok(Some(saved)) if saved.observations == candidate.observations)
+            {
+                return Err(error.into());
+            }
+            if let Err(sync_error) = crate::persist::sync_parent_dir(&path) {
+                // Avoid exposing the unacknowledged batch on a normal reopen.
+                // The actor keeps the previous book even if rollback also fails.
+                if let Err(rollback_error) =
+                    write_meta_atomic(&path, &base.with_book(history_epoch, notices))
+                {
+                    meta_state.dirty = true;
+                    tracing::warn!(%rollback_error, "failed to restore previous observation metadata");
+                }
+                return Err(sync_error.into());
+            }
+        }
+        meta_state.dirty = false;
+    }
+    *notices = candidate;
+    Ok(anchor)
+}
+
+fn background_task_receipt<'a>(
+    notices: &'a NoticeBook,
+    delivery_id: &str,
+) -> ChatResult<Option<(u64, &'a str)>> {
+    let seq = notices
+        .receipts
+        .get(&bg_task_notice_key(delivery_id))
+        .copied();
+    let mut proofs = notices.bg_memberships(delivery_id);
+    match (seq, proofs.next()) {
+        // A compacted legacy key alone cannot confirm any tasks. Leave the
+        // batch pending until append writes the actual entries with a new seq.
+        (None | Some(1..), None) => Ok(None),
+        (Some(seq), Some((key, proof_seq)))
+            if seq != 0 && seq == proof_seq && proofs.next().is_none() =>
+        {
+            Ok(Some((seq, key)))
+        }
+        _ => Err(ChatError::PersistenceFailed(
+            "background notice membership mismatch".into(),
+        )),
+    }
+}
+
+fn lookup_background_task_notice(
+    notices: &mut NoticeBook,
+    delivery_id: &str,
+    task_ids: &[String],
+) -> ChatResult<Option<u64>> {
+    let Some((seq, members)) = background_task_receipt(notices, delivery_id)? else {
+        return Ok(None);
+    };
+    if members != crate::usage::bg_members_key(delivery_id, task_ids) {
+        return Err(ChatError::PersistenceFailed(
+            "background notice membership mismatch".into(),
+        ));
+    }
+    // An exact retry also proves the original group for a subsequent
+    // partial observation. Cache it without writing or advancing a sequence.
+    if !notices.background_task_ids.contains_key(delivery_id) {
+        notices
+            .background_task_ids
+            .insert(delivery_id.to_owned(), task_ids.to_vec());
+    }
+    Ok(Some(seq))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn append_background_task_notice(
     persistence: &mut ChatPersistence,
@@ -3933,10 +4624,24 @@ async fn append_background_task_notice(
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let key = bg_task_notice_key(&draft.delivery_id);
-    if let Some(notice_seq) = notices.receipts.get(&key).copied() {
-        return Ok(BackgroundTaskNoticeReceipt { notice_seq });
+    let task_ids: Vec<_> = draft
+        .entries
+        .iter()
+        .map(|entry| entry.task_id.clone())
+        .collect();
+    let delivery_id = draft.delivery_id.clone();
+    if let Some(notice_seq) = lookup_background_task_notice(notices, &delivery_id, &task_ids)? {
+        return Ok(BackgroundTaskNoticeReceipt {
+            delivery_id,
+            task_ids,
+            notice_seq,
+        });
     }
-    let notice_seq = notices.high_water.saturating_add(1);
+    let notice_seq = notices
+        .high_water
+        .max(notices.receipts.get(&key).copied().unwrap_or_default())
+        .checked_add(1)
+        .ok_or(ChatError::PreconditionRejected)?;
     let item = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
         notice_seq,
         delivery_id: draft.delivery_id,
@@ -3947,6 +4652,13 @@ async fn append_background_task_notice(
     push(persistence, items, ledger, failed, rewind_pause, item).await?;
     notices.high_water = notice_seq;
     notices.receipts.insert(key, notice_seq);
+    notices.receipts.insert(
+        crate::usage::bg_members_key(&delivery_id, &task_ids),
+        notice_seq,
+    );
+    notices
+        .background_task_ids
+        .insert(delivery_id.clone(), task_ids.clone());
     persist_meta(
         persistence,
         items,
@@ -3956,7 +4668,59 @@ async fn append_background_task_notice(
         history_epoch,
         notices,
     )?;
-    Ok(BackgroundTaskNoticeReceipt { notice_seq })
+    Ok(BackgroundTaskNoticeReceipt {
+        delivery_id,
+        task_ids,
+        notice_seq,
+    })
+}
+
+type ResultClaims = std::collections::HashMap<String, protocol::ContentReservation>;
+
+fn reserve_result(
+    items: &HistoryItems,
+    row: &AgentMessageItem,
+    receipt: &protocol::ResultReceipt,
+) -> ChatResult<Option<protocol::ContentReservation>> {
+    let Some(budget) = items.budget() else {
+        return Ok(None);
+    };
+    let encoded = serde_json::to_vec(&(receipt, row))
+        .map_err(|_| ChatError::PreconditionRejected)?
+        .len();
+    let bytes = encoded
+        .max(protocol::agent_message_fragment(row).len())
+        .max(
+            protocol::item_heap_bytes(&ConversationItem::AgentMessage(row.clone()), true)
+                + std::mem::size_of::<AgentMessageItem>()
+                + std::mem::size_of::<protocol::ResultReceipt>(),
+        );
+    budget
+        .try_reserve(1, bytes)
+        .map(Some)
+        .map_err(|_| ChatError::ContentBudgetExceeded)
+}
+
+fn fund_results(
+    items: &HistoryItems,
+    notices: &NoticeBook,
+    claims: &mut ResultClaims,
+) -> ChatResult<()> {
+    if items.budget().is_none() {
+        return Ok(());
+    }
+    for (id, row) in &notices.pending_results {
+        if !claims.contains_key(id) {
+            let receipt = notices
+                .result_receipts
+                .get(id)
+                .ok_or(ChatError::PreconditionRejected)?;
+            if let Some(claim) = reserve_result(items, row, receipt)? {
+                claims.insert(id.clone(), claim);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3970,13 +4734,16 @@ async fn append_agent_message(
     notices: &mut NoticeBook,
     next_prompt_index: u64,
     history_epoch: u64,
+    claims: &mut ResultClaims,
     payload: protocol::AgentMessagePayload,
 ) -> ChatResult<AgentMessageReceipt> {
     let protocol::AgentMessagePayload {
-        draft,
+        mut draft,
         content,
         workspace,
     } = payload;
+    let report = draft.background_tasks.take();
+    let draft = draft.with_background_tasks(report);
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let key = agent_message_dedup_key(
@@ -3985,40 +4752,87 @@ async fn append_agent_message(
         &draft.sender_session_id,
         draft.turn_id.as_deref(),
     );
-    if let Some(notice_seq) = notices.receipts.get(&key).copied() {
+    if notices.inherited_seq(&draft.message_id).is_some() {
+        return Err(ChatError::PreconditionRejected);
+    }
+    let prior = notices.receipts.get(&key).copied();
+    let notice_seq = prior.unwrap_or_else(|| notices.high_water.saturating_add(1));
+    let row = draft.into_item(notice_seq);
+    let mut protected = None;
+    if row.background_tasks.is_some() {
+        let receipt = row
+            .result_receipt()
+            .ok_or(ChatError::PreconditionRejected)?;
+        if let Some(saved) = notices.result_receipts.get(&row.message_id) {
+            if saved != &receipt || prior != Some(notice_seq) {
+                return Err(ChatError::PreconditionRejected);
+            }
+            return Ok(AgentMessageReceipt { notice_seq });
+        }
+        if prior.is_some()
+            && !items
+                .iter()
+                .any(|i| matches!(i,ConversationItem::AgentMessage(m) if m==&row))
+        {
+            return Err(ChatError::PreconditionRejected);
+        }
+        fund_results(items, notices, claims)?;
+        let claim = reserve_result(items, &row, &receipt)?;
+        let mut next = notices.clone();
+        next.high_water = next.high_water.max(notice_seq);
+        next.receipts.insert(key.clone(), notice_seq);
+        next.pending_results
+            .insert(row.message_id.clone(), row.clone());
+        next.result_receipts.insert(row.message_id.clone(), receipt);
+        let meta = SessionMeta::new(
+            next_prompt_index,
+            (items.len() + usize::from(prior.is_none())) as u64,
+            ledger.clone(),
+        )
+        .with_book(history_epoch, &next)
+        .with_cache_lineage(meta_state.cache_lineage.clone());
+        crate::usage::encoded_meta(&meta).map_err(|_| ChatError::ContentBudgetExceeded)?;
+        protected = Some((next, row.message_id.clone(), claim));
+    } else if prior.is_some() {
         return Ok(AgentMessageReceipt { notice_seq });
     }
-    let notice_seq = notices.high_water.saturating_add(1);
-    let item = ConversationItem::AgentMessage(AgentMessageItem {
-        notice_seq,
-        message_id: draft.message_id,
-        sender_session_id: draft.sender_session_id,
-        sender_path: draft.sender_path,
-        recipient_session_id: draft.recipient_session_id,
-        recipient_path: draft.recipient_path,
-        kind: draft.kind,
-        turn_id: draft.turn_id,
-        status: draft.status,
-        body: draft.body,
-        truncated: draft.truncated,
-    });
-    if let Some(content) = content {
-        let workspace = workspace.as_ref().ok_or(ChatError::ContentBudgetExceeded)?;
-        let prepared = items.prepare_owned_item(item, content, workspace)?;
-        append_prepared_item(
+    let item = ConversationItem::AgentMessage(row);
+    if prior.is_none() {
+        if let Some(content) = content {
+            let workspace = workspace.as_ref().ok_or(ChatError::ContentBudgetExceeded)?;
+            let prepared = items.prepare_owned_item(item, content, workspace)?;
+            append_prepared_item(
+                persistence,
+                items,
+                ledger,
+                failed,
+                prepared,
+                Some(workspace),
+            )
+            .await?;
+        } else {
+            push(persistence, items, ledger, failed, rewind_pause, item).await?;
+        }
+    }
+    notices.high_water = notices.high_water.max(notice_seq);
+    notices.receipts.insert(key, notice_seq);
+    if let Some((next, id, claim)) = protected {
+        persistence.flush_sync().await?;
+        persist_meta(
             persistence,
             items,
             ledger,
-            failed,
-            prepared,
-            Some(workspace),
-        )
-        .await?;
-    } else {
-        push(persistence, items, ledger, failed, rewind_pause, item).await?;
+            next_prompt_index,
+            meta_state,
+            history_epoch,
+            &next,
+        )?;
+        if let Some(claim) = claim {
+            claims.insert(id, claim);
+        }
+        *notices = next;
+        return Ok(AgentMessageReceipt { notice_seq });
     }
-    notices.high_water = notice_seq;
-    notices.receipts.insert(key, notice_seq);
     persist_meta(
         persistence,
         items,
@@ -4329,7 +5143,8 @@ async fn commit_compact(
     meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: &mut u64,
-    notices: &NoticeBook,
+    notices: &mut NoticeBook,
+    rewind_history: &HistoryItems,
     next_prompt_index: u64,
     extension_context: &str,
     snapshot_value: CompactSnapshot,
@@ -4381,6 +5196,7 @@ async fn commit_compact(
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
             *items = next;
+            notices.retain_recoverable_members(rewind_history, items);
             *history_epoch = next_epoch;
             persistence.sync_watermark_epoch(next_epoch);
             ledger.reseed_after_compaction(
@@ -4422,6 +5238,65 @@ mod tests {
 
     use crate::handle::ChatStateHandle;
     use crate::ChatError;
+
+    #[tokio::test]
+    async fn bg_contract_observation_fix_parent_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let meta = super::meta_path_for(&path);
+        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+        let batch = tools::ObservationBatch {
+            anchor: tools::SubmissionAnchor {
+                session_id: "s".into(),
+                branch_id: 0,
+                turn_id: "turn".into(),
+                request_id: "first".into(),
+                submit_seq: 0,
+            },
+            deliveries: vec![tools::DeliveryProof {
+                owner_session_id: Some("s".into()),
+                task_id: "b-42".into(),
+                branch: 0,
+                prompt_index: None,
+                kind: tools::DeliveryProofKind::Builtin {
+                    operation: tools::TaskOperation::GetTaskOutput,
+                    bridged: false,
+                    batch_id: "batch".into(),
+                    assistant_offset: 0,
+                    raw_index: 0,
+                    tool_call_id: "get".into(),
+                    result_id: "row".into(),
+                },
+            }],
+        };
+        // Fail both publication and its one allowed sync retry after rename.
+        for _ in 0..2 {
+            crate::persist::fault::fail_parent_sync_for(meta.clone());
+        }
+        let result = chat.record_observation(batch.clone()).await;
+        assert!(matches!(result, Err(ChatError::Io(_))), "{result:?}");
+        assert!(chat.lookup_observation(batch.clone()).await.is_err());
+        assert!(super::read_meta(&meta)
+            .unwrap()
+            .unwrap()
+            .observations
+            .is_none());
+        assert!(!crate::persist::fault::take_fail_parent_sync(&meta));
+        crate::persist::fault::fail_parent_sync_for(meta.clone());
+        let anchor = chat.record_observation(batch.clone()).await.unwrap();
+        assert_eq!(anchor.submit_seq, 1);
+        assert_eq!(chat.lookup_observation(batch).await.unwrap(), anchor);
+        assert_eq!(
+            super::read_meta(&meta)
+                .unwrap()
+                .unwrap()
+                .observations
+                .unwrap()
+                .high_water,
+            1
+        );
+        chat.shutdown_history().await.unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -4742,6 +5617,7 @@ mod tests {
             turn_id: Some("t-1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: format!("concurrent agent {}", "c".repeat(400)),
+            background_tasks: None,
             truncated: false,
         })
         .await

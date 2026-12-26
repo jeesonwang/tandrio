@@ -330,6 +330,7 @@ pub enum ToolBatch {
 
 #[derive(Debug)]
 pub(crate) struct ToolBatchExecution {
+    pub(crate) task_observations: Vec<tools::TaskObservation>,
     pub(crate) batch: ToolBatch,
     pub(crate) any_succeeded: bool,
     pub(crate) succeeded_call_ids: std::collections::HashSet<String>,
@@ -340,15 +341,18 @@ impl ToolBatchExecution {
         Self {
             batch,
             any_succeeded,
+            task_observations: Vec::new(),
             succeeded_call_ids: Default::default(),
         }
     }
 
     pub(crate) fn continue_with_succeeded(
+        task_observations: Vec<tools::TaskObservation>,
         any_succeeded: bool,
         succeeded_call_ids: std::collections::HashSet<String>,
     ) -> Self {
         Self {
+            task_observations,
             batch: ToolBatch::Continue,
             any_succeeded,
             succeeded_call_ids,
@@ -359,6 +363,7 @@ impl ToolBatchExecution {
         Self {
             batch: ToolBatch::Stop(outcome),
             any_succeeded: false,
+            task_observations: Vec::new(),
             succeeded_call_ids: Default::default(),
         }
     }
@@ -699,7 +704,11 @@ fn review_action_key(
             serde_json::from_value::<tools::implementations::bash::BashArgs>(args.clone())
         {
             digest.update(command.command.as_bytes());
-            digest.update([0, u8::from(command.block_until_ms.is_some())]);
+            digest.update([
+                0,
+                u8::from(command.block_until_ms.is_some()),
+                u8::from(command.detach),
+            ]);
             return digest.finalize().into();
         }
     }
@@ -732,11 +741,13 @@ enum DiscoveryTarget {
 }
 
 struct ExecutedCall {
+    task_observations: Vec<tools::TaskObservation>,
     evidence: Option<FileReadEvidence>,
     unverified_mutation: Option<tools::FileReadKey>,
     ok: bool,
     outcome: InvocationOutcome,
     content: String,
+    #[cfg(test)]
     content_truncated: bool,
     summary: String,
     preview: String,
@@ -760,6 +771,8 @@ impl ExecutedCall {
             outcome,
             summary: content.clone(),
             content,
+            task_observations: Vec::new(),
+            #[cfg(test)]
             content_truncated: false,
             preview,
             preview_truncated,
@@ -817,6 +830,8 @@ impl ExecutedCall {
         } else {
             MAX_DISPLAY_BYTES
         };
+        let mut task_observations = result.task_observations;
+        task_observations.retain(|o| o.operation.matches_execution(name, origin));
         let content = if preserve_full_text {
             result.prompt_text.clone()
         } else {
@@ -826,6 +841,7 @@ impl ExecutedCall {
                 &result.prompt_text,
                 max_prompt_bytes,
                 args,
+                &mut task_observations,
             )
         };
         let evidence = (result.ok
@@ -840,6 +856,8 @@ impl ExecutedCall {
             ok: result.ok,
             outcome: result.outcome,
             content,
+            task_observations,
+            #[cfg(test)]
             content_truncated: !preserve_full_text && result.prompt_text.len() > max_prompt_bytes,
             summary: result.summary,
             preview,
@@ -885,6 +903,7 @@ fn truncate_tool_output_with_hint(
     text: &str,
     max: usize,
     args: &serde_json::Value,
+    observations: &mut [tools::TaskObservation],
 ) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -902,7 +921,11 @@ fn truncate_tool_output_with_hint(
     } else if name == "grep" {
         "Re-run with a narrower path, glob, or pattern"
     } else {
-        return truncate_head_tail(text, max);
+        let content = truncate_head_tail(text, max);
+        let head = floor_char_boundary_str(text, max / 2);
+        let tail = ceil_char_boundary_str(text, text.len() - max / 2);
+        remap_task_proofs(observations, head, tail, text.len(), content.len());
+        return content;
     };
 
     let worst_footer = format!("\n\n[truncated {} bytes; {hint}]\n\n", text.len());
@@ -912,6 +935,9 @@ fn truncate_tool_output_with_hint(
             let end = floor_char_boundary_str(&fallback, max);
             fallback.truncate(end);
         }
+        for o in observations {
+            o.visible_proof = None;
+        }
         return fallback;
     }
     let keep = max.saturating_sub(worst_footer.len()) / 2;
@@ -919,7 +945,30 @@ fn truncate_tool_output_with_hint(
     let tail_start = ceil_char_boundary_str(text, text.len().saturating_sub(keep)).max(head);
     let omitted = tail_start.saturating_sub(head);
     let footer = format!("\n\n[truncated {omitted} bytes; {hint}]\n\n");
-    format!("{}{}{}", &text[..head], footer, &text[tail_start..])
+    let content = format!("{}{}{}", &text[..head], footer, &text[tail_start..]);
+    remap_task_proofs(observations, head, tail_start, text.len(), content.len());
+    content
+}
+
+// Only bytes copied from a retained range can prove a status. Searching the
+// resulting text would also accept an identical line printed by the process.
+fn remap_task_proofs(
+    observations: &mut [tools::TaskObservation],
+    head: usize,
+    tail: usize,
+    old_len: usize,
+    new_len: usize,
+) {
+    for observation in observations {
+        let Some(proof) = &mut observation.visible_proof else {
+            continue;
+        };
+        if proof.offset >= tail && proof.offset <= old_len {
+            proof.offset = new_len - (old_len - proof.offset);
+        } else if proof.offset.saturating_add(proof.line.len()) > head {
+            observation.visible_proof = None;
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1442,6 +1491,8 @@ pub async fn fail_truncated_tool_calls_with_prepared(
             Vec::new(),
             executed.display.as_ref(),
             unbridged_meta.as_ref(),
+            &[],
+            &[],
             None,
             ToolResultStatus {
                 exclude_file_proof: false,
@@ -1560,6 +1611,8 @@ pub async fn fail_truncated_tool_calls_with_batch(
             Vec::new(),
             executed.display.as_ref(),
             unbridged_meta.as_ref(),
+            &[],
+            &[],
             None,
             ToolResultStatus {
                 exclude_file_proof: false,
@@ -4239,25 +4292,6 @@ fn classify_call(
         PreparedInvocation::ToolArgs(value) => value.clone(),
         PreparedInvocation::Skill(_) => args,
     };
-    if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "bash" {
-        if let Err(error) =
-            serde_json::from_value::<tools::implementations::bash::BashArgs>(args.clone())
-        {
-            let clean = tools::sanitize_display_text(&error.to_string());
-            let end = tools::floor_char_boundary(&clean, 512);
-            let message = format!("invalid arguments: {}", &clean[..end]);
-            let message = if bridged_via_tool_call {
-                tools::describe_bridged_argument_error(&effective_name, &message)
-            } else {
-                message
-            };
-            return Err(Box::new(ExecutedCall::terminal(
-                &effective_name,
-                InvocationOutcome::Failed,
-                message,
-            )));
-        }
-    }
     let accesses = prepared.accesses;
     let standalone_read =
         effective_name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
@@ -7301,17 +7335,32 @@ async fn persist_slots_with_stats(
             .and_then(|outcome| outcome.evidence.as_ref())
             .filter(|proof| !matches!(proof, FileReadEvidence::Read { .. }))
         {
-            last_mutation.insert(proof.key(), index);
+            last_mutation.insert(proof.key().clone(), index);
         } else if let Some(key) = slot
             .outcome
             .as_ref()
             .filter(|_| slot.selected_call_matches)
             .and_then(|r| r.unverified_mutation.as_ref())
         {
-            last_mutation.insert(key, index);
+            last_mutation.insert(key.clone(), index);
         }
     }
-    for (index, slot) in slots.iter().enumerate() {
+    let mut task_observations = Vec::new();
+    // Older unbound batches still have a unique execution and a selected slot.
+    let execution_batch = uuid::Uuid::now_v7().to_string();
+    let stop = |outcome, task_observations| ToolBatchExecution {
+        task_observations,
+        ..ToolBatchExecution::stop(outcome)
+    };
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let mut observations = slot
+            .outcome
+            .as_mut()
+            .map(|r| std::mem::take(&mut r.task_observations))
+            .unwrap_or_default();
+        if !slot.selected_call_matches {
+            observations.clear();
+        }
         let executed = slot.outcome.as_ref();
         let evidence = executed.and_then(|outcome| outcome.evidence.as_ref());
         let superseded = matches!(evidence, Some(FileReadEvidence::Read { key, .. })
@@ -7319,6 +7368,22 @@ async fn persist_slots_with_stats(
         let content = executed
             .map(|outcome| outcome.content.as_str())
             .unwrap_or("cancelled");
+        for o in &mut observations {
+            o.tool_call_id = Some(slot.id.clone());
+            o.display_id = Some(slot.display_id.clone());
+            o.bridged = slot.bridged;
+            if let Some(binding) = &slot.binding {
+                o.batch_id = Some(binding.batch_id.clone());
+                o.raw_index = Some(binding.raw_index);
+                o.assistant_offset = Some(binding.assistant_offset);
+            }
+            if let Some(proof) = &o.visible_proof {
+                let end = proof.offset.saturating_add(proof.line.len());
+                if content.get(proof.offset..end) != Some(proof.line.as_str()) {
+                    o.visible_proof = None;
+                }
+            }
+        }
         let display = executed.and_then(|outcome| outcome.display.as_ref());
         let ok = executed.is_some_and(|outcome| outcome.ok);
         let outcome = executed
@@ -7359,6 +7424,24 @@ async fn persist_slots_with_stats(
                 })
             })
         };
+        let (_delivery_guard, proofs) = if observations.is_empty() {
+            (None, Vec::new())
+        } else {
+            let guard = ctx.chat.lock_task_delivery().await;
+            let prompt_index = ctx
+                .change_turn
+                .lock()
+                .ok()
+                .and_then(|t| t.parse::<u64>().ok());
+            let proofs = ctx.tasks_coordinator.lock().unwrap().tool_proofs(
+                &ctx.bridge.tasks,
+                &observations,
+                prompt_index,
+                &execution_batch,
+                index,
+            );
+            (Some(guard), proofs)
+        };
         let visible = match persist_with_output_capacity(&ctx.events, cancel, || {
             push_tool_result(
                 ctx,
@@ -7367,6 +7450,8 @@ async fn persist_slots_with_stats(
                 images.clone(),
                 display,
                 executed_tool.as_ref(),
+                &observations,
+                &proofs,
                 evidence,
                 ToolResultStatus {
                     ok,
@@ -7386,9 +7471,9 @@ async fn persist_slots_with_stats(
                     let _ = ctx.events.send(SessionEvent::Error {
                         message: message.clone(),
                     });
-                    return ToolBatchExecution::stop(TurnOutcome::Error { message });
+                    return stop(TurnOutcome::Error { message }, task_observations);
                 }
-                return ToolBatchExecution::stop(persistence_outcome(&ctx.events, error));
+                return stop(persistence_outcome(&ctx.events, error), task_observations);
             }
         };
         if visible && !slot.bridged && slot.name == "tool_search" {
@@ -7415,43 +7500,45 @@ async fn persist_slots_with_stats(
             }
         }
         drop(publication);
-        let terminal_ids = terminal_task_ids_from_slot(slot);
-        if !terminal_ids.is_empty() {
-            let prompt_index = ctx
-                .change_turn
-                .lock()
-                .ok()
-                .and_then(|t| t.parse::<u64>().ok());
-            ctx.tasks_coordinator
-                .lock()
-                .unwrap()
-                .on_terminal_tool_result_persisted(
-                    &terminal_ids,
-                    &slot.id,
-                    prompt_index,
-                    &ctx.bridge.tasks,
-                );
+        if !visible {
+            // Excluded turns retain display history, but cannot prove delivery
+            // to the model. Preserve the actual wait and termination facts.
+            for observation in &mut observations {
+                observation.visible_proof = None;
+            }
+            task_observations.extend(observations);
+            continue;
         }
+        for proof in proofs {
+            let id = proof.task_id.clone();
+            if ctx.tasks_coordinator.lock().unwrap().record_delivery(proof) {
+                ctx.bridge.tasks.mark_delivered(&id);
+            }
+        }
+        task_observations.extend(observations);
     }
     if let Err(error) = persist_with_output_capacity(&ctx.events, cancel, || {
         persist_agents_md_reminder(ctx, &discovered)
     })
     .await
     {
-        return ToolBatchExecution::stop(persistence_outcome(&ctx.events, error));
+        return stop(persistence_outcome(&ctx.events, error), task_observations);
     }
     if ctx.events.budget_failed() {
-        return ToolBatchExecution::stop(TurnOutcome::Error {
-            message: "content budget exceeded".into(),
-        });
+        return stop(
+            TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            },
+            task_observations,
+        );
     }
     // Recheck after asynchronous persistence: a real cancellation may arrive
     // while a denied or skipped result is being committed.
     if force_cancel || cancel.is_cancelled() {
-        return ToolBatchExecution::stop(TurnOutcome::Cancelled);
+        return stop(TurnOutcome::Cancelled, task_observations);
     }
     if rejected {
-        return ToolBatchExecution::stop(TurnOutcome::PermissionDenied);
+        return stop(TurnOutcome::PermissionDenied, task_observations);
     }
     for slot in &slots {
         let Some(control) = slot
@@ -7472,28 +7559,37 @@ async fn persist_slots_with_stats(
                     .await
                     .is_err()
                 {
-                    return ToolBatchExecution::stop(TurnOutcome::Error {
-                        message: "failed to persist the question".into(),
-                    });
+                    return stop(
+                        TurnOutcome::Error {
+                            message: "failed to persist the question".into(),
+                        },
+                        task_observations,
+                    );
                 }
                 let _ = ctx.events.send(SessionEvent::TextDelta {
                     text: message.clone(),
                 });
-                return ToolBatchExecution::stop(TurnOutcome::WaitingUser {
-                    question_id,
-                    message,
-                });
+                return stop(
+                    TurnOutcome::WaitingUser {
+                        question_id,
+                        message,
+                    },
+                    task_observations,
+                );
             }
             tools::ToolControl::Rejected { code, message } => {
-                return ToolBatchExecution::stop(TurnOutcome::RejectedInteraction {
-                    code,
-                    message,
-                });
+                return stop(
+                    TurnOutcome::RejectedInteraction { code, message },
+                    task_observations,
+                );
             }
             tools::ToolControl::ShellStateChanged => {
-                return ToolBatchExecution::stop(TurnOutcome::Error {
-                    message: "unhandled shell execution recheck".into(),
-                });
+                return stop(
+                    TurnOutcome::Error {
+                        message: "unhandled shell execution recheck".into(),
+                    },
+                    task_observations,
+                );
             }
         }
     }
@@ -7512,7 +7608,11 @@ async fn persist_slots_with_stats(
             }
         })
         .collect();
-    ToolBatchExecution::continue_with_succeeded(any_succeeded, succeeded_call_ids)
+    ToolBatchExecution::continue_with_succeeded(
+        task_observations,
+        any_succeeded,
+        succeeded_call_ids,
+    )
 }
 
 fn slot_pauses(slot: &Slot) -> bool {
@@ -7770,6 +7870,8 @@ async fn push_tool_result(
     images: Vec<ImageRef>,
     display: Option<&ToolDisplayData>,
     executed_tool: Option<&tools::ExecutedToolMetadata>,
+    observations: &[tools::TaskObservation],
+    proofs: &[super::tasks::DeliveryProof],
     evidence: Option<&FileReadEvidence>,
     status: ToolResultStatus,
     control: Option<WaitingUserControl>,
@@ -7785,6 +7887,15 @@ async fn push_tool_result(
     if let Some(meta) = executed_tool {
         display.get_or_insert_with(|| serde_json::json!({}))[tools::EXECUTED_TOOL_METADATA_KEY] =
             serde_json::to_value(meta)?;
+    }
+    if !observations.is_empty()
+        || executed_tool
+            .is_some_and(|meta| matches!(meta.name.as_str(), "kill_task" | "get_task_output"))
+    {
+        display.get_or_insert_with(|| serde_json::json!({}))["task_delivery"] =
+            serde_json::to_value(proofs)?;
+        display.get_or_insert_with(|| serde_json::json!({}))["task_observations"] =
+            serde_json::to_value(observations)?;
     }
     if exclude_file_proof {
         // Discarded and superseded slots must not invalidate a newer version.
@@ -7817,32 +7928,6 @@ async fn push_tool_result(
     ctx.chat
         .push_tool_result_with_visibility(item, binding, !exclude_file_proof && evidence.is_some())
         .await
-}
-
-fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
-    let mut terminal_ids = Vec::new();
-    if slot.name == "get_task_output" || slot.name == "kill_task" {
-        if let Some(executed) = slot.outcome.as_ref() {
-            if executed.ok {
-                if let Some(tools::ToolDisplayData::Task(display)) = &executed.display {
-                    if executed.content_truncated && display.tasks.len() > 1 {
-                        // No proof that every displayed task survived the model
-                        // text truncation; leave all of them pending.
-                        return terminal_ids;
-                    }
-                    for item in &display.tasks {
-                        if !matches!(
-                            item.status,
-                            tools::ToolDisplayStatus::Running | tools::ToolDisplayStatus::NotFound
-                        ) {
-                            terminal_ids.push(item.id.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    terminal_ids
 }
 
 #[cfg(test)]
@@ -9250,6 +9335,267 @@ pub(super) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bg_contract_wait_evidence_excluded_prompt_keeps_terminal_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().to_path_buf(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        let index = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("excluded".into(), index)
+            .await
+            .unwrap();
+        chat.associate_prompt_id("excluded", index).await.unwrap();
+        chat.exclude_turn_from_model_context("excluded")
+            .await
+            .unwrap();
+
+        let tasks = &ctx.bridge.tasks;
+        let id = tasks.insert_test_task("done", Default::default(), tools::TaskStatus::Exited(7));
+        tasks.force_reclaim_undelivered_slot(&id);
+        let cancel = CancellationToken::new();
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+        let args = serde_json::json!({"task_id":id}).to_string();
+        let calls = vec![
+            tool_call("get", "get_task_output", &args),
+            tool_call("stop", "kill_task", &args),
+        ];
+        for call in &calls {
+            dispatcher.push(call.clone());
+        }
+        let execution = dispatcher.finish_native_batch(calls, None).await;
+        assert!(matches!(execution.batch, ToolBatch::Continue));
+        let history = chat.items().await.unwrap();
+        assert_eq!(tool_results(&history).len(), 2);
+        for item in history.iter() {
+            if let ConversationItem::ToolResult(row) = item {
+                assert_eq!(
+                    row.display.as_ref().unwrap()["task_delivery"],
+                    serde_json::json!([])
+                );
+            }
+        }
+        assert_eq!(execution.task_observations.len(), 2);
+        for observation in execution.task_observations {
+            assert_eq!(observation.exit_code, Some(7));
+            assert!(observation.visible_proof.is_none());
+        }
+        assert!(tasks.record_snapshot(&id).unwrap().needs_model_delivery);
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_proof_reused_and_empty_call_ids() {
+        use crate::session::{DeliveryProof, DeliveryProofKind, DeliveryState};
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().to_owned(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        let tasks = &ctx.bridge.tasks;
+        let mut results = std::collections::HashSet::new();
+        let mut batches = std::collections::HashSet::new();
+        for call_id in ["same", "same", "", ""] {
+            let id =
+                tasks.insert_test_task("done", Default::default(), tools::TaskStatus::Exited(7));
+            let running_when_read_id =
+                tasks.insert_test_task("pending", Default::default(), tools::TaskStatus::Running);
+            let cancel = CancellationToken::new();
+            let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+            let call = tool_call(
+                call_id,
+                "get_task_output",
+                &serde_json::json!({"task_ids":[id,running_when_read_id]}).to_string(),
+            );
+            dispatcher.push(call.clone());
+            let execution = dispatcher.finish_native_batch(vec![call], None).await;
+            assert!(matches!(execution.batch, ToolBatch::Continue));
+            let items = chat.items().await.unwrap();
+            let ConversationItem::ToolResult(row) = items.last().unwrap() else {
+                panic!("missing tool result")
+            };
+            let proofs: Vec<DeliveryProof> =
+                serde_json::from_value(row.display.as_ref().unwrap()["task_delivery"].clone())
+                    .unwrap();
+            assert_eq!(proofs.len(), 1);
+            assert_eq!(proofs[0].task_id, id);
+            let DeliveryProofKind::Builtin {
+                batch_id,
+                result_id,
+                tool_call_id,
+                ..
+            } = &proofs[0].kind
+            else {
+                panic!("missing built-in proof")
+            };
+            assert_eq!(tool_call_id, call_id);
+            assert!(results.insert(result_id.clone()));
+            assert!(batches.insert(batch_id.clone()));
+            let coordinator = ctx.tasks_coordinator.lock().unwrap();
+            assert_eq!(
+                coordinator.get_task(&id).unwrap().delivery,
+                DeliveryState::Delivered {
+                    proof: proofs[0].clone()
+                }
+            );
+            assert!(coordinator.get_task(&running_when_read_id).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_wait_evidence_batch_commit() {
+        for fail in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, chat, _rx) = turn_ctx_with_events(
+                dir.path().to_path_buf(),
+                Arc::new(AtomicPermission::allow_all()),
+                empty_policy(),
+            )
+            .await;
+            let tasks = &ctx.bridge.tasks;
+            let done =
+                tasks.insert_test_task("done", Default::default(), tools::TaskStatus::Exited(7));
+            let pending =
+                tasks.insert_test_task("pending", Default::default(), tools::TaskStatus::Running);
+            tasks.force_reclaim_undelivered_slot(&done);
+            if fail {
+                chat::persist_fault::fail_stream_partial_write_for(chat.path());
+            }
+            let cancel = CancellationToken::new();
+            let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &ctx.bridge.snapshot());
+            let calls = vec![
+                tool_call(
+                    "wait",
+                    "get_task_output",
+                    &serde_json::json!({"task_ids":[done,pending],"timeout":5}).to_string(),
+                ),
+                tool_call(
+                    "stop",
+                    "kill_task",
+                    &serde_json::json!({"task_id":done}).to_string(),
+                ),
+            ];
+            for call in &calls {
+                dispatcher.push(call.clone());
+            }
+            let execution = dispatcher.finish_native_batch(calls, None).await;
+            assert_eq!(
+                tasks.record_snapshot(&done).unwrap().needs_model_delivery,
+                fail
+            );
+            let obs = execution.task_observations;
+            if fail {
+                assert!(matches!(
+                    execution.batch,
+                    ToolBatch::Stop(TurnOutcome::Error { .. })
+                ));
+                assert!(obs.is_empty());
+            } else {
+                assert!(matches!(execution.batch, ToolBatch::Continue));
+                assert_eq!(obs.len(), 3);
+                assert!(
+                    obs[0].visible_proof.is_some()
+                        && obs[1].wait_timed_out
+                        && obs[2].visible_proof.is_some()
+                );
+                assert_eq!(obs[1].task_id, pending);
+                assert_eq!(obs[0].tool_call_id.as_deref(), Some("wait"));
+                assert_eq!(obs[2].tool_call_id.as_deref(), Some("stop"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_wait_evidence_cropped_and_mcp() {
+        let bridge = ToolBridge::mvp();
+        let ids: Vec<_> = (0..3)
+            .map(|i| {
+                bridge.tasks.insert_test_task(
+                    "exit",
+                    Default::default(),
+                    tools::TaskStatus::Exited(i),
+                )
+            })
+            .collect();
+        let mut result = bridge
+            .call(
+                tools::ToolContext::new(std::env::temp_dir(), CancellationToken::new()),
+                "get_task_output",
+                serde_json::json!({"task_ids":ids}),
+                "call",
+            )
+            .await;
+        assert_eq!(result.task_observations.len(), 3);
+        // Keep a spoofed copy of the middle line in the head. Only the
+        // original byte position is eligible to survive truncation.
+        let fake = result.task_observations[1]
+            .visible_proof
+            .as_ref()
+            .unwrap()
+            .line
+            .clone();
+        result.prompt_text.clear();
+        for (i, o) in result.task_observations.iter_mut().enumerate() {
+            let proof = o.visible_proof.as_mut().unwrap();
+            proof.offset = result.prompt_text.len();
+            result.prompt_text.push_str(&proof.line);
+            result.prompt_text.push('\n');
+            if i == 0 {
+                result.prompt_text.push_str(&fake);
+            }
+            if i < 2 {
+                result.prompt_text.push_str(&"x".repeat(MAX_DISPLAY_BYTES));
+            }
+        }
+        let mcp = ToolOrigin::Mcp {
+            server: "srv".into(),
+            tool: "get_task_output".into(),
+            config_fingerprint: "fp".into(),
+        };
+        let args = serde_json::json!({});
+        let remote =
+            super::ExecutedCall::from_result("get_task_output", result.clone(), &mcp, &args);
+        assert!(remote.task_observations.is_empty());
+        let executed = super::ExecutedCall::from_result(
+            "get_task_output",
+            result,
+            &ToolOrigin::Builtin,
+            &args,
+        );
+        assert!(executed.content.contains(&fake));
+        let cropped_status = &executed.task_observations[1];
+        assert!(cropped_status.visible_proof.is_none());
+        let proofs = crate::session::SessionTaskCoordinator::new().tool_proofs(
+            &bridge.tasks,
+            &executed.task_observations,
+            None,
+            "batch",
+            0,
+        );
+        assert_eq!(proofs.len(), 2);
+        assert!(proofs
+            .iter()
+            .all(|proof| proof.task_id != cropped_status.task_id));
+        for i in [0, 2] {
+            let proof = executed.task_observations[i]
+                .visible_proof
+                .as_ref()
+                .unwrap();
+            assert!(executed.content[proof.offset..].starts_with(&proof.line));
+        }
+        let legacy = super::ExecutedCall::from_result(
+            "kill_task",
+            ToolRunResult::new(true, "already_exited", ""),
+            &ToolOrigin::Builtin,
+            &args,
+        );
+        assert!(legacy.task_observations.is_empty());
+    }
+
     #[test]
     fn tool_result_prompt_text_clamped() {
         let prompt_text = "a".repeat(20 * 1024);
@@ -9356,6 +9702,47 @@ pub(super) mod tests {
                 .iter()
                 .any(|stored| stored == grant)
         }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_detach_matrix_approval_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _chat, _rx) = turn_ctx_with_events(
+            dir.path().to_owned(),
+            Arc::new(ScriptedPermission::new([])),
+            empty_policy(),
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let tool_ctx = tools::ToolContext::new(ctx.cwd.clone(), cancel.clone());
+        let mut args = serde_json::json!({"command":"true", "block_until_ms":0, "detach":true});
+        let first = super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
+            .await
+            .ok()
+            .unwrap();
+        let rebuilt = super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(first.fingerprint, rebuilt.fingerprint);
+        let key = super::review_action_key("bash", &args, Some(&first));
+        args["detach"] = serde_json::json!(false);
+        let ordinary =
+            super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
+                .await
+                .ok()
+                .unwrap();
+        assert_ne!(first.fingerprint, ordinary.fingerprint);
+        assert_ne!(
+            key,
+            super::review_action_key("bash", &args, Some(&ordinary))
+        );
+        args["detach"] = serde_json::json!(true);
+        args.as_object_mut().unwrap().remove("block_until_ms");
+        assert!(matches!(
+            super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel).await,
+            Err(super::ShellApprovalFailure::Denied(_))
+        ));
     }
 
     #[tokio::test]

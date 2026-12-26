@@ -1145,6 +1145,7 @@ mod tests {
         );
         status.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "p1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: String::new(),
@@ -1306,6 +1307,7 @@ mod tests {
         status.set_ui_operation(Some(UiOperation::Loading), compact_at);
         status.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "p1".into(),
                 outcome: TurnOutcome::Completed {
                     final_text: String::new(),
@@ -1826,6 +1828,7 @@ mod tests {
         );
         status.apply_event(
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "p1".into(),
                 outcome: TurnOutcome::Empty,
             },

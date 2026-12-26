@@ -560,6 +560,7 @@ pub enum SessionEvent {
         report_idle: bool,
     },
     TurnEnded {
+        report: Option<Arc<protocol::BackgroundTaskReport>>,
         prompt_id: String,
         outcome: TurnOutcome,
     },
@@ -613,6 +614,7 @@ pub enum SessionEvent {
         message_id: String,
         sender_path: String,
         body: String,
+        background_tasks: Option<protocol::BackgroundTaskReport>,
         truncated: bool,
         is_result: bool,
     },
@@ -674,6 +676,8 @@ pub enum SessionEvent {
         key: String,
     },
     TaskStarted {
+        origin: tools::TaskOrigin,
+        detached: bool,
         session_id: String,
         task_id: String,
         tool_call_id: Option<String>,
@@ -1265,7 +1269,12 @@ impl Drop for CompletionLease {
     }
 }
 
+type TurnReport = Option<Arc<protocol::BackgroundTaskReport>>;
+type ReportWaiters =
+    std::collections::HashMap<String, Vec<tokio::sync::oneshot::Sender<TurnReport>>>;
+
 struct DeliveryShared {
+    reports: Mutex<ReportWaiters>,
     generation: AtomicU64,
     completions: Mutex<Option<Box<CompletionEntry>>>,
     receiver_dropped: AtomicBool,
@@ -1523,6 +1532,7 @@ fn session_event_channel_with_limit(
     let (tx, rx) = mpsc::unbounded_channel();
     let pending_tool_output_cost = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new(DeliveryShared {
+        reports: Default::default(),
         generation: AtomicU64::new(0),
         completions: Mutex::new(None),
         receiver_dropped: AtomicBool::new(false),
@@ -1671,9 +1681,36 @@ impl SessionEventSender {
         }
     }
 
-    /// Internal replies keep the full business outcome. ACP's event stream
-    /// needs only its existing bounded parent notice, plus the terminal class.
+    pub(super) fn settle_report(&self, id: &str, report: TurnReport) {
+        let list = self
+            .shared
+            .reports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        for tx in list.into_iter().flatten() {
+            let _ = tx.send(report.clone());
+        }
+    }
+    pub(super) fn close_reports(&self) {
+        self.shared
+            .reports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
     pub(crate) fn send_turn_ended(&self, prompt_id: &str, outcome: &TurnOutcome) -> Result<(), ()> {
+        self.send_turn_ended_with_report(prompt_id, outcome, None)
+    }
+    /// Only the answer preview is clipped. Prepared consumers receive the
+    /// same frozen report as the local receipt, charged to the terminal slot.
+    pub(super) fn send_turn_ended_with_report(
+        &self,
+        prompt_id: &str,
+        outcome: &TurnOutcome,
+        report: TurnReport,
+    ) -> Result<(), ()> {
+        self.settle_report(prompt_id, report.clone());
         let prepared = matches!(
             &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()),
             EventDeliveryPolicy::ReliablePrepared(_, _)
@@ -1682,6 +1719,7 @@ impl SessionEventSender {
         if !prepared {
             return self
                 .send(SessionEvent::TurnEnded {
+                    report,
                     prompt_id: prompt_id.to_owned(),
                     outcome: outcome.clone(),
                 })
@@ -1765,11 +1803,36 @@ impl SessionEventSender {
             _ if can_copy => outcome.clone(),
             _ => return Err(()),
         };
-        self.send(SessionEvent::TurnEnded {
+        match self.send(SessionEvent::TurnEnded {
+            report,
             prompt_id: prompt_id.to_owned(),
             outcome,
-        })
-        .map_err(|_| ())
+        }) {
+            Ok(()) => Ok(()),
+            Err(SessionSendError::Budget(SessionEvent::TurnEnded {
+                report: Some(_),
+                outcome,
+                ..
+            })) if self.shared.generation.load(Ordering::SeqCst) == generation => {
+                // Only the bounded terminal was prepaid. A report may need
+                // extra space, but must never strand a previously accepted
+                // turn. The failed lease rolls back; local/mail owners still
+                // hold the complete report and the business outcome.
+                const DIAGNOSTIC: &str =
+                    "Background task report could not be displayed: content budget exceeded.";
+                tracing::warn!("{DIAGNOSTIC}");
+                let _ = self.send(SessionEvent::Notice {
+                    text: DIAGNOSTIC.into(),
+                });
+                self.send(SessionEvent::TurnEnded {
+                    report: None,
+                    prompt_id: prompt_id.to_owned(),
+                    outcome,
+                })
+                .map_err(|_| ())
+            }
+            Err(_) => Err(()),
+        }
     }
 
     pub(crate) fn prepare_completion(&self, prompt_id: &str) -> Result<PreparedCompletion, ()> {
@@ -1906,6 +1969,7 @@ impl SessionEventSender {
         })
     }
     pub(crate) fn finish_before_start(&self, prompt_id: &str) {
+        self.settle_report(prompt_id, None);
         let _closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = self
             .shared
@@ -3274,6 +3338,17 @@ impl SessionEventSender {
                 })
             };
             if ensure_terminal(&event).is_err() {
+                // The optional projection must be dropped before shortening
+                // the business error. Return the original outcome for retry.
+                if matches!(
+                    &event,
+                    SessionEvent::TurnEnded {
+                        report: Some(_),
+                        ..
+                    }
+                ) {
+                    return Err(SessionSendError::Budget(event).store(failure));
+                }
                 match &mut event {
                     SessionEvent::TurnEnded {
                         outcome: TurnOutcome::Error { message },
@@ -3646,6 +3721,20 @@ impl SessionEventSender {
 }
 
 impl WeakSessionEventSender {
+    pub(super) fn subscribe_report(&self, id: &str, tx: tokio::sync::oneshot::Sender<TurnReport>) {
+        let mut pending = self
+            .shared
+            .reports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pending.retain(|_, list| {
+            list.retain(|s| !s.is_closed());
+            !list.is_empty()
+        });
+        if self.tx.strong_count() > 0 {
+            pending.entry(id.into()).or_default().push(tx);
+        }
+    }
     pub(super) fn note_worker_panic(&self, generation: u64) {
         self.shared
             .turn_stop_log
@@ -3918,6 +4007,12 @@ impl SessionEventReceiver {
         self.last_usage_origin = usage_origin;
         self.detach_content(&event, inline);
         Some(event)
+    }
+
+    /// Capture a finite prefix for a nonblocking drain. Events published
+    /// afterwards cannot extend a caller's acknowledgement deadline.
+    pub fn queued_len(&self) -> usize {
+        self.rx.len()
     }
 
     pub fn try_recv(&mut self) -> Result<SessionEvent, mpsc::error::TryRecvError> {
@@ -4330,25 +4425,34 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
                 )
             },
         ),
-        SessionEvent::TurnEnded { prompt_id, outcome }
+        SessionEvent::TurnEnded {
+            prompt_id, outcome, ..
+        }
         | SessionEvent::PromptCompletedBeforeStart {
             prompt_id, outcome, ..
-        } => prompt_id.capacity().saturating_add(match outcome {
-            TurnOutcome::Completed { final_text } => final_text.capacity(),
-            TurnOutcome::Error { message } | TurnOutcome::RejectedInteraction { message, .. } => {
-                message.capacity()
-            }
-            TurnOutcome::WaitingUser {
-                question_id,
-                message,
-            } => strings([question_id, message]),
-            TurnOutcome::Steered { target_prompt_id } => target_prompt_id.capacity(),
-            TurnOutcome::Cancelled
-            | TurnOutcome::PermissionDenied
-            | TurnOutcome::Empty
-            | TurnOutcome::StationarityEnded
-            | TurnOutcome::MaxTurnsReached { .. } => 0,
-        }),
+        } => prompt_id
+            .capacity()
+            .saturating_add(match outcome {
+                TurnOutcome::Completed { final_text } => final_text.capacity(),
+                TurnOutcome::Error { message }
+                | TurnOutcome::RejectedInteraction { message, .. } => message.capacity(),
+                TurnOutcome::WaitingUser {
+                    question_id,
+                    message,
+                } => strings([question_id, message]),
+                TurnOutcome::Steered { target_prompt_id } => target_prompt_id.capacity(),
+                TurnOutcome::Cancelled
+                | TurnOutcome::PermissionDenied
+                | TurnOutcome::Empty
+                | TurnOutcome::StationarityEnded
+                | TurnOutcome::MaxTurnsReached { .. } => 0,
+            })
+            .saturating_add(match event {
+                SessionEvent::TurnEnded {
+                    report: Some(r), ..
+                } => r.heap_bytes(false),
+                _ => 0,
+            }),
         SessionEvent::TodosUpdated {
             items, prompt_text, ..
         } => items.iter().fold(
@@ -4415,8 +4519,10 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
             message_id,
             sender_path,
             body,
+            background_tasks,
             ..
-        } => strings([message_id, sender_path, body]),
+        } => strings([message_id, sender_path, body])
+            .saturating_add(background_tasks.as_ref().map_or(0, |r| r.heap_bytes(false))),
         SessionEvent::SubagentUpdated { snapshot: d } => [
             &d.root_session_id,
             &d.session_id,
@@ -4586,20 +4692,29 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
         SessionEvent::CommandsChanged { .. } | SessionEvent::ToolCallReconciled { .. } => {
             event_payload_bytes(event)
         }
-        SessionEvent::TurnEnded { prompt_id, outcome }
+        SessionEvent::TurnEnded {
+            prompt_id, outcome, ..
+        }
         | SessionEvent::PromptCompletedBeforeStart {
             prompt_id, outcome, ..
-        } => prompt_id.len().saturating_add(match outcome {
-            TurnOutcome::Completed { final_text } => final_text.len(),
-            TurnOutcome::Error { message } | TurnOutcome::RejectedInteraction { message, .. } => {
-                message.len()
-            }
-            TurnOutcome::WaitingUser {
-                question_id,
-                message,
-            } => question_id.len().saturating_add(message.len()),
-            _ => 0,
-        }),
+        } => prompt_id
+            .len()
+            .saturating_add(match outcome {
+                TurnOutcome::Completed { final_text } => final_text.len(),
+                TurnOutcome::Error { message }
+                | TurnOutcome::RejectedInteraction { message, .. } => message.len(),
+                TurnOutcome::WaitingUser {
+                    question_id,
+                    message,
+                } => question_id.len().saturating_add(message.len()),
+                _ => 0,
+            })
+            .saturating_add(match event {
+                SessionEvent::TurnEnded {
+                    report: Some(r), ..
+                } => r.heap_bytes(true),
+                _ => 0,
+            }),
         SessionEvent::TextDelta { text }
         | SessionEvent::ReasoningDelta { text }
         | SessionEvent::Notice { text }
@@ -4661,8 +4776,10 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
             message_id,
             sender_path,
             body,
+            background_tasks,
             ..
-        } => message_id.len() + sender_path.len() + body.len(),
+        } => (message_id.len() + sender_path.len() + body.len())
+            .saturating_add(background_tasks.as_ref().map_or(0, |r| r.heap_bytes(true))),
         SessionEvent::SubagentUpdated { snapshot } => subagent_snapshot_bytes(snapshot),
         SessionEvent::SubagentTranscript { event, .. } => legacy_event_payload_bytes(event),
         SessionEvent::TaskStarted {
@@ -4753,6 +4870,26 @@ pub enum SubscribeError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bg_contract_report_wire_event_bytes() {
+        use super::*;
+        let event = SessionEvent::AgentMessageReceived {
+            message_id: String::new(),
+            sender_path: String::new(),
+            body: String::new(),
+            truncated: false,
+            is_result: true,
+            background_tasks: Some(serde_json::from_value(serde_json::json!({
+                "owner_agent_path":"/root/agent",
+                "detached_running":[{"task_id":"b-41","status":"running","command_summary":"npm run dev"}]
+            })).unwrap()),
+        };
+        let minimum = std::mem::size_of::<protocol::BackgroundTaskReportEntry>()
+            + "/root/agentb-41npm run dev".len();
+        assert!(event_payload_bytes(&event) >= minimum);
+        assert_eq!(legacy_event_payload_bytes(&event), minimum);
+    }
+
     #[test]
     fn usage_event_preserves_cache_visibility_flags_and_unknown_used() {
         use super::*;
@@ -5175,6 +5312,7 @@ mod tests {
             let terminal = sender
                 .prepare_event(
                     SessionEvent::TurnEnded {
+                        report: None,
                         prompt_id: "prepared".into(),
                         outcome: TurnOutcome::Empty,
                     },

@@ -86,6 +86,8 @@ impl ReloadConfigError {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ForkRequestSurface {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origins: Option<ForkOrigins>,
     pub effective_system_prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system_spans: Vec<agent::PromptSpan>,
@@ -95,6 +97,493 @@ pub struct ForkRequestSurface {
     pub effective_route: PersistedRouteSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_thinking_level: Option<ThinkingLevel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OriginClass {
+    Builtin,
+    Mcp,
+    SkillLoader,
+    Unknown,
+}
+
+impl From<tools::ToolOrigin> for OriginClass {
+    fn from(origin: tools::ToolOrigin) -> Self {
+        match origin {
+            tools::ToolOrigin::Builtin => Self::Builtin,
+            tools::ToolOrigin::Mcp { .. } => Self::Mcp,
+            tools::ToolOrigin::SkillLoader => Self::SkillLoader,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DeclarationOrigin {
+    position: usize,
+    name: String,
+    origin: OriginClass,
+    deferred: bool,
+    allows_block_until: bool,
+    digest: String,
+}
+
+fn declaration_digest(spec: &protocol::ToolSpec) -> String {
+    let mut value = serde_json::to_value(spec).expect("serializable tool declaration");
+    value.sort_all_objects();
+    definition_fingerprint(&value.to_string())
+}
+
+/// Only immutable declaration evidence. Never persist a registration or MCP credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkOrigins {
+    version: u8,
+    session_id: String,
+    boundary_row: usize,
+    boundary_digest: String,
+    entries: Vec<DeclarationOrigin>,
+    checksum: String,
+}
+
+impl ForkOrigins {
+    pub(crate) fn legacy(&self) -> bool {
+        self.version == 0
+    }
+
+    fn checksum(&self) -> String {
+        definition_fingerprint(
+            &serde_json::to_string(&(
+                self.version,
+                &self.session_id,
+                self.boundary_row,
+                &self.boundary_digest,
+                &self.entries,
+            ))
+            .expect("serializable fork origins"),
+        )
+    }
+
+    pub(crate) fn bind(&mut self, id: &str, row: usize, boundary: &str) {
+        self.session_id = id.into();
+        self.boundary_row = row;
+        self.boundary_digest = definition_fingerprint(boundary);
+        self.checksum = self.checksum();
+    }
+
+    pub(crate) fn matches_boundary(&self, id: &str, row: usize, content: &str) -> bool {
+        self.session_id == id
+            && self.boundary_row == row
+            && self.boundary_digest == definition_fingerprint(content)
+    }
+
+    fn direct(&self, name: &str) -> Option<OriginClass> {
+        self.entries
+            .iter()
+            .find(|e| !e.deferred && e.name == name)
+            .map(|e| e.origin)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BashOrigin {
+    VerifiedBuiltin,
+    External,
+    Unknown,
+}
+
+fn classify_inherited_bash(
+    spec: &protocol::ToolSpec,
+    origin: Option<OriginClass>,
+    allowed: bool,
+) -> BashOrigin {
+    if matches!(origin, Some(OriginClass::Mcp | OriginClass::SkillLoader))
+        || tools::is_valid_mcp_qualified_tool_name(&spec.name)
+    {
+        return BashOrigin::External;
+    }
+    if spec.name == "bash"
+        && allowed
+        && (origin == Some(OriginClass::Builtin)
+            || (origin.is_none() && legacy_origin(spec) == OriginClass::Builtin))
+    {
+        return BashOrigin::VerifiedBuiltin;
+    }
+    BashOrigin::Unknown
+}
+
+// Canonical full declarations from the 2e2d3051 sidecar fixture. An old
+// catalog needs both bridge declarations plus its persisted loading policy.
+fn legacy_digest(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "bash" => "6a0406797807aabb58c230df1d45e61159a1b8fd24cce2e606206b8a42849b97",
+        "get_task_output" => "afd895fa77c666908c8e522851352b102cf7eae1d19edc43180d183f66319d3a",
+        "kill_task" => "88430b6e4ef82f2b94e935a419b1f9fcb4728c8ac9a7001d9ab72bf1c6acbd38",
+        "tool_call" => "e918ef5b8de4edb822360c57c04fe67ade3785c1b3720498845f9aceb073b21f",
+        "tool_search" => "c9b0b1c817b47f86fbe95e9d922c879115575a7a0fdc410ff864579d75cf90e4",
+        _ => return None,
+    })
+}
+
+fn legacy_origin(spec: &protocol::ToolSpec) -> OriginClass {
+    if tools::is_valid_mcp_qualified_tool_name(&spec.name) {
+        return OriginClass::Mcp;
+    }
+    let verified = if spec.name == "bash" {
+        // Complete native declarations only: pre-detach, then the conditional
+        // schema with wake on, wake off, or the migrated pre-detach description.
+        tools::matches_legacy_bash(spec)
+            || matches!(
+                declaration_digest(spec).as_str(),
+                "714b7f707a2698334e28fc310263c247c7e59b85cc316f6eda2f362dd57f97e8"
+                    | "2a09d94c595bffbb83c28b3ae32dbb375524d5527095a3e3e3e2a12d67eacca0"
+                    | "a6fd5599e663f1cb30a030c201085a4233cdc162c83162b1222fbdd351ad58a9"
+            )
+    } else {
+        legacy_digest(&spec.name).is_some_and(|digest| digest == declaration_digest(spec))
+    };
+    if verified {
+        OriginClass::Builtin
+    } else {
+        OriginClass::Unknown
+    }
+}
+
+// A deferred entry carries only a digest. Reconstruct complete parent
+// declarations from this backend, never normalize an untrusted declaration.
+fn matches_prior_bash_digest(spec: &protocol::ToolSpec, expected: &str) -> bool {
+    let child = tools::BackgroundTaskPolicy {
+        can_background_bash: true,
+        auto_wake: false,
+    };
+    let mut parent = spec.clone();
+    if Some(expected) == legacy_digest("bash") {
+        let Some(props) = parent.parameters["properties"].as_object_mut() else {
+            return false;
+        };
+        if props.remove("detach").is_none() {
+            return false;
+        }
+        parent.description = parent.description.replacen(
+            &format!(
+                "For long or unpredictable commands set block_until_ms to 30000 (30 seconds). {} ",
+                child.guidance()
+            ),
+            "",
+            1,
+        );
+        return tools::matches_legacy_bash(&parent) && declaration_digest(&parent) == expected;
+    }
+
+    let awake = tools::BackgroundTaskPolicy {
+        auto_wake: true,
+        ..child
+    };
+    parent.description = spec
+        .description
+        .replacen(&child.guidance(), &awake.guidance(), 1);
+    if declaration_digest(&parent) == expected {
+        return true;
+    }
+    // Before the provider fix both wake modes included this exact pair.
+    parent.parameters["if"] =
+        serde_json::json!({"required":["detach"],"properties":{"detach":{"const":true}}});
+    parent.parameters["then"] = serde_json::json!({"required":["block_until_ms"]});
+    if declaration_digest(&parent) == expected {
+        return true;
+    }
+    parent.description.clone_from(&spec.description);
+    declaration_digest(&parent) == expected
+}
+
+impl ForkRequestSurface {
+    fn has_bridge(&self) -> bool {
+        ["tool_search", "tool_call"].iter().all(|name| {
+            self.tool_specs
+                .iter()
+                .find(|s| s.name == *name)
+                .is_some_and(|spec| {
+                    self.origins.as_ref().map_or_else(
+                        || legacy_origin(spec) == OriginClass::Builtin,
+                        |o| o.direct(name) == Some(OriginClass::Builtin),
+                    )
+                })
+        })
+    }
+
+    pub(crate) fn permits_background(
+        &self,
+        config: &tools::ToolsConfig,
+        scope: &tools::ToolScope,
+    ) -> bool {
+        let bridge = self.has_bridge() && scope.allows("tool_search") && scope.allows("tool_call");
+        ["bash", "get_task_output", "kill_task"]
+            .into_iter()
+            .all(|name| {
+                if let Some(spec) = self.tool_specs.iter().find(|s| s.name == name) {
+                    let origin = self.origins.as_ref().and_then(|o| o.direct(name));
+                    if name == "bash" {
+                        return classify_inherited_bash(spec, origin, scope.allows(name))
+                            == BashOrigin::VerifiedBuiltin
+                            && spec.parameters["properties"]
+                                .get("block_until_ms")
+                                .is_some();
+                    }
+                    return origin.unwrap_or_else(|| legacy_origin(spec)) == OriginClass::Builtin;
+                }
+                bridge
+                    && self.origins.as_ref().map_or_else(
+                        || config.may_defer_tool_name(name),
+                        |o| {
+                            o.entries.iter().any(|e| {
+                                e.name == name
+                                    && e.deferred
+                                    && e.origin == OriginClass::Builtin
+                                    && (name != "bash" || e.allows_block_until)
+                            })
+                        },
+                    )
+            })
+    }
+
+    /// Resolve the complete declaration before exposing background arguments.
+    /// A parent may have either wake mode. Compare against both exact host
+    /// renderings for this backend, then pin only the child's own rendering.
+    pub(crate) fn verified_deferred_tasks(
+        &self,
+        child_tools: &tools::ToolSnapshot,
+    ) -> Option<Vec<protocol::ToolSpec>> {
+        let mut verified = Vec::new();
+        for name in ["bash", "get_task_output", "kill_task"] {
+            if self.tool_specs.iter().any(|spec| spec.name == name) {
+                continue;
+            }
+            let expected = match &self.origins {
+                Some(table) => table
+                    .entries
+                    .iter()
+                    .find(|e| e.deferred && e.name == name && e.origin == OriginClass::Builtin)?
+                    .digest
+                    .as_str(),
+                None => legacy_digest(name)?,
+            };
+            let registration = child_tools.get(name)?;
+            if registration.origin != tools::ToolOrigin::Builtin {
+                return None;
+            }
+            let spec = registration.tool.definition();
+            if declaration_digest(&spec) != expected
+                && (name != "bash" || !matches_prior_bash_digest(&spec, expected))
+            {
+                return None;
+            }
+            verified.push(spec);
+        }
+        Some(verified)
+    }
+
+    pub(crate) fn migrate(&mut self, snapshot: &tools::ToolSnapshot, allowed: bool) {
+        if self.origins.is_none() {
+            // Bind the original evidence before changing the request copy. Version
+            // zero is in-memory only and never accepted from a sidecar.
+            let old = self.clone();
+            self.capture_origins(snapshot, Some(&old));
+            self.origins.as_mut().expect("captured origins").version = 0;
+        }
+        if let Some(spec) = self.tool_specs.iter_mut().find(|s| s.name == "bash") {
+            let origin = self.origins.as_ref().and_then(|o| o.direct("bash"));
+            // Removing unsupported provider keywords does not grant permission.
+            // A restricted child still sends the inherited declaration prefix.
+            match classify_inherited_bash(spec, origin, true) {
+                BashOrigin::VerifiedBuiltin => {
+                    if allowed {
+                        snapshot.migrate_verified_bash(spec);
+                    } else if spec.parameters["properties"]["detach"]["type"] == "boolean"
+                        && spec.parameters["if"]
+                            == serde_json::json!({"required":["detach"],"properties":{"detach":{"const":true}}})
+                        && spec.parameters["then"]
+                            == serde_json::json!({"required":["block_until_ms"]})
+                    {
+                        // Verified backend-specific descriptions need not match
+                        // the native fixture. Never add a property in this path.
+                        if let Some(schema) = spec.parameters.as_object_mut() {
+                            schema.remove("if");
+                            schema.remove("then");
+                        }
+                    }
+                }
+                BashOrigin::Unknown if origin == Some(OriginClass::Unknown) => {
+                    tracing::warn!("unverified inherited Bash declaration, preserving original schema and disabling background use");
+                }
+                _ => {}
+            }
+        }
+        snapshot.migrate_inherited_declarations(&mut self.tool_specs);
+    }
+
+    pub(crate) fn capture_origins(
+        &mut self,
+        snapshot: &tools::ToolSnapshot,
+        inherited: Option<&Self>,
+    ) {
+        let mut entries = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
+        for (position, spec) in self.tool_specs.iter().enumerate() {
+            names.insert(spec.name.as_str());
+            // Compare the effective parent copy (which may have been migrated).
+            // A new or changed direct declaration cannot borrow a namesake's origin.
+            let origin = match inherited {
+                Some(parent) if parent.tool_specs.get(position) != Some(spec) => None,
+                Some(parent) => match &parent.origins {
+                    Some(table) => table
+                        .entries
+                        .get(position)
+                        .filter(|entry| !entry.deferred && entry.name == spec.name)
+                        .map(|entry| entry.origin),
+                    None => Some(legacy_origin(spec)),
+                },
+                None => snapshot
+                    .get(&spec.name)
+                    .filter(|entry| {
+                        entry.origin != tools::ToolOrigin::Builtin
+                            || entry.tool.definition() == *spec
+                    })
+                    .map(|entry| entry.origin.into()),
+            }
+            .unwrap_or(OriginClass::Unknown);
+            entries.push(DeclarationOrigin {
+                position,
+                name: spec.name.clone(),
+                origin,
+                deferred: false,
+                allows_block_until: spec.parameters["properties"]
+                    .get("block_until_ms")
+                    .is_some(),
+                digest: declaration_digest(spec),
+            });
+        }
+        if let Some(table) = inherited.and_then(|p| p.origins.as_ref()) {
+            for entry in &table.entries {
+                if entry.deferred && names.insert(entry.name.as_str()) {
+                    entries.push(DeclarationOrigin {
+                        position: entries.len(),
+                        ..entry.clone()
+                    });
+                }
+            }
+        } else if let Some(parent) = inherited {
+            if parent.has_bridge() {
+                for name in ["bash", "get_task_output", "kill_task"] {
+                    if !snapshot.tools_config().may_defer_tool_name(name)
+                        || parent.tool_specs.iter().any(|s| s.name == name)
+                        || names.contains(name)
+                    {
+                        continue;
+                    }
+                    entries.push(DeclarationOrigin {
+                        position: entries.len(),
+                        name: name.into(),
+                        origin: OriginClass::Builtin,
+                        deferred: true,
+                        allows_block_until: name == "bash",
+                        digest: legacy_digest(name).expect("pinned legacy task tool").into(),
+                    });
+                }
+            }
+        } else if snapshot.is_bridge_available() {
+            for name in snapshot.hidden_deferred_names() {
+                if names.contains(name.as_str()) {
+                    continue;
+                }
+                if let Some(entry) = snapshot.get(&name) {
+                    let spec = entry.tool.definition();
+                    entries.push(DeclarationOrigin {
+                        position: entries.len(),
+                        name,
+                        origin: entry.origin.into(),
+                        deferred: true,
+                        allows_block_until: spec.parameters["properties"]
+                            .get("block_until_ms")
+                            .is_some(),
+                        digest: declaration_digest(&spec),
+                    });
+                }
+            }
+        }
+        self.origins = Some(ForkOrigins {
+            version: 1,
+            session_id: String::new(),
+            boundary_row: 0,
+            boundary_digest: String::new(),
+            entries,
+            checksum: String::new(),
+        });
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn refresh_test_declaration_digests(&mut self) {
+        let table = self
+            .origins
+            .as_mut()
+            .expect("fixture has declaration origins");
+        for (entry, spec) in table.entries.iter_mut().zip(&self.tool_specs) {
+            assert_eq!(entry.name, spec.name);
+            entry.digest = declaration_digest(spec);
+        }
+        table.checksum = table.checksum();
+    }
+
+    pub(crate) fn valid_origins(&self, id: &str) -> bool {
+        let Some(table) = &self.origins else {
+            return true;
+        };
+        let mut names = std::collections::BTreeSet::new();
+        table.version == 1
+            && table.session_id == id
+            && table.boundary_row >= 2
+            && table.boundary_digest.len() == 64
+            && table.checksum == table.checksum()
+            && table.entries.len() >= self.tool_specs.len()
+            && table.entries.iter().enumerate().all(|(position, e)| {
+                position == e.position
+                    && names.insert(&e.name)
+                    && (e.origin == OriginClass::Unknown
+                        || (e.origin == OriginClass::Mcp)
+                            == tools::is_valid_mcp_qualified_tool_name(&e.name))
+                    && match self.tool_specs.get(position) {
+                        Some(spec) => {
+                            !e.deferred
+                                && spec.name == e.name
+                                && e.allows_block_until
+                                    == spec.parameters["properties"]
+                                        .get("block_until_ms")
+                                        .is_some()
+                                && declaration_digest(spec) == e.digest
+                        }
+                        None => {
+                            e.deferred
+                                && e.digest.len() == 64
+                                && e.digest.bytes().all(|b| b.is_ascii_hexdigit())
+                        }
+                    }
+            })
+    }
+}
+
+impl ChildSessionConfig {
+    pub(crate) fn background_policy(&self) -> tools::BackgroundTaskPolicy {
+        let allowed = self.can_background_bash
+            && self.reload_spec.can_background_bash
+            && super::fork::supports_background_bash(&self.effective_tool_scope)
+            && super::fork::supports_background_bash(&self.reload_spec.effective_tool_scope)
+            && self.fork_surface.as_ref().is_none_or(|s| {
+                s.permits_background(&self.reload_spec.tools_config, &self.effective_tool_scope)
+            });
+        tools::BackgroundTaskPolicy {
+            can_background_bash: allowed,
+            auto_wake: false,
+        }
+    }
 }
 
 impl std::fmt::Display for ReloadConfigError {
@@ -464,6 +953,122 @@ fn parse_bash_enforcement(name: &str) -> Result<BashEnforcement, String> {
 mod tests {
     use super::*;
     use tools::{RuleAction, RuleTool, ToolAccess};
+
+    #[test]
+    fn bg_contract_restricted_posix_fork_strips_only_verified_conditions() {
+        let snapshot = tools::ToolBridge::mvp().snapshot();
+        let mut saved: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        saved.tool_specs = snapshot.definitions();
+        saved.capture_origins(&snapshot, None);
+        let i = saved
+            .tool_specs
+            .iter()
+            .position(|s| s.name == "bash")
+            .unwrap();
+        let bash = &mut saved.tool_specs[i];
+        bash.description = "Runs non-interactively via POSIX /bin/sh".into();
+        bash.parameters["properties"]["command"]["description"] =
+            "The portable POSIX shell command".into();
+        let expected = bash.clone();
+        bash.parameters["if"] =
+            serde_json::json!({"required":["detach"],"properties":{"detach":{"const":true}}});
+        bash.parameters["then"] = serde_json::json!({"required":["block_until_ms"]});
+        let origin = saved.origins.as_mut().unwrap();
+        origin.entries[i].digest = declaration_digest(bash);
+        origin.bind("restricted", 3, "host");
+        assert!(saved.valid_origins("restricted"));
+        let restricted = tools::ToolBridge::mvp().with_can_background_bash(false);
+        let mut copy: ForkRequestSurface =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        copy.migrate(&restricted.snapshot(), false);
+        assert_eq!(copy.tool_specs[i], expected);
+        assert!(saved.tool_specs[i].parameters.get("if").is_some());
+        assert!(!restricted.can_background_bash());
+    }
+
+    #[test]
+    fn bg_contract_fork_origin_conditional_bash_requires_an_exact_declaration() {
+        let child = tools::ToolBridge::mvp()
+            .with_background_policy(tools::BackgroundTaskPolicy {
+                can_background_bash: true,
+                auto_wake: false,
+            })
+            .snapshot();
+        let current = child.get("bash").unwrap().tool.definition();
+        let fixture: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let bash = fixture
+            .tool_specs
+            .iter()
+            .position(|s| s.name == "bash")
+            .unwrap();
+        let mut deferred = fixture.clone();
+        deferred.tool_specs.remove(bash);
+        let snapshot = child.with_tools_config(
+            tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]),
+        );
+        let legacy = deferred.clone();
+        deferred.capture_origins(&snapshot, Some(&legacy));
+        assert_eq!(
+            deferred.verified_deferred_tasks(&child),
+            Some(vec![current.clone()])
+        );
+
+        for source in [tools::ToolBridge::mvp().snapshot(), child.clone()] {
+            let original = source.get("bash").unwrap().tool.definition();
+            let mut previous = original.clone();
+            previous.parameters["if"] =
+                serde_json::json!({"required":["detach"],"properties":{"detach":{"const":true}}});
+            previous.parameters["then"] = serde_json::json!({"required":["block_until_ms"]});
+            let mut changed = previous.clone();
+            changed.parameters["then"]["required"] = serde_json::json!(["command"]);
+            for (spec, verified) in [(previous, true), (changed, false)] {
+                let mut direct = fixture.clone();
+                direct.tool_specs[bash] = spec.clone();
+                let prior = direct.clone();
+                direct.capture_origins(&child, Some(&prior));
+                direct.origins.as_mut().unwrap().bind("nested", 3, "host");
+                assert!(direct.valid_origins("nested"));
+                assert_eq!(
+                    direct.permits_background(child.tools_config(), child.scope()),
+                    verified
+                );
+                let restricted = tools::ToolBridge::mvp().with_can_background_bash(false);
+                let mut restricted_copy = direct.clone();
+                restricted_copy.migrate(&restricted.snapshot(), false);
+                assert_eq!(
+                    &restricted_copy.tool_specs[bash],
+                    if verified { &original } else { &spec }
+                );
+                assert!(!restricted.can_background_bash());
+                direct.migrate(&child, true);
+                assert_eq!(
+                    &direct.tool_specs[bash],
+                    if verified { &original } else { &spec }
+                );
+                let entry = deferred
+                    .origins
+                    .as_mut()
+                    .unwrap()
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.deferred && e.name == "bash")
+                    .unwrap();
+                entry.digest = declaration_digest(&spec);
+                deferred.origins.as_mut().unwrap().bind("nested", 3, "host");
+                assert!(deferred.valid_origins("nested"));
+                assert_eq!(
+                    deferred.verified_deferred_tasks(&child),
+                    verified.then(|| vec![current.clone()])
+                );
+            }
+        }
+    }
 
     #[test]
     fn persisted_session_policy_preserves_layered_tighten_meet() {

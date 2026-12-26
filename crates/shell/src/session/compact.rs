@@ -1855,7 +1855,8 @@ async fn compact_full_replace(
             .iter()
             .filter_map(|item| match item {
                 ConversationItem::AgentMessage(msg)
-                    if !surviving_ids.contains(msg.message_id.as_str()) =>
+                    if msg.background_tasks.is_none()
+                        && !surviving_ids.contains(msg.message_id.as_str()) =>
                 {
                     Some(msg.message_id.clone())
                 }
@@ -1865,6 +1866,7 @@ async fn compact_full_replace(
         if !compacted_agent_message_ids.is_empty() {
             drainer.on_messages_compacted(&compacted_agent_message_ids);
         }
+        drainer.retry_reports().await;
     }
     let request_tokens = eval_ctx.estimate_tokens(&committed);
     let roots = ctx.extensions.discovery_roots();
@@ -2466,8 +2468,11 @@ fn task_snapshot_line(task: &TaskRecordSnapshot) -> String {
         ""
     };
     format!(
-        "- `{}` {status_str}{annotation} (`{}`)",
-        task.id, task.command
+        "- `{}` {status_str}{annotation} (`{}`) detached={} observed={}",
+        task.id,
+        super::tasks::task_summary(&task.command),
+        task.detached,
+        task.observed.is_some(),
     )
 }
 
@@ -2475,7 +2480,7 @@ fn task_compaction_priority(task: &TaskRecordSnapshot) -> u8 {
     match task.phase {
         tools::TaskPhase::Starting | tools::TaskPhase::Running | tools::TaskPhase::Draining => 0,
         tools::TaskPhase::Terminal => {
-            if task.needs_model_delivery {
+            if task.observed.is_none() {
                 1
             } else {
                 2
@@ -3889,6 +3894,8 @@ mod tests {
     #[test]
     fn runtime_reminder_lists_tasks_and_files() {
         let tasks = vec![TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: "b-1".into(),
             command: "sleep 8".into(),
             tool_call_id: None,
@@ -3905,6 +3912,7 @@ mod tests {
             log_availability: tools::LogAvailability::Available,
             output_bytes: 0,
             tail_preview: String::new(),
+            observed: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }];
@@ -3912,6 +3920,13 @@ mod tests {
             format_runtime_compaction_reminder(&tasks, &["src/main.rs".into()]).expect("reminder");
         assert!(reminder.starts_with(RUNTIME_COMPACTION_PREFIX));
         assert!(reminder.contains("`b-1` running (`sleep 8`)"));
+        assert!(reminder.contains("detached=false observed=false"));
+        let mut long = tasks[0].clone();
+        long.detached = true;
+        long.command = "界".repeat(200);
+        let summary = task_snapshot_line(&long);
+        assert!(summary.contains("detached=true observed=false"));
+        assert!(summary.contains("…") && !summary.contains(&"界".repeat(43)));
         assert!(reminder.contains("- src/main.rs"));
         assert!(format_runtime_compaction_reminder(&[], &[]).is_none());
     }
@@ -3925,6 +3940,8 @@ mod tests {
         let mut tasks = Vec::new();
         for i in 1..=25 {
             tasks.push(TaskRecordSnapshot {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: format!("b-delivered-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
@@ -3941,6 +3958,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 10,
                 tail_preview: String::new(),
+                observed: None,
                 needs_model_delivery: false,
                 origin_branch_active: true,
             });
@@ -3948,6 +3966,8 @@ mod tests {
         // 2 running tasks
         for i in 1..=2 {
             tasks.push(TaskRecordSnapshot {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: format!("b-running-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
@@ -3964,6 +3984,7 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 0,
                 tail_preview: String::new(),
+                observed: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             });
@@ -3971,6 +3992,8 @@ mod tests {
         // 2 undelivered tasks
         for i in 1..=2 {
             tasks.push(TaskRecordSnapshot {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: format!("b-undelivered-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
@@ -3987,12 +4010,15 @@ mod tests {
                 log_availability: LogAvailability::Available,
                 output_bytes: 10,
                 tail_preview: String::new(),
+                observed: None,
                 needs_model_delivery: true,
                 origin_branch_active: true,
             });
         }
         // 1 pruned branch task
         tasks.push(TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: "b-discarded-1".into(),
             tool_call_id: None,
             owner_session_id: None,
@@ -4009,6 +4035,7 @@ mod tests {
             log_availability: LogAvailability::Available,
             output_bytes: 10,
             tail_preview: String::new(),
+            observed: None,
             needs_model_delivery: true,
             origin_branch_active: false,
         });
@@ -4046,6 +4073,7 @@ mod tests {
             turn_id: Some("sub-1".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "subagent completed".into(),
+            background_tasks: None,
             truncated: false,
         });
         let bg_notice_item =
@@ -4198,6 +4226,7 @@ mod tests {
             turn_id: Some("turn-1".into()),
             status: None,
             body: "followup task".into(),
+            background_tasks: None,
             truncated: false,
         });
         let agent_msg_note = ConversationItem::AgentMessage(protocol::AgentMessageItem {
@@ -4211,6 +4240,7 @@ mod tests {
             turn_id: None,
             status: None,
             body: "note body".into(),
+            background_tasks: None,
             truncated: false,
         });
         let agent_msg_result = ConversationItem::AgentMessage(protocol::AgentMessageItem {
@@ -4224,6 +4254,7 @@ mod tests {
             turn_id: Some("turn-2".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "leaf done".into(),
+            background_tasks: None,
             truncated: false,
         });
 

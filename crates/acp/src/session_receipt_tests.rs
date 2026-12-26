@@ -3468,6 +3468,7 @@ async fn background_root_terminal_prepays_its_old_long_turn_source() {
     drop(finish);
     let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
     old.send(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: old_turn.clone(),
         outcome: TurnOutcome::Completed {
             final_text: String::new(),
@@ -3726,6 +3727,7 @@ async fn root_actual_source_filters_late_and_mismatched_envelopes() {
             text: "LATE_TOOL_OUTPUT".into(),
         },
         SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "old".into(),
             outcome: TurnOutcome::Cancelled,
         },
@@ -4019,6 +4021,7 @@ async fn root_actual_cursor_commits_only_after_complete_outbound_admission() {
     }
     scoped
         .send(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "boundary".into(),
             outcome: TurnOutcome::Cancelled,
         })
@@ -4395,6 +4398,7 @@ async fn root_actual_operation_epoch_advance_keeps_original_completion_source() 
     drop(display);
     original
         .send(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "rewrite".into(),
             outcome: TurnOutcome::Cancelled,
         })
@@ -4450,6 +4454,7 @@ async fn root_actual_operation_epoch_advance_keeps_original_completion_source() 
     receiver.finish_write_token(new_start.token.unwrap());
     original
         .send(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "rewrite".into(),
             outcome: TurnOutcome::Cancelled,
         })
@@ -4825,6 +4830,20 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
             })
             .unwrap();
         sender
+            .send(SessionEvent::AgentMessageReceived {
+                message_id: "child-result".into(),
+                sender_path: "/root/build".into(),
+                body: String::new(),
+                truncated: false,
+                is_result: true,
+                background_tasks: Some(protocol::BackgroundTaskReport {
+                    owner_agent_path: "/root/build".into(),
+                    reason: Some(protocol::BackgroundReportReason::MissingReport),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        sender
             .send(SessionEvent::TextDelta {
                 text: "ILLEGAL_CLOSED_BODY".into(),
             })
@@ -4832,6 +4851,7 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
         assert!(
             matches!(
                 sender.send(SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: turn.clone(),
                     outcome: TurnOutcome::Cancelled
                 }),
@@ -4862,6 +4882,8 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
         let text = serde_json::to_string(&updates).unwrap();
         assert!(text.contains("IDLE_ROUTE_NOTICE"), "{text}");
         assert!(text.contains("IDLE_ROUTE_ERROR"), "{text}");
+        assert_eq!(text.matches("missing_report").count(), 1, "{text}");
+        assert!(text.contains("/root/build"), "{text}");
         assert!(
             !text.contains("ILLEGAL_CLOSED_BODY"),
             "an old foreground body remains rejected: {text}"
@@ -4894,8 +4916,11 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
                 .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
                 .map(|update| update["messageId"].clone())
                 .collect();
-            assert_eq!(ids.len(), 2);
+            assert_eq!(ids.len(), 3);
             assert_ne!(ids[0], ids[1]);
+            assert_ne!(ids[2], ids[0]);
+            assert_ne!(ids[2], ids[1]);
+            assert!(!native.contains("missing_report"), "{native}");
         }
         drop(sender);
         gateway.lifecycle().close(&cell.native_id()).await.unwrap();
@@ -8995,6 +9020,7 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                 background_max_runtime:
                     tools::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
                 can_background_bash: true,
+                auto_wake: true,
                 defaults_seeded: std::sync::atomic::AtomicBool::new(false),
             };
             let ctx = tools::ToolContext::new(dir, tokio_util::sync::CancellationToken::new())
@@ -9027,6 +9053,7 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                         command: "true".into(),
                         timeout: Some(15_000),
                         description: None,
+                        detach: false,
                         block_until_ms: None,
                     },
                 )

@@ -70,7 +70,7 @@ selected command or inserts the selected file, like `Enter`; `Ctrl+O` and
 | `←` or `→` | Move by one character |
 | `Home` or `Ctrl+A` | Move to the start of the current line |
 | `End` or `Ctrl+E` | Move to the end of the current line |
-| `Control+B` | Move left by one character |
+| `Control+B` | Move left by one character, even while a foreground command runs |
 | `Ctrl+F` | Move right by one character |
 | `Alt+B`, `Ctrl+←`, or `Alt+←` | Move left by one word |
 | `Alt+F`, `Ctrl+→`, or `Alt+→` | Move right by one word |
@@ -256,19 +256,62 @@ list.
 | `/context` | `↑/↓` select a source or prompt, `Enter` expands or collapses details, `Page Up/Page Down` scroll, `Esc` closes |
 | `/subagents` | `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` open the selected child, `Esc` close |
 
-For a long command, the agent can set `block_until_ms` when it calls
-`bash`. A value of `0` starts a background task immediately. A positive value
-waits that many milliseconds and moves the command to the background only
-if it is still running. Without this parameter the command stays in the
-foreground and times out after 120 seconds by default. Use `/tasks` to
-inspect or stop background tasks.
-
 Confirmation cards use `y` to confirm and `n` or `Esc` to cancel unless the
 footer shows a different choice. Cards with a choice list also accept `↑`/`↓`
 plus `Enter`, and default to Cancel.
 
 To choose the startup model and set its default thinking level, see
 [Model selection and reasoning](configuration.md#model-selection-and-reasoning).
+
+## Background commands
+
+Use `/tasks` to inspect output or stop a running task. The agent chooses how long to wait when it calls `bash`. Editing the draft leaves foreground commands running in the foreground.
+
+| `block_until_ms` | Behavior | Default total time limit |
+| --- | --- | --- |
+| Omitted | Stay in the foreground. `detach: true` is invalid. | 120000 ms (2 minutes) |
+| `0` | Start in the background immediately. | 10 hours |
+| Positive | Wait that many milliseconds, then move to the background only if still running. | 10 hours |
+
+A positive Bash `timeout` (up to 300000 ms) covers the entire command, including foreground time and output draining. Moving to the background does not restart the clock.
+
+### Verify a test run
+
+For tests or builds, leave `detach` at its default of `false`. For example, these Bash arguments give a test run 30 seconds in the foreground. Choose an interval that suits the command.
+
+```json
+{"command":"cargo test","block_until_ms":30000}
+```
+
+If Bash returns a `task_id`, use it in `get_task_output`. Replace the example ID with the returned value.
+
+```json
+{"task_ids":["b-42"],"timeout":300000}
+```
+
+This call waits up to 300000 ms for all listed tasks (up to 20 IDs). Omitting `timeout` or setting it to `0` gives a snapshot. If a task is still running, wait again. Check each final status and exit code before reporting success. A successful query can show `exit: 7`, which means the command failed. For more output, use `read_file` on the returned `output_file` when available. Wait before reading generated files or writing to the same build directory. Background work can continue changing the workspace even after `/rewind`, which rolls back conversation history without stopping processes or restoring files.
+
+A wait can expire or be cancelled just before Tandrio reads an exit status. If the result shows `wait_reason: deadline` or `wait_reason: cancelled`, use a fresh snapshot to confirm the exit before reporting success.
+
+### Keep a development server running
+
+For a dev server intended to run across turns, the agent can call Bash with these arguments.
+
+```json
+{"command":"npm run dev","block_until_ms":0,"detach":true}
+```
+
+`detach` also works with a positive `block_until_ms`. It exempts the service from the end-of-turn check only if the command moves to the background. Use `get_task_output({"task_ids":["b-42"],"timeout":0})` with the returned ID to inspect the startup log. Check readiness separately, for example by requesting the service’s health endpoint. Keep the task ID and ask the owning session to stop the service with `kill_task` when finished. See [Services owned by a child](subagents.md#services-owned-by-a-child).
+
+### When a turn ends
+
+Interactive and ACP root sessions follow the same wake-up setting. By default, a completed background command can wake an eligible idle root session. One wake can report both ordinary and detached tasks, up to 16 entries or 16 KiB. With [automatic wake-up](configuration.md#background-tasks) disabled, including in child sessions and headless runs, the model must receive ordinary tasks’ final results before finishing. Tandrio can remind it up to 3 times in that turn. If verification remains incomplete or the model fails to provide a fresh report after a rejected answer, Tandrio reports an error. An earlier streamed answer may be superseded.
+
+If Tandrio restarts and can no longer manage a command, the next request can receive an interruption warning. The original process may still be running. Check its effects before retrying. Once the model receives the warning, the task no longer blocks later turns. Its result remains unverified.
+
+Headless `-p` runs one turn. If the prompt is rejected before sampling starts, Tandrio reports the error on `stderr` and exits with code 1. A normal answer goes to `stdout`. Slow progress output on `stderr` preserves an already queued completion for the same prompt. A verification error leaves the proposed answer off `stdout`, prints the reason and task list to `stderr` and exits with code 1. Detached services appear on `stderr` when still running or finished with an unread result. On exit Tandrio attempts to stop tasks across the entire agent tree, including detached services. Unconfirmed cleanup also changes a successful exit to code 1.
+
+The TUI and ACP display the host’s task report separately from the agent’s reply. Check the owner and task ID before following up. If Tandrio cannot verify the origin of a restored task, it warns you and excludes that task from verification. Inspect it in `/tasks` before relying on its results.
 
 ## Subagent transcript view
 

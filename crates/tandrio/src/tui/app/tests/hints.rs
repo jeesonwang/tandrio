@@ -603,6 +603,7 @@ fn activity_hint_shares_the_turn_row_and_survives_turn_end() {
     );
     assert!(row.contains("Ctrl+C stop"), "{row}");
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: String::new(),

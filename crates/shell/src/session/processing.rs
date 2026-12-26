@@ -30,8 +30,12 @@ pub(crate) const COMPLETION_RESOURCE_ERROR: &str = "content budget exceeded";
 /// Evaluate every terminal family that the actor can actually emit. Only one
 /// bounded sample exists at a time, under the caller's sample reservation.
 /// Steered is deliberately absent: it is a queue response, never TurnEnded.
-fn completion_peak(prompt_id: &str, mut estimate: impl FnMut(SessionEvent) -> usize) -> usize {
-    let mut peak = 0;
+fn completion_peak(
+    prompt_id: &str,
+    mut estimate: impl FnMut(SessionEvent) -> EventProcessingEstimate,
+) -> (usize, usize) {
+    let mut peak_items = 0;
+    let mut peak_bytes = 0;
     for before_start in [false, true] {
         for family in 0..9 {
             let outcome = match family {
@@ -63,14 +67,17 @@ fn completion_peak(prompt_id: &str, mut estimate: impl FnMut(SessionEvent) -> us
                 }
             } else {
                 SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: prompt_id.to_owned(),
                     outcome,
                 }
             };
-            peak = peak.max(estimate(event));
+            let cost = estimate(event);
+            peak_items = peak_items.max(cost.workspace_items);
+            peak_bytes = peak_bytes.max(cost.workspace_bytes);
         }
     }
-    peak
+    (peak_items, peak_bytes)
 }
 
 /// An immutable, prepaid presentation snapshot. It never grants execution or
@@ -470,13 +477,12 @@ impl EventProcessingAdmission {
             .saturating_add(COMPLETION_SOURCE_TEXT_BYTES)
             .saturating_add(COMPLETION_QUESTION_ID_BYTES);
         let sample = self.budget.try_reserve(0, source_bytes)?;
-        let processing = completion_peak(prompt_id, |event| {
-            (self.estimate)(&event, 0, None, None).workspace_bytes
-        });
+        let (items, processing) =
+            completion_peak(prompt_id, |event| (self.estimate)(&event, 0, None, None));
         drop(sample);
         ContentWorkspace::reserve_with_items(
             &self.budget,
-            1,
+            1usize.saturating_add(items),
             processing.saturating_add(source_bytes),
         )
     }
@@ -928,6 +934,7 @@ impl ChildCompletionAdmission {
             .try_reserve(0, source_bytes)
             .map_err(|_| ())?;
         let event = SessionEvent::TurnEnded {
+            report: None,
             prompt_id: prompt_id.to_owned(),
             outcome: super::TurnOutcome::WaitingUser {
                 question_id: "q".repeat(COMPLETION_QUESTION_ID_BYTES),
@@ -937,21 +944,20 @@ impl ChildCompletionAdmission {
         let (sample, presentation, fanout, guards) = self.sample(&event, source)?;
         drop(sample);
         let presentation = presentation.expect("source chain");
-        let processing = completion_peak(prompt_id, |event| {
+        let (items, processing) = completion_peak(prompt_id, |event| {
             (self.processing.estimate)(
                 &self.wrap_chain(event, &presentation),
                 0,
                 Some(&presentation),
                 None,
             )
-            .workspace_bytes
         });
         let storage = crate::subagents::manager::supervisor_storage_bound(&event);
         let notice = crate::subagents::manager::supervisor_notice_bound(&event, &self.agent_id);
         drop((event, source_guard, guards));
         let workspace = ContentWorkspace::reserve_with_items(
             &self.processing.budget,
-            self.depth().saturating_add(2),
+            self.depth().saturating_add(2).saturating_add(items),
             processing
                 .saturating_add(source_bytes)
                 .saturating_add(fanout)
@@ -2229,6 +2235,95 @@ mod completion_tests {
                 drop(admission);
                 assert_eq!(budget.snapshot().bytes, 0);
                 assert_eq!(budget.snapshot().items, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_prepared_completion_funds_report_and_keeps_terminal_under_pressure() {
+        for expected in [
+            TurnOutcome::Cancelled,
+            TurnOutcome::Error {
+                message: "model request failed".into(),
+            },
+            TurnOutcome::RejectedInteraction {
+                code: 409,
+                message: "interaction rejected".into(),
+            },
+        ] {
+            for exhaust in [false, true] {
+                let budget = ContentBudget::new(8, 128 * 1024);
+                let admission = EventProcessingAdmission::new(budget.clone(), |event, _| {
+                    EventProcessingEstimate {
+                        workspace_items: 4,
+                        workspace_bytes: if matches!(
+                            event,
+                            SessionEvent::TurnEnded {
+                                report: Some(_),
+                                ..
+                            }
+                        ) {
+                            32 * 1024
+                        } else {
+                            1024
+                        },
+                        retained_growth: 0,
+                    }
+                })
+                .unwrap();
+                let (tx, mut rx) = session_event_channel();
+                let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(
+                    budget.clone(),
+                    admission,
+                ));
+                tx.prepare_completion("task").unwrap().commit();
+                tx.set_turn_generation("task", 1);
+                let (reply, receipt) = tokio::sync::oneshot::channel();
+                tx.downgrade().subscribe_report("task", reply);
+                let state = budget.snapshot();
+                let pressure = {
+                    budget
+                        .try_reserve(
+                            state.max_items - state.items,
+                            if exhaust {
+                                state.max_bytes - state.bytes
+                            } else {
+                                0
+                            },
+                        )
+                        .unwrap()
+                };
+                let report = Arc::new(protocol::BackgroundTaskReport {
+                    owner_agent_path: "/root".into(),
+                    reason: Some(protocol::BackgroundReportReason::ReminderLimit),
+                    ..Default::default()
+                });
+                tx.send_turn_ended_with_report("task", &expected, Some(report.clone()))
+                    .unwrap();
+                assert!(Arc::ptr_eq(&receipt.await.unwrap().unwrap(), &report));
+                let Some(SessionEvent::TurnEnded {
+                    outcome,
+                    report: projected,
+                    ..
+                }) = rx.recv().await
+                else {
+                    panic!("accepted terminal lost");
+                };
+                assert_eq!(outcome, expected);
+                if exhaust {
+                    assert!(projected.is_none());
+                } else {
+                    assert!(Arc::ptr_eq(&projected.unwrap(), &report));
+                }
+                let workspace = rx.processing_workspace(rx.last_write_token()).unwrap();
+                let projection = workspace.take(4, 0).expect("projection slots were prepaid");
+                drop((projection, workspace));
+                rx.finish_write();
+                drop((pressure, tx));
+                assert!(rx.recv().await.is_none());
+                drop(rx);
+                assert_eq!(budget.snapshot().items, 0);
+                assert_eq!(budget.snapshot().bytes, 0);
             }
         }
     }

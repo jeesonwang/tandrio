@@ -2451,6 +2451,7 @@ fn queued_turn_clock_starts_on_prompt_started_not_turn_ended() {
     });
     rt.apply_prompt_lifecycle(
         &SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "prior".into(),
             outcome: TurnOutcome::Cancelled,
         },
@@ -3007,6 +3008,7 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 SessionCommand::Cancel { respond_to, .. } if !delayed_restore => {
                     delayed_restore = true;
                     let _ = event_tx.send(SessionEvent::TurnEnded {
+                        report: None,
                         prompt_id: "C".into(),
                         outcome: TurnOutcome::Cancelled,
                     });
@@ -3913,6 +3915,7 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
         preview: "ignored".into(),
     });
     queue.apply(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "B".into(),
         outcome: TurnOutcome::Cancelled,
     });
@@ -8766,6 +8769,7 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
 
     inject
         .send(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "late".into(),
             outcome: TurnOutcome::Completed {
                 final_text: String::new(),
@@ -12199,6 +12203,8 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     rt.handle = handle;
 
     let active_task = tools::TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "task-active-1".into(),
         tool_call_id: None,
         owner_session_id: Some(active_session_id.into()),
@@ -12215,6 +12221,7 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
         log_availability: tools::LogAvailability::Available,
         output_bytes: 100,
         tail_preview: String::new(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -12315,6 +12322,8 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
 
     // 4. Verify live overlay refresh on TaskStarted / TaskCompleted when panel is open
     let start_event = SessionEvent::TaskStarted {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         session_id: rt.handle.session_id(),
         task_id: "task-active-1".into(),
         command: "cargo build".into(),
@@ -12426,6 +12435,8 @@ async fn tasks_overlay_inspects_and_kills_background_task() {
             match cmd {
                 SessionCommand::ListTasks { respond_to } => {
                     let _ = respond_to.send(Ok(vec![tools::TaskRecordSnapshot {
+                        origin: tools::TaskOrigin::Background,
+                        detached: false,
                         id: "task-ui-1".into(),
                         tool_call_id: Some("call-bg-1".into()),
                         owner_session_id: Some("session-tasks".into()),
@@ -12442,6 +12453,7 @@ async fn tasks_overlay_inspects_and_kills_background_task() {
                         log_availability: tools::LogAvailability::Available,
                         output_bytes: 128,
                         tail_preview: "running...".into(),
+                        observed: None,
                         needs_model_delivery: false,
                         origin_branch_active: true,
                     }]));
@@ -12535,6 +12547,8 @@ async fn task_refresh_errors_do_not_interrupt_output_or_repeat() {
     view.hosted = true;
     view.tasks_open.store(true, Ordering::SeqCst);
     let event = SessionEvent::TaskStarted {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         session_id: "dummy".into(),
         task_id: "task".into(),
         tool_call_id: None,
@@ -12642,7 +12656,7 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
             vec![tool_call(
                 "call-child-bg",
                 "bash",
-                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","block_until_ms":0}"#,
+                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","detach":true,"block_until_ms":0}"#,
             )],
         ),
         completed_text("child bg started"),
@@ -13182,6 +13196,8 @@ async fn apply_task_lifecycle_event_refreshes_tasks_overlay_for_subagent_task_ev
             agent_id: "sid-child-1".into(),
             correlation: corr.clone(),
             event: Box::new(SessionEvent::TaskStarted {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 session_id: "sid-child-1".into(),
                 task_id: "child-task-1".into(),
                 tool_call_id: None,
@@ -17477,6 +17493,8 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
         .any(|s| s.state == crate::ui::RailTaskLoadState::Loading && s.records.is_none()));
     first
         .send(Ok(vec![tools::TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: "done".into(),
             tool_call_id: None,
             owner_session_id: Some("rail-root".into()),
@@ -17493,6 +17511,7 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
             log_availability: tools::LogAvailability::Unavailable,
             output_bytes: 0,
             tail_preview: String::new(),
+            observed: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }]))
@@ -17596,6 +17615,8 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
     }
     event_tx
         .send(SessionEvent::TaskStarted {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             session_id: "rail-root".into(),
             task_id: "next".into(),
             command: "next command".into(),
@@ -19895,24 +19916,24 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
     // Mode cycle and /status must preserve effective `default` while untrusted.
     input_tx.send(InputEvent::CyclePermission).unwrap();
     input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    // Rendering under the shared lock on every poll can starve the UI
+    // task that opens the overlay. Wait for that event before drawing.
     timeout(Duration::from_secs(2), async {
-        loop {
-            let text = {
-                let mut guard = tui.lock().unwrap();
-                let _ = guard.draw();
-                guard.test_backend().to_string()
-            };
-            if text.contains("permission")
-                && text.contains("default")
-                && !text.contains("always-approve")
-            {
-                break;
-            }
+        while !tui.lock().unwrap().overlay_open(OverlayKind::Status) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("/status in untrusted workspace must show effective permission default");
+    .expect("/status overlay must open in the untrusted workspace");
+    let text = {
+        let mut guard = tui.lock().unwrap();
+        guard.draw().unwrap();
+        guard.test_backend().to_string()
+    };
+    assert!(
+        text.contains("permission") && text.contains("default") && !text.contains("always-approve"),
+        "/status in untrusted workspace must show effective permission default: {text}"
+    );
 
     // 2. Now test mid-flight barrier revocation: start Trusted in `--bypass`, hold file lock so tool_calls
     //    pauses after preflight, revoke trust to Untrusted, release lock -> real TuiView status bar
@@ -23286,6 +23307,7 @@ mod resume_live_source_tests {
         assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
 
         view.apply_event(&SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "turn-1".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "done".into(),

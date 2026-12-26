@@ -84,6 +84,7 @@ fn agent_message(id: &str, status: AgentTurnStatus, message: &str) -> Conversati
         turn_id: Some("turn-a".into()),
         status: Some(status),
         body: message.to_string(),
+        background_tasks: None,
         truncated: false,
     })
 }
@@ -476,6 +477,7 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
     );
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "parent".into(),
         outcome: TurnOutcome::Completed {
             final_text: "parent done".into(),
@@ -585,6 +587,7 @@ fn subagent_view_parent_permission_still_clears_on_turn_end() {
         },
     );
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "parent".into(),
         outcome: TurnOutcome::Completed {
             final_text: "done".into(),
@@ -1503,6 +1506,7 @@ fn spawn_approval_and_denial_have_exactly_one_outcome() {
             },
         ));
         v.apply_event(&SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "p".into(),
             outcome: if allowed {
                 TurnOutcome::Empty
@@ -1533,6 +1537,106 @@ fn spawn_approval_and_denial_have_exactly_one_outcome() {
     }
 }
 
+fn child_background_report() -> protocol::BackgroundTaskReport {
+    serde_json::from_value(serde_json::json!({
+        "owner_agent_path": OPEN_AGENT,
+        "reason": "max_turns",
+        "unresolved": [{"task_id":"b-check", "status":"running",
+            "command_summary":"cargo test --token SECRET"}],
+        "detached_running": [{"task_id":"b-service", "status":"running"}],
+        "detached_finished": [{"task_id":"b-done", "status":"failed", "exit_code":7}]
+    }))
+    .unwrap()
+}
+
+fn assert_background_report_once(v: &TuiView) {
+    let text = buffer_text(v);
+    for expected in [
+        "max_turns",
+        "b-check",
+        "cargo test",
+        "b-service",
+        "b-done",
+        "exit 7",
+    ] {
+        assert_eq!(text.matches(expected).count(), 1, "{expected}: {text}");
+    }
+    assert!(!text.contains("SECRET"), "{text}");
+}
+
+#[test]
+fn bg_contract_parent_report_survives_folded_reply_and_empty_turn_result_replay() {
+    for body in ["", "HIDDEN-REPLY"] {
+        let mut v = TuiView::headless_for_test(100, 30);
+        push_parent_row(&mut v);
+        let reply = SessionEvent::AgentMessageReceived {
+            message_id: "msg-a".into(),
+            sender_path: OPEN_AGENT.into(),
+            background_tasks: Some(child_background_report()),
+            body: body.into(),
+            truncated: false,
+            is_result: true,
+        };
+        v.apply_event(&reply);
+        v.apply_event(&reply);
+        v.draw().unwrap();
+        assert_background_report_once(&v);
+        assert!(!buffer_has(&v, "HIDDEN-REPLY"));
+
+        let mut result = agent_message(OPEN_AGENT, AgentTurnStatus::Errored, body);
+        let ConversationItem::AgentMessage(msg) = &mut result else {
+            unreachable!()
+        };
+        msg.background_tasks = Some(child_background_report());
+        v.replace_items(&[result.clone(), result]);
+        v.apply_event(&reply);
+        v.draw().unwrap();
+        assert_background_report_once(&v);
+        assert_eq!(buffer_text(&v).matches("Message from @").count(), 1);
+        assert!(!buffer_has(&v, "HIDDEN-REPLY"));
+    }
+}
+
+#[test]
+fn bg_contract_child_reports_keep_one_redacted_failure_and_survive_disk_match() {
+    let mut v = TuiView::headless_for_test(100, 30);
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    v.open_live_subagent(OPEN_AGENT.into());
+    let failure = child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "failed".into(),
+        outcome: TurnOutcome::Error {
+            message: CHILD_FAILURE.into(),
+        },
+        report: Some(Arc::new(child_background_report())),
+    });
+    v.apply_event(&failure);
+    v.apply_event(&failure);
+    v.draw().unwrap();
+    assert_child_failures(&v, 1);
+    assert_background_report_once(&v);
+
+    let mut reopened = reloaded_child_at_stream_start(vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant("saved", vec![]),
+    ]);
+    reopened.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "saved".into(),
+    }));
+    let completion = child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p-dup-live".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "saved".into(),
+        },
+        report: Some(Arc::new(child_background_report())),
+    });
+    reopened.apply_event(&completion);
+    reopened.apply_event(&completion);
+    reopened.draw().unwrap();
+    open_selected_row(&mut reopened, OPEN_AGENT);
+    assert_background_report_once(&reopened);
+    assert_eq!(buffer_text(&reopened).matches("saved").count(), 1);
+}
+
 #[test]
 fn offscreen_agent_replies_are_deduplicated_and_tab_reveals_markdown() {
     let mut v = TuiView::headless_for_test(80, 18);
@@ -1542,6 +1646,7 @@ fn offscreen_agent_replies_are_deduplicated_and_tab_reveals_markdown() {
     }
     v.draw().unwrap();
     let reply = SessionEvent::AgentMessageReceived {
+        background_tasks: None,
         message_id: "m".into(),
         sender_path: OPEN_AGENT.into(),
         body: "**Review result** and `example.txt`".into(),
@@ -1593,6 +1698,7 @@ fn discarded_or_failed_frame_keeps_unread_agent_replies() {
     }
     v.draw().unwrap();
     v.apply_event(&SessionEvent::AgentMessageReceived {
+        background_tasks: None,
         message_id: "m".into(),
         sender_path: OPEN_AGENT.into(),
         body: "Review result".into(),
@@ -1649,6 +1755,7 @@ fn subagent_reply_has_independent_fold_target_before_the_agent() {
         snapshot: running_snapshot(AgentStatus::Completed),
     });
     let reply = SessionEvent::AgentMessageReceived {
+        background_tasks: None,
         message_id: "m1".into(),
         sender_path: OPEN_AGENT.into(),
         body: "Reply first line\nReply second line".into(),
@@ -2732,6 +2839,8 @@ fn child_task_activity_is_scoped_by_owner_and_outlives_the_agent_turn() {
     let event = |owner: &AgentSnapshot, started: bool| {
         let inner = if started {
             SessionEvent::TaskStarted {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 session_id: owner.session_id.clone(),
                 task_id: "same-id".into(),
                 tool_call_id: None,
@@ -2832,6 +2941,8 @@ fn child_task_activity_unload_clears_old_owner_even_after_fast_reload() {
     assert!(row_above_input(&v).1.contains("1 background task running"));
     assert!(!v.child_tasks.iter().any(|(id, _)| id == &child.session_id));
     v.apply_event(&child_stream_event(SessionEvent::TaskStarted {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         session_id: child.session_id,
         task_id: "two".into(),
         tool_call_id: None,
@@ -3474,6 +3585,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
         last_turn_full_message: None,
+        last_turn_background_report: None,
         last_turn_full_truncated: false,
     };
     store.write_record(&record).unwrap();
@@ -3848,6 +3960,7 @@ async fn subagent_transcript_replays_file() {
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
         last_turn_full_message: None,
+        last_turn_background_report: Some(child_background_report()),
         last_turn_full_truncated: false,
     };
     store.write_record(&record).unwrap();
@@ -3883,6 +3996,97 @@ async fn subagent_transcript_replays_file() {
         "{loaded:?}"
     );
 
+    assert!(control
+        .last_turn_background_report(OPEN_AGENT, OPEN_AGENT_SID, "turn-1")
+        .is_some());
+    // A parent follow-up can reload the child before the user opens it.
+    // Neither direct entry nor upgrading an open frozen view may lose T1.
+    let original = std::fs::read(&transcript_path).unwrap();
+    for (upgrade, persisted) in [(false, false), (false, true), (true, true)] {
+        std::fs::write(&transcript_path, &original).unwrap();
+        let mut live = TuiView::headless_for_test(100, 36);
+        live.bind_subagent_reader(Some(Arc::clone(&control)));
+        let mut unloaded = running_snapshot(AgentStatus::Completed);
+        unloaded.resident = false;
+        live.set_subagents(&[unloaded]);
+        if upgrade {
+            live.subagent_open_request = Some(OPEN_AGENT.into());
+            live.draw().unwrap();
+            assert_background_report_once(&live);
+        }
+        if persisted {
+            let mut disk = original.clone();
+            disk.extend(serde_json::to_vec(&ConversationItem::user("FOLLOWUP")).unwrap());
+            disk.push(b'\n');
+            std::fs::write(&transcript_path, disk).unwrap();
+        }
+        let mut running = running_snapshot(AgentStatus::Running);
+        running.active_turn_id = Some("turn-2".into());
+        live.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
+        live.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+            prompt_id: "turn-2".into(),
+            text: "FOLLOWUP".into(),
+            skill_name: None,
+        }));
+        if upgrade {
+            live.upgrade_replayed_subagent_view_to_live(OPEN_AGENT_SID, OPEN_AGENT);
+        } else {
+            live.subagent_open_request = Some(OPEN_AGENT.into());
+        }
+        live.draw().unwrap();
+        assert_background_report_once(&live);
+        let screen = buffer_text(&live);
+        assert_eq!(screen.matches("FILE-ASSIST").count(), 1, "{screen}");
+        assert_eq!(screen.matches("FOLLOWUP").count(), 1, "{screen}");
+        assert!(
+            screen.find("b-service").unwrap() < screen.find("FOLLOWUP").unwrap(),
+            "{screen}"
+        );
+    }
+
+    std::fs::write(&transcript_path, original).unwrap();
+    // Freeze a failed live view, then upgrade it without closing it first.
+    let mut frozen = TuiView::headless_for_test(100, 36);
+    frozen.bind_subagent_reader(Some(Arc::clone(&control)));
+    frozen.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    frozen.open_live_subagent(OPEN_AGENT.into());
+    frozen.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "turn-1".into(),
+        outcome: TurnOutcome::Error {
+            message: "Verification failed".into(),
+        },
+        report: Some(Arc::new(child_background_report())),
+    }));
+    let mut unloaded = running_snapshot(AgentStatus::Errored);
+    unloaded.resident = false;
+    frozen.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    frozen.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    frozen.upgrade_replayed_subagent_view_to_live(OPEN_AGENT_SID, OPEN_AGENT);
+    frozen.draw().unwrap();
+    assert_background_report_once(&frozen);
+    assert_eq!(
+        buffer_text(&frozen).matches("Verification failed").count(),
+        1
+    );
+
+    // A cold file view has no child stream or prior in-memory mirror. An
+    // error diagnostic must coexist with the independent host report.
+    let mut cold = TuiView::headless_for_test(100, 36);
+    cold.bind_subagent_reader(Some(Arc::clone(&control)));
+    let mut failed = running_snapshot(AgentStatus::Errored);
+    failed.resident = false;
+    failed.message = Some("Verification failed".into());
+    cold.set_subagents(&[failed]);
+    for _ in 0..2 {
+        cold.subagent_open_request = Some(OPEN_AGENT.into());
+        cold.draw().unwrap();
+        assert_background_report_once(&cold);
+        assert_eq!(buffer_text(&cold).matches("Verification failed").count(), 1);
+        assert!(cold.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    }
+
     let mut v = TuiView::headless_for_test(80, 24);
     v.bind_subagent_reader(Some(Arc::clone(&control)));
     push_parent_row(&mut v);
@@ -3917,6 +4121,13 @@ async fn subagent_transcript_replays_file() {
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     v.draw().expect("draw");
     let replayed = buffer_text(&v);
+    assert_background_report_once(&v);
+    assert!(control
+        .last_turn_background_report(OPEN_AGENT, OPEN_AGENT_SID, "wrong-turn")
+        .is_none());
+    assert!(control
+        .last_turn_background_report(OPEN_AGENT, "wrong-session", "turn-1")
+        .is_none());
     assert!(replayed.contains("FILE-REPLAY"), "{replayed}");
     assert!(replayed.contains("FILE-ASSIST"), "{replayed}");
     assert!(replayed.contains("Read"), "{replayed}");
@@ -4426,6 +4637,7 @@ fn tui_history_restore_renders_agent_message_and_turn_aborted_without_duplicates
             turn_id: None,
             status: None,
             body: "NOTE-TO-ROOT".into(),
+            background_tasks: None,
             truncated: false,
         }),
         ConversationItem::TurnAborted(protocol::TurnAbortedItem {
@@ -4887,6 +5099,7 @@ fn reloaded_subagent_view_keeps_disk_history_and_decouples_frozen_view() {
         text: "RELOADED-DONE-REPLY".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "turn-done".into(),
         outcome: TurnOutcome::Completed {
             final_text: "RELOADED-DONE-REPLY".into(),
@@ -4943,6 +5156,7 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
                 turn_id: Some("wake-1".into()),
                 status: None,
                 body: "WAKE-PROMPT-1".into(),
+                background_tasks: None,
                 truncated: false,
             }),
             ConversationItem::assistant(
@@ -4965,6 +5179,7 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
                 turn_id: Some("wake-2".into()),
                 status: None,
                 body: "WAKE-PROMPT-2".into(),
+                background_tasks: None,
                 truncated: false,
             }),
             ConversationItem::assistant(
@@ -5001,6 +5216,7 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
         text: "WAKE-DONE-REPLY".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "wake-1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "WAKE-DONE-REPLY".into(),
@@ -5211,6 +5427,7 @@ fn inflight_subagent_tool_call_without_tool_result_stays_running_and_completed_s
         "DONE-OUTPUT",
     )));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "DONE-SUMMARY".into(),
@@ -5311,6 +5528,7 @@ fn multi_turn_prefix_replays_unpersisted_agent_wake_after_persisted_first_turn()
         text: "TURN-1-REPLY".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "t1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "TURN-1-REPLY".into(),
@@ -5325,6 +5543,7 @@ fn multi_turn_prefix_replays_unpersisted_agent_wake_after_persisted_first_turn()
         text: "TURN-2-LIVE".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "t2".into(),
         outcome: TurnOutcome::Completed {
             final_text: "TURN-2-LIVE".into(),
@@ -5709,6 +5928,7 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "Done.".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p-old".into(),
         outcome: TurnOutcome::Completed {
             final_text: "Done.".into(),
@@ -5725,6 +5945,7 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "SECOND-CONTINUE-REPLY".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p-dup-prompt".into(),
         outcome: TurnOutcome::Completed {
             final_text: "SECOND-CONTINUE-REPLY".into(),
@@ -5741,6 +5962,7 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "Done.".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p-dup-final".into(),
         outcome: TurnOutcome::Completed {
             final_text: "Done.".into(),
@@ -5768,6 +5990,7 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "STEP2-UNPERSISTED-TEXT".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p-cancel".into(),
         outcome: TurnOutcome::Cancelled,
     }));
@@ -5899,6 +6122,7 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
                 turn_id: Some("t-gc".into()),
                 status: Some(protocol::AgentTurnStatus::Completed),
                 body: "gc-done".into(),
+                background_tasks: None,
                 truncated: false,
             }),
             ConversationItem::interjection_user("mid-steer"),
@@ -5928,6 +6152,7 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "Done.".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "Done.".into(),
@@ -5948,6 +6173,7 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         "c-canc-1", "bash", true, "CANC-OUT",
     )));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p2".into(),
         outcome: TurnOutcome::Cancelled,
     }));
@@ -5965,6 +6191,7 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "FINAL-MULTISTEP-ONCE".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p3".into(),
         outcome: TurnOutcome::Completed {
             final_text: "FINAL-MULTISTEP-ONCE".into(),
@@ -5980,12 +6207,14 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "Done.".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p4-dup".into(),
         outcome: TurnOutcome::Completed {
             final_text: "Done.".into(),
         },
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "p5-empty-wake".into(),
         outcome: TurnOutcome::Empty,
     }));
@@ -6108,6 +6337,7 @@ const CHILD_FAILURE: &str =
 
 fn child_failure_event(prompt_id: &str) -> SessionEvent {
     child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: prompt_id.into(),
         outcome: TurnOutcome::Error {
             message: CHILD_FAILURE.into(),
@@ -6421,6 +6651,7 @@ fn check_replayed_failure_order(with_tool: bool) {
         text: "recovered".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "next".into(),
         outcome: TurnOutcome::Completed {
             final_text: "recovered".into(),
@@ -6584,6 +6815,7 @@ fn subagent_detail_keeps_snapshot_failure_through_upgrade_retry_and_reopen() {
         text: "recovered".into(),
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "turn-2".into(),
         outcome: TurnOutcome::Completed {
             final_text: "recovered".into(),
@@ -6644,6 +6876,7 @@ fn subagent_detail_shows_validation_failure_once_without_repeating_raw_output() 
         );
         let update = SessionEvent::SubagentUpdated { snapshot: failed };
         let completed = child_stream_event(SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "invalid-json".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "not-json".into(),
@@ -6838,6 +7071,7 @@ fn subagent_window_matches_turn_accepts_multi_phase_split_assistant_items() {
             text: "Ready.".into(),
         },
         SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "p-phase".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "Checking.Ready.".into(),
@@ -7347,6 +7581,7 @@ fn replay_keeps_same_text_prompt_steered_across_turn_end_and_unpersisted_new_tur
             text: "reply 1 pending tail".into(),
         },
         SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "p-1".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "reply 1 pending tail".into(),
@@ -7398,6 +7633,7 @@ fn replay_keeps_same_text_prompt_steered_across_turn_end_and_unpersisted_new_tur
             text: "reply 1".into(),
         },
         SessionEvent::TurnEnded {
+            report: None,
             prompt_id: "p-1".into(),
             outcome: TurnOutcome::Completed {
                 final_text: "reply 1".into(),
@@ -8717,6 +8953,7 @@ fn changes_panel_in_subagent_shows_parent_name_or_id_and_turn_scope() {
     assert!(!buffer_has(&v, "Loading turn changes"));
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "turn-1".into(),
         outcome: TurnOutcome::Completed {
             final_text: "done".into(),
@@ -9364,4 +9601,55 @@ fn subagent_view_ctrl_c_with_open_question_cancels_question_not_root_turn() {
             action: crate::ui::QuestionAction::Cancel,
         })
     );
+}
+
+#[test]
+fn bg_contract_e2e_input_and_cleanup_live_views() {
+    use crate::tui::test_support::key_mod;
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.begin_turn();
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    for child in [false, true] {
+        for index in 0..2 {
+            let started = SessionEvent::ToolStarted {
+                call_id: format!("bash-{child}-{index}"),
+                name: "bash".into(),
+                summary: "sleep 60".into(),
+                display: None,
+            };
+            v.apply_event(&if child {
+                child_stream_event(started)
+            } else {
+                started
+            });
+        }
+    }
+    v.draw().unwrap();
+    for child in [false, true] {
+        if child {
+            open_selected_row(&mut v, OPEN_AGENT);
+            assert!(v.active_subagent_path().is_some());
+            if v.focus == Focus::Scrollback {
+                assert_eq!(v.handle_crossterm(key_code(KeyCode::Tab)), None);
+            }
+        }
+        assert_eq!(v.focus, Focus::Input);
+        for key in [
+            key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            key_mod(KeyCode::Char('B'), KeyModifiers::CONTROL),
+            key_code(KeyCode::Char('\u{0002}')),
+        ] {
+            v.input.set_text("hello");
+            assert_eq!(v.handle_crossterm(key.clone()), None);
+            assert_eq!(v.input.cursor(), 4, "child={child} key={key:?}");
+            v.clear_input();
+            assert_eq!(v.handle_crossterm(key), None);
+            assert_eq!(v.input.cursor(), 0);
+            assert!(v.toast.is_none());
+        }
+    }
 }

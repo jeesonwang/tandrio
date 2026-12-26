@@ -90,7 +90,7 @@ pub use session_preview::{
 };
 pub use usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
-    CacheLineage, TokenLedger,
+    CacheLineage, ObservationBook, SessionMeta, TokenLedger,
 };
 
 use std::sync::Arc;

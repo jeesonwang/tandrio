@@ -132,7 +132,7 @@ pub(crate) fn load_rewind_history_transcript(
         Err(ChatError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
             tracing::warn!(error = %error, "failed to load rewind history sidecar");
-            Ok(None)
+            Err(error)
         }
     }
 }
@@ -5121,6 +5121,7 @@ mod tests {
                 turn_id: None,
                 status: None,
                 body: "follow up".into(),
+                background_tasks: None,
                 truncated: false,
             }),
         ];
@@ -5688,6 +5689,7 @@ mod tests {
             turn_id: None,
             status: None,
             body: "hello".into(),
+            background_tasks: None,
             truncated: false,
         });
         let initial = vec![

@@ -2,6 +2,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 mod actor;
+pub(crate) use actor::quarantine_warning;
+mod background_finish;
 mod changes;
 mod client_prompt;
 mod commands;
@@ -52,11 +54,12 @@ pub use client_prompt::ClientSubmission;
 #[cfg(feature = "test-local-accepted")]
 pub use commands::LocalAcceptedSnapshot;
 pub use commands::{
-    merge_pending_transition, AgentInboxDrainer, ExtensionOperationKind, FollowUpRoute,
-    ForkSnapshot, GuidanceHandoff, LiveRouteConfig, NextAgentTurn, PendingTurnTransition,
-    RestoredQueueItem, RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding,
-    RouteSnapshot, SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey,
-    TurnOutcome, TurnPreparation, TurnRequest,
+    merge_pending_transition, AgentInboxDrainer, ExtensionOperationKind, FinalizedTurn,
+    FollowUpRoute, ForkSnapshot, FrozenTurn, GuidanceHandoff, InboxProbe, LiveRouteConfig,
+    NextAgentTurn, PendingTurnTransition, RestoredQueueItem, RewindReport, RoleOutput,
+    RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand,
+    SteerLease, SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation,
+    TurnRequest,
 };
 pub(crate) use commands::{HostSubagentSkillMeta, STEER_TARGET_ENDED};
 #[cfg(any(test, feature = "test-support"))]
@@ -200,6 +203,7 @@ pub struct ContextSnapshotReadHold {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
 pub struct TurnTestHooks {
+    pub input_closed: Arc<Mutex<Option<InputClosedHold>>>,
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
     pub context_snapshot_read_hold: Arc<Mutex<Option<ContextSnapshotReadHold>>>,
@@ -337,6 +341,8 @@ pub(crate) type ChildTurnAdmission =
     Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>;
 type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
 type TurnEndedHook = Arc<dyn Fn(&str, &TurnOutcome) + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
+type InputClosedHold = (Arc<Notify>, Arc<Notify>);
 #[cfg(any(test, feature = "test-support"))]
 type SteerResolveTestHold = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
@@ -939,6 +945,9 @@ pub struct RunningTurn {
     pub admission_open: bool,
     /// Set once the worker has taken the last inject. A later steer starts its own segment.
     pub injection_closed: bool,
+    pub(crate) frozen: Option<Arc<FrozenTurn>>,
+    pub(crate) runtime_generation: u64,
+    pub(crate) vetoed_through: Option<u64>,
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,
     pub is_synthetic_wake: bool,

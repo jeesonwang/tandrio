@@ -37,11 +37,27 @@ Call `send_agent_message` with `target`, `message` and `mode`. The response incl
 
 Tandrio saves pending child results and notes accepted for unloaded agents. When you resume the original session, the recipient can receive these messages on its next turn. A restored note does not start a turn. Cancelling a turn after a coordination tool has taken effect keeps the tool’s receipt in the conversation.
 
-Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input in the waiting agent’s own session can interrupt its wait with `timed_out = false`, so check the message before treating the work as complete. Use `get_task_output` separately for background Bash tasks.
+Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input in the waiting agent’s own session can interrupt its wait with `timed_out = false`, so check the message before treating the work as complete. Only the owning session can use `get_task_output` for its background Bash tasks.
 
 By default, omitting `timeout_ms` waits up to **30 seconds**. Tandrio raises values from 0 through 9,999 to **10 seconds**. It rejects negative values and values above **3,600,000 ms** (1 hour). A message or completion can end the wait earlier. See [subagent limits](configuration.md#subagent-limits) to change these defaults.
 
 Use `list_agents` to inspect resident agents. For finished turns it includes `last_turn_id` and, when available, the last 32 KiB of `last_message`. Check `truncated` before relying on the excerpt. Set `path_prefix` to inspect a subtree if the full listing exceeds 64 KiB.
+
+## Services owned by a child
+
+Children always run with automatic wake-up disabled. For ordinary [background commands](user-guide.md#background-commands), the child must receive the final status before finishing. A completed turn can still report failed tests. Read the result and check the exit code.
+
+A history fork may show earlier task reports. The original session keeps responsibility for unread results and running processes. A child that inherits the transcript can summarize those reports without taking over the tasks. When an older fork is reopened, Tandrio uses the saved fork identities or the verified child boundary to distinguish inherited reports from new results. Replaying an inherited report cannot acknowledge the original delivery.
+
+A child can start a long-lived service with `block_until_ms` and `detach: true`. The direct parent receives a host-generated `background_tasks` report when applicable, even if the child omits the service from its reply. Check `owner_agent_path` and the task IDs. At turn end, `detached_running` lists live services, `detached_finished` lists services with unread final results and `unresolved` lists outstanding verification work. A later service exit does not trigger another child completion for `wait_agent`.
+
+The parent model cannot use its own tools to read or stop a child's task. As a user, you can inspect and stop a child’s task directly in the TUI with `/tasks`. To stop a detached server, pass the reported owner and ID to `send_agent_message` as in this example.
+
+```json
+{"target":"/root/worker","mode":"steer","message":"Stop b-42 with kill_task and report its final status."}
+```
+
+The child calls `kill_task` with `{"task_id":"b-42"}`. Wait for its reply before reusing a port or writing to files the service may still be updating.
 
 ## Delegation and capacity
 

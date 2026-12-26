@@ -455,6 +455,7 @@ pub fn build_child_capabilities(
         role_instructions: config.role.instructions.clone(),
         registered_tools,
         deferred_tools,
+        auto_wake: bridge.background_policy().auto_wake,
         can_background_bash,
         max_resident_subagents,
         wait_bounds: config.reload_spec.wait_bounds,
@@ -652,12 +653,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
     model_grades: bool,
     overrides: Option<ChildBridgeOverrides>,
 ) -> (PromptBundle, Arc<ToolBridge>) {
-    let effective_can_bg =
-        config.can_background_bash && supports_background_bash(&config.effective_tool_scope);
-    let effective_scope = tighten_scope_for_max_resident(
-        tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
-        config.reload_spec.max_resident_subagents,
-    );
+    let policy = config.background_policy();
     let ChildBridgeOverrides {
         files,
         native_shell_files,
@@ -677,7 +673,7 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
         agent_paths: None,
         interaction: None,
     });
-    let mut bridge = if files.is_some() || commands.is_some() {
+    let bridge = if files.is_some() || commands.is_some() {
         let commands = commands.unwrap_or_else(|| {
             Arc::new(tools::NativeCommandBackend::new()) as Arc<dyn tools::CommandBackend>
         });
@@ -685,10 +681,29 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
             .with_native_shell_files(native_shell_files)
     } else {
         ToolBridge::mvp().with_file_op_lock(file_op_lock)
+    };
+    let mut bridge = bridge.with_background_policy(policy);
+    if let Some(surface) = config
+        .fork_surface
+        .as_ref()
+        .filter(|_| policy.can_background_bash)
+    {
+        match surface.verified_deferred_tasks(&bridge.snapshot()) {
+            Some(specs) => bridge.bind_inherited_task_specs(specs),
+            None => {
+                tracing::warn!("inherited deferred task declaration mismatch");
+                bridge = bridge.with_can_background_bash(false);
+            }
+        }
     }
-    .with_can_background_bash(effective_can_bg)
-    .with_tool_scope(effective_scope.clone())
-    .with_tools_config(config.reload_spec.tools_config.clone());
+    let effective_can_bg = bridge.can_background_bash();
+    let effective_scope = tighten_scope_for_max_resident(
+        tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
+        config.reload_spec.max_resident_subagents,
+    );
+    bridge = bridge
+        .with_tool_scope(effective_scope.clone())
+        .with_tools_config(config.reload_spec.tools_config.clone());
     if let Some(ref surface) = config.fork_surface {
         let declared = surface
             .tool_specs
@@ -790,6 +805,116 @@ pub(crate) fn preview_child_agent_surface(
 
 /// Builds the child's immutable execution restrictions & output schema summary for `<fork_context>`.
 pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Option<String> {
+    let base = legacy_restrictions(config).unwrap_or_default();
+    let policy = config.background_policy();
+    let mut summary = format!(
+        "{base}. Host background policy v1. Parent task IDs cannot be reused here. \
+         Inherited instructions and tool results describe the parent. {}",
+        policy.guidance()
+    );
+    if policy.can_background_bash {
+        summary.push_str(" For long commands set block_until_ms to 30000. Wait with get_task_output (timeout 0 checks a snapshot, 300000 waits up to 300 seconds). Stop with kill_task.");
+        if config.fork_surface.as_ref().is_some_and(|surface| {
+            ["bash", "get_task_output", "kill_task"]
+                .iter()
+                .any(|name| !surface.tool_specs.iter().any(|s| s.name == *name))
+        }) {
+            summary.push_str(" For deferred tools use tool_search then tool_call.");
+        }
+    }
+    summary.push_str(" The parent cannot query or stop these tasks directly. wait_agent waits only for agent activity. Send a follow-up to owner_agent_path to manage a service.");
+    Some(summary)
+}
+
+/// Missing results for a mid-turn parent call are repaired on first use.
+/// Count stable rows so that repair cannot move the recorded fork point.
+pub(crate) fn stable_prefix_len(prefix: &[ConversationItem]) -> usize {
+    prefix.iter().filter(|item| {
+        !matches!(item, ConversationItem::ToolResult(r) if protocol::is_interrupted_tool_result(&r.content))
+    }).count()
+}
+
+/// Verify the raw prefix before projecting the effective child restrictions.
+/// Compaction moves the retained reminder into the envelope, so its original
+/// row is checked against the archive, never against the compacted position.
+pub(crate) fn verified_boundary(
+    config: &ChildSessionConfig,
+    agent_path: &str,
+    id: &str,
+    original: &[ConversationItem],
+) -> Result<(String, String), String> {
+    let invalid = || "missing_fork_surface: invalid or ambiguous child fork boundary".to_string();
+    let surface = config.fork_surface.as_ref().ok_or_else(invalid)?;
+    let mut rows = original
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            ConversationItem::SystemReminder(r)
+                if chat::is_fork_boundary_reminder(item)
+                    && r.content
+                        .lines()
+                        .next()?
+                        .contains(&format!(" session_id=\"{id}\" ")) =>
+            {
+                Some((index, &r.content))
+            }
+            _ => None,
+        });
+    let (row, raw) = rows.next().ok_or_else(invalid)?;
+    if rows.next().is_some()
+        || row < 2
+        || original.iter().rposition(chat::is_fork_boundary_reminder) != Some(row)
+    {
+        return Err(invalid());
+    }
+    let contract = build_fork_restrictions_summary(config);
+    let render = |task: &str, restrictions: Option<&str>| {
+        agent::render_fork_boundary_message_with_restrictions(
+            agent_path,
+            id,
+            &config.role.name,
+            task,
+            restrictions,
+        )
+    };
+    let first = original
+        .iter()
+        .enumerate()
+        .find_map(|(idx, item)| match item {
+            ConversationItem::AgentMessage(m) if m.recipient_session_id == id => Some((idx, m)),
+            _ => None,
+        });
+    if let Some(table) = surface.origins.as_ref().filter(|t| !t.legacy()) {
+        if !table.matches_boundary(id, stable_prefix_len(&original[..row]), raw) {
+            return Err(invalid());
+        }
+        // A stricter current host may further limit a saved role.
+        if let Some((_, msg)) = first {
+            let projected = render(&msg.body, contract.as_deref());
+            if raw
+                .split_once("\n         - Execution restrictions:")
+                .map(|x| x.0)
+                == projected
+                    .split_once("\n         - Execution restrictions:")
+                    .map(|x| x.0)
+            {
+                return Ok((raw.clone(), projected));
+            }
+        }
+        return Ok((raw.clone(), raw.clone()));
+    }
+    let (index, msg) = first.ok_or_else(invalid)?;
+    if index != row + 1
+        || msg.recipient_path != agent_path
+        || msg.kind != protocol::AgentMessageKind::Followup
+        || *raw != render(&msg.body, legacy_restrictions(config).as_deref())
+    {
+        return Err(invalid());
+    }
+    Ok((raw.clone(), render(&msg.body, contract.as_deref())))
+}
+
+fn legacy_restrictions(config: &ChildSessionConfig) -> Option<String> {
     let mut parts = Vec::new();
     match &config.effective_tool_scope {
         ToolScope::All => {
@@ -1203,6 +1328,7 @@ pub fn preflight_child_request(
         turn_id: Some("preflight-turn".to_string()),
         status: None,
         body: initial_task.to_string(),
+        background_tasks: None,
         truncated: false,
     });
 
@@ -1239,12 +1365,10 @@ pub fn preflight_child_request(
     }
     let mut skeleton_items = vec![initial_items[0].clone(), initial_items[1].clone()];
     if fork_turns == ForkTurns::All {
-        let Some(boundary) = initial_items.iter().rev().find(|item| {
-            matches!(
-                item,
-                ConversationItem::SystemReminder(rem) if rem.content.starts_with("<fork_context")
-            )
-        }) else {
+        let Some(boundary) = initial_items
+            .last()
+            .filter(|item| chat::is_fork_boundary_reminder(item))
+        else {
             return Err(SubagentError::InvalidArguments(
                 "child initial items missing required fork_context boundary".into(),
             ));
@@ -1607,6 +1731,7 @@ mod tests {
                 turn_id: None,
                 status: None,
                 body: "prior note".to_string(),
+                background_tasks: None,
                 truncated: false,
             }),
             ConversationItem::User(UserItem {
@@ -1733,6 +1858,7 @@ mod tests {
                 turn_id: Some("turn-1".to_string()),
                 status: None,
                 body: "investigate failure".to_string(),
+                background_tasks: None,
                 truncated: false,
             })
             .await

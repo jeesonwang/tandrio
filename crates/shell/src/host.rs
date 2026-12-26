@@ -848,7 +848,7 @@ pub(crate) fn prompt_tool_surface(
         active_names,
         hidden_deferred_names: snapshot.hidden_deferred_names(),
         callable_names: snapshot.callable_tool_names(),
-        can_background_bash: bridge.can_background_bash(),
+        background_policy: bridge.background_policy(),
     }
 }
 
@@ -923,7 +923,10 @@ fn build_prompt_and_bridge(
         }
         bridge
     }
-    .with_can_background_bash(effective_can_bg)
+    .with_background_policy(tools::BackgroundTaskPolicy {
+        can_background_bash: effective_can_bg,
+        auto_wake: wiring.runtime.background_task_auto_wake,
+    })
     .with_tool_scope(effective_scope.clone())
     .with_tools_config(wiring.workspace_config.tools_config.clone());
     if let Some(interaction) = wiring.workspace_config.interaction.clone() {
@@ -1013,6 +1016,7 @@ fn build_prompt_and_bridge(
         role_name: "default".to_string(),
         role_instructions: String::new(),
         can_background_bash: effective_can_bg && registered_tools.contains("bash"),
+        auto_wake: bridge.background_policy().auto_wake,
         max_resident_subagents: wiring.subagents.max_resident_subagents,
         wait_bounds: wiring.subagents.wait_bounds,
         available_roles,
@@ -1067,6 +1071,7 @@ fn open_changes_blocking(resume: bool, cwd: &Path, session_path: &Path) -> Arc<C
 }
 
 fn open_task_log_store(
+    tasks: &tools::TaskRegistry,
     chat: &ChatStateHandle,
     log_config: tools::TaskLogConfig,
     event_tx: &SessionEventSender,
@@ -1078,9 +1083,10 @@ fn open_task_log_store(
                 Err(err) => {
                     let _ = event_tx.send(SessionEvent::Notice {
                         text: format!(
-                            "background task storage unavailable, falling back to in-memory: {err}"
+                            "background task storage unavailable, new background tasks disabled: {err}"
                         ),
                     });
+                    tasks.close_admissions();
                     Arc::new(tools::TaskLogStore::in_memory(log_config))
                 }
             }
@@ -1622,7 +1628,7 @@ impl SessionRuntimeAssembler {
             session_limit_bytes: session_limit_bytes.unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
             writer_queue_capacity: tools::DEFAULT_WRITER_QUEUE_CAPACITY,
         };
-        let store = open_task_log_store(chat, log_config, event_tx);
+        let store = open_task_log_store(&bridge.tasks, chat, log_config, event_tx);
         bridge.tasks.set_log_store(store);
         bridge.bind_owner_session_id(executor_session_id.to_owned());
     }
@@ -1966,12 +1972,25 @@ pub(crate) async fn load_child_chat(
         model_grades,
         overrides,
     );
+    if config.background_policy().can_background_bash && !bridge.can_background_bash() {
+        return Err(HostError::Resume(
+            "missing_fork_surface: inherited deferred task declaration mismatch".into(),
+        ));
+    }
     let reload = matches!(&startup, ChildChatStartup::Reload { .. });
+    let id = session_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_owned();
     if reload {
         if let Some(surface) = config.fork_surface.as_mut() {
-            bridge
-                .snapshot()
-                .migrate_inherited_declarations(&mut surface.tool_specs);
+            if !surface.valid_origins(&id) {
+                return Err(HostError::Resume(
+                    "missing_fork_surface: invalid origins".into(),
+                ));
+            }
+            surface.migrate(&bridge.snapshot(), bridge.can_background_bash());
         }
         *bridge
             .file_read_initialization()
@@ -2005,6 +2024,19 @@ pub(crate) async fn load_child_chat(
         )
         .await?
     };
+    if config.fork_surface.is_some() {
+        let original = match chat.archived_replay_bundle().await? {
+            Some(archive) => archive.items,
+            None => chat.items().await?,
+        };
+        let (raw, projected) = subagent_fork::verified_boundary(config, agent_path, &id, &original)
+            .map_err(HostError::Resume)?;
+        chat.bind_fork_boundary(raw, projected).await.map_err(|_| {
+            HostError::Resume(
+                "missing_fork_surface: retained child boundary missing or ambiguous".into(),
+            )
+        })?;
+    }
     match startup {
         ChildChatStartup::Create {
             inherited,

@@ -69,6 +69,11 @@ fn reject_child_notify(_session: &std::path::Path, _update: &Value) -> bool {
     false
 }
 
+fn received_report(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::AgentMessageReceived { .. })
+        && crate::events::background_report(event).is_some()
+}
+
 #[derive(Clone, Default)]
 struct SourceCursor {
     source: Option<protocol::DisplaySource>,
@@ -84,13 +89,25 @@ impl SourceCursor {
         generation: u64,
         event: &SessionEvent,
     ) -> bool {
-        let Some(turn) = source.owner.turn_id.as_deref().filter(|s| !s.is_empty()) else {
-            return false;
-        };
         if source.owner.session_id != native || source.owner.executor_id.as_deref() != Some(native)
         {
             return false;
         }
+        // A grandchild result belongs to this inbox even after the recipient
+        // went idle. It cannot reopen a turn or authorize late model output.
+        let turn = source.owner.turn_id.as_deref().filter(|s| !s.is_empty());
+        if received_report(event) {
+            return self.source.as_ref().map_or(turn.is_none(), |previous| {
+                source.history_epoch >= previous.history_epoch
+                    && match turn {
+                        None => generation >= self.generation,
+                        Some(_) => generation == self.generation && previous.owner == source.owner,
+                    }
+            });
+        }
+        let Some(turn) = turn else {
+            return false;
+        };
         if matches!(event, SessionEvent::DisplayStarted { source: embedded, .. } if embedded != source)
         {
             return false;
@@ -121,6 +138,9 @@ impl SourceCursor {
     ) -> bool {
         if !self.can_accept(native, source, generation, event) {
             return false;
+        }
+        if received_report(event) {
+            return true;
         }
         if matches!(event, SessionEvent::PromptStarted { .. }) {
             self.source = Some(source.clone());
@@ -458,6 +478,9 @@ pub(crate) struct SubagentProjection {
     replay_pending: Mutex<ReplayPending>,
     flavor: ProtocolFlavor,
     native: bool,
+    // Flattened v1 shares one display for both terminal and inbox routes.
+    // Keep only recent canonical message fingerprints, never task payloads.
+    recent_reports: Mutex<[Option<[u8; 32]>; 64]>,
     agent_events: bool,
     peer: ClientPeer,
     budget: Arc<protocol::ContentBudget>,
@@ -479,6 +502,7 @@ impl SubagentProjection {
             root: Mutex::new(Weak::new()),
             flavor,
             native,
+            recent_reports: Mutex::new([None; 64]),
             agent_events,
             peer,
             budget,
@@ -486,6 +510,44 @@ impl SubagentProjection {
             journal: Mutex::new(None),
         }
     }
+    // Either producer can arrive first. Record only an admitted notification,
+    // so a failed write can retry the same prepared update.
+    pub(crate) fn send_report_once(
+        &self,
+        event: &SessionEvent,
+        child_id: Option<&str>,
+        send: impl FnOnce() -> AcpResult<WriteTicket>,
+    ) -> AcpResult<Option<WriteTicket>> {
+        if self.native {
+            return send().map(Some);
+        }
+        let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        match (event, child_id) {
+            (SessionEvent::TurnEnded { prompt_id, .. }, Some(id)) => {
+                hash.update(b"turn-result:");
+                hash.update(id.as_bytes());
+                hash.update(b":");
+                hash.update(prompt_id.as_bytes());
+            }
+            (SessionEvent::AgentMessageReceived { message_id, .. }, _)
+                if !message_id.is_empty() =>
+            {
+                hash.update(message_id.as_bytes());
+            }
+            _ => return send().map(Some),
+        }
+        let mut key = [0; 32];
+        key.copy_from_slice(hash.finish().as_ref());
+        let mut recent = self.recent_reports.lock().expect("report identities");
+        if recent.contains(&Some(key)) {
+            return Ok(None);
+        }
+        let ticket = send()?;
+        recent.rotate_right(1);
+        recent[0] = Some(key);
+        Ok(Some(ticket))
+    }
+
     pub(crate) fn bind_journal(&self, queue: Arc<crate::projection::JournalQueue>) {
         *self.journal.lock().expect("child journal") = Some(queue);
     }
@@ -1002,6 +1064,7 @@ impl SubagentProjection {
         child: &Child,
         update: Value,
         turn_id: Option<&str>,
+        transient_report: bool,
     ) -> AcpResult<WriteTicket> {
         let mut wire_update = update.clone();
         if self.agent_events {
@@ -1027,6 +1090,22 @@ impl SubagentProjection {
         } else {
             update.clone()
         };
+        let notify = || {
+            if reject_child_notify(&root.session_path(), &update) {
+                return Err(failure());
+            }
+            let ticket = self.peer.notify(
+                "session/update",
+                json!({"sessionId":session,"update":wire_update}),
+            )?;
+            self.pending.lock().expect("child writes").push(ticket);
+            Ok(ticket)
+        };
+        // Like root notices, these are live diagnostics. Journaling them as
+        // child output would replay them as answers or opaque attachments.
+        if transient_report {
+            return notify();
+        }
         let queue = self
             .journal
             .lock()
@@ -1045,14 +1124,7 @@ impl SubagentProjection {
             record_payload["turnId"] = json!(tid);
         }
         let row = queue.prepare_child(&root.session_path(), record_payload, hold)?;
-        if reject_child_notify(&root.session_path(), &update) {
-            return Err(failure());
-        }
-        let ticket = self.peer.notify(
-            "session/update",
-            json!({"sessionId":session,"update":wire_update}),
-        )?;
-        self.pending.lock().expect("child writes").push(ticket);
+        let ticket = notify()?;
         queue.commit(row);
         Ok(ticket)
     }
@@ -1114,7 +1186,14 @@ impl SubagentProjection {
         let effective_turn_id = turn_id_override
             .map(str::to_owned)
             .or_else(|| Self::child_default_turn_id(child));
-        let ticket = self.send(root, &parent, child, update, effective_turn_id.as_deref())?;
+        let ticket = self.send(
+            root,
+            &parent,
+            child,
+            update,
+            effective_turn_id.as_deref(),
+            false,
+        )?;
         child.announced = true;
         child.last_native_announcement = native_digest;
         Ok(vec![ticket])
@@ -1667,13 +1746,30 @@ impl SubagentProjection {
                     } else {
                         root.session_id()
                     };
-                    txn.tickets.push(self.send(
-                        &root,
-                        &session,
-                        child,
-                        update.clone(),
-                        event_turn_id.as_deref(),
-                    )?);
+                    let report = crate::events::background_report(event).is_some()
+                        && matches!(
+                            update["sessionUpdate"].as_str(),
+                            Some("agent_message_chunk" | "notice")
+                        );
+                    let send = || {
+                        self.send(
+                            &root,
+                            &session,
+                            child,
+                            update.clone(),
+                            event_turn_id.as_deref(),
+                            report,
+                        )
+                    };
+                    if report {
+                        txn.tickets.extend(self.send_report_once(
+                            event,
+                            Some(&child.association.agent_id),
+                            send,
+                        )?);
+                    } else {
+                        txn.tickets.push(send()?);
+                    }
                     txn.next += 1;
                 }
                 if let SessionEvent::SubagentStatusChanged { patch } = event {
@@ -1736,10 +1832,12 @@ impl SubagentProjection {
                 Vec::new(),
             ));
         }
-        if turn.is_none() && !matches!(event, SessionEvent::DisplayStarted { .. }) {
+        let inbox_report = received_report(event);
+        if turn.is_none() && !inbox_report && !matches!(event, SessionEvent::DisplayStarted { .. })
+        {
             return Ok((vec![], Vec::new()));
         }
-        if self.native {
+        if self.native || inbox_report {
             return match event {
                 SessionEvent::PromptStarted {
                     prompt_id, text, ..
@@ -1801,12 +1899,20 @@ impl SubagentProjection {
                 child.text_reservations.push(hold);
                 Ok((vec![update], Vec::new()))
             }
-            SessionEvent::TurnEnded { outcome, .. } => Ok((
-                vec![
-                    json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":if matches!(outcome,shell::TurnOutcome::Completed{..}){"completed"}else{"failed"}}),
-                ],
-                Vec::new(),
-            )),
+            SessionEvent::TurnEnded { outcome, .. } => {
+                // Flattened v1 tool content replaces the whole answer. Emit the
+                // report separately, including turns with no parent mail.
+                let mut updates = child
+                    .v1
+                    .translate(cwd, event)?
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| failure())?;
+                updates.push(json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,
+                    "status":if matches!(outcome,shell::TurnOutcome::Completed{..}){"completed"}else{"failed"}}));
+                Ok((updates, Vec::new()))
+            }
             _ => {
                 child.v1.prepare_translation(event)?;
                 let (updates, refs) = child.v1.translate_prepared_with_refs(cwd, event)?;
@@ -2682,7 +2788,9 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
                 sum.saturating_add(B::fields(&(&server.name, &server.last_error), limit))
             }),
         SessionEvent::ToolCallWriting { name, .. } => B::fields(name, limit),
-        SessionEvent::TurnEnded { prompt_id, outcome }
+        SessionEvent::TurnEnded {
+            prompt_id, outcome, ..
+        }
         | SessionEvent::PromptCompletedBeforeStart {
             prompt_id, outcome, ..
         } => {
@@ -2698,7 +2806,12 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
                 }
                 _ => 0,
             };
-            B::fields(prompt_id, limit).saturating_add(body)
+            B::fields(prompt_id, limit)
+                .saturating_add(body)
+                .saturating_add(
+                    crate::events::background_report(event)
+                        .map_or(0, |report| B::fields(report, limit)),
+                )
         }
         SessionEvent::DisplayStarted { id, source, .. }
         | SessionEvent::CompactionStarted { id, source, .. } => B::fields(&(id, source), limit),
@@ -2716,8 +2829,13 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
             message_id,
             sender_path,
             body,
+            background_tasks,
             ..
-        } => B::fields(&(message_id, sender_path, body), limit),
+        } => B::fields(&(message_id, sender_path, body), limit).saturating_add(
+            background_tasks
+                .as_ref()
+                .map_or(0, |report| B::fields(report, limit)),
+        ),
         SessionEvent::SubagentStatusChanged { patch } => B::fields(patch, limit),
         SessionEvent::SubagentUpdated { snapshot } => {
             B::fields(snapshot, limit).saturating_add(B::fields(
@@ -2816,6 +2934,18 @@ const CONFIG_OPTION_SHAPE: &str = r#"{"id":"auto-compact","name":"Auto compact t
 const PLAN_ENTRY_SHAPE: &str = r#"{"content":"","priority":"high","status":"in_progress"}"#;
 fn event_shape_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize {
     let shape = |s| B::shape(s, limit);
+    // One standard v1 chunk or v2 notice in addition to the terminal state.
+    // The structured fields above pay for each task and its formatted labels.
+    let report_shape = || {
+        if crate::events::background_report(event).is_some() {
+            shape(MESSAGE_SHAPE)
+                .saturating_add(chat::NATIVE_FALLBACK_DISPLAY_ID_BYTES)
+                .max(shape(NOTICE_SHAPE))
+                .saturating_add("Background tasks · ".len())
+        } else {
+            0
+        }
+    };
     match event {
         SessionEvent::CommandsChanged { commands } => {
             shape(r#"{"sessionUpdate":"available_commands_update","availableCommands":[]}"#)
@@ -2863,7 +2993,10 @@ fn event_shape_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> 
         | SessionEvent::Retrying { .. }
         | SessionEvent::ImagesOmitted
         | SessionEvent::TurnPreparing { .. } => shape(NOTICE_SHAPE),
-        SessionEvent::TurnEnded { .. } => shape(IDLE_SHAPE).max(shape(TOOL_SHAPE)),
+        SessionEvent::TurnEnded { .. } => shape(IDLE_SHAPE)
+            .max(shape(TOOL_SHAPE))
+            .saturating_add(report_shape()),
+        SessionEvent::AgentMessageReceived { .. } => report_shape(),
         SessionEvent::PromptCompletedBeforeStart {
             report_idle: true, ..
         } => shape(MESSAGE_SHAPE).saturating_add(shape(IDLE_SHAPE)),
@@ -4247,6 +4380,195 @@ mod tests {
         assert!(budget.snapshot().bytes < held);
     }
 
+    #[tokio::test]
+    async fn bg_contract_flattened_completion_keeps_answer_and_idle_nested_reports() {
+        let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+        let (_home, root, mut projection) = association_fixture(budget);
+        projection.native = false;
+        let mut children = HashMap::new();
+        projection
+            .merge_association(&root, &mut children, owned_association(&root))
+            .await
+            .unwrap();
+        let child = children.values_mut().next().unwrap();
+        let report = protocol::BackgroundTaskReport {
+            owner_agent_path: "/root/child".into(),
+            reason: Some(protocol::BackgroundReportReason::MissingReport),
+            ..Default::default()
+        };
+        let end = SessionEvent::TurnEnded {
+            prompt_id: "turn".into(),
+            outcome: shell::TurnOutcome::Completed {
+                final_text: "real answer".into(),
+            },
+            report: Some(Arc::new(report.clone())),
+        };
+        let turn = Some("turn".to_string());
+        let cwd = root.cwd();
+        let text = SessionEvent::TextDelta {
+            text: "real answer".into(),
+        };
+        projection
+            .translate_child(&cwd, child, &turn, &text)
+            .unwrap();
+        let (updates, _) = projection
+            .translate_child(&cwd, child, &turn, &end)
+            .unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
+        assert!(updates[0].to_string().contains("missing_report"));
+        assert_eq!(updates[1]["status"], "completed");
+        assert!(updates[1].get("content").is_none());
+        assert_eq!(child.text, "real answer");
+
+        let mail = SessionEvent::AgentMessageReceived {
+            message_id: "turn-result:child:turn".into(),
+            sender_path: report.owner_agent_path.clone(),
+            body: String::new(),
+            truncated: false,
+            is_result: true,
+            background_tasks: Some(report),
+        };
+        assert!(projection
+            .send_report_once(&end, Some("child"), || Err(failure()))
+            .is_err());
+        let ticket = WriteTicket { id: 1 };
+        assert_eq!(
+            projection
+                .send_report_once(&mail, None, || Ok(ticket))
+                .unwrap(),
+            Some(ticket)
+        );
+        assert_eq!(
+            projection
+                .send_report_once(&end, Some("child"), || panic!("duplicate"))
+                .unwrap(),
+            None
+        );
+
+        let mut cursor = SourceCursor::default();
+        let mut owner = source("parent", 1);
+        assert!(cursor.accept("child", &owner, 7, &start("parent")));
+        cursor.closed = true;
+        assert!(cursor.accept("child", &owner, 7, &mail));
+        assert!(!cursor.can_accept("child", &owner, 6, &mail));
+        assert!(!cursor.can_accept("child", &owner, 7, &text));
+        owner.owner.turn_id = None;
+        assert!(cursor.accept("child", &owner, 7, &mail));
+        assert!(!cursor.can_accept("other", &owner, 7, &mail));
+        assert!(cursor.closed);
+        for (flavor, native, kind) in [
+            (ProtocolFlavor::V1, false, "agent_message_chunk"),
+            (ProtocolFlavor::V2, true, "notice"),
+        ] {
+            projection.flavor = flavor;
+            projection.native = native;
+            let (updates, _) = projection
+                .translate_child(&cwd, child, &None, &mail)
+                .unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0]["sessionUpdate"], kind);
+            assert!(updates[0].to_string().contains("missing_report"));
+        }
+    }
+
+    #[test]
+    fn bg_contract_root_quarantine_notice_reaches_both_acp_versions() {
+        let text = "/root/worker 无法核实 1 项后台任务的来源，已隔离。请在 /tasks 中核查。";
+        let notice = SessionEvent::Notice { text: text.into() };
+        let v1 = V1Events::default()
+            .translate(std::path::Path::new("/workspace"), &notice)
+            .unwrap();
+        let v2 = V2Events::default().translate(&notice).unwrap();
+        for wire in [
+            serde_json::to_string(&v1).unwrap(),
+            serde_json::to_string(&v2).unwrap(),
+        ] {
+            assert_eq!(wire.matches(text).count(), 1, "{wire}");
+        }
+    }
+
+    #[test]
+    fn bg_contract_acp_reports_are_standalone_bounded_updates_before_idle() {
+        let report: protocol::BackgroundTaskReport = serde_json::from_value(json!({
+            "owner_agent_path": "/root/build",
+            "reason": "reminder_limit",
+            "unresolved": [{"task_id":"b-check", "status":"running",
+                "command_summary":"cargo test --token SECRET"}],
+            "detached_running": [{"task_id":"b-service", "status":"running"}],
+            "detached_finished": [{"task_id":"b-done", "status":"failed",
+                "exit_code":7, "cleanup_unconfirmed":true, "output_drain_incomplete":true},
+                {"task_id":"\"\\中文".repeat(2048), "status":"completed", "exit_code":0}]
+        }))
+        .unwrap();
+        let mut v1 = V1Events::default();
+        let mut v2 = V2Events::default();
+        let cwd = std::path::Path::new("/workspace");
+        let _ = v2.translate(&start("turn")).unwrap();
+        let mut message = SessionEvent::AgentMessageReceived {
+            message_id: "msg".into(),
+            sender_path: report.owner_agent_path.clone(),
+            body: "UNTRUSTED BODY".into(),
+            truncated: false,
+            is_result: false,
+            background_tasks: Some(report.clone()),
+        };
+        assert!(v1.translate(cwd, &message).unwrap().is_empty());
+        assert!(v2.translate(&message).unwrap().is_empty());
+        if let SessionEvent::AgentMessageReceived { is_result, .. } = &mut message {
+            *is_result = true;
+        }
+        let end = SessionEvent::TurnEnded {
+            prompt_id: "turn".into(),
+            outcome: shell::TurnOutcome::Empty,
+            report: Some(Arc::new(report)),
+        };
+        for event in [message, end] {
+            let one = serde_json::to_value(v1.translate(cwd, &event).unwrap()).unwrap();
+            let two = serde_json::to_value(v2.translate(&event).unwrap()).unwrap();
+            assert_eq!(one.as_array().unwrap().len(), 1);
+            assert_eq!(one[0]["sessionUpdate"], "agent_message_chunk");
+            assert_ne!(one[0]["messageId"], "agent");
+            assert_eq!(two[0]["sessionUpdate"], "notice");
+            if matches!(event, SessionEvent::TurnEnded { .. }) {
+                assert_eq!(two.as_array().unwrap().len(), 2);
+                assert_eq!(two[1]["state"], "idle");
+            } else {
+                assert_eq!(two.as_array().unwrap().len(), 1);
+            }
+            for updates in [one, two] {
+                let rendered = updates.to_string();
+                for field in [
+                    "/root/build",
+                    "reminder_limit",
+                    "b-check",
+                    "cargo test",
+                    "b-service",
+                    "b-done",
+                    "exit 7",
+                    "cleanup unconfirmed",
+                    "output drain incomplete",
+                ] {
+                    assert_eq!(rendered.matches(field).count(), 1, "{field}");
+                }
+                assert!(!rendered.contains("SECRET") && !rendered.contains("UNTRUSTED BODY"));
+                let rows = updates.as_array().unwrap();
+                let owned: usize = rows
+                    .iter()
+                    .map(|u| chat::projection_value_bound(u, usize::MAX))
+                    .sum();
+                let wire: usize = rows
+                    .iter()
+                    .map(|u| chat::projection_wire_bound(u, usize::MAX))
+                    .sum();
+                assert!(event_allocation_bound(&event, usize::MAX) >= owned);
+                assert!(event_wire_bound(&event, usize::MAX) >= wire);
+            }
+            assert_eq!(event_allocation_bound(&event, 128), usize::MAX);
+            assert_eq!(event_wire_bound(&event, 128), usize::MAX);
+        }
+    }
+
     #[test]
     fn fixed_dto_shapes_cover_real_translator_output_and_terminal_encoding() {
         let mut v1 = V1Events::default();
@@ -4278,6 +4600,7 @@ mod tests {
                 bytes: vec![0xff; 4096],
             },
             SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "shape-turn".into(),
                 outcome: shell::TurnOutcome::RejectedInteraction {
                     code: i32::MIN,
@@ -4368,6 +4691,7 @@ mod tests {
                 &start_source,
                 7,
                 &SessionEvent::TurnEnded {
+                    report: None,
                     prompt_id: "turn".into(),
                     outcome: shell::TurnOutcome::Completed {
                         final_text: String::new()
@@ -4398,6 +4722,7 @@ mod tests {
             &a,
             1,
             &SessionEvent::TurnEnded {
+                report: None,
                 prompt_id: "a".into(),
                 outcome: shell::TurnOutcome::Completed {
                     final_text: String::new()

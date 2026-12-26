@@ -890,6 +890,7 @@ async fn valid_unterminated_tail_impl(
             turn_id: Some("seed-turn".into()),
             status: Some(protocol::AgentTurnStatus::Completed),
             body: "seed".into(),
+            background_tasks: None,
             truncated: false,
         })
         .await
@@ -1019,6 +1020,7 @@ async fn paid_and_native_appends_keep_a_complete_unterminated_row() {
                         turn_id: Some("submission-probe".into()),
                         status: Some(protocol::AgentTurnStatus::Completed),
                         body: message.into(),
+                        background_tasks: None,
                         truncated: false,
                     },
                     content: Some(content),

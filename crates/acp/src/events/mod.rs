@@ -13,6 +13,34 @@ pub(crate) use v1::v1_retained_growth;
 pub(crate) use v2::is_terminal_tool;
 pub(crate) use v2::retained_growth;
 
+pub(crate) fn background_report(
+    event: &shell::SessionEvent,
+) -> Option<&protocol::BackgroundTaskReport> {
+    match event {
+        shell::SessionEvent::TurnEnded { report, .. } => report.as_deref(),
+        shell::SessionEvent::AgentMessageReceived {
+            is_result: true,
+            background_tasks,
+            ..
+        } => background_tasks.as_ref(),
+        _ => None,
+    }
+}
+
+fn background_report_text(event: &shell::SessionEvent) -> Option<(String, String)> {
+    let report = background_report(event)?;
+    let lines = report.display_lines(false);
+    if lines.is_empty() {
+        return None;
+    }
+    let owner: String = report
+        .owner_agent_path
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    Some((format!("Background tasks · {owner}"), lines.join("\n")))
+}
+
 pub(crate) fn kind_str_for_name(name: &str) -> &'static str {
     match name {
         "read_file" | "list_dir" => "read",

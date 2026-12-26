@@ -11,6 +11,86 @@ pub const MCP_UNKNOWN_RESULT: &str =
 pub const MCP_REWIND_NOTE: &str = "external actions cannot be reversed by /rewind";
 pub const SKILL_STATUS_LOADING: &str = "loading";
 
+/// Record the precise span while emitting the trusted line. The same ID and
+/// status may also occur in untrusted task output.
+pub(crate) fn append_terminal_line(
+    text: &mut String,
+    observation: &mut crate::TaskObservation,
+    record: Option<&crate::TaskRecordSnapshot>,
+    budget: usize,
+) {
+    use crate::TerminationReason::*;
+    let unconfirmed = observation.reason == crate::WaitReason::Unconfirmed;
+    // A delayed poll can see an exit published after the wait deadline.
+    // Show the snapshot without retroactively satisfying the wait or
+    // issuing a delivery proof for a timed-out/cancelled observation.
+    let interrupted = match observation.reason {
+        crate::WaitReason::Deadline => Some("deadline"),
+        crate::WaitReason::Cancelled => Some("cancelled"),
+        _ => None,
+    };
+    let reason = observation.terminal.as_ref().or_else(|| {
+        record
+            .filter(|r| {
+                (r.cleanup_unconfirmed || interrupted.is_some())
+                    && r.phase == crate::TaskPhase::Terminal
+            })
+            .and_then(|r| r.termination.as_ref())
+    });
+    if !unconfirmed && reason.is_none() {
+        if let Some(wait) = interrupted {
+            text.push_str(&clamp_display_text(
+                &format!("wait_reason: {wait}\n"),
+                budget,
+            ));
+        }
+        return;
+    }
+    let (label, status) = match reason.unwrap_or(&Unknown) {
+        Exited(c) => (
+            format!("exited ({c}) exit_code: {c}"),
+            if *c == 0 { "completed" } else { "failed" },
+        ),
+        Signaled(s) => (format!("signaled ({s}) signal: {s}"), "failed"),
+        TimedOut => ("timed_out".into(), "timed_out"),
+        UserStopped => ("user_stopped".into(), "stopped"),
+        ModelStopped => ("model_stopped".into(), "stopped"),
+        SessionClosed => ("session_closed".into(), "stopped"),
+        InterruptedOnRestart => ("interrupted_on_restart".into(), "interrupted"),
+        WaitError(e) => (format!("wait_error: {}", e.escape_debug()), "failed"),
+        Unknown => ("unknown".into(), "unconfirmed"),
+    };
+    let status = if unconfirmed { "unconfirmed" } else { status };
+    let mut line = format!(
+        "{} termination_reason: {label} status: {status}",
+        observation.task_id
+    );
+    if let Some(wait) = interrupted {
+        line = format!(
+            "wait_reason: {wait} (snapshot only; poll again with timeout:0 to confirm)\n{line}"
+        );
+    }
+    if observation.cleanup_unconfirmed {
+        line.push_str(" cleanup_unconfirmed: true");
+    }
+    if observation.output_drain_incomplete {
+        line.push_str(" output_drain_incomplete: true");
+    }
+    if line.len() + 1 > budget {
+        text.push_str(&clamp_display_text(&line, budget.saturating_sub(1)));
+        if budget > 0 {
+            text.push('\n');
+        }
+        return;
+    }
+    let offset = text.len();
+    text.push_str(&line);
+    text.push('\n');
+    if observation.terminal.is_some() && interrupted.is_none() && !unconfirmed {
+        observation.visible_proof = Some(crate::TaskVisibleProof { offset, line });
+    }
+}
+
 pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();

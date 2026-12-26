@@ -511,7 +511,8 @@ async fn plain_text_returns_full_final_text() {
         event,
         SessionEvent::TurnEnded {
             prompt_id,
-            outcome: TurnOutcome::Completed { final_text }
+            outcome: TurnOutcome::Completed { final_text },
+            ..
         } if prompt_id == "p1" && final_text == "Hello"
     )));
 }
@@ -777,7 +778,8 @@ async fn sixteenth_identical_tool_call_stops_without_seventeenth_sample() {
         event,
         SessionEvent::TurnEnded {
             prompt_id,
-            outcome: TurnOutcome::StationarityEnded
+            outcome: TurnOutcome::StationarityEnded,
+            ..
         } if prompt_id == "p1"
     )));
 }
@@ -1183,9 +1185,7 @@ async fn preflight_budget_compacts_before_first_user_sample() {
 
 #[tokio::test]
 async fn auto_then_tool_overflow_compacts_second_time() {
-    // Window must sit between post-compact request_tokens (tools+skeleton ≈ 3.2k–3.5k)
-    // and the post-tool estimate. Window 64 always sets sticky because builtin tool
-    // schemas alone exceed it (see over_window_compaction_does_not_publish_a_summary).
+    // The compacted tool envelope fits until the read pushes it over the window.
     let (handle, probe, chat, cwd) = spawn_session_with_chat_context_perm(
         vec![
             completed_compact_summary("auto"),
@@ -1196,7 +1196,7 @@ async fn auto_then_tool_overflow_compacts_second_time() {
             completed_compact_summary("hard"),
             completed_text("after two compacts"),
         ],
-        4800,
+        COMPACT_TEST_WINDOW,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
@@ -1237,11 +1237,12 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
             completed_compact_summary("refill-auto"),
             completed_text("after refill auto"),
         ],
-        4800,
+        COMPACT_TEST_WINDOW,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
-    std::fs::write(cwd.join("README"), "x".repeat(2600)).unwrap();
+    // Keep the refill between the 85% trigger and the hard window.
+    std::fs::write(cwd.join("README"), "x".repeat(4_200)).unwrap();
     seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "refill-auto", "go").await;
@@ -1264,7 +1265,7 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
             if reminder.content.contains(CONTINUATION_PREFIX)
                 && reminder.content.contains("refill-auto")
     )));
-    let _ = probe;
+    assert_eq!(summarizer_submit_count(&probe), 2);
 }
 
 #[tokio::test]
@@ -2053,10 +2054,10 @@ async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
             completed_compact_summary("over-complete"),
             completed_text("recovered"),
         ],
-        4800,
+        COMPACT_TEST_WINDOW,
     )
     .await;
-    // 5×800 already exceeds window 4800 and Hard-preflights before the usage-bearing Completed.
+    // Only the reported usage should overflow, not the first request.
     seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
     let outcome = prompt_and_wait(&handle, "over-complete", "go").await;
     assert_eq!(
@@ -2285,8 +2286,11 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 #[tokio::test]
 async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
     const TOOL_PAYLOAD: usize = 20_000;
-    let (h, _, chat) =
-        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 4800).await;
+    let (h, _, chat) = spawn_session_with_chat_context(
+        vec![completed_compact_summary("sum")],
+        COMPACT_TEST_WINDOW,
+    )
+    .await;
     chat.push_indexed_user_message("only".into(), 1)
         .await
         .unwrap();
@@ -2899,7 +2903,8 @@ async fn second_prompt_queues_and_runs_after_first() {
             &event,
             SessionEvent::TurnEnded {
                 prompt_id,
-                outcome: TurnOutcome::Completed { final_text }
+                outcome: TurnOutcome::Completed { final_text },
+                ..
             } if prompt_id == "B" && final_text == "two"
         );
         events.push(event);
@@ -9272,9 +9277,9 @@ async fn synthetic_wake_writes_background_task_notice_with_no_user_item_or_promp
     let wake_ended = timeout(Duration::from_secs(5), async {
         loop {
             match ev.recv().await {
-                Some(SessionEvent::TurnEnded { prompt_id, outcome })
-                    if prompt_id == wake_started.0 =>
-                {
+                Some(SessionEvent::TurnEnded {
+                    prompt_id, outcome, ..
+                }) if prompt_id == wake_started.0 => {
                     break outcome;
                 }
                 Some(_) => {}
@@ -11801,4 +11806,141 @@ async fn unknown_bare_http_413_posts_once() {
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_hard_limits() {
+    use protocol::BackgroundReportReason::{MaxTurns, Stationarity};
+    for (steps, scripts, reason) in [
+        (1, vec![identical_read("once")], MaxTurns),
+        (1, vec![completed_text("已修复")], MaxTurns),
+        (
+            2,
+            vec![
+                paused_text("已修复", Some(AssistantPhase::PartialAnswer)),
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![]),
+                }]),
+            ],
+            MaxTurns,
+        ),
+        (
+            9,
+            (0..9)
+                .map(|_| paused_text("已修复", Some(AssistantPhase::PartialAnswer)))
+                .collect(),
+            MaxTurns,
+        ),
+        (
+            16,
+            (0..16)
+                .map(|i| identical_read(&format!("read{i}")))
+                .collect(),
+            Stationarity,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+        let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle(scripts);
+        let h = AgentHost::new_session_with_handles_and_max_turns(
+            cwd,
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring().with_background_task_auto_wake(false),
+            Some(if reason == Stationarity { 20 } else { steps }),
+        );
+        let tasks = h.tasks().unwrap();
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "verify".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        let receipt = h.subscribe_turn_report("limit");
+        let out = prompt_and_wait(&h, "limit", "test").await;
+        assert!(
+            matches!(&out,TurnOutcome::Error{message} if message.contains("后台任务验证未完成")),
+            "{out:?}"
+        );
+        let report = h.receive_turn_report(receipt).await.unwrap().unwrap();
+        assert_eq!(report.reason, Some(reason));
+        assert_eq!(report.unresolved[0].task_id, id);
+        assert_eq!(probe.captured_requests().len(), steps as usize);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_steer_precedes_first_reminder() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut scripts = vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![completed_event("early")],
+    }];
+    scripts.extend((0..4).map(|_| completed_text("again")));
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let tasks = h.tasks().unwrap();
+    tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "verify".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let mut ev = h.subscribe().unwrap();
+    let original = send_prompt(&h, "original", "verify", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let key = wait_running_key(&mut ev, "original").await;
+    let steer = send_prompt(
+        &h,
+        "s1",
+        "focus",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key,
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].inject).await;
+    release.notify_one();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), original)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Error { .. }
+    ));
+    assert_eq!(
+        steer.await.unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "original".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 5);
+    assert!(!requests[1].items.iter().any(
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+    ));
+    assert!(requests[2].items.iter().any(
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+    ));
 }

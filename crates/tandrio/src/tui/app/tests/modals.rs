@@ -6093,6 +6093,8 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
         .unwrap()
         .as_millis() as u64;
     let t_terminal = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "task-term-1".into(),
         tool_call_id: None,
         owner_session_id: None,
@@ -6109,10 +6111,13 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
         log_availability: LogAvailability::Available,
         output_bytes: 512,
         tail_preview: "Finished".into(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
     let t_running = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "task-run-1".into(),
         tool_call_id: None,
         owner_session_id: None,
@@ -6129,10 +6134,13 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
         log_availability: LogAvailability::Available,
         output_bytes: 1024,
         tail_preview: "running tests...".into(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
     let t_draining = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "task-drain-1".into(),
         tool_call_id: None,
         owner_session_id: None,
@@ -6149,6 +6157,7 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
         log_availability: LogAvailability::Incomplete("draining output".into()),
         output_bytes: 64,
         tail_preview: String::new(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6196,6 +6205,8 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
 
     let mut v = TuiView::headless_for_test(100, 30);
     let t_running = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "task-live-1".into(),
         tool_call_id: None,
         owner_session_id: None,
@@ -6212,10 +6223,13 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
         log_availability: LogAvailability::Available,
         output_bytes: 128 * 1024,
         tail_preview: "watching...".into(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
     let t_terminal = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "task-done-2".into(),
         tool_call_id: None,
         owner_session_id: None,
@@ -6232,6 +6246,7 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
         log_availability: LogAvailability::Available,
         output_bytes: 10,
         tail_preview: "done\n".into(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6385,6 +6400,8 @@ fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
 
     let mut v = TuiView::headless_for_test(110, 30);
     let t1 = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "t1".into(),
         tool_call_id: None,
         owner_session_id: Some("sess-root".into()),
@@ -6401,10 +6418,13 @@ fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
         log_availability: LogAvailability::Available,
         output_bytes: 10,
         tail_preview: String::new(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
     let t2 = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "t2".into(),
         tool_call_id: None,
         owner_session_id: Some("sess-build".into()),
@@ -6421,6 +6441,7 @@ fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
         log_availability: LogAvailability::Available,
         output_bytes: 20,
         tail_preview: String::new(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };
@@ -6514,6 +6535,8 @@ fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
 
     // Refreshing tasks with duplicate task IDs across owners preserves composite selection
     let dup_root = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "shared-id".into(),
         owner_session_id: Some("sess-root".into()),
         owner_agent_path: Some("/root".into()),
@@ -6521,6 +6544,8 @@ fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
         ..t1
     };
     let dup_build = TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "shared-id".into(),
         owner_session_id: Some("sess-build".into()),
         owner_agent_path: Some("/root/build".into()),
@@ -6555,6 +6580,8 @@ fn tasks_overlay_handles_wheel_scroll_and_blocks_paste_and_selection() {
     let parent_scroll_before = v.scroll;
 
     let mk_task = |id: &str, started_at_ms: u64| tools::TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: id.into(),
         tool_call_id: None,
         owner_session_id: Some("sess-root".into()),
@@ -6571,6 +6598,7 @@ fn tasks_overlay_handles_wheel_scroll_and_blocks_paste_and_selection() {
         log_availability: tools::LogAvailability::Available,
         output_bytes: 0,
         tail_preview: String::new(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: false,
     };
@@ -6668,6 +6696,8 @@ fn tasks_overlay_handles_wheel_scroll_and_blocks_paste_and_selection() {
 fn tasks_log_page_scrolls_wrapped_single_long_line_via_synced_wrap_width() {
     let mut v = TuiView::headless_for_test(90, 24);
     let task = tools::TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: "t-wrap".into(),
         tool_call_id: None,
         owner_session_id: Some("sess-root".into()),
@@ -6684,6 +6714,7 @@ fn tasks_log_page_scrolls_wrapped_single_long_line_via_synced_wrap_width() {
         log_availability: tools::LogAvailability::Available,
         output_bytes: 0,
         tail_preview: String::new(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: false,
     };
@@ -7396,6 +7427,7 @@ fn changes_panel_formats_sorted_rows_states_scroll_and_esc() {
     assert!(!buffer_has(&v, "Turn changes unavailable"));
 
     v.apply_event(&SessionEvent::TurnEnded {
+        report: None,
         prompt_id: "turn-1".into(),
         outcome: shell::TurnOutcome::Completed {
             final_text: "done".into(),
@@ -7775,6 +7807,8 @@ fn tasks_overlay_clicks_row_and_avoids_duplicate_footer_hints() {
 
     let mut v = TuiView::headless_for_test(90, 24);
     let mk_task = |id: &str, phase: TaskPhase| TaskRecordSnapshot {
+        origin: tools::TaskOrigin::Background,
+        detached: false,
         id: id.into(),
         tool_call_id: None,
         owner_session_id: None,
@@ -7791,6 +7825,7 @@ fn tasks_overlay_clicks_row_and_avoids_duplicate_footer_hints() {
         log_availability: LogAvailability::Available,
         output_bytes: 64,
         tail_preview: String::new(),
+        observed: None,
         needs_model_delivery: false,
         origin_branch_active: true,
     };

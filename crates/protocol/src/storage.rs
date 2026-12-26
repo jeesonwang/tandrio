@@ -187,7 +187,41 @@ pub fn item_heap_bytes(item: &ConversationItem, copying: bool) -> usize {
             .saturating_add(text(&v.recipient_session_id, copying))
             .saturating_add(text(&v.recipient_path, copying))
             .saturating_add(optional(&v.turn_id, copying))
-            .saturating_add(text(&v.body, copying)),
+            .saturating_add(text(&v.body, copying))
+            .saturating_add(
+                v.background_tasks
+                    .as_ref()
+                    .map_or(0, |report| report.heap_bytes(copying)),
+            ),
         ConversationItem::TurnAborted(v) => text(&v.reason, copying),
+    }
+}
+
+impl crate::BackgroundTaskReport {
+    /// Heap retained by this report, or needed for a clone when copying.
+    pub fn heap_bytes(&self, copying: bool) -> usize {
+        [
+            &self.detached_running,
+            &self.detached_finished,
+            &self.unresolved,
+        ]
+        .into_iter()
+        .fold(text(&self.owner_agent_path, copying), |bytes, group| {
+            let slots = if copying {
+                group.len()
+            } else {
+                group.capacity()
+            };
+            group.iter().fold(
+                bytes.saturating_add(
+                    slots.saturating_mul(size_of::<crate::BackgroundTaskReportEntry>()),
+                ),
+                |total, entry| {
+                    total
+                        .saturating_add(text(&entry.task_id, copying))
+                        .saturating_add(optional(&entry.command_summary, copying))
+                },
+            )
+        })
     }
 }

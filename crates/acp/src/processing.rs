@@ -436,11 +436,24 @@ pub(crate) fn estimate_with_source(
     } else {
         0
     };
-    let workspace_items = (if !child
+    // A terminal is prepaid before its report is known. Keep a prepared
+    // update and its copy plus two send slots per outstanding frame. A v2
+    // notice or fallback child update can overlap the final state update.
+    let workspace_items = (if matches!(leaf, SessionEvent::TurnEnded { .. }) {
+        if child || flavor == ProtocolFlavor::V2 {
+            6
+        } else {
+            4
+        }
+    } else if crate::events::background_report(leaf).is_some() {
+        // Nested inbox reports also cross one forwarding envelope per level.
+        4usize.saturating_add(depth)
+    } else if !child
         && matches!(
             leaf,
             SessionEvent::ImagesOmitted | SessionEvent::Notice { .. } | SessionEvent::Error { .. }
-        ) {
+        )
+    {
         4
     } else {
         0
@@ -483,6 +496,81 @@ pub(crate) fn estimate_with_source(
 #[cfg(test)]
 mod background_source_tests {
     use super::*;
+
+    #[test]
+    fn bg_contract_completion_prepares_report_slots_before_outcome_is_known() {
+        for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+            let end = |report| SessionEvent::TurnEnded {
+                prompt_id: "verify".into(),
+                outcome: shell::TurnOutcome::Empty,
+                report,
+            };
+            let prepaid = estimate(&end(None), 0, None, flavor, true, 0, usize::MAX);
+            let report = protocol::BackgroundTaskReport {
+                owner_agent_path: "/root".into(),
+                reason: Some(protocol::BackgroundReportReason::ReminderLimit),
+                ..Default::default()
+            };
+            let actual = estimate(
+                &end(Some(report.into())),
+                0,
+                None,
+                flavor,
+                true,
+                0,
+                usize::MAX,
+            );
+            assert_eq!(prepaid.workspace_items, actual.workspace_items);
+            let frames = if flavor == ProtocolFlavor::V2 { 2 } else { 1 };
+            assert!(prepaid.workspace_items >= 2 + 2 * frames);
+            assert!(actual.workspace_bytes > prepaid.workspace_bytes);
+        }
+    }
+
+    #[test]
+    fn bg_contract_nested_result_slots_are_prepaid_while_idle() {
+        let event = SessionEvent::SubagentTranscript {
+            agent_id: "child".into(),
+            correlation: shell::AgentEventCorrelation {
+                root_session_id: "root".into(),
+                parent_session_id: Some("root".into()),
+                session_id: "child".into(),
+                agent_path: "/root/child".into(),
+                turn_id: None,
+                tool_call_id: None,
+            },
+            event: Box::new(SessionEvent::AgentMessageReceived {
+                message_id: "turn-result:worker:turn".into(),
+                sender_path: "/root/child/worker".into(),
+                body: String::new(),
+                is_result: true,
+                truncated: false,
+                background_tasks: Some(protocol::BackgroundTaskReport {
+                    owner_agent_path: "/root/child/worker".into(),
+                    reason: Some(protocol::BackgroundReportReason::MissingReport),
+                    ..Default::default()
+                }),
+            }),
+            source: None,
+            generation: 1,
+            written: None,
+        };
+        for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+            let cost = estimate(&event, 0, None, flavor, true, 0, usize::MAX);
+            let budget = protocol::ContentBudget::new(5, cost.workspace_bytes + 4096);
+            let workspace = protocol::ContentWorkspace::reserve_with_items(
+                &budget,
+                cost.workspace_items,
+                cost.workspace_bytes,
+            )
+            .unwrap();
+            let pressure = budget.try_reserve(5 - cost.workspace_items, 0).unwrap();
+            let forwarded = workspace.take(1, 0).unwrap();
+            let delivery = workspace.take(4, 0).unwrap();
+            drop((delivery, forwarded, pressure, workspace));
+            assert_eq!(budget.snapshot().items, 0);
+        }
+    }
 
     #[test]
     fn background_child_source_registration_has_a_prepaid_item() {

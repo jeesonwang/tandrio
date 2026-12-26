@@ -52,6 +52,7 @@ impl RouteUsageAdmission {
 pub use crate::commands::ChatRequest;
 
 pub struct ChatRewindGuard {
+    observations: crate::usage::ObservationBook,
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
     /// Keeps the history lease until rewind abort/commit finishes.
     #[allow(dead_code)]
@@ -64,6 +65,9 @@ pub struct ChatRewindGuard {
 }
 
 impl ChatRewindGuard {
+    pub fn observations(&self) -> &crate::usage::ObservationBook {
+        &self.observations
+    }
     pub fn conversation_tmp(&self) -> &Path {
         &self.conversation_tmp
     }
@@ -132,6 +136,9 @@ impl Drop for ChatRewindGuard {
 
 #[derive(Clone)]
 pub struct ChatStateHandle {
+    #[cfg(any(test, feature = "test-support"))]
+    observation_gate: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
+    task_delivery: Arc<tokio::sync::Mutex<()>>,
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
     path: PathBuf,
     persistent_path: Option<PathBuf>,
@@ -422,12 +429,16 @@ impl ChatStateHandle {
                         skipped_raw_lines: Vec::new(),
                     };
                     let next_prompt_index = crate::rewind::next_index_from_items(&items).max(1);
-                    let meta = usage::SessionMeta::new(
+                    let mut meta = usage::SessionMeta::new(
                         next_prompt_index,
                         items.len() as u64,
                         TokenLedger::default(),
                     );
-                    let (notices, _) = usage::reconcile_notice_book(&meta, &items);
+                    meta.reset_for_history_fork(&items);
+                    if !meta.notice_receipts.is_empty() {
+                        usage::write_meta_atomic(&usage::meta_path_for(&path), &meta)?;
+                    }
+                    let (notices, _) = usage::reconcile_notice_keys(&meta, &items);
                     Self::start(
                         path.clone(),
                         Some(path),
@@ -700,7 +711,7 @@ impl ChatStateHandle {
         ledger: TokenLedger,
         next_prompt_index: u64,
         history_epoch: u64,
-        notices: NoticeBook,
+        mut notices: NoticeBook,
         cache_lineage: CacheLineage,
         lease: Option<SessionWriteLease>,
         budget: Option<Arc<protocol::ContentBudget>>,
@@ -727,9 +738,16 @@ impl ChatStateHandle {
             tool_result_bindings,
             budget.as_ref(),
         )?;
-        let rewind = persistent_path
+        let archive = persistent_path
             .as_deref()
-            .and_then(|p| persist::load_rewind_history_transcript(p).ok().flatten());
+            .map(persist::load_rewind_history_transcript)
+            .transpose();
+        let archive_failed = archive.is_err();
+        let rewind = archive.ok().flatten().flatten();
+        let archive_failed = archive_failed
+            || rewind
+                .as_ref()
+                .is_some_and(|r| r.skipped_terminated_line || r.malformed_tail.is_some());
         let rewind_history = match rewind {
             Some(r) => crate::history_items::HistoryItems::adopt_with_identities(
                 r.items,
@@ -739,8 +757,28 @@ impl ChatStateHandle {
             )?,
             None => crate::history_items::HistoryItems::adopt(Vec::new(), budget.as_ref())?,
         };
+        if let Some(session) = persistent_path.as_deref() {
+            let mut changed = crate::session_transactions::migrate_fork_notices(
+                session,
+                &items,
+                &rewind_history,
+                &mut notices,
+                budget.clone(),
+            )?;
+            changed |= notices.drop_inherited_claims();
+            changed |= notices.repair_bg_memberships(&rewind_history, &items);
+            if changed {
+                // Publish under the writer lease before exposing the mailbox.
+                let meta =
+                    usage::SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone())
+                        .with_book(history_epoch, &notices)
+                        .with_cache_lineage(cache_lineage.clone());
+                usage::write_meta_atomic(&usage::meta_path_for(session), &meta)?;
+            }
+        }
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let state = actor::WriterInitialState {
+            archive_failed,
             items,
             rewind_history,
             ledger,
@@ -757,6 +795,9 @@ impl ChatStateHandle {
             }
         };
         Ok(Self {
+            #[cfg(any(test, feature = "test-support"))]
+            observation_gate: Arc::default(),
+            task_delivery: Arc::default(),
             cmd_tx,
             path,
             persistent_path,
@@ -1176,6 +1217,21 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Install a verified, request-only projection without editing the JSONL.
+    pub async fn bind_fork_boundary(&self, original: String, projected: String) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::BindForkBoundary {
+                boundary: crate::compact::ForkBoundary {
+                    original,
+                    projected,
+                },
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn build_request(
         &self,
         tools: Vec<ToolSpec>,
@@ -1237,6 +1293,16 @@ impl ChatStateHandle {
     /// Paid immutable snapshot; Clone shares its actual allocation.
     pub async fn items_owned(&self) -> ChatResult<crate::HistorySnapshot> {
         self.items().await
+    }
+
+    pub async fn task_history(
+        &self,
+    ) -> ChatResult<(crate::HistorySnapshot, crate::usage::ObservationBook)> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::TaskHistory { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
     pub async fn rewind_history(&self) -> ChatResult<crate::HistorySnapshot> {
@@ -1335,6 +1401,70 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn gate_next_observation(&self) -> oneshot::Sender<bool> {
+        let (release, gate) = oneshot::channel();
+        *self.observation_gate.lock().unwrap() = Some(gate);
+        release
+    }
+
+    // Enqueue synchronously. Even a ready response must not overtake this command.
+    pub fn record_observation(
+        &self,
+        batch: tools::ObservationBatch,
+    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
+        self.observation_command(batch, false)
+    }
+
+    pub fn lookup_observation(
+        &self,
+        batch: tools::ObservationBatch,
+    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
+        self.observation_command(batch, true)
+    }
+
+    fn observation_command(
+        &self,
+        batch: tools::ObservationBatch,
+        lookup_only: bool,
+    ) -> impl std::future::Future<Output = ChatResult<tools::SubmissionAnchor>> + 'static {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ChatCommand::RecordObservation {
+            batch,
+            lookup_only,
+            reply,
+            #[cfg(any(test, feature = "test-support"))]
+            gate: if lookup_only {
+                None
+            } else {
+                self.observation_gate.lock().unwrap().take()
+            },
+        });
+        async move { rx.await.map_err(|_| ChatError::ActorClosed)? }
+    }
+
+    /// Serialize competing terminal tool and notice writes through receipt settlement.
+    pub async fn lock_task_delivery(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.task_delivery.lock().await
+    }
+
+    /// Read the committed sequence for this exact ordered batch, including compacted rows.
+    pub async fn lookup_background_task_notice(
+        &self,
+        delivery_id: &str,
+        task_ids: &[String],
+    ) -> ChatResult<Option<u64>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::LookupBackgroundTaskNotice {
+                delivery_id: delivery_id.to_owned(),
+                task_ids: task_ids.to_vec(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn append_background_task_notice(
         &self,
         notice: BackgroundTaskNoticeDraft,
@@ -1342,6 +1472,39 @@ impl ChatStateHandle {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::AppendBackgroundTaskNotice { notice, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Query the exact durable version before retrying an uncertain write.
+    pub async fn inspect_result(
+        &self,
+        draft: AgentMessageDraft,
+    ) -> ChatResult<usage::ResultInspection> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::InspectResult {
+                draft: Box::new(draft),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Return unobserved host reports in the recipient's history order.
+    pub async fn pending_results(&self) -> ChatResult<Vec<protocol::AgentMessageItem>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PendingResults { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Retire protected bodies only for the versions actually submitted.
+    pub async fn observe_results(&self, receipts: Vec<protocol::ResultReceipt>) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ObserveResults { receipts, reply })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
@@ -1596,9 +1759,19 @@ impl ChatStateHandle {
         new_items: Vec<protocol::ConversationItem>,
         txn_id: String,
     ) -> ChatResult<ChatRewindGuard> {
+        self.prepare_task_rewind(new_items, txn_id, vec![]).await
+    }
+
+    pub async fn prepare_task_rewind(
+        &self,
+        new_items: Vec<protocol::ConversationItem>,
+        txn_id: String,
+        task_origins: Vec<(String, String)>,
+    ) -> ChatResult<ChatRewindGuard> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::PrepareRewind {
+                task_origins,
                 items: new_items,
                 txn_id: txn_id.clone(),
                 reply,
@@ -1606,6 +1779,7 @@ impl ChatStateHandle {
             .map_err(|_| ChatError::ActorClosed)?;
         let info = rx.await.map_err(|_| ChatError::ActorClosed)??;
         Ok(ChatRewindGuard {
+            observations: info.observations,
             cmd_tx: self.cmd_tx.clone(),
             supervisor: self.supervisor.clone(),
             txn_id,
@@ -1672,7 +1846,7 @@ fn load_validated_ledger(
 ) -> (TokenLedger, u64, u64, NoticeBook, CacheLineage) {
     let fallback = || {
         let meta = usage::SessionMeta::new(1, items.len() as u64, TokenLedger::default());
-        let (notices, _) = usage::reconcile_notice_book(&meta, items);
+        let (notices, _) = usage::reconcile_notice_keys(&meta, items);
         (
             TokenLedger::default(),
             1,
@@ -1704,7 +1878,7 @@ fn load_validated_ledger(
                 return fallback();
             }
             let item_count = items.len() as u64;
-            let (notices, invalidate) = usage::reconcile_notice_book(&meta, items);
+            let (notices, invalidate) = usage::reconcile_notice_keys(&meta, items);
             let mut ledger = meta.usage;
             ledger.clear_incomplete_if_no_input_history();
             if meta.jsonl_item_count > item_count || ledger.usage_anchor_item_count > item_count {
@@ -1764,7 +1938,7 @@ async fn reconcile_prompt_index(
         if let Err(error) = usage::write_meta_atomic(
             &usage::meta_path_for(path),
             &usage::SessionMeta::new(next, items.len() as u64, ledger.clone())
-                .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone())
+                .with_book(history_epoch, notices)
                 .with_cache_lineage(cache_lineage.clone()),
         ) {
             tracing::warn!(error = %error, "failed to persist reconciled prompt index");

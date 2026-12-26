@@ -701,6 +701,17 @@ pub trait AgentControl: Send + Sync {
     /// or file bytes.
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError>;
 
+    /// Host display only. Require the same path, child session and last turn
+    /// as the row selected by the user.
+    fn last_turn_background_report(
+        &self,
+        _target_path: &str,
+        _session_id: &str,
+        _turn_id: &str,
+    ) -> Option<protocol::BackgroundTaskReport> {
+        None
+    }
+
     fn agent_cwd(&self, _target_path: &str) -> Option<std::path::PathBuf> {
         None
     }

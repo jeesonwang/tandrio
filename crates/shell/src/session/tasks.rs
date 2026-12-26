@@ -3,23 +3,11 @@ use std::collections::HashMap;
 use protocol::{BackgroundTaskNoticeDraft, BackgroundTaskNoticeEntry, BackgroundTaskNoticeStatus};
 use tools::{LogAvailability, TaskCompleteEvent, TaskRegistry, TaskStartEvent, TerminationReason};
 
+pub(super) const NOTICE_SEQ_BYTES: usize = r#","notice_seq":18446744073709551615"#.len();
 pub const DEFAULT_MAX_NOTICE_ENTRIES: usize = 16;
 pub const DEFAULT_MAX_NOTICE_BYTES: usize = 16 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeliveryProofKind {
-    NoticeSeq(u64),
-    ToolResultCallId(String),
-    /// Settled before restart without an inline proof in live history
-    /// (e.g. already absorbed into a compaction summary). Do not requeue on rewind.
-    RestoredSettled,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeliveryProof {
-    pub prompt_index: Option<u64>,
-    pub kind: DeliveryProofKind,
-}
+pub use tools::{DeliveryProof, DeliveryProofKind, ObservationProof, SubmissionAnchor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryState {
@@ -38,14 +26,37 @@ pub struct SessionTaskRecord {
     pub origin_branch_active: bool,
     pub completion: Option<TaskCompleteEvent>,
     pub delivery: DeliveryState,
+    pub observed: Option<ObservationProof>,
     pub failed_delivery_id: Option<String>,
 }
 
+type ObservationVersion = (bool, DeliveryState, Option<ObservationProof>);
+#[derive(Clone)]
+pub(super) struct CheckVersion {
+    branch: u64,
+    rows: Vec<(String, bool, Option<ObservationVersion>)>,
+}
+
 pub struct SessionTaskCoordinator {
+    owner_session_id: Option<String>,
+    branch: u64,
+    pending_observation: Option<tools::ObservationBatch>,
+    deferred: Option<Vec<DeferredEvent>>,
+    quarantined: std::collections::HashSet<String>,
+    // A verified, log-only failure can be acknowledged as unverified. It
+    // never becomes a confirmed termination or a successful tool result.
+    recovered_failures: std::collections::HashSet<String>,
+    history_registry: Option<TaskRegistry>,
+    settled: tokio::sync::watch::Sender<()>,
     tasks: HashMap<String, SessionTaskRecord>,
     task_order: Vec<String>,
     last_committed_prompt_index: Option<u64>,
     auto_wake_suppressed: bool,
+}
+
+enum DeferredEvent {
+    Started(TaskStartEvent, Option<u64>, bool),
+    Completed(Box<TaskCompleteEvent>),
 }
 
 impl Default for SessionTaskCoordinator {
@@ -72,9 +83,155 @@ fn is_task_observation_call(call: &protocol::ToolCall) -> bool {
     trimmed.eq_ignore_ascii_case("get_task_output") || trimmed.eq_ignore_ascii_case("kill_task")
 }
 
+fn validated_tool_proofs(
+    result: &protocol::ToolResultItem,
+    rows: &serde_json::Value,
+) -> Vec<DeliveryProof> {
+    let Some(meta) = tools::parse_executed_tool_metadata(result.display.as_ref()) else {
+        return vec![];
+    };
+    if meta.origin != tools::ExecutedToolOrigin::Builtin {
+        return vec![];
+    }
+    let Some(observations) = result
+        .display
+        .as_ref()
+        .and_then(|d| d.get("task_observations"))
+        .and_then(|v| serde_json::from_value::<Vec<tools::TaskObservation>>(v.clone()).ok())
+    else {
+        return vec![];
+    };
+    let mut proofs = serde_json::from_value::<Vec<DeliveryProof>>(rows.clone()).unwrap_or_default();
+    proofs.retain(|proof| {
+        let DeliveryProofKind::Builtin {
+            operation,
+            bridged,
+            batch_id,
+            assistant_offset,
+            raw_index,
+            tool_call_id,
+            result_id,
+        } = &proof.kind
+        else {
+            return false;
+        };
+        let name = match operation {
+            tools::TaskOperation::GetTaskOutput => "get_task_output",
+            tools::TaskOperation::KillTask => "kill_task",
+        };
+        meta.name == name
+            && meta.bridged == *bridged
+            && !batch_id.is_empty()
+            && !result_id.is_empty()
+            && tool_call_id == &result.tool_call_id
+            && observations.iter().any(|o| {
+                o.task_id == proof.task_id
+                    && o.operation == *operation
+                    && o.bridged == *bridged
+                    && o.tool_call_id.as_ref() == Some(tool_call_id)
+                    && o.terminal.is_some()
+                    && !o.cleanup_unconfirmed
+                    && o.batch_id.as_ref().is_none_or(|id| {
+                        id == batch_id
+                            && o.assistant_offset == Some(*assistant_offset)
+                            && o.raw_index == Some(*raw_index)
+                    })
+                    && o.visible_proof.as_ref().is_some_and(|v| {
+                        !v.line.is_empty()
+                            && result
+                                .content
+                                .get(v.offset..v.offset.saturating_add(v.line.len()))
+                                == Some(v.line.as_str())
+                    })
+            })
+    });
+    proofs
+}
+
+fn legacy_launch(
+    result: &protocol::ToolResultItem,
+    call: Option<&protocol::ToolCall>,
+) -> Option<(String, String)> {
+    let meta = tools::parse_executed_tool_metadata(result.display.as_ref())?;
+    let display = chat::usage::background_launch(result)?;
+    let call = call?;
+    let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+    let args = if meta.bridged
+        && call.name == "tool_call"
+        && args["name"].as_str()?.eq_ignore_ascii_case("bash")
+    {
+        &args["arguments"]
+    } else if !meta.bridged && call.name == "bash" {
+        &args
+    } else {
+        return None;
+    };
+    args["block_until_ms"].as_u64()?;
+    let id = display.task_id?;
+    if args["command"].as_str()? != display.command {
+        return None;
+    }
+    Some((id, display.command))
+}
+
+fn typed_terminal_matches(
+    result: &protocol::ToolResultItem,
+    snap: &tools::TaskRecordSnapshot,
+) -> bool {
+    result
+        .display
+        .as_ref()
+        .and_then(|d| d.get("task_observations"))
+        .and_then(|v| serde_json::from_value::<Vec<tools::TaskObservation>>(v.clone()).ok())
+        .is_some_and(|rows| {
+            rows.iter()
+                .any(|o| o.task_id == snap.id && o.terminal == snap.termination)
+        })
+}
+
+fn retained_observation(
+    view: &chat::usage::ObservationBook,
+    proof: &DeliveryProof,
+) -> Option<ObservationProof> {
+    view.submissions
+        .iter()
+        .filter_map(|(id, b)| {
+            let a = &b.anchor;
+            if a.submit_seq == 0
+                || a.submit_seq > view.high_water
+                || a.branch_id > view.branch_id
+                || id != &a.request_id
+                || a.turn_id.is_empty()
+                || id.is_empty()
+                || Some(&a.session_id) != proof.owner_session_id.as_ref()
+            {
+                return None;
+            }
+            let delivery = b.deliveries.iter().find(|p| {
+                p.branch <= a.branch_id
+                    && p.owner_session_id == proof.owner_session_id
+                    && p.task_id == proof.task_id
+                    && p.kind == proof.kind
+            })?;
+            Some(ObservationProof {
+                anchor: a.clone(),
+                delivery: delivery.clone(),
+            })
+        })
+        .min_by_key(|o| o.anchor.submit_seq)
+}
+
 impl SessionTaskCoordinator {
     pub fn new() -> Self {
         Self {
+            owner_session_id: None,
+            branch: 0,
+            pending_observation: None,
+            deferred: None,
+            quarantined: Default::default(),
+            recovered_failures: Default::default(),
+            history_registry: None,
+            settled: tokio::sync::watch::channel(()).0,
             tasks: HashMap::new(),
             task_order: Vec::new(),
             last_committed_prompt_index: None,
@@ -82,7 +239,6 @@ impl SessionTaskCoordinator {
         }
     }
 
-    // Keep rewind proofs for the same bounded history as the log store.
     // A tool result can precede its completion event; keep that binding
     // until the event arrives so it cannot trigger a duplicate notice.
     fn prune_history(&mut self) {
@@ -96,17 +252,27 @@ impl SessionTaskCoordinator {
             .filter_map(|id| {
                 let record = &self.tasks[id];
                 let completion = record.completion.as_ref()?;
-                matches!(
-                    record.delivery,
-                    DeliveryState::Delivered { .. } | DeliveryState::DiscardedBranch
-                )
+                (!self.quarantined.contains(id)
+                    && (record.observed.is_some()
+                        || matches!(record.delivery, DeliveryState::DiscardedBranch)))
                 .then_some((completion.snapshot.finished_at_ms, id))
             })
             .collect();
-        settled.sort_by_key(|(finished, _)| *finished);
         let excess = settled.len().saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        // The log prunes by finish time, memory by completion sequence, and
+        // waiters can pin either. Keep validated proofs for their entire union.
+        // Only history absent from both stores can be trimmed to the limit.
+        if let Some(registry) = &self.history_registry {
+            let retained: std::collections::HashSet<_> = registry.known_ids().into_iter().collect();
+            settled.retain(|(_, id)| !retained.contains(*id));
+        }
+        settled.sort_by_key(|(finished, _)| *finished);
         for (_, id) in settled.into_iter().take(excess) {
             self.tasks.remove(id);
+            self.recovered_failures.remove(id);
         }
         self.task_order.retain(|id| self.tasks.contains_key(id));
     }
@@ -119,6 +285,22 @@ impl SessionTaskCoordinator {
         items: &[protocol::ConversationItem],
         registry: &TaskRegistry,
     ) {
+        self.restore_with_view(snapshots, items, registry, &Default::default());
+    }
+
+    pub(super) fn restore_with_view(
+        &mut self,
+        snapshots: &[tools::TaskRecordSnapshot],
+        items: &[protocol::ConversationItem],
+        registry: &TaskRegistry,
+        view: &chat::usage::ObservationBook,
+    ) {
+        self.branch = view.branch_id;
+        self.history_registry = Some(registry.clone());
+        self.owner_session_id = registry.owner_session_id();
+        let records: HashMap<_, _> = snapshots.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut launches = std::collections::HashSet::new();
+        let mut evictable = std::collections::HashSet::new();
         let mut prompt_index = None;
         let mut call_turns = HashMap::new();
         let mut synthetic_calls = HashMap::new();
@@ -149,9 +331,12 @@ impl SessionTaskCoordinator {
                         saw_result = false;
                     }
                     for call in &assistant.tool_calls {
+                        calls.entry(call.id.as_str()).or_default().push_back(call);
+                        if !matches!(call.name.as_str(), "bash" | "tool_call") {
+                            continue;
+                        }
                         call_turns.insert(call.id.clone(), prompt_index);
                         synthetic_calls.insert(call.id.clone(), synthetic_wake);
-                        calls.entry(call.id.as_str()).or_default().push_back(call);
                     }
                 }
                 protocol::ConversationItem::BackendToolCall(call) => {
@@ -161,69 +346,77 @@ impl SessionTaskCoordinator {
                 protocol::ConversationItem::BackgroundTaskNotice(notice) => {
                     synthetic_wake = true;
                     for entry in &notice.entries {
-                        proofs.insert(
-                            entry.task_id.clone(),
-                            DeliveryProof {
-                                prompt_index,
-                                kind: DeliveryProofKind::NoticeSeq(notice.notice_seq),
+                        let Some(snap) = records.get(entry.task_id.as_str()) else {
+                            continue;
+                        };
+                        let expected = completion_to_notice_entry(
+                            &snap.id,
+                            &TaskCompleteEvent {
+                                id: snap.id.clone(),
+                                snapshot: (*snap).clone(),
                             },
                         );
+                        if notice.notice_seq == 0
+                            || notice.delivery_id.is_empty()
+                            || entry.status != expected.status
+                            || entry.exit_code != expected.exit_code
+                            || entry.signal != expected.signal
+                            || entry.cleanup_unconfirmed != snap.cleanup_unconfirmed
+                        {
+                            continue;
+                        }
+                        proofs.entry(entry.task_id.clone()).or_insert_with(|| {
+                            self.proof(
+                                &entry.task_id,
+                                prompt_index,
+                                DeliveryProofKind::Notice {
+                                    delivery_id: notice.delivery_id.clone(),
+                                    notice_seq: notice.notice_seq,
+                                },
+                            )
+                        });
                     }
                 }
-                protocol::ConversationItem::ToolResult(result) if result.ok != Some(false) => {
+                protocol::ConversationItem::ToolResult(result) => {
                     saw_result = true;
                     let matched_call = calls
                         .get_mut(result.tool_call_id.as_str())
                         .and_then(|queue| queue.pop_front());
-                    let is_task_obs = if let Some(meta) =
-                        tools::parse_executed_tool_metadata(result.display.as_ref())
+                    if let Some((id, command)) = legacy_launch(result, matched_call) {
+                        launches.insert((id, result.tool_call_id.clone(), command));
+                    }
+                    if let Some(rows) = result.display.as_ref().and_then(|d| d.get("task_delivery"))
                     {
-                        meta.origin == tools::ExecutedToolOrigin::Builtin
-                            && matches!(meta.name.as_str(), "get_task_output" | "kill_task")
-                    } else if result
-                        .display
-                        .as_ref()
-                        .and_then(|d| d.get("type"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("mcp")
-                    {
-                        false
-                    } else {
-                        matched_call.is_some_and(is_task_observation_call)
-                    };
-                    if !is_task_obs {
+                        for proof in validated_tool_proofs(result, rows) {
+                            if proof.owner_session_id == self.owner_session_id
+                                && proof.branch <= self.branch
+                                && records.get(proof.task_id.as_str()).is_some_and(|snap| {
+                                    snap.confirmed_termination().is_some()
+                                        && typed_terminal_matches(result, snap)
+                                })
+                            {
+                                proofs.entry(proof.task_id.clone()).or_insert(proof);
+                            }
+                        }
                         continue;
                     }
-                    let Some(display) = result.display.as_ref().and_then(|d| {
-                        serde_json::from_value::<tools::ToolDisplayData>(d.clone()).ok()
-                    }) else {
+                    if !matched_call.is_some_and(is_task_observation_call) {
+                        continue;
+                    }
+                    let Some((id, code)) = chat::usage::legacy_task_exit(result) else {
                         continue;
                     };
-                    let tools::ToolDisplayData::Task(display) = display else {
-                        continue;
-                    };
-                    for task in &display.tasks {
-                        if matches!(
-                            task.status,
-                            tools::ToolDisplayStatus::Running | tools::ToolDisplayStatus::NotFound
-                        ) {
-                            continue;
-                        }
-                        if display.tasks.len() > 1
-                            && (result.content.len() > tools::MAX_DISPLAY_BYTES
-                                || !result.content.contains(&format!("=== {} ===", task.id)))
-                        {
-                            continue;
-                        }
-                        proofs.insert(
-                            task.id.clone(),
-                            DeliveryProof {
+                    if records.get(id.as_str()).is_some_and(|snap| {
+                        snap.termination == Some(TerminationReason::Exited(code))
+                            && !snap.cleanup_unconfirmed
+                    }) {
+                        proofs.entry(id.clone()).or_insert_with(|| {
+                            self.proof(
+                                &id,
                                 prompt_index,
-                                kind: DeliveryProofKind::ToolResultCallId(
-                                    result.tool_call_id.clone(),
-                                ),
-                            },
-                        );
+                                DeliveryProofKind::ToolResultCallId(result.tool_call_id.clone()),
+                            )
+                        });
                     }
                 }
                 _ => {}
@@ -234,34 +427,72 @@ impl SessionTaskCoordinator {
             if self.tasks.contains_key(&snap.id) {
                 continue;
             }
-            let proof = proofs.remove(&snap.id);
-            let origin_active = snap.origin_branch_active
-                && snap
-                    .tool_call_id
-                    .as_ref()
-                    .is_none_or(|id| call_turns.contains_key(id));
-            if !origin_active && snap.origin_branch_active {
-                registry.set_origin_branch_active(&snap.id, false);
-                if snap.needs_model_delivery {
-                    registry.release_undelivered_slot(&snap.id);
+            if snap.origin == tools::TaskOrigin::CleanupOnly {
+                registry.release_undelivered_slot(&snap.id);
+                evictable.insert(snap.id.clone());
+                continue;
+            }
+            let discarded = view.discarded_tasks.contains(&snap.id);
+            let same_owner = snap.owner_session_id == self.owner_session_id;
+            let verified_launch = same_owner
+                && snap.owner_session_id.is_some()
+                && snap.tool_call_id.as_ref().is_some_and(|call| {
+                    launches.contains(&(snap.id.clone(), call.clone(), snap.command.clone()))
+                });
+            let verified_legacy = snap.origin == tools::TaskOrigin::Unknown && verified_launch;
+            let known_call = snap
+                .tool_call_id
+                .as_ref()
+                .is_some_and(|id| !id.is_empty() && call_turns.contains_key(id));
+            let registered = snap.origin == tools::TaskOrigin::Background
+                && (known_call || verified_launch || self.owner_session_id.is_none());
+            if !same_owner
+                || (!discarded && (!snap.origin_branch_active || !(registered || verified_legacy)))
+            {
+                tracing::warn!(task_id=%snap.id,"unverified background task origin, retaining for inspection only");
+                registry.force_reclaim_undelivered_slot(&snap.id);
+                self.quarantined.insert(snap.id.clone());
+                continue;
+            }
+            if verified_legacy {
+                if let Some(store) = registry.log_store() {
+                    store.promote_recovered_background(&snap.id);
                 }
             }
-            let delivery = if !origin_active {
+            if !discarded
+                && self.owner_session_id.is_some()
+                && snap.phase == tools::TaskPhase::Terminal
+                && snap.confirmed_termination().is_none()
+                && registry.is_log_only(&snap.id)
+            {
+                self.recovered_failures.insert(snap.id.clone());
+            }
+            let origin_active = !discarded;
+            let mut observed = None;
+            let delivery = if discarded {
+                registry.set_origin_branch_active(&snap.id, false);
+                registry.release_undelivered_slot(&snap.id);
+                evictable.insert(snap.id.clone());
                 DeliveryState::DiscardedBranch
-            } else if let Some(proof) = proof {
-                if snap.needs_model_delivery {
-                    registry.mark_delivered(&snap.id);
+            } else if let Some(proof) = proofs
+                .remove(&snap.id)
+                .filter(|_| snap.phase == tools::TaskPhase::Terminal)
+            {
+                if self.can_observe(snap, Some(&proof)) {
+                    observed = retained_observation(view, &proof);
                 }
-                DeliveryState::Delivered { proof }
-            } else if snap.needs_model_delivery {
-                DeliveryState::Pending
-            } else {
+                if let Some(o) = &observed {
+                    registry.mark_observed(o.clone());
+                    evictable.insert(snap.id.clone());
+                } else {
+                    registry.reclaim_delivery(&snap.id, true);
+                }
                 DeliveryState::Delivered {
-                    proof: DeliveryProof {
-                        prompt_index: None,
-                        kind: DeliveryProofKind::RestoredSettled,
-                    },
+                    proof: observed.as_ref().map_or(proof, |o| o.delivery.clone()),
                 }
+            } else {
+                registry.force_reclaim_undelivered_slot(&snap.id);
+                DeliveryState::Pending
             };
             let started_turn_prompt_index = snap
                 .tool_call_id
@@ -284,13 +515,19 @@ impl SessionTaskCoordinator {
                     completion: (snap.phase == tools::TaskPhase::Terminal).then(|| {
                         TaskCompleteEvent {
                             id: snap.id.clone(),
-                            snapshot: snap.clone(),
+                            snapshot: registry
+                                .record_snapshot(&snap.id)
+                                .unwrap_or_else(|| snap.clone()),
                         }
                     }),
                     delivery,
+                    observed,
                     failed_delivery_id: None,
                 },
             );
+        }
+        if let Some(store) = registry.log_store() {
+            store.finish_recovery(&evictable);
         }
         if !snapshots.is_empty() {
             self.auto_wake_suppressed = true;
@@ -304,6 +541,23 @@ impl SessionTaskCoordinator {
         current_prompt_index: Option<u64>,
         in_synthetic_wake: bool,
     ) {
+        if let Some(queue) = &mut self.deferred {
+            queue.push(DeferredEvent::Started(
+                ev,
+                current_prompt_index,
+                in_synthetic_wake,
+            ));
+            return;
+        }
+        if self.quarantined.contains(&ev.id) || ev.origin != tools::TaskOrigin::Background {
+            return;
+        }
+        if self.owner_session_id.is_none() {
+            self.owner_session_id = ev.owner_session_id.clone();
+        }
+        if ev.owner_session_id.is_some() && ev.owner_session_id != self.owner_session_id {
+            return;
+        }
         if let Some(record) = self.tasks.get_mut(&ev.id) {
             record.origin_bash_call_id = ev.tool_call_id;
             if current_prompt_index.is_some() || record.started_turn_prompt_index.is_none() {
@@ -312,10 +566,7 @@ impl SessionTaskCoordinator {
             if in_synthetic_wake || !record.started_in_synthetic_wake {
                 record.started_in_synthetic_wake = in_synthetic_wake;
             }
-            record.origin_branch_active = true;
-            if !matches!(record.delivery, DeliveryState::Delivered { .. }) {
-                record.delivery = DeliveryState::Pending;
-            }
+            // A late start must not undo a reservation, delivery, or branch discard.
         } else {
             self.task_order.push(ev.id.clone());
             self.tasks.insert(
@@ -328,6 +579,7 @@ impl SessionTaskCoordinator {
                     origin_branch_active: true,
                     completion: None,
                     delivery: DeliveryState::Pending,
+                    observed: None,
                     failed_delivery_id: None,
                 },
             );
@@ -335,6 +587,23 @@ impl SessionTaskCoordinator {
     }
 
     pub fn on_task_completed(&mut self, ev: TaskCompleteEvent) {
+        if let Some(queue) = &mut self.deferred {
+            queue.push(DeferredEvent::Completed(Box::new(ev)));
+            return;
+        }
+        if self.quarantined.contains(&ev.id) || ev.snapshot.origin != tools::TaskOrigin::Background
+        {
+            return;
+        }
+        if self.owner_session_id.is_none() {
+            self.owner_session_id = ev.snapshot.owner_session_id.clone();
+        }
+        if !ev.snapshot.origin_branch_active
+            || (ev.snapshot.owner_session_id.is_some()
+                && ev.snapshot.owner_session_id != self.owner_session_id)
+        {
+            return;
+        }
         if let Some(record) = self.tasks.get_mut(&ev.id) {
             record.completion = Some(ev);
         } else {
@@ -350,6 +619,7 @@ impl SessionTaskCoordinator {
                     origin_branch_active: true,
                     completion: Some(ev),
                     delivery: DeliveryState::Pending,
+                    observed: None,
                     failed_delivery_id: None,
                 },
             );
@@ -357,6 +627,131 @@ impl SessionTaskCoordinator {
         self.prune_history();
     }
 
+    fn proof(
+        &self,
+        task_id: &str,
+        prompt_index: Option<u64>,
+        kind: DeliveryProofKind,
+    ) -> DeliveryProof {
+        DeliveryProof {
+            owner_session_id: self.owner_session_id.clone(),
+            branch: self.branch,
+            task_id: task_id.to_owned(),
+            prompt_index,
+            kind,
+        }
+    }
+
+    pub(super) fn tool_proofs(
+        &mut self,
+        registry: &TaskRegistry,
+        observations: &[tools::TaskObservation],
+        prompt_index: Option<u64>,
+        batch_id: &str,
+        index: usize,
+    ) -> Vec<DeliveryProof> {
+        let owner = registry.owner_session_id();
+        if self.owner_session_id.is_none() {
+            self.owner_session_id = owner.clone();
+        }
+        if owner != self.owner_session_id {
+            return Vec::new();
+        }
+        let result_id = uuid::Uuid::now_v7().to_string();
+        observations
+            .iter()
+            .filter(|o| o.visible_proof.is_some() && o.terminal.is_some() && !o.cleanup_unconfirmed)
+            .map(|o| {
+                self.proof(
+                    &o.task_id,
+                    prompt_index,
+                    DeliveryProofKind::Builtin {
+                        operation: o.operation,
+                        bridged: o.bridged,
+                        batch_id: o.batch_id.clone().unwrap_or_else(|| batch_id.to_owned()),
+                        assistant_offset: o.assistant_offset.unwrap_or_default(),
+                        raw_index: o.raw_index.unwrap_or(index),
+                        tool_call_id: o.tool_call_id.clone().unwrap_or_default(),
+                        result_id: result_id.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Only the first committed row on the active branch owns notice deduplication.
+    pub fn record_delivery(&mut self, proof: DeliveryProof) -> bool {
+        if self.deferred.is_some()
+            || self.quarantined.contains(&proof.task_id)
+            || proof.owner_session_id != self.owner_session_id
+            || proof.branch != self.branch
+            || proof.task_id.is_empty()
+        {
+            return false;
+        }
+        let id = &proof.task_id;
+        let current = self.tasks.get(id);
+        if current.is_some_and(|r| {
+            !r.origin_branch_active
+                || matches!(
+                    r.delivery,
+                    DeliveryState::Delivered { .. } | DeliveryState::DiscardedBranch
+                )
+        }) {
+            return false;
+        }
+        match &proof.kind {
+            DeliveryProofKind::Notice {
+                delivery_id,
+                notice_seq,
+            } => {
+                let reserved = current.is_some_and(|r| {
+                    matches!(&r.delivery,
+                    DeliveryState::Reserved{delivery_id:d} if d==delivery_id)
+                });
+                if *notice_seq == 0 || !reserved {
+                    return false;
+                }
+            }
+            DeliveryProofKind::Builtin {
+                batch_id,
+                result_id,
+                ..
+            } if !batch_id.is_empty() && !result_id.is_empty() => {}
+            _ => return false,
+        }
+        self.install_delivery(proof);
+        true
+    }
+
+    fn install_delivery(&mut self, proof: DeliveryProof) {
+        if let Some(record) = self.tasks.get_mut(&proof.task_id) {
+            record.delivery = DeliveryState::Delivered { proof };
+            record.failed_delivery_id = None;
+        } else {
+            let id = proof.task_id.clone();
+            self.task_order.push(id.clone());
+            self.tasks.insert(
+                id.clone(),
+                SessionTaskRecord {
+                    task_id: id,
+                    origin_bash_call_id: None,
+                    started_turn_prompt_index: proof.prompt_index,
+                    started_in_synthetic_wake: false,
+                    origin_branch_active: true,
+                    completion: None,
+                    delivery: DeliveryState::Delivered { proof },
+                    observed: None,
+                    failed_delivery_id: None,
+                },
+            );
+        }
+        self.settled.send_replace(());
+        self.prune_history();
+    }
+
+    /// Compatibility for fixtures modelling pre-anchor transcripts.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn on_terminal_tool_result_persisted(
         &mut self,
         task_ids: &[String],
@@ -364,39 +759,21 @@ impl SessionTaskCoordinator {
         prompt_index: Option<u64>,
         registry: &TaskRegistry,
     ) {
-        for task_id in task_ids {
-            let proof = DeliveryProof {
-                prompt_index,
-                kind: DeliveryProofKind::ToolResultCallId(tool_call_id.to_string()),
-            };
-            if let Some(record) = self.tasks.get_mut(task_id) {
-                match &record.delivery {
-                    DeliveryState::Pending | DeliveryState::Reserved { .. } => {
-                        record.delivery = DeliveryState::Delivered { proof };
-                        record.failed_delivery_id = None;
-                        registry.mark_delivered(task_id);
-                    }
-                    DeliveryState::Delivered { .. } | DeliveryState::DiscardedBranch => {}
-                }
-            } else {
-                self.task_order.push(task_id.clone());
-                self.tasks.insert(
-                    task_id.clone(),
-                    SessionTaskRecord {
-                        task_id: task_id.clone(),
-                        origin_bash_call_id: None,
-                        started_turn_prompt_index: prompt_index,
-                        started_in_synthetic_wake: false,
-                        origin_branch_active: true,
-                        completion: None,
-                        delivery: DeliveryState::Delivered { proof },
-                        failed_delivery_id: None,
-                    },
-                );
-                registry.mark_delivered(task_id);
+        for id in task_ids {
+            if self.tasks.get(id).is_none_or(|r| {
+                matches!(
+                    r.delivery,
+                    DeliveryState::Pending | DeliveryState::Reserved { .. }
+                )
+            }) {
+                self.install_delivery(self.proof(
+                    id,
+                    prompt_index,
+                    DeliveryProofKind::ToolResultCallId(tool_call_id.to_string()),
+                ));
+                registry.mark_delivered(id);
             }
         }
-        self.prune_history();
     }
 
     pub fn reserve_next_batch(
@@ -404,35 +781,139 @@ impl SessionTaskCoordinator {
         max_entries: usize,
         max_bytes: usize,
     ) -> Option<(BackgroundTaskNoticeDraft, Vec<String>)> {
-        let mut pending_ids = Vec::new();
-        for id in &self.task_order {
-            if let Some(record) = self.tasks.get(id) {
-                if record.origin_branch_active
+        self.reserve_from(&self.pending_tasks(), max_entries, max_bytes, false)
+    }
+
+    pub(super) fn reserve_wake_batch(
+        &mut self,
+    ) -> Option<(BackgroundTaskNoticeDraft, Vec<String>)> {
+        self.reserve_from(
+            &self.pending_tasks(),
+            DEFAULT_MAX_NOTICE_ENTRIES,
+            DEFAULT_MAX_NOTICE_BYTES,
+            true,
+        )
+    }
+
+    pub(super) fn pending_tasks(&self) -> Vec<String> {
+        self.task_order
+            .iter()
+            .filter(|id| {
+                let record = &self.tasks[*id];
+                record.origin_branch_active
                     && record.completion.is_some()
-                    && matches!(record.delivery, DeliveryState::Pending)
-                {
-                    pending_ids.push(id.clone());
-                }
+                    && matches!(
+                        record.delivery,
+                        DeliveryState::Pending | DeliveryState::Reserved { .. }
+                    )
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn input_tasks(&self) -> Vec<String> {
+        let mut ids = self.pending_tasks();
+        ids.sort_by_key(|id| {
+            self.tasks[id]
+                .completion
+                .as_ref()
+                .is_some_and(|c| c.snapshot.detached)
+        });
+        ids
+    }
+
+    /// A previous writer may have lost its receipt after the JSONL commit.
+    pub(super) fn reconcile_retry(
+        &mut self,
+        delivery_id: &str,
+        task_ids: &[String],
+        notice_seq: u64,
+        registry: &TaskRegistry,
+    ) {
+        for id in task_ids {
+            let Some(record) = self.tasks.get_mut(id) else {
+                continue;
+            };
+            if record.failed_delivery_id.as_deref() == Some(delivery_id)
+                && matches!(record.delivery, DeliveryState::Pending)
+            {
+                record.delivery = DeliveryState::Reserved {
+                    delivery_id: delivery_id.to_owned(),
+                };
             }
         }
-        if pending_ids.is_empty() {
+        self.commit_batch_delivered(
+            task_ids,
+            delivery_id,
+            notice_seq,
+            self.last_committed_prompt_index,
+            registry,
+        );
+    }
+
+    pub(super) fn in_flight(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        if self.deferred.is_some() {
+            return Some(self.settled.subscribe());
+        }
+        self.tasks
+            .values()
+            .any(|r| matches!(r.delivery, DeliveryState::Reserved { .. }))
+            .then(|| self.settled.subscribe())
+    }
+
+    pub(super) fn reserve_from(
+        &mut self,
+        fixed: &[String],
+        max_entries: usize,
+        max_bytes: usize,
+        auto_wake: bool,
+    ) -> Option<(BackgroundTaskNoticeDraft, Vec<String>)> {
+        if self.deferred.is_some() || max_entries == 0 || self.in_flight().is_some() {
             return None;
         }
-
+        let max_entries = max_entries.min(DEFAULT_MAX_NOTICE_ENTRIES);
+        // Reserve space for the chat actor's largest serialized notice_seq.
+        let max_bytes = max_bytes
+            .min(DEFAULT_MAX_NOTICE_BYTES)
+            .checked_sub(NOTICE_SEQ_BYTES)?;
+        let pending_ids: Vec<_> = fixed
+            .iter()
+            .filter(|id| {
+                self.tasks.get(*id).is_some_and(|r| {
+                    r.origin_branch_active
+                        && r.completion.is_some()
+                        && matches!(r.delivery, DeliveryState::Pending)
+                })
+            })
+            .collect();
         let total_pending = pending_ids.len();
         let mut included_ids = Vec::new();
         let mut entries = Vec::new();
-        // A retry must contain only members of the original failed batch: the
-        // chat actor may already have committed that delivery ID before its
-        // metadata write failed, and will then return the original receipt.
-        let reusable_delivery_id = self.tasks.get(&pending_ids[0])?.failed_delivery_id.clone();
+        let first = self.tasks.get(*pending_ids.first()?)?;
+        let detached = first.completion.as_ref()?.snapshot.detached;
+        let reusable_delivery_id = first.failed_delivery_id.clone();
+        let retry_size = reusable_delivery_id.as_ref().map(|delivery| {
+            self.tasks
+                .values()
+                .filter(|r| r.failed_delivery_id.as_ref() == Some(delivery))
+                .count()
+        });
 
         for id in pending_ids {
-            let record = self.tasks.get(&id).unwrap();
+            let record = &self.tasks[id];
             if record.failed_delivery_id != reusable_delivery_id {
+                if reusable_delivery_id.is_some() {
+                    continue;
+                }
                 break;
             }
-            let mut entry = completion_to_notice_entry(&id, record.completion.as_ref().unwrap());
+            // Only checked turns can retry just the ordinary tasks at finish.
+            // Interactive wakes and input flushes share one ordered queue.
+            let completion = record.completion.as_ref()?;
+            if !auto_wake && completion.snapshot.detached != detached {
+                break;
+            }
+            let mut entry = completion_to_notice_entry(id, completion);
 
             if !entries.is_empty() && entries.len() >= max_entries {
                 break;
@@ -446,7 +927,9 @@ impl SessionTaskCoordinator {
             let candidate_draft = BackgroundTaskNoticeDraft {
                 delivery_id: "00000000-0000-0000-0000-000000000000".to_string(),
                 entries: candidate_entries,
-                remaining_pending: total_pending.saturating_sub(entries.len() + 1),
+                // A retry keeps its members even if later completions add digits
+                // to the remainder. Only the emitted draft uses the actual count.
+                remaining_pending: tools::MAX_UNDELIVERED_TASKS.max(total_pending),
                 summary: format!("{} background task(s) completed", entries.len() + 1),
             };
             let candidate_bytes = serde_json::to_vec(&candidate_draft)
@@ -484,10 +967,10 @@ impl SessionTaskCoordinator {
             }
 
             entries.push(entry);
-            included_ids.push(id);
+            included_ids.push(id.clone());
         }
 
-        if included_ids.is_empty() {
+        if included_ids.is_empty() || retry_size.is_some_and(|size| size != included_ids.len()) {
             return None;
         }
 
@@ -526,27 +1009,22 @@ impl SessionTaskCoordinator {
         registry: &TaskRegistry,
     ) {
         for id in batch_ids {
-            if let Some(record) = self.tasks.get_mut(id) {
-                let is_matching_reserved = matches!(
-                    &record.delivery,
-                    DeliveryState::Reserved { delivery_id: d_id } if d_id == delivery_id
-                );
-                if is_matching_reserved {
-                    record.delivery = DeliveryState::Delivered {
-                        proof: DeliveryProof {
-                            prompt_index,
-                            kind: DeliveryProofKind::NoticeSeq(notice_seq),
-                        },
-                    };
-                    record.failed_delivery_id = None;
-                    registry.mark_delivered(id);
-                }
+            let proof = self.proof(
+                id,
+                prompt_index,
+                DeliveryProofKind::Notice {
+                    delivery_id: delivery_id.to_owned(),
+                    notice_seq,
+                },
+            );
+            if self.record_delivery(proof) {
+                registry.mark_delivered(id);
             }
         }
-        self.prune_history();
     }
 
     pub fn rollback_reservation(&mut self, batch_ids: &[String], delivery_id: &str) {
+        self.settled.send_replace(());
         for id in batch_ids {
             if let Some(record) = self.tasks.get_mut(id) {
                 let is_matching_reserved = matches!(
@@ -562,7 +1040,8 @@ impl SessionTaskCoordinator {
     }
 
     pub fn has_pending_for_wake(&self) -> bool {
-        !self.auto_wake_suppressed
+        self.deferred.is_none()
+            && !self.auto_wake_suppressed
             && self.tasks.values().any(|t| {
                 t.origin_branch_active
                     && t.completion.is_some()
@@ -594,8 +1073,103 @@ impl SessionTaskCoordinator {
         self.last_committed_prompt_index = index;
     }
 
+    // The registry revision protects immutable task data. Retain only the
+    // coordinator fields needed for a cheap, allocation-free commit check.
+    pub(super) fn check_version(
+        &self,
+        owner: Option<&str>,
+        records: &[tools::TaskRecordSnapshot],
+    ) -> CheckVersion {
+        let rows = records
+            .iter()
+            .filter(|t| {
+                t.origin == tools::TaskOrigin::Background
+                    && t.origin_branch_active
+                    && t.owner_session_id.as_deref() == owner
+            })
+            .map(|t| {
+                let local = self.tasks.get(&t.id);
+                (
+                    t.id.clone(),
+                    self.quarantined.contains(&t.id),
+                    local.map(|r| {
+                        (
+                            r.origin_branch_active,
+                            r.delivery.clone(),
+                            r.observed.clone(),
+                        )
+                    }),
+                )
+            })
+            .collect();
+        CheckVersion {
+            branch: self.branch,
+            rows,
+        }
+    }
+
+    pub(super) fn matches_version(&self, version: &CheckVersion) -> bool {
+        self.branch == version.branch
+            && version.rows.iter().all(|(id, quarantined, row)| {
+                self.quarantined.contains(id) == *quarantined
+                    && match (row, self.tasks.get(id)) {
+                        (None, None) => true,
+                        (Some((active, delivery, observed)), Some(now)) => {
+                            *active == now.origin_branch_active
+                                && *delivery == now.delivery
+                                && *observed == now.observed
+                        }
+                        _ => false,
+                    }
+            })
+    }
+
+    // Only a host notice can convey an unrecoverable failure. A tool
+    // returning AlreadyExited has no knowledge of the old process group.
+    fn can_observe(&self, task: &tools::TaskRecordSnapshot, proof: Option<&DeliveryProof>) -> bool {
+        task.confirmed_termination().is_some()
+            || (task.phase == tools::TaskPhase::Terminal
+                && self.recovered_failures.contains(&task.id)
+                && proof.is_none_or(|p| matches!(p.kind, DeliveryProofKind::Notice { .. })))
+    }
+
+    /// Project one registry cut, including registrations whose events are in flight.
+    pub(super) fn check_snapshot(
+        &self,
+        owner: Option<&str>,
+        records: &[tools::TaskRecordSnapshot],
+    ) -> super::background_finish::TaskCheckSnapshot {
+        let mut snapshot = super::background_finish::TaskCheckSnapshot::default();
+        snapshot.branch = self.branch;
+        for task in records {
+            if task.origin != tools::TaskOrigin::Background
+                || !task.origin_branch_active
+                || task.owner_session_id.as_deref() != owner
+                || self.quarantined.contains(&task.id)
+            {
+                continue;
+            }
+            let local = self.tasks.get(&task.id);
+            if local.is_some_and(|r| {
+                !r.origin_branch_active || r.delivery == DeliveryState::DiscardedBranch
+            }) {
+                continue;
+            }
+            let proof = local.and_then(|r| match &r.delivery {
+                DeliveryState::Delivered { proof } => Some(proof),
+                _ => None,
+            });
+            snapshot.push(task, local, self.can_observe(task, proof));
+        }
+        snapshot
+    }
+
     pub fn get_task(&self, task_id: &str) -> Option<&SessionTaskRecord> {
         self.tasks.get(task_id)
+    }
+
+    pub(super) fn quarantined_count(&self) -> usize {
+        self.quarantined.len()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -616,52 +1190,143 @@ impl SessionTaskCoordinator {
             .count()
     }
 
+    pub(super) fn begin_rewind(&mut self) {
+        self.deferred = Some(Vec::new());
+    }
+
+    pub(super) fn replay_deferred(&mut self) {
+        self.settled.send_replace(());
+        for event in self.deferred.take().unwrap_or_default() {
+            match event {
+                DeferredEvent::Started(ev, index, wake) => self.on_task_started(ev, index, wake),
+                DeferredEvent::Completed(ev) => self.on_task_completed(*ev),
+            }
+        }
+    }
+
     pub fn on_rewind_committed(
         &mut self,
         target_prompt_index: u64,
         surviving_items: &[protocol::ConversationItem],
         registry: &tools::TaskRegistry,
     ) {
+        let view = chat::usage::ObservationBook {
+            branch_id: self.branch + 1,
+            ..Default::default()
+        };
+        self.commit_rewind_view(target_prompt_index, surviving_items, registry, &view);
+    }
+
+    pub(super) fn commit_rewind_view(
+        &mut self,
+        target_prompt_index: u64,
+        surviving_items: &[protocol::ConversationItem],
+        registry: &TaskRegistry,
+        view: &chat::usage::ObservationBook,
+    ) {
         let mut surviving_tool_call_ids = std::collections::HashSet::new();
-        let mut surviving_notice_seqs = std::collections::HashSet::new();
+        self.pending_observation = None;
+        self.branch = view.branch_id;
+        self.replay_deferred();
+        // A start may still be queued in the actor when the registry commits.
+        for id in &view.discarded_tasks {
+            if !self.tasks.contains_key(id) {
+                if let Some(snap) = registry.record_snapshot(id) {
+                    self.on_task_started(
+                        TaskStartEvent {
+                            id: id.clone(),
+                            origin: snap.origin,
+                            detached: snap.detached,
+                            command: snap.command,
+                            description: snap.description,
+                            cwd: snap.cwd,
+                            started_at_ms: snap.started_at_ms,
+                            owner_session_id: snap.owner_session_id,
+                            tool_call_id: snap.tool_call_id,
+                        },
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+        self.settled.send_replace(());
+        let mut surviving_notices = std::collections::HashSet::new();
+        let mut surviving_results = Vec::new();
+        let mut legacy_results = std::collections::HashSet::new();
+        let mut surviving_launches = std::collections::HashSet::new();
         for item in surviving_items {
             match item {
+                protocol::ConversationItem::Assistant(a) => {
+                    surviving_tool_call_ids.extend(a.tool_calls.iter().map(|c| c.id.clone()))
+                }
                 protocol::ConversationItem::BackendToolCall(call) => {
                     surviving_tool_call_ids.insert(call.id.clone());
                 }
                 protocol::ConversationItem::ToolResult(result) => {
+                    if let Some(id) = chat::usage::background_launch(result).and_then(|d| d.task_id)
+                    {
+                        surviving_launches.insert(id);
+                    }
                     surviving_tool_call_ids.insert(result.tool_call_id.clone());
+                    if let Some(rows) = result.display.as_ref().and_then(|d| d.get("task_delivery"))
+                    {
+                        surviving_results.extend(validated_tool_proofs(result, rows));
+                    } else if let Some((task_id, _)) = chat::usage::legacy_task_exit(result) {
+                        // A provider can reuse a call ID for a different task.
+                        legacy_results.insert((&result.tool_call_id, task_id));
+                    }
                 }
                 protocol::ConversationItem::BackgroundTaskNotice(notice) => {
-                    surviving_notice_seqs.insert(notice.notice_seq);
+                    for e in &notice.entries {
+                        surviving_notices.insert((
+                            &notice.delivery_id,
+                            notice.notice_seq,
+                            &e.task_id,
+                        ));
+                    }
                 }
                 _ => {}
             }
         }
 
+        // Releasing even one slot can immediately prune both stores. Protect
+        // every newly unread task first, regardless of hash iteration order.
+        let mut discarded = Vec::new();
+        let mut confirmed = Vec::new();
         for record in self.tasks.values_mut() {
-            let in_pruned_branch = match record.started_turn_prompt_index {
-                None => true, // conservatively discard uncertain branch
-                Some(idx) if idx >= target_prompt_index => true,
-                Some(_) => {
-                    record.started_in_synthetic_wake
-                        && record
-                            .origin_bash_call_id
-                            .as_ref()
-                            .map(|id| !surviving_tool_call_ids.contains(id))
-                            .unwrap_or(true)
-                }
-            };
-
+            let retained_call = surviving_launches.contains(&record.task_id)
+                || record
+                    .origin_bash_call_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && surviving_tool_call_ids.contains(id));
+            let uncertain = record.origin_branch_active
+                && record.started_turn_prompt_index.is_none()
+                && !retained_call
+                && !view.discarded_tasks.contains(&record.task_id);
+            let in_pruned_branch = !record.origin_branch_active
+                || view.discarded_tasks.contains(&record.task_id)
+                || (!retained_call
+                    && (record.started_in_synthetic_wake
+                        || record
+                            .started_turn_prompt_index
+                            .is_none_or(|idx| idx >= target_prompt_index)));
+            record.observed = None;
+            if uncertain && registry.record_snapshot(&record.task_id).is_some() {
+                tracing::warn!(task_id=%record.task_id,"unknown rewind origin; task isolated");
+                self.quarantined.insert(record.task_id.clone());
+                registry.force_reclaim_undelivered_slot(&record.task_id);
+            }
+            if self.quarantined.contains(&record.task_id) {
+                record.origin_branch_active = false;
+                record.delivery = DeliveryState::Pending;
+                record.failed_delivery_id = None;
+                continue;
+            }
             if in_pruned_branch {
                 record.origin_branch_active = false;
                 registry.set_origin_branch_active(&record.task_id, false);
-                if matches!(
-                    record.delivery,
-                    DeliveryState::Pending | DeliveryState::Reserved { .. }
-                ) {
-                    registry.release_undelivered_slot(&record.task_id);
-                }
+                discarded.push(record.task_id.clone());
                 record.delivery = DeliveryState::DiscardedBranch;
                 record.failed_delivery_id = None;
             } else {
@@ -670,15 +1335,28 @@ impl SessionTaskCoordinator {
                 match &record.delivery {
                     DeliveryState::Delivered { proof } => {
                         let proof_survived = match &proof.kind {
-                            DeliveryProofKind::NoticeSeq(seq) => {
-                                surviving_notice_seqs.contains(seq)
+                            DeliveryProofKind::Notice {
+                                delivery_id,
+                                notice_seq,
+                            } => surviving_notices.contains(&(
+                                delivery_id,
+                                *notice_seq,
+                                &record.task_id,
+                            )),
+                            DeliveryProofKind::Builtin { .. } => surviving_results.contains(proof),
+                            DeliveryProofKind::ToolResultCallId(id) => {
+                                legacy_results.contains(&(id, record.task_id.clone()))
                             }
-                            DeliveryProofKind::ToolResultCallId(ref id) => {
-                                surviving_tool_call_ids.contains(id)
-                            }
-                            DeliveryProofKind::RestoredSettled => true,
+                            DeliveryProofKind::RestoredSettled => false,
                         };
-                        if !proof_survived {
+                        if proof_survived {
+                            record.observed = retained_observation(view, proof);
+                            if let Some(observed) = &record.observed {
+                                confirmed.push(observed.clone());
+                            } else {
+                                registry.reclaim_delivery(&record.task_id, true);
+                            }
+                        } else {
                             record.delivery = DeliveryState::Pending;
                             record.failed_delivery_id = None;
                             registry.force_reclaim_undelivered_slot(&record.task_id);
@@ -693,11 +1371,29 @@ impl SessionTaskCoordinator {
             }
         }
 
+        for proof in confirmed {
+            registry.mark_observed(proof);
+        }
+        for id in discarded {
+            registry.release_undelivered_slot(&id);
+        }
+
         self.last_committed_prompt_index = chat::rewind::indexed_prompt_indices(surviving_items)
             .last()
             .copied();
         self.prune_history();
     }
+}
+
+pub(super) fn task_summary(text: &str) -> String {
+    if text.len() <= 128 {
+        return text.to_owned();
+    }
+    let mut end = 128 - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 pub fn completion_to_notice_entry(
@@ -729,7 +1425,10 @@ pub fn completion_to_notice_entry(
         Some(TerminationReason::InterruptedOnRestart) => {
             (BackgroundTaskNoticeStatus::InterruptedOnRestart, None, None)
         }
-        Some(TerminationReason::WaitError(_)) | Some(TerminationReason::Unknown) | None => {
+        Some(TerminationReason::WaitError(_)) => {
+            (BackgroundTaskNoticeStatus::WaitError, None, None)
+        }
+        Some(TerminationReason::Unknown) | None => {
             (BackgroundTaskNoticeStatus::Unknown, None, None)
         }
     };
@@ -737,10 +1436,7 @@ pub fn completion_to_notice_entry(
         .finished_at_ms
         .unwrap_or(snap.started_at_ms)
         .saturating_sub(snap.started_at_ms);
-    let label = snap
-        .description
-        .clone()
-        .unwrap_or_else(|| snap.command.clone());
+    let label = task_summary(snap.description.as_deref().unwrap_or(&snap.command));
     let mut notes = Vec::new();
     if snap.output_drain_incomplete {
         notes.push("output drain incomplete".to_string());
@@ -766,9 +1462,149 @@ pub fn completion_to_notice_entry(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tools::{TaskPhase, TaskRecordSnapshot, TaskRegistry};
+
+    #[test]
+    fn quarantined_count_does_not_change_finish_snapshot() {
+        let registry = TaskRegistry::new();
+        registry.set_owner_session_id("s");
+        let mut c = SessionTaskCoordinator::new();
+        let mut known = dummy_snapshot("known", TerminationReason::Exited(0));
+        known.owner_session_id = Some("s".into());
+        c.on_task_completed(TaskCompleteEvent {
+            id: known.id.clone(),
+            snapshot: known.clone(),
+        });
+        let before = c.check_snapshot(Some("s"), std::slice::from_ref(&known));
+        assert_eq!(before.actions.len(), 1);
+        assert_eq!(c.quarantined_count(), 0);
+
+        // Same owner, but no launch in the restored history for either task.
+        let mut records = vec![known];
+        for id in ["unknown-a", "unknown-b"] {
+            let mut snap = dummy_snapshot(id, TerminationReason::Exited(7));
+            snap.owner_session_id = Some("s".into());
+            records.push(snap);
+        }
+        c.restore_from_history(&records, &[], &registry);
+        assert_eq!(c.quarantined_count(), 2);
+        assert_eq!(c.check_snapshot(Some("s"), &records), before);
+    }
+
+    #[test]
+    fn bg_contract_observed_history_survives_divergent_retention_until_rewind() {
+        use crate::session::background_finish::{
+            evaluate, BackgroundTurnState, CheckCause, CheckDecision, TurnLimits,
+            MAX_BACKGROUND_TASK_REMINDERS_PER_TURN,
+        };
+
+        let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(Default::default()));
+        let registry = TaskRegistry::new().with_log_store(store.clone());
+        registry.set_owner_session_id("s");
+        let mut c = SessionTaskCoordinator::new();
+        let log_limit = tools::task_logs::MAX_DELIVERED_HISTORY;
+        let bound = log_limit + registry.completed_limit();
+        let mut ids = Vec::new();
+        for i in 0..=bound {
+            let id = registry.register_reserved(
+                registry.reserve_capacity().unwrap(),
+                "exit 7".into(),
+                0,
+                Default::default(),
+                None,
+            );
+            let mut snapshot = registry
+                .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            // Reverse wall-clock order without changing the registry's completion sequence.
+            snapshot.finished_at_ms = Some((bound - i) as u64);
+            store.mark_terminal_with_snapshot(&id, snapshot.clone());
+            c.on_task_completed(TaskCompleteEvent {
+                id: id.clone(),
+                snapshot,
+            });
+            c.tasks.get_mut(&id).unwrap().started_turn_prompt_index = Some(1);
+            let seq = i as u64 + 1;
+            let (draft, batch_ids) = c.reserve_next_batch(1, DEFAULT_MAX_NOTICE_BYTES).unwrap();
+            c.commit_batch_delivered(&batch_ids, &draft.delivery_id, seq, Some(2), &registry);
+            let proofs = c
+                .prepare_task_evidence(&registry)
+                .into_iter()
+                .map(|e| e.proof)
+                .collect();
+            let batch = c
+                .begin_observation("s", "turn", &format!("r-{seq}"), proofs)
+                .unwrap();
+            let mut ack = batch.anchor.clone();
+            ack.submit_seq = seq;
+            assert_eq!(c.settle_observation(&batch, ack, &registry), batch_ids);
+            ids.push(id);
+        }
+
+        // The first group is log-only, the last group memory-only, and one
+        // task has expired from both stores and must lose its proof.
+        assert!(registry.is_log_only(&ids[0]));
+        assert!(store.record_snapshot(&ids[bound]).is_none());
+        // A repeated completion for the memory-only tail must not queue a new notice.
+        c.on_task_completed(TaskCompleteEvent {
+            id: ids[bound].clone(),
+            snapshot: registry.record_snapshot(&ids[bound]).unwrap(),
+        });
+        assert!(c.reserve_next_batch(1, DEFAULT_MAX_NOTICE_BYTES).is_none());
+        assert!(registry.record_snapshot(&ids[log_limit]).is_none());
+        assert!(c.get_task(&ids[log_limit]).is_none());
+        assert_eq!(c.tasks.len(), bound);
+        assert_eq!(c.task_order.len(), bound);
+        let (_, owner, records) = registry.versioned_records();
+        assert_eq!(records.len(), bound);
+        let cut = c.check_snapshot(owner.as_deref(), &records);
+        assert_eq!(cut.observed.len(), bound);
+        assert!(cut.report.unresolved.is_empty());
+        assert!(cut.actions.is_empty());
+        assert!(c.prepare_task_evidence(&registry).is_empty());
+
+        // A sidecar alone still cannot authorize finishing. Exhaust the
+        // reminder budget on that cut, then submit the validated one.
+        let log = store.record_snapshot(&ids[0]).unwrap();
+        assert!(log.observed.is_some());
+        let unverified = SessionTaskCoordinator::new().check_snapshot(Some("s"), &[log]);
+        let mut turn = BackgroundTurnState::new(crate::session::TurnKey {
+            prompt_id: "prompt".into(),
+            generation: 1,
+        });
+        let limits = TurnLimits::default();
+        let finish = |sample| CheckCause::Finish {
+            sample,
+            final_text: Some("Tasks failed"),
+        };
+        let max = u64::from(MAX_BACKGROUND_TASK_REMINDERS_PER_TURN);
+        for sample in 1..=max {
+            let CheckDecision::Remind(r) = evaluate(&turn, &unverified, &finish(sample), &limits)
+            else {
+                panic!("unverified log should require a reminder");
+            };
+            assert!(turn.reserve(&r.id));
+            turn.submitted(sample, Some(&r.id), &unverified);
+        }
+        turn.submitted(max + 1, None, &cut);
+        assert_eq!(
+            evaluate(&turn, &cut, &finish(max + 1), &limits),
+            CheckDecision::Allow
+        );
+
+        c.on_rewind_committed(
+            2,
+            &[protocol::ConversationItem::indexed_user("one", 1)],
+            &registry,
+        );
+        assert_eq!(registry.undelivered_count(), bound);
+        assert_eq!(c.pending_count(), bound);
+        let rewound = c.check_snapshot(owner.as_deref(), &registry.record_snapshots());
+        assert!(rewound.observed.is_empty());
+        assert_eq!(rewound.actions.len(), bound);
+    }
 
     #[test]
     fn delivered_history_is_bounded_without_dropping_pending_tasks() {
@@ -782,6 +1618,36 @@ mod tests {
         pending.needs_model_delivery = true;
         history.insert(0, pending);
         coordinator.restore_from_history(&history, &[], &registry);
+        assert_eq!(coordinator.task_order.len(), limit + 2);
+        for record in coordinator.tasks.values_mut() {
+            if record.task_id != "pending" {
+                record.delivery = DeliveryState::Delivered {
+                    proof: DeliveryProof {
+                        owner_session_id: None,
+                        branch: 0,
+                        prompt_index: None,
+                        task_id: record.task_id.clone(),
+                        kind: DeliveryProofKind::Notice {
+                            delivery_id: record.task_id.clone(),
+                            notice_seq: 1,
+                        },
+                    },
+                };
+            }
+            if let DeliveryState::Delivered { proof } = &record.delivery {
+                record.observed = Some(ObservationProof {
+                    delivery: proof.clone(),
+                    anchor: SubmissionAnchor {
+                        session_id: "s".into(),
+                        branch_id: 0,
+                        turn_id: "t".into(),
+                        request_id: "r".into(),
+                        submit_seq: 1,
+                    },
+                });
+            }
+        }
+        coordinator.prune_history();
         assert_eq!(coordinator.task_order.len(), limit + 1);
         assert_eq!(coordinator.tasks.len(), limit + 1);
         assert!(coordinator.get_task("t0").is_none());
@@ -791,8 +1657,10 @@ mod tests {
         ));
     }
 
-    fn dummy_snapshot(id: &str, termination: TerminationReason) -> TaskRecordSnapshot {
+    pub(crate) fn dummy_snapshot(id: &str, termination: TerminationReason) -> TaskRecordSnapshot {
         TaskRecordSnapshot {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: id.to_string(),
             command: "echo test".to_string(),
             description: Some(format!("task {id}")),
@@ -809,9 +1677,205 @@ mod tests {
             log_availability: LogAvailability::Available,
             output_bytes: 42,
             tail_preview: "test\n".to_string(),
+            observed: None,
             needs_model_delivery: false,
             origin_branch_active: true,
         }
+    }
+
+    #[test]
+    fn bg_contract_rewind_proofs_protect_revoked_before_discard() {
+        let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(Default::default()));
+        let registry = TaskRegistry::new().with_log_store(store.clone());
+        let mut c = SessionTaskCoordinator::new();
+        for i in 0..257 {
+            let id = format!("b-{i}");
+            c.on_task_completed(TaskCompleteEvent {
+                id: id.clone(),
+                snapshot: dummy_snapshot(&id, TerminationReason::Exited(7)),
+            });
+        }
+        // Make the first visited record a suffix discard. Its release must
+        // not evict the oldest of the 256 observations about to be revoked.
+        for (i, r) in c.tasks.values_mut().enumerate() {
+            let mut snap = r.completion.as_ref().unwrap().snapshot.clone();
+            snap.finished_at_ms = Some(if i == 0 { 2000 } else { 1500 });
+            store.register_task(&r.task_id, Some(snap));
+            r.started_turn_prompt_index = Some(if i == 0 { 2 } else { 1 });
+            registry.force_reclaim_undelivered_slot(&r.task_id);
+            if i != 0 {
+                let proof = DeliveryProof {
+                    owner_session_id: None,
+                    branch: 0,
+                    prompt_index: Some(2),
+                    task_id: r.task_id.clone(),
+                    kind: DeliveryProofKind::Notice {
+                        delivery_id: format!("d-{i}"),
+                        notice_seq: i as u64,
+                    },
+                };
+                let observed = ObservationProof {
+                    delivery: proof.clone(),
+                    anchor: SubmissionAnchor {
+                        session_id: "s".into(),
+                        branch_id: 0,
+                        turn_id: "t".into(),
+                        request_id: format!("r-{i}"),
+                        submit_seq: i as u64,
+                    },
+                };
+                r.delivery = DeliveryState::Delivered { proof };
+                registry.mark_observed(observed.clone());
+                r.observed = Some(observed);
+            }
+        }
+        assert_eq!(registry.undelivered_count(), 1);
+        c.on_rewind_committed(
+            2,
+            &[protocol::ConversationItem::indexed_user("one", 1)],
+            &registry,
+        );
+        assert_eq!(registry.undelivered_count(), 256);
+        assert_eq!(store.record_snapshots().len(), 257);
+    }
+
+    #[test]
+    fn bg_contract_rewind_proofs_barrier_and_none_anchor() {
+        let registry = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        let mut snap = dummy_snapshot("synthetic", TerminationReason::Exited(7));
+        snap.tool_call_id = Some("launch".into());
+        let event = TaskStartEvent {
+            id: snap.id.clone(),
+            origin: snap.origin,
+            detached: false,
+            command: snap.command.clone(),
+            description: None,
+            cwd: None,
+            started_at_ms: 1,
+            tool_call_id: snap.tool_call_id.clone(),
+            owner_session_id: None,
+        };
+        c.on_task_started(event, None, true);
+        let completion = TaskCompleteEvent {
+            id: snap.id.clone(),
+            snapshot: snap,
+        };
+        c.begin_rewind();
+        c.on_task_completed(completion.clone());
+        assert!(c.get_task("synthetic").unwrap().completion.is_none());
+        assert!(c.reserve_next_batch(16, 16384).is_none());
+        c.replay_deferred();
+        assert_eq!(c.pending_count(), 1);
+        let launch = protocol::ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                name: "bash".into(),
+                arguments: "{}".into(),
+                id: "launch".into(),
+            }],
+        );
+        c.begin_rewind();
+        c.on_task_completed(completion.clone());
+        c.on_rewind_committed(1, &[launch], &registry);
+        assert_eq!(c.pending_count(), 1);
+        c.begin_rewind();
+        c.on_task_completed(completion.clone());
+        let mut view = chat::usage::ObservationBook {
+            branch_id: 2,
+            ..Default::default()
+        };
+        view.discarded_tasks.insert("synthetic".into());
+        c.commit_rewind_view(1, &[], &registry, &view);
+        c.on_task_completed(completion);
+        assert_eq!(c.pending_count(), 0);
+        assert_eq!(
+            c.get_task("synthetic").unwrap().delivery,
+            DeliveryState::DiscardedBranch
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_contract_rewind_proofs_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut snapshots = vec![];
+        let mut history = vec![];
+        for name in [
+            "valid",
+            "cleanup",
+            "missing",
+            "foreign",
+            "mcp",
+            "foreground",
+        ] {
+            let mut snap = dummy_snapshot(name, TerminationReason::Exited(7));
+            snap.owner_session_id = Some(if name == "foreign" { "other" } else { "s" }.into());
+            snap.tool_call_id = Some(name.into());
+            let mut value = serde_json::to_value(&snap).unwrap();
+            if name == "cleanup" {
+                value["origin"] = serde_json::json!("cleanup_only");
+            } else {
+                value.as_object_mut().unwrap().remove("origin");
+            }
+            snapshots.push(value);
+            if name == "missing" {
+                continue;
+            }
+            let args = if name == "foreground" {
+                r#"{"command":"echo test"}"#
+            } else {
+                r#"{"command":"echo test","block_until_ms":0}"#
+            };
+            history.push(protocol::ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: name.into(),
+                    name: "bash".into(),
+                    arguments: args.into(),
+                }],
+            ));
+            let mut display =
+                serde_json::to_value(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                    command: snap.command,
+                    task_id: Some(name.into()),
+                    terminal_id: None,
+                }))
+                .unwrap();
+            display["executed_tool"] = serde_json::json!({"version":1,"name":"bash","origin":if name=="mcp"{"mcp"}else{"builtin"},"bridged":false});
+            let mut result =
+                protocol::ConversationItem::tool_result(name, format!("task_id: {name}"));
+            if let protocol::ConversationItem::ToolResult(r) = &mut result {
+                r.display = Some(display);
+                r.ok = Some(true);
+            }
+            history.push(result);
+        }
+        std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
+        std::fs::write(
+            tools::tasks_meta_path_for(&path),
+            serde_json::to_vec(&snapshots).unwrap(),
+        )
+        .unwrap();
+        let logs = std::sync::Arc::new(
+            tools::TaskLogStore::new_persistent(&path, Default::default()).unwrap(),
+        );
+        let registry = TaskRegistry::new().with_log_store(logs.clone());
+        registry.set_owner_session_id("s");
+        let mut c = SessionTaskCoordinator::new();
+        c.restore_from_history(&logs.recovered_snapshots(), &history, &registry);
+        assert_eq!(registry.undelivered_count(), 5);
+        assert_eq!(c.pending_tasks(), ["valid"]);
+        assert!(!c.has_pending_for_wake());
+        assert_eq!(
+            registry.record_snapshot("valid").unwrap().origin,
+            tools::TaskOrigin::Background
+        );
+        for id in ["cleanup", "missing", "foreign", "mcp", "foreground"] {
+            assert!(c.get_task(id).is_none());
+            assert!(registry.snapshot(id).is_some());
+        }
+        logs.quiesce_for_delete().await;
     }
 
     #[test]
@@ -906,6 +1970,8 @@ mod tests {
 
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-1".into(),
                 command: "echo wake".into(),
                 description: None,
@@ -953,7 +2019,13 @@ mod tests {
             DeliveryState::Delivered {
                 proof: DeliveryProof {
                     prompt_index: Some(2),
-                    kind: DeliveryProofKind::NoticeSeq(100),
+                    owner_session_id: Some("sess-1".into()),
+                    branch: 0,
+                    task_id: "b-1".into(),
+                    kind: DeliveryProofKind::Notice {
+                        delivery_id: draft.delivery_id,
+                        notice_seq: 100
+                    },
                 }
             }
         );
@@ -968,6 +2040,8 @@ mod tests {
         // 2 tasks start and complete
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-1".into(),
                 command: "echo 1".into(),
                 description: None,
@@ -981,6 +2055,8 @@ mod tests {
         );
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-2".into(),
                 command: "echo 2".into(),
                 description: None,
@@ -1028,6 +2104,8 @@ mod tests {
             let id = format!("b-{i}");
             coordinator.on_task_started(
                 TaskStartEvent {
+                    origin: tools::TaskOrigin::Background,
+                    detached: false,
                     id: id.clone(),
                     command: format!("echo {i}"),
                     description: None,
@@ -1099,6 +2177,8 @@ mod tests {
 
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-1".into(),
                 command: "echo test".into(),
                 description: None,
@@ -1140,6 +2220,9 @@ mod tests {
             DeliveryState::Delivered {
                 proof: DeliveryProof {
                     prompt_index: Some(1),
+                    owner_session_id: None,
+                    branch: 0,
+                    task_id: "b-1".into(),
                     kind: DeliveryProofKind::ToolResultCallId("call-gto-1".into()),
                 }
             }
@@ -1152,6 +2235,8 @@ mod tests {
 
         coordinator.on_task_started(
             TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: "b-2".into(),
                 command: "echo 2".into(),
                 description: None,
@@ -1179,7 +2264,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_on_restart_and_compacted_restored_tasks_do_not_requeue_on_rewind() {
+    fn bg_contract_rewind_proofs_interrupted_and_compacted_restore() {
         let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(
             tools::TaskLogConfig::default(),
         ));
@@ -1244,34 +2329,19 @@ mod tests {
 
         let mut c = SessionTaskCoordinator::new();
         c.restore_from_history(&[interrupted, compacted, noticed], &history, &registry);
-        assert_eq!(c.pending_count(), 0);
-        assert_eq!(registry.undelivered_count(), 0);
-
+        assert!(!c.has_pending_for_wake());
+        assert_eq!(c.pending_count(), 2);
+        assert_eq!(registry.undelivered_count(), 3);
         c.on_rewind_committed(2, &before_turn_2, &registry);
-        assert_eq!(
-            c.get_task("interrupted").unwrap().delivery,
-            DeliveryState::Delivered {
-                proof: DeliveryProof {
-                    prompt_index: None,
-                    kind: DeliveryProofKind::RestoredSettled,
-                },
-            }
-        );
-        assert_eq!(
-            c.get_task("compacted").unwrap().delivery,
-            DeliveryState::Delivered {
-                proof: DeliveryProof {
-                    prompt_index: None,
-                    kind: DeliveryProofKind::RestoredSettled,
-                },
-            }
-        );
+        for id in ["interrupted", "compacted"] {
+            assert_eq!(c.get_task(id).unwrap().delivery, DeliveryState::Pending);
+        }
         assert_eq!(
             c.get_task("noticed").unwrap().delivery,
             DeliveryState::Pending
         );
-        assert_eq!(c.pending_count(), 1);
-        assert_eq!(registry.undelivered_count(), 1);
+        assert_eq!(c.pending_count(), 3);
+        assert_eq!(registry.undelivered_count(), 3);
 
         c.on_rewind_committed(1, &[], &registry);
         assert_eq!(
@@ -1290,6 +2360,109 @@ mod tests {
         assert_eq!(registry.undelivered_count(), 0);
     }
 
+    fn make_task_display(tid: &str) -> serde_json::Value {
+        let mut val = serde_json::to_value(tools::ToolDisplayData::Task(tools::TaskDisplay {
+            tasks: vec![tools::TaskItem {
+                id: tid.to_string(),
+                status: tools::ToolDisplayStatus::Completed { exit_code: Some(0) },
+                output: String::new(),
+                output_truncated: false,
+            }],
+        }))
+        .unwrap();
+        val["executed_tool"] = serde_json::json!({
+            "version": 1,
+            "name": "get_task_output",
+            "origin": "builtin",
+            "bridged": true
+        });
+        val
+    }
+
+    #[test]
+    fn bg_contract_legacy_exit_rejects_inconsistent_footer() {
+        for content in [
+            "exit: 0\ntermination_reason: exited (7)",
+            "exit: 7\ntermination_reason: exited (0)",
+            "exit: 0\ntermination_reason: exited (0)\ncleanup_unconfirmed: true\nlog_availability: available",
+            "exit: 0\ntermination_reason: exited (0)\nrunning",
+        ] {
+            let result = protocol::ToolResultItem {
+                tool_call_id: "query".into(),
+                content: content.into(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: Some(make_task_display("task")),
+                control: None,
+            };
+            assert_eq!(chat::usage::legacy_task_exit(&result), None, "{content}");
+        }
+    }
+
+    #[test]
+    fn bg_contract_rewind_proofs_reused_legacy_call_id() {
+        use protocol::{ConversationItem as Item, ToolCall};
+        let mut history = vec![
+            Item::indexed_user("start", 1),
+            Item::assistant(
+                "",
+                vec![ToolCall {
+                    id: "launch".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+        ];
+        let mut snap = dummy_snapshot("target", TerminationReason::Exited(0));
+        snap.tool_call_id = Some("launch".into());
+        let registry = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        let mut cut = 0;
+        for task in ["other", "target"] {
+            if task == "target" {
+                cut = history.len();
+                history.push(Item::indexed_user("check again", 2));
+            }
+            history.push(Item::assistant(
+                "",
+                vec![ToolCall {
+                    id: "reused".into(),
+                    name: "tool_call".into(),
+                    arguments:
+                        serde_json::json!({"name":"get_task_output","arguments":{"task_id":task}})
+                            .to_string(),
+                }],
+            ));
+            history.push(Item::ToolResult(protocol::ToolResultItem {
+                tool_call_id: "reused".into(),
+                // 2e2d3051 snapshot_text, persistent log and incomplete output drain.
+                content: "exit: 0\ntermination_reason: exited (0)\noutput_drain_incomplete: true\nlog_availability: available\noutput_file: /tmp/task.log".into(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: Some(make_task_display(task)),
+                control: None,
+            }));
+        }
+        c.restore_from_history(std::slice::from_ref(&snap), &history, &registry);
+        assert!(matches!(
+            c.get_task("target").unwrap().delivery,
+            DeliveryState::Delivered { .. }
+        ));
+        c.on_rewind_committed(3, &history, &registry);
+        assert!(c.pending_tasks().is_empty());
+        c.on_rewind_committed(2, &history[..cut], &registry);
+        assert_eq!(
+            c.get_task("target").unwrap().delivery,
+            DeliveryState::Pending
+        );
+        assert_eq!(c.pending_tasks(), ["target"]);
+        let mut restarted = SessionTaskCoordinator::new();
+        restarted.restore_from_history(&[snap], &history[..cut], &TaskRegistry::new());
+        assert_eq!(c.pending_tasks(), restarted.pending_tasks());
+    }
+
     #[test]
     fn restore_from_history_recognizes_bridged_casefolded_and_empty_id_task_observation_and_rejects_mcp(
     ) {
@@ -1305,25 +2478,6 @@ mod tests {
         store.register_task(&id_bridged, Some(snap_bridged.clone()));
         store.register_task(&id_mcp, Some(snap_mcp.clone()));
         let registry = TaskRegistry::new().with_log_store(store);
-
-        let make_task_display = |tid: &str| {
-            let mut val = serde_json::to_value(tools::ToolDisplayData::Task(tools::TaskDisplay {
-                tasks: vec![tools::TaskItem {
-                    id: tid.to_string(),
-                    status: tools::ToolDisplayStatus::Completed { exit_code: Some(0) },
-                    output: String::new(),
-                    output_truncated: false,
-                }],
-            }))
-            .unwrap();
-            val["executed_tool"] = serde_json::json!({
-                "version": 1,
-                "name": "get_task_output",
-                "origin": "builtin",
-                "bridged": true
-            });
-            val
-        };
 
         let history = vec![
             protocol::ConversationItem::indexed_user("check", 1),
@@ -1357,7 +2511,9 @@ mod tests {
             ),
             protocol::ConversationItem::ToolResult(protocol::ToolResultItem {
                 tool_call_id: String::new(),
-                content: format!("=== {id_bridged} ==="),
+                // 2e2d3051 snapshot_text, in-memory log.
+                content: "exit: 0\ntermination_reason: exited (0)\nlog_availability: unavailable"
+                    .into(),
                 images: vec![],
                 ok: Some(true),
                 outcome: Some(protocol::InvocationOutcome::Succeeded),
@@ -1427,6 +2583,8 @@ mod notice_budget_regression {
             tools::TaskStatus::Running,
         );
         let start = TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: id.clone(),
             command: "cmd".into(),
             description: None,
@@ -1447,4 +2605,963 @@ mod notice_budget_regression {
         assert!(serde_json::to_vec(&draft).unwrap().len() <= DEFAULT_MAX_NOTICE_BYTES);
         assert!(draft.entries[0].label.ends_with('…'));
     }
+
+    #[test]
+    fn bg_contract_delivery_proof_single_writer_and_retry() {
+        let mut c = SessionTaskCoordinator::new();
+        for id in ["a", "b"] {
+            c.on_task_completed(TaskCompleteEvent {
+                id: id.into(),
+                snapshot: super::tests::dummy_snapshot(id, TerminationReason::Exited(7)),
+            });
+        }
+        let (first, ids) = c.reserve_next_batch(1, 16384).unwrap();
+        assert!(c.reserve_next_batch(16, 16384).is_none());
+        c.rollback_reservation(&ids, &first.delivery_id);
+        let (retry, retried) = c.reserve_next_batch(16, 16384).unwrap();
+        assert_eq!(retry.delivery_id, first.delivery_id);
+        assert_eq!(retried, ids);
+    }
+
+    fn complete(c: &mut SessionTaskCoordinator, id: &str, detached: bool, note: usize) {
+        let mut snapshot = super::tests::dummy_snapshot(id, TerminationReason::Exited(7));
+        snapshot.detached = detached;
+        if note > 0 {
+            snapshot.log_availability = LogAvailability::Incomplete("x".repeat(note));
+        }
+        c.on_task_completed(TaskCompleteEvent {
+            id: id.to_owned(),
+            snapshot,
+        });
+    }
+
+    #[tokio::test]
+    async fn bg_contract_mixed_wake_retry_on_real_input_keeps_membership() {
+        use crate::session::actor::{flush_input_notices, NoticeFlush};
+        let dir = tempfile::tempdir().unwrap();
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("mixed.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let tasks = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        for i in 0..8 {
+            complete(&mut c, &format!("task-{i}"), i % 2 != 0, 3000);
+        }
+        let (draft, ids) = c.reserve_wake_batch().unwrap();
+        assert!(ids.len() > 1 && ids.len() < 8);
+        assert!(
+            serde_json::to_vec(&draft).unwrap().len() + NOTICE_SEQ_BYTES
+                <= DEFAULT_MAX_NOTICE_BYTES
+        );
+        c.rollback_reservation(&ids, &draft.delivery_id);
+        complete(&mut c, "late", false, 0);
+        let fixed = c.pending_tasks();
+        let state = std::sync::Mutex::new(c);
+        let report = flush_input_notices(&state, &chat, &tasks, fixed, usize::MAX, true).await;
+        let NoticeFlush::Committed { receipt, .. } = report.stop else {
+            panic!("mixed retry lost")
+        };
+        assert_eq!(receipt.delivery_id, draft.delivery_id);
+        assert_eq!(report.committed, ids);
+        assert_eq!(report.undelivered.len(), 9 - ids.len());
+    }
+
+    #[test]
+    fn bg_contract_submit_observation_service_budget() {
+        let mut c = SessionTaskCoordinator::new();
+        let registry = TaskRegistry::new();
+        complete(&mut c, "ordinary", false, 0);
+        // Calibrate the combined byte limit with two ordinary entries.
+        // Detachment is not serialized in a notice entry.
+        complete(&mut c, "service", false, 1);
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        assert_eq!(ids.len(), 2);
+        c.rollback_reservation(&ids, &draft.delivery_id);
+        let mut candidate = draft.clone();
+        candidate.remaining_pending = 256;
+        candidate.summary = "2 background task(s) completed".into();
+        let size = serde_json::to_vec(&candidate).unwrap().len();
+        let mut c = SessionTaskCoordinator::new();
+        complete(&mut c, "ordinary", false, 0);
+        complete(&mut c, "service", true, 1 + 16385 - size - NOTICE_SEQ_BYTES);
+        for seq in 1..=2 {
+            let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+            assert_eq!(ids.len(), 1);
+            c.commit_batch_delivered(&ids, &draft.delivery_id, seq, None, &registry);
+        }
+        let evidence = c.prepare_task_evidence(&registry);
+        let scope = protocol::ProviderScope::new(protocol::ApiBackend::Messages, "test", "model");
+        let mut req = protocol::RequestBuilder::adopt(
+            protocol::ConversationRequest::new(scope, vec![], vec![]),
+            None,
+        )
+        .unwrap();
+        let layout = layout_task_evidence(&mut req, &evidence, |r| r.items.len() <= 1).unwrap();
+        assert_eq!(layout.deferred, 1);
+        let visible = visible_task_proofs(&evidence, &req.items);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].task_id, "ordinary");
+        assert!(c.get_task("service").unwrap().observed.is_none());
+        layout_task_evidence(&mut req, &evidence, |_| true).unwrap();
+        assert_eq!(visible_task_proofs(&evidence, &req.items).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn bg_contract_service_backlog_budget_retry_and_fixed_cut() {
+        use crate::session::actor::{flush_input_notices, NoticeFlush};
+        let dir = tempfile::tempdir().unwrap();
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("budget.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let tasks = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        for i in 0..17 {
+            complete(&mut c, &format!("s{i}"), true, 2000);
+        }
+        let (first, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        assert!(ids.len() < 16 && ids.len() > 1);
+        assert_eq!(first.remaining_pending, 17 - ids.len());
+        c.rollback_reservation(&ids, &first.delivery_id);
+        complete(&mut c, "ordinary", false, 0);
+        let fixed = c.input_tasks();
+        complete(&mut c, "late", false, 0);
+        let state = std::sync::Mutex::new(c);
+        let partial = flush_input_notices(&state, &chat, &tasks, fixed, 4096, false).await;
+        assert_eq!(partial.committed, ["ordinary"]);
+        assert_eq!(partial.undelivered.len(), 17);
+        assert!(matches!(partial.stop, NoticeFlush::BudgetBlocked));
+        let rest = flush_input_notices(
+            &state,
+            &chat,
+            &tasks,
+            partial.undelivered,
+            usize::MAX,
+            false,
+        )
+        .await;
+        assert_eq!(rest.committed.len(), 17);
+        assert!(rest.undelivered.is_empty());
+        assert_eq!(state.lock().unwrap().input_tasks(), ["late"]);
+        let history = chat.items().await.unwrap();
+        let notices = history
+            .iter()
+            .filter_map(|item| {
+                if let protocol::ConversationItem::BackgroundTaskNotice(n) = item {
+                    Some(n)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notices[1].delivery_id, first.delivery_id);
+        assert_eq!(notices[1].entries, first.entries);
+        assert!(notices
+            .iter()
+            .all(|n| serde_json::to_vec(n).unwrap().len() <= 16384));
+    }
+
+    #[tokio::test]
+    async fn bg_contract_mixed_failure_same_turn_verification() {
+        use crate::session::actor::{flush_input_notices, NoticeFlush};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let tasks = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        complete(&mut c, "service", true, 0);
+        complete(&mut c, "ordinary", false, 0);
+        let fixed = c.input_tasks();
+        let state = std::sync::Mutex::new(c);
+        chat::persist_fault::fail_stream_partial_write_for(path.clone());
+        let initial = flush_input_notices(&state, &chat, &tasks, fixed, usize::MAX, false).await;
+        let NoticeFlush::WriteFailed { delivery_id, .. } = initial.stop else {
+            panic!("expected a failed input write")
+        };
+        let _ = chat.shutdown_history().await;
+        let chat = chat::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        // Same coordinator and turn, but the finish check requires only ordinary tasks.
+        let retry = flush_input_notices(
+            &state,
+            &chat,
+            &tasks,
+            vec!["ordinary".into()],
+            usize::MAX,
+            false,
+        )
+        .await;
+        assert_eq!(retry.committed, ["ordinary"]);
+        assert!(retry.undelivered.is_empty());
+        let history = chat.items().await.unwrap();
+        assert!(history.iter().any(|item| matches!(
+            item, protocol::ConversationItem::BackgroundTaskNotice(n)
+            if n.delivery_id == delivery_id && n.entries.len() == 1
+        )));
+        let mut c = state.lock().unwrap();
+        assert_eq!(c.pending_tasks(), ["service"]);
+        let evidence = c.prepare_task_evidence(&tasks);
+        let visible = visible_task_proofs(&evidence, &history);
+        let batch = c.begin_observation("s", "turn", "retry", visible).unwrap();
+        let mut ack = batch.anchor.clone();
+        ack.submit_seq = 1;
+        assert_eq!(c.settle_observation(&batch, ack, &tasks), ["ordinary"]);
+        let records = ["ordinary", "service"].map(|id| {
+            c.get_task(id)
+                .unwrap()
+                .completion
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .clone()
+        });
+        let check = c.check_snapshot(None, &records);
+        assert!(check.actions.is_empty());
+        assert_eq!(check.report.detached_finished[0].task_id, "service");
+    }
+
+    #[test]
+    fn bg_contract_wait_error_requires_specific_notice() {
+        let registry = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        c.on_task_completed(TaskCompleteEvent {
+            id: "wait".into(),
+            snapshot: super::tests::dummy_snapshot(
+                "wait",
+                TerminationReason::WaitError("private detail".into()),
+            ),
+        });
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        c.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, &registry);
+        let evidence = c.prepare_task_evidence(&registry);
+        let mut notice = protocol::BackgroundTaskNoticeItem {
+            delivery_id: draft.delivery_id,
+            notice_seq: 1,
+            entries: draft.entries,
+            remaining_pending: 0,
+            summary: draft.summary,
+        };
+        let item = protocol::ConversationItem::BackgroundTaskNotice(notice.clone());
+        assert_eq!(
+            visible_task_proofs(&evidence, std::slice::from_ref(&item)).len(),
+            1
+        );
+        notice.entries[0].status = BackgroundTaskNoticeStatus::Unknown;
+        assert!(visible_task_proofs(
+            &evidence,
+            &[protocol::ConversationItem::BackgroundTaskNotice(notice)]
+        )
+        .is_empty());
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(json.contains("wait_error"));
+        assert!(!json.contains("private detail"));
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_proof_write_failure_and_new_completion() {
+        use crate::session::actor::{flush_input_notices, NoticeFlush};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failed.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let tasks = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        complete(&mut c, "a", false, 0);
+        let fixed = c.input_tasks();
+        let state = std::sync::Mutex::new(c);
+        chat::persist_fault::fail_stream_partial_write_for(path.clone());
+        let report = flush_input_notices(&state, &chat, &tasks, fixed, usize::MAX, false).await;
+        let NoticeFlush::WriteFailed {
+            delivery_id,
+            task_ids,
+            ..
+        } = report.stop
+        else {
+            panic!("expected a failed write")
+        };
+        assert_eq!(report.undelivered, task_ids);
+        assert!(report.committed.is_empty());
+        let _ = chat.shutdown_history().await;
+        let chat = chat::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        let fixed = {
+            let mut c = state.lock().unwrap();
+            complete(&mut c, "b", false, 0);
+            c.input_tasks()
+        };
+        let retry = flush_input_notices(&state, &chat, &tasks, fixed, usize::MAX, true).await;
+        let NoticeFlush::Committed {
+            receipt: retry_receipt,
+            ..
+        } = retry.stop
+        else {
+            panic!("expected a retry")
+        };
+        assert_eq!(retry_receipt.delivery_id, delivery_id);
+        assert_eq!(retry_receipt.task_ids, task_ids);
+        assert_eq!(retry.undelivered, ["b"]);
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_proof_in_flight_then_lost_receipt() {
+        use crate::session::actor::flush_input_notices;
+        let dir = tempfile::tempdir().unwrap();
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("lost.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let tasks = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        complete(&mut c, "old", true, 0);
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        complete(&mut c, "new", false, 0);
+        let fixed = c.input_tasks();
+        let state = std::sync::Mutex::new(c);
+        let flush = flush_input_notices(&state, &chat, &tasks, fixed, 0, false);
+        tokio::pin!(flush);
+        tokio::select! {biased;
+            _=&mut flush=>panic!("must wait for the original writer"),
+            _=tokio::task::yield_now()=>{}
+        }
+        let receipt = chat.append_background_task_notice(draft).await.unwrap();
+        state
+            .lock()
+            .unwrap()
+            .rollback_reservation(&ids, &receipt.delivery_id);
+        let report = flush.await;
+        assert_eq!(report.committed, ["old"]);
+        assert_eq!(report.undelivered, ["new"]);
+        assert_eq!(
+            chat.items()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|i| matches!(i, protocol::ConversationItem::BackgroundTaskNotice(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_proof_race_and_branch_scope() {
+        use crate::session::actor::flush_input_notices;
+        for notice_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let chat = chat::ChatStateHandle::spawn(dir.path().join("race.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            let tasks = TaskRegistry::new();
+            let mut c = SessionTaskCoordinator::new();
+            complete(&mut c, "a", false, 0);
+            let fixed = c.input_tasks();
+            let tool = c.proof(
+                "a",
+                Some(1),
+                DeliveryProofKind::Builtin {
+                    operation: tools::TaskOperation::KillTask,
+                    bridged: true,
+                    batch_id: "batch".into(),
+                    assistant_offset: 0,
+                    raw_index: 1,
+                    tool_call_id: String::new(),
+                    result_id: "result".into(),
+                },
+            );
+            let mut wrong = tool.clone();
+            wrong.owner_session_id = Some("other".into());
+            assert!(!c.record_delivery(wrong));
+            let mut stale = tool.clone();
+            stale.branch += 1;
+            assert!(!c.record_delivery(stale));
+            let state = std::sync::Mutex::new(c);
+            if !notice_first {
+                assert!(state.lock().unwrap().record_delivery(tool.clone()));
+            }
+            let report = flush_input_notices(&state, &chat, &tasks, fixed, usize::MAX, false).await;
+            assert_eq!(report.committed, ["a"]);
+            assert!(!state.lock().unwrap().record_delivery(tool));
+            assert!(!state.lock().unwrap().has_pending_for_wake());
+            let notices = chat
+                .items()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|i| matches!(i, protocol::ConversationItem::BackgroundTaskNotice(_)))
+                .count();
+            assert_eq!(notices, usize::from(notice_first));
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_contract_delivery_proof_retry_compacted_receipt_before_budget() {
+        use crate::session::actor::{flush_input_notices, NoticeFlush};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compact.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let registry = TaskRegistry::new();
+        let mut c = SessionTaskCoordinator::new();
+        complete(&mut c, "old", true, 0);
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        let receipt = chat.append_background_task_notice(draft).await.unwrap();
+        c.rollback_reservation(&ids, &receipt.delivery_id);
+        chat.shutdown_history().await.unwrap();
+        // Compact away the row while retaining the real meta sidecar.
+        let system = serde_json::to_string(&protocol::ConversationItem::system("sys")).unwrap();
+        std::fs::write(&path, format!("{system}\n")).unwrap();
+        let chat = chat::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        complete(&mut c, "new", false, 0);
+        let fixed = c.input_tasks();
+        let state = std::sync::Mutex::new(c);
+        let report = flush_input_notices(&state, &chat, &registry, fixed, 0, false).await;
+        assert_eq!(report.committed, ["old"]);
+        assert_eq!(report.undelivered, ["new"]);
+        assert!(matches!(report.stop, NoticeFlush::BudgetBlocked));
+        {
+            let c = state.lock().unwrap();
+            let DeliveryState::Delivered { proof } = &c.get_task("old").unwrap().delivery else {
+                panic!("missing delivery proof")
+            };
+            assert_eq!(
+                proof.kind,
+                DeliveryProofKind::Notice {
+                    delivery_id: receipt.delivery_id,
+                    notice_seq: receipt.notice_seq,
+                }
+            );
+        }
+        assert!(!chat
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i, protocol::ConversationItem::BackgroundTaskNotice(_))));
+    }
+
+    #[test]
+    fn bg_contract_delivery_proof_retry_counter_growth_keeps_full_batch() {
+        // Find the exact two-entry threshold without assuming a particular JSON schema.
+        let pair = || {
+            let mut c = SessionTaskCoordinator::new();
+            complete(&mut c, "a", false, 0);
+            complete(&mut c, "b", false, 0);
+            c
+        };
+        let mut low = 0;
+        let mut high = DEFAULT_MAX_NOTICE_BYTES;
+        while low < high {
+            let mid = (low + high) / 2;
+            if pair()
+                .reserve_next_batch(16, mid)
+                .is_some_and(|(_, ids)| ids.len() == 2)
+            {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        let mut c = pair();
+        let (first, ids) = c.reserve_next_batch(16, high).unwrap();
+        assert_eq!(ids, ["a", "b"]);
+        c.rollback_reservation(&ids, &first.delivery_id);
+        for i in 0..100 {
+            complete(&mut c, &format!("late-{i}"), false, 0);
+        }
+        let (retry, retried) = c
+            .reserve_next_batch(16, high)
+            .expect("same budget must fit after counter growth");
+        assert_eq!(retry.delivery_id, first.delivery_id);
+        assert_eq!(retried, ids);
+        assert_eq!(retry.entries, first.entries);
+        assert_eq!(retry.remaining_pending, 100);
+        assert!(serde_json::to_vec(&retry).unwrap().len() + NOTICE_SEQ_BYTES <= high);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bg_contract_recovered_failure_requires_full_notice_and_excludes_live_cleanup() {
+    let registry = TaskRegistry::new();
+    for termination in [
+        TerminationReason::InterruptedOnRestart,
+        TerminationReason::Unknown,
+    ] {
+        let mut c = SessionTaskCoordinator::new();
+        let mut snapshot = tests::dummy_snapshot("b", termination);
+        snapshot.cleanup_unconfirmed = true;
+        snapshot.owner_session_id = Some("s".into());
+        c.on_task_completed(TaskCompleteEvent {
+            id: "b".into(),
+            snapshot: snapshot.clone(),
+        });
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        c.commit_batch_delivered(&ids, &draft.delivery_id, 1, None, &registry);
+        // A live task, even with a notice, still needs real cleanup.
+        assert!(c.prepare_task_evidence(&registry).is_empty());
+        assert_eq!(
+            c.check_snapshot(Some("s"), std::slice::from_ref(&snapshot))
+                .report
+                .unresolved
+                .len(),
+            1
+        );
+        c.recovered_failures.insert("b".into());
+        let evidence = c.prepare_task_evidence(&registry);
+        assert_eq!(evidence.len(), 1);
+        let mut notice = protocol::BackgroundTaskNoticeItem {
+            delivery_id: draft.delivery_id,
+            notice_seq: 1,
+            entries: draft.entries,
+            remaining_pending: 0,
+            summary: draft.summary,
+        };
+        notice.entries[0].cleanup_unconfirmed = false;
+        assert!(visible_task_proofs(
+            &evidence,
+            &[protocol::ConversationItem::BackgroundTaskNotice(
+                notice.clone()
+            )]
+        )
+        .is_empty());
+        notice.entries[0].cleanup_unconfirmed = true;
+        assert_eq!(
+            visible_task_proofs(
+                &evidence,
+                &[protocol::ConversationItem::BackgroundTaskNotice(notice)]
+            )
+            .len(),
+            1
+        );
+        let lookup = c.proof(
+            "b",
+            None,
+            DeliveryProofKind::ToolResultCallId("kill".into()),
+        );
+        assert!(!c.can_observe(&snapshot, Some(&lookup)));
+    }
+}
+
+#[test]
+fn bg_contract_submit_observation() {
+    let mut c = SessionTaskCoordinator::new();
+    let registry = TaskRegistry::new();
+    for i in 0..18 {
+        let id = format!("b-{i}");
+        c.on_task_completed(TaskCompleteEvent {
+            snapshot: tests::dummy_snapshot(&id, TerminationReason::Exited(7)),
+            id,
+        });
+    }
+    for seq in 1..=2 {
+        let (draft, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        c.commit_batch_delivered(&ids, &draft.delivery_id, seq, None, &registry);
+    }
+    let evidence = c.prepare_task_evidence(&registry);
+    assert_eq!(evidence.len(), 18);
+    assert!(c.get_task("b-0").unwrap().observed.is_none());
+    let scope = protocol::ProviderScope::new(protocol::ApiBackend::Responses, "test", "model");
+    let mut req = protocol::RequestBuilder::adopt(
+        protocol::ConversationRequest::new(
+            scope,
+            vec![protocol::ConversationItem::user("Task b-0 exit code: 7")],
+            vec![],
+        ),
+        None,
+    )
+    .unwrap();
+    assert!(visible_task_proofs(&evidence, &req.items).is_empty());
+    layout_task_evidence(&mut req, &evidence, |_| true).unwrap();
+    let mut items = req.items.clone();
+    let protocol::ConversationItem::BackgroundTaskNotice(first) = &mut items[1] else {
+        panic!()
+    };
+    first.entries[0].exit_code = None;
+    assert_eq!(visible_task_proofs(&evidence, &items).len(), 17);
+    items.pop();
+    req.replace_projected_items(items).unwrap();
+    layout_task_evidence(&mut req, &evidence, |_| true).unwrap();
+    let visible = visible_task_proofs(&evidence, &req.items);
+    assert_eq!(visible.len(), 18);
+    let batch = c.begin_observation("s", "turn", "req", visible).unwrap();
+    let mut ack = batch.anchor.clone();
+    ack.submit_seq = 1;
+    assert!(c
+        .settle_observation(
+            &batch,
+            SubmissionAnchor {
+                request_id: "late".into(),
+                ..ack.clone()
+            },
+            &registry
+        )
+        .is_empty());
+    let ids = c.settle_observation(&batch, ack.clone(), &registry);
+    assert_eq!(ids, (0..18).map(|i| format!("b-{i}")).collect::<Vec<_>>());
+    assert!(c.settle_observation(&batch, ack, &registry).is_empty());
+    assert!(c.prepare_task_evidence(&registry).is_empty());
+}
+
+pub(super) struct TaskEvidence {
+    proof: DeliveryProof,
+    entry: BackgroundTaskNoticeEntry,
+    detached: bool,
+}
+
+impl TaskEvidence {
+    fn source(&self) -> (&str, u64) {
+        match &self.proof.kind {
+            DeliveryProofKind::Notice {
+                delivery_id,
+                notice_seq,
+            } => (delivery_id, *notice_seq),
+            // Request-only repairs reuse the committed result identity. They
+            // never consume a NoticeBook sequence or enter persisted history.
+            DeliveryProofKind::Builtin { result_id, .. } => (result_id, 0),
+            DeliveryProofKind::ToolResultCallId(id) => (id, 0),
+            _ => unreachable!("only typed deliveries can be projected"),
+        }
+    }
+
+    fn matches(&self, n: &protocol::BackgroundTaskNoticeItem) -> bool {
+        self.source() == (n.delivery_id.as_str(), n.notice_seq)
+    }
+
+    fn complete(&self, entry: &BackgroundTaskNoticeEntry) -> bool {
+        self.entry.task_id == entry.task_id
+            && self.entry.status == entry.status
+            && self.entry.exit_code == entry.exit_code
+            && self.entry.signal == entry.signal
+            && self.entry.cleanup_unconfirmed == entry.cleanup_unconfirmed
+    }
+}
+
+impl SessionTaskCoordinator {
+    pub(super) fn prepare_task_evidence(&self, registry: &TaskRegistry) -> Vec<TaskEvidence> {
+        let mut evidence = Vec::new();
+        for id in &self.task_order {
+            let record = &self.tasks[id];
+            let DeliveryState::Delivered { proof } = &record.delivery else {
+                continue;
+            };
+            if record.observed.is_some()
+                || !record.origin_branch_active
+                || proof.owner_session_id != self.owner_session_id
+                || !matches!(
+                    proof.kind,
+                    DeliveryProofKind::Notice { .. }
+                        | DeliveryProofKind::Builtin { .. }
+                        | DeliveryProofKind::ToolResultCallId(_)
+                )
+            {
+                continue;
+            }
+            // A persisted builtin result may beat the completion event.
+            let Some(snapshot) = record
+                .completion
+                .as_ref()
+                .map(|c| c.snapshot.clone())
+                .or_else(|| registry.record_snapshot(id))
+            else {
+                continue;
+            };
+            if !self.can_observe(&snapshot, Some(proof))
+                || !snapshot.origin_branch_active
+                || snapshot
+                    .owner_session_id
+                    .as_ref()
+                    .is_some_and(|o| Some(o) != self.owner_session_id.as_ref())
+            {
+                continue;
+            }
+            let detached = snapshot.detached;
+            let entry = completion_to_notice_entry(
+                id,
+                &TaskCompleteEvent {
+                    id: id.clone(),
+                    snapshot,
+                },
+            );
+            evidence.push(TaskEvidence {
+                proof: proof.clone(),
+                entry,
+                detached,
+            });
+        }
+        evidence.sort_by_key(|e| e.detached);
+        evidence
+    }
+
+    pub(super) fn begin_observation(
+        &mut self,
+        session_id: &str,
+        turn_id: &str,
+        request_id: &str,
+        deliveries: Vec<DeliveryProof>,
+    ) -> Option<tools::ObservationBatch> {
+        self.pending_observation = None;
+        if self.deferred.is_some()
+            || deliveries.is_empty()
+            || self
+                .owner_session_id
+                .as_deref()
+                .is_some_and(|owner| owner != session_id)
+        {
+            return None;
+        }
+        let anchor = SubmissionAnchor {
+            session_id: session_id.into(),
+            branch_id: self.branch,
+            turn_id: turn_id.into(),
+            request_id: request_id.into(),
+            submit_seq: 0,
+        };
+        let batch = tools::ObservationBatch { anchor, deliveries };
+        self.pending_observation = Some(batch.clone());
+        Some(batch)
+    }
+
+    pub(super) fn abandon_observation(&mut self, batch: &tools::ObservationBatch) {
+        if self.pending_observation.as_ref() == Some(batch) {
+            self.pending_observation = None;
+        }
+    }
+
+    pub(super) fn settle_observation(
+        &mut self,
+        batch: &tools::ObservationBatch,
+        anchor: SubmissionAnchor,
+        registry: &TaskRegistry,
+    ) -> Vec<String> {
+        let mut expected = batch.anchor.clone();
+        expected.submit_seq = anchor.submit_seq;
+        if self.deferred.is_some()
+            || anchor.submit_seq == 0
+            || anchor != expected
+            || self.branch != anchor.branch_id
+            || self.pending_observation.as_ref() != Some(batch)
+        {
+            return vec![];
+        }
+        self.pending_observation = None;
+        self.history_registry = Some(registry.clone());
+        let mut ids = vec![];
+        for proof in &batch.deliveries {
+            let Some(record) = self.tasks.get_mut(&proof.task_id) else {
+                continue;
+            };
+            if !record.origin_branch_active
+                || record.observed.is_some()
+                || !matches!(&record.delivery,DeliveryState::Delivered{proof:p} if p==proof)
+            {
+                continue;
+            }
+            let observed = ObservationProof {
+                delivery: proof.clone(),
+                anchor: anchor.clone(),
+            };
+            record.observed = Some(observed.clone());
+            registry.mark_observed(observed);
+            ids.push(proof.task_id.clone());
+        }
+        self.prune_history();
+        ids
+    }
+}
+
+pub(super) fn visible_task_proofs(
+    evidence: &[TaskEvidence],
+    items: &[protocol::ConversationItem],
+) -> Vec<DeliveryProof> {
+    if evidence.is_empty() {
+        return Vec::new();
+    }
+    let mut visible = std::collections::HashSet::new();
+    for item in items {
+        match item {
+            protocol::ConversationItem::BackgroundTaskNotice(n) => {
+                for e in evidence.iter().filter(|e| e.matches(n)) {
+                    if n.entries.iter().any(|entry| e.complete(entry)) {
+                        visible.insert(e.proof.task_id.clone());
+                    }
+                }
+            }
+            protocol::ConversationItem::ToolResult(r) => {
+                if let Some(rows) = r.display.as_ref().and_then(|d| d.get("task_delivery")) {
+                    for proof in validated_tool_proofs(r, rows) {
+                        if evidence.iter().any(|e| e.proof == proof) {
+                            visible.insert(proof.task_id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    evidence
+        .iter()
+        .filter(|e| visible.contains(&e.proof.task_id))
+        .map(|e| e.proof.clone())
+        .collect()
+}
+
+pub(super) struct TaskLayout {
+    pub map: Vec<Option<usize>>,
+    pub deferred: usize,
+}
+
+/// Project a single ordered copy. Use original row identities throughout,
+/// including when identical tool results occur in parallel groups.
+pub(super) fn layout_task_evidence(
+    req: &mut protocol::RequestBuilder,
+    evidence: &[TaskEvidence],
+    fits: impl Fn(&protocol::ConversationRequest) -> bool,
+) -> chat::ChatResult<TaskLayout> {
+    use protocol::ConversationItem as Item;
+    let order = protocol::notice::notice_order(&req.items)
+        .map_err(|_| chat::ChatError::PreconditionRejected)?;
+    let visible = visible_task_proofs(evidence, &req.items);
+    if visible.len() == evidence.len() && order.iter().copied().eq(0..req.items.len()) && fits(req)
+    {
+        return Ok(TaskLayout {
+            map: order.into_iter().map(Some).collect(),
+            deferred: 0,
+        });
+    }
+    let mut map = vec![None; req.items.len()];
+    let mut deferred = 0;
+    let mut source = req.items.clone();
+    for e in evidence {
+        let mut restored = false;
+        for item in &mut source {
+            let Item::BackgroundTaskNotice(n) = item else {
+                continue;
+            };
+            if e.matches(n) {
+                n.entries.retain(|entry| {
+                    if entry.task_id != e.proof.task_id {
+                        return true;
+                    }
+                    if !restored && e.complete(entry) {
+                        restored = true;
+                        return true;
+                    }
+                    false
+                });
+                if !restored {
+                    n.entries.push(e.entry.clone());
+                    restored = true;
+                }
+            }
+        }
+        if !restored && !visible.contains(&e.proof) {
+            let (id, seq) = e.source();
+            source.push(Item::BackgroundTaskNotice(
+                protocol::BackgroundTaskNoticeItem {
+                    delivery_id: id.into(),
+                    notice_seq: seq,
+                    entries: vec![e.entry.clone()],
+                    remaining_pending: 0,
+                    summary: String::new(),
+                },
+            ));
+        }
+    }
+    let mut services = evidence.iter().rev().filter(|e| e.detached);
+    loop {
+        let mut rows = Vec::with_capacity(source.len().saturating_sub(deferred));
+        for i in order.iter().copied().chain(map.len()..source.len()) {
+            let item = &source[i];
+            if matches!(item,Item::BackgroundTaskNotice(n) if n.entries.is_empty() && evidence.iter().any(|e|e.matches(n)))
+            {
+                if i < map.len() {
+                    map[i] = None;
+                }
+                continue;
+            }
+            if i < map.len() {
+                map[i] = Some(rows.len());
+            }
+            rows.push(item.clone());
+        }
+        let admitted = rows == req.items || req.replace_projected_items(rows).is_ok();
+        if admitted && fits(req) {
+            break;
+        }
+        let Some(service) = services.next() else {
+            if !admitted {
+                return Err(chat::ChatError::ContentBudgetExceeded);
+            }
+            break;
+        };
+        for item in &mut source {
+            if let Item::ToolResult(r) = item {
+                if defer_tool_entry(r, &service.proof) {
+                    deferred += 1;
+                }
+            }
+            if let Item::BackgroundTaskNotice(n) = item {
+                if service.matches(n) {
+                    let before = n.entries.len();
+                    n.entries
+                        .retain(|entry| entry.task_id != service.proof.task_id);
+                    if before != n.entries.len() {
+                        n.summary.clear();
+                        deferred += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(TaskLayout { map, deferred })
+}
+
+/// Omit a service status only at the byte range certified by the builtin.
+/// Preserve sibling proofs when shortening a mixed multi-task result.
+fn defer_tool_entry(result: &mut protocol::ToolResultItem, proof: &DeliveryProof) -> bool {
+    let Some(display) = result.display.as_ref() else {
+        return false;
+    };
+    if !display
+        .get("task_delivery")
+        .is_some_and(|rows| validated_tool_proofs(result, rows).contains(proof))
+    {
+        return false;
+    }
+    let Some(mut observations) = display
+        .get("task_observations")
+        .and_then(|rows| serde_json::from_value::<Vec<tools::TaskObservation>>(rows.clone()).ok())
+    else {
+        return false;
+    };
+    let Some(line) = observations
+        .iter()
+        .find(|o| o.task_id == proof.task_id)
+        .and_then(|o| o.visible_proof.clone())
+    else {
+        return false;
+    };
+    let end = line.offset.saturating_add(line.line.len());
+    if result.content.get(line.offset..end) != Some(&line.line) {
+        return false;
+    }
+    result.content.replace_range(line.offset..end, "");
+    for o in &mut observations {
+        if let Some(v) = &mut o.visible_proof {
+            if v.offset >= end {
+                v.offset -= line.line.len();
+            } else if v.offset >= line.offset {
+                o.visible_proof = None;
+            }
+        }
+    }
+    if let Some(display) = &mut result.display {
+        display["task_observations"] = serde_json::json!(observations);
+    }
+    true
 }

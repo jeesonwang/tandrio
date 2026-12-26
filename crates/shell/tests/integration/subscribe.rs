@@ -91,6 +91,7 @@ async fn prompt_returns_completed_and_emits_turn_ended() {
         if let SessionEvent::TurnEnded {
             prompt_id,
             outcome: TurnOutcome::Completed { .. },
+            ..
         } = event
         {
             ended = Some(prompt_id);

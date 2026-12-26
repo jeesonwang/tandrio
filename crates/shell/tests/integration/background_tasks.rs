@@ -356,6 +356,7 @@ fn item1_mode_matrix_schema_omits_background_and_is_background() {
 
 #[tokio::test]
 async fn item2_all_terminal_reasons_exited_zero() {
+    let release = Arc::new(Notify::new());
     let wiring = test_wiring().with_background_task_auto_wake(false);
     let s = spawn_session_with_wiring(
         vec![
@@ -367,31 +368,48 @@ async fn item2_all_terminal_reasons_exited_zero() {
                     r#"{"command":"exit 0","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("t1 started"),
+            ScriptedResponse::Gated {
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                events: vec![completed_event("t1 started")],
+            },
+            completed_text("verified"),
         ],
         wiring,
     )
     .await;
 
     let mut ev = s.handle.subscribe().unwrap();
-    prompt_and_wait(&s.handle, "p1", "run exit 0").await;
-
-    let mut saw_t1 = false;
-    let _ = timeout(Duration::from_secs(5), async {
-        while let Some(event) = ev.recv().await {
-            if let SessionEvent::TaskCompleted { termination, .. } = event {
-                assert_eq!(termination, TerminationReason::Exited(0));
-                saw_t1 = true;
-                break;
+    let prompt = prompt_and_wait(&s.handle, "p1", "run exit 0");
+    let terminal = async {
+        let mut saw_t1 = false;
+        let _ = timeout(Duration::from_secs(5), async {
+            while let Some(event) = ev.recv().await {
+                if let SessionEvent::TaskCompleted { termination, .. } = event {
+                    assert_eq!(termination, TerminationReason::Exited(0));
+                    saw_t1 = true;
+                    break;
+                }
             }
-        }
-    })
-    .await;
-    assert!(saw_t1);
+        })
+        .await;
+        assert!(saw_t1);
+        release.notify_one();
+    };
+    let (out, ()) = tokio::join!(prompt, terminal);
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert!(s
+        .handle
+        .tasks()
+        .unwrap()
+        .record_snapshots()
+        .iter()
+        .any(|r| r.observed.is_some()));
 }
 
 #[tokio::test]
 async fn item2_all_terminal_reasons_exited_nonzero() {
+    let release = Arc::new(Notify::new());
     let wiring = test_wiring().with_background_task_auto_wake(false);
     let s = spawn_session_with_wiring(
         vec![
@@ -403,31 +421,48 @@ async fn item2_all_terminal_reasons_exited_nonzero() {
                     r#"{"command":"exit 42","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("t2 started"),
+            ScriptedResponse::Gated {
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                events: vec![completed_event("t2 started")],
+            },
+            completed_text("verified"),
         ],
         wiring,
     )
     .await;
 
     let mut ev = s.handle.subscribe().unwrap();
-    prompt_and_wait(&s.handle, "p2", "run exit 42").await;
-
-    let mut saw_t2 = false;
-    let _ = timeout(Duration::from_secs(5), async {
-        while let Some(event) = ev.recv().await {
-            if let SessionEvent::TaskCompleted { termination, .. } = event {
-                assert_eq!(termination, TerminationReason::Exited(42));
-                saw_t2 = true;
-                break;
+    let prompt = prompt_and_wait(&s.handle, "p2", "run exit 42");
+    let terminal = async {
+        let mut saw_t2 = false;
+        let _ = timeout(Duration::from_secs(5), async {
+            while let Some(event) = ev.recv().await {
+                if let SessionEvent::TaskCompleted { termination, .. } = event {
+                    assert_eq!(termination, TerminationReason::Exited(42));
+                    saw_t2 = true;
+                    break;
+                }
             }
-        }
-    })
-    .await;
-    assert!(saw_t2);
+        })
+        .await;
+        assert!(saw_t2);
+        release.notify_one();
+    };
+    let (out, ()) = tokio::join!(prompt, terminal);
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert!(s
+        .handle
+        .tasks()
+        .unwrap()
+        .record_snapshots()
+        .iter()
+        .any(|r| r.observed.is_some()));
 }
 
 #[tokio::test]
 async fn item2_all_terminal_reasons_signaled() {
+    let release = Arc::new(Notify::new());
     let wiring = test_wiring().with_background_task_auto_wake(false);
     let s = spawn_session_with_wiring(
         vec![
@@ -439,27 +474,43 @@ async fn item2_all_terminal_reasons_signaled() {
                     r#"{"command":"kill -9 $$","block_until_ms":0}"#,
                 )],
             ),
-            completed_text("sig started"),
+            ScriptedResponse::Gated {
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                events: vec![completed_event("sig started")],
+            },
+            completed_text("verified"),
         ],
         wiring,
     )
     .await;
 
     let mut ev = s.handle.subscribe().unwrap();
-    prompt_and_wait(&s.handle, "p_sig", "run kill self").await;
-
-    let mut saw_sig = false;
-    let _ = timeout(Duration::from_secs(5), async {
-        while let Some(event) = ev.recv().await {
-            if let SessionEvent::TaskCompleted { termination, .. } = event {
-                assert_eq!(termination, TerminationReason::Signaled(libc::SIGKILL));
-                saw_sig = true;
-                break;
+    let prompt = prompt_and_wait(&s.handle, "p_sig", "run kill self");
+    let terminal = async {
+        let mut saw_sig = false;
+        let _ = timeout(Duration::from_secs(5), async {
+            while let Some(event) = ev.recv().await {
+                if let SessionEvent::TaskCompleted { termination, .. } = event {
+                    assert_eq!(termination, TerminationReason::Signaled(libc::SIGKILL));
+                    saw_sig = true;
+                    break;
+                }
             }
-        }
-    })
-    .await;
-    assert!(saw_sig, "must observe Signaled(SIGKILL) completion");
+        })
+        .await;
+        assert!(saw_sig, "must observe Signaled(SIGKILL) completion");
+        release.notify_one();
+    };
+    let (out, ()) = tokio::join!(prompt, terminal);
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert!(s
+        .handle
+        .tasks()
+        .unwrap()
+        .record_snapshots()
+        .iter()
+        .any(|r| r.observed.is_some()));
 }
 
 #[tokio::test]
@@ -472,7 +523,7 @@ async fn item2_all_terminal_reasons_user_stopped() {
                 vec![tool_call(
                     "c3",
                     "bash",
-                    r#"{"command":"sleep 30","block_until_ms":0}"#,
+                    r#"{"command":"sleep 30","block_until_ms":0,"detach":true}"#,
                 )],
             ),
             completed_text("t3 started"),
@@ -688,6 +739,7 @@ async fn item3_concurrent_32_tasks_shutdown_under_budget() {
                 command: "sleep 30".into(),
                 timeout: None,
                 description: None,
+                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1219,6 +1271,8 @@ async fn item6_get_task_output_timeout_running_stays_pending() {
 
     coordinator.on_task_started(
         tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: task_id.clone(),
             command: "sleep 10".into(),
             description: None,
@@ -1249,6 +1303,8 @@ async fn item6_chat_persistence_error_unreserves_without_dropping() {
     );
     coordinator.on_task_started(
         tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: task_id.clone(),
             command: "echo 1".into(),
             description: None,
@@ -1427,6 +1483,8 @@ fn item7_capacity_limits_active_32_and_undelivered_256() {
     ));
 
     registry2.mark_delivered(&tasks[0]);
+    assert_eq!(registry2.undelivered_count(), 256);
+    registry2.release_undelivered_slot(&tasks[0]);
     assert_eq!(registry2.undelivered_count(), 255);
     assert!(registry2.reserve_capacity().is_ok());
 }
@@ -1487,7 +1545,7 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
     let h1 = AgentHost::new_session_with_handles(
         cwd.clone(),
         sampler1,
-        chat1,
+        chat1.clone(),
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(),
     );
@@ -1500,7 +1558,29 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
         Arc::new(Mutex::new(String::new())),
         TaskStatus::Running,
     );
-    store1.register_task(&task_id, None);
+    // Persist an actual launch identity. Unattributed handles are isolated.
+    chat1
+        .push_item(ConversationItem::assistant(
+            "",
+            vec![tool_call(
+                "long-call",
+                "bash",
+                r#"{"command":"long-job","block_until_ms":0}"#,
+            )],
+        ))
+        .await
+        .unwrap();
+    chat1
+        .push_item(ConversationItem::tool_result(
+            "long-call",
+            format!("task_id: {task_id}"),
+        ))
+        .await
+        .unwrap();
+    let mut snap = tasks1.record_snapshot(&task_id).unwrap();
+    snap.tool_call_id = Some("long-call".into());
+    snap.owner_session_id = tasks1.owner_session_id();
+    store1.register_task(&task_id, Some(snap));
     store1.append_chunk(&task_id, b"partial logs before crash\n");
     store1.sync_meta().await.unwrap();
     h1.shutdown().await.unwrap();
@@ -1602,6 +1682,8 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
     );
     coordinator.on_task_started(
         tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: t1_id.clone(),
             command: "task 1".into(),
             description: None,
@@ -1642,6 +1724,8 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
     );
     coordinator.on_task_started(
         tools::TaskStartEvent {
+            origin: tools::TaskOrigin::Background,
+            detached: false,
             id: t2_id.clone(),
             command: "task 2".into(),
             description: None,
@@ -1681,6 +1765,8 @@ async fn item8_rewind_256_boundary_non_failing() {
         );
         coordinator.on_task_started(
             tools::TaskStartEvent {
+                origin: tools::TaskOrigin::Background,
+                detached: false,
                 id: id.clone(),
                 command: format!("task {i}"),
                 description: None,
@@ -2131,6 +2217,7 @@ async fn reopening_session_delivers_previously_pending_completion_on_next_prompt
         None,
         Some("bash-call".into()),
         None,
+        tools::TaskRegistration::background(false),
     );
     registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
     first.shutdown().await.unwrap();
@@ -2267,6 +2354,7 @@ async fn corrupt_task_meta_emits_notice_and_falls_back_to_in_memory() {
         "corrupt tasks.meta.json must emit visible fallback Notice"
     );
     assert!(handle.list_tasks().await.unwrap().is_empty());
+    assert!(handle.tasks().unwrap().reserve_capacity().is_err());
     handle.shutdown().await.unwrap();
 
     // 2. Non-persistent injected-writer sessions never touch disk sidecars or emit fallback notices.
@@ -2296,5 +2384,1996 @@ async fn corrupt_task_meta_emits_notice_and_falls_back_to_in_memory() {
                 "in-memory session must not emit storage fallback notice: {text}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_service_backlog_one_input() {
+    for count in [17, 32] {
+        let s = spawn_session_with_wiring(
+            vec![completed_text("ok")],
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let tasks = s.handle.tasks().unwrap();
+        let mut events = s.handle.subscribe().unwrap();
+        let mut expected_backlog = Vec::new();
+        for i in 0..count {
+            let mut task = tools::BackgroundTask::new_test(
+                format!("service {i}"),
+                1,
+                Default::default(),
+                TaskStatus::Running,
+            );
+            task.registration = tools::TaskRegistration::background(true);
+            let id = tasks.insert(task);
+            tasks
+                .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            expected_backlog.push(id);
+        }
+        prompt_and_wait(&s.handle, "input", "check").await;
+        let items = s.handle.items().await.unwrap();
+        let mut delivered_by_one_input = Vec::new();
+        for item in items.iter() {
+            if let ConversationItem::BackgroundTaskNotice(n) = item {
+                assert!(n.entries.len() <= 16);
+                assert!(serde_json::to_vec(n).unwrap().len() <= 16384);
+                delivered_by_one_input.extend(n.entries.iter().map(|e| e.task_id.clone()));
+                assert_eq!(n.remaining_pending, count - delivered_by_one_input.len());
+            }
+        }
+        assert_eq!(delivered_by_one_input, expected_backlog);
+        let mut service_wakes = 0;
+        while let Ok(Some(event)) = timeout(Duration::from_millis(50), events.recv()).await {
+            if matches!(event, SessionEvent::BackgroundWakeStarted { .. }) {
+                service_wakes += 1;
+            }
+        }
+        let service_reminders = s._probe.captured_requests().len().checked_sub(1).unwrap();
+        assert_eq!((service_wakes, service_reminders), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_submit_observation_stream() {
+    for mode in [
+        "success",
+        "failure",
+        "cancel",
+        "timeout",
+        "confirmed_cancel",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let gate = chat.gate_next_observation();
+        let mut prefix = vec![];
+        for _ in 0..1200 {
+            prefix.push(SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "x".into(),
+            });
+        }
+        let release = Arc::new(Notify::new());
+        let script = if mode == "success" {
+            prefix.push(completed_event("fast"));
+            ScriptedResponse::Events(prefix)
+        } else {
+            ScriptedResponse::PrefixGated {
+                prefix,
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                suffix: vec![completed_event("late")],
+            }
+        };
+        let started = Arc::new(Notify::new());
+        let run = Arc::new(Notify::new());
+        let script = ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: run.clone(),
+            response: Box::new(script),
+        };
+        let (sampler, probe) = scripted_handle(vec![script, completed_text("next")]);
+        let h = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler.clone(),
+            chat.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring().with_background_task_auto_wake(false),
+        );
+        let mut events = h.subscribe().unwrap();
+        let tasks = h.tasks().unwrap();
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "exit 7".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+        let prompt = prompt_and_wait(&h, "turn-17", "check");
+        tokio::pin!(prompt);
+        let event_budget = protocol::ContentBudget::new(4096, 16 * 1024 * 1024);
+        let progress = async {
+            started.notified().await;
+            sampler.set_content_budget(Some(event_budget.clone()));
+            run.notify_one();
+            let mut seen = 0;
+            while seen < 1200 {
+                if let SessionEvent::TextDelta { text } = events.recv().await.unwrap() {
+                    seen += text.len();
+                }
+            }
+        };
+        tokio::select! {
+            out=&mut prompt=>panic!("finished before receipt: {out:?}"),
+            advanced=timeout(Duration::from_secs(3),progress)=>advanced.unwrap(),
+        }
+        assert_eq!(tasks.undelivered_count(), 1);
+        assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+        let confirmed = matches!(mode, "success" | "confirmed_cancel");
+        let late = if mode == "timeout" || mode == "cancel" {
+            Some(gate)
+        } else {
+            gate.send(confirmed).unwrap();
+            None
+        };
+        if mode == "confirmed_cancel" {
+            timeout(Duration::from_secs(2), async {
+                while tasks.undelivered_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        if matches!(mode, "cancel" | "confirmed_cancel") {
+            let (respond_to, _rx) = oneshot::channel();
+            h.send(SessionCommand::Cancel {
+                drop_queue: true,
+                quiet_drop: false,
+                respond_to,
+            });
+        }
+        let out = prompt.await;
+        if let Some(gate) = late {
+            let _ = gate.send(true);
+        }
+        match mode {
+            "success" => assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}"),
+            "cancel" | "confirmed_cancel" => assert_eq!(out, TurnOutcome::Cancelled),
+            _ => assert!(matches!(out, TurnOutcome::Error { .. }), "{out:?}"),
+        }
+        timeout(Duration::from_secs(1), probe.wait_until_idle())
+            .await
+            .unwrap();
+        assert_eq!(event_budget.snapshot().items, 0);
+        assert_eq!(event_budget.snapshot().bytes, 0);
+        sampler.set_content_budget(None);
+        assert_eq!(tasks.undelivered_count(), usize::from(!confirmed));
+        assert!(matches!(
+            prompt_and_wait(&h, "next", "retry").await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(tasks.undelivered_count(), 0);
+        let snapshot = tasks.record_snapshot(&id).unwrap();
+        assert_eq!(snapshot.termination, Some(TerminationReason::Exited(7)));
+        let proof = snapshot.observed.unwrap();
+        assert_eq!(
+            proof.anchor.turn_id,
+            if confirmed { "turn-17" } else { "next" }
+        );
+        let book = chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+            .unwrap()
+            .unwrap()
+            .observations
+            .unwrap();
+        let batch = &book.submissions[&proof.anchor.request_id];
+        assert_eq!(book.high_water, 1);
+        assert_eq!(book.submissions.len(), 1);
+        assert_eq!(batch.anchor.submit_seq, 1);
+        assert_eq!(batch.anchor.branch_id, 0);
+        assert_eq!(
+            Some(batch.anchor.session_id.clone()),
+            tasks.owner_session_id()
+        );
+        assert!(!batch.anchor.request_id.is_empty());
+        assert_eq!(batch.anchor, proof.anchor);
+        assert_eq!(batch.deliveries, vec![proof.delivery]);
+        assert_eq!(
+            chat.record_observation(batch.clone()).await.unwrap(),
+            proof.anchor
+        );
+        assert_eq!(
+            h.items()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+                .count(),
+            1
+        );
+        let mut conflict = batch.clone();
+        conflict.anchor.turn_id = "unrelated".into();
+        assert!(chat.record_observation(conflict).await.is_err());
+        assert!(sampler.take_delivered().is_none());
+        h.shutdown().await.unwrap();
+        h.shutdown_history().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_submit_observation_failed_submit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![completed_text("next")]);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler.clone(),
+        chat.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let tasks = h.tasks().unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..18 {
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "exit 7".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+        ids.push(id);
+    }
+    // A budget from another connection is rejected by submit_bound_turn.
+    sampler.set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
+    let out = prompt_and_wait(&h, "rejected", "check").await;
+    assert!(matches!(out, TurnOutcome::Error { .. }), "{out:?}");
+    assert!(probe.captured_requests().is_empty());
+    assert_eq!(tasks.undelivered_count(), 18);
+    for id in &ids {
+        let snap = tasks.record_snapshot(id).unwrap();
+        assert!(!snap.needs_model_delivery && snap.observed.is_none());
+    }
+    assert!(chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+        .unwrap()
+        .unwrap()
+        .observations
+        .is_some_and(|book| book.high_water == 0
+            && book.submissions.is_empty()
+            && !book.cuts.is_empty()));
+    sampler.set_content_budget(None);
+    let out = prompt_and_wait(&h, "retry", "again").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    let requests = probe.captured_requests();
+    let visible = requests
+        .last()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::BackgroundTaskNotice(n) => Some(&n.entries),
+            _ => None,
+        })
+        .flatten()
+        .filter(|e| e.exit_code == Some(7))
+        .map(|e| e.task_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ids);
+    let book = chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+        .unwrap()
+        .unwrap()
+        .observations
+        .unwrap();
+    assert_eq!(book.high_water, 1);
+    let batch = book.submissions.values().next().unwrap();
+    assert_eq!(
+        batch
+            .deliveries
+            .iter()
+            .map(|d| d.task_id.clone())
+            .collect::<Vec<_>>(),
+        visible
+    );
+    assert_eq!(
+        chat.items()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+            .count(),
+        2
+    );
+    assert_eq!(tasks.undelivered_count(), 0);
+    h.shutdown().await.unwrap();
+    h.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_submit_observation_builtin() {
+    let (send, events) = oneshot::channel();
+    let started = Arc::new(Notify::new());
+    let s = spawn_session_with_wiring(
+        vec![
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events,
+            },
+            completed_text("exit 7"),
+        ],
+        test_wiring().with_background_task_auto_wake(false),
+    )
+    .await;
+    let tasks = s.handle.tasks().unwrap();
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "exit 7".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let provide = async {
+        started.notified().await;
+        tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+        send.send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    "get",
+                    "get_task_output",
+                    &serde_json::json!({"task_id":id}).to_string(),
+                )],
+            ),
+        }])
+        .unwrap();
+    };
+    let (out, _) = tokio::join!(prompt_and_wait(&s.handle, "tool", "check"), provide);
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    let requests = s._probe.captured_requests();
+    let request = requests.last().unwrap();
+    assert!(request.items.iter().any(|i|matches!(i,ConversationItem::ToolResult(r) if r.content.contains(&format!("{id} termination_reason: exited (7)")))),"{:?}",request.items);
+    assert!(!request
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_))));
+    let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
+    assert!(matches!(
+        proof.delivery.kind,
+        tools::DeliveryProofKind::Builtin { .. }
+    ));
+    assert_eq!(proof.anchor.turn_id, "tool");
+    assert_eq!(tasks.undelivered_count(), 0);
+}
+
+#[tokio::test]
+async fn bg_contract_submit_observation_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let mut batch = tools::ObservationBatch {
+        anchor: tools::SubmissionAnchor {
+            session_id: "s".into(),
+            branch_id: 0,
+            turn_id: "turn".into(),
+            request_id: "first".into(),
+            submit_seq: 0,
+        },
+        deliveries: vec![tools::DeliveryProof {
+            owner_session_id: Some("s".into()),
+            task_id: "b-42".into(),
+            branch: 0,
+            prompt_index: None,
+            kind: tools::DeliveryProofKind::Builtin {
+                operation: tools::TaskOperation::GetTaskOutput,
+                bridged: false,
+                batch_id: "batch".into(),
+                assistant_offset: 0,
+                raw_index: 0,
+                tool_call_id: "get".into(),
+                result_id: "row".into(),
+            },
+        }],
+    };
+    let memory = ChatStateHandle::spawn_with_writer(path.clone(), tokio::io::sink(), "sys".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        memory
+            .record_observation(batch.clone())
+            .await
+            .unwrap()
+            .submit_seq,
+        1
+    );
+    assert!(!chat::usage::meta_path_for(&path).exists());
+    memory.shutdown_history().await.unwrap();
+    let disk = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    assert!(disk.lookup_observation(batch.clone()).await.is_err());
+    let first = disk.record_observation(batch.clone()).await.unwrap();
+    disk.shutdown_history().await.unwrap();
+    let disk = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert_eq!(disk.lookup_observation(batch.clone()).await.unwrap(), first);
+    assert_eq!(disk.record_observation(batch.clone()).await.unwrap(), first);
+    batch.anchor.request_id = "second".into();
+    assert_eq!(disk.record_observation(batch).await.unwrap().submit_seq, 2);
+    disk.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_rewind_proofs_recovered_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let tasks = TaskRegistry::new();
+    tasks.set_owner_session_id("s");
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "exit 7".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+    let mut snap = tasks.record_snapshot(&id).unwrap();
+    snap.needs_model_delivery = false;
+    let mut records = Vec::new();
+    let mut calls = Vec::new();
+    for i in 0..257 {
+        snap.id = format!("b-{i}");
+        snap.tool_call_id = Some(format!("c-{i}"));
+        calls.push(tool_call(
+            &format!("c-{i}"),
+            "bash",
+            r#"{"command":"exit 7","block_until_ms":0}"#,
+        ));
+        records.push(snap.clone());
+    }
+    chat.push_item(ConversationItem::assistant("", calls))
+        .await
+        .unwrap();
+    std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
+    std::fs::write(
+        tools::tasks_meta_path_for(&path),
+        serde_json::to_vec(&records).unwrap(),
+    )
+    .unwrap();
+    let (sampler, probe) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+    assert_eq!(handle.list_tasks().await.unwrap().len(), 257);
+    let registry = handle.tasks().unwrap();
+    assert_eq!(registry.undelivered_count(), 257);
+    assert!(registry.reserve_capacity().is_err() && registry.snapshot("b-0").is_some());
+    let coordinator = handle.tasks_coordinator();
+    assert_eq!(coordinator.lock().unwrap().pending_count(), 257);
+    assert!(!coordinator.lock().unwrap().has_pending_for_wake());
+    assert_eq!(probe.captured_requests().len(), 0);
+    handle.shutdown().await.unwrap();
+}
+
+fn ordinary_running(handle: &SessionHandle) -> String {
+    let tasks = handle.tasks().unwrap();
+    tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "verification".into(),
+        1,
+        Default::default(),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths() {
+    for answer in ["已修复", ""] {
+        let s = spawn_session_with_wiring(
+            (0..4).map(|_| completed_text(answer)).collect(),
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let receipt = s.handle.subscribe_turn_report("original");
+        let outcome = prompt_and_wait(&s.handle, "original", "verify").await;
+        assert!(
+            matches!(&outcome, TurnOutcome::Error {message} if message.contains("后台任务验证未完成")),
+            "{outcome:?}"
+        );
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.reason,
+            Some(protocol::BackgroundReportReason::ReminderLimit)
+        );
+        assert_eq!(report.unresolved[0].task_id, id);
+        let requests = s._probe.captured_requests();
+        assert_eq!(requests.len(), 4);
+        for (i, request) in requests.iter().enumerate().skip(1) {
+            assert!(request.items.iter().any(|item| matches!(item, ConversationItem::SystemReminder(r) if r.content.contains(&format!("Reminder {i}/3")) && r.content.contains(&id))));
+            assert_eq!(
+                request
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, ConversationItem::User(_)))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_invalidated_report() {
+    for phase in [
+        None,
+        Some(protocol::AssistantPhase::Commentary),
+        Some(protocol::AssistantPhase::PartialAnswer),
+    ] {
+        let mut pause = ConversationResponse::assistant("已修复", vec![]);
+        pause.stop_reason = Some(protocol::StopReason::PauseTurn);
+        let last = if phase.is_some() {
+            ConversationResponse::with_items(vec![ConversationItem::assistant_with_phase(
+                "progress",
+                vec![],
+                phase,
+            )])
+        } else {
+            ConversationResponse::with_items(vec![])
+        };
+        let (send, events) = oneshot::channel();
+        let started = Arc::new(Notify::new());
+        let s = spawn_session_with_wiring(
+            vec![
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: pause,
+                }]),
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![]),
+                }]),
+                ScriptedResponse::DeferredEvents {
+                    started: started.clone(),
+                    events,
+                },
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: last,
+                }]),
+            ],
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let receipt = s.handle.subscribe_turn_report("original");
+        let provide = async {
+            started.notified().await;
+            s.handle
+                .tasks()
+                .unwrap()
+                .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            send.send(vec![completed_event("")]).unwrap();
+            std::future::pending::<()>().await;
+        };
+        let out = tokio::select! {
+            out = prompt_and_wait(&s.handle,"original","verify") => out,
+            _ = provide => unreachable!(),
+        };
+        assert!(
+            matches!(&out,TurnOutcome::Error{message} if !message.contains("已修复")),
+            "{out:?}"
+        );
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.reason,
+            Some(protocol::BackgroundReportReason::MissingReport)
+        );
+        assert_eq!(s._probe.captured_requests().len(), 4);
+        assert!(s
+            .handle
+            .tasks()
+            .unwrap()
+            .record_snapshot(&id)
+            .unwrap()
+            .observed
+            .is_some());
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_third_reminder_then_exit_seven() {
+    let (send, events) = oneshot::channel();
+    let started = Arc::new(Notify::new());
+    let s = spawn_session_with_wiring(
+        vec![
+            completed_text("已修复"),
+            completed_text("again"),
+            completed_text("not checked"),
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events,
+            },
+            completed_text("verification failed, exit 7"),
+        ],
+        test_wiring().with_background_task_auto_wake(false),
+    )
+    .await;
+    let id = ordinary_running(&s.handle);
+    let mut ev = s.handle.subscribe().unwrap();
+    let provide = async {
+        started.notified().await;
+        let mut ended_count_before_commit = 0;
+        let mut ordinary_turn_ids = Vec::new();
+        let mut synthetic_wakes = 0;
+        while let Ok(e) = ev.try_recv() {
+            match e {
+                SessionEvent::PromptStarted { prompt_id, .. } => ordinary_turn_ids.push(prompt_id),
+                SessionEvent::TurnEnded { .. } => ended_count_before_commit += 1,
+                SessionEvent::BackgroundWakeStarted { .. } => synthetic_wakes += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(ordinary_turn_ids.len(), 1);
+        assert_eq!(ordinary_turn_ids[0], "original");
+        let added_user_items = s
+            .handle
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::User(_)))
+            .count()
+            - 1;
+        assert_eq!((synthetic_wakes, added_user_items), (0, 0));
+        assert_eq!(ended_count_before_commit, 0);
+        s.handle
+            .tasks()
+            .unwrap()
+            .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+            .unwrap();
+        send.send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    "wait",
+                    "get_task_output",
+                    &serde_json::json!({"task_id":id,"timeout":1000}).to_string(),
+                )],
+            ),
+        }])
+        .unwrap();
+        std::future::pending::<()>().await;
+    };
+    let out = tokio::select! {
+        out = prompt_and_wait(&s.handle,"original","verify") => out,
+        _ = provide => unreachable!(),
+    };
+    assert_eq!(
+        out,
+        TurnOutcome::Completed {
+            final_text: "verification failed, exit 7".into()
+        }
+    );
+    let requests = s._probe.captured_requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].items.iter().any(
+        |item| matches!(item,ConversationItem::ToolResult(r) if r.content.contains("exited (7)"))
+    ));
+    assert_eq!(
+        s.handle
+            .tasks()
+            .unwrap()
+            .record_snapshot(&id)
+            .unwrap()
+            .observed
+            .unwrap()
+            .anchor
+            .turn_id,
+        "original"
+    );
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_wait_deadline() {
+    let (send, events) = oneshot::channel();
+    let started = Arc::new(Notify::new());
+    let s = spawn_session_with_wiring(
+        vec![
+            ScriptedResponse::DeferredEvents {
+                started: started.clone(),
+                events,
+            },
+            completed_text("again"),
+            completed_text("again"),
+            completed_text("again"),
+        ],
+        test_wiring().with_background_task_auto_wake(false),
+    )
+    .await;
+    let id = ordinary_running(&s.handle);
+    let provide = async {
+        started.notified().await;
+        send.send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    "wait",
+                    "get_task_output",
+                    &serde_json::json!({"task_id":id,"timeout":10}).to_string(),
+                )],
+            ),
+        }])
+        .unwrap();
+    };
+    let (out, ()) = tokio::join!(prompt_and_wait(&s.handle, "deadline", "check"), provide);
+    assert!(matches!(out, TurnOutcome::Error { .. }));
+    let requests = s._probe.captured_requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].items.iter().any(
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+    ));
+}
+
+#[tokio::test]
+async fn bg_contract_end_paths_budget_rejection_preserves_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![completed_text("should never submit")]);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler.clone(),
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let id = ordinary_running(&h);
+    let receipt = h.subscribe_turn_report("budget");
+    sampler.set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
+    let out = prompt_and_wait(&h, "budget", "check").await;
+    assert!(
+        matches!(&out,TurnOutcome::Error{message} if message.contains("后台任务验证未完成") && message.contains("budget")),
+        "{out:?}"
+    );
+    assert!(probe.captured_requests().is_empty());
+    let report = h.receive_turn_report(receipt).await.unwrap().unwrap();
+    assert_eq!(report.unresolved[0].task_id, id);
+    assert!(matches!(
+        report.reason,
+        Some(
+            protocol::BackgroundReportReason::ContextLimit
+                | protocol::BackgroundReportReason::DeliveryError
+        )
+    ));
+}
+
+fn refusal(text: Option<&str>) -> ScriptedResponse {
+    let mut response = match text {
+        Some(text) => ConversationResponse::assistant(text, vec![]),
+        None => ConversationResponse::with_items(vec![]),
+    };
+    response.stop_reason = Some(protocol::StopReason::ProviderRefusal);
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
+async fn assert_refusal_with_blocker(text: Option<&str>) {
+    let s = spawn_session_with_wiring(
+        vec![refusal(text), completed_text("unexpected correction")],
+        test_wiring().with_background_task_auto_wake(false),
+    )
+    .await;
+    let id = ordinary_running(&s.handle);
+    let receipt = s.handle.subscribe_turn_report("refused");
+    let outcome = prompt_and_wait(&s.handle, "refused", "verify").await;
+    assert_eq!(s._probe.captured_requests().len(), 1);
+    assert!(
+        matches!(&outcome, TurnOutcome::Error {message} if message.contains("后台任务验证未完成") && message.contains("拒绝")),
+        "{outcome:?}"
+    );
+    let report = s
+        .handle
+        .receive_turn_report(receipt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.unresolved.len(), 1);
+    assert_eq!(report.unresolved[0].task_id, id);
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_empty_with_blocker() {
+    assert_refusal_with_blocker(None).await;
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_text_with_blocker() {
+    assert_refusal_with_blocker(Some("cannot continue")).await;
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_after_veto_and_observation() {
+    for text in [None, Some("cannot continue")] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let s = spawn_session_with_wiring(
+            vec![
+                ScriptedResponse::Gated {
+                    started: started.clone(),
+                    release: release.clone(),
+                    events: vec![completed_event("已修复")],
+                },
+                refusal(text),
+                completed_text("unexpected correction"),
+            ],
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let receipt = s.handle.subscribe_turn_report("refused");
+        let exit = async {
+            started.notified().await;
+            s.handle
+                .tasks()
+                .unwrap()
+                .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+                .unwrap();
+            release.notify_one();
+        };
+        let (outcome, ()) = tokio::join!(prompt_and_wait(&s.handle, "refused", "verify"), exit);
+        assert_eq!(s._probe.captured_requests().len(), 2);
+        assert!(s
+            .handle
+            .tasks()
+            .unwrap()
+            .record_snapshot(&id)
+            .unwrap()
+            .observed
+            .is_some());
+        assert!(
+            matches!(&outcome,TurnOutcome::Error {message} if !message.contains("已修复")),
+            "{outcome:?}"
+        );
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(report.unresolved.is_empty());
+        assert_eq!(
+            report.reason,
+            Some(protocol::BackgroundReportReason::MissingReport)
+        );
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_without_background_work_preserves_outcome() {
+    for text in [None, Some("cannot continue")] {
+        let s = spawn_session_with_wiring(
+            vec![refusal(text)],
+            test_wiring().with_background_task_auto_wake(false),
+        )
+        .await;
+        let outcome = prompt_and_wait(&s.handle, "refused", "verify").await;
+        assert_eq!(
+            outcome,
+            text.map_or(TurnOutcome::Empty, |t| TurnOutcome::Completed {
+                final_text: t.into()
+            })
+        );
+        assert_eq!(s._probe.captured_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_refusal_tool_batch_preserves_max_turns() {
+    for (limit, blocked) in [(1, true), (1, false), (2, true), (2, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README"), "test fixture").unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let mut response = ConversationResponse::assistant(
+            "",
+            vec![tool_call(
+                "inspect",
+                "read_file",
+                r#"{"file_path":"README"}"#,
+            )],
+        );
+        response.stop_reason = Some(protocol::StopReason::ProviderRefusal);
+        let (sampler, probe) = scripted_handle(vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            }]),
+            completed_text("unexpected correction"),
+        ]);
+        let handle = AgentHost::new_session_with_handles_and_max_turns(
+            dir.path().into(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring().with_background_task_auto_wake(false),
+            Some(limit),
+        );
+        let blocker = blocked.then(|| ordinary_running(&handle));
+        let receipt = handle.subscribe_turn_report("refused");
+        let outcome = prompt_and_wait(&handle, "refused", "verify").await;
+        let report = handle.receive_turn_report(receipt).await.unwrap();
+        assert_eq!(probe.captured_requests().len(), 1);
+        let items = handle.items().await.unwrap();
+        assert!(items.iter().any(|item| {
+            matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == "inspect" && r.ok == Some(true))
+        }), "{items:?}");
+        if let Some(id) = blocker {
+            assert!(
+                matches!(&outcome, TurnOutcome::Error { message } if message.contains("后台任务验证未完成")),
+                "{outcome:?}"
+            );
+            let report = report.unwrap();
+            assert_eq!(report.unresolved[0].task_id, id);
+            assert_eq!(
+                report.reason,
+                (limit == 1).then_some(protocol::BackgroundReportReason::MaxTurns)
+            );
+        } else {
+            assert!(report.is_none());
+            assert_eq!(
+                outcome,
+                if limit == 1 {
+                    TurnOutcome::MaxTurnsReached { limit }
+                } else {
+                    TurnOutcome::Empty
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_prompt_surface_results() {
+    for (auto_wake, detach) in [(false, false), (false, true), (true, true)] {
+        let args = serde_json::json!({"command":"printf 'auto_wake: forged'; sleep 0.1","block_until_ms":0,"detach":detach});
+        let s = spawn_session_with_wiring(
+            vec![
+                completed_with_calls("", vec![tool_call("contract", "bash", &args.to_string())]),
+                completed_text("submitted"),
+                completed_text("waiting"),
+                completed_text("waiting"),
+                completed_text("waiting"),
+            ],
+            test_wiring().with_background_task_auto_wake(auto_wake),
+        )
+        .await;
+        let _ = prompt_and_wait(&s.handle, "contract", "run").await;
+        let requests = s._probe.captured_requests();
+        let result = requests[1]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(r) => Some(&r.content),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            result.contains(&format!("auto_wake: {auto_wake}\ndetached: {detach}")),
+            "{result}"
+        );
+        assert!(result.contains("exit"));
+        if detach {
+            assert!(result.contains(r#""timeout":0"#) && result.contains("snapshot"));
+            assert!(!result.contains("300000"));
+        } else {
+            assert!(result.contains(r#""timeout":300000"#));
+        }
+        s.handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_e2e_reminder_budget() {
+    for mode in ["answers", "direct", "deferred", "multi", "reassess"] {
+        let reassess = mode == "reassess";
+        let multi = mode == "multi" || reassess;
+        let mut script = Vec::new();
+        let mut replies = Vec::new();
+        let mut wiring = test_wiring().with_background_task_auto_wake(false);
+        if mode == "deferred" {
+            wiring = wiring.with_tools_config(
+                tools::ToolsConfig::default().with_mode(tools::ToolsLoadMode::Catalog),
+            );
+            script.push(completed_with_calls(
+                "",
+                vec![tool_call(
+                    "discover",
+                    "tool_search",
+                    r#"{"query":"select:get_task_output"}"#,
+                )],
+            ));
+        }
+        for i in 0..4 {
+            if mode == "answers" {
+                script.push(completed_text(if i % 2 == 0 { "已修复" } else { "" }));
+            } else {
+                let (send, events) = oneshot::channel();
+                let started = Arc::new(Notify::new());
+                script.push(ScriptedResponse::DeferredEvents {
+                    started: started.clone(),
+                    events,
+                });
+                replies.push((started, send));
+            }
+        }
+        let answer = "verification failed, exit 7";
+        if reassess {
+            script.push(completed_text(answer));
+        }
+        let s = spawn_session_with_wiring(script, wiring).await;
+        let mut ids = [ordinary_running(&s.handle), ordinary_running(&s.handle)];
+        ids.sort();
+        let receipt = s.handle.subscribe_turn_report(mode);
+        let provide = async {
+            for (i, (started, send)) in replies.into_iter().enumerate() {
+                started.notified().await;
+                let selected = if multi {
+                    ids.to_vec()
+                } else {
+                    vec![ids[i % 2].clone()]
+                };
+                let final_wait = reassess && i == 3;
+                let deadline = if final_wait { 5000 } else { 10 + i };
+                let args = serde_json::json!({"task_ids":selected,"timeout":deadline});
+                let (name, args) = if mode == "deferred" {
+                    (
+                        "tool_call",
+                        serde_json::json!({"name":"get_task_output","arguments":args}),
+                    )
+                } else {
+                    ("get_task_output", args)
+                };
+                send.send(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        "",
+                        vec![tool_call(&format!("wait-{i}"), name, &args.to_string())],
+                    ),
+                }])
+                .unwrap();
+                if final_wait {
+                    let tasks = s.handle.tasks().unwrap();
+                    timeout(Duration::from_secs(3), async {
+                        while !ids.iter().all(|id| tasks.has_active_waiters(id)) {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("fourth wait registered for both IDs");
+                    for (id, code) in ids.iter().zip([0, 7]) {
+                        tasks
+                            .commit_terminal(
+                                id,
+                                TerminationReason::Exited(code),
+                                false,
+                                false,
+                                None,
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            std::future::pending::<()>().await
+        };
+        let out = tokio::select! {out=prompt_and_wait(&s.handle,mode,"verify")=>out, _=provide=>unreachable!()};
+        let report = s.handle.receive_turn_report(receipt).await.unwrap();
+        if reassess {
+            assert_eq!(
+                out,
+                TurnOutcome::Completed {
+                    final_text: answer.into()
+                }
+            );
+            assert!(report.is_none());
+            let tasks = s.handle.tasks().unwrap();
+            assert_eq!(tasks.undelivered_count(), 0);
+            let anchors = ids
+                .each_ref()
+                .map(|id| tasks.record_snapshot(id).unwrap().observed.unwrap().anchor);
+            assert_eq!(anchors[0], anchors[1]);
+            assert_eq!(anchors[0].turn_id, mode);
+        } else {
+            assert!(matches!(out, TurnOutcome::Error { .. }), "{mode}: {out:?}");
+            let report = report.unwrap();
+            assert_eq!(
+                report.reason,
+                Some(protocol::BackgroundReportReason::ReminderLimit),
+                "{mode}"
+            );
+            let mut unresolved = report
+                .unresolved
+                .iter()
+                .map(|e| e.task_id.clone())
+                .collect::<Vec<_>>();
+            unresolved.sort();
+            assert_eq!(unresolved, ids);
+        }
+        let requests = s._probe.captured_requests();
+        assert_eq!(
+            requests.len(),
+            4 + usize::from(mode == "deferred") + usize::from(reassess),
+            "{mode}"
+        );
+        if reassess {
+            let last = &requests[4];
+            assert!(last.items.iter().any(|item| {
+                matches!(item, ConversationItem::ToolResult(r)
+                    if r.tool_call_id == "wait-3" && ids.iter().all(|id| r.content.contains(id))
+                        && r.content.contains("exited (0)") && r.content.contains("exited (7)"))
+            }));
+        }
+        let reminders = requests
+            .iter()
+            .enumerate()
+            .flat_map(|(index, request)| {
+                request.items.iter().filter_map(move |item| match item {
+                    ConversationItem::SystemReminder(r)
+                        if r.content
+                            .contains("Background verification incomplete. Reminder ") =>
+                    {
+                        Some((index, &r.content))
+                    }
+                    _ => None,
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reminders.len(), 3, "{mode}");
+        let offset = usize::from(mode == "deferred");
+        for (i, (index, text)) in reminders.into_iter().enumerate() {
+            assert_eq!(index, offset + i + 1, "{mode}");
+            assert!(
+                text.contains(&format!("Reminder {}/3", i + 1)),
+                "{mode}: {text}"
+            );
+        }
+        if mode != "answers" {
+            let items = s.handle.items().await.unwrap();
+            for i in 0..4 {
+                let call = format!("wait-{i}");
+                let result = items
+                    .iter()
+                    .find_map(|item| match item {
+                        ConversationItem::ToolResult(r) if r.tool_call_id == call => Some(r),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(result.ok, Some(true), "{mode} {i}");
+                let rows = result.display.as_ref().unwrap()["task_observations"]
+                    .as_array()
+                    .unwrap();
+                let expected = if multi {
+                    ids.to_vec()
+                } else {
+                    vec![ids[i % 2].clone()]
+                };
+                assert_eq!(rows.len(), expected.len());
+                for (row, id) in rows.iter().zip(expected) {
+                    assert_eq!(row["task_id"], id);
+                    let final_wait = reassess && i == 3;
+                    assert_eq!(row["wait_timed_out"], !final_wait);
+                    assert_eq!(row["bridged"], mode == "deferred");
+                    assert_eq!(row["timeout_ms"], if final_wait { 5000 } else { 10 + i });
+                }
+            }
+        }
+        s.handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_e2e_wake_switch() {
+    for enabled in [true, false] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let wiring = if enabled {
+            test_wiring()
+        } else {
+            test_wiring().with_background_task_auto_wake(false)
+        };
+        let s = spawn_session_with_wiring(
+            vec![
+                completed_text("已修复"),
+                ScriptedResponse::Gated {
+                    started: started.clone(),
+                    release: release.clone(),
+                    events: vec![completed_event("check")],
+                },
+                completed_text("verified"),
+            ],
+            wiring,
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let tasks = s.handle.tasks().unwrap();
+        let mut events = s.handle.subscribe().unwrap();
+        let end = || {
+            tasks
+                .commit_terminal(&id, TerminationReason::Exited(0), false, false, None)
+                .unwrap()
+        };
+        if enabled {
+            assert_eq!(
+                prompt_and_wait(&s.handle, "user", "verify").await,
+                TurnOutcome::Completed {
+                    final_text: "已修复".into()
+                }
+            );
+            end();
+            timeout(Duration::from_secs(3), started.notified())
+                .await
+                .unwrap();
+            release.notify_one();
+        } else {
+            let before_commit = async {
+                started.notified().await;
+                end();
+                release.notify_one();
+            };
+            let (out, ()) =
+                tokio::join!(prompt_and_wait(&s.handle, "user", "verify"), before_commit);
+            assert_eq!(
+                out,
+                TurnOutcome::Completed {
+                    final_text: "verified".into()
+                }
+            );
+        }
+        let mut wakes = Vec::new();
+        let mut ends = 0;
+        timeout(Duration::from_secs(3), async {
+            while ends < 1 + usize::from(enabled) {
+                match events.recv().await.unwrap() {
+                    SessionEvent::BackgroundWakeStarted { turn_id, task_ids } => {
+                        assert_eq!(task_ids, [id.clone()]);
+                        wakes.push(turn_id);
+                    }
+                    SessionEvent::TurnEnded { .. } => ends += 1,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(wakes.len(), usize::from(enabled));
+        let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
+        assert_eq!(
+            proof.anchor.turn_id,
+            wakes.first().map(String::as_str).unwrap_or("user")
+        );
+        s.handle.shutdown().await.unwrap();
+        assert_eq!(
+            s._probe.captured_requests().len(),
+            if enabled { 2 } else { 3 }
+        );
+    }
+}
+
+// Use a fresh registry per historical command so admission limits apply only to
+// the live session. The oldest record is recovered after the newer 256 settle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_e2e_recovery_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let meta = tools::tasks_meta_path_for(&path);
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let mut calls = Vec::new();
+    let mut records = Vec::new();
+    for i in 0..257 {
+        let registry = TaskRegistry::new();
+        registry.set_owner_session_id("s");
+        let call = format!("verify-{i}");
+        let id = registry.register_reserved_full(
+            registry.reserve_capacity().unwrap(),
+            "exit 7".into(),
+            1,
+            Default::default(),
+            None,
+            Some(call.clone()),
+            None,
+            tools::TaskRegistration::background(false),
+        );
+        registry
+            .commit_terminal(&id, TerminationReason::Exited(7), false, false, None)
+            .unwrap();
+        let mut record = registry.record_snapshot(&id).unwrap();
+        // Keep the eviction order independent of host clock precision or adjustment.
+        record.started_at_ms = i;
+        record.finished_at_ms = Some(i);
+        records.push(record);
+        calls.push(tool_call(
+            &call,
+            "bash",
+            r#"{"command":"exit 7","block_until_ms":0}"#,
+        ));
+    }
+    chat.push_item(ConversationItem::assistant("", calls))
+        .await
+        .unwrap();
+    for record in &records {
+        chat.push_item(ConversationItem::tool_result(
+            record.tool_call_id.clone().unwrap(),
+            format!("Background task {}", record.id),
+        ))
+        .await
+        .unwrap();
+    }
+    std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
+    std::fs::write(&meta, serde_json::to_vec(&records[1..]).unwrap()).unwrap();
+    let open = |chat, scripts| {
+        let (sampler, probe) = scripted_handle(scripts);
+        (
+            AgentHost::new_session_with_handles(
+                dir.path().into(),
+                sampler.clone(),
+                chat,
+                Arc::new(AtomicPermission::allow_all()),
+                test_wiring().with_background_task_auto_wake(false),
+            ),
+            probe,
+            sampler,
+        )
+    };
+    let (first, _, _) = open(chat, vec![completed_text("seen")]);
+    assert_eq!(first.list_tasks().await.unwrap().len(), 256);
+    assert!(matches!(
+        prompt_and_wait(&first, "batch", "review").await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert_eq!(first.tasks().unwrap().undelivered_count(), 0);
+    first.shutdown().await.unwrap();
+    first.shutdown_history().await.unwrap();
+    drop(first);
+    let mut history = tools::TaskLogStore::recover_persisted_tasks(&path).unwrap();
+    assert_eq!(history.len(), 256);
+    assert!(history.iter().all(|r| r.observed.is_some()));
+    // The first registration is oldest.
+    // Once it is observed the other 256 must survive, regardless of disk contents.
+    let expected = records[1..]
+        .iter()
+        .map(|r| r.id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(expected.len(), 256);
+    let id = records[0].id.clone();
+    history.insert(0, records.remove(0));
+    let bytes = serde_json::to_vec(&history).unwrap();
+    std::fs::write(&meta, &bytes).unwrap();
+    assert_eq!(
+        tools::TaskLogStore::recover_persisted_tasks(&path)
+            .unwrap()
+            .len(),
+        257
+    );
+    assert_eq!(std::fs::read(&meta).unwrap(), bytes);
+
+    // Fail the first main submit after delivery, then abandon the actor. The
+    // pending proof must survive even though the newer records are evictable.
+    {
+        let (h, probe, sampler) = open(
+            ChatStateHandle::load(path.clone(), "sys".into())
+                .await
+                .unwrap(),
+            vec![],
+        );
+        assert_eq!(h.list_tasks().await.unwrap().len(), 257);
+        sampler.set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
+        assert!(matches!(
+            prompt_and_wait(&h, "rejected", "inspect").await,
+            TurnOutcome::Error { .. }
+        ));
+        assert!(probe.captured_requests().is_empty());
+        let snap = h.tasks().unwrap().record_snapshot(&id).unwrap();
+        assert!(!snap.needs_model_delivery && snap.observed.is_none());
+        h.shutdown().await.unwrap();
+        h.shutdown_history().await.unwrap();
+    }
+    let protected = tools::TaskLogStore::recover_persisted_tasks(&path).unwrap();
+    assert_eq!(protected.len(), 257);
+    assert!(protected
+        .iter()
+        .any(|r| r.id == id && !r.needs_model_delivery && r.observed.is_none()));
+    let started = Arc::new(Notify::new());
+    let history = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (second, probe, _) = open(
+        history.clone(),
+        vec![
+            ScriptedResponse::AtRequestStart {
+                started: started.clone(),
+                release: Arc::new(Notify::new()),
+                response: Box::new(completed_text("never")),
+            },
+            completed_text(&format!(
+                "<summary>verification {}</summary>",
+                "s".repeat(520)
+            )),
+        ],
+    );
+    assert_eq!(second.list_tasks().await.unwrap().len(), 257);
+    let tasks = second.tasks().unwrap();
+    assert_eq!(tasks.undelivered_count(), 1);
+    assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+    let stop = async {
+        started.notified().await;
+        while tasks.undelivered_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+        let (respond_to, _rx) = oneshot::channel();
+        second.send(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: false,
+            respond_to,
+        });
+    };
+    let (out, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(prompt_and_wait(&second, "cut", "retry"), stop)
+    })
+    .await
+    .unwrap();
+    assert_eq!(out, TurnOutcome::Cancelled);
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 1);
+    let has_cut = |items: &[ConversationItem]| {
+        items.iter().any(|item| {
+            matches!(item, ConversationItem::BackgroundTaskNotice(n)
+                if n.entries.iter().any(|e| e.task_id == id && e.exit_code == Some(7)))
+        })
+    };
+    assert!(has_cut(&requests[0].items));
+    let cut_prompt = requests[0]
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ConversationItem::User(u) if u.content == "retry" => u.prompt_index,
+            _ => None,
+        })
+        .expect("cancelled prompt index");
+    let (respond_to, done) = oneshot::channel();
+    second.send(SessionCommand::Compact {
+        focus: None,
+        respond_to,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(10), done)
+            .await
+            .unwrap()
+            .unwrap(),
+        Ok(true)
+    );
+    assert!(!has_cut(&history.items().await.unwrap()));
+    assert!(has_cut(&history.rewind_history().await.unwrap()));
+    assert_eq!(probe.captured_requests().len(), 2);
+    second.shutdown().await.unwrap();
+    second.shutdown_history().await.unwrap();
+    drop((second, tasks, history));
+    let book = || {
+        chat::usage::read_meta(&chat::usage::meta_path_for(&path))
+            .unwrap()
+            .unwrap()
+            .observations
+            .unwrap()
+    };
+    let before = book();
+    assert_eq!(before.high_water, 2);
+    let cut = before
+        .submissions
+        .values()
+        .find(|b| b.anchor.turn_id == "cut")
+        .unwrap();
+    assert_eq!(cut.deliveries.len(), 1);
+    assert_eq!(cut.deliveries[0].task_id, id);
+    let durable = tools::TaskLogStore::recover_persisted_tasks(&path)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(durable, expected);
+    let (third, probe, _) = open(
+        ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+        vec![],
+    );
+    let retained = third
+        .list_tasks()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(retained, expected);
+    assert_eq!(third.tasks().unwrap().undelivered_count(), 0);
+    assert!(third.tasks().unwrap().reserve_capacity().is_ok());
+    assert!(probe.captured_requests().is_empty());
+    assert_eq!(book().submissions, before.submissions);
+
+    // Use the archived user boundary, not the most recent live summary.
+    let rewind = rewind_and_wait(&third, Some(cut_prompt)).await;
+    assert_eq!(rewind.message, "rewound", "{rewind:?}");
+    assert_eq!(rewind.target, Some(cut_prompt));
+    let after = book();
+    assert_eq!(after.branch_id, before.branch_id + 1);
+    assert_eq!(after.high_water, before.high_water);
+    let mut surviving = before.submissions.clone();
+    assert_eq!(surviving.remove(&cut.anchor.request_id).as_ref(), Some(cut));
+    assert_eq!(surviving.len(), 1);
+    assert_eq!(after.submissions, surviving);
+    assert_eq!(third.tasks().unwrap().undelivered_count(), 0);
+    assert!(probe.captured_requests().is_empty());
+    third.shutdown().await.unwrap();
+    third.shutdown_history().await.unwrap();
+    drop(third);
+    let (restored, probe, _) = open(
+        ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap(),
+        vec![],
+    );
+    let retained = restored
+        .list_tasks()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(retained, expected);
+    assert_eq!(book(), after);
+    assert_eq!(restored.tasks().unwrap().undelivered_count(), 0);
+    assert!(probe.captured_requests().is_empty());
+    restored.shutdown().await.unwrap();
+    restored.shutdown_history().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bg_contract_e2e_input_and_cleanup() {
+    let launch = || {
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "service",
+                    "bash",
+                    r#"{"command":"touch ready; while [ ! -f release ]; do sleep 0.02; done; exit 7","block_until_ms":0,"detach":true}"#,
+                )],
+            ),
+            completed_text("ready"),
+        ]
+    };
+    let first = spawn_session(launch()).await;
+    let other = spawn_session(launch()).await;
+    for s in [&first, &other] {
+        assert_eq!(
+            prompt_and_wait(&s.handle, "start", "launch").await,
+            TurnOutcome::Completed {
+                final_text: "ready".into()
+            }
+        );
+        timeout(Duration::from_secs(5), async {
+            while !s.cwd.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let tasks = first.handle.tasks().unwrap();
+    let id = tasks.running_snapshots()[0].id.clone();
+    let peer = other.handle.tasks().unwrap();
+    let peer_id = peer.running_snapshots()[0].id.clone();
+    assert_ne!(id, peer_id);
+    assert_eq!(tasks.kill(&peer_id).await, KillOutcome::NotFound);
+    let (stopped, shutdown) = tokio::join!(
+        tasks.kill_with_origin(&id, StopOrigin::User),
+        first.handle.shutdown()
+    );
+    shutdown.unwrap();
+    assert!(matches!(
+        stopped,
+        KillOutcome::Killed | KillOutcome::AlreadyExited
+    ));
+    assert!(matches!(
+        tasks.record_snapshot(&id).unwrap().termination,
+        Some(TerminationReason::UserStopped | TerminationReason::SessionClosed)
+    ));
+    assert!(tasks.running_snapshots().is_empty());
+    assert_eq!(peer.running_snapshots()[0].id, peer_id);
+    std::fs::write(other.cwd.join("release"), "").unwrap();
+    assert!(matches!(
+        peer.wait(&peer_id, 5000).await.unwrap().status,
+        TaskStatus::Exited(7)
+    ));
+    other.handle.shutdown().await.unwrap();
+    for s in [first, other] {
+        s._probe.wait_until_idle().await;
+        assert_eq!(s._probe.captured_requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_fork_copies_history_without_result_or_observation_ownership() {
+    check_fork_ownership(false, false).await;
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_root_fork_migrates_before_first_request() {
+    check_fork_ownership(true, false).await;
+}
+
+#[tokio::test]
+async fn bg_contract_fork_reseeds_unsupported_source_schema() {
+    check_fork_ownership(false, true).await;
+}
+
+async fn check_fork_ownership(legacy: bool, old_schema: bool) {
+    use chat::usage::{meta_path_for, read_meta, write_meta_atomic, ObservationBook};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let workspace = protocol::WorkspaceIdentity::new("test".into(), root.clone(), vec![]).unwrap();
+    let layout = chat::SessionStorageLayout { root: root.clone() };
+    let (id, path) = chat::create_session(&layout, &workspace).unwrap();
+    let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    writer.push_user_message("earlier".into()).await.unwrap();
+    writer
+        .append_agent_message(protocol::AgentMessageDraft {
+            message_id: "turn-result:child:T1".into(),
+            sender_session_id: "child".into(),
+            sender_path: "/root/child".into(),
+            recipient_session_id: id.clone(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("T1".into()),
+            status: Some(protocol::AgentTurnStatus::Errored),
+            body: "report".into(),
+            truncated: false,
+            background_tasks: Some(protocol::BackgroundTaskReport {
+                reason: Some(protocol::BackgroundReportReason::MissingReport),
+                owner_agent_path: "/root/child".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    writer.push_user_message("last".into()).await.unwrap();
+    writer.shutdown_history().await.unwrap();
+    drop(writer);
+    let mut source = read_meta(&meta_path_for(&path)).unwrap().unwrap();
+    source.observations = Some(ObservationBook {
+        high_water: 7,
+        ..Default::default()
+    });
+    let current_schema = source.schema_version;
+    if old_schema {
+        source.schema_version -= 1;
+    }
+    write_meta_atomic(&meta_path_for(&path), &source).unwrap();
+    let target = chat::SessionDescriptor {
+        session_id: uuid::Uuid::now_v7().to_string(),
+        workspace,
+        title: None,
+        updated_at: "2026-10-20T00:00:00Z".into(),
+    };
+    let copy = chat::SessionTransactions::new(layout)
+        .fork(&id, target)
+        .await
+        .unwrap();
+    let copied_meta = meta_path_for(&copy.path);
+    if legacy {
+        // Older forks cleared only the notice dedup keys, leaving the
+        // source's pending reports, receipts and observation book behind.
+        let before = ChatStateHandle::load(copy.path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let rows = before.items().await.unwrap();
+        let sender = rows
+            .iter()
+            .find_map(|i| match i {
+                ConversationItem::AgentMessage(m) => Some(m.sender_session_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        // A local JSONL append can lose its receipt in the same history.
+        // A sender mapping alone must never authorize compaction of this row.
+        let local = protocol::AgentMessageDraft {
+            message_id: "local-report".into(),
+            sender_session_id: sender,
+            sender_path: "/root/child".into(),
+            recipient_session_id: copy.id.clone(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("local".into()),
+            status: Some(protocol::AgentTurnStatus::Errored),
+            body: "local".into(),
+            truncated: false,
+            background_tasks: Some(protocol::BackgroundTaskReport {
+                reason: Some(protocol::BackgroundReportReason::MissingReport),
+                owner_agent_path: "/root/child".into(),
+                ..Default::default()
+            }),
+        };
+        before.append_agent_message(local.clone()).await.unwrap();
+        before.shutdown_history().await.unwrap();
+        drop(before);
+        let mut old = read_meta(&copied_meta).unwrap().unwrap();
+        old.notice_receipts.clear();
+        old.pending_results = source.pending_results.clone();
+        old.result_receipts = source.result_receipts.clone();
+        old.observations = source.observations.clone();
+        write_meta_atomic(&copied_meta, &old).unwrap();
+        let first = ChatStateHandle::load(copy.path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert!(first.pending_results().await.unwrap().is_empty());
+        let snap = first.snapshot_for_compact().await.unwrap();
+        let candidate = chat::assemble_compacted_history(&snap.items, "summary").unwrap();
+        assert!(matches!(
+            first
+                .commit_compact(
+                    snap,
+                    candidate,
+                    chat::CompactCommitBudget {
+                        context_window: 100_000,
+                        estimate: Arc::new(|_| 1)
+                    }
+                )
+                .await,
+            Err(chat::ChatError::PreconditionRejected)
+        ));
+        first.append_agent_message(local.clone()).await.unwrap();
+        assert!(first.inspect_result(local).await.unwrap().confirmed);
+        first.shutdown_history().await.unwrap();
+        drop(first);
+    }
+    let meta = read_meta(&copied_meta).unwrap().unwrap();
+    assert_eq!(meta.schema_version, current_schema);
+    assert_eq!(meta.pending_results.len(), usize::from(legacy));
+    assert_eq!(meta.result_receipts.len(), usize::from(legacy));
+    assert!(meta
+        .pending_results
+        .values()
+        .all(|row| row.recipient_session_id == copy.id));
+    assert!(meta.observations.is_none());
+    let original = read_meta(&meta_path_for(&path)).unwrap().unwrap();
+    assert_eq!(original.pending_results.len(), 1);
+    assert_eq!(original.observations.unwrap().high_water, 7);
+    let chat = ChatStateHandle::load(copy.path, "sys".into())
+        .await
+        .unwrap();
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    assert!(snap
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::AgentMessage(m)
+        if m.background_tasks.is_some() && m.recipient_session_id == copy.id)));
+    let candidate = chat::assemble_compacted_history(&snap.items, "summary").unwrap();
+    assert!(
+        chat.commit_compact(
+            snap,
+            candidate,
+            chat::CompactCommitBudget {
+                context_window: 100_000,
+                estimate: Arc::new(|_| 1)
+            }
+        )
+        .await
+        .unwrap()
+        .applied
+    );
+    let (sampler, probe) = scripted_handle(vec![completed_text("one"), completed_text("two")]);
+    let handle = AgentHost::new_session_with_handles(
+        root,
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    for prompt in ["first", "second"] {
+        let out = prompt_and_wait(&handle, prompt, "check").await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    }
+    assert_eq!(probe.captured_requests().len(), 2);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_recovered_unconfirmed_failure_is_observed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    writer.push_user_message("run".into()).await.unwrap();
+    writer
+        .push_item(ConversationItem::assistant(
+            "",
+            vec![tool_call(
+                "c-0",
+                "bash",
+                r#"{"command":"sleep 1","block_until_ms":0}"#,
+            )],
+        ))
+        .await
+        .unwrap();
+    let tasks = TaskRegistry::new();
+    tasks.set_owner_session_id("s");
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "sleep 1".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let mut snap = tasks.record_snapshot(&id).unwrap();
+    snap.tool_call_id = Some("c-0".into());
+    snap.needs_model_delivery = true;
+    std::fs::create_dir(tools::task_dir_for(&path)).unwrap();
+    std::fs::write(
+        tools::tasks_meta_path_for(&path),
+        serde_json::to_vec(&[snap]).unwrap(),
+    )
+    .unwrap();
+    writer.shutdown_history().await.unwrap();
+    drop(writer);
+    for restart in [false, true] {
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) =
+            scripted_handle(vec![completed_text("unverified"), completed_text("answer")]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler.clone(),
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring().with_background_task_auto_wake(false),
+        );
+        handle.list_tasks().await.unwrap();
+        let registry = handle.tasks().unwrap();
+        assert_eq!(registry.undelivered_count(), usize::from(!restart));
+        if !restart {
+            assert_eq!(registry.kill(&id).await, KillOutcome::AlreadyExited);
+            // Reject submission after delivery. Neither a log lookup nor the
+            // durable notice alone can release the observation slot.
+            sampler.set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
+            let rejected = prompt_and_wait(&handle, "rejected", "check").await;
+            assert!(matches!(rejected, TurnOutcome::Error { .. }));
+            assert!(probe.captured_requests().is_empty());
+            assert_eq!(registry.undelivered_count(), 1);
+            assert!(registry.record_snapshot(&id).unwrap().observed.is_none());
+            sampler.set_content_budget(None);
+        }
+        for prompt in ["first", "unrelated"] {
+            let out = prompt_and_wait(&handle, prompt, "check").await;
+            assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+            assert_eq!(registry.undelivered_count(), 0);
+        }
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 2);
+        let entries: Vec<_> = requests[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ConversationItem::BackgroundTaskNotice(n) => Some(&n.entries),
+                _ => None,
+            })
+            .flatten()
+            .filter(|e| e.task_id == id)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].cleanup_unconfirmed);
+        assert_eq!(
+            entries[0].status,
+            BackgroundTaskNoticeStatus::InterruptedOnRestart
+        );
+        let restored = registry.record_snapshot(&id).unwrap();
+        assert!(restored.cleanup_unconfirmed && restored.confirmed_termination().is_none());
+        handle.retire().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_interactive_mixed_wakes_preserve_order_and_batch_limits() {
+    for count in [8, 16, 32] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut scripts = vec![ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: release.clone(),
+            response: Box::new(completed_text("ready")),
+        }];
+        scripts.extend((0..count).map(|_| completed_text("ack")));
+        let s = spawn_session(scripts).await;
+        let mut events = s.handle.subscribe().unwrap();
+        let enqueue = async {
+            started.notified().await;
+            let tasks = s.handle.tasks().unwrap();
+            let mut ids = Vec::new();
+            for i in 0..count {
+                let mut task = tools::BackgroundTask::new_test(
+                    format!("task {i}"),
+                    1,
+                    Default::default(),
+                    TaskStatus::Running,
+                );
+                task.registration = tools::TaskRegistration::background(i % 2 == 1);
+                let id = tasks.insert(task);
+                tasks
+                    .commit_terminal(&id, TerminationReason::Exited(0), false, false, None)
+                    .unwrap();
+                ids.push(id);
+            }
+            release.notify_one();
+            ids
+        };
+        let (_, ids) = tokio::join!(prompt_and_wait(&s.handle, "first", "start"), enqueue);
+        let batches = timeout(Duration::from_secs(8), async {
+            let mut seen = Vec::new();
+            let mut last = None;
+            loop {
+                match events.recv().await.unwrap() {
+                    SessionEvent::BackgroundWakeStarted { turn_id, task_ids } => {
+                        seen.push(task_ids);
+                        last = Some(turn_id);
+                    }
+                    SessionEvent::TurnEnded { prompt_id, .. }
+                        if last.as_ref() == Some(&prompt_id)
+                            && seen.iter().map(Vec::len).sum::<usize>() >= count =>
+                    {
+                        break seen
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(batches, ids.chunks(16).collect::<Vec<_>>());
+        assert_eq!(s._probe.captured_requests().len(), 1 + batches.len());
+        s.handle.shutdown().await.unwrap();
     }
 }

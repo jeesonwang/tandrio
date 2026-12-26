@@ -41,8 +41,81 @@ pub enum GuidanceHandoff {
     Blocked,
 }
 
+/// Read-only view of one runtime's input admission state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboxProbe {
+    pub generation: u64,
+    pub version: u64,
+    pub steer: bool,
+    pub owner: String,
+}
+
+/// Immutable decision made while input and task admission were serialized.
+#[derive(Debug)]
+pub struct FrozenTurn {
+    pub key: TurnKey,
+    pub candidate: TurnOutcome,
+    pub report: Option<Arc<protocol::BackgroundTaskReport>>,
+    pub vetoed_through: Option<u64>,
+    pub original_stop: Option<protocol::BackgroundReportReason>,
+}
+
+/// The only outcome eligible for publication after worker and checkpoint settlement.
+#[derive(Debug)]
+pub struct FinalizedTurn {
+    pub frozen: Arc<FrozenTurn>,
+    pub outcome: TurnOutcome,
+    pub role_output: Option<RoleOutput>,
+}
+
+/// Validated role output retained independently of clipped event previews.
+#[derive(Debug, Clone)]
+pub struct RoleOutput {
+    pub preview: String,
+    pub truncated: bool,
+    pub full: Option<String>,
+}
+
 #[async_trait]
 pub trait AgentInboxDrainer: Send + Sync {
+    /// The generation is bound to this drainer, never read from a successor.
+    fn runtime_generation(&self) -> u64 {
+        0
+    }
+    /// A cancelled turn still needs its owner path after admission closes.
+    fn background_owner_path(&self) -> Option<String> {
+        None
+    }
+    /// Route only the count to the root. Never forward unverified task data.
+    fn forward_quarantine_warning(&self, _count: usize) -> bool {
+        false
+    }
+    /// Invoke a short synchronous operation under the inbox admission lock.
+    /// False indicates a stale or interrupted runtime.
+    fn with_turn_input(&self, _turn_id: &str, visit: &mut dyn FnMut(InboxProbe)) -> bool {
+        visit(InboxProbe {
+            owner: "/root".into(),
+            ..Default::default()
+        });
+        true
+    }
+    /// Serialize an exiting worker with admission even when the turn was
+    /// interrupted. Never visit a different runtime or a successor turn.
+    fn with_turn_exit(&self, id: &str, visit: &mut dyn FnMut(InboxProbe)) -> bool {
+        self.with_turn_input(id, visit)
+    }
+    /// Validate once, before any event, local reply or terminal routing.
+    fn finalize_background_turn(
+        &self,
+        frozen: Arc<FrozenTurn>,
+        outcome: TurnOutcome,
+    ) -> Arc<FinalizedTurn> {
+        Arc::new(FinalizedTurn {
+            frozen,
+            outcome,
+            role_output: None,
+        })
+    }
     async fn drain_ready(
         &self,
         for_running_turn: bool,
@@ -70,7 +143,10 @@ pub trait AgentInboxDrainer: Send + Sync {
     fn interrupt_requested(&self, _turn_id: &str) -> bool {
         false
     }
+    async fn retry_reports(&self) {}
     fn on_sampling_submitted(&self, message_ids: &[String]);
+    /// Discard report fallbacks through this work sample, retaining transcript events.
+    fn invalidate_background_report(&self, _turn_id: &str, _through: u64) {}
     /// Opens a fresh capture for a main sample of the active root turn.
     fn start_root_sample(&self, _turn_id: &str) -> Option<Arc<Mutex<super::turn::RootSampleText>>> {
         None
@@ -524,6 +600,18 @@ pub enum SessionCommand {
     QueueSteer {
         prompt_id: String,
         expected_target: TurnKey,
+    },
+    CheckBackgroundTurn {
+        request: Box<super::background_finish::BackgroundCheck>,
+        respond_to: oneshot::Sender<super::background_finish::BackgroundAnswer>,
+    },
+    CommitBackgroundTurn {
+        ticket: Box<super::background_finish::EndTicket>,
+        respond_to: oneshot::Sender<super::background_finish::CommitAnswer>,
+    },
+    ClaimBackgroundInput {
+        input: super::background_finish::InputTicket,
+        respond_to: oneshot::Sender<super::background_finish::InputClaim>,
     },
     LeasePendingSteers {
         target: TurnKey,
