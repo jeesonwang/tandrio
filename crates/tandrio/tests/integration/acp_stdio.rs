@@ -504,6 +504,10 @@ fn shutdown_report(stderr: &str) -> ShutdownReport {
     }
 }
 
+// The full state scan includes randomly named workspace paths. A two-character
+// key can occur in a path even when no provider credentials were persisted.
+const PROVIDER_CANARY_KEY: &str = "fixture-key-private-K7";
+
 /// The provider echoes the credentials it actually received, through the real
 /// SDK-backed stdio agent, shell turn events, and on-disk session journals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -524,7 +528,8 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
             "numeric_scalar",
         ] {
             let state = tempfile::tempdir().unwrap();
-            let cwd = state.path().join("workspace");
+            // Exercise the old false positive without excluding paths from the scan.
+            let cwd = state.path().join("workspace-K7");
             std::fs::create_dir_all(&cwd).unwrap();
             let key = match mode {
                 "slash_trailing" | "slash_nested" => r"boundary-private-903\",
@@ -532,7 +537,7 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
                 "slash_internal" => r"boundary-\n-private-903",
                 "slash_unicode" => r"boundary-\u0037-private-903\",
                 "numeric_scalar" => "7312345678901234.00",
-                _ => "K7",
+                _ => PROVIDER_CANARY_KEY,
             };
             let scripts = if mode == "numeric_scalar" {
                 vec![Script::NumericProviderError { key: key.into() }]
@@ -651,6 +656,7 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
             );
             for secret in [
                 key,
+                "fixture-key-private",
                 header,
                 query,
                 r"K\u0037",
@@ -1264,11 +1270,11 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
             write_bytes(&mut socket, response.as_bytes()).await
         }
         Some(Script::EncodedProviderError { json_escape }) => {
-            assert!(headers
-                .iter()
-                .any(|line| line.trim() == "authorization: Bearer K7"));
+            let expected = format!("authorization: Bearer {PROVIDER_CANARY_KEY}");
+            assert!(headers.iter().any(|line| line.trim() == expected));
             let body = if json_escape {
-                r#"{"error":{"message":"rejected K\u0037"}}"#.to_string()
+                let escaped = PROVIDER_CANARY_KEY.replace('7', r"\u0037");
+                format!(r#"{{"error":{{"message":"rejected {escaped}"}}}}"#)
             } else {
                 let target = request.split_whitespace().nth(1).expect("request target");
                 let encoded = target
@@ -1305,7 +1311,8 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
             let auth = credential("authorization");
             let private = credential("x-fixture-private");
             assert_eq!(
-                auth, "Bearer K7",
+                auth,
+                format!("Bearer {PROVIDER_CANARY_KEY}"),
                 "fixture must echo the actual request key"
             );
             assert_eq!(private, "fixture-header-private-731");
