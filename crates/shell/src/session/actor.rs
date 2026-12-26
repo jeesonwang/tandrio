@@ -168,9 +168,31 @@ fn inbox_probe(ctx: &TurnCtx, key: &TurnKey) -> Option<InboxProbe> {
 }
 
 pub(crate) fn quarantine_warning(count: usize, session: &str) -> SessionEvent {
+    let noun = if count == 1 { "task" } else { "tasks" };
     SessionEvent::Notice {
-        text: format!("{session} 无法核实 {count} 项后台任务的来源，已隔离。这些任务可能仍在运行，未计入本轮验证。请在 /tasks 中核查。"),
+        text: format!(
+            "{session} quarantined {count} background {noun} of unknown origin. \
+             Quarantined tasks may still be running and are excluded from verification for this turn. \
+             Check /tasks for details."
+        ),
     }
+}
+
+fn background_verification_error(reason: protocol::BackgroundReportReason) -> String {
+    use super::background_finish::MAX_BACKGROUND_TASK_REMINDERS_PER_TURN;
+    use protocol::BackgroundReportReason::*;
+
+    let detail = match reason {
+        ReminderLimit => &format!(
+            "All {MAX_BACKGROUND_TASK_REMINDERS_PER_TURN} reminders for this turn have been used."
+        ),
+        MissingReport => "No new report was provided after reassessment.",
+        MaxTurns => "The step limit for this turn was reached.",
+        Stationarity => "The limit for repeated tool calls was reached.",
+        ContextLimit => "Not enough space remains in the context window.",
+        DeliveryError => "Task results could not be delivered.",
+    };
+    format!("Background task verification incomplete. {detail}")
 }
 
 pub(super) fn notify_quarantined_tasks(ctx: &TurnCtx) {
@@ -2188,18 +2210,11 @@ impl SessionActor {
         report.reason = reason;
         let candidate = if refusal_blocked {
             TurnOutcome::Error {
-                message: "后台任务验证未完成，模型拒绝继续。".into(),
+                message: "Background task verification incomplete. The model refused to continue."
+                    .into(),
             }
         } else if let Some(reason) = reason {
-            let detail = match reason {
-                protocol::BackgroundReportReason::ReminderLimit => "已用完本回合 3 次提醒。",
-                protocol::BackgroundReportReason::MissingReport => "缺少重新评估后的报告。",
-                protocol::BackgroundReportReason::MaxTurns => "已达到本回合步数上限。",
-                protocol::BackgroundReportReason::Stationarity => "重复调用已达到上限。",
-                protocol::BackgroundReportReason::ContextLimit => "上下文空间不足。",
-                protocol::BackgroundReportReason::DeliveryError => "任务结果投递失败。",
-            };
-            let diagnostic = format!("后台任务验证未完成，{detail}");
+            let diagnostic = background_verification_error(reason);
             match request.candidate {
                 TurnOutcome::Error { message } => TurnOutcome::Error {
                     message: format!("{message}\n{diagnostic}"),
@@ -5056,8 +5071,10 @@ impl SessionActor {
                     let mut report = cut.report;
                     if ctx.events.budget_failed() && !report.unresolved.is_empty() {
                         if let TurnOutcome::Error { message } = &mut candidate {
-                            message.push_str("\n后台任务验证未完成，上下文空间不足。");
-                            report.reason = Some(protocol::BackgroundReportReason::ContextLimit);
+                            let reason = protocol::BackgroundReportReason::ContextLimit;
+                            message.push('\n');
+                            message.push_str(&background_verification_error(reason));
+                            report.reason = Some(reason);
                         }
                     }
                     report.for_owner(owner).map(Arc::new)
@@ -12563,7 +12580,7 @@ mod tests {
         let notice = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(event) = events.recv().await {
                 if let SessionEvent::Notice { text } = event {
-                    if text.contains("已隔离") {
+                    if text.contains("quarantined") {
                         return text;
                     }
                 }
@@ -12572,7 +12589,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(notice.contains("1 项") && notice.contains("/tasks"));
+        assert!(notice.contains("quarantined 1 background task ") && notice.contains("/tasks"));
         assert!(!notice.contains("unverified-secret"));
         assert_eq!(registry.undelivered_count(), 1);
     }

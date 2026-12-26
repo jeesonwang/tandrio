@@ -613,7 +613,7 @@ fn rewind_choice(menu: &str, preview: &str) -> (String, u64) {
     let index = index.unwrap_or_else(|| panic!("menu has no {preview}: {menu}"));
     for line in menu.lines() {
         let mut parts = line.split_whitespace();
-        if parts.next() != Some("选择") {
+        if parts.next() != Some("select") {
             continue;
         }
         let Some(token) = parts.next() else { continue };
@@ -891,7 +891,7 @@ async fn compaction_replay_shares_one_epoch() {
     let _ = rig.collect().await;
     let menu_text = chunk_texts(&rig);
     let (token, index) = rewind_choice(&menu_text, "EPOCH_SEED_USER");
-    let rewound = prompt_turn(&mut rig, &id, &format!("选择 {token} {index}")).await;
+    let rewound = prompt_turn(&mut rig, &id, &format!("select {token} {index}")).await;
     assert!(rewound.get("error").is_none(), "{rewound}");
     let _ = rig.collect().await;
     let before_load = updates(&rig).len();

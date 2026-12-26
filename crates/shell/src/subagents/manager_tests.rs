@@ -21493,7 +21493,7 @@ async fn bg_contract_reloaded_child_quarantine_reaches_root_once() {
     let mut warnings = Vec::new();
     while let Ok(ev) = root.try_recv() {
         if let crate::SessionEvent::Notice { text } = ev {
-            if text.contains("已隔离") {
+            if text.contains("quarantined") {
                 warnings.push(text);
             }
         }
@@ -21501,7 +21501,9 @@ async fn bg_contract_reloaded_child_quarantine_reaches_root_once() {
     }
     assert_eq!(warnings.len(), 1);
     let text = &warnings[0];
-    assert!(text.contains("/root/worker") && text.contains("1 项") && text.contains("/tasks"));
+    assert!(
+        text.contains("/root/worker quarantined 1 background task ") && text.contains("/tasks")
+    );
     assert!(!text.contains("secret") && !text.contains("untrusted"));
     h.manager.shutdown_descendants().await.unwrap();
 }

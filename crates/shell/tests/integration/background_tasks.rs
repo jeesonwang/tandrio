@@ -2891,7 +2891,7 @@ async fn bg_contract_end_paths() {
         let receipt = s.handle.subscribe_turn_report("original");
         let outcome = prompt_and_wait(&s.handle, "original", "verify").await;
         assert!(
-            matches!(&outcome, TurnOutcome::Error {message} if message.contains("后台任务验证未完成")),
+            matches!(&outcome, TurnOutcome::Error {message} if message.contains("Background task verification incomplete. All 3 reminders")),
             "{outcome:?}"
         );
         let report = s
@@ -3160,7 +3160,7 @@ async fn bg_contract_end_paths_budget_rejection_preserves_diagnostic() {
     sampler.set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
     let out = prompt_and_wait(&h, "budget", "check").await;
     assert!(
-        matches!(&out,TurnOutcome::Error{message} if message.contains("后台任务验证未完成") && message.contains("budget")),
+        matches!(&out,TurnOutcome::Error{message} if message.contains("Background task verification incomplete.") && message.contains("budget")),
         "{out:?}"
     );
     assert!(probe.captured_requests().is_empty());
@@ -3198,7 +3198,7 @@ async fn assert_refusal_with_blocker(text: Option<&str>) {
     let outcome = prompt_and_wait(&s.handle, "refused", "verify").await;
     assert_eq!(s._probe.captured_requests().len(), 1);
     assert!(
-        matches!(&outcome, TurnOutcome::Error {message} if message.contains("后台任务验证未完成") && message.contains("拒绝")),
+        matches!(&outcome, TurnOutcome::Error {message} if message.contains("Background task verification incomplete. The model refused to continue.")),
         "{outcome:?}"
     );
     let report = s
@@ -3340,7 +3340,7 @@ async fn bg_contract_refusal_tool_batch_preserves_max_turns() {
         }), "{items:?}");
         if let Some(id) = blocker {
             assert!(
-                matches!(&outcome, TurnOutcome::Error { message } if message.contains("后台任务验证未完成")),
+                matches!(&outcome, TurnOutcome::Error { message } if message.contains("Background task verification incomplete.")),
                 "{outcome:?}"
             );
             let report = report.unwrap();

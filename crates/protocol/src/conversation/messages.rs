@@ -112,8 +112,8 @@ pub fn encode_messages_with_cache_control(
             }
             ConversationItem::BackendToolCall(b) => {
                 flush_tools(&mut pending_tool_results, &mut messages);
-                // Messages v1 不定义当前计划支持的 server-side replay item。
-                // 包括同 backend/foreign backend 在内都不转换成 assistant text。
+                // Messages v1 has no supported replay format for server-side tool calls.
+                // Never convert them to assistant text, even on the same backend.
                 let _ = b;
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}

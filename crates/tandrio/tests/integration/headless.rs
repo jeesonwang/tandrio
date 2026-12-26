@@ -679,7 +679,7 @@ async fn headless_verification(missing: bool) {
         assert!(stdout.is_empty());
         let err = String::from_utf8_lossy(&stderr);
         assert!(
-            err.contains("缺少重新评估后的报告") && err.contains("cleanup failed too"),
+            err.contains("Background task verification incomplete. No new report was provided after reassessment.") && err.contains("cleanup failed too"),
             "{err}"
         );
         assert!(!err.contains("已修复"));
@@ -1520,7 +1520,11 @@ async fn bg_contract_headless() {
     )
     .await;
     assert_eq!(code, 1);
-    assert!(stdout.is_empty() && String::from_utf8_lossy(&stderr).contains("后台任务验证未完成"));
+    assert!(
+        stdout.is_empty()
+            && String::from_utf8_lossy(&stderr)
+                .contains("Background task verification incomplete.")
+    );
     let err = String::from_utf8_lossy(&stderr);
     assert!(
         err.contains("sleep 60") && err.contains("reminder_limit"),

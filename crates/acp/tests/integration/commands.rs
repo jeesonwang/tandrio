@@ -281,7 +281,7 @@ fn message_text(update: &Value) -> String {
     String::new()
 }
 
-/// `1 alpha` followed by `选择 <token> <index>` from the real rewind menu.
+/// `1 alpha` followed by `select <token> <index>` from the real rewind menu.
 fn alpha_choice(menu: &str) -> (String, u64) {
     let mut index = None;
     for line in menu.lines() {
@@ -294,7 +294,7 @@ fn alpha_choice(menu: &str) -> (String, u64) {
     let index = index.unwrap_or_else(|| panic!("menu has no alpha prompt index: {menu}"));
     for line in menu.lines() {
         let mut parts = line.split_whitespace();
-        if parts.next() != Some("选择") {
+        if parts.next() != Some("select") {
             continue;
         }
         let Some(token) = parts.next() else { continue };
@@ -773,6 +773,15 @@ async fn commands_and_skills_refresh() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rewind_invokes_the_actor() {
+    check_rewind_choice("select").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rewind_accepts_the_legacy_selection_keyword() {
+    check_rewind_choice("选择").await;
+}
+
+async fn check_rewind_choice(keyword: &str) {
     let (mut rig, _) = start(ProtocolFlavor::V2, true).await;
     let session = rig
         .call(
@@ -796,16 +805,16 @@ async fn rewind_invokes_the_actor() {
         .call("session/prompt", prompt(&session, "/rewind"))
         .await;
     assert!(menu.get("error").is_none(), "{menu}");
-    let listed = wait_text(&mut rig, "选择").await;
+    let listed = wait_text(&mut rig, "select rw-").await;
     let listed_json = listed.to_string();
     assert!(listed_json.contains("alpha"), "{listed_json}");
     assert!(listed_json.contains("beta"), "{listed_json}");
-    assert!(listed_json.contains("选择 rw-"), "{listed_json}");
+    assert!(listed_json.contains("select rw-"), "{listed_json}");
     wait_new_idle(&mut rig, idles_before_menu).await;
     let menu_text = message_text(&listed);
     let (token, prompt_index) = alpha_choice(&menu_text);
     let idles_before_choice = idle_count(&rig);
-    let choice = format!("选择 {token} {prompt_index}");
+    let choice = format!("{keyword} {token} {prompt_index}");
     let selected = rig.call("session/prompt", prompt(&session, &choice)).await;
     assert!(selected.get("error").is_none(), "{selected}");
     let applied = wait_text(&mut rig, "rewound to").await;
@@ -1044,7 +1053,7 @@ async fn cancel_clears_rewind_choice_before_truncation() {
         .call("session/prompt", prompt(&session, "/rewind"))
         .await;
     assert!(menu.get("error").is_none(), "{menu}");
-    let listed = wait_text(&mut rig, "选择").await;
+    let listed = wait_text(&mut rig, "select rw-").await;
     wait_new_idle(&mut rig, idles).await;
     let (token, prompt_index) = alpha_choice(&message_text(&listed));
     rig.notify("session/cancel", json!({"sessionId": session}))
@@ -1052,7 +1061,7 @@ async fn cancel_clears_rewind_choice_before_truncation() {
     let selected = rig
         .call(
             "session/prompt",
-            prompt(&session, &format!("选择 {token} {prompt_index}")),
+            prompt(&session, &format!("select {token} {prompt_index}")),
         )
         .await;
     let _ = rig.collect().await;
@@ -1376,7 +1385,7 @@ async fn rewind_after_cancel_reaches_the_actor_again() {
         .call("session/prompt", prompt(&session, "/rewind"))
         .await;
     assert!(menu.get("error").is_none(), "{menu}");
-    let _ = wait_text(&mut rig, "选择").await;
+    let _ = wait_text(&mut rig, "select rw-").await;
     wait_new_idle(&mut rig, idles).await;
     rig.notify("session/cancel", json!({"sessionId": session}))
         .await;
@@ -1385,13 +1394,13 @@ async fn rewind_after_cancel_reaches_the_actor_again() {
         .call("session/prompt", prompt(&session, "/rewind"))
         .await;
     assert!(menu.get("error").is_none(), "{menu}");
-    let listed = wait_text(&mut rig, "选择").await;
+    let listed = wait_text(&mut rig, "select rw-").await;
     wait_new_idle(&mut rig, idles).await;
     let (token, prompt_index) = alpha_choice(&message_text(&listed));
     let selected = rig
         .call(
             "session/prompt",
-            prompt(&session, &format!("选择 {token} {prompt_index}")),
+            prompt(&session, &format!("select {token} {prompt_index}")),
         )
         .await;
     assert!(selected.get("error").is_none(), "{selected}");

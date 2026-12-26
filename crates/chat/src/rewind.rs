@@ -20,7 +20,7 @@ pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileSnapshot {
     pub path: PathBuf,
-    /// None = 文件当时不存在。
+    /// `None` means the file did not exist at the time.
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unix_mode: Option<u32>,

@@ -11646,7 +11646,12 @@ async fn bg_contract_invalidated_report_child_exhausted() {
     assert_eq!(results.len(), 1);
     let result = results[0];
     assert_eq!(result.status, Some(protocol::AgentTurnStatus::Errored));
-    assert!(result.body.contains("后台任务验证未完成") && !result.body.contains("已修复"));
+    assert!(
+        result
+            .body
+            .contains("Background task verification incomplete.")
+            && !result.body.contains("已修复")
+    );
     let report = result.background_tasks.as_ref().unwrap();
     assert_eq!(
         report.reason,

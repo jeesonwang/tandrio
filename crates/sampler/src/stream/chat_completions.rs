@@ -305,7 +305,8 @@ fn first_reasoning_delta(delta: &serde_json::Value) -> Option<&str> {
     None
 }
 
-/// 按行消费 SSE。`data: [DONE]` 设 `saw_done`。没有 `event:` 行。
+/// Process one SSE line. `data: [DONE]` sets `saw_done`.
+/// Ignore non-data lines, including `event:` lines.
 pub fn push_sse_line(
     acc: &mut ChatCompletionsAccumulator,
     line: &str,

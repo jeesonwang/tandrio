@@ -11866,7 +11866,7 @@ async fn bg_contract_end_paths_hard_limits() {
         let receipt = h.subscribe_turn_report("limit");
         let out = prompt_and_wait(&h, "limit", "test").await;
         assert!(
-            matches!(&out,TurnOutcome::Error{message} if message.contains("后台任务验证未完成")),
+            matches!(&out,TurnOutcome::Error{message} if message.contains("Background task verification incomplete.")),
             "{out:?}"
         );
         let report = h.receive_turn_report(receipt).await.unwrap().unwrap();

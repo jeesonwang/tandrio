@@ -37,7 +37,7 @@ pub struct TokenLedger {
 
 impl TokenLedger {
     /// Record the usage of a committed sample and update its context baseline.
-    /// completeness 由 provider adapter 给出；chat state 不从 0/缺字段猜测。
+    /// The provider adapter determines completeness. Do not infer it from zero or missing values.
     pub fn record_usage(
         &mut self,
         usage: &TokenUsage,
@@ -94,7 +94,7 @@ impl TokenLedger {
         }
     }
 
-    /// 压缩后按 new_estimate × total ÷ base 比例重播种，上限为压缩前 total。
+    /// After compaction, reseed with `new_estimate * total / base`, capped at the previous total.
     pub fn reseed_after_compaction(&mut self, new_estimate: u64, new_item_count: u64) {
         if let Some(total) = self.authoritative_total {
             let base = self.estimate_at_last_response;
@@ -1026,8 +1026,8 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    // `s.jsonl.meta.json`.with_extension("meta.tmp") 会变成 `s.jsonl.meta.meta.tmp`。
-    // 与 persist.rs rewrite 一样：同目录、file_name + ".tmp"，再 rename。
+    // Calling `with_extension("meta.tmp")` on `s.jsonl.meta.json` would yield `s.jsonl.meta.meta.tmp`.
+    // As in persist.rs, append ".tmp" to the file name and rename within the same directory.
     let tmp = {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".tmp");

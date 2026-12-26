@@ -368,7 +368,7 @@ impl CommandExecutor {
         let mut lines = vec!["rewind points:".to_string()];
         for (index, preview) in &picks {
             lines.push(format!("{index} {preview}"));
-            lines.push(format!("选择 {token} {index}"));
+            lines.push(format!("select {token} {index}"));
         }
         cell.arm_rewind_choice(
             token,
@@ -882,7 +882,8 @@ fn rewind_candidate_indexes(items: &[protocol::ConversationItem]) -> Vec<u64> {
 
 pub fn parse_rewind_choice(text: &str) -> Option<(String, u64)> {
     let mut parts = text.split_whitespace();
-    if parts.next() != Some("选择") {
+    // Accept replies copied from older rewind menus.
+    if !matches!(parts.next()?, "select" | "选择") {
         return None;
     }
     let token = parts.next()?.to_string();

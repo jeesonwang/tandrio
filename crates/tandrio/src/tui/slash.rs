@@ -550,7 +550,7 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
 
 pub fn help_modal_sections(session_id: &str) -> (String, Vec<HelpRow>, Vec<HelpRow>) {
     let rows = help_overlay_rows(session_id);
-    // 契约：help_overlay_rows 第 0 行是 session 字幕，随后 heading 切段。
+    // The first help row is the session subtitle. Headings separate the remaining sections.
     let session = rows
         .first()
         .filter(|row| !row.heading)

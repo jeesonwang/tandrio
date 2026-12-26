@@ -189,7 +189,8 @@ pub enum ResumeError {
     Lookup(String),
 }
 
-/// `want == false` → `Ok(None)`。`want == true` 且 `latest` 为空 → `Err(NotFound)`。
+/// Return `Ok(None)` unless the user requested a resume.
+/// Return `Err(ResumeError::NotFound)` if there is no session to resume when requested.
 pub fn resolve_resume_path(
     want: bool,
     latest: Option<PathBuf>,

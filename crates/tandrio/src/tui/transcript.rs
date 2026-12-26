@@ -4558,7 +4558,7 @@ mod tests {
             "unresolved": [{"task_id":"b-42","status":"running"}]
         }))
         .unwrap();
-        let message = "后台任务验证未完成，模型拒绝继续。";
+        let message = "Background task verification incomplete. The model refused to continue.";
         let mut t = TranscriptModel::default();
         t.begin_turn(tick());
         t.apply_event(
@@ -4598,7 +4598,7 @@ mod tests {
                 report: Some(std::sync::Arc::new(report)),
                 prompt_id: "original".into(),
                 outcome: TurnOutcome::Error {
-                    message: "后台任务验证未完成，缺少重新评估后的报告。".into(),
+                    message: "Background task verification incomplete. No new report was provided after reassessment.".into(),
                 },
             },
             now(),
@@ -4608,7 +4608,7 @@ mod tests {
             t.entries().iter().filter(|entry| matches!(entry,TranscriptEntry::System{text,..} if text.contains(needle))).count()
         };
         assert_eq!(count("missing_report"), 1);
-        assert_eq!(count("后台任务验证未完成"), 1);
+        assert_eq!(count("Background task verification incomplete."), 1);
     }
 
     #[test]

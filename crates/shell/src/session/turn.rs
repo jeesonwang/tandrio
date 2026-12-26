@@ -1494,7 +1494,7 @@ async fn retry_boundary(
     }
     if *conflicts >= MAX_BOUNDARY_CONFLICTS {
         return Err(TurnOutcome::Error {
-            message: "回合结束检查持续冲突，无法确认输入与任务状态。".into(),
+            message: "Repeated conflicts prevented verification of input and task status at the end of the turn.".into(),
         });
     }
     let delay = std::time::Duration::from_millis(1 << (*conflicts - 1).min(8));
@@ -1593,7 +1593,9 @@ impl BackgroundWorker {
                     self.turn.veto(self.sample);
                     boundary = Boundary::failure(
                         TurnOutcome::Error {
-                            message: "输入已就绪，但连续三次未能注入，已停止本轮。".into(),
+                            message: format!(
+                                "Input was ready, but injection failed {MAX_EMPTY_INTERVENTIONS} times. The turn was stopped."
+                            ),
                         },
                         Stop::DeliveryError,
                     );
@@ -6047,7 +6049,7 @@ mod tests {
         }
         assert!(matches!(
             super::retry_boundary(&mut n, &token).await,
-            Err(TurnOutcome::Error { .. })
+            Err(TurnOutcome::Error { message }) if message.contains("Repeated conflicts")
         ));
         token.cancel();
         assert_eq!(
@@ -6089,7 +6091,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(result, Err(TurnOutcome::Error { message }) if message.contains("未能注入"))
+            matches!(result, Err(TurnOutcome::Error { message }) if message.contains("injection failed 3 times"))
         );
         assert_eq!(inbox.drain_calls.lock().unwrap().len(), 3);
         assert_eq!(inbox.remaining_ids(), ["held"]);

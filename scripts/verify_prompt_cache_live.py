@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-tandrio 真实服务商 Prompt Cache 验收脚本（零第三方依赖，仅用 Python 3 标准库）。
+Verify prompt caching in tandrio against a live provider using the Python 3 standard library.
 
-使用方法（推荐两种方式）：
-1. 直接修改下面「可按需修改的默认配置」常量后运行：
+Usage
+1. Edit the defaults below and run the script.
    export TANDRIO_API_KEY="sk-..."
    python3 scripts/verify_prompt_cache_live.py
 
-2. 或通过命令行参数覆盖：
+2. Override the defaults on the command line.
    export TANDRIO_API_KEY="sk-..."
    python3 scripts/verify_prompt_cache_live.py \
      --api responses \
@@ -16,7 +16,7 @@ tandrio 真实服务商 Prompt Cache 验收脚本（零第三方依赖，仅用 
      --mode explicit \
      --compact
 
-3. 或复用你现有的 ~/.tandrio/config.toml：
+3. Reuse your existing ~/.tandrio/config.toml.
    python3 scripts/verify_prompt_cache_live.py \
      --use-existing-config \
      --route my_provider/my_model \
@@ -49,18 +49,18 @@ from pathlib import Path
 from typing import Any, Optional
 
 # ==============================================================================
-# 可按需修改的默认配置（也可通过 CLI 参数覆盖）
+# Defaults can be overridden on the command line.
 # ==============================================================================
 DEFAULT_BIN = Path(__file__).resolve().parents[1] / "target/debug/tandrio"
-DEFAULT_API = "responses"  # 可选: "responses" | "chat_completions" | "messages"
+DEFAULT_API = "responses"  # "responses" | "chat_completions" | "messages"
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-5"
 DEFAULT_API_KEY_ENV = "TANDRIO_API_KEY"
-DEFAULT_MODE = "implicit"  # 可选: "implicit" | "explicit" | "both"
-DEFAULT_TTL = "30m"  # 可选: "30m" | "12h" (12h 仅限 Responses)
+DEFAULT_MODE = "implicit"  # "implicit" | "explicit" | "both"
+DEFAULT_TTL = "30m"  # "30m" | "12h" (12h requires Responses)
 DEFAULT_CONTEXT_WINDOW = 256000
 DEFAULT_MAX_COMPLETION_TOKENS = 256
-DEFAULT_PROMPT_ITEMS = 160  # 控制 pre1/post1 稳定参考段长度，默认约 1,800-2,200 tokens
+DEFAULT_PROMPT_ITEMS = 160  # About 1,800–2,200 tokens per reference block in pre1 and post1.
 DEFAULT_TIMEOUT_SECS = 120
 # ==============================================================================
 
@@ -250,15 +250,15 @@ def wait_for_event_count(
                 with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                     log_tail = f.read()[-2000:]
             raise RuntimeError(
-                f"tandrio 提前退出 (exit={rc})。\n"
+                f"tandrio exited early (exit={rc}).\n"
                 f"--- stderr log ---\n{log_tail}\n"
-                f"--- PTY 尾部 ---\n{pty_tail[-1500:]}"
+                f"--- PTY tail ---\n{pty_tail[-1500:]}"
             )
         time.sleep(0.3)
     pty_tail = b"".join(pty_chunks[-30:]).decode("utf-8", errors="replace")
     raise TimeoutError(
-        f"等待 {target_count} 条 kind={kind} 日志超时 ({timeout}s)。\n"
-        f"--- PTY 尾部 ---\n{pty_tail[-1500:]}"
+        f"Timed out after {timeout}s waiting for {target_count} log entries with kind={kind}.\n"
+        f"--- PTY tail ---\n{pty_tail[-1500:]}"
     )
 
 
@@ -267,11 +267,11 @@ def require_compaction_commit(
 ) -> None:
     status = event.get("status")
     if status != "completed":
-        raise RuntimeError(f"/compact 未完成 (status={status})")
+        raise RuntimeError(f"/compact did not complete (status={status})")
     before_epoch = before.get("history_epoch", 0)
     after_epoch = (after or {}).get("history_epoch", 0)
     if after_epoch <= before_epoch:
-        raise RuntimeError("/compact 完成后未观察到已提交的历史版本")
+        raise RuntimeError("The history epoch did not advance after /compact completed.")
 
 
 def completed_prompt_requests(
@@ -281,9 +281,9 @@ def completed_prompt_requests(
     finished = [event for event in events if event.get("kind") == "prompt_finished"]
     main = [event for event in events if event.get("kind") == "main"]
     if len(finished) != count or finished[-1].get("status") != "completed":
-        raise RuntimeError(f"{stage} 未成功完成")
+        raise RuntimeError(f"{stage} did not complete successfully.")
     if len(main) != count:
-        raise RuntimeError(f"{stage} 的累计主请求数为 {len(main)}，预期 {count}")
+        raise RuntimeError(f"Expected {count} main requests through {stage}, got {len(main)}.")
     return main
 
 
@@ -293,18 +293,18 @@ def evaluate_stage(
     event: Optional[dict[str, str]],
 ) -> StageRow:
     if event is None:
-        return StageRow(mode, stage, "—", None, None, None, "待验")
+        return StageRow(mode, stage, "—", None, None, None, "Pending")
     request_id = event.get("request_id") or "—"
     input_tokens = parse_optional_int(event.get("input_tokens"))
     cached_tokens = parse_optional_int(event.get("cached_input_tokens"))
     cache_key = event.get("prompt_cache_key")
 
     if request_id == "—" or input_tokens is None or cached_tokens is None:
-        result = "待验"
+        result = "Pending"
     elif stage in ("pre1", "post1"):
-        result = "通过"
+        result = "Passed"
     else:
-        result = "通过" if cached_tokens > 0 else "未命中"
+        result = "Passed" if cached_tokens > 0 else "Cache miss"
 
     return StageRow(
         mode=mode,
@@ -462,7 +462,7 @@ def build_report(
 
 
 def report_passes(rows: list[StageRow], summary: dict[str, Any]) -> bool:
-    if not rows or any(row.result != "通过" for row in rows):
+    if not rows or any(row.result != "Passed" for row in rows):
         return False
     if not summary["stage_count_match"] or summary["evidence_errors"]:
         return False
@@ -559,7 +559,7 @@ def run_single_mode(args: argparse.Namespace, mode: str, run_compact: bool) -> d
 
     def submit(stage: str, text: str, count: int) -> None:
         nonlocal session_id
-        print(f"[{mode}] 发送 {stage} (chars={len(text)}) ...", flush=True)
+        print(f"[{mode}] Sending {stage} (chars={len(text)}) ...", flush=True)
         write_chunked(master_fd, text)
         finished = wait_for_event_count(
             log_path=log_path,
@@ -572,7 +572,7 @@ def run_single_mode(args: argparse.Namespace, mode: str, run_compact: bool) -> d
         )
         session_id = finished[-1].get("session_id")
         if not session_id:
-            raise RuntimeError(f"{stage} 的完成日志缺少会话 ID")
+            raise RuntimeError(f"The completion log for {stage} is missing the session ID.")
         events = parse_cache_events(log_path)
         completed_prompt_requests(events, stage, count, session_id)
         validate_requests(events, stage)
@@ -596,12 +596,12 @@ def run_single_mode(args: argparse.Namespace, mode: str, run_compact: bool) -> d
         if run_compact:
             _, before = find_session_meta(home_dir, session_id)
             if before is None:
-                raise RuntimeError("找不到压缩前的会话侧车")
+                raise RuntimeError("Could not find the session sidecar before compaction.")
             prior_compactions = sum(
                 e["kind"] == "compaction" and e.get("session_id") == session_id
                 for e in parse_cache_events(log_path)
             )
-            print(f"[{mode}] 发送 /compact ...", flush=True)
+            print(f"[{mode}] Sending /compact ...", flush=True)
             write_chunked(master_fd, "/compact")
             compaction = wait_for_event_count(
                 log_path=log_path,
@@ -619,7 +619,7 @@ def run_single_mode(args: argparse.Namespace, mode: str, run_compact: bool) -> d
                 raise RuntimeError("/compact: missing compaction request evidence")
             compacted_usage = compacted.get("usage")
             print(
-                f"[{mode}] 压缩提交侧车={compacted_path} usage={json.dumps(compacted_usage)}",
+                f"[{mode}] sidecar_at_compaction={compacted_path} usage={json.dumps(compacted_usage)}",
                 flush=True,
             )
 
@@ -635,11 +635,11 @@ def run_single_mode(args: argparse.Namespace, mode: str, run_compact: bool) -> d
             if post_meta and post_meta.get("history_epoch") == compacted.get("history_epoch"):
                 post_usage = post_meta.get("usage")
             print(
-                f"[{mode}] 压缩后侧车={post_meta_path} usage={json.dumps(post_usage)}",
+                f"[{mode}] sidecar_after_compaction={post_meta_path} usage={json.dumps(post_usage)}",
                 flush=True,
             )
 
-        print(f"[{mode}] 发送 /exit ...", flush=True)
+        print(f"[{mode}] Sending /exit ...", flush=True)
         write_chunked(master_fd, "/exit")
         try:
             proc.wait(timeout=10)
@@ -665,7 +665,7 @@ def run_single_mode(args: argparse.Namespace, mode: str, run_compact: bool) -> d
         if temp_root and not args.keep_temp:
             shutil.rmtree(temp_root, ignore_errors=True)
         elif temp_root:
-            print(f"[{mode}] 已保留临时目录: {temp_root}", flush=True)
+            print(f"[{mode}] Kept temporary directory {temp_root}", flush=True)
 
     rows, summary = build_report(
         mode=mode,
@@ -712,17 +712,19 @@ def run_self_test() -> int:
     )
     results = {r.stage: r.result for r in rows}
     assert results == {
-        "pre1": "通过",
-        "pre2": "通过",
-        "pre3": "待验",
-        "post1": "通过",
-        "post2": "通过",
+        "pre1": "Passed",
+        "pre2": "Passed",
+        "pre3": "Pending",
+        "post1": "Passed",
+        "post2": "Passed",
     }, f"Unexpected stage results: {results}"
     assert summary["key_consistent"] is True, "All required keys should match"
     assert summary["sidecar_check"]["input_match"], "Post-compaction input delta should match"
     assert summary["sidecar_check"]["cached_match"], "Post-compaction cached delta should match"
     assert not report_passes(rows, summary), "Missing metrics cannot pass acceptance"
 
+    miss = dict(completions[2], cached_input_tokens="0")
+    assert evaluate_stage("explicit", "pre3", miss).result == "Cache miss"
     completions[2]["cached_input_tokens"] = "1536"
     report_args = dict(
         mode="explicit", events=events, run_compact=True, session_id="s1",
@@ -839,93 +841,93 @@ def run_self_test() -> int:
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="运行 tandrio 真实服务商 Prompt Cache 验收并生成验收表。"
+        description="Verify prompt caching in tandrio against a live provider and print a results table."
     )
-    parser.add_argument("--bin", type=Path, default=DEFAULT_BIN, help="tandrio 二进制路径")
+    parser.add_argument("--bin", type=Path, default=DEFAULT_BIN, help="Path to the tandrio binary")
     parser.add_argument(
         "--api",
         choices=["responses", "chat_completions", "messages"],
         default=DEFAULT_API,
-        help="接口类型（隔离配置模式使用）",
+        help="API to use with an isolated configuration",
     )
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="API base URL")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="模型 ID")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="Model ID")
     parser.add_argument(
         "--api-key-env",
         default=DEFAULT_API_KEY_ENV,
-        help="存放 API key 的环境变量名",
+        help="Name of the environment variable containing the API key",
     )
     parser.add_argument(
         "--mode",
         choices=["implicit", "explicit", "both"],
         default=DEFAULT_MODE,
-        help="测试模式（both 依次运行 explicit 与 implicit，Messages 仅支持 explicit）",
+        help="Use 'both' to run explicit mode followed by implicit mode. Messages supports only explicit mode.",
     )
     parser.add_argument(
         "--ttl",
         choices=["30m", "12h"],
         default=DEFAULT_TTL,
-        help="explicit 模式使用的 TTL",
+        help="Cache TTL for explicit mode",
     )
     parser.add_argument(
         "--context-window",
         type=int,
         default=DEFAULT_CONTEXT_WINDOW,
-        help="模型 context_window",
+        help="Model context window in tokens",
     )
     parser.add_argument(
         "--max-completion-tokens",
         type=int,
         default=DEFAULT_MAX_COMPLETION_TOKENS,
-        help="单轮最大输出 token 数",
+        help="Maximum output tokens per turn",
     )
     parser.add_argument(
         "--prompt-items",
         type=int,
         default=DEFAULT_PROMPT_ITEMS,
-        help="ALPHA/BRAVO 参考段条数（用于跨过模型最低可缓存长度）",
+        help="Items per ALPHA or BRAVO reference block. Increase to reach the model's minimum cacheable length.",
     )
     parser.add_argument(
         "--timeout",
         type=int,
         default=DEFAULT_TIMEOUT_SECS,
-        help="单轮等待日志超时秒数",
+        help="Seconds to wait for log entries per turn",
     )
     compact_group = parser.add_mutually_exclusive_group()
     compact_group.add_argument(
         "--compact",
         action="store_true",
-        help="执行 /compact 及 post1/post2 压缩后再命中验收",
+        help="Run /compact and check cache reuse in post1 and post2",
     )
     compact_group.add_argument(
         "--no-compact",
         action="store_true",
-        help="跳过 /compact，仅执行 pre1/pre2/pre3",
+        help="Skip /compact and run only pre1, pre2 and pre3",
     )
     parser.add_argument(
         "--use-existing-config",
         action="store_true",
-        help="直接使用本机 ~/.tandrio/config.toml（需配合 --route）",
+        help="Use ~/.tandrio/config.toml (requires --route)",
     )
     parser.add_argument(
         "--route",
         default=None,
-        help="--use-existing-config 时传入 --model 的 provider/model",
+        help="Pass provider/model to --model when using the existing configuration",
     )
     parser.add_argument(
         "--keep-temp",
         action="store_true",
-        help="保留临时隔离目录（不包含明文 API key，仅 config.toml 引用环境变量）",
+        help="Keep the temporary directory. The generated config.toml references the API key by environment variable.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="只打印生成的 config.toml 与计划，不启动 tandrio",
+        help="Print the plan and any generated config.toml without starting tandrio",
     )
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="运行离线日志解析与核对逻辑自检后退出",
+        help="Run offline tests for log parsing and verification, then exit",
     )
     args = parser.parse_args(argv)
     args.bin = args.bin.expanduser().resolve()
@@ -938,24 +940,24 @@ def main() -> int:
         return run_self_test()
 
     if not args.dry_run and not os.path.exists(args.bin):
-        print(f"找不到 tandrio 二进制: {args.bin}", file=sys.stderr)
-        print("请先编译: cargo build --offline -p tandrio --bin tandrio", file=sys.stderr)
+        print(f"Could not find the tandrio binary at {args.bin}", file=sys.stderr)
+        print("Build it first with 'cargo build --offline -p tandrio --bin tandrio'.", file=sys.stderr)
         return 2
 
     if args.use_existing_config:
         if not args.route or not all(args.route.partition("/")):
-            print("使用 --use-existing-config 时必须指定 --route provider/model", file=sys.stderr)
+            print("--use-existing-config requires --route provider/model", file=sys.stderr)
             return 2
     elif not args.dry_run and not os.environ.get(args.api_key_env):
-        print(f"环境变量 {args.api_key_env} 未设置。", file=sys.stderr)
+        print(f"The {args.api_key_env} environment variable is not set.", file=sys.stderr)
         return 2
 
     modes = ["explicit", "implicit"] if args.mode == "both" else [args.mode]
     if args.use_existing_config and len(modes) > 1:
-        print("--use-existing-config 下请分别对对应路由运行 --mode explicit 或 --mode implicit", file=sys.stderr)
+        print("With --use-existing-config, run --mode explicit and --mode implicit separately for their respective routes.", file=sys.stderr)
         return 2
     if not args.use_existing_config and args.api == "messages" and modes != ["explicit"]:
-        print("Messages 仅支持 --mode explicit。", file=sys.stderr)
+        print("Messages supports only --mode explicit.", file=sys.stderr)
         return 2
 
     all_rows: list[StageRow] = []
@@ -973,7 +975,7 @@ def main() -> int:
         try:
             out = run_single_mode(args, mode, run_compact)
         except (RuntimeError, OSError, ValueError) as error:
-            print(f"[{mode}] 验收失败: {error}", file=sys.stderr)
+            print(f"[{mode}] Verification failed. {error}", file=sys.stderr)
             return 1
         all_rows.extend(out["rows"])
         summaries.append((mode, {"summary": out["summary"], "log_path": out["log_path"]}))
@@ -983,8 +985,8 @@ def main() -> int:
     if args.dry_run:
         return 0
 
-    print("\n=== 真实服务商验收表 ===")
-    print("| 模式 | 阶段 | request_id | input_tokens | cached_input_tokens | 结果 |")
+    print("\n=== Live provider results ===")
+    print("| Mode | Stage | request_id | input_tokens | cached_input_tokens | Result |")
     print("| --- | --- | --- | ---: | ---: | --- |")
     for row in all_rows:
         in_tok = str(row.input_tokens) if row.input_tokens is not None else "—"
@@ -995,20 +997,20 @@ def main() -> int:
             f"| {row.mode} | {row.stage} | {row.request_id} | {in_tok} | {cached_tok} | {row.result} |"
         )
 
-    print("\n=== 附加核对 ===")
+    print("\n=== Additional checks ===")
     for mode, info in summaries:
         summary = info["summary"]
-        print(f"- [{mode}] 日志: {info['log_path']}")
+        print(f"- [{mode}] log={info['log_path']}")
         for error in summary["evidence_errors"]:
             print(f"  {error}")
-        print(f"  prompt_cache_key 一致性: {summary.get('key_consistent')} (keys={summary.get('keys')})")
+        print(f"  key_consistent={summary.get('key_consistent')} (keys={summary.get('keys')})")
         if not summary["stage_count_match"]:
-            print("  主请求数与验收阶段数不一致")
+            print("  The number of main requests does not match the number of verification stages.")
         comp_events = summary.get("compaction_events") or []
         if comp_events:
             for c in comp_events:
                 print(
-                    f"  compaction 记录: request_id={c.get('request_id')} "
+                    f"  compaction request_id={c.get('request_id')} "
                     f"input_tokens={c.get('input_tokens')} "
                     f"cached_input_tokens={c.get('cached_input_tokens')} "
                     f"prompt_cache_key={c.get('prompt_cache_key')}"
@@ -1016,11 +1018,11 @@ def main() -> int:
         sidecar = summary.get("sidecar_check") or {}
         if sidecar.get("checked"):
             print(
-                f"  侧车增量核对: input={sidecar['delta_input']} (期望 {sidecar['expected_post_input']}, match={sidecar['input_match']}), "
-                f"cached={sidecar['delta_cached']} (期望 {sidecar['expected_post_cached']}, match={sidecar['cached_match']})"
+                f"  Sidecar input delta={sidecar['delta_input']} (expected {sidecar['expected_post_input']}, match={sidecar['input_match']}), "
+                f"cached input delta={sidecar['delta_cached']} (expected {sidecar['expected_post_cached']}, match={sidecar['cached_match']})"
             )
         elif summary["compaction_required"]:
-            print("  侧车增量核对缺少完整数据")
+            print("  Insufficient data to verify sidecar deltas.")
 
     return 0 if all_passed else 1
 

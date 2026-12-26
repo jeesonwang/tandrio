@@ -4474,7 +4474,9 @@ mod tests {
 
     #[test]
     fn bg_contract_root_quarantine_notice_reaches_both_acp_versions() {
-        let text = "/root/worker 无法核实 1 项后台任务的来源，已隔离。请在 /tasks 中核查。";
+        let text = "/root/worker quarantined 1 background task of unknown origin. \
+                    Quarantined tasks may still be running and are excluded from verification for this turn. \
+                    Check /tasks for details.";
         let notice = SessionEvent::Notice { text: text.into() };
         let v1 = V1Events::default()
             .translate(std::path::Path::new("/workspace"), &notice)

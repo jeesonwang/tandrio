@@ -15,7 +15,8 @@ use crate::handle::{
 pub enum ScriptedResponse {
     Events(Vec<SamplingEvent>),
     HangUntilCancel,
-    /// 先发 `Retrying { attempt: 1, reason }`，再挂起直到 cancel（供 shell 测 retry 等待中 Cancel）
+    /// Emit `Retrying { attempt: 1, reason }` and wait for cancellation
+    /// so shell tests can cancel a pending retry.
     RetryThenHang {
         reason: String,
     },
