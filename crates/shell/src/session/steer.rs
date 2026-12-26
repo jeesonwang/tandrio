@@ -210,9 +210,26 @@ pub(super) async fn inject_steer_lease(
                 .then(|| MentionInput::from_fragment(&item.text, 0, &item.image_spans))
         });
         let attached = match mentions {
-            Some(mentions) => attach_for_turn(ctx, cancel, &mentions).await,
+            Some(mentions) => {
+                let attached = attach_for_turn(ctx, cancel, &mentions).await;
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    let hold = ctx.test_hooks.steer_attachment_hold.lock().unwrap().take();
+                    if let Some(hold) = hold {
+                        hold.started.notify_one();
+                        hold.release.notified().await;
+                    }
+                }
+                attached
+            }
             None => AttachResult::default(),
         };
+        // Attachment reads can return a partial result on cancellation.
+        // Leave this row uncommitted so the actor can restore its original input.
+        if cancel.is_cancelled() {
+            guard.resolve(SteerResolveReason::Cancelled);
+            return Err(TurnOutcome::Cancelled);
+        }
         emit_attach_skip_notices(&ctx.events, &attached.skips);
         let user_authored_text = Some(protocol::text_without_image_spans(
             &item.text,
@@ -243,14 +260,19 @@ pub(super) async fn inject_steer_lease(
             ConversationItem::system_reminder(steer_reminder(ctx.steer_note)),
             ConversationItem::User(user),
         ];
+        let admission = cancel.clone();
         match ctx
             .chat
-            .push_items_batch_with_steer_reads(batch, attached.reads)
+            .push_steer_if(batch, attached.reads, move || !admission.is_cancelled())
             .await
         {
             Ok(()) => {
                 guard.mark_persisted(item.prompt_id);
                 await_inject_pause(ctx, InjectPausePoint::Persist).await;
+            }
+            Err(chat::ChatError::PreconditionRejected) if cancel.is_cancelled() => {
+                guard.resolve(SteerResolveReason::Cancelled);
+                return Err(TurnOutcome::Cancelled);
             }
             Err(error) => {
                 guard.resolve(SteerResolveReason::PersistenceError);

@@ -2336,6 +2336,7 @@ async fn named_responses_error_events_use_provider_codes() {
 #[tokio::test]
 async fn named_http_context_evidence_requires_an_explicit_model_overflow() {
     for (status, code, message, exceeded) in [
+        (400, "exceed_context_size_error", "too many tokens", true),
         (413, "request_too_large", "request body too large", false),
         (413, "request_too_large", "prompt too long: request body exceeds 32 MiB", false),
         (413, "invalid_request_error", "prompt too long", false),
@@ -2548,5 +2549,51 @@ async fn named_chat_allows_empty_tool_deltas_around_one_call() {
             assert_eq!(completion.response.tool_calls().len(), 1);
             assert_eq!(completion.response.tool_calls()[0].arguments, "{}");
         }
+    }
+}
+
+#[tokio::test]
+async fn one_shot_preserves_gateway_diagnostics_and_ignores_echo_only_overflow() {
+    for (status, body, overflow) in [
+        (400, r#"{"msg":"prompt too long"}"#, true),
+        (400, r#"{"request":{"input":"prompt too long"}}"#, false),
+        (
+            400,
+            r#"{"error":{"message":"invalid argument"},"request":{"input":"context window\u0020exceeded"}}"#,
+            false,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"context window\u0020exceeded"}}"#,
+            true,
+        ),
+        (413, "payload too large", false),
+    ] {
+        let server = start_mock_server().await;
+        let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
+        let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = complete_once(
+            shared_sampling_client(),
+            &cfg,
+            &req,
+            64,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        let OneShotSamplingError::Sampling(source) = err.error else {
+            panic!("{err:?}")
+        };
+        assert_eq!(source.is_context_overflow_hint(), overflow, "{source:?}");
+        assert!(
+            matches!(source,SamplingError::Api{status:actual,ref message,..} if actual==status && !message.trim().is_empty()),
+            "{source:?}"
+        );
     }
 }

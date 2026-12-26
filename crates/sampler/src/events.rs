@@ -158,15 +158,21 @@ impl SamplingError {
     }
 }
 
+pub(crate) fn is_context_overflow_code(code: &str) -> bool {
+    matches!(
+        code.to_ascii_lowercase().as_str(),
+        "context_length_exceeded"
+            | "context_window_exceeded"
+            | "model_context_window_exceeded"
+            | "exceed_context_size_error"
+    )
+}
+
 pub(crate) fn is_context_overflow_hint(message: &str, error_code: Option<&str>) -> bool {
     let code_matches = error_code.is_some_and(|code| {
-        matches!(
-            code.to_ascii_lowercase().as_str(),
-            "context_length_exceeded"
-                | "context_window_exceeded"
-                | "prompt_too_long"
-                | "request_too_large"
-        )
+        is_context_overflow_code(code)
+            || code.eq_ignore_ascii_case("prompt_too_long")
+            || code.eq_ignore_ascii_case("request_too_large")
     });
     if code_matches {
         return true;
@@ -178,9 +184,45 @@ pub(crate) fn is_context_overflow_hint(message: &str, error_code: Option<&str>) 
         || message.contains("maximum prompt length")
         || message.contains("maximum context length")
         || message.contains("context_length_exceeded")
+        || message.contains("context_window_exceeded")
+        || message.contains("exceed_context_size_error")
+        || message.contains("context window exceeded")
+        || message.contains("context length exceeded")
+        || message.contains("exceeds the context size")
         || message.contains("exceeds the context window")
         || message.contains("request_too_large")
         || message.contains("exceeds the available context size")
         || message.contains("range of input length should be")
         || (message.contains("current message") && message.contains("exceeds budget"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_context_errors_are_distinct_from_payload_and_rate_limits() {
+        for code in ["exceed_context_size_error", "MODEL_CONTEXT_WINDOW_EXCEEDED"] {
+            assert!(is_context_overflow_hint("too many tokens", Some(code)));
+            assert!(is_context_overflow_hint(&format!("provider: {code}"), None));
+        }
+        for message in [
+            "Context window exceeded",
+            "Context length exceeded",
+            "Input exceeds the context size",
+        ] {
+            assert!(is_context_overflow_hint(message, None), "{message}");
+        }
+        assert!(!is_context_overflow_hint(
+            "too many tokens per minute",
+            None
+        ));
+        assert!(!SamplingError::Api {
+            status: 413,
+            message: "payload too large".into(),
+            error_code: None,
+            should_retry: None,
+        }
+        .is_context_overflow_hint());
+    }
 }

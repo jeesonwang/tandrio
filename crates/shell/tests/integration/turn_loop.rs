@@ -11944,3 +11944,465 @@ async fn bg_contract_end_paths_steer_precedes_first_reminder() {
         |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
     ));
 }
+
+#[tokio::test]
+async fn cancel_during_steer_attachment_restores_input_and_omits_it_from_next_request() {
+    check_cancel_before_steer_commit(false).await;
+}
+
+#[tokio::test]
+async fn cancel_during_steer_rewrite_restores_input_before_rename() {
+    check_cancel_before_steer_commit(true).await;
+}
+
+async fn check_cancel_before_steer_commit(during_rewrite: bool) {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![completed_event("draft")],
+        },
+        completed_text("next"),
+    ])
+    .await;
+    let attached = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    h.set_steer_attachment_hold(ContextSnapshotReadHold {
+        started: attached.clone(),
+        release: resume.clone(),
+    });
+    let mut ev = h.subscribe().unwrap();
+    let first = send_prompt(&h, "A", "first", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let key = wait_running_key(&mut ev, "A").await;
+    let text = "steer-check @README";
+    let steer = send_prompt(
+        &h,
+        "S",
+        text,
+        FollowUpRoute::SteerCurrent {
+            expected_target: key,
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, q| q.len() == 1 && q[0].inject).await;
+    release.notify_one();
+    timeout(Duration::from_secs(2), attached.notified())
+        .await
+        .unwrap();
+    let rewrite = if during_rewrite {
+        let gate = chat::arm_writer_pause_for_test(&h.session_path(), chat::WriterPause::Rewrite);
+        resume.notify_one();
+        timeout(Duration::from_secs(3), gate.wait_entered())
+            .await
+            .unwrap();
+        Some(gate)
+    } else {
+        None
+    };
+    let (respond_to, ack) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to,
+    });
+    wait_queue_full(&mut ev, |_, key, q| {
+        key.is_none() && q.len() == 1 && q[0].leased
+    })
+    .await;
+    assert!(!std::fs::read_to_string(h.session_path())
+        .unwrap()
+        .contains("steer-check"));
+    if let Some(gate) = rewrite {
+        gate.release();
+    } else {
+        resume.notify_one();
+    }
+    let rows = timeout(Duration::from_secs(5), ack).await.unwrap().unwrap();
+    assert_eq!(
+        rows,
+        vec![RestoredQueueItem {
+            prompt_id: "S".into(),
+            text: text.into(),
+            image_spans: vec![]
+        }]
+    );
+    assert_eq!(steer.await.unwrap(), TurnOutcome::Cancelled);
+    assert_eq!(first.await.unwrap(), TurnOutcome::Cancelled);
+    assert!(!has_interjection_reminder(&chat.items().await.unwrap()));
+    assert!(!std::fs::read_to_string(h.session_path())
+        .unwrap()
+        .contains("steer-check"));
+    assert!(matches!(
+        prompt_and_wait(&h, "N", "next").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1]
+        .items
+        .iter()
+        .any(|i| matches!(i,ConversationItem::User(u) if u.content.contains("steer-check"))));
+    h.send(SessionCommand::Shutdown);
+}
+
+fn deploy_question() -> ToolCall {
+    tool_call(
+        "ask1",
+        "ask_user",
+        r#"{"questions":[{"header":"Deploy","question":"Continue deploy?","options":[{"label":"Yes","description":"Proceed with deploy"},{"label":"No","description":"Abort deploy"}]}]}"#,
+    )
+}
+
+#[tokio::test]
+async fn waiting_question_does_not_depend_on_a_writable_mirror() {
+    let (h, _, chat) = spawn_session_with_chat(vec![
+        completed_with_calls("", vec![deploy_question()]),
+        completed_text("answered"),
+    ])
+    .await;
+    let path = h.session_path();
+    let obsolete = path.with_file_name("waiting-user.json");
+    std::fs::create_dir(&obsolete).unwrap();
+    let outcome = prompt_and_wait(&h, "ask", "question").await;
+    assert!(
+        matches!(outcome, TurnOutcome::WaitingUser { .. }),
+        "{outcome:?}"
+    );
+    let consumed = || {
+        jsonl_conversation_items(&path)
+            .into_iter()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(r) => r.control.map(|q| q.consumed),
+                _ => None,
+            })
+    };
+    assert_eq!(consumed(), Some(false));
+    assert!(matches!(
+        prompt_and_wait(&h, "reply", "no").await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert_eq!(consumed(), Some(true));
+    assert!(obsolete.is_dir());
+    assert!(!path.with_file_name("waiting-user.json.tmp").exists());
+    h.send(SessionCommand::Shutdown);
+    drop(chat);
+}
+
+struct PendingInteraction {
+    started: Notify,
+    release: Notify,
+    decision: PermissionDecision,
+}
+
+impl PendingInteraction {
+    fn new(decision: PermissionDecision) -> Self {
+        Self {
+            started: Notify::new(),
+            release: Notify::new(),
+            decision,
+        }
+    }
+}
+
+#[async_trait]
+impl PermissionHandle for PendingInteraction {
+    async fn request(&self, _: &str, _: &str, _: Option<PermissionGrant>) -> PermissionDecision {
+        self.started.notify_one();
+        self.release.notified().await;
+        self.decision
+    }
+    fn set_bypass(&self, _: bool) {}
+    fn bypass(&self) -> bool {
+        false
+    }
+    fn set_accept_edits(&self, _: bool) {}
+    fn accept_edits(&self) -> bool {
+        false
+    }
+    fn grant(&self, _: PermissionGrant) {}
+    fn is_granted(&self, _: &PermissionGrant) -> bool {
+        false
+    }
+}
+
+#[async_trait]
+impl tools::interaction::InteractionHandle for PendingInteraction {
+    async fn ask(
+        &self,
+        _: tools::interaction::UserQuestion,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<tools::interaction::UserAnswer, tools::interaction::InteractionError> {
+        self.started.notify_one();
+        cancel.cancelled().await;
+        Err(tools::interaction::InteractionError::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn restart_during_approval_or_question_uses_the_pending_call_only() {
+    for (call, expected) in [
+        (
+            tool_call(
+                "write",
+                "write_file",
+                r#"{"file_path":"tmp/x","content":"secret"}"#,
+            ),
+            protocol::INTERRUPTED_APPROVAL_RESULT,
+        ),
+        (deploy_question(), protocol::INTERRUPTED_QUESTION_RESULT),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_with_calls("", vec![call.clone()])]);
+        let pending = Arc::new(PendingInteraction::new(PermissionDecision::Deny));
+        let h = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler,
+            chat,
+            pending.clone(),
+            test_wiring().with_interaction(pending.clone()),
+        );
+        let _events = h.subscribe().unwrap();
+        let _outcome = send_prompt(&h, "p", "go", FollowUpRoute::Queue);
+        timeout(Duration::from_secs(3), pending.started.notified())
+            .await
+            .unwrap();
+        assert!(!dir.path().join("tmp/x").exists());
+
+        // Snapshot the durable files while the actual prompt is still blocked.
+        let copy = tempfile::tempdir().unwrap();
+        let dest = copy.path().join("session.jsonl");
+        std::fs::copy(&path, &dest).unwrap();
+        std::fs::copy(
+            chat::usage::meta_path_for(&path),
+            chat::usage::meta_path_for(&dest),
+        )
+        .unwrap();
+        h.send(SessionCommand::Shutdown);
+        let restored = ChatStateHandle::load(dest, "sys".into()).await.unwrap();
+        let items = restored.items().await.unwrap();
+        let Some(ConversationItem::ToolResult(result)) = items.last() else {
+            panic!("missing repair")
+        };
+        assert_eq!(result.tool_call_id, call.id);
+        assert_eq!(result.content, expected);
+        assert!(protocol::is_interrupted_tool_result(&result.content));
+        assert!(result.control.is_none());
+    }
+}
+
+#[tokio::test]
+async fn exceed_context_size_error_compacts_and_resamples_without_a_matching_message() {
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::Api {
+                status: 400,
+                message: "too many tokens".into(),
+                error_code: Some("exceed_context_size_error".into()),
+                should_retry: None,
+            },
+        }]),
+        completed_compact_summary("summary"),
+        completed_text("recovered"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    assert_eq!(
+        prompt_and_wait(&h, "p", "go").await,
+        TurnOutcome::Completed {
+            final_text: "recovered".into()
+        }
+    );
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn restart_during_streamed_read_approval_binds_the_committed_sample() {
+    check_streamed_approval(ApiBackend::ChatCompletions, "read-wait", true).await;
+}
+
+#[tokio::test]
+async fn restart_during_streamed_approval_with_late_responses_item_id() {
+    check_streamed_approval(ApiBackend::Responses, "read-wait|fc_123", true).await;
+}
+
+#[tokio::test]
+async fn chat_completions_does_not_treat_pipe_suffix_as_responses_item_id() {
+    check_streamed_approval(ApiBackend::ChatCompletions, "read-wait|fc_123", false).await;
+}
+
+async fn check_streamed_approval(backend: ApiBackend, final_id: &str, bound: bool) {
+    use tools::{PermissionPolicy, PermissionRule, RuleAction, RuleTool, SessionPolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let path = cwd.join("session.jsonl");
+    std::fs::write(cwd.join("ask_read.txt"), "file").unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let pending = Arc::new(PendingInteraction::new(PermissionDecision::Deny));
+    let call = tool_call("read-wait", "read_file", r#"{"file_path":"ask_read.txt"}"#);
+    let release = Arc::new(Notify::new());
+    let (sampler, _) = scripted_handle(vec![ScriptedResponse::PreludeGate(sampler::PreludeGate {
+        started: Arc::new(Notify::new()),
+        release: release.clone(),
+        prelude: vec![SamplingEvent::ToolCallReady {
+            request_id: String::new(),
+            tool_index: 0,
+            call: call.clone(),
+        }],
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: final_id.into(),
+                    ..call
+                }],
+            ),
+        }],
+    })]);
+    let policy = SessionPolicy {
+        policy: PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("ask_read.txt".into()),
+        }])
+        .unwrap(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: true,
+        bash_enforcement: tools::BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    let h = AgentHost::new_session_with_handles(
+        cwd,
+        sampler,
+        chat.clone(),
+        pending.clone(),
+        SessionWiring::new(ProviderScope::new(backend, "test", "gpt-5")).with_policy(policy),
+    );
+    let _ev = h.subscribe().unwrap();
+    let mut rx = send_prompt(&h, "p", "go", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(3), pending.started.notified())
+        .await
+        .expect("read approval must precede sample commit");
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("read-wait"));
+    release.notify_one();
+    timeout(Duration::from_secs(3), async {
+        while !chat
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i,ConversationItem::Assistant(a) if !a.tool_calls.is_empty()))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let copy = tempfile::tempdir().unwrap();
+    let dest = copy.path().join("session.jsonl");
+    std::fs::copy(&path, &dest).unwrap();
+    std::fs::copy(
+        chat::usage::meta_path_for(&path),
+        chat::usage::meta_path_for(&dest),
+    )
+    .unwrap();
+    let restored = ChatStateHandle::load(dest, "sys".into()).await.unwrap();
+    let expected = if bound {
+        protocol::INTERRUPTED_APPROVAL_RESULT
+    } else {
+        protocol::INTERRUPTED_TOOL_RESULT
+    };
+    let items = restored.items().await.unwrap();
+    let repaired = items.iter().find_map(|item| match item {
+        ConversationItem::ToolResult(r) if r.tool_call_id == final_id => Some(r.content.as_str()),
+        _ => None,
+    });
+    assert_eq!(repaired, Some(expected));
+    let outcome = if bound {
+        pending.release.notify_one();
+        TurnOutcome::PermissionDenied
+    } else {
+        // The early prompt belongs to a discarded call. Cancel the live turn
+        // without answering it on behalf of the distinct final call.
+        h.send(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: false,
+            respond_to: oneshot::channel().0,
+        });
+        TurnOutcome::Cancelled
+    };
+    assert_eq!(
+        timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
+        outcome
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn approval_cleanup_error_preserves_refusal_and_reports_blocked_dispatch() {
+    for decision in [
+        PermissionDecision::Deny,
+        PermissionDecision::Allow,
+        PermissionDecision::AllowSession,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let call = tool_call(
+            "write",
+            "write_file",
+            r#"{"file_path":"tmp/x","content":"secret"}"#,
+        );
+        let (sampler, probe) = scripted_handle(vec![completed_with_calls("", vec![call])]);
+        let pending = Arc::new(PendingInteraction::new(decision));
+        let h = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler,
+            chat.clone(),
+            pending.clone(),
+            test_wiring(),
+        );
+        let _ev = h.subscribe().unwrap();
+        let rx = send_prompt(&h, "p", "write", FollowUpRoute::Queue);
+        timeout(Duration::from_secs(3), pending.started.notified())
+            .await
+            .unwrap();
+        let mut tmp = chat::usage::meta_path_for(&path).into_os_string();
+        tmp.push(".tmp");
+        std::fs::create_dir(tmp).unwrap();
+        pending.release.notify_one();
+        let out = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+        if decision == PermissionDecision::Deny {
+            assert_eq!(out, TurnOutcome::PermissionDenied);
+        } else {
+            assert!(
+                matches!(&out,TurnOutcome::Error{message} if message.contains("persist the approval decision")),
+                "{out:?}"
+            );
+            assert!(chat.items().await.unwrap().iter().any(|i|matches!(i,ConversationItem::ToolResult(r) if r.outcome==Some(InvocationOutcome::Failed))));
+        }
+        assert!(!dir.path().join("tmp/x").exists());
+        assert_eq!(probe.captured_requests().len(), 1);
+        h.send(SessionCommand::Shutdown);
+    }
+}

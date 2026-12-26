@@ -4110,3 +4110,46 @@ async fn bg_contract_legacy_child_only_migrates_the_verified_prefix() {
             .applied
     );
 }
+
+#[tokio::test]
+async fn report_size_admission_includes_the_pending_tool_wait_before_jsonl_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |path| async {
+        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+        chat.push_item(ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "w".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .await
+        .unwrap();
+        chat
+    };
+    // Measure the serialized envelope. Leave room for the token count to grow,
+    // but less than a single serialized wait fingerprint.
+    let baseline = make(dir.path().join("baseline.jsonl")).await;
+    let mut report = report_draft("child", "t");
+    report.body.clear();
+    baseline.append_agent_message(report.clone()).await.unwrap();
+    let overhead = std::fs::metadata(crate::usage::meta_path_for(&baseline.path()))
+        .unwrap()
+        .len() as usize;
+    report.body = "x".repeat(16 * 1024 * 1024 - overhead - 64);
+    let chat = make(dir.path().join("parent.jsonl")).await;
+    let original = std::fs::read(chat.path()).unwrap();
+    chat.during_tool_wait("w", false, crate::ToolWait::Approval, async {
+        let error = chat.append_agent_message(report.clone()).await.unwrap_err();
+        assert!(
+            matches!(error, ChatError::ContentBudgetExceeded),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(chat.path()).unwrap(), original);
+        assert!(!chat.inspect_result(report.clone()).await.unwrap().has_key);
+    })
+    .await
+    .unwrap();
+    chat.append_agent_message(report).await.unwrap();
+}

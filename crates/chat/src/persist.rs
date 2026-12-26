@@ -654,6 +654,46 @@ impl PrivateFile {
         }
     }
 
+    #[cfg(any(unix, windows))]
+    fn verify_history_link(file: &std::fs::File, path: &Path) -> io::Result<()> {
+        crate::client_content::verify_file_link(file, path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("session history path missing or replaced: {err}"),
+            )
+        })
+    }
+
+    /// Check the name against the live writer, even when there is no torn tail.
+    pub(crate) fn verify_history_path(&self, path: &Path) -> io::Result<()> {
+        #[cfg(any(unix, windows))]
+        if let Self::Direct { file, .. } = self {
+            Self::verify_history_link(file, path)?;
+        }
+        Ok(())
+    }
+
+    /// Keep a descriptor to the original inode until the actual publish
+    /// callback. A clean JSONL tail has no HistoryPublishGuard of its own.
+    pub(crate) fn guard_history_commit(
+        &self,
+        commit: Option<crate::commands::HistoryCommit>,
+    ) -> io::Result<Option<crate::commands::HistoryCommit>> {
+        #[cfg(any(unix, windows))]
+        if let Self::Direct { file, .. } = self {
+            let source = file.try_clone()?;
+            return Ok(Some(Box::new(move |from, to| {
+                Self::verify_history_link(&source, to)?;
+                drop(source);
+                match commit {
+                    Some(commit) => commit(from, to),
+                    None => Ok(std::fs::rename(from, to)?),
+                }
+            })));
+        }
+        Ok(commit)
+    }
+
     fn refresh_tail_boundary(&mut self, path: &Path, separator: &mut bool) -> io::Result<()> {
         #[cfg(unix)]
         if let Self::Direct {
@@ -1298,6 +1338,7 @@ pub(crate) fn verify_first_raw_append(
     writer: &mut PrivateFile,
     separator: &mut bool,
 ) -> io::Result<()> {
+    writer.verify_history_path(path)?;
     writer.refresh_tail_boundary(path, separator)?;
     if let Some(raw) = writer.raw_tail().filter(|raw| !raw.sealed) {
         writer.verify_raw_tail(path, Some(raw))?;
@@ -2293,15 +2334,22 @@ pub(crate) fn apply_current_system(
 pub fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
     let mut tool_batches = vec![None; items.len()];
     let mut tool_result_bindings = vec![None; items.len()];
-    fill_missing_tool_results_inner(items, &mut tool_batches, &mut tool_result_bindings, true)
+    fill_missing_tool_results_inner(
+        items,
+        &mut tool_batches,
+        &mut tool_result_bindings,
+        true,
+        None,
+    )
 }
 
 pub(crate) fn fill_missing_tool_results_with_identities(
     items: &mut Vec<ConversationItem>,
     tool_batches: &mut Vec<Option<crate::ToolBatchRecord>>,
     tool_result_bindings: &mut Vec<Option<crate::ToolResultBinding>>,
+    waits: Option<&crate::tool_wait::ToolWaits>,
 ) -> usize {
-    fill_missing_tool_results_inner(items, tool_batches, tool_result_bindings, true)
+    fill_missing_tool_results_inner(items, tool_batches, tool_result_bindings, true, waits)
 }
 
 fn fill_missing_tool_results_inner(
@@ -2309,7 +2357,13 @@ fn fill_missing_tool_results_inner(
     tool_batches: &mut Vec<Option<crate::ToolBatchRecord>>,
     tool_result_bindings: &mut Vec<Option<crate::ToolResultBinding>>,
     include_trailing: bool,
+    waits: Option<&crate::tool_wait::ToolWaits>,
 ) -> usize {
+    let interrupted = |index, assistant: &protocol::AssistantItem, id: &str| {
+        waits.map_or(protocol::INTERRUPTED_TOOL_RESULT, |waits| {
+            crate::tool_wait::interrupted_result(waits, index, assistant, id)
+        })
+    };
     let mut covered_by_later_batch = vec![false; items.len()];
     for (idx, maybe_batch) in tool_batches.iter().enumerate() {
         if let Some(batch) = maybe_batch {
@@ -2387,6 +2441,7 @@ fn fill_missing_tool_results_inner(
                     })
                     .filter_map(|entry| {
                         let display_id = entry.display_id.clone()?;
+                        let content = interrupted(index, assistant, &display_id);
                         let binding = crate::ToolResultBinding {
                             version: crate::identity_batch::TOOL_RESULT_BINDING_VERSION,
                             batch_id: batch.batch_id.clone(),
@@ -2397,10 +2452,7 @@ fn fill_missing_tool_results_inner(
                             source: crate::ToolResultSource::Synthetic,
                         };
                         Some((
-                            ConversationItem::tool_result(
-                                entry.provider_call_id.clone(),
-                                protocol::INTERRUPTED_TOOL_RESULT,
-                            ),
+                            ConversationItem::tool_result(entry.provider_call_id.clone(), content),
                             Some(binding),
                         ))
                     })
@@ -2459,10 +2511,8 @@ fn fill_missing_tool_results_inner(
                 .into_iter()
                 .filter(|id| !answered.contains(id))
                 .map(|id| {
-                    (
-                        ConversationItem::tool_result(id, protocol::INTERRUPTED_TOOL_RESULT),
-                        None,
-                    )
+                    let content = interrupted(index, assistant, &id);
+                    (ConversationItem::tool_result(id, content), None)
                 })
                 .collect();
             if !synthesized.is_empty() {
@@ -2989,7 +3039,7 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
     raw_lines: &[Vec<u8>],
     precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
     admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
-    commit: Option<crate::commands::WaitingCommit>,
+    commit: Option<crate::commands::HistoryCommit>,
 ) -> ChatResult<Option<PrivateFile>> {
     write_jsonl_file_atomic_keeping_raw_and_tail_if(
         path,
@@ -3012,7 +3062,7 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if(
     tail: Option<(&PrivateFile, RawTailSpan)>,
     precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
     admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
-    commit: Option<crate::commands::WaitingCommit>,
+    commit: Option<crate::commands::HistoryCommit>,
 ) -> ChatResult<(Option<PrivateFile>, Option<RawTailSpan>)> {
     write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
         path,
@@ -3035,7 +3085,7 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
     tail: Option<(&PrivateFile, RawTailSpan)>,
     precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
     admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
-    commit: Option<crate::commands::WaitingCommit>,
+    commit: Option<crate::commands::HistoryCommit>,
     v4: Option<V4WriteView<'_>>,
 ) -> ChatResult<(Option<PrivateFile>, Option<RawTailSpan>)> {
     // Retire a prior committed witness while the canonical name still
@@ -3130,11 +3180,11 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
                 }
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(&from, &to)))
                     .unwrap_or_else(|_| {
-                        Err(ChatError::PersistenceFailed("waiting commit failed".into()))
+                        Err(ChatError::PersistenceFailed("history commit failed".into()))
                     })
             })
             .await
-            .map_err(|_| ChatError::PersistenceFailed("waiting commit task failed".into()))??;
+            .map_err(|_| ChatError::PersistenceFailed("history commit task failed".into()))??;
         } else if let Some(guard) = guard {
             guard.verify(path)?;
             std::fs::rename(&tmp, path)?;

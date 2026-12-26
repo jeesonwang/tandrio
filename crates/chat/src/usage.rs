@@ -436,6 +436,8 @@ pub struct ObservationBook {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) tool_waits: crate::tool_wait::ToolWaits,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_results: BTreeMap<String, protocol::AgentMessageItem>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub result_receipts: BTreeMap<String, protocol::ResultReceipt>,
@@ -468,6 +470,7 @@ pub struct SessionMeta {
 impl SessionMeta {
     pub fn new(next_prompt_index: u64, jsonl_item_count: u64, usage: TokenLedger) -> Self {
         Self {
+            tool_waits: BTreeMap::new(),
             result_receipts: BTreeMap::new(),
             pending_results: BTreeMap::new(),
             observations: None,
@@ -488,6 +491,7 @@ impl SessionMeta {
     /// or task ownership. Mark only copied reports, including the rewind archive.
     /// A compaction may shorten their bodies but preserves message id and seq.
     pub(crate) fn reset_for_history_fork(&mut self, items: &[ConversationItem]) {
+        self.tool_waits.clear();
         self.pending_results.clear();
         self.result_receipts.clear();
         self.observations = None;

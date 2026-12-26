@@ -37,5 +37,7 @@ mod session_catalog;
 mod session_lease;
 #[path = "integration/session_transactions.rs"]
 mod session_transactions;
+#[path = "integration/tool_wait.rs"]
+mod tool_wait;
 #[path = "integration/waiting_question_atomic.rs"]
 mod waiting_question_atomic;

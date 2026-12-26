@@ -136,6 +136,7 @@ impl Drop for ChatRewindGuard {
 
 #[derive(Clone)]
 pub struct ChatStateHandle {
+    streamed_tool_ids: Option<crate::StreamedToolIds>,
     #[cfg(any(test, feature = "test-support"))]
     observation_gate: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
     task_delivery: Arc<tokio::sync::Mutex<()>>,
@@ -151,6 +152,95 @@ pub struct ChatStateHandle {
 }
 
 impl ChatStateHandle {
+    /// Scope early approvals on this worker handle to one streamed sample.
+    pub fn track_streamed_tools(&mut self, ids: crate::StreamedToolIds) {
+        self.streamed_tool_ids = Some(ids);
+    }
+
+    /// Record a pending interaction and clear the evidence durably before
+    /// returning a decision that might authorize dispatch.
+    pub async fn during_tool_wait<F: std::future::Future>(
+        &self,
+        call_id: &str,
+        reliable: bool,
+        phase: crate::ToolWait,
+        interaction: F,
+    ) -> ChatResult<F::Output> {
+        self.during_tool_wait_if(call_id, reliable, phase, interaction, |_| {
+            matches!(phase, crate::ToolWait::Approval)
+        })
+        .await
+    }
+
+    /// A refusal, cancellation or answer grants no authority. Preserve it even
+    /// when cleanup fails. Only release a grant after its wait record is cleared.
+    pub async fn during_tool_wait_if<F: std::future::Future>(
+        &self,
+        call_id: &str,
+        reliable: bool,
+        phase: crate::ToolWait,
+        interaction: F,
+        authorizes: impl FnOnce(&F::Output) -> bool,
+    ) -> ChatResult<F::Output> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_WAIT: AtomicU64 = AtomicU64::new(1);
+        struct Guard<'a> {
+            chat: &'a ChatStateHandle,
+            token: u64,
+            cleared: bool,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if !self.cleared {
+                    // Cancellation may drop the future even before the begin receipt.
+                    let _ = self.chat.cmd_tx.send(ChatCommand::ToolWait {
+                        token: self.token,
+                        start: None,
+                        reply: oneshot::channel().0,
+                    });
+                }
+            }
+        }
+        let token = NEXT_WAIT.fetch_add(1, Ordering::Relaxed);
+        let mut guard = Guard {
+            chat: self,
+            token,
+            cleared: false,
+        };
+        let update = |start| async move {
+            let (reply, rx) = oneshot::channel();
+            self.cmd_tx
+                .send(ChatCommand::ToolWait {
+                    token,
+                    start,
+                    reply,
+                })
+                .map_err(|_| ChatError::ActorClosed)?;
+            rx.await.map_err(|_| ChatError::ActorClosed)?
+        };
+        let call = crate::tool_wait::WaitCall {
+            id: call_id.to_owned(),
+            stream: self.streamed_tool_ids.clone(),
+        };
+        if let Err(error) = update(Some((call, reliable, phase))).await {
+            // An optional hint may fail to persist, but a paused or failed
+            // writer must not admit a new interaction.
+            if !matches!(error, ChatError::Io(_)) {
+                return Err(error);
+            }
+            tracing::warn!(%error, "could not record pending tool interaction");
+        }
+        let output = interaction.await;
+        if let Err(error) = update(None).await {
+            if authorizes(&output) {
+                return Err(error);
+            }
+            tracing::warn!(%error, "could not clear pending interaction metadata");
+        }
+        guard.cleared = true;
+        Ok(output)
+    }
+
     pub async fn replay_allocation_bound(&self, limit: usize) -> ChatResult<usize> {
         let (reply, receipt) = oneshot::channel();
         self.cmd_tx
@@ -518,6 +608,24 @@ impl ChatStateHandle {
                             &items,
                             transcript.has_malformed_rows,
                         )?;
+                        // Match the exact on-disk occurrence before replacing the system
+                        // or environment prefix, which can shift assistant indices.
+                        let meta = usage::read_meta(&usage::meta_path_for(&path));
+                        let waits = meta
+                            .as_ref()
+                            .ok()
+                            .and_then(Option::as_ref)
+                            .filter(|m| {
+                                m.schema_version == persist::META_SCHEMA_VERSION
+                                    && m.jsonl_item_count <= items.len() as u64
+                            })
+                            .map(|m| &m.tool_waits);
+                        let repaired = persist::fill_missing_tool_results_with_identities(
+                            &mut items,
+                            &mut tool_batches,
+                            &mut tool_result_bindings,
+                            waits,
+                        );
                         let had_system = items
                             .iter()
                             .any(|item| matches!(item, ConversationItem::System(_)));
@@ -551,13 +659,8 @@ impl ChatStateHandle {
                             }
                             None => false,
                         };
-                        let repaired = persist::fill_missing_tool_results_with_identities(
-                            &mut items,
-                            &mut tool_batches,
-                            &mut tool_result_bindings,
-                        );
                         let (ledger, meta_next, mut history_epoch, notices, cache_lineage) =
-                            load_validated_ledger(&path, &items);
+                            load_validated_ledger(&path, meta, &items);
                         if let Some(wm) = watermark.as_mut() {
                             history_epoch = history_epoch.max(wm.history_epoch);
                             wm.history_epoch = history_epoch;
@@ -797,6 +900,7 @@ impl ChatStateHandle {
         Ok(Self {
             #[cfg(any(test, feature = "test-support"))]
             observation_gate: Arc::default(),
+            streamed_tool_ids: None,
             task_delivery: Arc::default(),
             cmd_tx,
             path,
@@ -980,9 +1084,37 @@ impl ChatStateHandle {
         items: Vec<ConversationItem>,
         steer_reads: Vec<crate::AttachedFileRead>,
     ) -> ChatResult<()> {
+        self.push_batch(items, steer_reads, None).await
+    }
+
+    /// Recheck steer admission on the writer immediately before publishing the
+    /// replacement. Once renamed, the batch must be acknowledged as persisted.
+    pub async fn push_steer_if(
+        &self,
+        items: Vec<ConversationItem>,
+        steer_reads: Vec<crate::AttachedFileRead>,
+        admit: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ChatResult<()> {
+        let commit: crate::commands::HistoryCommit = Box::new(move |from, to| {
+            if !admit() {
+                return Err(ChatError::PreconditionRejected);
+            }
+            std::fs::rename(from, to)?;
+            Ok(())
+        });
+        self.push_batch(items, steer_reads, Some(commit)).await
+    }
+
+    async fn push_batch(
+        &self,
+        items: Vec<ConversationItem>,
+        steer_reads: Vec<crate::AttachedFileRead>,
+        commit: Option<crate::commands::HistoryCommit>,
+    ) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::PushBatch {
+                commit,
                 items,
                 steer_reads,
                 reply,
@@ -1131,7 +1263,7 @@ impl ChatStateHandle {
         self.consume_waiting_questions_guarded(
             Some(std::sync::Arc::new(precondition)),
             Some(std::sync::Arc::new(admit)),
-            Some(std::sync::Arc::new(commit)),
+            Some(Box::new(commit)),
         )
         .await
     }
@@ -1140,7 +1272,7 @@ impl ChatStateHandle {
         &self,
         precondition: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
         admit: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
-        commit: Option<crate::commands::WaitingCommit>,
+        commit: Option<crate::commands::HistoryCommit>,
     ) -> ChatResult<Option<u64>> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -1842,6 +1974,7 @@ impl ChatStateHandle {
 
 fn load_validated_ledger(
     path: &Path,
+    saved: std::io::Result<Option<usage::SessionMeta>>,
     items: &[ConversationItem],
 ) -> (TokenLedger, u64, u64, NoticeBook, CacheLineage) {
     let fallback = || {
@@ -1855,8 +1988,7 @@ fn load_validated_ledger(
             CacheLineage::default(),
         )
     };
-    let meta_path = usage::meta_path_for(path);
-    match usage::read_meta(&meta_path) {
+    match saved {
         Ok(None) => {
             tracing::info!("session meta sidecar missing; using local token estimate");
             fallback()

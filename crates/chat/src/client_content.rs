@@ -626,7 +626,7 @@ fn install_file(temp: &Path, final_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(any(unix, windows))]
-fn verify_file_link(file: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn verify_file_link(file: &File, path: &Path) -> io::Result<()> {
     let current = std::fs::symlink_metadata(path)?;
     let is_matching_file = current.is_file();
     #[cfg(unix)]
@@ -649,7 +649,7 @@ fn verify_file_link(file: &File, path: &Path) -> io::Result<()> {
     if is_matching_file {
         Ok(())
     } else {
-        Err(io::Error::other("client content file changed"))
+        Err(io::Error::other("file identity changed"))
     }
 }
 

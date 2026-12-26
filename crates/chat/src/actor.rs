@@ -252,6 +252,10 @@ impl PendingTaskCacheKey {
 
 #[derive(Default)]
 struct MetaWriteState {
+    tool_waits: crate::tool_wait::ToolWaits,
+    // A native streamed read can request permission before the assistant
+    // exists. Its token lives only until that sample commits or the wait ends.
+    streamed_approvals: std::collections::BTreeMap<u64, crate::tool_wait::WaitCall>,
     dirty: bool,
     cache_lineage: CacheLineage,
 }
@@ -347,6 +351,7 @@ pub(crate) enum ChatPersistence {
 }
 
 struct RewindPause {
+    waits_changed: bool,
     notices: NoticeBook,
     txn_id: String,
     conversation_tmp: PathBuf,
@@ -475,6 +480,7 @@ impl ChatPersistence {
                 crate::lease::pause_history_write(path);
                 writer.flush().await?;
                 *prepend_record_separator = false;
+                writer.verify_history_path(path)?;
                 writer.mark_raw_tail_sealed();
             }
             Self::Injected(writer) => {
@@ -533,6 +539,7 @@ impl ChatPersistence {
                 )
                 .await?;
                 *prepend_record_separator = false;
+                writer.verify_history_path(path)?;
                 writer.mark_raw_tail_sealed();
                 Ok(())
             }
@@ -560,7 +567,7 @@ impl ChatPersistence {
         items: &HistoryItems,
         precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
         admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
-        commit: Option<crate::commands::WaitingCommit>,
+        commit: Option<crate::commands::HistoryCommit>,
     ) -> Result<(), BatchRewriteError> {
         self.rewrite_guarded_v4(items, None, None, precondition, admit, commit)
             .await
@@ -573,7 +580,7 @@ impl ChatPersistence {
         watermark_override: Option<&crate::IdentityWatermark>,
         precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
         admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
-        commit: Option<crate::commands::WaitingCommit>,
+        commit: Option<crate::commands::HistoryCommit>,
     ) -> Result<(), BatchRewriteError> {
         match self {
             Self::File {
@@ -585,6 +592,12 @@ impl ChatPersistence {
                 prepend_record_separator,
                 skipped_raw_lines,
             } => {
+                writer
+                    .verify_history_path(path)
+                    .map_err(|err| BatchRewriteError::Uncommitted(err.into()))?;
+                let commit = writer
+                    .guard_history_commit(commit)
+                    .map_err(|err| BatchRewriteError::Uncommitted(err.into()))?;
                 let effective_floor = version_floor_override.unwrap_or(*version_floor);
                 let effective_wm = watermark_override.or(watermark.as_ref());
                 let tool_batches = items.tool_batches_vec();
@@ -1174,6 +1187,7 @@ pub(crate) async fn run(
                 let _ = committed.send(result);
             }
             ChatCommand::PushBatch {
+                commit,
                 items: batch,
                 steer_reads,
                 reply,
@@ -1199,6 +1213,7 @@ pub(crate) async fn run(
                     &mut failed,
                     &rewind_pause,
                     batch,
+                    commit,
                 )
                 .await
                 .map(|()| {
@@ -1849,28 +1864,56 @@ pub(crate) async fn run(
                 )
                 .await;
                 if result.is_ok() {
+                    meta_state.clear_tool_waits();
                     store_boundary(&mut boundary, &persistence, &items, history_epoch);
                 }
                 let _ = reply.send(result);
             }
             ChatCommand::AbortRewind { txn_id, reply } => {
-                let _ = reply.send(abort_rewind(&mut rewind_pause, txn_id).await);
+                let result = abort_rewind(&mut rewind_pause, txn_id, &mut persistence, &mut failed)
+                    .await
+                    .and_then(|waits_changed| {
+                        if waits_changed {
+                            snapshot(&failed, || ())?;
+                            persist_meta(
+                                &persistence,
+                                &items,
+                                &ledger,
+                                next_prompt_index,
+                                &mut meta_state,
+                                history_epoch,
+                                &notices,
+                            )?;
+                        }
+                        Ok(())
+                    });
+                let _ = reply.send(result);
             }
             ChatCommand::RestoreAfterRewindRollback { reply } => {
-                let _ = reply.send(
-                    restore_after_rewind_rollback(
-                        &mut persistence,
-                        &mut items,
-                        &rewind_history,
-                        &mut ledger,
-                        &mut next_prompt_index,
-                        &mut history_epoch,
-                        &mut notices,
-                        &mut failed,
-                        &mut rewind_pause,
-                    )
-                    .await,
-                );
+                if matches!(persistence, ChatPersistence::Poisoned { .. }) {
+                    let _ = reply.send(Err(ChatError::PersistenceFailed(
+                        failed
+                            .clone()
+                            .unwrap_or_else(|| "history writer is closed".into()),
+                    )));
+                    continue;
+                }
+                let result = restore_after_rewind_rollback(
+                    &mut persistence,
+                    &mut items,
+                    &rewind_history,
+                    &mut ledger,
+                    &mut next_prompt_index,
+                    &mut history_epoch,
+                    &mut notices,
+                    &mut failed,
+                    &mut rewind_pause,
+                )
+                .await;
+                if result.is_ok() {
+                    meta_state.clear_tool_waits();
+                }
+                let _ = reply.send(result);
             }
             ChatCommand::RecordObservation {
                 batch,
@@ -2088,6 +2131,58 @@ pub(crate) async fn run(
                     receipt.excluded_prompt_indexes =
                         boundary.applicable_indexes(&items, history_epoch);
                 }
+                let _ = reply.send(result);
+            }
+            ChatCommand::ToolWait {
+                token,
+                start,
+                reply,
+            } => {
+                let result = (|| {
+                    // A dropped future has no retry. Revoke its token even
+                    // while paused, but never let a grant escape the barrier.
+                    if let Some(pause) = &mut rewind_pause {
+                        if start.is_none() {
+                            meta_state.streamed_approvals.remove(&token);
+                            pause.waits_changed |= meta_state.tool_waits.remove(&token).is_some();
+                        }
+                        return rewind_blocked(&rewind_pause);
+                    }
+                    snapshot(&failed, || ())?;
+                    if let Some((call, reliable, phase)) = start {
+                        let captured = match call.final_id() {
+                            Some(id) => crate::tool_wait::PendingToolWait::capture(
+                                &items, id, reliable, phase,
+                            ),
+                            None => Ok(None),
+                        };
+                        match captured {
+                            Ok(Some(wait)) => {
+                                meta_state.tool_waits.insert(token, wait);
+                            }
+                            Ok(None) if !reliable && matches!(phase, crate::ToolWait::Approval) => {
+                                meta_state.streamed_approvals.insert(token, call);
+                                return Ok(());
+                            }
+                            Ok(None) | Err(_) => return Ok(()),
+                        }
+                    } else {
+                        meta_state.streamed_approvals.remove(&token);
+                        if meta_state.tool_waits.remove(&token).is_none() {
+                            return Ok(());
+                        }
+                    }
+                    persist_meta(
+                        &persistence,
+                        &items,
+                        &ledger,
+                        next_prompt_index,
+                        &mut meta_state,
+                        history_epoch,
+                        &notices,
+                    )?;
+                    Ok(())
+                })();
                 let _ = reply.send(result);
             }
             ChatCommand::CommitSample {
@@ -2317,6 +2412,7 @@ async fn push_batch(
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
     batch: Vec<ConversationItem>,
+    commit: Option<crate::commands::HistoryCommit>,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     if let Some(msg) = failed.as_ref() {
@@ -2335,7 +2431,7 @@ async fn push_batch(
     persist::validate_jsonl_items(&batch)?;
     let mut next = items.try_clone()?;
     next.try_extend(&batch)?;
-    let rewrite = persistence.rewrite(&next).await;
+    let rewrite = persistence.rewrite_guarded(&next, None, None, commit).await;
     if recover_committed_rewrite(persistence, rewrite, failed).await? {
         for item in &batch {
             if !is_provider_output_item(item) {
@@ -3101,7 +3197,7 @@ async fn replace(
     next: HistoryItems,
     precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
     admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
-    commit: Option<crate::commands::WaitingCommit>,
+    commit: Option<crate::commands::HistoryCommit>,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -3115,6 +3211,7 @@ async fn replace(
         .await;
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
+            meta_state.clear_tool_waits();
             *items = next;
             notices.retain_recoverable_members(rewind_history, items);
             *history_epoch = next_epoch;
@@ -3718,6 +3815,7 @@ async fn prepare_rewind(
         tool_result_bindings: &tool_result_bindings,
     };
     let conversation_tmp = sidecar_suffix(&path, &format!(".rewind-{txn_id}.tmp"));
+    writer.verify_history_path(&path)?;
     writer.verify_raw_tail(&path, writer.raw_tail())?;
     let rewritten_tail = persist::write_jsonl_file_keeping_raw_with_tail_v4(
         &conversation_tmp,
@@ -3756,6 +3854,7 @@ async fn prepare_rewind(
     .await?;
     let observations = retained.observations.clone().unwrap_or_default();
     *rewind_pause = Some(RewindPause {
+        waits_changed: false,
         notices: retained,
         txn_id,
         conversation_tmp: conversation_tmp.clone(),
@@ -3829,7 +3928,15 @@ async fn commit_rewind(
         *rewind_pause = Some(pause);
         return Err(error.into());
     }
-    if let Err(error) = tokio::fs::rename(&pause.conversation_tmp, &session_path).await {
+    // This runs on the dedicated history thread. Keep the identity check and
+    // rename together, without yielding to another task between them.
+    if let Err(error) = writer.verify_history_path(&session_path) {
+        *rewind_pause = Some(pause);
+        *failed = Some(error.to_string());
+        *persistence = ChatPersistence::Poisoned { path: session_path };
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::rename(&pause.conversation_tmp, &session_path) {
         *rewind_pause = Some(pause);
         return Err(error.into());
     }
@@ -4022,9 +4129,14 @@ fn ledger_from_disk(path: &std::path::Path, items: &[ConversationItem]) -> Token
     }
 }
 
-async fn abort_rewind(rewind_pause: &mut Option<RewindPause>, txn_id: String) -> ChatResult<()> {
+async fn abort_rewind(
+    rewind_pause: &mut Option<RewindPause>,
+    txn_id: String,
+    persistence: &mut ChatPersistence,
+    failed: &mut Option<String>,
+) -> ChatResult<bool> {
     let Some(pause) = rewind_pause.take() else {
-        return Ok(());
+        return Ok(false);
     };
     if pause.txn_id != txn_id && !txn_id.is_empty() {
         *rewind_pause = Some(pause);
@@ -4032,10 +4144,26 @@ async fn abort_rewind(rewind_pause: &mut Option<RewindPause>, txn_id: String) ->
             "rewind transaction id mismatch".into(),
         ));
     }
+    // Once a journal exists, only the transaction may remove its staging
+    // files. Rollback (including crash recovery) uses their presence to
+    // distinguish an unpublished artifact from a completed rename.
+    if let Some(path) = persistence.session_path() {
+        if crate::rewind_txn::rewind_txn_path(path).try_exists()? {
+            // The abort is complete, but a subsequent live rollback must
+            // not adopt another session as the original writer's history.
+            if let ChatPersistence::File { path, writer, .. } = persistence {
+                if let Err(error) = writer.verify_history_path(path) {
+                    *failed = Some(error.to_string());
+                    *persistence = ChatPersistence::Poisoned { path: path.clone() };
+                }
+            }
+            return Ok(pause.waits_changed);
+        }
+    }
     let _ = tokio::fs::remove_file(&pause.conversation_tmp).await;
     let _ = tokio::fs::remove_file(&pause.meta_tmp).await;
     let _ = tokio::fs::remove_file(&pause.history_tmp).await;
-    Ok(())
+    Ok(pause.waits_changed)
 }
 
 fn sidecar_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
@@ -4082,6 +4210,16 @@ fn persist_meta(
 }
 
 impl MetaWriteState {
+    fn clear_tool_waits(&mut self) {
+        self.tool_waits.clear();
+        self.streamed_approvals.clear();
+    }
+
+    fn with_writer_state(&self, mut meta: SessionMeta) -> SessionMeta {
+        meta.tool_waits.clone_from(&self.tool_waits);
+        meta.with_cache_lineage(self.cache_lineage.clone())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write(
         &mut self,
@@ -4094,10 +4232,13 @@ impl MetaWriteState {
         new_lineage: Option<CacheLineage>,
     ) -> std::io::Result<()> {
         if let Some(path) = persistence.session_path() {
-            let lineage = new_lineage.as_ref().unwrap_or(&self.cache_lineage);
-            let meta = SessionMeta::new(next_prompt_index, item_count, ledger.clone())
-                .with_book(history_epoch, notices)
-                .with_cache_lineage(lineage.clone());
+            let mut meta = self.with_writer_state(
+                SessionMeta::new(next_prompt_index, item_count, ledger.clone())
+                    .with_book(history_epoch, notices),
+            );
+            if let Some(lineage) = &new_lineage {
+                meta.cache_lineage.clone_from(lineage);
+            }
             if let Err(error) = write_meta_atomic(&meta_path_for(path), &meta) {
                 tracing::error!(
                     error = %error,
@@ -4523,7 +4664,7 @@ async fn record_observation(
     let anchor = batch.anchor.clone();
     book.submissions.insert(id.clone(), batch);
     if let Some(path) = path {
-        let base = meta.with_cache_lineage(meta_state.cache_lineage.clone());
+        let base = meta_state.with_writer_state(meta);
         let meta = base.clone().with_book(history_epoch, &candidate);
         // A late blocking worker may finish staging but cannot publish over
         // another turn. The actor alone owns the commit and its sequence.
@@ -4784,13 +4925,22 @@ async fn append_agent_message(
         next.pending_results
             .insert(row.message_id.clone(), row.clone());
         next.result_receipts.insert(row.message_id.clone(), receipt);
-        let meta = SessionMeta::new(
-            next_prompt_index,
-            (items.len() + usize::from(prior.is_none())) as u64,
-            ledger.clone(),
-        )
-        .with_book(history_epoch, &next)
-        .with_cache_lineage(meta_state.cache_lineage.clone());
+        // Size the exact sidecar we will publish, including pending waits
+        // and the token estimate after a newly appended message.
+        let mut next_ledger = ledger.clone();
+        if prior.is_none() {
+            let tokens = protocol::agent_message_fragment(&row).len().div_ceil(4) as u64;
+            next_ledger.estimated_since_model =
+                next_ledger.estimated_since_model.saturating_add(tokens);
+        }
+        let meta = meta_state.with_writer_state(
+            SessionMeta::new(
+                next_prompt_index,
+                (items.len() + usize::from(prior.is_none())) as u64,
+                next_ledger,
+            )
+            .with_book(history_epoch, &next),
+        );
         crate::usage::encoded_meta(&meta).map_err(|_| ChatError::ContentBudgetExceeded)?;
         protected = Some((next, row.message_id.clone(), claim));
     } else if prior.is_some() {
@@ -5006,6 +5156,16 @@ async fn commit_sample(
         }
         ledger.authoritative_notice_seq = anchor.notice_seq;
         ledger.estimated_since_model = delta;
+        // Bind only to this sample, before writing its first metadata snapshot.
+        // A cancelled prompt or discarded stream removes its token via the guard.
+        for (&token, call) in &meta_state.streamed_approvals {
+            let Some(id) = call.final_id() else { continue };
+            if let Some(wait) =
+                crate::tool_wait::PendingToolWait::capture_streamed(items, previous_items.len(), id)
+            {
+                meta_state.tool_waits.insert(token, wait);
+            }
+        }
         if let Err(error) = persist_meta(
             persistence,
             items,
@@ -5015,6 +5175,11 @@ async fn commit_sample(
             history_epoch,
             notices,
         ) {
+            // These bindings belong to the uncommitted candidate. Preserve
+            // the original stream tokens so a retry can compute new bindings.
+            for token in meta_state.streamed_approvals.keys() {
+                meta_state.tool_waits.remove(token);
+            }
             if failed.is_none() {
                 let rollback = persistence.rewrite(&previous_items).await;
                 match recover_committed_rewrite(persistence, rollback, failed).await {
@@ -5038,6 +5203,7 @@ async fn commit_sample(
             return Err(ChatError::PersistenceFailed(error.to_string()));
         }
     }
+    meta_state.streamed_approvals.clear();
     if let Some(message) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(message.clone()));
     }
@@ -5195,6 +5361,7 @@ async fn commit_compact(
         .await;
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
+            meta_state.clear_tool_waits();
             *items = next;
             notices.retain_recoverable_members(rewind_history, items);
             *history_epoch = next_epoch;

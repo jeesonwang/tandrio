@@ -5497,7 +5497,7 @@ impl SessionActor {
             taint.note_turn_finished(&run.prompt_id);
         }
         let pending = run.pending.unwrap_or(PendingTurnTransition::Finish);
-        let mut outcome = Self::reject_steered_turn_ended(
+        let outcome = Self::reject_steered_turn_ended(
             run.finished_outcome
                 .take()
                 .unwrap_or(TurnOutcome::Cancelled),
@@ -5526,23 +5526,10 @@ impl SessionActor {
                 self.clear_target(&run.key, !matches!(outcome, TurnOutcome::Cancelled));
             }
         }
-        let mut pause_queue = false;
-        if let TurnOutcome::WaitingUser {
-            question_id,
-            message,
-        } = &outcome
-        {
-            let question_id = question_id.clone();
-            let message = message.clone();
-            if write_waiting_mirror(&self.turn_ctx.chat.path(), &question_id, &message).is_ok() {
-                self.waiting_user = true;
-                pause_queue = true;
-            } else {
-                let _ = self.consume_waiting_question().await;
-                outcome = TurnOutcome::Error {
-                    message: "failed to record the pending question".into(),
-                };
-            }
+        // The unconsumed tool result in history is the durable question.
+        let pause_queue = matches!(outcome, TurnOutcome::WaitingUser { .. });
+        if pause_queue {
+            self.waiting_user = true;
         }
         let frozen = run
             .frozen
@@ -11063,7 +11050,6 @@ impl SessionActor {
                     let (stop_after, report) = self.poll_rewind(target).await;
                     if report.message == "rewound" {
                         self.waiting_user = waiting_user_pending(&self.turn_ctx.chat.path());
-                        let _ = std::fs::remove_file(waiting_path(&self.turn_ctx.chat.path()));
                         self.turn_ctx.emit_usage().await;
                         self.turn_ctx.compact.clear_sticky();
                     }
@@ -11664,13 +11650,6 @@ impl SessionActor {
     }
 }
 
-fn waiting_path(session_file: &std::path::Path) -> std::path::PathBuf {
-    session_file
-        .parent()
-        .unwrap_or(session_file)
-        .join("waiting-user.json")
-}
-
 fn waiting_user_pending(session_file: &std::path::Path) -> bool {
     let Ok(text) = std::fs::read_to_string(session_file) else {
         return false;
@@ -11781,58 +11760,9 @@ impl SessionActor {
         if let Some(epoch) = epoch {
             self.turn_ctx.events.set_history_epoch(epoch);
         }
-        let _ = mark_sidecar_consumed(&self.turn_ctx.chat.path());
         self.waiting_user = false;
         Ok(sampling)
     }
-
-    async fn consume_waiting_question(&mut self) -> bool {
-        let epoch = match self.turn_ctx.chat.consume_waiting_questions().await {
-            Ok(epoch) => epoch,
-            Err(_) => return false,
-        };
-        if let Some(epoch) = epoch {
-            // Use the epoch returned by the same committed actor operation.
-            self.turn_ctx.events.set_history_epoch(epoch);
-        }
-        let _ = mark_sidecar_consumed(&self.turn_ctx.chat.path());
-        self.waiting_user = false;
-        true
-    }
-}
-
-fn write_waiting_mirror(
-    session_file: &std::path::Path,
-    question_id: &str,
-    message: &str,
-) -> std::io::Result<()> {
-    let path = waiting_path(session_file);
-    let body = serde_json::json!({
-        "version": 1,
-        "question_id": question_id,
-        "message": message,
-        "consumed": false,
-    });
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body.to_string())?;
-    std::fs::rename(&tmp, &path)
-}
-
-fn mark_sidecar_consumed(session_file: &std::path::Path) -> std::io::Result<()> {
-    let path = waiting_path(session_file);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return std::fs::remove_file(&path);
-    };
-    if let Some(object) = value.as_object_mut() {
-        object.insert("consumed".into(), serde_json::Value::Bool(true));
-        return std::fs::write(&path, value.to_string());
-    }
-    std::fs::remove_file(&path)
 }
 
 #[cfg(test)]

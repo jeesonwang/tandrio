@@ -2359,10 +2359,24 @@ pub(crate) fn diagnostic_provider_body(
     body: &str,
     message: Option<&str>,
     code: Option<&str>,
+    hint: &str,
 ) -> String {
-    if is_context_overflow_hint(body, code)
-        && !is_context_overflow_hint(&truncate_provider_error_body(body), code)
-    {
+    // SamplingError can be classified again after redaction and truncation.
+    // Do not reintroduce an overflow marker from an echoed request.
+    if body.trim().is_empty() {
+        return "Provider returned an empty error".into();
+    }
+    // JSON escapes may hide a genuine error, and echoed input may
+    // introduce a false one. Keep the provider fields in either case.
+    let raw_overflow = is_context_overflow_hint(body, code);
+    if raw_overflow != is_context_overflow_hint(hint, code) {
+        return if hint.trim().is_empty() {
+            "Provider returned an unrecognized JSON error".into()
+        } else {
+            hint.to_owned()
+        };
+    }
+    if raw_overflow && !is_context_overflow_hint(&truncate_provider_error_body(body), code) {
         if let Some(message) = message.filter(|message| !message.is_empty()) {
             return format!("{message}\n{body}");
         }
@@ -2989,24 +3003,25 @@ async fn send_encoded(
             }
         }
         let normalized = normalize_provider_error(&body);
-        let error_code = normalized.code;
-        let hint_message = match normalized.message.as_deref() {
-            Some(message) if !message.is_empty() => format!("{message}\n{body}"),
-            _ => body.clone(),
-        };
-        let context_overflow = is_context_overflow_hint(&hint_message, error_code.as_deref());
+        let hint_message = normalized.classification(&body);
+        let error_code = &normalized.code;
+        let context_overflow = is_context_overflow_hint(hint_message, error_code.as_deref());
         let class = classify_with_retry_hint(
             status,
-            &hint_message,
+            hint_message,
             error_code.as_deref(),
             retry_after_ms_header.as_deref(),
             retry_after.as_deref(),
             should_retry,
         );
-        // Classify the full raw body, then redact before the display cap at
+        // Classify the full error fields, then redact before the display cap at
         // the request's event boundary. These values never leave the attempt.
-        let diagnostic =
-            diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
+        let diagnostic = diagnostic_provider_body(
+            &body,
+            normalized.message.as_deref(),
+            error_code.as_deref(),
+            hint_message,
+        );
         let error = || {
             let error = to_error(class, status, &diagnostic, error_code.clone(), should_retry);
             if context_overflow && !error.is_context_overflow_hint() {
@@ -3015,7 +3030,7 @@ async fn send_encoded(
                 error
             }
         };
-        let reason = classify_http_retry_reason(status, &hint_message, error_code.as_deref());
+        let reason = classify_http_retry_reason(status, hint_message, error_code.as_deref());
         return Err(Box::new(match class {
             RetryClass::FatalAuth
             | RetryClass::FatalHttp
@@ -3069,26 +3084,31 @@ fn is_provider_refusal(body: &str) -> bool {
 
 fn outcome_for_stream_fault(fault: &StreamFault, saw_output: bool) -> AttemptOutcome {
     let normalized = normalize_provider_error(&fault.body);
-    if is_provider_refusal(&fault.body)
+    let hint = normalized.classification(&fault.body);
+    if is_provider_refusal(hint)
         || normalized
             .code
             .as_deref()
             .is_some_and(|code| code.eq_ignore_ascii_case("content_filter"))
     {
-        let message = match normalized.message.as_deref() {
-            Some(message) if !message.is_empty() => format!("{message}\n{}", fault.body),
-            _ => fault.body.clone(),
-        };
-        return AttemptOutcome::Fatal(SamplingError::ProviderRefusal { message });
+        return AttemptOutcome::Fatal(SamplingError::ProviderRefusal {
+            message: hint.to_owned(),
+        });
     }
-    let hint = match normalized.message.as_deref() {
-        Some(message) if !message.is_empty() => format!("{message}\n{}", fault.body),
-        _ => fault.body.clone(),
+    let message = if hint.trim().is_empty() {
+        diagnostic_provider_body(
+            &fault.body,
+            normalized.message.as_deref(),
+            normalized.code.as_deref(),
+            hint,
+        )
+    } else {
+        hint.to_owned()
     };
     let class = if fault.fatal {
         RetryClass::FatalHttp
     } else {
-        classify_stream_payload(&hint, normalized.code.as_deref())
+        classify_stream_payload(hint, normalized.code.as_deref())
     };
     let should_retry = match class {
         RetryClass::FatalAuth | RetryClass::FatalHttp | RetryClass::RetryDelayRejected { .. } => {
@@ -3096,9 +3116,9 @@ fn outcome_for_stream_fault(fault: &StreamFault, saw_output: bool) -> AttemptOut
         }
         RetryClass::RetryRateLimit { .. } | RetryClass::RetryTransient => None,
     };
-    let reason = classify_stream_retry_reason(class, &hint, normalized.code.as_deref());
+    let reason = classify_stream_retry_reason(class, hint, normalized.code.as_deref());
     let error = SamplingError::Stream {
-        message: hint,
+        message,
         error_code: normalized.code.clone(),
         should_retry,
     };

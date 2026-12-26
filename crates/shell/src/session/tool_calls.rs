@@ -741,6 +741,7 @@ enum DiscoveryTarget {
 }
 
 struct ExecutedCall {
+    approval_persistence_failed: bool,
     task_observations: Vec<tools::TaskObservation>,
     evidence: Option<FileReadEvidence>,
     unverified_mutation: Option<tools::FileReadKey>,
@@ -760,6 +761,17 @@ struct ExecutedCall {
 }
 
 impl ExecutedCall {
+    fn approval_failure(name: &str, error: chat::ChatError) -> Self {
+        tracing::error!(%error, "could not safely settle pending tool approval");
+        let mut result = Self::terminal(
+            name,
+            InvocationOutcome::Failed,
+            "Failed to persist the approval decision. The tool was not executed.",
+        );
+        result.approval_persistence_failed = true;
+        result
+    }
+
     fn terminal(name: &str, outcome: InvocationOutcome, content: impl Into<String>) -> Self {
         let content = content.into();
         let (preview, preview_truncated) = tool_result_preview(name, outcome, &content);
@@ -767,6 +779,7 @@ impl ExecutedCall {
         Self {
             evidence: None,
             unverified_mutation: None,
+            approval_persistence_failed: false,
             ok: outcome == InvocationOutcome::Succeeded,
             outcome,
             summary: content.clone(),
@@ -853,6 +866,7 @@ impl ExecutedCall {
         let mut executed = Self {
             evidence,
             unverified_mutation: None,
+            approval_persistence_failed: false,
             ok: result.ok,
             outcome: result.outcome,
             content,
@@ -1632,7 +1646,10 @@ pub async fn fail_truncated_tool_calls_with_batch(
 
 #[allow(clippy::large_enum_variant)]
 enum EarlyState {
-    Ready(ExecutedCall),
+    Ready {
+        result: ExecutedCall,
+        seq: usize,
+    },
     Running {
         lock_key: MutationLockKey,
         handle: JoinHandle<()>,
@@ -1690,7 +1707,7 @@ fn responses_stream_aliases<'a>(
 }
 
 struct EarlyDispatched {
-    call: ToolCall,
+    call: Arc<ToolCall>,
     state: EarlyState,
 }
 
@@ -1892,9 +1909,10 @@ pub struct StreamToolDispatcher {
     batch_rejection: BatchRejection,
     tools: tools::ToolSnapshot,
     hold_remaining: bool,
-    pushed_ids: std::collections::HashSet<String>,
     prepared_calls: Arc<std::sync::Mutex<HashMap<String, PreparedStreamCall>>>,
-    early_tx: Option<mpsc::UnboundedSender<ToolCall>>,
+    early_tx: Option<mpsc::UnboundedSender<Arc<ToolCall>>>,
+    early_calls: HashMap<String, Arc<ToolCall>>,
+    streamed_ids: chat::StreamedToolIds,
     worker_handle: Option<JoinHandle<Vec<EarlyDispatched>>>,
     done_tx: mpsc::UnboundedSender<Completion>,
     done_rx: Option<mpsc::UnboundedReceiver<Completion>>,
@@ -1941,14 +1959,16 @@ impl StreamToolDispatcher {
         let batch_cancel = cancel.child_token();
         let batch_rejection = BatchRejection::new(&batch_cancel);
         let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
-        let (early_tx, mut early_rx) = mpsc::unbounded_channel::<ToolCall>();
+        let (early_tx, mut early_rx) = mpsc::unbounded_channel::<Arc<ToolCall>>();
         let (done_tx, done_rx) = mpsc::unbounded_channel::<Completion>();
         let prepared_calls = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let running_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let initial_trust = PhaseTrustCache::new(ctx);
         let worker_trust = initial_trust.clone();
-        let worker_ctx = ctx.clone();
+        let mut worker_ctx = ctx.clone();
+        let streamed_ids = chat::StreamedToolIds::default();
+        worker_ctx.chat.track_streamed_tools(streamed_ids.clone());
         let worker_reads = reads.clone();
         let worker_reviewed = reviewed.clone();
         let worker_cancel = batch_cancel.clone();
@@ -2039,9 +2059,16 @@ impl StreamToolDispatcher {
 
                 match outcome {
                     Preflight::Ready(executed) => {
+                        if executed.approval_persistence_failed {
+                            halted = true;
+                            worker_rejection.mark_rejected(call_seq);
+                        }
                         dispatched.push(EarlyDispatched {
                             call,
-                            state: EarlyState::Ready(executed),
+                            state: EarlyState::Ready {
+                                result: executed,
+                                seq: call_seq,
+                            },
                         });
                     }
                     Preflight::Cancelled => {
@@ -2100,9 +2127,10 @@ impl StreamToolDispatcher {
             batch_rejection,
             tools: tools.clone(),
             hold_remaining: false,
-            pushed_ids: std::collections::HashSet::new(),
             prepared_calls,
             early_tx: Some(early_tx),
+            early_calls: HashMap::new(),
+            streamed_ids,
             worker_handle: Some(worker_handle),
             done_tx,
             done_rx: Some(done_rx),
@@ -2119,17 +2147,48 @@ impl StreamToolDispatcher {
             name: call.name,
             arguments: repaired,
         };
-        if !self.pushed_ids.insert(call.id.clone()) {
+        if self.early_calls.contains_key(&call.id) {
             return;
         }
         if !self.hold_remaining && is_early_eligible(&call.name, &self.tools) {
             if let Some(tx) = &self.early_tx {
+                let call = Arc::new(call);
                 if tx.send(call.clone()).is_ok() {
+                    self.early_calls.insert(call.id.clone(), call);
                     return;
                 }
             }
         }
         self.hold_remaining = true;
+    }
+
+    // An approval can already be waiting when the final response arrives,
+    // or begin while the sample is being persisted. Share the same mapping
+    // with the worker and writer before either can observe the final sample.
+    pub(super) fn resolve_approval_ids(&self, final_calls: &[ToolCall]) {
+        let aliases = self.responses_aliases(final_calls);
+        let mut ids = HashMap::new();
+        for call in final_calls {
+            let early_id = aliases.get(&call.id).unwrap_or(&call.id);
+            if self
+                .early_calls
+                .get(early_id)
+                .is_some_and(|early| streamed_call_matches(early, call))
+            {
+                ids.insert(early_id.clone(), call.id.clone());
+            }
+        }
+        self.streamed_ids.resolve(ids);
+    }
+
+    fn responses_aliases(&self, final_calls: &[ToolCall]) -> HashMap<String, String> {
+        if !self.ctx.events.is_reliable()
+            && self.ctx.provider_scope.backend == ApiBackend::Responses
+        {
+            responses_stream_aliases(self.early_calls.values().map(Arc::as_ref), final_calls)
+        } else {
+            HashMap::new()
+        }
     }
 
     pub fn was_prepared(&self, call_id: &str) -> bool {
@@ -2230,13 +2289,8 @@ impl StreamToolDispatcher {
             early_map.insert(slot.call.id.clone(), slot);
         }
 
-        let aliases = if !self.ctx.events.is_reliable()
-            && self.ctx.provider_scope.backend == ApiBackend::Responses
-        {
-            responses_stream_aliases(early_map.values().map(|slot| &slot.call), &final_calls)
-        } else {
-            HashMap::new()
-        };
+        let aliases = self.responses_aliases(&final_calls);
+        self.early_calls.clear();
         // The provider can reuse an ID within a batch. Identical streamed and
         // final arguments identify a slot only when one raw call matches them.
         let mut matched_slots = std::collections::HashMap::new();
@@ -2269,7 +2323,7 @@ impl StreamToolDispatcher {
             if batch.is_some_and(|b| !b.entries[raw].selected) {
                 continue;
             }
-            if let Some(mut early) = early_map.remove(aliases.get(&call.id).unwrap_or(&call.id)) {
+            if let Some(early) = early_map.remove(aliases.get(&call.id).unwrap_or(&call.id)) {
                 let early_display_id = unused_prepared
                     .remove(&early.call.id)
                     .map(|call| call.display_id);
@@ -2284,11 +2338,12 @@ impl StreamToolDispatcher {
                     });
                 }
                 let selected_call_matches = matched_slots.get(&call.id) == Some(&Some(raw));
-                early.call.id = call.id;
+                let mut early_call = Arc::unwrap_or_clone(early.call);
+                early_call.id = call.id;
                 reconciled.push(ReconciledItem {
                     raw,
                     selected_call_matches,
-                    call: early.call,
+                    call: early_call,
                     early_state: Some(early.state),
                     early_display_id,
                 });
@@ -2987,7 +3042,10 @@ impl Coordinator<'_> {
             }
             let current = &mut selected[index];
             let outcome = match current.early.take() {
-                Some(EarlyState::Ready(result)) => Preflight::Ready(result),
+                Some(EarlyState::Ready { result, seq }) => {
+                    self.slots[index].batch_seq = Some(seq);
+                    Preflight::Ready(result)
+                }
                 Some(EarlyState::Running {
                     lock_key,
                     handle,
@@ -3249,6 +3307,13 @@ impl Coordinator<'_> {
             return;
         }
         self.slots[index].finished = true;
+        if executed.approval_persistence_failed {
+            self.rejected = true;
+            // Final slots may be reordered or omit earlier streamed calls.
+            if let Some(seq) = self.slots[index].batch_seq {
+                self.batch_rejection.mark_rejected(seq);
+            }
+        }
         if !self.slots[index].selected_call_matches {
             executed.evidence = None;
         }
@@ -3295,8 +3360,9 @@ impl Coordinator<'_> {
             TaskOutcome::Finished(executed) => self.finish_once(index, *executed).await,
             TaskOutcome::Rejected(executed) => {
                 self.rejected = true;
-                let seq = self.slots[index].batch_seq.unwrap_or(index);
-                self.batch_rejection.mark_rejected(seq);
+                if let Some(seq) = self.slots[index].batch_seq {
+                    self.batch_rejection.mark_rejected(seq);
+                }
                 self.finish_once(index, *executed).await;
             }
             TaskOutcome::Panic => {
@@ -3611,6 +3677,35 @@ fn policy_path_for(tool_ctx: &ToolContext, path: &std::path::Path) -> std::path:
     }
 }
 
+async fn pending_approval<T>(
+    ctx: &TurnCtx,
+    display_id: &str,
+    request: impl std::future::Future<Output = T>,
+    authorizes: impl FnOnce(&T) -> bool,
+) -> chat::ChatResult<T> {
+    ctx.chat
+        .during_tool_wait_if(
+            display_id,
+            ctx.events.is_reliable(),
+            chat::ToolWait::Approval,
+            async {
+                let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
+                    call_id: display_id.to_string(),
+                    phase: InvocationPhase::AwaitingPermission,
+                });
+                request.await
+            },
+            authorizes,
+        )
+        .await
+}
+
+fn approval_failure(name: &str, error: chat::ChatError) -> Box<Preflight> {
+    Box::new(Preflight::Ready(ExecutedCall::approval_failure(
+        name, error,
+    )))
+}
+
 async fn await_preview_permission(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
@@ -3618,25 +3713,24 @@ async fn await_preview_permission(
     effective_name: &str,
     preview: &tools::PermissionPreview,
     grant: Option<tools::PermissionGrant>,
-) -> PermissionDecision {
-    let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
-        call_id: display_id.to_string(),
-        phase: InvocationPhase::AwaitingPermission,
-    });
+) -> chat::ChatResult<PermissionDecision> {
     let initial_owner = execution_owner_for_ctx(ctx);
-    tokio::select! {
+    Ok(tokio::select! {
         biased;
         _ = cancel.cancelled() => PermissionDecision::Cancelled,
-        reply = ctx.permission.request_preview_reply(effective_name, preview, grant) => {
+        reply = pending_approval(ctx, display_id,
+            ctx.permission.request_preview_reply(effective_name, preview, grant),
+            |reply| matches!(reply,tools::ApprovalReply::Decision(PermissionDecision::Allow | PermissionDecision::AllowSession))) => {
+            let reply = reply?;
             if cancel.is_cancelled() {
-                return PermissionDecision::Cancelled;
+                return Ok(PermissionDecision::Cancelled);
             }
             match reply {
                 tools::ApprovalReply::Decision(decision) => {
                     if ctx.pending_approval_guidance.is_actor_managed()
                         && active_preview_owner(ctx, preview, display_id, &initial_owner).is_none()
                     {
-                        return PermissionDecision::Cancelled;
+                        return Ok(PermissionDecision::Cancelled);
                     }
                     decision
                 }
@@ -3652,7 +3746,7 @@ async fn await_preview_permission(
                 }
             }
         }
-    }
+    })
 }
 
 enum RemoteFastPath {
@@ -3682,18 +3776,17 @@ async fn await_once_permission(
     cancel: &CancellationToken,
     display_id: &str,
     request: &OnceApprovalRequest,
-) -> OnceApprovalReply {
-    let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
-        call_id: display_id.to_string(),
-        phase: InvocationPhase::AwaitingPermission,
-    });
+) -> chat::ChatResult<OnceApprovalReply> {
     let initial_owner = execution_owner_for_ctx(ctx);
-    tokio::select! {
+    Ok(tokio::select! {
         biased;
         _ = cancel.cancelled() => OnceApprovalReply::Cancelled,
-        reply = ctx.permission.request_once_reply(request) => {
+        reply = pending_approval(ctx, display_id,
+            ctx.permission.request_once_reply(request),
+            |reply| matches!(reply,tools::ApprovalReply::Decision(OnceApprovalReply::Confirmed(_)))) => {
+            let reply = reply?;
             if cancel.is_cancelled() {
-                return OnceApprovalReply::Cancelled;
+                return Ok(OnceApprovalReply::Cancelled);
             }
             let valid_once = || -> Option<ExecutionOwner> {
                 let host_preview = request.host_preview()?;
@@ -3712,7 +3805,7 @@ async fn await_once_permission(
             match reply {
                 tools::ApprovalReply::Decision(reply) => {
                     if ctx.pending_approval_guidance.is_actor_managed() && valid_once().is_none() {
-                        return OnceApprovalReply::Cancelled;
+                        return Ok(OnceApprovalReply::Cancelled);
                     }
                     reply
                 }
@@ -3726,7 +3819,7 @@ async fn await_once_permission(
                 }
             }
         }
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3773,7 +3866,10 @@ async fn request_non_bash_once_confirmation(
         preview: preview.clone(),
         reason: tools::OnceApprovalReason::UntrustedWorkspace,
     };
-    match await_once_permission(ctx, cancel, display_id, &request).await {
+    match await_once_permission(ctx, cancel, display_id, &request)
+        .await
+        .map_err(|e| approval_failure(effective_name, e))?
+    {
         OnceApprovalReply::Confirmed(receipt) => Ok((receipt, binding, trust)),
         OnceApprovalReply::Cancelled => Err(Box::new(Preflight::Cancelled)),
         OnceApprovalReply::Denied => Err(Box::new(Preflight::Rejected {
@@ -4509,7 +4605,8 @@ async fn preflight_shell_approval(
                     }
                 },
             )
-            .await?;
+            .await?
+            .map_err(|e| approval_failure("bash", e))?;
             match reply {
                 OnceApprovalReply::Confirmed(receipt) => Some((receipt, request.binding)),
                 OnceApprovalReply::Cancelled => return Err(Box::new(Preflight::Cancelled)),
@@ -4583,6 +4680,7 @@ async fn preflight_shell_approval(
             },
         )
         .await?
+        .map_err(|e| approval_failure("bash", e))?
         {
             PermissionDecision::Cancelled => return Err(Box::new(Preflight::Cancelled)),
             PermissionDecision::Deny => {
@@ -4734,7 +4832,8 @@ async fn prompt_preview_or_once_in_batch(
                 .await
             },
         )
-        .await?;
+        .await?
+        .map_err(|e| approval_failure(prompt.effective_name, e))?;
         Ok((decision, ApprovalOrigin::ExplicitPrompt, None))
     }
 }
@@ -6481,6 +6580,15 @@ async fn execute_prepared_attempt(
                             &prepared.args,
                         ));
                     }
+                    let reply = match reply {
+                        Ok(value) => value,
+                        Err(error) => {
+                            batch_rejection.mark_rejected(call_seq);
+                            return ExecutionAttempt::rejected(ExecutedCall::approval_failure(
+                                &name, error,
+                            ));
+                        }
+                    };
                     match reply {
                         OnceApprovalReply::Confirmed(receipt) => {
                             prepared.once = Some((receipt, binding, live_trust));
@@ -6572,6 +6680,15 @@ async fn execute_prepared_attempt(
                         &prepared.args,
                     ));
                 }
+                let decision = match decision {
+                    Ok(value) => value,
+                    Err(error) => {
+                        batch_rejection.mark_rejected(call_seq);
+                        return ExecutionAttempt::rejected(ExecutedCall::approval_failure(
+                            &name, error,
+                        ));
+                    }
+                };
                 match decision {
                     PermissionDecision::Allow => {
                         approval_origin = ApprovalOrigin::ExplicitPrompt;
@@ -6964,6 +7081,29 @@ async fn execute_prepared_attempt(
         None
     };
     let mut result = match prepared.invocation {
+        PreparedInvocation::ToolArgs(args)
+            if name == "ask_user" && matches!(prepared.origin, ToolOrigin::Builtin) =>
+        {
+            match ctx
+                .chat
+                .during_tool_wait(
+                    &call_id,
+                    ctx.events.is_reliable(),
+                    chat::ToolWait::Answer,
+                    tools.call(tool_ctx, &name, args),
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    return ExecutionAttempt::finished(ExecutedCall::terminal(
+                        &name,
+                        InvocationOutcome::Failed,
+                        error.to_string(),
+                    ))
+                }
+            }
+        }
         PreparedInvocation::ToolArgs(args) => tools.call(tool_ctx, &name, args).await,
         PreparedInvocation::Skill(skill) => {
             let result = LoadSkillTool::run_prepared(&tool_ctx, skill).await;
@@ -7536,6 +7676,18 @@ async fn persist_slots_with_stats(
     // while a denied or skipped result is being committed.
     if force_cancel || cancel.is_cancelled() {
         return stop(TurnOutcome::Cancelled, task_observations);
+    }
+    if let Some(failure) = slots
+        .iter()
+        .filter_map(|s| s.outcome.as_ref())
+        .find(|outcome| outcome.approval_persistence_failed)
+    {
+        return stop(
+            TurnOutcome::Error {
+                message: failure.content.clone(),
+            },
+            task_observations,
+        );
     }
     if rejected {
         return stop(TurnOutcome::PermissionDenied, task_observations);
@@ -10610,6 +10762,59 @@ pub(super) mod tests {
         assert_eq!(encoded["display"]["type"], "read");
         assert_eq!(encoded["display"]["data"]["path"], "sample.rs");
         assert_eq!(encoded["display"]["data"]["content"], "fn main() {}");
+    }
+
+    #[tokio::test]
+    async fn early_approval_failure_preserves_sequence_after_stream_slots_are_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, _chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+        let rejection = super::BatchRejection::new(&cancel);
+        // The final response discarded two earlier calls. The surviving
+        // in-flight read still owns sequence 2, regardless of its final index.
+        rejection.alloc_seq();
+        rejection.alloc_seq();
+        let earlier = rejection.alloc_seq();
+        let failed = rejection.alloc_seq();
+        rejection.mark_rejected(failed);
+        let call = tool_call("failed", "read_file", r#"{"file_path":"file"}"#);
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut coord = super::Coordinator {
+            slots: vec![super::Slot::pending(&call, &tools, call.id.clone())],
+            ctx: &ctx,
+            cancel: &cancel,
+            done_rx,
+            reviewed: ctx.bridge.reviewed_declarations(),
+            rejected: false,
+            batch_rejection: rejection.clone(),
+            initial_trust: super::PhaseTrustCache::new(&ctx),
+        };
+        let mut selected = [super::SelectedCall {
+            call,
+            early: Some(super::EarlyState::Ready {
+                result: super::ExecutedCall::approval_failure(
+                    "read_file",
+                    chat::ChatError::ActorClosed,
+                ),
+                seq: failed,
+            }),
+            automatic_only: false,
+        }];
+        let handles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        coord
+            .dispatch_selected(
+                &mut selected,
+                &tools,
+                &super::committed_reads(&ctx),
+                &done_tx,
+                &handles,
+            )
+            .await;
+        assert_eq!(coord.slots[0].batch_seq, Some(failed));
+        assert!(!rejection.is_rejected_for(earlier));
+        assert!(rejection.is_rejected_for(failed + 1));
     }
 
     #[tokio::test]

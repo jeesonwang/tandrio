@@ -606,9 +606,21 @@ pub const INTERRUPTED_TOOL_RESULT: &str = "Tool result unavailable: the session 
     The call may or may not have executed, and side effects may already have occurred. \
     Before retrying, verify the current state (e.g. git history, file contents, or remote state). Do not repeat the call blindly.";
 
-/// Recognize both the original persisted marker and the current repair text.
+/// Recovery evidence proves that dispatch was still gated by approval.
+pub const INTERRUPTED_APPROVAL_RESULT: &str = "The session was interrupted while awaiting approval. This call did not execute. Request approval again if the action is still needed.";
+
+/// A question was open and no answer was recorded.
+pub const INTERRUPTED_QUESTION_RESULT: &str = "The session was interrupted while asking the user a question. No answer was recorded. Do not infer an answer. Ask again if the information is still needed.";
+
+/// Recognize legacy and phase-specific synthetic results.
 pub fn is_interrupted_tool_result(content: &str) -> bool {
-    matches!(content, "interrupted" | INTERRUPTED_TOOL_RESULT)
+    matches!(
+        content,
+        "interrupted"
+            | INTERRUPTED_TOOL_RESULT
+            | INTERRUPTED_APPROVAL_RESULT
+            | INTERRUPTED_QUESTION_RESULT
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

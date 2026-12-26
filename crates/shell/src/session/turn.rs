@@ -2824,6 +2824,9 @@ async fn process_conversation_turn(
             // the previous shared anchor while we await the commit.
             ctx.context_state.confirm(sample_projection.clone(), false);
         }
+        if let Some(dispatcher) = &stream_dispatcher {
+            dispatcher.resolve_approval_ids(&tool_calls);
+        }
         let committed_batch = match persist_sample_response(
             &ctx,
             sample_anchor,

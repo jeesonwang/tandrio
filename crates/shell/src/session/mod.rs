@@ -204,6 +204,7 @@ pub struct ContextSnapshotReadHold {
 #[derive(Clone, Default)]
 pub struct TurnTestHooks {
     pub input_closed: Arc<Mutex<Option<InputClosedHold>>>,
+    pub steer_attachment_hold: Arc<Mutex<Option<ContextSnapshotReadHold>>>,
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
     pub context_snapshot_read_hold: Arc<Mutex<Option<ContextSnapshotReadHold>>>,

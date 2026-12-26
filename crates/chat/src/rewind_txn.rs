@@ -811,12 +811,13 @@ fn should_restore_session_artifact(
     backup: Option<&Path>,
     tmp: &Path,
 ) -> bool {
-    match mode {
-        SessionArtifactRestore::Crash => applied || backup.is_some(),
-        SessionArtifactRestore::Live => {
-            applied || session_artifact_already_replaced(dest, backup, tmp)
+    // Rename consumes the staged file. Until then this transaction
+    // cannot own a change to the destination, even after a crash.
+    applied
+        || match mode {
+            SessionArtifactRestore::Crash => backup.is_some() && !tmp.exists(),
+            SessionArtifactRestore::Live => session_artifact_already_replaced(dest, backup, tmp),
         }
-    }
 }
 
 fn session_artifact_already_replaced(dest: &Path, backup: Option<&Path>, tmp: &Path) -> bool {

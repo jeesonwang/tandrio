@@ -1041,3 +1041,243 @@ async fn resume_inspection_matches_v4_load_failure_after_valid_user_turn() {
     assert!(matches!(load_err, ChatError::PersistenceFailed(_)));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_append_rejects_unlinked_or_replaced_history() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("first".into()).await.unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        let before = held.metadata().unwrap().len();
+        std::fs::remove_file(&path).unwrap();
+        if replace {
+            std::fs::write(&path, "replacement").unwrap();
+        }
+        let error = chat.push_user_message("second".into()).await.unwrap_err();
+        assert!(error.to_string().contains("history path"), "{error}");
+        assert_eq!(held.metadata().unwrap().len(), before);
+        if replace {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+        } else {
+            assert!(!path.exists());
+        }
+        chat.shutdown_history().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pending_approval_is_scoped_to_one_v4_call_and_cleared_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("first".into()).await.unwrap();
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    let calls = ["a", "b"]
+        .into_iter()
+        .map(|id| ToolCall {
+            id: id.into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        })
+        .collect();
+    let batch = chat
+        .commit_sample_with_batch(
+            chat::RequestAnchor {
+                history_epoch: snap.history_epoch,
+                item_count: snap.items.len() as u64,
+                notice_seq: snap.notice_seq,
+            },
+            vec![ConversationItem::assistant("", calls)],
+            protocol::TokenUsage::default(),
+            "",
+            None,
+            Some(chat::ToolBatchRequest {
+                mode: chat::ToolBatchMode::Normal,
+                turn_id: "p1".into(),
+                executor_id: "exec".into(),
+                session_id: "sess".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .tool_batch
+        .unwrap();
+    let display = batch.entries[1].display_id.as_deref().unwrap();
+    let copy = tempfile::tempdir().unwrap();
+    let dest = copy.path().join("session.jsonl");
+    chat.during_tool_wait(display, true, chat::ToolWait::Approval, async {
+        std::fs::copy(&path, &dest).unwrap();
+        std::fs::copy(
+            chat::usage::meta_path_for(&path),
+            chat::usage::meta_path_for(&dest),
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    chat.shutdown_history().await.unwrap();
+    for (file, expected) in [
+        (dest, protocol::INTERRUPTED_APPROVAL_RESULT),
+        (path, protocol::INTERRUPTED_TOOL_RESULT),
+    ] {
+        let restored = ChatStateHandle::load(file, "sys".into()).await.unwrap();
+        let items = restored.items().await.unwrap();
+        let results: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(r) => {
+                    Some((r.tool_call_id.as_str(), r.content.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [("a", protocol::INTERRUPTED_TOOL_RESULT), ("b", expected)]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_append_detects_unlink_between_write_and_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::HistoryStreamWrite);
+    let writing = tokio::spawn(async move { chat.push_user_message("racing".into()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait_entered())
+        .await
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    gate.release();
+    let error = writing.await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("history path"), "{error}");
+}
+
+#[tokio::test]
+async fn pending_approval_cannot_authorize_dispatch_if_clearing_the_record_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_item(ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "a".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .await
+    .unwrap();
+    let meta = chat::usage::meta_path_for(&path);
+    let result = chat
+        .during_tool_wait("a", false, chat::ToolWait::Approval, async {
+            assert!(meta.is_file());
+            let mut tmp = meta.as_os_str().to_owned();
+            tmp.push(".tmp");
+            std::fs::create_dir(tmp).unwrap();
+            tools::PermissionDecision::Allow
+        })
+        .await;
+    assert!(result.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rewrite_rechecks_the_original_history_at_publication() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let original = chat.items().await.unwrap();
+        let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::Rewrite);
+        let writing = tokio::spawn({
+            let chat = chat.clone();
+            async move {
+                chat.push_items_batch(vec![ConversationItem::user("new")])
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait_entered())
+            .await
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        if replace {
+            std::fs::write(&path, "external replacement").unwrap();
+        }
+        gate.release();
+        assert!(writing.await.unwrap().is_err());
+        assert_eq!(chat.items().await.unwrap(), original);
+        if replace {
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "external replacement"
+            );
+        } else {
+            assert!(!path.exists());
+        }
+        chat.shutdown_history().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn discarded_stream_approval_does_not_bind_to_a_reused_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_user_message("read".into()).await.unwrap();
+    // Drop the permission future while it is open, as on stream retry.
+    let (started, ready) = tokio::sync::oneshot::channel();
+    {
+        let wait = chat.during_tool_wait("reused", false, chat::ToolWait::Approval, async {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await
+        });
+        tokio::select! {
+            _ = ready => {}
+            _ = wait => panic!("permission should still be pending"),
+        }
+    }
+    let snap = chat.snapshot_for_compact().await.unwrap();
+    chat.commit_sample(
+        chat::RequestAnchor {
+            history_epoch: snap.history_epoch,
+            item_count: snap.items.len() as u64,
+            notice_seq: snap.notice_seq,
+        },
+        vec![ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "reused".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        )],
+        protocol::TokenUsage::default(),
+        "",
+    )
+    .await
+    .unwrap();
+    chat.shutdown_history().await.unwrap();
+    let restored = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert!(
+        matches!(restored.items().await.unwrap().last(),Some(ConversationItem::ToolResult(r))
+        if r.content == protocol::INTERRUPTED_TOOL_RESULT)
+    );
+}

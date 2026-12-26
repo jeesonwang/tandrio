@@ -1,6 +1,5 @@
-pub(crate) type WaitingCommit = std::sync::Arc<
-    dyn Fn(&std::path::Path, &std::path::Path) -> crate::ChatResult<()> + Send + Sync,
->;
+pub(crate) type HistoryCommit =
+    Box<dyn FnOnce(&std::path::Path, &std::path::Path) -> crate::ChatResult<()> + Send + Sync>;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -174,6 +173,11 @@ type FrozenHistory = (
 );
 
 pub(crate) enum ChatCommand {
+    ToolWait {
+        token: u64,
+        start: Option<(crate::tool_wait::WaitCall, bool, crate::ToolWait)>,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     FreezeForFork {
         budget: Option<std::sync::Arc<protocol::ContentBudget>>,
         release: oneshot::Receiver<()>,
@@ -224,6 +228,7 @@ pub(crate) enum ChatCommand {
         committed: oneshot::Sender<ChatResult<()>>,
     },
     PushBatch {
+        commit: Option<HistoryCommit>,
         items: Vec<ConversationItem>,
         steer_reads: Vec<crate::AttachedFileRead>,
         reply: oneshot::Sender<ChatResult<()>>,
@@ -271,7 +276,7 @@ pub(crate) enum ChatCommand {
     ConsumeWaitingQuestions {
         precondition: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
         admit: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
-        commit: Option<WaitingCommit>,
+        commit: Option<HistoryCommit>,
         reply: oneshot::Sender<ChatResult<Option<u64>>>,
     },
     Replace {

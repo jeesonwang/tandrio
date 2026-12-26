@@ -1003,10 +1003,7 @@ async fn read_error_body_bounded(
 // A provider must report an actual model input overflow to justify a model fallback.
 fn named_context_overflow(status: Option<u16>, code: Option<&str>, message: Option<&str>) -> bool {
     let code = code.unwrap_or_default().to_ascii_lowercase();
-    if matches!(
-        code.as_str(),
-        "context_length_exceeded" | "context_window_exceeded" | "model_context_window_exceeded"
-    ) {
+    if crate::events::is_context_overflow_code(&code) {
         return true;
     }
     let msg = message.unwrap_or_default().trim().to_ascii_lowercase();
@@ -1151,14 +1148,13 @@ async fn build_http_error(
     {
         return Err(StructuredResponseFailure::ExplicitUnsupported.into());
     }
-    let error_code = normalized.code;
     let hint_message = match normalized.message.as_deref() {
         // Only a provider's error fields can establish context insufficiency for
         // a forced tool. Gateways sometimes echo user input alongside the error.
         message if named => message.unwrap_or_default().to_owned(),
-        Some(message) if !message.is_empty() => format!("{message}\n{body}"),
-        _ => body.clone(),
+        _ => normalized.classification(&body).to_owned(),
     };
+    let error_code = normalized.code;
     let context_overflow = if named {
         named_context_overflow(
             Some(status),
@@ -1171,7 +1167,12 @@ async fn build_http_error(
     let diagnostic = if named {
         "named tool request failed".to_owned()
     } else {
-        diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref())
+        diagnostic_provider_body(
+            &body,
+            normalized.message.as_deref(),
+            error_code.as_deref(),
+            &hint_message,
+        )
     };
     if matches!(status, 401 | 403) {
         return Ok(SamplingError::Auth {

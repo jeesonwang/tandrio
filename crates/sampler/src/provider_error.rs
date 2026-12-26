@@ -4,6 +4,19 @@ use serde_json::Value;
 pub(crate) struct NormalizedProviderError {
     pub code: Option<String>,
     pub message: Option<String>,
+    /// Classification uses only provider fields, never echoed request data.
+    hint: Option<String>,
+    structured: bool,
+}
+
+impl NormalizedProviderError {
+    /// An unknown JSON shape may consist entirely of a request echo. It can
+    /// supply a diagnostic, but only plain text can double as a raw hint.
+    pub fn classification<'a>(&'a self, body: &'a str) -> &'a str {
+        self.hint
+            .as_deref()
+            .unwrap_or(if self.structured { "" } else { body })
+    }
 }
 
 const MAX_DEPTH: u32 = 4;
@@ -29,7 +42,58 @@ pub(crate) fn normalize_provider_error(body: &str) -> NormalizedProviderError {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return NormalizedProviderError::default();
     };
-    normalize_value(&value, 0)
+    let mut normalized = normalize_value(&value, 0);
+    let mut hint = String::new();
+    collect_error_fields(&value, 0, &mut hint);
+    normalized.structured = true;
+    normalized.hint = (!hint.trim().is_empty()).then_some(hint);
+    normalized
+}
+
+fn collect_error_fields(value: &Value, depth: u32, hint: &mut String) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match value {
+        Value::Object(fields) => {
+            for key in [
+                "error",
+                "errors",
+                "code",
+                "type",
+                "message",
+                "msg",
+                "status",
+                "fault",
+                "faultstring",
+                "error_message",
+                "detail",
+                "details",
+                "reason",
+                "description",
+            ] {
+                if let Some(field) = fields.get(key) {
+                    collect_error_fields(field, depth + 1, hint);
+                }
+            }
+        }
+        Value::Array(fields) => {
+            for field in fields {
+                collect_error_fields(field, depth + 1, hint);
+            }
+        }
+        Value::String(text) => {
+            if let Ok(inner @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text) {
+                collect_error_fields(&inner, depth + 1, hint);
+            } else {
+                if !hint.is_empty() {
+                    hint.push('\n');
+                }
+                hint.push_str(text);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn normalize_value(value: &Value, depth: u32) -> NormalizedProviderError {
@@ -46,6 +110,7 @@ fn normalize_value(value: &Value, depth: u32) -> NormalizedProviderError {
             NormalizedProviderError {
                 code: None,
                 message: Some(text.clone()),
+                ..Default::default()
             }
         }
         Value::Object(object) => {
@@ -66,6 +131,8 @@ fn normalize_value(value: &Value, depth: u32) -> NormalizedProviderError {
                 normalized.message = object
                     .get("message")
                     .or_else(|| object.get("error_message"))
+                    .or_else(|| object.get("msg"))
+                    .or_else(|| object.get("faultstring"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
             }

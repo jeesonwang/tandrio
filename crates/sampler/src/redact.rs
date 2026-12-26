@@ -5,8 +5,8 @@ use base64::Engine;
 use protocol::ProviderStateError;
 
 use crate::config::SamplerConfig;
-use crate::events::SamplingError;
-use crate::provider_error::truncate_provider_error_body;
+use crate::events::{is_context_overflow_hint, SamplingError};
+use crate::provider_error::{normalize_provider_error, truncate_provider_error_body};
 
 pub struct ErrorRedactor {
     needles: Vec<String>,
@@ -416,9 +416,23 @@ impl ErrorRedactor {
                 error_code,
                 ..
             } => {
-                safe_message(message);
+                let mut projected = truncate_provider_error_body(&self.text(message));
+                // Decoding JSON escapes can expose an overflow phrase from
+                // echoed input. Never let display projection promote an error.
+                if !overflow && is_context_overflow_hint(&projected, None) {
+                    let normalized = normalize_provider_error(message);
+                    let hint = normalized.classification(message);
+                    projected = truncate_provider_error_body(&self.text(hint));
+                    if projected.trim().is_empty() || is_context_overflow_hint(&projected, None) {
+                        projected = "Provider returned an unrecognized error".into();
+                    }
+                }
+                *message = projected;
                 if let Some(code) = error_code {
                     safe_message(code);
+                    if !overflow && is_context_overflow_hint("", Some(code)) {
+                        *error_code = None;
+                    }
                 }
             }
             SamplingError::ContextOverflow(inner) => {

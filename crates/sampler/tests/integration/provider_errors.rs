@@ -874,3 +874,148 @@ async fn provider_error_omits_json_numbers_before_they_can_reveal_credentials() 
         }
     }
 }
+
+#[tokio::test]
+async fn echoed_request_overflow_markers_do_not_suppress_rate_limit_retries() {
+    for stream in [false, true] {
+        let server = MockServer::start().await;
+        let error = json!({
+            "error": {"code":"rate_limit_error", "message":"too many requests",
+                      "request":{"input":"explain content_filter and exceed_context_size_error"}},
+            "request":{"messages":[{"role":"user","content":"explain exceed_context_size_error"}]}
+        });
+        let response = if stream {
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {error}\n\ndata: [DONE]\n\n"))
+        } else {
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "0")
+                .set_body_json(error)
+        };
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(completed_text(ApiBackend::ChatCompletions)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events = sample(&server, ApiBackend::ChatCompletions).await;
+        assert_eq!(retries(&events), 1, "{events:?}");
+        assert!(matches!(
+            events.last(),
+            Some(SamplingEvent::Completed { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn echoed_request_is_not_reclassified_as_overflow_after_redaction() {
+    for (body, overflow, diagnostic) in [
+        (
+            r#"{"error":{"message":"invalid argument","code":"invalid_request_error"},"request":{"input":"context window exceeded"}}"#,
+            false,
+            "invalid argument",
+        ),
+        (
+            r#"{"error":{"message":"invalid argument","code":"invalid_request_error"},"request":{"input":"context window\u0020exceeded"}}"#,
+            false,
+            "invalid argument",
+        ),
+        (
+            r#"{"error":{"message":"context window\u0020exceeded","code":"invalid_request_error"}}"#,
+            true,
+            "context window exceeded",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events = sample(&server, ApiBackend::ChatCompletions).await;
+        let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+            panic!("expected API error")
+        };
+        assert_eq!(error.is_context_overflow_hint(), overflow, "{error:?}");
+        assert!(error.to_string().contains(diagnostic), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn nonstandard_json_keeps_diagnostics_without_classifying_request_echoes() {
+    let backend = ApiBackend::ChatCompletions;
+    for (payload, expected, overflow) in [
+        (json!({"msg":"prompt too long"}), "prompt too long", true),
+        (
+            json!({"fault":{"faultstring":"service disabled"}}),
+            "service disabled",
+            false,
+        ),
+        (
+            json!({"code":429, "status":"RESOURCE_EXHAUSTED"}),
+            "RESOURCE_EXHAUSTED",
+            false,
+        ),
+        (
+            json!({"unusual":"opaque diagnostic"}),
+            "opaque diagnostic",
+            false,
+        ),
+        (
+            json!({"request":{"input":"prompt too long"}}),
+            "unrecognized JSON",
+            false,
+        ),
+        (json!(true), "true", false),
+        (json!(500), "", false),
+    ] {
+        for stream in [false, true] {
+            let server = MockServer::start().await;
+            let response = if stream {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!(
+                        "{}data: {}\n\ndata: [DONE]\n\n",
+                        streamed_text(backend),
+                        json!({"error":payload})
+                    ))
+            } else {
+                ResponseTemplate::new(400).set_body_json(payload.clone())
+            };
+            Mock::given(method("POST"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let events = sample(&server, backend).await;
+            let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+                panic!("{events:?}")
+            };
+            assert_eq!(
+                error.is_context_overflow_hint(),
+                overflow,
+                "{payload}: {error:?}"
+            );
+            let message = match error {
+                SamplingError::Api { message, .. } | SamplingError::Stream { message, .. } => {
+                    message
+                }
+                _ => panic!("{error:?}"),
+            };
+            assert!(
+                !message.trim().is_empty() && message.contains(expected),
+                "{payload}: {message}"
+            );
+        }
+    }
+}

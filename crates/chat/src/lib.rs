@@ -29,6 +29,8 @@ mod rewind_txn;
 mod session_id;
 mod session_preview;
 mod session_transactions;
+mod tool_wait;
+pub use tool_wait::{StreamedToolIds, ToolWait};
 pub mod usage;
 
 pub use actor::PendingTaskCacheKey;
