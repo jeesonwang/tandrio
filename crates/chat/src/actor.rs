@@ -262,6 +262,7 @@ struct MetaWriteState {
 
 pub(crate) struct WriterInitialState {
     pub(crate) archive_failed: bool,
+    pub(crate) legacy_archive: bool,
     pub(crate) items: HistoryItems,
     pub(crate) rewind_history: HistoryItems,
     pub(crate) ledger: TokenLedger,
@@ -710,6 +711,7 @@ pub(crate) async fn run(
 ) {
     let WriterInitialState {
         archive_failed,
+        mut legacy_archive,
         mut items,
         mut rewind_history,
         mut ledger,
@@ -754,6 +756,20 @@ pub(crate) async fn run(
             continue;
         }
         let append_start = items.len();
+        // Archives are published independently of the active transcript. Upgrade
+        // only a known legacy archive, on demand, including after a restart.
+        let mut ensure_archive = || -> ChatResult<()> {
+            if legacy_archive && persistence.is_v4() {
+                upgrade_legacy_archive(
+                    &mut persistence,
+                    &mut rewind_history,
+                    &items,
+                    history_epoch,
+                )?;
+                legacy_archive = false;
+            }
+            Ok(())
+        };
         match cmd {
             ChatCommand::FreezeForFork {
                 budget,
@@ -813,6 +829,10 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
             ChatCommand::ReplayAllocationBound { limit, reply } => {
+                if ensure_archive().is_err() {
+                    let _ = reply.send(usize::MAX);
+                    continue;
+                }
                 let items_batches = items.tool_batches_vec();
                 let items_bindings = items.tool_result_bindings_vec();
                 let rewind_batches = rewind_history.tool_batches_vec();
@@ -1018,6 +1038,7 @@ pub(crate) async fn run(
                     &mut ledger,
                     &mut failed,
                     &rewind_pause,
+                    history_epoch,
                     item,
                 )
                 .await;
@@ -1212,6 +1233,7 @@ pub(crate) async fn run(
                     &mut ledger,
                     &mut failed,
                     &rewind_pause,
+                    history_epoch,
                     batch,
                     commit,
                 )
@@ -1459,24 +1481,32 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
             ChatCommand::ArchivedReplayBundle { reply } => {
-                let result = snapshot(&failed, || ()).and_then(|()| {
-                    if rewind_history.is_empty() {
-                        return Ok(None);
-                    }
-                    rewind_history
-                        .snapshot()?
-                        .replay_bundle(persistence.is_v4())
-                        .map(Some)
-                });
+                let result = snapshot(&failed, || ())
+                    .and_then(|()| ensure_archive())
+                    .and_then(|()| {
+                        if rewind_history.is_empty() {
+                            return Ok(None);
+                        }
+                        rewind_history
+                            .snapshot()?
+                            .replay_bundle(persistence.is_v4())
+                            .map(Some)
+                    });
                 let _ = reply.send(result);
             }
             ChatCommand::ReplayHistoryBundle { reply } => {
-                let result = snapshot(&failed, || ()).and_then(|()| {
-                    rewind_history.merged_replay_bundle(&items, persistence.is_v4())
-                });
+                let result = snapshot(&failed, || ())
+                    .and_then(|()| ensure_archive())
+                    .and_then(|()| {
+                        rewind_history.merged_replay_bundle(&items, persistence.is_v4())
+                    });
                 let _ = reply.send(result);
             }
             ChatCommand::CaptureRewindHistory { live, reply } => {
+                if let Err(error) = ensure_archive() {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
                 let history_path = persistence.session_path().map(persist::rewind_history_path);
                 let admission = match items.budget() {
                     Some(budget) => rewind_history.attach_native_budget(budget),
@@ -1498,6 +1528,9 @@ pub(crate) async fn run(
                         .await
                     }
                 };
+                if result.is_ok() {
+                    legacy_archive = !persistence.is_v4();
+                }
                 let _ = reply.send(result);
             }
             ChatCommand::Delete { reply } => {
@@ -1831,6 +1864,10 @@ pub(crate) async fn run(
                 txn_id,
                 reply,
             } => {
+                if let Err(error) = ensure_archive() {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
                 let _ = reply.send(
                     prepare_rewind(
                         &mut persistence,
@@ -1864,6 +1901,7 @@ pub(crate) async fn run(
                 )
                 .await;
                 if result.is_ok() {
+                    legacy_archive = !persistence.is_v4();
                     meta_state.clear_tool_waits();
                     store_boundary(&mut boundary, &persistence, &items, history_epoch);
                 }
@@ -2275,6 +2313,50 @@ fn record_user_cuts(
     }
 }
 
+// Keep the original archive intact until the next normal capture. An
+// archive-only batch gets a separate namespace so that allocating identities
+// for old rows cannot reuse a live sequence or change live tool IDs.
+fn upgrade_legacy_archive(
+    persistence: &mut ChatPersistence,
+    archive: &mut HistoryItems,
+    live: &HistoryItems,
+    history_epoch: u64,
+) -> ChatResult<()> {
+    if archive.is_empty() || archive.has_v4_metadata() {
+        return Ok(());
+    }
+    let Some(path) = persistence.session_path() else {
+        return Ok(());
+    };
+    let executor = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("legacy");
+    let mut next = archive.try_clone()?;
+    let mut hash = Sha256::new();
+    hash.update(b"rewind-archive");
+    // A live watermark can appear on a later rewrite. Base archive IDs
+    // only on the persisted archive, so a live save cannot renumber them.
+    serde_json::to_writer(&mut hash, &(executor, &archive[..]))?;
+    let namespace = format!("{:x}", hash.finalize())[..32].to_owned();
+    let watermark = crate::identity_batch::upgrade_legacy_observations(
+        &mut next,
+        executor,
+        history_epoch,
+        Some(namespace),
+    )?;
+    if live.starts_with(&next) && live.has_v4_metadata() {
+        attach_prefix_identities(live, &mut next)?;
+    }
+    if watermark.is_some() && persistence.watermark().is_none() {
+        // A marker-only V4 transcript may have no allocator yet. Its next
+        // capture or rewind will need a watermark for the new bindings.
+        persistence.advance_watermark(crate::IdentityWatermark::fresh(history_epoch));
+    }
+    *archive = next;
+    Ok(())
+}
+
 async fn persist_rewind_history_sidecar(
     path: Option<PathBuf>,
     items: &HistoryItems,
@@ -2405,12 +2487,15 @@ pub(crate) fn stamp_created_at(item: &mut ConversationItem) {
     }
 }
 
+// Batch admission and the current epoch must share the writer's snapshot.
+#[allow(clippy::too_many_arguments)]
 async fn push_batch(
     persistence: &mut ChatPersistence,
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
     batch: Vec<ConversationItem>,
     commit: Option<crate::commands::HistoryCommit>,
 ) -> ChatResult<()> {
@@ -2430,9 +2515,19 @@ async fn push_batch(
     let batch = HistoryItems::adopt_stamped(batch, items.budget())?;
     persist::validate_jsonl_items(&batch)?;
     let mut next = items.try_clone()?;
+    let watermark = if matches!(batch.last(), Some(ConversationItem::TurnAborted(_))) {
+        prepare_cancel_upgrade(persistence, &mut next, history_epoch)?
+    } else {
+        None
+    };
     next.try_extend(&batch)?;
-    let rewrite = persistence.rewrite_guarded(&next, None, None, commit).await;
+    let rewrite = persistence
+        .rewrite_guarded_v4(&next, None, watermark.as_ref(), None, None, commit)
+        .await;
     if recover_committed_rewrite(persistence, rewrite, failed).await? {
+        if let Some(wm) = watermark {
+            persistence.advance_watermark(wm);
+        }
         for item in &batch {
             if !is_provider_output_item(item) {
                 ledger.estimated_since_model = ledger
@@ -2673,11 +2768,25 @@ async fn push(
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
     item: ConversationItem,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
+    }
+    if matches!(item, ConversationItem::TurnAborted(_)) && v4_file_needs_upgrade(persistence) {
+        return push_batch(
+            persistence,
+            items,
+            ledger,
+            failed,
+            rewind_pause,
+            history_epoch,
+            vec![item],
+            None,
+        )
+        .await;
     }
     if starts_prompt_user(&item) && items.has_missing_tool_repairs(true) {
         let mut next = items.try_clone()?;
@@ -3017,6 +3126,25 @@ async fn push_tool_result_with_binding(
     append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
 }
 
+// A cancellation marker upgrades a legacy transcript to V4. V4 replay only
+// trusts explicit bindings, so carry over the same closed, unambiguous calls
+// that legacy replay observed. Never infer bindings in an existing V4 log.
+fn prepare_cancel_upgrade(
+    persistence: &ChatPersistence,
+    history: &mut HistoryItems,
+    history_epoch: u64,
+) -> ChatResult<Option<crate::IdentityWatermark>> {
+    if !v4_file_needs_upgrade(persistence) {
+        return Ok(None);
+    }
+    let executor = persistence
+        .session_path()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("legacy");
+    crate::identity_batch::upgrade_legacy_observations(history, executor, history_epoch, None)
+}
+
 async fn append_prepared_item(
     persistence: &mut ChatPersistence,
     items: &mut HistoryItems,
@@ -3025,10 +3153,8 @@ async fn append_prepared_item(
     prepared_item: crate::history_items::PreparedItem,
     workspace: Option<&Arc<protocol::ContentWorkspace>>,
 ) -> ChatResult<()> {
-    if matches!(
-        prepared_item.item(),
-        ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
-    ) && v4_file_needs_upgrade(persistence)
+    if matches!(prepared_item.item(), ConversationItem::AgentMessage(_))
+        && v4_file_needs_upgrade(persistence)
     {
         persist::validate_jsonl_items(std::slice::from_ref(prepared_item.item()))?;
         let is_provider_output = is_provider_output_item(prepared_item.item());
@@ -4790,7 +4916,16 @@ async fn append_background_task_notice(
         remaining_pending: draft.remaining_pending,
         summary: draft.summary,
     });
-    push(persistence, items, ledger, failed, rewind_pause, item).await?;
+    push(
+        persistence,
+        items,
+        ledger,
+        failed,
+        rewind_pause,
+        history_epoch,
+        item,
+    )
+    .await?;
     notices.high_water = notice_seq;
     notices.receipts.insert(key, notice_seq);
     notices.receipts.insert(
@@ -4961,7 +5096,16 @@ async fn append_agent_message(
             )
             .await?;
         } else {
-            push(persistence, items, ledger, failed, rewind_pause, item).await?;
+            push(
+                persistence,
+                items,
+                ledger,
+                failed,
+                rewind_pause,
+                history_epoch,
+                item,
+            )
+            .await?;
         }
     }
     notices.high_water = notices.high_water.max(notice_seq);
@@ -5080,7 +5224,14 @@ async fn commit_sample(
     let previous_items = items.try_clone()?;
     let previous_ledger = ledger.clone();
     let mut filtered_copy = None;
+    // This migration allocates no externally visible identities until
+    // the sample commits. Keep the old format floor for a metadata rollback.
+    let mut cancel_watermark = None;
     if has_response_items {
+        let cancelled = matches!(
+            response_items.last(),
+            Some(ConversationItem::TurnAborted(_))
+        );
         let batch =
             HistoryItems::adopt_stamped_with_batch(response_items, planned_batch, items.budget())?;
         let batch_batches = batch.tool_batches_vec();
@@ -5091,9 +5242,12 @@ async fn commit_sample(
             return Err(commit_persistence_error(error));
         }
         let mut next = items.try_clone()?;
+        if cancelled && candidate_watermark.is_none() {
+            cancel_watermark = prepare_cancel_upgrade(persistence, &mut next, history_epoch)?;
+        }
         next.try_extend(&batch)?;
         filtered_copy = Some(next.prepare_readonly_clone()?);
-        let rewrite = match candidate_watermark.as_ref() {
+        let rewrite = match candidate_watermark.as_ref().or(cancel_watermark.as_ref()) {
             Some(wm) => {
                 persistence
                     .rewrite_guarded_v4(
@@ -5202,6 +5356,9 @@ async fn commit_sample(
             }
             return Err(ChatError::PersistenceFailed(error.to_string()));
         }
+    }
+    if let Some(wm) = cancel_watermark {
+        persistence.advance_watermark(wm);
     }
     meta_state.streamed_approvals.clear();
     if let Some(message) = failed.as_ref() {

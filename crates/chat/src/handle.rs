@@ -851,6 +851,10 @@ impl ChatStateHandle {
             || rewind
                 .as_ref()
                 .is_some_and(|r| r.skipped_terminated_line || r.malformed_tail.is_some());
+        let legacy_archive = !archive_failed
+            && rewind
+                .as_ref()
+                .is_some_and(|r| r.version < persist::JSONL_SCHEMA_VERSION);
         let rewind_history = match rewind {
             Some(r) => crate::history_items::HistoryItems::adopt_with_identities(
                 r.items,
@@ -882,6 +886,7 @@ impl ChatStateHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let state = actor::WriterInitialState {
             archive_failed,
+            legacy_archive,
             items,
             rewind_history,
             ledger,

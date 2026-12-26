@@ -242,8 +242,11 @@ pub(super) async fn finish_cancelled_turn(
     needs_marker: bool,
 ) -> TurnOutcome {
     if needs_marker && policy.should_record_aborted() && !ctx.events.budget_failed() {
-        if let Err(error) = ctx.chat.push_item(cancelled_marker()).await {
-            return persistence_outcome(&ctx.events, error);
+        match ctx.chat.push_item(cancelled_marker()).await {
+            // The terminal event is prepaid. A marker that cannot acquire
+            // history capacity must not turn the accepted cancel into an error.
+            Ok(()) | Err(ChatError::ContentBudgetExceeded) => {}
+            Err(error) => return persistence_outcome(&ctx.events, error),
         }
     }
     TurnOutcome::Cancelled

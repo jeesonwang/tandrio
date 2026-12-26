@@ -1116,13 +1116,7 @@ impl HistoryItems {
                 let Some(ConversationItem::ToolResult(result)) = prefix.get(cursor) else {
                     return false;
                 };
-                if result.tool_call_id != id
-                    || !protocol::is_interrupted_tool_result(&result.content)
-                    || !result.images.is_empty()
-                    || result.ok.is_some()
-                    || result.display.is_some()
-                    || result.outcome.is_some()
-                    || result.control.is_some()
+                if result.tool_call_id != id || !crate::identity_batch::is_synthetic_repair(result)
                 {
                     return false;
                 }

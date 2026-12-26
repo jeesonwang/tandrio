@@ -24,6 +24,17 @@ pub struct IdentityWatermark {
     pub next_sequence: u64,
 }
 
+impl IdentityWatermark {
+    pub(crate) fn fresh(history_epoch: u64) -> Self {
+        Self {
+            version: IDENTITY_WATERMARK_VERSION,
+            namespace: fresh_namespace(),
+            history_epoch,
+            next_sequence: 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolBatchMode {
@@ -255,6 +266,50 @@ fn legacy_observed_calls(items: &[ConversationItem]) -> Vec<(usize, usize, usize
     output
 }
 
+pub(crate) fn is_synthetic_repair(result: &protocol::ToolResultItem) -> bool {
+    protocol::is_interrupted_tool_result(&result.content)
+        && result.images.is_empty()
+        && result.ok.is_none()
+        && result.display.is_none()
+        && result.outcome.is_none()
+        && result.control.is_none()
+}
+
+pub(crate) fn upgrade_legacy_observations(
+    history: &mut crate::history_items::HistoryItems,
+    executor: &str,
+    history_epoch: u64,
+    namespace: Option<String>,
+) -> ChatResult<Option<IdentityWatermark>> {
+    let legacy_observed = legacy_observed_calls(history);
+    if legacy_observed.is_empty() && history_epoch == 0 {
+        return Ok(None);
+    }
+    let watermark = IdentityWatermark {
+        version: IDENTITY_WATERMARK_VERSION,
+        namespace: namespace.unwrap_or_else(fresh_namespace),
+        history_epoch,
+        next_sequence: 1,
+    };
+    let identities = ForkToolHistory {
+        legacy_observed,
+        is_v4: true,
+        ..Default::default()
+    }
+    .materialize_with_watermark(history, executor, true, watermark, history.budget())?;
+    for (row, (batch, binding)) in identities
+        .batches
+        .into_iter()
+        .zip(identities.bindings)
+        .enumerate()
+    {
+        if batch.is_some() || binding.is_some() {
+            history.set_identities_at(row, batch, binding)?;
+        }
+    }
+    Ok(identities.watermark)
+}
+
 /// Exact parent batch/binding positions projected onto a subagent's copied rows.
 #[derive(Default)]
 pub struct ForkToolHistory {
@@ -279,27 +334,37 @@ impl ForkToolHistory {
         executor: &str,
         use_v4: bool,
     ) -> ChatResult<ForkIdentities> {
+        let watermark = IdentityWatermark::fresh(0);
+        self.materialize_with_watermark(items, executor, use_v4, watermark, None)
+    }
+
+    fn materialize_with_watermark(
+        self,
+        items: &[ConversationItem],
+        executor: &str,
+        use_v4: bool,
+        mut watermark: IdentityWatermark,
+        budget: Option<&Arc<ContentBudget>>,
+    ) -> ChatResult<ForkIdentities> {
         let mut batches = vec![None; items.len()];
         let mut bindings = vec![None; items.len()];
-        let mut watermark = IdentityWatermark {
-            version: IDENTITY_WATERMARK_VERSION,
-            namespace: fresh_namespace(),
-            history_epoch: 0,
-            next_sequence: 1,
-        };
         let mut coordinates = HashMap::new();
         for (row, mut batch) in self.tool_batches {
             let parent_id = batch.batch_id.clone();
             batch.batch_id = format!("b:{}:{}", watermark.namespace, watermark.next_sequence);
             batch.turn_id = format!("fork:{}:{row}", watermark.namespace);
             batch.executor_id = executor.to_owned();
-            batch.history_epoch = 0;
+            batch.history_epoch = watermark.history_epoch;
             for entry in batch.entries.iter_mut().filter(|entry| entry.selected) {
                 let sequence = watermark.next_sequence;
                 watermark.next_sequence += 1;
                 entry.sequence = Some(sequence);
-                let display =
-                    format_v4_tool_display_id(&watermark.namespace, executor, 0, sequence);
+                let display = format_v4_tool_display_id(
+                    &watermark.namespace,
+                    executor,
+                    watermark.history_epoch,
+                    sequence,
+                );
                 entry.display_id = Some(display.clone());
                 coordinates.insert(
                     (parent_id.clone(), entry.assistant_offset, entry.raw_index),
@@ -363,10 +428,10 @@ impl ForkToolHistory {
                     &[],
                     &items[first..=last],
                     &request,
-                    0,
+                    watermark.history_epoch,
                     Some(&watermark),
                     None,
-                    None,
+                    budget,
                 )?;
                 let Some((batch, offset)) = planned else {
                     continue;
@@ -377,6 +442,10 @@ impl ForkToolHistory {
                     first + offset,
                     batch.assistant_count,
                 )?;
+                // V4 requires a binding on every result in a batch. A valid
+                // legacy line may have no room for one. Leave that entire
+                // group unbound, retaining the original payload verbatim.
+                let mut pending = Vec::with_capacity(observations.len());
                 for (row, slot, result) in observations {
                     let offset = rows.binary_search(&row).map_err(|_| {
                         ChatError::PersistenceFailed("invalid legacy fork assistant".into())
@@ -388,17 +457,41 @@ impl ForkToolHistory {
                         .ok_or_else(|| {
                             ChatError::PersistenceFailed("invalid legacy fork slot".into())
                         })?;
-                    *bindings.get_mut(result).ok_or_else(|| {
-                        ChatError::PersistenceFailed("invalid legacy fork result".into())
-                    })? = Some(ToolResultBinding {
-                        version: TOOL_RESULT_BINDING_VERSION,
-                        batch_id: batch.batch_id.clone(),
-                        assistant_offset: offset,
-                        raw_index: slot,
-                        display_id: entry.display_id.clone().unwrap(),
-                        provider_call_id: entry.provider_call_id.clone(),
-                        source: ToolResultSource::Observed,
-                    });
+                    let Some(ConversationItem::ToolResult(item)) = items.get(result) else {
+                        return Err(ChatError::PersistenceFailed(
+                            "invalid legacy fork result".into(),
+                        ));
+                    };
+                    pending.push((
+                        result,
+                        ToolResultBinding {
+                            version: TOOL_RESULT_BINDING_VERSION,
+                            batch_id: batch.batch_id.clone(),
+                            assistant_offset: offset,
+                            raw_index: slot,
+                            display_id: entry.display_id.clone().unwrap(),
+                            provider_call_id: entry.provider_call_id.clone(),
+                            source: if is_synthetic_repair(item) {
+                                ToolResultSource::Synthetic
+                            } else {
+                                ToolResultSource::Observed
+                            },
+                        },
+                    ));
+                }
+                let fits = crate::persist::validate_jsonl_batch_record(&batch).and_then(|()| {
+                    pending.iter().try_for_each(|(index, binding)| {
+                        crate::persist::jsonl_item_bytes_with_binding(&items[*index], Some(binding))
+                            .map(|_| ())
+                    })
+                });
+                match fits {
+                    Ok(()) => {}
+                    Err(ChatError::OversizedJsonlItem { .. }) => continue,
+                    Err(error) => return Err(error),
+                }
+                for (result, binding) in pending {
+                    bindings[result] = Some(binding);
                 }
                 batches[first + offset] = Some(batch);
                 watermark = next;
@@ -513,12 +606,7 @@ pub(crate) fn plan_tool_batch(
                 validate_watermark(wm)?;
                 wm.clone()
             }
-            None => IdentityWatermark {
-                version: IDENTITY_WATERMARK_VERSION,
-                namespace: fresh_namespace(),
-                history_epoch,
-                next_sequence: 1,
-            },
+            None => IdentityWatermark::fresh(history_epoch),
         };
         return Ok((None, wm));
     };
@@ -561,12 +649,7 @@ pub(crate) fn plan_tool_batch(
                 validate_watermark(wm)?;
                 wm.clone()
             }
-            None => IdentityWatermark {
-                version: IDENTITY_WATERMARK_VERSION,
-                namespace: fresh_namespace(),
-                history_epoch,
-                next_sequence: 1,
-            },
+            None => IdentityWatermark::fresh(history_epoch),
         };
         return Ok((None, wm));
     }

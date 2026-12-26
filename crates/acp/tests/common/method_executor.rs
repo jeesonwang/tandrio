@@ -3020,11 +3020,22 @@ impl AfterCommitEvidence {
             .histories
             .get(&settled.path)
             .ok_or(Reject::Settled)?;
+        // This fixture cancels before the first delta. Recording the interruption
+        // upgrades the V3 header and appends exactly one marker to both histories.
+        let marker = protocol::ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+            reason: "cancelled".into(),
+        });
         require!(
             settled.submits == 1
                 && settled.owners_and_transport_retired()
-                && settled.items.starts_with(&active.items)
-                && settled_rows.starts_with(active_rows)
+                && settled.items.strip_prefix(active.items.as_slice())
+                    == Some(std::slice::from_ref(&marker))
+                && active_rows.first() == Some(&json!({"schema_version": 3}))
+                && settled_rows.first() == Some(&json!({"schema_version": 4}))
+                && settled_rows[1..].strip_prefix(&active_rows[1..])
+                    == Some(std::slice::from_ref(
+                        &json!({"type": "turn_aborted", "reason": "cancelled"})
+                    ))
                 && busy_fork_admitted_user(settled, &request, &response),
             Settled
         );
