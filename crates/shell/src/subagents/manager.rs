@@ -547,6 +547,10 @@ impl AgentInboxDrainerSlot {
 
 #[async_trait]
 impl AgentInboxDrainer for AgentInboxDrainerSlot {
+    fn forward_quarantine_warning(&self, count: usize) -> bool {
+        self.bound()
+            .is_some_and(|d| d.forward_quarantine_warning(count))
+    }
     fn background_owner_path(&self) -> Option<String> {
         self.bound()?.background_owner_path()
     }
@@ -2445,6 +2449,24 @@ async fn settle_result_budget_failure(
 
 #[async_trait]
 impl AgentInboxDrainer for NodeInboxDrainer {
+    fn forward_quarantine_warning(&self, count: usize) -> bool {
+        let (Some(shared), Some(sid)) = (self.shared.upgrade(), self.resolve_session_id()) else {
+            return false;
+        };
+        if sid == shared.root_session_id {
+            return false;
+        }
+        // Recovery may precede installation of the child event pump. Resolve
+        // the path from the tree, never from an untrusted tasks sidecar.
+        let Some(path) = self.background_owner_path() else {
+            return false;
+        };
+        shared.root_ref.event_sender().is_some_and(|events| {
+            events
+                .send(crate::session::quarantine_warning(count, &path))
+                .is_ok()
+        })
+    }
     fn background_owner_path(&self) -> Option<String> {
         let shared = self.shared.upgrade()?;
         let sid = self.resolve_session_id()?;
@@ -8001,6 +8023,23 @@ impl AgentTreeManager {
         Ok(out)
     }
 
+    pub(super) fn last_turn_background_report(
+        &self,
+        path: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<protocol::BackgroundTaskReport> {
+        let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let node = state.nodes_by_session.get(session_id)?;
+        if node.history_only
+            || node.canonical_path != path
+            || node.last_turn_id.as_deref() != Some(turn_id)
+        {
+            return None;
+        }
+        node.current_background_report().cloned()
+    }
+
     pub fn read_transcript(
         &self,
         target_path: &str,
@@ -10291,7 +10330,7 @@ async fn route_turn_terminal_shared(
         turn_id,
         &output,
         truncated,
-        report,
+        report.clone(),
     );
     park_terminal_route_gate(shared).await;
     let ResolvedTerminalOutput {
@@ -10324,6 +10363,14 @@ async fn route_turn_terminal_shared(
         shared.turn_settled.notify_waiters();
         let sender_resident = state.runtimes_by_session.contains_key(session_id);
         let Some(sender_path) = state.nodes_by_session.get_mut(session_id).map(|node| {
+            if node.last_turn_id.as_deref() == Some(turn_id) {
+                // A competing producer may already have journaled the result.
+                let frozen = match &mail {
+                    Some((mail, _)) => mail.original.background_tasks.clone(),
+                    None => report.and_then(|r| r.for_owner(&node.canonical_path)),
+                };
+                node.last_turn_background_report = frozen.map(|r| (turn_id.to_owned(), r));
+            }
             if !superseded_or_retired {
                 node.clear_tool_activity();
             }
@@ -12646,6 +12693,7 @@ fn node_to_record(node: &mut TreeNode, resident: bool) -> Result<AgentRecord, Su
         persist_seq: node.persist_seq,
         uninitialized_tombstone: node.uninitialized_tombstone,
         last_turn_full_message: node.last_turn_full_message.clone(),
+        last_turn_background_report: node.current_background_report().cloned(),
         last_turn_full_truncated: node.last_turn_full_truncated,
     })
 }
@@ -12681,6 +12729,7 @@ fn node_to_record_readonly(node: &TreeNode, resident: bool) -> Result<AgentRecor
         persist_seq: node.persist_seq,
         uninitialized_tombstone: node.uninitialized_tombstone,
         last_turn_full_message: node.last_turn_full_message.clone(),
+        last_turn_background_report: node.current_background_report().cloned(),
         last_turn_full_truncated: node.last_turn_full_truncated,
     })
 }

@@ -29,6 +29,7 @@ pub(super) struct ChildMirror {
     reported_turns: HashSet<String>,
     // Keep diagnostics from before the last unload at their disk boundaries.
     restored_failures: Vec<(usize, String)>,
+    restored_report: Option<(usize, Arc<protocol::BackgroundTaskReport>)>,
     // The manager can reject a successful model response. Keep its reason
     // alongside the original TurnEnded so disk matching still sees final_text.
     validation_failures: HashMap<usize, String>,
@@ -108,8 +109,9 @@ impl ChildMirror {
             && !self.running_tools.iter().copied().any(matches_row)
     }
 
-    fn only_restored_failures(&self) -> bool {
-        self.events.is_empty() && !self.restored_failures.is_empty()
+    fn only_restored_diagnostics(&self) -> bool {
+        self.events.is_empty()
+            && (!self.restored_failures.is_empty() || self.restored_report.is_some())
     }
 
     // Keep only the already sanitized diagnostics and turn IDs when a live
@@ -134,6 +136,8 @@ impl ChildMirror {
         *self = Self {
             failed_turns: std::mem::take(&mut self.failed_turns),
             restored_failures: std::mem::take(&mut self.restored_failures),
+            restored_report: self.restored_report.take(),
+            reported_turns: std::mem::take(&mut self.reported_turns),
             ..Self::default()
         };
     }
@@ -303,6 +307,12 @@ impl ChildMirror {
                 }
             }
             boundary = start;
+        }
+        if let Some((at, report)) = &self.restored_report {
+            diagnostics
+                .entry((*at).min(items.len()))
+                .or_default()
+                .push(MirroredEntry::BackgroundReport(report.clone()));
         }
         for (at, reason) in self.restored_failures.iter().rev() {
             diagnostics
@@ -769,7 +779,7 @@ impl TuiView {
             {
                 Some(row) if row.resident => true,
                 Some(_) => {
-                    mirror.only_restored_failures() || !self.subagent_seen_resident.contains(key)
+                    mirror.only_restored_diagnostics() || !self.subagent_seen_resident.contains(key)
                 }
                 None => false,
             }
@@ -1388,7 +1398,7 @@ impl TuiView {
         }
         if let Some(mirror) = self.subagent_mirrors.get_mut(key) {
             // Repeated unloaded snapshots must not erase a restored diagnostic.
-            if mirror.only_restored_failures() {
+            if mirror.only_restored_diagnostics() {
                 return;
             }
             if freezing && (!mirror.failed_turns.is_empty() || !mirror.restored_failures.is_empty())
@@ -1431,7 +1441,8 @@ impl TuiView {
             .filter(|_| !session_id.is_empty())
             .or_else(|| self.subagent_mirrors.get(&agent_path))
             .unwrap_or(&empty);
-        let needs_disk = !mirror.restored_failures.is_empty()
+        let needs_disk = mirror.restored_report.is_some()
+            || !mirror.restored_failures.is_empty()
             || (!session_id.is_empty() && self.subagent_reloaded_needs_disk.contains(&session_id))
             || self.subagent_reloaded_needs_disk.contains(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
@@ -1470,7 +1481,30 @@ impl TuiView {
         self.subagent_mirrors.remove(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
         transcript.replace_items_with_subagents(&items, &self.subagents);
-        // Seed the new mirror with the one diagnostic persisted outside the conversation.
+        // The model transcript has no host terminal. Bind its separate
+        // snapshot to this exact session and turn before painting it.
+        if let Some((turn, report)) = self
+            .subagents
+            .iter()
+            .find(|row| row.canonical_path == agent_path && row.session_id == session_id)
+            .and_then(|row| row.last_turn_id.as_deref())
+            .and_then(|turn| {
+                let report = self.subagent_reader.as_ref()?.last_turn_background_report(
+                    &agent_path,
+                    &session_id,
+                    turn,
+                )?;
+                (report.owner_agent_path == agent_path).then_some((turn, report))
+            })
+        {
+            for line in report.display_lines(false) {
+                transcript.system(&line, SystemKind::Info);
+            }
+            let mirror = self.subagent_mirrors.entry(session_id.clone()).or_default();
+            mirror.reported_turns.insert(turn.to_owned());
+            mirror.restored_report = Some((items.len(), Arc::new(report)));
+        }
+        // Seed the new mirror with the sanitized failure if present.
         if let Some((row, message)) = self
             .subagents
             .iter()
@@ -2731,7 +2765,13 @@ fn replay_timed_mirror_events(
     let restored_end = mirror
         .restored_failures
         .last()
-        .map_or(0, |(at, _)| (*at).min(items.len()));
+        .map_or(0, |(at, _)| (*at).min(items.len()))
+        .max(
+            mirror
+                .restored_report
+                .as_ref()
+                .map_or(0, |(at, _)| (*at).min(items.len())),
+        );
     let recent = &items[restored_end..];
     let mut replay_start = 0usize;
     let mut turn_start = 0usize;

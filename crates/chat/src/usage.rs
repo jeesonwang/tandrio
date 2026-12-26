@@ -457,6 +457,10 @@ pub struct SessionMeta {
     // Ordered task IDs checked against bg_members before use.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub background_task_ids: BTreeMap<String, Vec<String>>,
+    // Only membership data rebuilt from history during this load is optional
+    // on disk. Never discard a pre-existing digest or a fresh delivery.
+    #[serde(skip)]
+    rebuilt_members: BTreeMap<String, RebuiltMembership>,
     #[serde(flatten)]
     pub cache_lineage: CacheLineage,
 }
@@ -475,6 +479,7 @@ impl SessionMeta {
             notice_seq_high_water: 0,
             notice_receipts: BTreeMap::new(),
             background_task_ids: BTreeMap::new(),
+            rebuilt_members: BTreeMap::new(),
             cache_lineage: CacheLineage::default(),
         }
     }
@@ -488,6 +493,7 @@ impl SessionMeta {
         self.observations = None;
         self.notice_receipts.clear();
         self.background_task_ids.clear();
+        self.rebuilt_members.clear();
         for item in items {
             let seq = match item {
                 ConversationItem::AgentMessage(row) => {
@@ -514,6 +520,7 @@ impl SessionMeta {
         self.pending_results = book.pending_results.clone();
         self.observations = book.observations.clone();
         self.background_task_ids = book.background_task_ids.clone();
+        self.rebuilt_members = book.rebuilt_members.clone();
         self.with_notice_state(epoch, book.high_water, book.receipts.clone())
     }
 
@@ -645,6 +652,21 @@ impl NoticeBook {
             .map(|(key, &seq)| (key.as_str(), seq))
     }
 
+    pub(crate) fn verifies_notice(&self, row: &protocol::BackgroundTaskNoticeItem) -> bool {
+        let id = &row.delivery_id;
+        let Some(ids) = self.background_task_ids.get(id) else {
+            return false;
+        };
+        let mut proofs = self.bg_memberships(id);
+        self.receipts.get(&bg_task_notice_key(id)) == Some(&row.notice_seq)
+            && proofs.next().is_some_and(|(_, seq)| seq == row.notice_seq)
+            && proofs.next().is_none()
+            && ids
+                .iter()
+                .take(row.entries.len())
+                .eq(row.entries.iter().map(|e| &e.task_id))
+    }
+
     // Only repair active receipts. The working tail can be a shorter prefix
     // of the archived batch, so consult the original before the live row.
     pub(crate) fn repair_bg_memberships(
@@ -653,7 +675,11 @@ impl NoticeBook {
         live: &[ConversationItem],
     ) -> bool {
         let mut changed = false;
-        for item in archive.iter().chain(live) {
+        for (item, archived) in archive
+            .iter()
+            .map(|item| (item, true))
+            .chain(live.iter().map(|item| (item, false)))
+        {
             let ConversationItem::BackgroundTaskNotice(row) = item else {
                 continue;
             };
@@ -665,11 +691,24 @@ impl NoticeBook {
                 continue;
             }
             let key = bg_members_key(id, row.entries.iter().map(|e| &e.task_id));
-            if self.bg_memberships(id).next().is_none() {
+            let new_digest = self.bg_memberships(id).next().is_none();
+            if new_digest {
+                // Compaction increments remaining_pending for every popped
+                // entry. A live prefix alone cannot certify the original batch.
+                if row.entries.is_empty() || (!archived && row.remaining_pending != 0) {
+                    continue;
+                }
                 self.receipts.insert(key, row.notice_seq);
             } else if self.receipts.get(&key) != Some(&row.notice_seq) {
                 continue;
             }
+            self.rebuilt_members.insert(
+                id.clone(),
+                RebuiltMembership {
+                    seq: row.notice_seq,
+                    new_digest,
+                },
+            );
             self.background_task_ids.insert(
                 id.clone(),
                 row.entries.iter().map(|e| e.task_id.clone()).collect(),
@@ -748,8 +787,15 @@ pub struct ResultInspection {
     pub budget: Option<std::sync::Arc<protocol::ContentBudget>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RebuiltMembership {
+    seq: u64,
+    new_digest: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoticeBook {
+    rebuilt_members: BTreeMap<String, RebuiltMembership>,
     pub pending_results: BTreeMap<String, protocol::AgentMessageItem>,
     pub result_receipts: BTreeMap<String, protocol::ResultReceipt>,
     pub observations: Option<ObservationBook>,
@@ -774,6 +820,7 @@ pub(crate) fn reconcile_notice_keys(
     items: &[ConversationItem],
 ) -> (NoticeBook, bool) {
     let mut book = NoticeBook {
+        rebuilt_members: BTreeMap::new(),
         result_receipts: meta.result_receipts.clone(),
         pending_results: meta.pending_results.clone(),
         observations: meta.observations.clone(),
@@ -801,6 +848,13 @@ pub(crate) fn reconcile_notice_keys(
                         .get(&bg_members_key(id, tasks.iter().copied()))
                         == Some(&seq)
                 {
+                    book.rebuilt_members.insert(
+                        id.to_owned(),
+                        RebuiltMembership {
+                            seq,
+                            new_digest: false,
+                        },
+                    );
                     book.background_task_ids
                         .insert(id.to_owned(), tasks.into_iter().cloned().collect());
                 }
@@ -863,7 +917,24 @@ pub fn read_meta(path: &std::path::Path) -> std::io::Result<Option<SessionMeta>>
 }
 
 pub(crate) fn encoded_meta(meta: &SessionMeta) -> std::io::Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    let mut bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    if bytes.len() > MAX_META_FILE_BYTES && !meta.rebuilt_members.is_empty() {
+        // Keep verified members in the writer. Defer only the redundant
+        // backfill, including on later observation writes in this session.
+        drop(bytes);
+        let mut compact = meta.clone();
+        for (id, rebuilt) in &meta.rebuilt_members {
+            if compact.notice_receipts.get(&bg_task_notice_key(id)) != Some(&rebuilt.seq) {
+                continue;
+            }
+            if let Some(ids) = compact.background_task_ids.remove(id) {
+                if rebuilt.new_digest {
+                    compact.notice_receipts.remove(&bg_members_key(id, &ids));
+                }
+            }
+        }
+        bytes = serde_json::to_vec(&compact).map_err(std::io::Error::other)?;
+    }
     if bytes.len() > MAX_META_FILE_BYTES {
         return Err(std::io::Error::other("session meta exceeds size limit"));
     }

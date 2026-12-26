@@ -1462,7 +1462,7 @@ pub fn completion_to_notice_entry(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use tools::{TaskPhase, TaskRecordSnapshot, TaskRegistry};
 
@@ -1657,10 +1657,7 @@ pub(super) mod tests {
         ));
     }
 
-    pub(in crate::session) fn dummy_snapshot(
-        id: &str,
-        termination: TerminationReason,
-    ) -> TaskRecordSnapshot {
+    pub(crate) fn dummy_snapshot(id: &str, termination: TerminationReason) -> TaskRecordSnapshot {
         TaskRecordSnapshot {
             origin: tools::TaskOrigin::Background,
             detached: false,

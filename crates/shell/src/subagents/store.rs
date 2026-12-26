@@ -47,6 +47,9 @@ pub struct AgentRecord {
     pub undelivered_result_reason: Option<String>,
     #[serde(default)]
     pub last_turn_full_message: Option<String>,
+    /// Display-only snapshot of this child's last turn, outside model history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_background_report: Option<protocol::BackgroundTaskReport>,
     #[serde(default)]
     pub last_turn_full_truncated: bool,
 }
@@ -1322,6 +1325,7 @@ mod tests {
             uninitialized_tombstone: false,
             undelivered_result_reason: None,
             last_turn_full_message: None,
+            last_turn_background_report: None,
             last_turn_full_truncated: false,
         }
     }

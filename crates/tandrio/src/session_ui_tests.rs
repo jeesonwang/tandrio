@@ -19916,24 +19916,24 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
     // Mode cycle and /status must preserve effective `default` while untrusted.
     input_tx.send(InputEvent::CyclePermission).unwrap();
     input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    // Rendering under the shared lock on every poll can starve the UI
+    // task that opens the overlay. Wait for that event before drawing.
     timeout(Duration::from_secs(2), async {
-        loop {
-            let text = {
-                let mut guard = tui.lock().unwrap();
-                let _ = guard.draw();
-                guard.test_backend().to_string()
-            };
-            if text.contains("permission")
-                && text.contains("default")
-                && !text.contains("always-approve")
-            {
-                break;
-            }
+        while !tui.lock().unwrap().overlay_open(OverlayKind::Status) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("/status in untrusted workspace must show effective permission default");
+    .expect("/status overlay must open in the untrusted workspace");
+    let text = {
+        let mut guard = tui.lock().unwrap();
+        guard.draw().unwrap();
+        guard.test_backend().to_string()
+    };
+    assert!(
+        text.contains("permission") && text.contains("default") && !text.contains("always-approve"),
+        "/status in untrusted workspace must show effective permission default: {text}"
+    );
 
     // 2. Now test mid-flight barrier revocation: start Trusted in `--bypass`, hold file lock so tool_calls
     //    pauses after preflight, revoke trust to Untrusted, release lock -> real TuiView status bar

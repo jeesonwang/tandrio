@@ -763,6 +763,7 @@ mod tests {
             uninitialized_tombstone: false,
             undelivered_result_reason: None,
             last_turn_full_message: None,
+            last_turn_background_report: None,
             last_turn_full_truncated: false,
         }
     }

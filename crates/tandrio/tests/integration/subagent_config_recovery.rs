@@ -205,6 +205,7 @@ fn seed_completed_record(
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
         last_turn_full_message: None,
+        last_turn_background_report: None,
         last_turn_full_truncated: false,
     };
     let meta_path = store.directory().join(format!("{session_id}.meta.json"));
@@ -2167,6 +2168,7 @@ fork_turns = "all"
                 uninitialized_tombstone: false,
                 undelivered_result_reason: None,
                 last_turn_full_message: None,
+                last_turn_background_report: None,
                 last_turn_full_truncated: false,
             };
 

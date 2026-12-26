@@ -1417,7 +1417,7 @@ pub(crate) async fn run(
                     continue;
                 }
                 let result = snapshot(&failed, || ())
-                    .and_then(|()| rewind_history.merged_snapshot(&items))
+                    .and_then(|()| rewind_history.task_history_snapshot(&items, &notices))
                     .map(|history| (history, notices.observations.clone().unwrap_or_default()));
                 let _ = reply.send(result);
             }

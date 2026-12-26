@@ -167,13 +167,30 @@ fn inbox_probe(ctx: &TurnCtx, key: &TurnKey) -> Option<InboxProbe> {
     probe
 }
 
+pub(crate) fn quarantine_warning(count: usize, session: &str) -> SessionEvent {
+    SessionEvent::Notice {
+        text: format!("{session} 无法核实 {count} 项后台任务的来源，已隔离。这些任务可能仍在运行，未计入本轮验证。请在 /tasks 中核查。"),
+    }
+}
+
 pub(super) fn notify_quarantined_tasks(ctx: &TurnCtx) {
     let count = ctx.tasks_coordinator.lock().unwrap().quarantined_count();
-    if count > 0 {
-        let _ = ctx.events.send(SessionEvent::Notice {
-            text: format!("无法核实 {count} 项后台任务的来源，已隔离。这些任务可能仍在运行，未计入本轮验证。请在 /tasks 中核查。"),
-        });
+    if count == 0
+        || ctx
+            .inbox_drainer
+            .as_ref()
+            .is_some_and(|d| d.forward_quarantine_warning(count))
+    {
+        return;
     }
+    let path = ctx
+        .inbox_drainer
+        .as_ref()
+        .and_then(|d| d.background_owner_path());
+    let _ = ctx.events.send(quarantine_warning(
+        count,
+        path.as_deref().unwrap_or("/root"),
+    ));
 }
 
 fn task_cut(ctx: &TurnCtx) -> (u64, TaskCheckSnapshot, super::tasks::CheckVersion) {

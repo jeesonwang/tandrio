@@ -86,6 +86,10 @@ pub trait AgentInboxDrainer: Send + Sync {
     fn background_owner_path(&self) -> Option<String> {
         None
     }
+    /// Route only the count to the root. Never forward unverified task data.
+    fn forward_quarantine_warning(&self, _count: usize) -> bool {
+        false
+    }
     /// Invoke a short synchronous operation under the inbox admission lock.
     /// False indicates a stale or interrupted runtime.
     fn with_turn_input(&self, _turn_id: &str, visit: &mut dyn FnMut(InboxProbe)) -> bool {

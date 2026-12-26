@@ -952,6 +952,24 @@ impl HistoryItems {
     pub(crate) fn merged_snapshot(&self, live: &Self) -> ChatResult<HistorySnapshot> {
         self.merged(live, true)?.into_snapshot()
     }
+    pub(crate) fn task_history_snapshot(
+        &self,
+        live: &Self,
+        notices: &crate::usage::NoticeBook,
+    ) -> ChatResult<HistorySnapshot> {
+        let mut history = self.merged(live, true)?;
+        // Keep wake boundaries, but never let an unverified legacy prefix or
+        // superseded sequence settle tasks ahead of the chat receipt check.
+        for item in &mut history.items {
+            if let ConversationItem::BackgroundTaskNotice(row) = item {
+                if !notices.verifies_notice(row) {
+                    row.entries.clear();
+                }
+            }
+        }
+        history.into_snapshot()
+    }
+
     pub(crate) fn merged_replay_bundle(
         &self,
         live: &Self,

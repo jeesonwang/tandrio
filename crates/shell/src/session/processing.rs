@@ -2241,76 +2241,90 @@ mod completion_tests {
 
     #[tokio::test]
     async fn bg_contract_prepared_completion_funds_report_and_keeps_terminal_under_pressure() {
-        for exhaust in [false, true] {
-            let budget = ContentBudget::new(8, 128 * 1024);
-            let admission =
-                EventProcessingAdmission::new(budget.clone(), |event, _| EventProcessingEstimate {
-                    workspace_items: 4,
-                    workspace_bytes: if matches!(
-                        event,
-                        SessionEvent::TurnEnded {
-                            report: Some(_),
-                            ..
-                        }
-                    ) {
-                        32 * 1024
-                    } else {
-                        1024
-                    },
-                    retained_growth: 0,
+        for expected in [
+            TurnOutcome::Cancelled,
+            TurnOutcome::Error {
+                message: "model request failed".into(),
+            },
+            TurnOutcome::RejectedInteraction {
+                code: 409,
+                message: "interaction rejected".into(),
+            },
+        ] {
+            for exhaust in [false, true] {
+                let budget = ContentBudget::new(8, 128 * 1024);
+                let admission = EventProcessingAdmission::new(budget.clone(), |event, _| {
+                    EventProcessingEstimate {
+                        workspace_items: 4,
+                        workspace_bytes: if matches!(
+                            event,
+                            SessionEvent::TurnEnded {
+                                report: Some(_),
+                                ..
+                            }
+                        ) {
+                            32 * 1024
+                        } else {
+                            1024
+                        },
+                        retained_growth: 0,
+                    }
                 })
                 .unwrap();
-            let (tx, mut rx) = session_event_channel();
-            let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(
-                budget.clone(),
-                admission,
-            ));
-            tx.prepare_completion("task").unwrap().commit();
-            tx.set_turn_generation("task", 1);
-            let (reply, receipt) = tokio::sync::oneshot::channel();
-            tx.downgrade().subscribe_report("task", reply);
-            let state = budget.snapshot();
-            let pressure = {
-                budget
-                    .try_reserve(
-                        state.max_items - state.items,
-                        if exhaust {
-                            state.max_bytes - state.bytes
-                        } else {
-                            0
-                        },
-                    )
-                    .unwrap()
-            };
-            let report = Arc::new(protocol::BackgroundTaskReport {
-                owner_agent_path: "/root".into(),
-                reason: Some(protocol::BackgroundReportReason::ReminderLimit),
-                ..Default::default()
-            });
-            tx.send_turn_ended_with_report("task", &TurnOutcome::Cancelled, Some(report.clone()))
-                .unwrap();
-            assert!(Arc::ptr_eq(&receipt.await.unwrap().unwrap(), &report));
-            let Some(SessionEvent::TurnEnded {
-                outcome,
-                report: projected,
-                ..
-            }) = rx.recv().await
-            else {
-                panic!("accepted terminal lost");
-            };
-            assert_eq!(outcome, TurnOutcome::Cancelled);
-            if exhaust {
-                assert!(projected.is_none());
-            } else {
-                assert!(Arc::ptr_eq(&projected.unwrap(), &report));
+                let (tx, mut rx) = session_event_channel();
+                let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(
+                    budget.clone(),
+                    admission,
+                ));
+                tx.prepare_completion("task").unwrap().commit();
+                tx.set_turn_generation("task", 1);
+                let (reply, receipt) = tokio::sync::oneshot::channel();
+                tx.downgrade().subscribe_report("task", reply);
+                let state = budget.snapshot();
+                let pressure = {
+                    budget
+                        .try_reserve(
+                            state.max_items - state.items,
+                            if exhaust {
+                                state.max_bytes - state.bytes
+                            } else {
+                                0
+                            },
+                        )
+                        .unwrap()
+                };
+                let report = Arc::new(protocol::BackgroundTaskReport {
+                    owner_agent_path: "/root".into(),
+                    reason: Some(protocol::BackgroundReportReason::ReminderLimit),
+                    ..Default::default()
+                });
+                tx.send_turn_ended_with_report("task", &expected, Some(report.clone()))
+                    .unwrap();
+                assert!(Arc::ptr_eq(&receipt.await.unwrap().unwrap(), &report));
+                let Some(SessionEvent::TurnEnded {
+                    outcome,
+                    report: projected,
+                    ..
+                }) = rx.recv().await
+                else {
+                    panic!("accepted terminal lost");
+                };
+                assert_eq!(outcome, expected);
+                if exhaust {
+                    assert!(projected.is_none());
+                } else {
+                    assert!(Arc::ptr_eq(&projected.unwrap(), &report));
+                }
+                let workspace = rx.processing_workspace(rx.last_write_token()).unwrap();
+                let projection = workspace.take(4, 0).expect("projection slots were prepaid");
+                drop((projection, workspace));
+                rx.finish_write();
+                drop((pressure, tx));
+                assert!(rx.recv().await.is_none());
+                drop(rx);
+                assert_eq!(budget.snapshot().items, 0);
+                assert_eq!(budget.snapshot().bytes, 0);
             }
-            let workspace = rx.processing_workspace(rx.last_write_token()).unwrap();
-            let projection = workspace.take(4, 0).expect("projection slots were prepaid");
-            drop((projection, workspace));
-            rx.finish_write();
-            drop((pressure, tx, rx));
-            assert_eq!(budget.snapshot().items, 0);
-            assert_eq!(budget.snapshot().bytes, 0);
         }
     }
 

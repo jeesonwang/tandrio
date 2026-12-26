@@ -3338,6 +3338,17 @@ impl SessionEventSender {
                 })
             };
             if ensure_terminal(&event).is_err() {
+                // The optional projection must be dropped before shortening
+                // the business error. Return the original outcome for retry.
+                if matches!(
+                    &event,
+                    SessionEvent::TurnEnded {
+                        report: Some(_),
+                        ..
+                    }
+                ) {
+                    return Err(SessionSendError::Budget(event).store(failure));
+                }
                 match &mut event {
                     SessionEvent::TurnEnded {
                         outcome: TurnOutcome::Error { message },

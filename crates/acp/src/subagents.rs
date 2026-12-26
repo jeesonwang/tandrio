@@ -4473,6 +4473,22 @@ mod tests {
     }
 
     #[test]
+    fn bg_contract_root_quarantine_notice_reaches_both_acp_versions() {
+        let text = "/root/worker 无法核实 1 项后台任务的来源，已隔离。请在 /tasks 中核查。";
+        let notice = SessionEvent::Notice { text: text.into() };
+        let v1 = V1Events::default()
+            .translate(std::path::Path::new("/workspace"), &notice)
+            .unwrap();
+        let v2 = V2Events::default().translate(&notice).unwrap();
+        for wire in [
+            serde_json::to_string(&v1).unwrap(),
+            serde_json::to_string(&v2).unwrap(),
+        ] {
+            assert_eq!(wire.matches(text).count(), 1, "{wire}");
+        }
+    }
+
+    #[test]
     fn bg_contract_acp_reports_are_standalone_bounded_updates_before_idle() {
         let report: protocol::BackgroundTaskReport = serde_json::from_value(json!({
             "owner_agent_path": "/root/build",

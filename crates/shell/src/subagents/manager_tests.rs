@@ -21425,6 +21425,61 @@ async fn blocked_json_and_release(interrupt: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_contract_reloaded_child_quarantine_reaches_root_once() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
+    let mut root = h.root_handle.subscribe().unwrap();
+    let cancel = CancellationToken::new();
+    assert!(h
+        .manager
+        .evict_lru_victim(&Default::default(), &cancel)
+        .await
+        .unwrap());
+    let path = h.manager.snapshot(&sid).unwrap().session_path.unwrap();
+    let mut record =
+        crate::session::tasks::tests::dummy_snapshot("b-secret", tools::TerminationReason::Unknown);
+    record.owner_session_id = Some("untrusted".into());
+    record.owner_agent_path = Some("/root/untrusted".into());
+    record.command = "secret".into();
+    std::fs::write(
+        tools::tasks_meta_path_for(std::path::Path::new(&path)),
+        serde_json::to_vec(&[record]).unwrap(),
+    )
+    .unwrap();
+    drop(
+        h.manager
+            .ensure_resident_and_pinned_for_test(&sid, &cancel)
+            .await
+            .unwrap(),
+    );
+    // Commands are handled only after recovery, so the root queue now
+    // contains every warning for this load even on slow builders.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.child_handles.lock().unwrap()[&sid]
+        .command_sender()
+        .send(SessionCommand::GetItems { respond_to: tx })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut warnings = Vec::new();
+    while let Ok(ev) = root.try_recv() {
+        if let crate::SessionEvent::Notice { text } = ev {
+            if text.contains("已隔离") {
+                warnings.push(text);
+            }
+        }
+        root.finish_write();
+    }
+    assert_eq!(warnings.len(), 1);
+    let text = &warnings[0];
+    assert!(text.contains("/root/worker") && text.contains("1 项") && text.contains("/tasks"));
+    assert!(!text.contains("secret") && !text.contains("untrusted"));
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bg_contract_mail_identity_terminal_race_and_reboot() {
     let (h, sid) = idle_worker_for_human_start(completed_text_response("unused")).await;
     let generation = h.manager.runtime_gen_for_test(&sid).unwrap();
@@ -21522,7 +21577,19 @@ async fn bg_contract_mail_identity_terminal_race_and_reboot() {
         );
     }
     assert_eq!(store.pending_mail().unwrap(), [first.clone()]);
+    let persisted = store.read_record(&sid).unwrap();
+    assert_eq!(
+        persisted.last_turn_background_report,
+        first.original.background_tasks
+    );
     let reboot = h.reboot_manager().await;
+    assert_eq!(
+        reboot.last_turn_background_report("/root/worker", &sid, turn),
+        first.original.background_tasks
+    );
+    assert!(reboot
+        .last_turn_background_report("/root/other", &sid, turn)
+        .is_none());
     let drainer = reboot.drainer_for_session(root);
     drainer.retry_reports().await;
     let items = h.root_handle.items().await.unwrap();

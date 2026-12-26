@@ -73,6 +73,8 @@ pub struct TreeNode {
     pub last_turn_message: Option<String>,
     pub last_turn_truncated: bool,
     pub last_turn_full_message: Option<String>,
+    // A successor may advance last_turn_id before the prior event arrives.
+    pub last_turn_background_report: Option<(String, protocol::BackgroundTaskReport)>,
     pub last_turn_full_truncated: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -96,6 +98,12 @@ pub struct TreeNode {
 }
 
 impl TreeNode {
+    pub(super) fn current_background_report(&self) -> Option<&protocol::BackgroundTaskReport> {
+        let (turn, report) = self.last_turn_background_report.as_ref()?;
+        (self.last_turn_id.as_ref() == Some(turn) && report.owner_agent_path == self.canonical_path)
+            .then_some(report)
+    }
+
     pub fn root(root_session_id: impl Into<String>) -> Self {
         let root_id = root_session_id.into();
         Self {
@@ -116,6 +124,7 @@ impl TreeNode {
             last_turn_message: None,
             last_turn_truncated: false,
             last_turn_full_message: None,
+            last_turn_background_report: None,
             last_turn_full_truncated: false,
             created_at: String::new(),
             updated_at: String::new(),
@@ -167,6 +176,7 @@ impl TreeNode {
             last_turn_message: None,
             last_turn_truncated: false,
             last_turn_full_message: None,
+            last_turn_background_report: None,
             last_turn_full_truncated: false,
             created_at: String::new(),
             updated_at: String::new(),
@@ -209,6 +219,10 @@ impl TreeNode {
             last_turn_message: record.snapshot.message.clone(),
             last_turn_truncated: record.snapshot.result_truncated,
             last_turn_full_message: record.last_turn_full_message.clone(),
+            last_turn_background_report: record
+                .last_turn_id
+                .clone()
+                .zip(record.last_turn_background_report.clone()),
             last_turn_full_truncated: record.last_turn_full_truncated,
             created_at: record.created_at.clone(),
             updated_at: record.updated_at.clone(),

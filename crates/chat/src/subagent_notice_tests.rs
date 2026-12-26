@@ -3121,6 +3121,152 @@ async fn bg_contract_legacy_compacted_receipt_requires_fresh_full_delivery() {
 }
 
 #[tokio::test]
+async fn bg_contract_legacy_short_tail_waits_for_full_archive_or_redelivery() {
+    use crate::usage::{bg_members_key, meta_path_for, read_meta, write_meta_atomic};
+    for damaged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let mut draft = bg_draft("delivery", "a", "two tasks");
+        draft.entries.extend(bg_draft("delivery", "b", "").entries);
+        let receipt = chat
+            .append_background_task_notice(draft.clone())
+            .await
+            .unwrap();
+        let mut items = chat.items().await.unwrap().to_vec();
+        chat.capture_rewind_history(&items).await.unwrap();
+        let ConversationItem::BackgroundTaskNotice(row) = items.last_mut().unwrap() else {
+            unreachable!()
+        };
+        row.entries.pop();
+        row.remaining_pending += 1;
+        chat.replace_items(items).await.unwrap();
+        chat.shutdown_history().await.unwrap();
+
+        let archive = crate::persist::rewind_history_path(&path);
+        let original = std::fs::read(&archive).unwrap();
+        if damaged {
+            std::fs::write(&archive, b"invalid json\n").unwrap();
+        } else {
+            std::fs::remove_file(&archive).unwrap();
+        }
+        let sidecar = meta_path_for(&path);
+        let mut old = read_meta(&sidecar).unwrap().unwrap();
+        old.background_task_ids.clear();
+        old.notice_receipts
+            .remove(&bg_members_key("delivery", &receipt.task_ids));
+        write_meta_atomic(&sidecar, &old).unwrap();
+        for _ in 0..2 {
+            let chat = ChatStateHandle::load(path.clone(), "sys".into())
+                .await
+                .unwrap();
+            if !damaged {
+                let (history, _) = chat.task_history().await.unwrap();
+                assert!(
+                    !history.iter().any(|item| matches!(item,
+                        ConversationItem::BackgroundTaskNotice(n) if !n.entries.is_empty()
+                    )),
+                    "an ambiguous prefix must not settle coordinator delivery"
+                );
+            }
+            for ids in [&receipt.task_ids[..1], &receipt.task_ids[..]] {
+                assert_eq!(
+                    chat.lookup_background_task_notice("delivery", ids)
+                        .await
+                        .unwrap(),
+                    None
+                );
+            }
+            chat.shutdown_history().await.unwrap();
+        }
+        if damaged {
+            std::fs::write(&archive, original).unwrap();
+        }
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let confirmed = chat.append_background_task_notice(draft).await.unwrap();
+        assert_eq!(
+            confirmed.notice_seq,
+            receipt.notice_seq + u64::from(!damaged)
+        );
+        chat.shutdown_history().await.unwrap();
+        let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        assert_eq!(
+            chat.lookup_background_task_notice("delivery", &receipt.task_ids)
+                .await
+                .unwrap(),
+            Some(confirmed.notice_seq)
+        );
+        assert!(chat
+            .lookup_background_task_notice("delivery", &receipt.task_ids[..1])
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn bg_contract_legacy_repair_near_meta_cap_preserves_receipts_and_observation() {
+    use crate::usage::{meta_path_for, read_meta, write_meta_atomic};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    for i in 0..24 {
+        chat.append_background_task_notice(bg_draft(&format!("delivery-{i}"), "a", "done"))
+            .await
+            .unwrap();
+    }
+    chat.capture_rewind_history(&chat.items().await.unwrap())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    let sidecar = meta_path_for(&path);
+    let mut old = read_meta(&sidecar).unwrap().unwrap();
+    old.background_task_ids.clear();
+    old.notice_receipts
+        .retain(|key, _| !key.starts_with("bg_members\0"));
+    old.cache_lineage.task_prompt_cache_key = Some(String::new());
+    let padding = 16 * 1024 * 1024 - 1024 - serde_json::to_vec(&old).unwrap().len();
+    old.cache_lineage.task_prompt_cache_key = Some("x".repeat(padding));
+    write_meta_atomic(&sidecar, &old).unwrap();
+    drop(old);
+    for _ in 0..2 {
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            chat.lookup_background_task_notice("delivery-0", &["a".into()])
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(chat
+            .lookup_background_task_notice("delivery-0", &["b".into()])
+            .await
+            .is_err());
+        assert_eq!(
+            chat.record_observation(notice_observation("valid", &[("delivery-0", 1, "a")]))
+                .await
+                .unwrap()
+                .submit_seq,
+            1
+        );
+        chat.shutdown_history().await.unwrap();
+        assert!(std::fs::metadata(&sidecar).unwrap().len() <= 16 * 1024 * 1024);
+        let saved = read_meta(&sidecar).unwrap().unwrap();
+        assert_eq!(
+            saved.cache_lineage.task_prompt_cache_key.unwrap().len(),
+            padding
+        );
+        assert_eq!(saved.observations.unwrap().submissions.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn bg_contract_legacy_archive_precedes_shortened_live_row_across_reopens() {
     use crate::usage::{bg_members_key, meta_path_for, read_meta, write_meta_atomic};
 

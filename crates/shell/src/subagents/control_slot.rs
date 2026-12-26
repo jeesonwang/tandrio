@@ -218,6 +218,17 @@ impl AgentControl for AgentControlSlot {
         self.bound()?.read_transcript(target_path)
     }
 
+    fn last_turn_background_report(
+        &self,
+        target_path: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<protocol::BackgroundTaskReport> {
+        self.bound()
+            .ok()?
+            .last_turn_background_report(target_path, session_id, turn_id)
+    }
+
     fn agent_cwd(&self, target_path: &str) -> Option<std::path::PathBuf> {
         self.inner
             .lock()

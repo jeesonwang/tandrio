@@ -3585,6 +3585,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
         last_turn_full_message: None,
+        last_turn_background_report: None,
         last_turn_full_truncated: false,
     };
     store.write_record(&record).unwrap();
@@ -3959,6 +3960,7 @@ async fn subagent_transcript_replays_file() {
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
         last_turn_full_message: None,
+        last_turn_background_report: Some(child_background_report()),
         last_turn_full_truncated: false,
     };
     store.write_record(&record).unwrap();
@@ -3994,6 +3996,25 @@ async fn subagent_transcript_replays_file() {
         "{loaded:?}"
     );
 
+    assert!(control
+        .last_turn_background_report(OPEN_AGENT, OPEN_AGENT_SID, "turn-1")
+        .is_some());
+    // A cold file view has no child stream or prior in-memory mirror. An
+    // error diagnostic must coexist with the independent host report.
+    let mut cold = TuiView::headless_for_test(100, 36);
+    cold.bind_subagent_reader(Some(Arc::clone(&control)));
+    let mut failed = running_snapshot(AgentStatus::Errored);
+    failed.resident = false;
+    failed.message = Some("Verification failed".into());
+    cold.set_subagents(&[failed]);
+    for _ in 0..2 {
+        cold.subagent_open_request = Some(OPEN_AGENT.into());
+        cold.draw().unwrap();
+        assert_background_report_once(&cold);
+        assert_eq!(buffer_text(&cold).matches("Verification failed").count(), 1);
+        assert!(cold.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    }
+
     let mut v = TuiView::headless_for_test(80, 24);
     v.bind_subagent_reader(Some(Arc::clone(&control)));
     push_parent_row(&mut v);
@@ -4028,6 +4049,13 @@ async fn subagent_transcript_replays_file() {
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     v.draw().expect("draw");
     let replayed = buffer_text(&v);
+    assert_background_report_once(&v);
+    assert!(control
+        .last_turn_background_report(OPEN_AGENT, OPEN_AGENT_SID, "wrong-turn")
+        .is_none());
+    assert!(control
+        .last_turn_background_report(OPEN_AGENT, "wrong-session", "turn-1")
+        .is_none());
     assert!(replayed.contains("FILE-REPLAY"), "{replayed}");
     assert!(replayed.contains("FILE-ASSIST"), "{replayed}");
     assert!(replayed.contains("Read"), "{replayed}");
