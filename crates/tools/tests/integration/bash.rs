@@ -2317,6 +2317,61 @@ async fn stop_after_unobserved_natural_exit_preserves_exit_status() {
 }
 
 #[tokio::test]
+async fn shutdown_waits_for_paused_foreground_bash_without_turn_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = fg_tool();
+    tool.state.lock().unwrap().cwd = dir.path().to_path_buf();
+    let context = ctx(dir.path());
+    let run = tool.run(
+        &context,
+        BashArgs {
+            command: "trap '' TERM; echo $$ > foreground.pid; exec sleep 15".into(),
+            timeout: None,
+            description: None,
+            detach: false,
+            block_until_ms: None,
+        },
+    );
+    tokio::pin!(run);
+    let pid = tokio::select! {
+        _ = &mut run => panic!("foreground command exited before shutdown"),
+        pid = tokio::time::timeout(Duration::from_secs(5), async {
+            let path = dir.path().join("foreground.pid");
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => pid.expect("foreground Bash did not start"),
+    };
+
+    // Poll shutdown first, with the foreground future deliberately suspended.
+    // No background task or turn cancellation can make it wait on our behalf.
+    let shutdown = tool.tasks.shutdown_all_bounded(Duration::from_secs(3));
+    tokio::pin!(shutdown);
+    tokio::select! {
+        biased;
+        report = &mut shutdown => panic!("premature shutdown: {report:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let check_shutdown = async {
+        assert_eq!(shutdown.await, Default::default());
+        // SAFETY: signal zero checks the existence of the test process only.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    };
+    let ((), result) = tokio::join!(check_shutdown, run);
+    assert_eq!(result.outcome, protocol::InvocationOutcome::Cancelled);
+}
+
+#[tokio::test]
 async fn cancelling_foreground_during_pipe_drain_returns_cancelled_promptly() {
     let dir = tempfile::tempdir().unwrap();
     let tool = fg_tool();

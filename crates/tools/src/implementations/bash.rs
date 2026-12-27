@@ -21,7 +21,7 @@ use crate::backends::{
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::process_group::{
-    pgid_has_live_members, poll_leader_unreaped, reap_leader, spawn_pgid_leader_with_pipes,
+    pgid_has_live_members, poll_leader_unreaped, reap_leader, spawn_tracked_pgid_leader,
     stop_leader, terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard, LeaderExit,
 };
 use crate::shell_state::{private_state_file, ShellState, READONLY_STARTUP_ENV_KEYS};
@@ -1004,6 +1004,7 @@ async fn drain_foreground_pipes(
     mut stdout: JoinHandle<Capped>,
     mut stderr: JoinHandle<Capped>,
     timeout: Duration,
+    tasks: &TaskRegistry,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> (bool, Option<String>, Option<String>, bool) {
     let (result, cancelled) = {
@@ -1014,6 +1015,7 @@ async fn drain_foreground_pipes(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => (None, true),
+            _ = tasks.native_shutdown_requested() => (None, true),
             result = drain => (Some(result), false),
             _ = tokio::time::sleep(timeout) => (None, false),
         }
@@ -1031,11 +1033,13 @@ async fn drain_foreground_pipes(
 async fn cleanup_with_deadline(
     guard: &mut ChildOwnershipGuard,
     deadline: Option<tokio::time::Instant>,
+    tasks: &TaskRegistry,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> (crate::process_group::PgidCleanupOutcome, bool, bool) {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => (terminate_controlled_pgid(guard, true).await, false, true),
+        _ = tasks.native_shutdown_requested() => (terminate_controlled_pgid(guard, true).await, false, true),
         outcome = terminate_controlled_pgid(guard, false) => (outcome, false, false),
         _ = async {
             if let Some(at) = deadline { tokio::time::sleep_until(at).await }
@@ -1794,7 +1798,11 @@ impl BashTool {
                 }
             }
             ShellLaunchError::check(check_shell_dispatch(ctx))?;
-            spawn_pgid_leader_with_pipes(cmd).map_err(ShellLaunchError::Native)
+            let pending = self
+                .tasks
+                .begin_native_spawn()
+                .ok_or(ShellLaunchError::Cancelled)?;
+            spawn_tracked_pgid_leader(cmd, pending).map_err(ShellLaunchError::Native)
         })
     }
 
@@ -2619,6 +2627,7 @@ impl Tool for BashTool {
             let wait = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => WaitHandoff::Cancelled,
+                _ = self.tasks.native_shutdown_requested() => WaitHandoff::Cancelled,
                 _ = &mut deadline_sleep => WaitHandoff::TimedOut,
                 res = wait_leader_unreaped(&mut guard, None) => WaitHandoff::Leader(res),
                 _ = tokio::time::sleep(block_dur) => WaitHandoff::Background,
@@ -2639,6 +2648,7 @@ impl Tool for BashTool {
                             stdout_task,
                             stderr_task,
                             drain_timeout,
+                            &self.tasks,
                             &ctx.cancel,
                         )
                         .await;
@@ -2650,7 +2660,8 @@ impl Tool for BashTool {
                             true,
                         )
                     } else {
-                        cleanup_with_deadline(&mut guard, deadline_at, &ctx.cancel).await
+                        cleanup_with_deadline(&mut guard, deadline_at, &self.tasks, &ctx.cancel)
+                            .await
                     };
                     let _ = reap_leader(&mut guard);
 
@@ -2870,6 +2881,7 @@ impl Tool for BashTool {
         let exit = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => ForegroundExit::Cancelled,
+            _ = self.tasks.native_shutdown_requested() => ForegroundExit::Cancelled,
             _ = &mut deadline_sleep => ForegroundExit::TimedOut,
             res = wait_leader_unreaped(&mut guard, None) => ForegroundExit::Leader(res),
         };
@@ -2883,8 +2895,14 @@ impl Tool for BashTool {
                     .unwrap_or(drain_cap);
                 let drain_timeout = drain_cap.min(remaining);
                 let (drain_incomplete, stdout_opt, stderr_opt, drain_cancelled) =
-                    drain_foreground_pipes(stdout_task, stderr_task, drain_timeout, &ctx.cancel)
-                        .await;
+                    drain_foreground_pipes(
+                        stdout_task,
+                        stderr_task,
+                        drain_timeout,
+                        &self.tasks,
+                        &ctx.cancel,
+                    )
+                    .await;
 
                 let (cleanup, cleanup_timed_out, cleanup_cancelled) = if drain_cancelled {
                     (
@@ -2893,7 +2911,7 @@ impl Tool for BashTool {
                         true,
                     )
                 } else {
-                    cleanup_with_deadline(&mut guard, deadline_at, &ctx.cancel).await
+                    cleanup_with_deadline(&mut guard, deadline_at, &self.tasks, &ctx.cancel).await
                 };
                 let _ = reap_leader(&mut guard);
 

@@ -29,13 +29,17 @@ pub struct ChildOwnershipGuard {
 
 impl ChildOwnershipGuard {
     pub fn new(child: Child) -> Self {
+        Self::with_reap_notification(child, tokio_util::sync::CancellationToken::new())
+    }
+
+    fn with_reap_notification(child: Child, reaped: tokio_util::sync::CancellationToken) -> Self {
         let leader_pid = child.id() as i32;
         Self {
             child: Some(child),
             leader_pid,
             pgid: leader_pid,
             ownership_valid: true,
-            reaped: tokio_util::sync::CancellationToken::new(),
+            reaped,
         }
     }
 
@@ -122,7 +126,21 @@ fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
 }
 
 pub fn spawn_pgid_leader_with_pipes(
+    command: Command,
+) -> io::Result<(
+    ChildOwnershipGuard,
+    tokio::net::unix::pipe::Receiver,
+    tokio::net::unix::pipe::Receiver,
+)> {
+    spawn_tracked_pgid_leader(
+        command,
+        tokio_util::sync::CancellationToken::new().drop_guard(),
+    )
+}
+
+pub(crate) fn spawn_tracked_pgid_leader(
     mut command: Command,
+    pending: tokio_util::sync::DropGuard,
 ) -> io::Result<(
     ChildOwnershipGuard,
     tokio::net::unix::pipe::Receiver,
@@ -142,7 +160,8 @@ pub fn spawn_pgid_leader_with_pipes(
     }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    let mut guard = ChildOwnershipGuard::new(command.spawn()?);
+    let child = command.spawn()?;
+    let mut guard = ChildOwnershipGuard::with_reap_notification(child, pending.disarm());
     let child = guard.child.as_mut().expect("new guard owns the child");
     let stdout = child
         .stdout
@@ -469,11 +488,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_requires_reap_even_after_child_exit_and_can_retry() {
+        let tasks = crate::TaskRegistry::new();
+        let pending = tasks.begin_native_spawn().unwrap();
+        let (mut guard, _stdout, _stderr) =
+            spawn_tracked_pgid_leader(Command::new("true"), pending).unwrap();
+        assert!(matches!(
+            wait_leader_unreaped(&mut guard, None).await,
+            LeaderExit::Exited(0)
+        ));
+        // WNOWAIT has observed the exit, but the PID still belongs to the child.
+        let report = tasks.shutdown_all_bounded(Duration::ZERO).await;
+        assert!(report.timed_out);
+        assert!(tasks.begin_native_spawn().is_none());
+        reap_leader(&mut guard).unwrap();
+        assert_eq!(
+            tasks.shutdown_all_bounded(Duration::ZERO).await,
+            Default::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_native_launch_releases_shutdown_wait() {
+        let tasks = crate::TaskRegistry::new();
+        let missing = tempfile::tempdir().unwrap().path().join("absent");
+        assert!(spawn_tracked_pgid_leader(
+            Command::new(missing),
+            tasks.begin_native_spawn().unwrap()
+        )
+        .is_err());
+        assert_eq!(
+            tasks.shutdown_all_bounded(Duration::ZERO).await,
+            Default::default()
+        );
+    }
+
+    #[tokio::test]
     async fn unconfirmed_kill_hands_off_without_blocking_drop() {
         // A live child stands in for a leader that is still not waitable after KILL.
         let mut cmd = Command::new("sleep");
-        cmd.arg("1").process_group(0);
-        let mut guard = ChildOwnershipGuard::new(cmd.spawn().unwrap());
+        cmd.arg("1");
+        let tasks = crate::TaskRegistry::new();
+        let (mut guard, _stdout, _stderr) =
+            spawn_tracked_pgid_leader(cmd, tasks.begin_native_spawn().unwrap()).unwrap();
         let pid = guard.leader_pid();
         let started = std::time::Instant::now();
         let reaped = guard.reap_notification();
@@ -489,9 +546,14 @@ mod tests {
         );
         drop(guard);
         assert!(started.elapsed() < Duration::from_millis(800));
-        tokio::time::timeout(Duration::from_secs(3), reaped.cancelled())
-            .await
-            .unwrap();
+        assert!(tasks.shutdown_all_bounded(Duration::ZERO).await.timed_out);
+        assert!(
+            !tasks
+                .shutdown_all_bounded(Duration::from_secs(3))
+                .await
+                .timed_out
+        );
+        assert!(reaped.is_cancelled());
         assert!(group_is_gone(pid));
         tokio::time::timeout(Duration::from_secs(3), async {
             // SAFETY: signal zero only checks for existence.

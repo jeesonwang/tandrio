@@ -3712,19 +3712,43 @@ async fn second_ctrl_c_before_ack_exits() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn second_ctrl_c_reaps_foreground_and_background_bash_ignoring_term() {
+    check_second_ctrl_c_reaps_bash(Some(true), Some(15_000)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_ctrl_c_waits_for_foreground_bash_without_background_delay() {
+    // A second TERM-resistant command used to hide the missing foreground wait.
+    check_second_ctrl_c_reaps_bash(None, Some(15_000)).await;
+    check_second_ctrl_c_reaps_bash(Some(false), None).await;
+}
+
+#[cfg(unix)]
+async fn check_second_ctrl_c_reaps_bash(
+    background_ignores_term: Option<bool>,
+    foreground_wait: Option<u64>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let bash = |name: &str, wait: u64| {
-        let args = serde_json::json!({
-            "command": format!("trap '' TERM; echo $$ > {name}.pid; exec sleep 15"),
-            "block_until_ms": wait,
+    let bash = |name: &str, wait: Option<u64>, ignore_term: bool| {
+        let trap = if ignore_term { "trap '' TERM; " } else { "" };
+        let mut args = serde_json::json!({
+            "command": format!("{trap}echo $$ > {name}.pid; exec sleep 15"),
         });
+        if let Some(wait) = wait {
+            args["block_until_ms"] = wait.into();
+        }
         completed_with_calls("", vec![tool_call(name, "bash", &args.to_string())])
     };
-    let (sampler, _) = scripted_handle(vec![bash("bg", 0), bash("fg", 15_000)]);
+    let mut calls = Vec::new();
+    if let Some(ignore_term) = background_ignores_term {
+        calls.push(bash("bg", Some(0), ignore_term));
+    }
+    calls.push(bash("fg", foreground_wait, true));
+    let (sampler, _) = scripted_handle(calls);
     let mut rt = test_runtime();
     rt.handle = AgentHost::new_session_with_handles(
         cwd.clone(),
@@ -3736,7 +3760,11 @@ async fn second_ctrl_c_reaps_foreground_and_background_bash_ignoring_term() {
     let _events = rt.handle.subscribe().unwrap();
     let _turn = rt.handle.submit_prompt("start tasks".into()).unwrap();
     let mut pids = Vec::new();
-    for name in ["bg", "fg"] {
+    for name in background_ignores_term
+        .map(|_| "bg")
+        .into_iter()
+        .chain(["fg"])
+    {
         let path = cwd.join(format!("{name}.pid"));
         let pid = timeout(Duration::from_secs(5), async {
             loop {
@@ -3751,7 +3779,7 @@ async fn second_ctrl_c_reaps_foreground_and_background_bash_ignoring_term() {
         })
         .await
         .expect("bash did not start");
-        pids.push(pid);
+        pids.push((name, pid));
     }
     rt.queue.running_prompt_id = Some("busy".into());
     let mut view = RecordingView::new();
@@ -3765,12 +3793,13 @@ async fn second_ctrl_c_reaps_foreground_and_background_bash_ignoring_term() {
             .await,
         Some(1)
     );
-    for pid in pids {
+    assert!(view.exit_warnings.lock().unwrap().is_empty());
+    for (name, pid) in pids {
         // SAFETY: signal zero only checks existence of the fixture process.
         assert_eq!(
             unsafe { libc::kill(pid, 0) },
             -1,
-            "process {pid} survived exit"
+            "{name} process {pid} survived exit"
         );
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),

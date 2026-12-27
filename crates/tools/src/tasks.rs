@@ -601,6 +601,9 @@ struct RegistryInner {
     unobserved: std::collections::HashSet<String>,
     observations: HashMap<String, ObservationProof>,
     shutting_down: bool,
+    // Separate from signalable PGIDs and background task capacity. A
+    // foreground command may be in its TERM grace period with neither.
+    native_reaps: Vec<CancellationToken>,
     event_sink: Option<TaskEventSink>,
     log_store: Option<Arc<TaskLogStore>>,
     owner_session_id: Option<String>,
@@ -608,6 +611,7 @@ struct RegistryInner {
 
 #[derive(Clone)]
 pub struct TaskRegistry {
+    native_shutdown: CancellationToken,
     inner: Arc<Mutex<RegistryInner>>,
     completion_counter: Arc<AtomicU64>,
 }
@@ -621,6 +625,7 @@ impl Default for TaskRegistry {
 impl TaskRegistry {
     pub fn new() -> Self {
         Self {
+            native_shutdown: CancellationToken::new(),
             inner: Arc::new(Mutex::new(RegistryInner {
                 revision: 0,
                 tasks: HashMap::new(),
@@ -630,6 +635,7 @@ impl TaskRegistry {
                 unobserved: Default::default(),
                 observations: Default::default(),
                 shutting_down: false,
+                native_reaps: Vec::new(),
                 event_sink: None,
                 log_store: None,
                 owner_session_id: None,
@@ -734,6 +740,24 @@ impl TaskRegistry {
         if let Some(store) = self.log_store() {
             store.mark_pre_promotion_loss(id, dropped);
         }
+    }
+
+    /// Register before spawning under the same admission lock as shutdown.
+    /// A failed spawn drops the guard. A successful one transfers the
+    /// notification to the child owner, including any deferred reaper.
+    pub(crate) fn begin_native_spawn(&self) -> Option<tokio_util::sync::DropGuard> {
+        let mut inner = self.inner.lock().expect("task registry");
+        if inner.shutting_down {
+            return None;
+        }
+        inner.native_reaps.retain(|token| !token.is_cancelled());
+        let reaped = CancellationToken::new();
+        inner.native_reaps.push(reaped.clone());
+        Some(reaped.drop_guard())
+    }
+
+    pub(crate) async fn native_shutdown_requested(&self) {
+        self.native_shutdown.cancelled().await;
     }
 
     pub fn reserve_capacity(&self) -> Result<TaskReservation, CapacityError> {
@@ -859,6 +883,12 @@ impl TaskRegistry {
         {
             let mut inner = self.inner.lock().expect("task registry");
             inner.revision = inner.revision.wrapping_add(1);
+            // A reserved launch can reach the background handoff after
+            // shutdown took its snapshot. Leave a stop permit for its waiter.
+            if inner.shutting_down {
+                *task.stop_intent.lock().expect("stop intent") = Some(StopOrigin::SessionClosed);
+                task.stop_notify.notify_one();
+            }
             let snap = self.record_snapshot_locked(&id, &task);
             let local_group = (task.pgid > 1).then_some(task.pgid);
             if task.needs_model_delivery.load(Ordering::Acquire) {
@@ -1965,7 +1995,8 @@ impl TaskRegistry {
     }
 
     pub async fn shutdown_all_bounded(&self, budget: Duration) -> ShutdownCleanupReport {
-        let (mut pending, standalone_external) = {
+        let deadline = tokio::time::Instant::now() + budget;
+        let (mut pending, standalone_external, native_reaps, known_tasks) = {
             let mut inner = self.inner.lock().expect("task registry");
             inner.revision = inner.revision.wrapping_add(1);
             inner.shutting_down = true;
@@ -1994,9 +2025,17 @@ impl TaskRegistry {
                 task.stop_notify.notify_one();
                 pending.push((id.clone(), task.terminal_rx.clone()));
             }
-            (pending, external)
+            inner.native_reaps.retain(|token| !token.is_cancelled());
+            let known_tasks = (!inner.native_reaps.is_empty()).then(|| {
+                inner
+                    .tasks
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::HashSet<_>>()
+            });
+            (pending, external, inner.native_reaps.clone(), known_tasks)
         };
-        let deadline = tokio::time::Instant::now() + budget;
+        self.native_shutdown.cancel();
         for (_, handle, _) in &standalone_external {
             handle.request_kill();
         }
@@ -2024,6 +2063,30 @@ impl TaskRegistry {
                 pending.push(item);
             }
         }
+        let mut timed_out = false;
+        // A dropped turn worker can detach its Bash join. Only the actual
+        // child wait confirms cleanup. All waiters share the same deadline.
+        for reaped in native_reaps {
+            if !reaped.is_cancelled()
+                && tokio::time::timeout_at(deadline, reaped.cancelled())
+                    .await
+                    .is_err()
+            {
+                timed_out = true;
+                break;
+            }
+        }
+        // A native handoff must register before its waiter can reap. Include
+        // its terminal publication (output and log flush) even if it registered
+        // after the initial snapshot. Do not re-report older completed tasks.
+        if let Some(known) = known_tasks {
+            let inner = self.inner.lock().expect("task registry");
+            for (id, task) in &inner.tasks {
+                if task.pgid > 1 && !known.contains(id) {
+                    pending.push((id.clone(), task.terminal_rx.clone()));
+                }
+            }
+        }
         for (_, rx) in &mut pending {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -2032,7 +2095,6 @@ impl TaskRegistry {
             let _ = wait_for_terminal(rx, remaining).await;
         }
         let mut unconfirmed = Vec::new();
-        let mut timed_out = false;
         for (id, rx) in pending {
             match rx.borrow().as_ref() {
                 Some(snap) if !snap.cleanup_unconfirmed => {}
@@ -2733,6 +2795,44 @@ mod tests {
             .is_pending());
         tasks.commit_terminal(&id, TerminationReason::SessionClosed, false, false, None);
         changed.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_inflight_spawn_and_stops_late_background_handoff() {
+        let tasks = TaskRegistry::new();
+        let reservation = tasks.reserve_capacity().unwrap();
+        let reaped = tasks.begin_native_spawn().unwrap().disarm();
+        let shutdown = tasks.shutdown_all_bounded(Duration::from_secs(2));
+        tokio::pin!(shutdown);
+        tokio::select! {
+            biased;
+            report = &mut shutdown => panic!("shutdown acknowledged before spawn settled: {report:?}"),
+            _ = tasks.native_shutdown_requested() => {}
+        }
+        assert!(tasks.begin_native_spawn().is_none());
+        let id = tasks.register_reserved(
+            reservation,
+            "handoff".into(),
+            12345,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        assert_eq!(
+            tasks.stop_reason(&id),
+            Some(TerminationReason::SessionClosed)
+        );
+        let stop = tasks.stop_notify(&id).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), stop.notified())
+            .await
+            .unwrap();
+        reaped.cancel();
+        tokio::select! {
+            biased;
+            report = &mut shutdown => panic!("shutdown skipped terminal publication: {report:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tasks.commit_terminal(&id, TerminationReason::SessionClosed, false, false, None);
+        assert_eq!(shutdown.await, ShutdownCleanupReport::default());
     }
 
     #[tokio::test]
