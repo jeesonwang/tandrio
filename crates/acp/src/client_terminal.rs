@@ -331,62 +331,47 @@ impl TerminalDisplay {
     }
 }
 
-struct LeaseInner {
-    live: Mutex<HashSet<String>>,
-}
-
-/// One pending create. The id can be transferred once.
+/// Client terminal IDs already claimed by this backend.
+#[derive(Default)]
 pub struct TerminalLeaseRegistry {
-    inner: Arc<LeaseInner>,
+    claimed: Arc<Mutex<HashSet<String>>>,
 }
 
+/// A successful transfer consumes the pending create.
 pub struct PendingTerminal {
-    registry: Arc<LeaseInner>,
-    open: bool,
+    claimed: Arc<Mutex<HashSet<String>>>,
 }
 
 pub struct TransferredTerminal {
     id: String,
 }
 
-impl Default for TerminalLeaseRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TerminalLeaseRegistry {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(LeaseInner {
-                live: Mutex::new(HashSet::new()),
-            }),
-        }
+        Self::default()
     }
 
-    pub fn reserve(&self, owner: ResourceOwner) -> PendingTerminal {
-        let _ = owner;
+    pub fn reserve(&self, _owner: ResourceOwner) -> PendingTerminal {
         PendingTerminal {
-            registry: Arc::clone(&self.inner),
-            open: true,
+            claimed: Arc::clone(&self.claimed),
         }
     }
 }
 
 impl PendingTerminal {
-    pub fn transfer(mut self, terminal_id: impl Into<String>) -> Result<TransferredTerminal, Self> {
+    pub fn transfer(self, terminal_id: impl Into<String>) -> Result<TransferredTerminal, Self> {
         let terminal_id = terminal_id.into();
-        if terminal_id.is_empty() || !self.open {
+        if terminal_id.is_empty() {
             return Err(self);
         }
-        let claimed = {
-            let mut live = self.registry.live.lock().expect("terminals");
-            live.insert(terminal_id.clone())
-        };
-        if !claimed {
+        if !self
+            .claimed
+            .lock()
+            .expect("terminals")
+            .insert(terminal_id.clone())
+        {
             return Err(self);
         }
-        self.open = false;
         Ok(TransferredTerminal { id: terminal_id })
     }
 }
@@ -398,7 +383,9 @@ impl TransferredTerminal {
 }
 
 struct JobPaths {
-    dir: PathBuf,
+    // The last owner also cleans up a failed prepare or registration. A
+    // confirmed release can retire the files while the handle is still live.
+    dir: Mutex<Option<tempfile::TempDir>>,
     script: PathBuf,
     stdout: PathBuf,
     stderr: PathBuf,
@@ -419,6 +406,7 @@ struct TerminalCompletion {
 }
 
 struct Shared {
+    live_ids: Arc<Mutex<Vec<String>>>,
     peer: ClientPeer,
     session_id: String,
     timeout: Duration,
@@ -435,7 +423,6 @@ struct Shared {
     helper_job: Mutex<Option<HelperJobId>>,
     helper_lease: Mutex<Option<PathBuf>>,
     id: Mutex<Option<String>>,
-    live_ids: Arc<Mutex<Vec<String>>>,
     completion: Mutex<TerminalCompletion>,
     notify: Notify,
     op_cancel: CancellationToken,
@@ -450,7 +437,6 @@ struct Shared {
     release_task: tokio::sync::Mutex<Option<watch::Receiver<Option<BoxedBackendResult<()>>>>>,
     presentation: Mutex<Option<tools::TerminalPresentation>>,
     unconfirmed: AtomicBool,
-    client_cleanups: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -590,20 +576,26 @@ pub fn select_command_backend(
 }
 
 struct TerminalResource {
-    shared: Arc<Shared>,
+    // The registry must report the cleanup once, even if the handle has
+    // already released the terminal and its presentation credit.
+    pending: Mutex<Option<Arc<Shared>>>,
+    client_cleanups: Arc<AtomicUsize>,
 }
 
 #[async_trait]
-impl crate::resources::OwnedResource for TerminalResource {
+impl crate::resources::OwnedResource for Arc<TerminalResource> {
     async fn cleanup(&mut self) -> Result<(), ResourceCleanupError> {
-        self.shared.client_cleanups.fetch_add(1, Ordering::SeqCst);
-        self.shared.close_admission();
+        self.client_cleanups.fetch_add(1, Ordering::SeqCst);
+        let Some(shared) = self.pending.lock().expect("terminal owner").clone() else {
+            return Ok(());
+        };
+        shared.close_admission();
         let creating = {
-            let mut start = self.shared.start.lock().expect("terminal start");
+            let mut start = shared.start.lock().expect("terminal start");
             start.stopping = true;
             start.creating
         };
-        match self.shared.wait_prepared().await {
+        match shared.wait_prepared().await {
             Ok(_) => {}
             Err(error)
                 if matches!(
@@ -620,22 +612,22 @@ impl crate::resources::OwnedResource for TerminalResource {
             }
         }
         if creating {
-            if let Err(error) = self.shared.finish_remote().await {
+            if let Err(error) = shared.finish_remote().await {
                 // Local lease cleanup remains possible after a lost client RPC.
                 // A remote helper job, however, stays owned until its client
                 // terminal has actually settled. Capacity rejections and
                 // unsettled in-flight operations also retain the local lease.
-                if self.shared.helper.is_none()
-                    && !self.shared.release_capacity_rejected.load(Ordering::SeqCst)
-                    && !self.shared.has_unsettled_in_flight()
+                if shared.helper.is_none()
+                    && !shared.release_capacity_rejected.load(Ordering::SeqCst)
+                    && !shared.has_unsettled_in_flight()
                 {
-                    self.shared.remove_local_lease();
+                    shared.remove_local_lease();
                 }
-                if self.shared.release_capacity_rejected.load(Ordering::SeqCst)
-                    || self.shared.unconfirmed.load(Ordering::SeqCst)
-                    || self.shared.kill_unconfirmed.load(Ordering::SeqCst)
-                    || self.shared.id.lock().expect("id").is_none()
-                    || self.shared.has_unsettled_in_flight()
+                if shared.release_capacity_rejected.load(Ordering::SeqCst)
+                    || shared.unconfirmed.load(Ordering::SeqCst)
+                    || shared.kill_unconfirmed.load(Ordering::SeqCst)
+                    || shared.id.lock().expect("id").is_none()
+                    || shared.has_unsettled_in_flight()
                 {
                     return Err(ResourceCleanupError::unconfirmed(
                         "terminal cleanup was not confirmed",
@@ -644,11 +636,11 @@ impl crate::resources::OwnedResource for TerminalResource {
                 return Err(ResourceCleanupError::new(ResourceId::raw_zero(), error));
             }
         }
-        self.shared.release_helper_job().await.map_err(|_| {
+        shared.release_helper_job().await.map_err(|_| {
             ResourceCleanupError::unconfirmed("terminal helper cleanup was not confirmed")
         })?;
-        self.shared.remove_local_lease();
-        if self.shared.unconfirmed.load(Ordering::SeqCst) {
+        shared.remove_local_lease();
+        if shared.unconfirmed.load(Ordering::SeqCst) {
             return Err(ResourceCleanupError::unconfirmed(
                 "terminal cleanup was not confirmed",
             ));
@@ -675,6 +667,7 @@ impl CommandBackend for UnavailableRemoteCommand {
 
 struct ClientHandle {
     shared: Arc<Shared>,
+    resource: Arc<TerminalResource>,
 }
 
 #[async_trait]
@@ -716,9 +709,10 @@ impl CommandBackend for ClientTerminalBackend {
             None
         } else {
             match &self.inner.placement {
-                Placement::Shared(root) => {
-                    Some(prepare_job(root, &spec).map_err(BackendError::io)?)
-                }
+                Placement::Shared(root) => Some(
+                    prepare_job(root, &spec)
+                        .map_err(|error| BackendError::io(error.to_string()))?,
+                ),
                 Placement::Remote => None,
             }
         };
@@ -734,6 +728,7 @@ impl CommandBackend for ClientTerminalBackend {
         let (prepared, _) = watch::channel(None);
         let (gate_changed, _) = watch::channel(0);
         let shared = Arc::new(Shared {
+            live_ids: Arc::clone(&self.inner.live_ids),
             peer: peer.clone(),
             session_id: session_id.clone(),
             timeout: self.inner.timeout,
@@ -752,7 +747,6 @@ impl CommandBackend for ClientTerminalBackend {
             helper_job: Mutex::new(None),
             helper_lease: Mutex::new(helper_lease),
             id: Mutex::new(None),
-            live_ids: Arc::clone(&self.inner.live_ids),
             completion: Mutex::new(TerminalCompletion::default()),
             notify: Notify::new(),
             op_cancel: cancel.clone(),
@@ -767,15 +761,15 @@ impl CommandBackend for ClientTerminalBackend {
             release_task: tokio::sync::Mutex::new(None),
             presentation: Mutex::new(None),
             unconfirmed: AtomicBool::new(false),
+        });
+        let resource = Arc::new(TerminalResource {
+            pending: Mutex::new(Some(Arc::clone(&shared))),
             client_cleanups: Arc::clone(&self.inner.client_cleanups),
         });
         let register = || {
-            self.inner.registry.register(
-                resource_owner.clone(),
-                Box::new(TerminalResource {
-                    shared: Arc::clone(&shared),
-                }),
-            )
+            self.inner
+                .registry
+                .register(resource_owner.clone(), Box::new(Arc::clone(&resource)))
         };
         let lease = match &self.inner.permit {
             Some(permit) => permit
@@ -864,32 +858,37 @@ impl CommandBackend for ClientTerminalBackend {
                 .ok_or_else(BackendError::cancelled)?,
             None => commit(),
         }?;
-        let (tx, mut rx) = oneshot::channel();
+        let handle = Arc::new(ClientHandle { shared, resource });
+        let owner = Arc::clone(&handle);
+        let (created, response) = oneshot::channel();
         tokio::spawn(async move {
-            let result = reply
-                .await
-                .map_err(crate::gateway::PeerDispatchError::into_protocol);
-            let _ = tx.send(result);
+            let result = reply.await.map_err(PeerDispatchError::into_protocol);
+            if let Err(error) = owner.adopt_create(pending, result) {
+                let _ = created.send(Err(error));
+                return;
+            }
+            // Sending a reply is not proof that the caller took the handle.
+            // The waiter may time out, cancel, or be aborted after we send it.
+            let (accept, accepted) = oneshot::channel();
+            let _ = created.send(Ok(accept));
+            if accepted.await.is_err() {
+                owner.shared.close_admission();
+                let _ = owner.shared.send_kill().await;
+                let _ = owner.release().await;
+            }
         });
         tokio::select! {
             biased;
-            result = &mut rx => self.finish_create(result, pending, Arc::clone(&shared))
-                .await
-                .map_err(BackendError::from),
-            _ = cancel.cancelled() => {
-                let shared = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    let _ = finish_late(rx, pending, shared, true).await;
-                });
-                Err(BackendError::cancelled())
+            result = response => {
+                let accept = result.map_err(|_| {
+                    handle.shared.unconfirmed.store(true, Ordering::SeqCst);
+                    BackendError::io("terminal create reply was dropped")
+                })?.map_err(BackendError::from)?;
+                let _ = accept.send(());
+                Ok(handle as Arc<dyn CommandHandle>)
             }
-            _ = tokio::time::sleep(self.inner.timeout) => {
-                let shared = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    let _ = finish_late(rx, pending, shared, false).await;
-                });
-                Err(BackendError::io("terminal create timed out"))
-            }
+            _ = cancel.cancelled() => Err(BackendError::cancelled()),
+            _ = tokio::time::sleep(self.inner.timeout) => Err(BackendError::io("terminal create timed out")),
         }
     }
 }
@@ -925,73 +924,29 @@ impl ClientTerminalBackend {
         bound_session(&self.inner.session_id)
             .ok_or_else(|| Box::new(BackendError::denied("client session id is not bound")))
     }
+}
 
-    async fn finish_create(
+impl ClientHandle {
+    fn adopt_create(
         &self,
-        result: Result<AcpResult<serde_json::Value>, oneshot::error::RecvError>,
         pending: PendingTerminal,
-        shared: Arc<Shared>,
-    ) -> BoxedBackendResult<Arc<dyn CommandHandle>> {
-        adopt_create(result, pending, shared).await
-    }
-}
-
-async fn finish_late(
-    rx: oneshot::Receiver<AcpResult<serde_json::Value>>,
-    pending: PendingTerminal,
-    shared: Arc<Shared>,
-    cancelled: bool,
-) -> BoxedBackendResult<Arc<dyn CommandHandle>> {
-    let result = rx.await;
-    if let Ok(Ok(value)) = &result {
-        if let Some(id) = terminal_id_of(value) {
-            let _ = pending.transfer(id.clone());
-            shared.remember_id(id);
-            shared.close_admission();
-            let _ = shared.send_kill().await;
-            if shared.send_release().await.is_ok() {
-                // A late create still owns its helper job after the caller has
-                // returned; release it only after the client terminal settles.
-                let _ = shared.release_helper_job().await;
-            }
-        }
-    } else if let Ok(Err(error)) = &result {
-        if missing_receipt(error) {
-            shared.unconfirmed.store(true, Ordering::SeqCst);
-        }
-    }
-    if cancelled {
-        Err(Box::new(BackendError::cancelled()))
-    } else {
-        Err(terminal_io_error("terminal create timed out"))
-    }
-}
-
-async fn adopt_create(
-    result: Result<AcpResult<serde_json::Value>, oneshot::error::RecvError>,
-    pending: PendingTerminal,
-    shared: Arc<Shared>,
-) -> BoxedBackendResult<Arc<dyn CommandHandle>> {
-    let value = match result {
-        Ok(Ok(value)) => value,
-        Ok(Err(error)) => {
+        result: AcpResult<serde_json::Value>,
+    ) -> BoxedBackendResult<()> {
+        let value = result.map_err(|error| {
             if missing_receipt(&error) {
-                shared.unconfirmed.store(true, Ordering::SeqCst);
+                self.shared.unconfirmed.store(true, Ordering::SeqCst);
             }
-            return Err(terminal_rpc_error(ClientMethod::CreateTerminal, &error));
-        }
-        Err(_) => {
-            shared.unconfirmed.store(true, Ordering::SeqCst);
-            return Err(terminal_io_error("terminal create reply was dropped"));
-        }
-    };
-    let id = terminal_id_of(&value)
-        .ok_or_else(|| BackendError::io("terminal create response has no id"))?;
-    let transferred = pending
-        .transfer(id.clone())
-        .map_err(|_| BackendError::io("terminal id was already transferred"))?;
-    shared.remember_id(transferred.terminal_id().to_string());
-    Ok(Arc::new(ClientHandle { shared }))
+            terminal_rpc_error(ClientMethod::CreateTerminal, &error)
+        })?;
+        let id = terminal_id_of(&value)
+            .ok_or_else(|| BackendError::io("terminal create response has no id"))?;
+        // A late response must claim its own ID before it can kill or release it.
+        let transferred = pending
+            .transfer(id)
+            .map_err(|_| BackendError::io("terminal id was already transferred"))?;
+        self.shared.remember_id(transferred.id);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1142,6 +1097,7 @@ impl CommandHandle for ClientHandle {
         self.shared.send_release().await?;
         self.shared.release_helper_job().await?;
         self.shared.remove_local_lease();
+        self.resource.pending.lock().expect("terminal owner").take();
         Ok(())
     }
 }
@@ -1601,7 +1557,8 @@ impl Shared {
             let _ = std::fs::remove_dir_all(&path);
         }
         if let Some(job) = &self.job {
-            let _ = std::fs::remove_dir_all(&job.dir);
+            let dir = job.dir.lock().expect("terminal job").take();
+            drop(dir);
         }
     }
 
@@ -1895,37 +1852,25 @@ fn slice_from(bytes: &[u8], from: u64) -> Vec<u8> {
     }
 }
 
-fn prepare_job(root: &Path, spec: &CommandSpec) -> Result<JobPaths, String> {
-    let root = if root.starts_with(&spec.cwd) {
-        private_terminal_root(&spec.cwd)
+fn prepare_job(root: &Path, spec: &CommandSpec) -> std::io::Result<JobPaths> {
+    let dir = if root.starts_with(&spec.cwd) {
+        private_job_dir(&std::env::temp_dir())?
     } else {
-        root.to_path_buf()
+        private_job_dir(root)?
     };
-    make_private_dir(&root).map_err(|error| error.to_string())?;
-    let dir = root.join(format!("job-{}", unique_id()));
-    make_private_dir(&dir).map_err(|error| error.to_string())?;
     let job = JobPaths {
-        script: dir.join("script.sh"),
-        stdout: dir.join("stdout.log"),
-        stderr: dir.join("stderr.log"),
-        state: dir.join("state"),
-        dir,
+        script: dir.path().join("script.sh"),
+        stdout: dir.path().join("stdout.log"),
+        stderr: dir.path().join("stderr.log"),
+        state: dir.path().join("state"),
+        dir: Mutex::new(Some(dir)),
     };
     let body = shared_script(spec, &job);
-    write_private(&job.script, body.as_bytes()).map_err(|error| error.to_string())?;
-    write_private(&job.stdout, b"").map_err(|error| error.to_string())?;
-    write_private(&job.stderr, b"").map_err(|error| error.to_string())?;
-    write_private(&job.state, b"").map_err(|error| error.to_string())?;
+    write_private(&job.script, body.as_bytes())?;
+    write_private(&job.stdout, b"")?;
+    write_private(&job.stderr, b"")?;
+    write_private(&job.state, b"")?;
     Ok(job)
-}
-
-pub(crate) fn private_terminal_root(cwd: &Path) -> PathBuf {
-    let base = std::env::temp_dir().join(format!("tandrio-terminals-{}", std::process::id()));
-    if base.starts_with(cwd) {
-        std::env::temp_dir().join(format!("tandrio-terminals-out-{}", std::process::id()))
-    } else {
-        base
-    }
 }
 
 pub(crate) fn output_from_helper(
@@ -2037,14 +1982,19 @@ fn shared_script(spec: &CommandSpec, job: &JobPaths) -> String {
     )
 }
 
-fn make_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
+fn private_job_dir(root: &Path) -> std::io::Result<tempfile::TempDir> {
+    // Only create missing parents. The caller may share the root with
+    // another process, so never chmod or remove an existing parent.
+    let mut parent = std::fs::DirBuilder::new();
+    let mut job = tempfile::Builder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        parent.mode(0o700);
+        job.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    Ok(())
+    parent.recursive(true).create(root)?;
+    job.prefix("tandrio-terminal-").tempdir_in(root)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -2071,11 +2021,6 @@ fn bound_session(id: &str) -> Option<String> {
     } else {
         Some(id.to_string())
     }
-}
-
-fn unique_id() -> u64 {
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed) as u64
 }
 
 #[cfg(test)]

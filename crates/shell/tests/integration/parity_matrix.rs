@@ -99,6 +99,7 @@ struct Spawned {
     handle: shell::SessionHandle,
     chat: ChatStateHandle,
     cwd: PathBuf,
+    _workspace: tempfile::TempDir,
 }
 
 async fn spawn_session(
@@ -114,8 +115,12 @@ async fn spawn_session(
     let (sampler, _) = scripted_handle(scripts);
     let handle =
         AgentHost::new_session_with_handles(cwd.clone(), sampler, chat.clone(), permission, wiring);
-    std::mem::forget(dir);
-    Spawned { handle, chat, cwd }
+    Spawned {
+        handle,
+        chat,
+        cwd,
+        _workspace: dir,
+    }
 }
 
 async fn spawn_allowed(scripts: Vec<ScriptedResponse>) -> Spawned {

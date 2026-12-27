@@ -307,8 +307,9 @@ async fn review_no_cell_cleanup_must_retain_recovery_lease() {
 }
 
 #[test]
+#[ignore = "launched by the parent recovery test with a pending delete"]
 fn actual_delete_owner_process() {
-    let Ok(root) = std::env::var("TASK20_FIX1_PROCESS_ROOT") else {
+    let Some(root) = std::env::var_os("TASK20_FIX1_PROCESS_ROOT") else {
         return;
     };
     let id = std::env::var("TASK20_FIX1_PROCESS_ID").unwrap();
@@ -379,6 +380,7 @@ async fn production_initialize_recovers_killed_transactions_and_skips_active_own
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
+                    "--ignored",
                     "session_transaction_fix1::actual_delete_owner_process",
                     "--nocapture",
                 ])
@@ -391,7 +393,11 @@ async fn production_initialize_recovers_killed_transactions_and_skips_active_own
         );
         tokio::time::timeout(WAIT, async {
             while !ready.exists() {
-                tokio::task::yield_now().await;
+                assert!(
+                    process.0.try_wait().unwrap().is_none(),
+                    "delete owner exited early"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await

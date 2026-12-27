@@ -20,7 +20,7 @@ fn configuration() -> SamplerConfig {
 async fn mailbox_barrier(tx: &mpsc::UnboundedSender<SamplerCommand>) {
     let mut update = EndpointUpdate::from_config(&configuration());
     update.base_url = "invalid URL".into();
-    let (ack, rx) = oneshot::channel();
+    let (ack, rx) = crate::handle::async_update_ack();
     tx.send(SamplerCommand::UpdateEndpoint {
         update,
         scope: None,

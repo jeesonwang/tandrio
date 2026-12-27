@@ -12407,6 +12407,7 @@ mod tests {
         assert!(Arc::ptr_eq(&report, frozen.report.as_ref().unwrap()));
         assert_eq!(report.detached_running[0].task_id, id);
         assert!(report.detached_finished.is_empty());
+        close_bg_actor(actor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12445,6 +12446,7 @@ mod tests {
             CommitAnswer::Interrupted
         ));
         assert!(actor.running.as_ref().unwrap().frozen.is_none());
+        close_bg_actor(actor).await;
     }
 
     #[derive(Default)]
@@ -12522,6 +12524,7 @@ mod tests {
         assert!(notice.contains("quarantined 1 background task ") && notice.contains("/tasks"));
         assert!(!notice.contains("unverified-secret"));
         assert_eq!(registry.undelivered_count(), 1);
+        close_bg_actor(actor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12558,6 +12561,7 @@ mod tests {
             &SessionActor::freeze_worker_exit(&actor.turn_ctx, run, TurnOutcome::Empty)
         ));
         assert_eq!(inbox.visits.load(Ordering::SeqCst), 3);
+        close_bg_actor(actor).await;
     }
 
     // Stop immediately before acquiring the inbox lock for the second time.
@@ -12623,6 +12627,7 @@ mod tests {
         let error = TurnOutcome::Error {
             message: "worker panic".into(),
         };
+        stop_bg_worker(&mut actor).await;
         actor
             .handle_turn_finished(TurnFinished {
                 key,
@@ -12648,6 +12653,7 @@ mod tests {
             assert!(report.detached_finished.is_empty());
         }
         assert_eq!(inbox.probe.lock().unwrap().steer, steer);
+        close_bg_actor(actor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12829,6 +12835,7 @@ mod tests {
                     ));
                 }
                 assert_eq!(inbox.probe.lock().unwrap().steer, change == Agent);
+                close_bg_actor(actor).await;
             }
         }
     }
@@ -12891,6 +12898,7 @@ mod tests {
         );
         assert!(matches!(frozen.candidate, TurnOutcome::Error { .. }));
         assert!(!actor.admit_steer_target(&key));
+        close_bg_actor(actor).await;
     }
 
     fn bg_prompt() -> TurnRequest {
@@ -12925,6 +12933,24 @@ mod tests {
         assert!(actor.start_turn("t1".into(), bg_prompt(), reply).await);
         let key = actor.running.as_ref().unwrap().key.clone();
         (actor, key, rx, events)
+    }
+
+    // A synthetic TurnFinished can discard the real supervisor's join handle
+    // while it is still publishing the rewind checkpoint.
+    async fn stop_bg_worker(actor: &mut SessionActor) {
+        if let Some(run) = actor.running.as_mut() {
+            run.worker_abort.abort();
+            if !run.supervisor_join.is_finished() {
+                (&mut run.supervisor_join).await.unwrap();
+            }
+        }
+    }
+
+    async fn close_bg_actor(mut actor: SessionActor) {
+        stop_bg_worker(&mut actor).await;
+        let chat = actor.turn_ctx.chat.clone();
+        drop(actor);
+        chat.shutdown_history().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13074,6 +13100,7 @@ mod tests {
         actor.lease_pending_steers(key.clone(), tx, true, false);
         let _lease = rx.await.unwrap();
         assert_eq!(actor.probe_turn_input(&key).state, InputState::Leased);
+        close_bg_actor(actor).await;
     }
 
     fn bg_ticket(actor: &mut SessionActor, key: &TurnKey) -> EndTicket {
@@ -13142,6 +13169,7 @@ mod tests {
             actor.commit_background_turn(duplicate),
             CommitAnswer::Committed(_)
         ));
+        close_bg_actor(actor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13174,6 +13202,7 @@ mod tests {
             receipt.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
+        stop_bg_worker(&mut actor).await;
         actor
             .handle_turn_finished(TurnFinished {
                 key,
@@ -13187,6 +13216,7 @@ mod tests {
         };
         assert!(receipt.try_recv().unwrap().is_none());
         assert!(message.starts_with("worker panic") && message.contains("checkpoint failed"));
+        close_bg_actor(actor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13219,6 +13249,7 @@ mod tests {
             actor.running.as_ref().unwrap().turn_cancel.cancel();
             let failure = (!matches!(candidate, TurnOutcome::Completed { .. }))
                 .then(|| "secondary".to_owned());
+            stop_bg_worker(&mut actor).await;
             actor
                 .handle_turn_finished(TurnFinished {
                     key,
@@ -13240,6 +13271,7 @@ mod tests {
             } else {
                 assert_eq!(result, candidate);
             }
+            close_bg_actor(actor).await;
         }
     }
 
@@ -15135,6 +15167,7 @@ mod tests {
             expected_submits
         );
         assert!(!dir.path().join("denied").exists());
+        handle.assert_clean_retirement().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

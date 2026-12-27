@@ -475,10 +475,14 @@ async fn make_turn_ctx(
     tandrio_home: Option<PathBuf>,
     protected_skill_roots: Vec<PathBuf>,
     workspace: Option<WorkspaceIdentity>,
-) -> (TurnCtx, ChatStateHandle, shell::SessionEventReceiver) {
+) -> (
+    TurnCtx,
+    ChatStateHandle,
+    shell::SessionEventReceiver,
+    tempfile::TempDir,
+) {
     let session_dir = tempfile::tempdir().unwrap();
     let session_path = session_dir.path().join("session.jsonl");
-    std::mem::forget(session_dir);
     let chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
         .await
         .unwrap();
@@ -543,7 +547,7 @@ async fn make_turn_ctx(
         pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
         context_state: Default::default(),
     };
-    (ctx, chat, rx)
+    (ctx, chat, rx, session_dir)
 }
 
 fn tool_outcomes(items: &[ConversationItem]) -> Vec<(String, Option<InvocationOutcome>, String)> {
@@ -617,7 +621,7 @@ async fn policy_precedence_deny_ask_allow_default_and_forced_ask_beats_remembere
         );
 
         let bridge = Arc::new(ToolBridge::mvp());
-        let (ctx, chat, _rx) = make_turn_ctx(
+        let (ctx, chat, _rx, _session_dir) = make_turn_ctx(
             cwd.clone(),
             perm.clone(),
             policy,
@@ -763,7 +767,7 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
 
     let perm = Arc::new(RecordingPermission::new([]).with_auto_approve(true));
     let policy = session_policy(vec![], vec![repo.clone(), extra_root.clone()]);
-    let (ctx, _chat, _rx) = make_turn_ctx(
+    let (ctx, _chat, _rx, _session_dir) = make_turn_ctx(
         cwd.clone(),
         perm.clone(),
         policy,
@@ -928,7 +932,7 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
         bash_enforcement: BashEnforcement::Unrestricted,
         sandbox_available: false,
     };
-    let (remote_ctx, _rc, _rrx) = make_turn_ctx(
+    let (remote_ctx, _rc, _rrx, _session_dir) = make_turn_ctx(
         remote_root.clone(),
         remote_perm.clone(),
         remote_policy,
@@ -1116,7 +1120,7 @@ async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
 
     let perm = Arc::new(RecordingPermission::new([]).with_auto_approve(true));
     let policy = session_policy(vec![], vec![repo.clone(), extra_root.clone()]);
-    let (ctx, _c, _rx) = make_turn_ctx(
+    let (ctx, _c, _rx, _session_dir) = make_turn_ctx(
         repo.clone(),
         perm.clone(),
         policy,
@@ -1196,7 +1200,7 @@ async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
         bash_enforcement: BashEnforcement::Unrestricted,
         sandbox_available: false,
     };
-    let (remote_ctx, _rc, _rrx) = make_turn_ctx(
+    let (remote_ctx, _rc, _rrx, _session_dir) = make_turn_ctx(
         remote_root.clone(),
         perm.clone(),
         remote_policy,
@@ -1518,7 +1522,7 @@ async fn reordered_auto_edit_recheck_refuses_when_auto_approve_disabled() {
 
     let perm = Arc::new(RecordingPermission::new([]).with_auto_approve(true));
     let bridge = Arc::new(ToolBridge::mvp());
-    let (ctx, chat, mut events) = make_turn_ctx(
+    let (ctx, chat, mut events, _session_dir) = make_turn_ctx(
         root.clone(),
         perm.clone(),
         session_policy(vec![], vec![]),

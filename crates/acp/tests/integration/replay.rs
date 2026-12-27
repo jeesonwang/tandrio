@@ -412,6 +412,7 @@ async fn v2_replay_start_is_ordered_and_retains_user_message_id() {
     })
     .await
     .unwrap();
+    drop(cell);
     let before = rig.trace().frames.len();
     let cwd = rig.cwd().to_path_buf();
     let resumed = rig
@@ -444,10 +445,12 @@ async fn v2_replay_start_is_ordered_and_retains_user_message_id() {
             json!({"sessionId":id,"prompt":[{"type":"text","text":"next-v2"}]}),
         )
         .await;
+    assert!(next["result"]["messageId"].is_string(), "{next}");
     assert_ne!(
         next["result"]["messageId"], message_id,
         "resumed prompts cannot reuse the old stable identity"
     );
+    rig.close_session(&id).await;
 }
 
 #[tokio::test]

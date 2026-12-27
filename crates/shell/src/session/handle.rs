@@ -3,7 +3,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use chat::rewind::CheckpointTaint;
@@ -751,7 +751,7 @@ struct ResidentHold(Option<protocol::ContentReservation>);
 impl Drop for ResidentHold {
     fn drop(&mut self) {
         if let Some(lease) = self.0.take() {
-            std::mem::forget(lease);
+            lease.forfeit();
         }
     }
 }
@@ -808,7 +808,9 @@ pub(crate) struct SessionRef {
     session_id: String,
     session_path: PathBuf,
     extensions: ExtensionOps,
-    bridge: Option<Arc<ToolBridge>>,
+    // The bridge owns the agent control, whose tree stores this reference.
+    // Only the live session and its actor should keep the bridge alive.
+    bridge: Weak<ToolBridge>,
     chat: Option<ChatStateHandle>,
     events: Option<super::WeakSessionEventSender>,
     hub: SessionHub,
@@ -830,8 +832,8 @@ impl SessionRef {
         &self.extensions
     }
 
-    pub(crate) fn bridge(&self) -> Option<&Arc<ToolBridge>> {
-        self.bridge.as_ref()
+    pub(crate) fn bridge(&self) -> Option<Arc<ToolBridge>> {
+        self.bridge.upgrade()
     }
 
     pub(crate) fn command_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
@@ -892,7 +894,7 @@ impl SessionRef {
     }
 
     pub(crate) fn running_tasks(&self) -> Vec<tools::RunningTaskSnapshot> {
-        running_tasks_from_bridge(self.bridge.as_ref())
+        running_tasks_from_bridge(self.bridge().as_deref())
     }
 
     pub(crate) fn result_chat(&self) -> chat::ChatResult<&ChatStateHandle> {
@@ -972,7 +974,7 @@ async fn await_receipt<T>(
         .map_err(|_| "session actor closed".to_string())
 }
 
-fn running_tasks_from_bridge(bridge: Option<&Arc<ToolBridge>>) -> Vec<tools::RunningTaskSnapshot> {
+fn running_tasks_from_bridge(bridge: Option<&ToolBridge>) -> Vec<tools::RunningTaskSnapshot> {
     match bridge {
         Some(bridge) => bridge.tasks.running_snapshots(),
         None => Vec::new(),
@@ -1958,7 +1960,7 @@ impl SessionHandle {
     /// Lightweight running commands for this handle. No bridge yields an empty list.
     /// The registry itself is not returned.
     pub fn running_tasks(&self) -> Vec<tools::RunningTaskSnapshot> {
-        running_tasks_from_bridge(self.bridge.as_ref())
+        running_tasks_from_bridge(self.bridge.as_deref())
     }
 
     /// Initial (owner session, task) identities for an observer of child task events.
@@ -2158,6 +2160,13 @@ impl SessionHandle {
         self.cleanup_coordinator.retire().await
     }
 
+    // Keep the fixture's directory alive until the actor and history writer exit.
+    #[cfg(test)]
+    pub(crate) async fn assert_clean_retirement(&self) {
+        let report = self.retire().await.unwrap();
+        assert!(report.is_clean(), "{report:?}");
+    }
+
     pub async fn shutdown_with_report(&self) -> Result<tools::ShutdownCleanupReport, String> {
         self.hub.cancel_immediate_turn();
         self.cleanup_coordinator.shutdown_with_report().await
@@ -2258,7 +2267,7 @@ impl SessionHandle {
             session_id: self.session_id.clone(),
             session_path: self.session_path.clone(),
             extensions: self.extensions.clone(),
-            bridge: self.bridge.clone(),
+            bridge: self.bridge.as_ref().map(Arc::downgrade).unwrap_or_default(),
             chat: self.chat.clone(),
             events: self.events.clone(),
             hub: self.hub.clone(),
@@ -3144,6 +3153,20 @@ impl SessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfirmed_residency_keeps_quota_without_leaking_its_budget() {
+        let budget = protocol::ContentBudget::new(1, 128);
+        let weak = Arc::downgrade(&budget);
+        drop(ResidentHold(Some(budget.try_reserve(1, 128).unwrap())));
+        assert!(budget.try_reserve(1, 0).is_err());
+        assert!(budget.try_reserve(0, 1).is_err());
+        drop(budget);
+        assert!(
+            weak.upgrade().is_none(),
+            "unconfirmed lease leaked the budget"
+        );
+    }
 
     #[tokio::test]
     async fn direct_delete_sets_completed_and_reports_live_actor_on_error() {

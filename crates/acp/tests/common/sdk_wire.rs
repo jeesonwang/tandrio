@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::task::AbortOnDropHandle;
 
 const SESSION: &str = "sess-wire";
 const DUPLEX_BYTES: usize = 256 * 1024;
@@ -52,6 +53,18 @@ pub struct AdmissionBarrier {
     pub paused_ticket: WriteTicket,
     pub overflow_rejected: bool,
     pub prompt_cancel_roundtrip: bool,
+    agent: AbortOnDropHandle<Result<(), Error>>,
+    client: AbortOnDropHandle<()>,
+}
+
+impl AdmissionBarrier {
+    pub async fn finish(self) {
+        timeout(Duration::from_secs(10), self.client)
+            .await
+            .expect("admission client did not finish after the writer resumed")
+            .expect("admission client failed");
+        finish_agent(self.agent.detach()).await;
+    }
 }
 
 pub struct PromptCloseBatch {
@@ -93,17 +106,17 @@ impl SdkWireRig {
         let prompt_cancel_done = Arc::new(AtomicBool::new(false));
         let (client_io, agent_io) = gated_pipe(control.clone());
         let shared = Shared::new();
-        let mut agent_task = tokio::spawn({
+        let mut agent_task = AbortOnDropHandle::new(tokio::spawn({
             let router =
                 admission_router(shared.clone(), control.clone(), overflow_rejected.clone());
             async move { router.connect_to(agent_io).await }
-        });
-        let client_task = tokio::spawn({
+        }));
+        let client_task = AbortOnDropHandle::new(tokio::spawn({
             let control = control.clone();
             let shared = shared.clone();
             let prompt_cancel_done = prompt_cancel_done.clone();
             async move { run_admission_client(shared, control, prompt_cancel_done, client_io).await }
-        });
+        }));
         tokio::select! {
             result = timeout(Duration::from_secs(10), control.wait_ready()) => {
                 result.expect("admission handler did not reach the write barrier");
@@ -119,9 +132,9 @@ impl SdkWireRig {
         let prompt_cancel_roundtrip = shared.saw_permission.load(Ordering::SeqCst)
             && prompt_cancel_done.load(Ordering::SeqCst);
         // The handler stays inside dispatch until the test resumes the writer.
-        std::mem::forget(agent_task);
-        std::mem::forget(client_task);
         AdmissionBarrier {
+            agent: agent_task,
+            client: client_task,
             control,
             snapshot,
             paused_ticket,
@@ -1026,7 +1039,15 @@ async fn run_admission_client(
     prompt_cancel_done.store(true, Ordering::SeqCst);
     control.pause_writer();
     write_json(&mut write, &session_config_request("config-1", "paused")).await;
-    let _config = read_json_timeout(&mut reader, Duration::from_secs(30)).await;
+    // The paused notification precedes the reply. Keep both ends of the
+    // duplex pipe open until the actual configuration request has completed.
+    loop {
+        let frame = read_json_timeout(&mut reader, Duration::from_secs(30)).await;
+        if frame["id"] == "config-1" {
+            assert!(frame.get("result").is_some(), "{frame}");
+            break;
+        }
+    }
 }
 
 async fn run_batch_client(

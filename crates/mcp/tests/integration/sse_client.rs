@@ -107,6 +107,70 @@ impl Drop for Running {
 }
 
 #[tokio::test]
+async fn legacy_sse_cancellation_interrupts_response_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sse", listener.local_addr().unwrap());
+    let cancel = CancellationToken::new();
+    let connect = McpClient::connect(
+        McpServerConfig::sse("docs", url),
+        std::env::temp_dir(),
+        cancel.clone(),
+    );
+    let stall = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_request(&mut stream).await.unwrap().method, "GET");
+        cancel.cancel();
+        let mut byte = [0];
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(connect, stall)
+    })
+    .await
+    .expect("cancellation must close the pending GET");
+    assert!(matches!(result, Err(McpError::Cancelled)), "{result:?}");
+}
+
+#[tokio::test]
+async fn legacy_sse_startup_timeout_includes_response_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sse", listener.local_addr().unwrap());
+    let mut config = McpServerConfig::sse("docs", url);
+    config.startup_timeout_sec = 1;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        McpClient::connect(config, std::env::temp_dir(), CancellationToken::new()),
+    )
+    .await
+    .expect("the startup deadline must bound a silent server");
+    assert!(matches!(result, Err(McpError::Timeout)), "{result:?}");
+}
+
+#[tokio::test]
+async fn legacy_sse_eof_before_endpoint_fails_without_waiting_for_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sse", listener.local_addr().unwrap());
+    let connect = McpClient::connect(
+        McpServerConfig::sse("docs", url),
+        std::env::temp_dir(),
+        CancellationToken::new(),
+    );
+    let no_endpoint = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request(&mut stream).await.unwrap();
+        write_chunked_head(&mut stream).await.unwrap();
+        write_chunk(&mut stream, b": keepalive\n\n").await.unwrap();
+        write_chunk_end(&mut stream).await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(connect, no_endpoint)
+    })
+    .await
+    .expect("EOF must end the endpoint handshake");
+    assert!(matches!(result, Err(McpError::Transport(_))), "{result:?}");
+}
+
+#[tokio::test]
 async fn all_transports_and_reverse_elicitation() {
     let secret_header = "super-secret-header-ZX81";
     reject_illegal_env_before_start().await;

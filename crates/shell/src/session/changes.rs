@@ -691,12 +691,6 @@ impl ChangesLedger {
     }
 
     #[cfg(test)]
-    fn has_pending_diff(&self) -> bool {
-        let inner = self.lock();
-        inner.inflight > 0 || !inner.jobs.is_empty()
-    }
-
-    #[cfg(test)]
     fn version_of(&self, path: &str) -> Option<u64> {
         self.lock().files.get(path).map(|file| file.version)
     }
@@ -2275,26 +2269,20 @@ mod tests {
         additions: Option<usize>,
         durable: bool,
     ) -> SessionChangesSnapshot {
-        let started = tokio::time::Instant::now();
-        loop {
-            settled(ledger).await;
-            ledger.wait_saves().await;
-            tokio::task::yield_now().await;
-            ledger.wait_saves().await;
-            let snap = ledger.snapshot();
-            let ready = snap
-                .files
-                .iter()
-                .any(|file| file.path == path && file.additions == additions);
-            if ready && snap.durable == durable && !ledger.has_pending_diff() {
-                tokio::task::yield_now().await;
-                ledger.wait_saves().await;
-                let again = ledger.snapshot();
-                let still = again
+        let ready = |snap: &SessionChangesSnapshot| {
+            snap.durable == durable
+                && snap
                     .files
                     .iter()
-                    .any(|file| file.path == path && file.additions == additions);
-                if still && again.durable == durable && !ledger.has_pending_diff() {
+                    .any(|file| file.path == path && file.additions == additions)
+        };
+        let started = tokio::time::Instant::now();
+        loop {
+            let snap = settled(ledger).await;
+            if ready(&snap) {
+                tokio::task::yield_now().await;
+                let again = settled(ledger).await;
+                if ready(&again) {
                     return again;
                 }
             }
@@ -2320,11 +2308,12 @@ mod tests {
     async fn settled(ledger: &ChangesLedger) -> SessionChangesSnapshot {
         let start = tokio::time::Instant::now();
         loop {
-            if !ledger.has_pending_diff() {
+            // A computed diff can still be between publication and its save.
+            if ledger.persist_idle() {
                 return ledger.snapshot();
             }
             if start.elapsed() > Duration::from_secs(5) {
-                panic!("diff did not settle: {:?}", ledger.snapshot());
+                panic!("diff and save did not settle: {:?}", ledger.snapshot());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -4897,14 +4886,7 @@ mod tests {
 
         chat::persist_fault::fail_atomic_replace_for(changes.clone());
         ledger.hold_diffs_for_test(false);
-        let started = tokio::time::Instant::now();
-        while !ledger.persist_idle() {
-            if started.elapsed() > Duration::from_secs(5) {
-                panic!("held diff save did not finish");
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let snap = ledger.snapshot();
+        let snap = settled(&ledger).await;
         assert!(
             snap.durable,
             "superseded diff replace stuck Changes not saved: {snap:?}"

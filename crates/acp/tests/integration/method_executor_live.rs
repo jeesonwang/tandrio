@@ -19,6 +19,44 @@ use method_executor::{
 };
 
 #[tokio::test]
+async fn dropping_an_idle_peer_closes_the_agent_stream() {
+    use tokio::io::AsyncReadExt;
+
+    let (client, mut agent) = tokio::io::duplex(1024);
+    let (read, write) = tokio::io::split(client);
+    let peer = common::peer::Peer::spawn(read, write);
+    tokio::task::yield_now().await;
+    drop(peer);
+
+    let mut byte = [0];
+    let read = tokio::time::timeout(std::time::Duration::from_secs(1), agent.read(&mut byte))
+        .await
+        .expect("the peer reader kept the client stream open")
+        .unwrap();
+    assert_eq!(read, 0);
+}
+
+#[tokio::test]
+async fn dropping_an_idle_rig_releases_the_registry_and_home() {
+    use std::{sync::Arc, time::Duration};
+
+    let mut rig = common::runtime::AcpTestRig::start(ProtocolFlavor::V1).await;
+    assert!(rig.initialize().await.get("result").is_some());
+    rig.open_session().await;
+    let registry = Arc::downgrade(&rig.gateway().lifecycle().registry());
+    let home = rig.cwd().parent().unwrap().to_owned();
+    drop(rig);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.upgrade().is_some() || home.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("idle test server retained its session or temporary home");
+}
+
+#[tokio::test]
 async fn peer_sent_evidence_is_opt_in_complete_and_bounded() {
     let (client, _agent) = tokio::io::duplex(1024);
     let (read, write) = tokio::io::split(client);

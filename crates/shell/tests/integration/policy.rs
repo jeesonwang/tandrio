@@ -1,3 +1,4 @@
+use crate::temp_session::TempSession;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,7 +78,7 @@ async fn spawn_policy_session(
     scripts: Vec<ScriptedResponse>,
     permission: Arc<dyn PermissionHandle>,
     policy: SessionPolicy,
-) -> (SessionHandle, ChatStateHandle, PathBuf) {
+) -> (TempSession, ChatStateHandle, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
@@ -92,8 +93,7 @@ async fn spawn_policy_session(
         test_wiring().with_policy(policy),
         None,
     );
-    std::mem::forget(dir);
-    (handle, chat, cwd)
+    (TempSession::new(handle, dir), chat, cwd)
 }
 
 struct SwapThenAllow {
@@ -499,7 +499,6 @@ async fn write_file_use_time_guard_catches_symlink_swap() {
         results.iter().any(|c| c.starts_with("permission denied")),
         "{results:?}"
     );
-    std::mem::forget(dir);
 }
 
 #[test]

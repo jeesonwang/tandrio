@@ -1,5 +1,7 @@
 #[path = "support/aux_fixture.rs"]
 mod aux_fixture;
+#[path = "support/temp_session.rs"]
+mod temp_session;
 
 #[path = "integration/agents_md_discovery.rs"]
 mod agents_md_discovery;

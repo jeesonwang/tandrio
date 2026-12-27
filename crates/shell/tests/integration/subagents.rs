@@ -2101,7 +2101,6 @@ impl ChildConfigResolver for RejectResolver {
 }
 
 struct ParentFixture {
-    _dir: tempfile::TempDir,
     handle: Arc<SessionHandle>,
     chat: chat::ChatStateHandle,
     turn_started: Arc<Notify>,
@@ -2118,6 +2117,7 @@ struct ParentFixture {
     resolver: Arc<dyn ChildConfigResolver>,
     root_drainer_slot: Arc<AgentInboxDrainerSlot>,
     next_shutdown_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    _dir: tempfile::TempDir,
 }
 
 impl ParentFixture {
@@ -2360,6 +2360,11 @@ impl ParentFixture {
         *self.prompt_done.lock().expect("prompt") = Some(rx);
     }
 
+    async fn close(&self) {
+        self.release_turn.notify_waiters();
+        crate::temp_session::retire_test_session(&self.handle).await;
+    }
+
     async fn finish_turn(&self) -> Vec<CheckpointTaint> {
         self.release_turn.notify_waiters();
         let rx = self
@@ -2457,7 +2462,7 @@ async fn cancel_before_observed_taint_receipt_leaves_no_mark() {
     assert_eq!(error, SubagentError::Cancelled);
     assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
     assert!(!manager.has_open_agents());
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn sticky_mark_does_not_cover_the_next_checkpoint() {
@@ -2547,7 +2552,7 @@ async fn sticky_mark_does_not_cover_the_next_checkpoint() {
         "checkpoint A lost its mark: {points:?}"
     );
     assert!(!manager.has_open_agents());
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn cancel_after_accept_sent_commits_registered_child_and_taint() {
@@ -2611,7 +2616,7 @@ async fn cancel_after_accept_sent_commits_registered_child_and_taint() {
         !observed.is_empty() && observed.iter().all(|child| child.probe.exited())
     })
     .await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 fn gate(phase: SpawnPause) -> SpawnTestGate {
@@ -2788,7 +2793,7 @@ async fn capacity_admits_four_and_rolls_back() {
         .await;
     assert!(matches!(overflow, Err(SubagentError::CapacityExceeded)));
     let _ = manager.shutdown_descendants().await.unwrap();
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
@@ -2973,7 +2978,8 @@ async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
         SubagentError::NotFound | SubagentError::InvalidArguments(_)
     ));
     let _ = manager.shutdown_descendants().await.unwrap();
-    fixture.release_turn.notify_waiters();
+    other.close().await;
+    fixture.close().await;
 }
 
 async fn mark_subagent_taint_precedes_factory() {
@@ -3184,6 +3190,7 @@ async fn mark_subagent_taint_precedes_factory() {
         "subagent was recorded as IncompleteCheckpoint: {taints:?}"
     );
     let _ = manager.shutdown_descendants().await.unwrap();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3229,7 +3236,7 @@ async fn cancel_during_spawn_leaks_no_child() {
         .probe
         .exited());
     let _ = manager.shutdown_descendants().await.unwrap();
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
     cancel_after_accept_sent_commits_registered_child_and_taint().await;
 }
 
@@ -3450,6 +3457,7 @@ async fn child_permission_waits_for_resident_publication_or_cancel() {
         manager.set_test_gate(None);
         manager.shutdown_descendants().await.unwrap();
         fixture.finish_turn().await;
+        fixture.close().await;
     }
 }
 
@@ -3653,6 +3661,7 @@ async fn child_file_read_waits_for_publication_and_cannot_run_after_cancel() {
         manager.set_test_gate(None);
         manager.shutdown_descendants().await.unwrap();
         fixture.finish_turn().await;
+        fixture.close().await;
     }
 }
 
@@ -3826,4 +3835,5 @@ async fn host_cancel_drops_followups_preserves_background_bash_and_accepts_a_hum
     manager.shutdown_descendants().await.unwrap();
     fixture.finish_turn().await;
     fixture.handle.shutdown().await.unwrap();
+    fixture.handle.shutdown_history().await.unwrap();
 }

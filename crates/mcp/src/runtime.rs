@@ -47,7 +47,16 @@ pub struct McpRuntimeSnapshot {
     pub last_errors: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct CatalogVersion {
+    notifications: u64,
+    manual: u64,
+}
+
 struct ServerSlot {
+    attempt: u64,
+    manual_changes: u64,
+    refreshed: CatalogVersion,
     status: McpServerStatus,
     role: McpServerRole,
     client: Option<Arc<McpClient>>,
@@ -55,10 +64,25 @@ struct ServerSlot {
     last_error: Option<String>,
 }
 
+impl ServerSlot {
+    // Check the current client's counter on demand. A background watch task
+    // holding the runtime alive would also keep its own sender alive.
+    fn pending_refresh(&self) -> Option<(&Arc<McpClient>, CatalogVersion)> {
+        if self.status != McpServerStatus::Ready {
+            return None;
+        }
+        let client = self.client.as_ref()?;
+        let version = CatalogVersion {
+            notifications: client.list_changed_generation(),
+            manual: self.manual_changes,
+        };
+        (version != self.refreshed).then_some((client, version))
+    }
+}
+
 struct RuntimeState {
     generation: u64,
-    epoch: u64,
-    dirty: BTreeSet<String>,
+    next_attempt: u64,
     servers: BTreeMap<String, ServerSlot>,
 }
 
@@ -119,6 +143,9 @@ impl McpRuntime {
             servers.insert(
                 name.clone(),
                 ServerSlot {
+                    attempt: 0,
+                    manual_changes: 0,
+                    refreshed: CatalogVersion::default(),
                     status: if config.enabled {
                         McpServerStatus::Stopped
                     } else {
@@ -143,8 +170,7 @@ impl McpRuntime {
                 startup_deadline,
                 state: Mutex::new(RuntimeState {
                     generation: 0,
-                    epoch: 1,
-                    dirty: BTreeSet::new(),
+                    next_attempt: 0,
                     servers,
                 }),
                 refresh_dirty_count: AtomicU64::new(0),
@@ -277,7 +303,11 @@ impl McpRuntime {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !self.inner.lock_state().dirty.is_empty()
+        self.inner
+            .lock_state()
+            .servers
+            .values()
+            .any(|slot| slot.pending_refresh().is_some())
     }
 
     pub fn refresh_dirty_count(&self) -> u64 {
@@ -331,7 +361,11 @@ impl McpRuntime {
     }
 
     pub fn mark_dirty(&self, server: &str) {
-        self.inner.mark_dirty(server);
+        if let Some(slot) = self.inner.lock_state().servers.get_mut(server) {
+            if slot.status == McpServerStatus::Ready {
+                slot.manual_changes = slot.manual_changes.saturating_add(1);
+            }
+        }
     }
 
     pub async fn initialize(&self, cancel: CancellationToken) -> Result<(), McpError> {
@@ -346,60 +380,32 @@ impl McpRuntime {
             return Ok(());
         }
 
-        let epoch = {
-            let mut state = self.inner.lock_state();
-            for config in &enabled {
-                if let Some(slot) = state.servers.get_mut(&config.name) {
-                    slot.status = McpServerStatus::Connecting;
-                }
-            }
-            state.epoch
-        };
-
-        let init_cancel = cancel.child_token();
-        if self.inner.lifetime.is_cancelled() || cancel.is_cancelled() {
-            init_cancel.cancel();
-        }
-        let deadline_cancel = init_cancel.clone();
-        let lifetime = self.inner.lifetime.clone();
-        let startup_deadline = self.inner.startup_deadline;
-        let watchdog = tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = lifetime.cancelled() => deadline_cancel.cancel(),
-                _ = tokio::time::sleep(startup_deadline) => deadline_cancel.cancel(),
-                _ = deadline_cancel.cancelled() => {}
-            }
-        });
-
+        let (attempt, old) = self
+            .inner
+            .begin_connect(enabled.iter().map(|c| c.name.as_str()));
+        close_late(old).await;
+        let deadline = tokio::time::Instant::now() + self.inner.startup_deadline;
         let semaphore = Arc::new(Semaphore::new(self.inner.concurrency));
         let mut joins = JoinSet::new();
         for config in enabled {
             let permit = Arc::clone(&semaphore);
             let cwd = self.inner.cwd.clone();
-            let lifetime = self.inner.lifetime.child_token();
-            let init_cancel = init_cancel.clone();
+            // Closing a failed client cancels its own token. Only the parent
+            // token signals runtime shutdown and may suppress the startup error.
+            let lifetime = self.inner.lifetime.clone();
+            let cancel = cancel.clone();
             let session_id = self.inner.session_id.clone();
             let injected = self.inner.injected.get(&config.name).cloned();
             let handler = self.interaction();
             joins.spawn(async move {
                 let _permit = permit.acquire_owned().await.ok();
-                if init_cancel.is_cancelled() || lifetime.is_cancelled() {
-                    lifetime.cancel();
-                    return (
-                        config.name,
-                        Err(connect_abort_error(&init_cancel, &lifetime)),
-                    );
-                }
                 let name = config.name.clone();
                 let result = tokio::select! {
                     biased;
-                    _ = init_cancel.cancelled() => {
-                        lifetime.cancel();
-                        Err(connect_abort_error(&init_cancel, &lifetime))
-                    }
+                    _ = cancel.cancelled() => Err(McpError::Cancelled),
                     _ = lifetime.cancelled() => Err(McpError::Cancelled),
-                    result = connect_configured(config, cwd, lifetime.clone(), &session_id, injected, handler) => result,
+                    _ = tokio::time::sleep_until(deadline) => Err(McpError::Timeout),
+                    result = connect_configured(config, cwd, lifetime.child_token(), &session_id, injected, handler) => result,
                 };
                 (name, result)
             });
@@ -411,87 +417,37 @@ impl McpRuntime {
                 outcomes.push(outcome);
             }
         }
-        watchdog.abort();
-
         let mut late = Vec::new();
-        let mut watch = Vec::new();
         {
             let mut state = self.inner.lock_state();
-            if state.epoch != epoch || self.inner.lifetime.is_cancelled() {
-                for (_, result) in outcomes {
+            let cancelled = cancel.is_cancelled() || self.inner.lifetime.is_cancelled();
+            let mut connected = BTreeSet::new();
+            for (name, result) in outcomes {
+                if cancelled || !attempt.owns(&state, &name) {
                     if let Ok(client) = result {
                         late.push(client);
                     }
+                    continue;
                 }
-                for slot in state.servers.values_mut() {
-                    if slot.status == McpServerStatus::Connecting {
-                        slot.status = McpServerStatus::Stopped;
-                    }
-                }
-            } else {
-                let user_cancelled = cancel.is_cancelled() || self.inner.lifetime.is_cancelled();
-                let mut connected = Vec::new();
-                for (name, result) in outcomes {
-                    match result {
-                        Ok(client) => {
-                            if user_cancelled {
-                                late.push(client);
-                                set_status(&mut state, &name, McpServerStatus::Stopped, Vec::new());
-                                continue;
-                            }
-                            match client.registrations() {
-                                Ok(registrations) => {
-                                    set_ready(
-                                        &mut state,
-                                        name.clone(),
-                                        client.clone(),
-                                        registrations,
-                                    );
-                                    connected.push((name, client));
-                                }
-                                Err(err) => {
-                                    late.push(client);
-                                    fail_slot(&mut state, &name, &err);
-                                }
-                            }
+                match result {
+                    Ok(client) => match client.registrations() {
+                        Ok(registrations) => {
+                            set_ready(&mut state, &name, client, registrations);
+                            connected.insert(name);
                         }
                         Err(err) => {
-                            if user_cancelled {
-                                set_status(&mut state, &name, McpServerStatus::Stopped, Vec::new());
-                            } else {
-                                // Session deadline aborts in-flight handshakes by dropping
-                                // the connect future; rmcp reports that as Cancelled.
-                                let err = match err {
-                                    McpError::Cancelled => McpError::Timeout,
-                                    other => other,
-                                };
-                                fail_slot(&mut state, &name, &err);
-                            }
+                            late.push(client);
+                            fail_slot(&mut state, &name, &err);
                         }
-                    }
-                }
-                late.extend(apply_session_catalog_limits(&mut state, &BTreeSet::new()));
-                for (name, client) in connected {
-                    if state
-                        .servers
-                        .get(&name)
-                        .is_some_and(|slot| slot.status == McpServerStatus::Ready)
-                    {
-                        watch.push((name, client));
-                    }
-                }
-                if state
-                    .servers
-                    .values()
-                    .any(|slot| slot.status == McpServerStatus::Ready)
-                {
-                    state.generation = state.generation.saturating_add(1);
+                    },
+                    Err(err) => fail_slot(&mut state, &name, &err),
                 }
             }
+            if !connected.is_empty() {
+                late.extend(commit_catalog_changes(&mut state, &connected));
+            }
         }
-        for (name, client) in watch {
-            watch_list_changed(&self.inner, &name, &client);
-        }
+        drop(attempt);
         close_late(late).await;
         if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
             Err(McpError::Cancelled)
@@ -512,123 +468,89 @@ impl McpRuntime {
         if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
             return Err(McpError::Cancelled);
         }
-        let (dirty, epoch) = {
-            let state = self.inner.lock_state();
-            (state.dirty.iter().cloned().collect::<Vec<_>>(), state.epoch)
-        };
-        if dirty.is_empty() {
+        let pending: Vec<_> = self
+            .inner
+            .lock_state()
+            .servers
+            .iter()
+            .filter_map(|(name, slot)| {
+                let (client, version) = slot.pending_refresh()?;
+                Some((name.clone(), Arc::clone(client), version))
+            })
+            .collect();
+        if pending.is_empty() {
             return Ok(());
         }
         self.inner
             .refresh_dirty_count
             .fetch_add(1, Ordering::SeqCst);
 
-        let mut pending = Vec::new();
-        let mut stale_dirty = Vec::new();
-        {
-            let state = self.inner.lock_state();
-            for name in &dirty {
-                if let Some(client) = state.servers.get(name).and_then(|slot| slot.client.clone()) {
-                    pending.push((name.clone(), client.list_changed_generation(), client));
-                } else {
-                    stale_dirty.push(name.clone());
-                }
+        // Only a fully completed refresh can acknowledge the versions we saw.
+        // Cancellation leaves all invalidations pending, including newer ones.
+        let mut outcomes = Vec::with_capacity(pending.len());
+        for (name, client, version) in pending {
+            let result = tokio::select! {
+                biased;
+                _ = self.inner.lifetime.cancelled() => return Err(McpError::Cancelled),
+                _ = cancel.cancelled() => return Err(McpError::Cancelled),
+                result = client.prepare_refresh(&cancel) => result,
+            };
+            if matches!(result, Err(McpError::Cancelled)) {
+                return Err(McpError::Cancelled);
             }
-        }
-
-        let mut succeeded = Vec::new();
-        let mut failed = Vec::new();
-        let mut cancelled = false;
-        let mut still_dirty = BTreeSet::new();
-        for (name, start_gen, client) in pending {
-            if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
-                cancelled = true;
-                still_dirty.insert(name);
-                continue;
-            }
-            match client.refresh_tools_with_cancel(&cancel).await {
-                Ok(registrations) => succeeded.push((
-                    name,
-                    registrations,
-                    client.catalog_diagnostics(),
-                    start_gen,
-                    client,
-                )),
-                Err(McpError::Cancelled) => {
-                    cancelled = true;
-                    still_dirty.insert(name);
-                }
-                Err(err) => failed.push((name, err, client)),
-            }
+            outcomes.push((name, client, version, result));
         }
 
         let mut late = Vec::new();
         {
             let mut state = self.inner.lock_state();
-            let stale_epoch = state.epoch != epoch || self.inner.lifetime.is_cancelled();
-            if stale_epoch {
-                for (_, _, _, _, client) in succeeded {
-                    late.push(client);
+            if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
+                return Err(McpError::Cancelled);
+            }
+            let mut touched = BTreeSet::new();
+            let mut catalogs = Vec::new();
+            for (name, client, version, result) in outcomes {
+                let Some(slot) = state.servers.get_mut(&name) else {
+                    continue;
+                };
+                // A reconnect or a newer refresh may have won while tools/list was in flight.
+                if slot.status != McpServerStatus::Ready
+                    || (slot.refreshed.notifications >= version.notifications
+                        && slot.refreshed.manual >= version.manual)
+                    || !slot
+                        .client
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &client))
+                {
+                    continue;
                 }
-                for (_, _, client) in failed {
-                    late.push(client);
-                }
-            } else if cancelled {
-                for (name, _, _, _, _) in &succeeded {
-                    state.dirty.insert(name.clone());
-                }
-                for (name, _, _) in &failed {
-                    state.dirty.insert(name.clone());
-                }
-                for name in still_dirty {
-                    state.dirty.insert(name);
-                }
-                for name in stale_dirty {
-                    state.dirty.remove(&name);
-                }
-            } else {
-                let mut touched = BTreeSet::new();
-                for (name, registrations, diagnostics, start_gen, client) in succeeded {
-                    touched.insert(name.clone());
-                    if let Some(slot) = state.servers.get_mut(&name) {
+                match result {
+                    Ok((catalog, registrations)) => {
                         slot.registrations = registrations;
-                        slot.status = McpServerStatus::Ready;
-                        slot.last_error = ready_last_error(&diagnostics);
+                        slot.last_error = ready_last_error(&catalog.diagnostics);
+                        slot.refreshed = version;
+                        catalogs.push((name.clone(), catalog));
                     }
-                    if !still_dirty.contains(&name) && client.list_changed_generation() <= start_gen
-                    {
-                        state.dirty.remove(&name);
+                    Err(err) => {
+                        fail_slot(&mut state, &name, &err);
+                        late.push(client);
                     }
                 }
-                for (name, err, client) in failed {
-                    touched.insert(name.clone());
-                    fail_slot(&mut state, &name, &err);
-                    late.push(client);
+                touched.insert(name);
+            }
+            if !touched.is_empty() {
+                late.extend(commit_catalog_changes(&mut state, &touched));
+            }
+            // Use the same slot as reconnect. Its key can differ from the
+            // client's tool namespace, and catalog limits may have evicted it.
+            for (name, catalog) in catalogs {
+                if let Some(client) = &state.servers[&name].client {
+                    client.store_catalog(catalog);
                 }
-                for name in stale_dirty {
-                    state.dirty.remove(&name);
-                }
-                let protected = state
-                    .servers
-                    .iter()
-                    .filter(|(name, slot)| {
-                        slot.status == McpServerStatus::Ready && !touched.contains(*name)
-                    })
-                    .map(|(name, _)| name.clone())
-                    .collect();
-                late.extend(apply_session_catalog_limits(&mut state, &protected));
-                for name in still_dirty {
-                    state.dirty.insert(name);
-                }
-                state.generation = state.generation.saturating_add(1);
             }
         }
         close_late(late).await;
-        if cancelled {
-            Err(McpError::Cancelled)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     pub async fn reconnect(&self, server: &str, cancel: CancellationToken) -> Result<(), McpError> {
@@ -641,37 +563,9 @@ impl McpRuntime {
         if !config.enabled {
             return Err(McpError::Config(format!("server '{server}' is disabled")));
         }
-        let (old, epoch) = {
-            let mut state = self.inner.lock_state();
-            let epoch = state.epoch;
-            let old = if let Some(slot) = state.servers.get_mut(server) {
-                slot.status = McpServerStatus::Connecting;
-                slot.registrations.clear();
-                slot.client.take()
-            } else {
-                None
-            };
-            (old, epoch)
-        };
-        if let Some(old) = old {
-            let _ = old.shutdown().await;
-        }
+        let (attempt, old) = self.inner.begin_connect([server]);
+        close_late(old).await;
         let connect_lifetime = self.inner.lifetime.child_token();
-        let abort_connect = connect_lifetime.clone();
-        let op_cancel = cancel.clone();
-        let watchdog = tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = op_cancel.cancelled() => abort_connect.cancel(),
-                _ = abort_connect.cancelled() => {}
-            }
-        });
-        if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
-            connect_lifetime.cancel();
-            watchdog.abort();
-            self.fail(server, &McpError::Cancelled);
-            return Err(McpError::Cancelled);
-        }
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -691,78 +585,58 @@ impl McpRuntime {
                 self.interaction(),
             ) => result,
         };
-        watchdog.abort();
-        if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
-            if let Ok(client) = result {
-                let _ = client.shutdown().await;
-            }
-            self.fail(server, &McpError::Cancelled);
-            return Err(McpError::Cancelled);
-        }
-        match result {
-            Ok(client) => match client.registrations() {
-                Ok(registrations) => {
-                    let mut stale = false;
-                    let (late, excluded) = {
-                        let mut state = self.inner.lock_state();
-                        if state.epoch != epoch || self.inner.lifetime.is_cancelled() {
-                            stale = true;
-                            (vec![client.clone()], true)
+        let mut late = Vec::new();
+        let outcome = {
+            let mut state = self.inner.lock_state();
+            let current = attempt.owns(&state, server);
+            if !current || cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
+                if let Ok(client) = result {
+                    late.push(client);
+                }
+                if current {
+                    fail_slot(&mut state, server, &McpError::Cancelled);
+                    state.generation = state.generation.saturating_add(1);
+                }
+                Err(McpError::Cancelled)
+            } else {
+                let ready = result.and_then(|client| match client.registrations() {
+                    Ok(registrations) => Ok((client, registrations)),
+                    Err(err) => {
+                        late.push(client);
+                        Err(err)
+                    }
+                });
+                match ready {
+                    Ok((client, registrations)) => {
+                        set_ready(&mut state, server, client, registrations);
+                        late.extend(commit_catalog_changes(
+                            &mut state,
+                            &BTreeSet::from([server.to_owned()]),
+                        ));
+                        if state.servers[server].status != McpServerStatus::Ready {
+                            Err(McpError::CatalogLimit(format!(
+                                "server '{server}' excluded by session catalog limits"
+                            )))
                         } else {
-                            set_ready(
-                                &mut state,
-                                server.to_string(),
-                                client.clone(),
-                                registrations,
-                            );
-                            let protected = state
-                                .servers
-                                .iter()
-                                .filter(|(name, slot)| {
-                                    slot.status == McpServerStatus::Ready && *name != server
-                                })
-                                .map(|(name, _)| name.clone())
-                                .collect();
-                            let late = apply_session_catalog_limits(&mut state, &protected);
-                            let excluded = state
-                                .servers
-                                .get(server)
-                                .is_some_and(|slot| slot.status != McpServerStatus::Ready);
-                            state.dirty.remove(server);
-                            state.generation = state.generation.saturating_add(1);
-                            (late, excluded)
+                            Ok(())
                         }
-                    };
-                    close_late(late).await;
-                    if stale {
-                        return Err(McpError::Cancelled);
                     }
-                    if excluded {
-                        return Err(McpError::CatalogLimit(format!(
-                            "server '{server}' excluded by session catalog limits"
-                        )));
+                    Err(err) => {
+                        fail_slot(&mut state, server, &err);
+                        state.generation = state.generation.saturating_add(1);
+                        Err(err)
                     }
-                    watch_list_changed(&self.inner, server, &client);
-                    Ok(())
                 }
-                Err(err) => {
-                    let _ = client.shutdown().await;
-                    self.fail(server, &err);
-                    Err(err)
-                }
-            },
-            Err(err) => {
-                self.fail(server, &err);
-                Err(err)
             }
-        }
+        };
+        drop(attempt);
+        close_late(late).await;
+        outcome
     }
 
     pub async fn shutdown(&self) -> Result<(), McpError> {
         let clients = {
             let mut state = self.inner.lock_state();
-            state.epoch = state.epoch.saturating_add(1);
-            state.dirty.clear();
             let mut clients = Vec::new();
             for slot in state.servers.values_mut() {
                 if let Some(client) = slot.client.take() {
@@ -779,76 +653,81 @@ impl McpRuntime {
         close_late(clients).await;
         Ok(())
     }
+}
 
-    fn fail(&self, server: &str, err: &McpError) {
+// Only the attempt that put a slot into Connecting may publish its outcome
+// or undo that transition when its future is dropped.
+struct ConnectionAttempt<'a> {
+    inner: &'a Inner,
+    id: u64,
+}
+
+impl ConnectionAttempt<'_> {
+    fn owns(&self, state: &RuntimeState, name: &str) -> bool {
+        state.servers.get(name).is_some_and(|slot| {
+            slot.attempt == self.id && slot.status == McpServerStatus::Connecting
+        })
+    }
+}
+
+impl Drop for ConnectionAttempt<'_> {
+    fn drop(&mut self) {
         let mut state = self.inner.lock_state();
-        fail_slot(&mut state, server, err);
-        state.generation = state.generation.saturating_add(1);
+        // Abandoning an unfinished future clears its in-progress state only.
+        // A new generation must correspond to a completed catalog decision.
+        for slot in state.servers.values_mut() {
+            if slot.attempt == self.id && slot.status == McpServerStatus::Connecting {
+                slot.status = McpServerStatus::Stopped;
+            }
+        }
     }
 }
 
 impl Inner {
+    fn begin_connect<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> (ConnectionAttempt<'_>, Vec<Arc<McpClient>>) {
+        let mut state = self.lock_state();
+        state.next_attempt = state.next_attempt.wrapping_add(1);
+        let id = state.next_attempt;
+        let mut old = Vec::new();
+        for name in names {
+            if let Some(slot) = state.servers.get_mut(name) {
+                slot.attempt = id;
+                slot.status = McpServerStatus::Connecting;
+                slot.last_error = None;
+                slot.registrations.clear();
+                old.extend(slot.client.take());
+            }
+        }
+        (ConnectionAttempt { inner: self, id }, old)
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         // A receive-channel failure is a real transport failure, even if no
         // subsequent tool call has yet surfaced it. Never publish a stale Ready
         // catalog after the rmcp service has stopped accepting messages.
-        let failed: Vec<_> = state
-            .servers
-            .iter_mut()
-            .filter_map(|(name, slot)| {
-                if slot.status == McpServerStatus::Ready
-                    && slot
-                        .client
-                        .as_ref()
-                        .is_some_and(|client| client.is_transport_closed())
-                {
-                    slot.status = McpServerStatus::Failed;
-                    slot.registrations.clear();
-                    slot.last_error =
-                        Some("MCP transport closed; explicit reconnect required".into());
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !failed.is_empty() {
-            for name in failed {
-                state.dirty.remove(&name);
+        let mut failed = false;
+        for slot in state.servers.values_mut() {
+            if slot.status == McpServerStatus::Ready
+                && slot
+                    .client
+                    .as_ref()
+                    .is_some_and(|client| client.is_transport_closed())
+            {
+                slot.status = McpServerStatus::Failed;
+                slot.registrations.clear();
+                slot.last_error = Some("MCP transport closed; explicit reconnect required".into());
+                failed = true;
             }
+        }
+        if failed {
             state.generation = state.generation.saturating_add(1);
         }
         state
     }
-
-    fn mark_dirty(&self, server: &str) {
-        let mut state = self.lock_state();
-        if state
-            .servers
-            .get(server)
-            .is_some_and(|slot| slot.status == McpServerStatus::Ready)
-        {
-            state.dirty.insert(server.to_string());
-        }
-    }
-}
-
-fn watch_list_changed(inner: &Arc<Inner>, name: &str, client: &Arc<McpClient>) {
-    let mut rx = client.list_changed();
-    if *rx.borrow() > 0 {
-        inner.mark_dirty(name);
-    }
-    let inner = Arc::clone(inner);
-    let name = name.to_string();
-    tokio::spawn(async move {
-        loop {
-            if rx.changed().await.is_err() {
-                break;
-            }
-            inner.mark_dirty(&name);
-        }
-    });
 }
 
 impl McpRuntimeSnapshot {
@@ -877,19 +756,18 @@ impl McpRuntimeSnapshot {
 
 fn set_ready(
     state: &mut RuntimeState,
-    name: String,
+    name: &str,
     client: Arc<McpClient>,
     registrations: Vec<RegisteredTool>,
 ) {
     let diagnostics = client.catalog_diagnostics();
     let role = client.role();
-    let slot = state.servers.entry(name).or_insert_with(|| ServerSlot {
-        status: McpServerStatus::Stopped,
-        role,
-        client: None,
-        registrations: Vec::new(),
-        last_error: None,
-    });
+    let slot = state
+        .servers
+        .get_mut(name)
+        .expect("connection attempt owns a configured server");
+    slot.refreshed = CatalogVersion::default();
+    slot.manual_changes = 0;
     slot.role = role;
     slot.status = McpServerStatus::Ready;
     slot.client = Some(client);
@@ -905,27 +783,6 @@ fn ready_last_error(diagnostics: &[String]) -> Option<String> {
     }
 }
 
-fn set_status(
-    state: &mut RuntimeState,
-    name: &str,
-    status: McpServerStatus,
-    registrations: Vec<RegisteredTool>,
-) {
-    if let Some(slot) = state.servers.get_mut(name) {
-        slot.status = status;
-        slot.registrations = registrations;
-        if !matches!(status, McpServerStatus::Ready) {
-            slot.client = None;
-        }
-        if matches!(
-            status,
-            McpServerStatus::Ready | McpServerStatus::Connecting | McpServerStatus::Disabled
-        ) {
-            slot.last_error = None;
-        }
-    }
-}
-
 fn fail_slot(state: &mut RuntimeState, name: &str, err: &McpError) {
     let status = status_from_error(err);
     if let Some(slot) = state.servers.get_mut(name) {
@@ -934,7 +791,6 @@ fn fail_slot(state: &mut RuntimeState, name: &str, err: &McpError) {
         slot.client = None;
         slot.last_error = Some(redact_status_error(&err.to_string()));
     }
-    state.dirty.remove(name);
 }
 
 pub fn redact_status_error(text: &str) -> String {
@@ -985,16 +841,6 @@ fn status_from_error(err: &McpError) -> McpServerStatus {
     }
 }
 
-fn connect_abort_error(init_cancel: &CancellationToken, lifetime: &CancellationToken) -> McpError {
-    if lifetime.is_cancelled() {
-        McpError::Cancelled
-    } else if init_cancel.is_cancelled() {
-        McpError::Timeout
-    } else {
-        McpError::Cancelled
-    }
-}
-
 fn registration_schema_bytes(registered: &RegisteredTool) -> usize {
     let spec = registered.tool.definition();
     spec.description.len()
@@ -1003,17 +849,19 @@ fn registration_schema_bytes(registered: &RegisteredTool) -> usize {
             .unwrap_or(0)
 }
 
-fn apply_session_catalog_limits(
+fn commit_catalog_changes(
     state: &mut RuntimeState,
-    protected: &BTreeSet<String>,
+    touched: &BTreeSet<String>,
 ) -> Vec<Arc<McpClient>> {
+    state.generation = state.generation.saturating_add(1);
+    // Reserve capacity for unaffected servers before checking changed catalogs.
     let mut total_tools = 0usize;
     let mut total_bytes = 0usize;
-    for name in protected {
-        let Some(slot) = state.servers.get(name) else {
-            continue;
-        };
-        if slot.status != McpServerStatus::Ready || slot.role != McpServerRole::ModelTools {
+    for (name, slot) in &state.servers {
+        if touched.contains(name)
+            || slot.status != McpServerStatus::Ready
+            || slot.role != McpServerRole::ModelTools
+        {
             continue;
         }
         total_tools = total_tools.saturating_add(slot.registrations.len());
@@ -1025,11 +873,9 @@ fn apply_session_catalog_limits(
         );
     }
     let mut rejected = Vec::new();
-    for (name, slot) in state.servers.iter() {
-        if slot.status != McpServerStatus::Ready
-            || slot.role != McpServerRole::ModelTools
-            || protected.contains(name)
-        {
+    for name in touched {
+        let slot = &state.servers[name];
+        if slot.status != McpServerStatus::Ready || slot.role != McpServerRole::ModelTools {
             continue;
         }
         let server_bytes = slot

@@ -188,7 +188,7 @@ fn run_masked_login_with_handoff(request: &LoginRequest, handoff: Option<&str>) 
             return 2;
         }
     };
-    match read_and_maybe_save(request, tty, handoff) {
+    match read_and_maybe_save(request, &tty, handoff) {
         Ok(true) => 0,
         Ok(false) => 2,
         Err(error) => {
@@ -200,15 +200,19 @@ fn run_masked_login_with_handoff(request: &LoginRequest, handoff: Option<&str>) 
 
 fn read_and_maybe_save(
     request: &LoginRequest,
-    mut tty: std::fs::File,
+    mut tty: &std::fs::File,
     handoff: Option<&str>,
 ) -> Result<bool, String> {
-    let _echo = EchoGuard::disable(tty.try_clone().map_err(|err| err.to_string())?)?;
+    // Echo restoration and signal dispositions are process-wide. A second
+    // prompt must not replace them while the first login is reading.
+    static LOGIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _login = LOGIN.lock().unwrap_or_else(|err| err.into_inner());
+    let echo = EchoGuard::disable(tty)?;
     write!(tty, "API key for {}: ", request.provider).map_err(|err| err.to_string())?;
     tty.flush().map_err(|err| err.to_string())?;
     let key = read_secret(&mut tty)?;
     writeln!(tty).map_err(|err| err.to_string())?;
-    drop(_echo);
+    drop(echo);
     if key.is_empty() {
         return Ok(false);
     }
@@ -405,19 +409,20 @@ fn pop_scalar(bytes: &mut Vec<u8>) {
 #[cfg(unix)]
 const GUARDED_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
-struct EchoGuard {
-    fd: i32,
+struct EchoGuard<'a> {
+    tty: &'a std::fs::File,
+    #[cfg(unix)]
     original: libc::termios,
     #[cfg(unix)]
     previous_actions: [(libc::c_int, libc::sigaction); 3],
 }
 
-impl EchoGuard {
-    fn disable(file: std::fs::File) -> Result<Self, String> {
+impl<'a> EchoGuard<'a> {
+    fn disable(tty: &'a std::fs::File) -> Result<Self, String> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
+            let fd = tty.as_raw_fd();
             let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
             if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
                 return Err("terminal login requires a TTY".into());
@@ -427,7 +432,6 @@ impl EchoGuard {
             if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
                 return Err("terminal login requires a TTY".into());
             }
-            std::mem::forget(file);
             let mut previous_actions = [(0, unsafe { std::mem::zeroed() }); 3];
             unsafe {
                 std::ptr::addr_of_mut!(RESTORE_TERM).write(original);
@@ -443,29 +447,29 @@ impl EchoGuard {
                 }
             }
             Ok(Self {
-                fd,
+                tty,
                 original,
                 previous_actions,
             })
         }
         #[cfg(not(unix))]
         {
-            let _ = file;
+            let _ = tty;
             Err("terminal login requires a TTY".into())
         }
     }
 }
 
-impl Drop for EchoGuard {
+impl Drop for EchoGuard<'_> {
     fn drop(&mut self) {
         #[cfg(unix)]
         unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            use std::os::fd::AsRawFd;
+            libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.original);
             RESTORE_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
             for (sig, prev) in &self.previous_actions {
                 libc::sigaction(*sig, prev, std::ptr::null_mut());
             }
-            libc::close(self.fd);
         }
     }
 }

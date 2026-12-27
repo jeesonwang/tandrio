@@ -943,6 +943,7 @@ async fn standard_prompt_is_rejected_while_busy() {
         .map(|counter| counter.load(Ordering::SeqCst))
         .sum();
     assert_eq!(calls, 1, "help must not sample");
+    rig.close_session(&session).await;
 
     let home = tempfile::tempdir().expect("home");
     let probes = Probes::new();
@@ -986,6 +987,7 @@ async fn standard_prompt_is_rejected_while_busy() {
     );
     assert!(during.to_string().contains("active prompt"), "{during}");
     assert_eq!(probes.calls(), 0, "the rejected prompt must not sample");
+    rig.close_session(&session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1146,6 +1148,7 @@ async fn exit_keeps_the_sampler_gate_until_close_finishes() {
         queued.get("error").is_some() || queued["result"]["accepted"] == false,
         "{queued}"
     );
+    wait_until(|| rig.session_count() == 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1509,6 +1512,7 @@ async fn queue_during_running_prompt_stays_inside_the_foreground_gate() {
         after["result"]["messageId"].is_string(),
         "the foreground slot must be free after the queued turn is written: {after}"
     );
+    rig.close_session(&session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1663,6 +1667,7 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
         after["result"]["messageId"].is_string(),
         "foreground busy must not stay taken: {after} {queued} {during}"
     );
+    rig.close_session(&session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

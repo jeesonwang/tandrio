@@ -108,7 +108,9 @@ fn append_call_log(name: &str) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "{name}");
+        // Concurrent fixture processes share this append-only log. Write the
+        // record and newline together so two launches cannot merge into one.
+        let _ = file.write_all(format!("{name}\n").as_bytes());
     }
 }
 

@@ -11,7 +11,7 @@ description = "Agent definition, system prompt assembly, and AGENTS.md loading f
 [dependencies]
 chrono = { workspace = true }
 jsonschema = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 skills = { path = "../skills" }

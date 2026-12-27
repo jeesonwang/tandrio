@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use rmcp::model::{
     ClientRequest, ListToolsRequest, ListToolsResult, PaginatedRequestParams, ServerResult, Tool,
 };
-use rmcp::service::{Peer, PeerRequestOptions, RoleClient, ServiceError};
+use rmcp::service::{Peer, RoleClient, ServiceError};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::McpError;
@@ -273,38 +273,17 @@ async fn list_tools_page(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<ListToolsResult, McpError> {
-    if cancel.is_cancelled() {
-        return Err(McpError::Cancelled);
-    }
-    let handle = peer
-        .send_cancellable_request(
-            ClientRequest::ListToolsRequest(ListToolsRequest {
-                method: Default::default(),
-                params,
-                extensions: Default::default(),
-            }),
-            PeerRequestOptions::with_timeout(timeout),
-        )
+    let request = ClientRequest::ListToolsRequest(ListToolsRequest {
+        method: Default::default(),
+        params,
+        extensions: Default::default(),
+    });
+    let response = crate::client::request_with_timeout(peer, request, timeout, cancel, None, None)
         .await
         .map_err(|err| map_service_error(false, err))?;
-    let notify_peer = handle.peer.clone();
-    let request_id = handle.id.clone();
-    let outcome = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => None,
-        result = handle.await_response() => Some(result),
-    };
-    match outcome {
-        Some(Ok(ServerResult::ListToolsResult(result))) => Ok(result),
-        Some(Ok(_)) => Err(McpError::Transport("unexpected tools/list response".into())),
-        Some(Err(err)) => Err(map_service_error(false, err)),
-        None => {
-            tokio::spawn(async move {
-                crate::client::notify_request_cancelled(&notify_peer, request_id, "cancelled")
-                    .await;
-            });
-            Err(McpError::Cancelled)
-        }
+    match response {
+        ServerResult::ListToolsResult(result) => Ok(result),
+        _ => Err(McpError::Transport("unexpected tools/list response".into())),
     }
 }
 

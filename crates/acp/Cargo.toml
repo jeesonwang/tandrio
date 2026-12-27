@@ -45,14 +45,17 @@ sampler = { path = "../sampler" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shell = { path = "../shell" }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tools = { path = "../tools" }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 acp = { path = ".", features = ["test-support"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true, features = ["compat"] }
 toml = { workspace = true }

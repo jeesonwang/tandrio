@@ -472,6 +472,7 @@ async fn wire_same_batch_prompt_keeps_config_pending_until_worker_stops() {
             !premature,
             "same batch config must follow the admitted prompt's sampling snapshot"
         );
+        rig.close_session(&session).await;
     }
 }
 

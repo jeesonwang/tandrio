@@ -7359,6 +7359,7 @@ async fn sibling_write_invalidates_another_childs_shared_file_baseline() {
         [(Some("/root/writer".into()), "write_file".into())]
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    crate::temp_session::retire_test_session(&fixture.root_handle).await;
 }
 
 // ============================================================================

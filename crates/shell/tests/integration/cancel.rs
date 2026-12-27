@@ -1,3 +1,4 @@
+use crate::temp_session::TempSession;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,10 +12,7 @@ use tokio::time::timeout;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedResponse};
-use shell::{
-    AgentHost, FollowUpRoute, SessionCommand, SessionEvent, SessionHandle, SessionWiring,
-    TurnOutcome,
-};
+use shell::{AgentHost, FollowUpRoute, SessionCommand, SessionEvent, SessionWiring, TurnOutcome};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 
 fn test_wiring() -> SessionWiring {
@@ -146,7 +144,7 @@ fn jsonl_has_cancelled_tool_result(raw: &str) -> bool {
 }
 
 struct Spawned {
-    handle: SessionHandle,
+    handle: TempSession,
     chat: ChatStateHandle,
     cwd: PathBuf,
 }
@@ -155,8 +153,9 @@ async fn spawn_session_with_chat(
     sampler: SamplerHandle,
     permission: Arc<dyn PermissionHandle>,
     chat: ChatStateHandle,
-    cwd: PathBuf,
+    dir: tempfile::TempDir,
 ) -> Spawned {
+    let cwd = dir.path().to_path_buf();
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
         sampler,
@@ -164,7 +163,11 @@ async fn spawn_session_with_chat(
         permission,
         test_wiring(),
     );
-    Spawned { handle, chat, cwd }
+    Spawned {
+        handle: TempSession::new(handle, dir),
+        chat,
+        cwd,
+    }
 }
 
 async fn spawn_session_with(
@@ -176,11 +179,10 @@ async fn spawn_session_with(
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    std::mem::forget(dir);
-    spawn_session_with_chat(sampler, permission, chat, cwd).await
+    spawn_session_with_chat(sampler, permission, chat, dir).await
 }
 
-async fn spawn_session_with_sampler(sampler: SamplerHandle) -> SessionHandle {
+async fn spawn_session_with_sampler(sampler: SamplerHandle) -> TempSession {
     spawn_session_with(sampler, Arc::new(AtomicPermission::deny_by_default()))
         .await
         .handle
@@ -188,7 +190,7 @@ async fn spawn_session_with_sampler(sampler: SamplerHandle) -> SessionHandle {
 
 async fn spawn_session_with_sampler_and_chat(
     sampler: SamplerHandle,
-) -> (SessionHandle, ChatStateHandle) {
+) -> (TempSession, ChatStateHandle) {
     let spawned = spawn_session_with(sampler, Arc::new(AtomicPermission::deny_by_default())).await;
     (spawned.handle, spawned.chat)
 }
@@ -453,9 +455,7 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
             r#"{"file_path":"tmp/x","content":"secret"}"#,
         )],
     )]);
-    let cwd = dir.path().to_path_buf();
-    std::mem::forget(dir);
-    let spawned = spawn_session_with_chat(sampler, perm.clone(), chat, cwd).await;
+    let spawned = spawn_session_with_chat(sampler, perm.clone(), chat, dir).await;
     let mut ev = spawned.handle.subscribe().unwrap();
     let (ptx, prx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {

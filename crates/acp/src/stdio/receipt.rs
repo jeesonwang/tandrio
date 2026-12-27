@@ -39,6 +39,8 @@ struct State {
     pending: AtomicUsize,
     failed: AtomicUsize,
     io_failed: AtomicUsize,
+    #[cfg(unix)]
+    stop_input: AtomicBool,
     soft_exceeded: AtomicBool,
     joined: AtomicBool,
     thread_failed: AtomicBool,
@@ -97,6 +99,8 @@ impl Receipt {
             pending: AtomicUsize::new(3),
             failed: AtomicUsize::new(0),
             io_failed: AtomicUsize::new(0),
+            #[cfg(unix)]
+            stop_input: AtomicBool::new(false),
             soft_exceeded: AtomicBool::new(false),
             joined: AtomicBool::new(false),
             thread_failed: AtomicBool::new(false),
@@ -122,6 +126,16 @@ impl Receipt {
 
     pub(crate) fn generation(&self) -> usize {
         self.state().generation
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn request_input_stop(&self) {
+        self.state().stop_input.store(true, Ordering::Release);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn input_stop_requested(&self) -> bool {
+        self.state().stop_input.load(Ordering::Acquire)
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {

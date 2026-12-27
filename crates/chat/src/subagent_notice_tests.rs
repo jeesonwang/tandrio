@@ -72,12 +72,11 @@ fn call(id: &str) -> ToolCall {
     }
 }
 
-async fn open_chat() -> ChatStateHandle {
+async fn open_chat() -> (ChatStateHandle, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("notice.jsonl");
-    // Keep the directory alive for the handle by leaking it. Tests are short-lived.
-    let _ = Box::leak(Box::new(dir));
-    ChatStateHandle::spawn(path, "sys".into()).await.unwrap()
+    let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+    (chat, dir)
 }
 
 fn complete(total: u64) -> TokenUsage {
@@ -97,7 +96,7 @@ fn budget(window: u64, estimate: u64) -> CompactCommitBudget {
 
 #[tokio::test]
 async fn subagent_notice_preserves_tool_pairing() {
-    let chat = open_chat().await;
+    let (chat, _chat_dir) = open_chat().await;
     chat.push_user_message("ask".into()).await.unwrap();
     chat.push_item(ConversationItem::assistant(
         "calls",
@@ -164,7 +163,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     assert_eq!(duplicate.notice_seq, first.notice_seq);
     assert_eq!(notices(&reloaded.items().await.unwrap()).len(), 2);
 
-    let broken = open_chat().await;
+    let (broken, _broken_dir) = open_chat().await;
     broken
         .push_item(ConversationItem::assistant("calls", vec![call("only")]))
         .await
@@ -195,7 +194,7 @@ async fn subagent_notice_preserves_tool_pairing() {
 
 #[tokio::test]
 async fn subagent_notice_preserves_inflight_usage() {
-    let chat = open_chat().await;
+    let (chat, _chat_dir) = open_chat().await;
     chat.push_user_message("ask".into()).await.unwrap();
     let built = chat.build_request(Vec::new(), scope()).await.unwrap();
     let anchor: RequestAnchor = built.anchor.clone();
@@ -252,7 +251,7 @@ async fn subagent_notice_preserves_inflight_usage() {
     assert_eq!(second.estimated_since_model, 0);
     assert_eq!(second.authoritative_notice_seq, next.anchor.notice_seq);
 
-    let missing = open_chat().await;
+    let (missing, _missing_dir) = open_chat().await;
     missing.push_user_message("ask".into()).await.unwrap();
     let built = missing.build_request(Vec::new(), scope()).await.unwrap();
     missing
@@ -269,7 +268,7 @@ async fn subagent_notice_preserves_inflight_usage() {
     let full = crate::estimate_items_tokens(&missing.items().await.unwrap());
     assert_eq!(ledger.effective_input_tokens(full), full);
 
-    let stale = open_chat().await;
+    let (stale, _stale_dir) = open_chat().await;
     stale.push_user_message("ask".into()).await.unwrap();
     let built = stale.build_request(Vec::new(), scope()).await.unwrap();
     stale.push_user_message("edit".into()).await.unwrap();
@@ -288,7 +287,7 @@ async fn subagent_notice_preserves_inflight_usage() {
         None
     );
 
-    let failed = open_chat().await;
+    let (failed, _failed_dir) = open_chat().await;
     failed.push_user_message("ask".into()).await.unwrap();
     let built = failed.build_request(Vec::new(), scope()).await.unwrap();
     let kept = failed
@@ -318,7 +317,7 @@ async fn subagent_notice_preserves_inflight_usage() {
 
 #[tokio::test]
 async fn incomplete_usage_drops_stale_authoritative_total() {
-    let chat = open_chat().await;
+    let (chat, _chat_dir) = open_chat().await;
     chat.push_user_message("ask".into()).await.unwrap();
     let built = chat.build_request(Vec::new(), scope()).await.unwrap();
     chat.commit_sample(
@@ -419,7 +418,7 @@ async fn prompt_index_repair_keeps_notice_receipts() {
 
 #[tokio::test]
 async fn subagent_notice_commit_sample_is_atomic() {
-    let chat = open_chat().await;
+    let (chat, _chat_dir) = open_chat().await;
     chat.push_user_message("ask".into()).await.unwrap();
     let built = chat.build_request(Vec::new(), scope()).await.unwrap();
     let kept = chat
@@ -503,7 +502,7 @@ async fn subagent_notice_commit_sample_is_atomic() {
 
 #[tokio::test]
 async fn subagent_notice_survives_commit_rules() {
-    let chat = open_chat().await;
+    let (chat, _chat_dir) = open_chat().await;
     chat.push_user_message("early".into()).await.unwrap();
     chat.push_item(ConversationItem::assistant("old", Vec::new()))
         .await
@@ -576,7 +575,7 @@ async fn subagent_notice_survives_commit_rules() {
         .unwrap();
     assert_eq!(replay.notice_seq, early.notice_seq);
 
-    let race = open_chat().await;
+    let (race, _race_dir) = open_chat().await;
     race.push_user_message("early".into()).await.unwrap();
     race.push_user_message("tail".into()).await.unwrap();
     let snapshot = race.snapshot_for_compact().await.unwrap();
@@ -601,7 +600,7 @@ async fn subagent_notice_survives_commit_rules() {
         .iter()
         .any(|notice| notice.notice_seq == kept.notice_seq));
 
-    let sized = open_chat().await;
+    let (sized, _sized_dir) = open_chat().await;
     sized.push_user_message("early".into()).await.unwrap();
     sized.push_user_message("tail".into()).await.unwrap();
     let snapshot = sized.snapshot_for_compact().await.unwrap();
@@ -625,7 +624,7 @@ async fn subagent_notice_survives_commit_rules() {
         .iter()
         .any(|notice| notice.notice_seq == kept.notice_seq));
 
-    let fault = open_chat().await;
+    let (fault, _fault_dir) = open_chat().await;
     fault.push_user_message("early".into()).await.unwrap();
     fault.push_user_message("tail".into()).await.unwrap();
     let snapshot = fault.snapshot_for_compact().await.unwrap();
@@ -1392,7 +1391,7 @@ async fn append_agent_message_dedups_by_message_id_and_turn_result_and_upgrades_
 
     // 3. TokenLedger::restore_against_items counts AgentMessage with notice_seq > authoritative_notice_seq
     //    and never double-counts post-anchor AgentMessage items in tail.
-    let ledger_chat = open_chat().await;
+    let (ledger_chat, _ledger_chat_dir) = open_chat().await;
     ledger_chat.push_user_message("ask".into()).await.unwrap();
     let built = ledger_chat
         .build_request(Vec::new(), scope())
@@ -2342,7 +2341,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
 
 #[tokio::test]
 async fn forked_aborted_unpaired_tool_call_compacts_without_concurrent_mutation() {
-    let chat = open_chat().await;
+    let (chat, _chat_dir) = open_chat().await;
     chat.push_user_message("parent task".into()).await.unwrap();
     chat.push_item(ConversationItem::assistant(
         "running tool",
@@ -3720,7 +3719,7 @@ fn bg_contract_rewind_proofs_partial_compaction() {
 
 #[tokio::test]
 async fn bg_contract_report_wire_history() {
-    let chat = open_chat().await;
+    let (chat, _chat_dir) = open_chat().await;
     let mut message = draft("agent", "t1", "{}");
     message.background_tasks = Some(
         serde_json::from_value(
@@ -3753,7 +3752,7 @@ async fn bg_contract_report_wire_history() {
 
 #[tokio::test]
 async fn bg_contract_parent_receipt() {
-    let chat = open_chat().await;
+    let (chat, _chat_dir) = open_chat().await;
     let mut message = draft("agent", "t1", "{}");
     message.background_tasks = Some(
         serde_json::from_value(

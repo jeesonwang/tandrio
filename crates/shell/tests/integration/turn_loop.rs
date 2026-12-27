@@ -1,3 +1,4 @@
+use crate::temp_session::TempSession;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,7 +267,7 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
 async fn spawn_session_with(
     scripts: Vec<ScriptedResponse>,
     permission: Arc<dyn PermissionHandle>,
-) -> (SessionHandle, ScriptedProbe, PathBuf) {
+) -> (TempSession, ScriptedProbe, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
@@ -276,11 +277,10 @@ async fn spawn_session_with(
     let (sampler, probe) = scripted_handle(scripts);
     let handle =
         AgentHost::new_session_with_handles(cwd.clone(), sampler, chat, permission, test_wiring());
-    std::mem::forget(dir);
-    (handle, probe, cwd)
+    (TempSession::new(handle, dir), probe, cwd)
 }
 
-async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (SessionHandle, ScriptedProbe, PathBuf) {
+async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (TempSession, ScriptedProbe, PathBuf) {
     spawn_session_with(scripts, Arc::new(AtomicPermission::deny_by_default())).await
 }
 
@@ -744,7 +744,7 @@ async fn spawn_session_with_max_turns(
     scripts: Vec<ScriptedResponse>,
     permission: Arc<dyn PermissionHandle>,
     max_turns: Option<u32>,
-) -> (SessionHandle, ScriptedProbe, PathBuf) {
+) -> (TempSession, ScriptedProbe, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
@@ -760,8 +760,7 @@ async fn spawn_session_with_max_turns(
         test_wiring(),
         max_turns,
     );
-    std::mem::forget(dir);
-    (handle, probe, cwd)
+    (TempSession::new(handle, dir), probe, cwd)
 }
 
 #[tokio::test]
@@ -1050,7 +1049,7 @@ async fn context_snapshot_rejects_window_change_during_async_read() {
 
 async fn spawn_session_with_chat(
     scripts: Vec<ScriptedResponse>,
-) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
+) -> (TempSession, ScriptedProbe, ChatStateHandle) {
     let (handle, probe, chat, _sampler) = spawn_session_with_chat_and_sampler(scripts).await;
     (handle, probe, chat)
 }
@@ -1058,7 +1057,7 @@ async fn spawn_session_with_chat(
 async fn spawn_session_with_chat_and_sampler(
     scripts: Vec<ScriptedResponse>,
 ) -> (
-    SessionHandle,
+    TempSession,
     ScriptedProbe,
     ChatStateHandle,
     sampler::SamplerHandle,
@@ -1078,14 +1077,13 @@ async fn spawn_session_with_chat_and_sampler(
         Arc::new(AtomicPermission::deny_by_default()),
         test_wiring(),
     );
-    std::mem::forget(dir);
-    (handle, probe, chat, sampler_for_test)
+    (TempSession::new(handle, dir), probe, chat, sampler_for_test)
 }
 
 async fn spawn_session_with_chat_context(
     scripts: Vec<ScriptedResponse>,
     context_window: u64,
-) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
+) -> (TempSession, ScriptedProbe, ChatStateHandle) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
@@ -1100,15 +1098,14 @@ async fn spawn_session_with_chat_context(
         Arc::new(AtomicPermission::deny_by_default()),
         test_wiring(),
     );
-    std::mem::forget(dir);
-    (handle, probe, chat)
+    (TempSession::new(handle, dir), probe, chat)
 }
 
 async fn spawn_session_with_chat_context_perm(
     scripts: Vec<ScriptedResponse>,
     context_window: u64,
     permission: Arc<dyn PermissionHandle>,
-) -> (SessionHandle, ScriptedProbe, ChatStateHandle, PathBuf) {
+) -> (TempSession, ScriptedProbe, ChatStateHandle, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
@@ -1123,8 +1120,7 @@ async fn spawn_session_with_chat_context_perm(
         permission,
         test_wiring(),
     );
-    std::mem::forget(dir);
-    (handle, probe, chat, cwd)
+    (TempSession::new(handle, dir), probe, chat, cwd)
 }
 
 async fn seed_user_turns_with(chat: &ChatStateHandle, n: usize, assistant_content: &str) {
@@ -3882,105 +3878,107 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
         .expect("abort while idle must start original head A");
 }
 
-#[tokio::test]
-async fn abort_edit_drain_false_clears_hold_without_starting() {
+async fn abort_edit_without_drain(
+    intervening_turn: Option<ScriptedResponse>,
+) -> (
+    TempSession,
+    SessionEventReceiver,
+    Arc<Notify>,
+    oneshot::Receiver<TurnOutcome>,
+) {
     let started_c = Arc::new(Notify::new());
     let release_c = Arc::new(Notify::new());
     let started_a = Arc::new(Notify::new());
-    let (h, _, _) = spawn_session(vec![
-        ScriptedResponse::Gated {
-            started: started_c.clone(),
-            release: release_c.clone(),
-            events: vec![completed_event("from-c")],
-        },
-        ScriptedResponse::Gated {
-            started: started_a.clone(),
-            release: Arc::new(Notify::new()),
-            events: vec![completed_event("from-a")],
-        },
-    ])
-    .await;
+    let mut scripts = vec![ScriptedResponse::Gated {
+        started: started_c.clone(),
+        release: release_c.clone(),
+        events: vec![completed_event("from-c")],
+    }];
+    scripts.extend(intervening_turn);
+    scripts.push(gated_until_cancel(started_a.clone()));
+    let (h, _, _) = spawn_session(scripts).await;
     let mut ev = h.subscribe().unwrap();
-    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
+    let c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
     timeout(Duration::from_secs(2), started_c.notified())
         .await
         .unwrap();
-    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
+    let mut a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
     wait_queue_state(&mut ev, |running, queued| {
-        running.as_deref() == Some("C") && queued.len() == 1
+        running.as_deref() == Some("C") && queued.len() == 1 && queued[0].prompt_id == "A"
     })
     .await;
-    h.send(SessionCommand::QueueBeginEdit {
-        prompt_id: "A".into(),
-    });
+    h.queue_begin_edit("A".into());
     release_c.notify_one();
     wait_queue_state(&mut ev, |running, queued| {
         running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
     })
     .await;
-    h.send(SessionCommand::QueueAbortEdit { drain: false });
+    assert_eq!(
+        timeout(Duration::from_secs(2), c_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-c".into()
+        }
+    );
+    h.queue_abort_edit(false);
+    // ReadConfig uses the same mailbox. Start the observation after Abort(false).
+    timeout(Duration::from_secs(2), h.config_snapshot())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(timeout(Duration::from_millis(200), started_a.notified())
         .await
         .is_err());
-    h.send(SessionCommand::QueueAbortEdit { drain: true });
-    timeout(Duration::from_secs(2), started_a.notified())
-        .await
-        .expect("Abort(true) still starts the head");
-    h.send(SessionCommand::Shutdown);
+    assert!(h.running_turn().is_none());
+    assert_eq!(&h.queued_previews()[..], ["first-queued"]);
+    assert!(matches!(
+        a_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    // New prompts need a live subscriber until the session is retired.
+    (h, ev, started_a, a_rx)
+}
+
+async fn assert_head_started(
+    h: TempSession,
+    started: Arc<Notify>,
+    mut reply: oneshot::Receiver<TurnOutcome>,
+) {
+    let sampled = timeout(Duration::from_secs(2), started.notified()).await;
+    let running = h.running_turn();
+    let outcome = reply.try_recv();
+    h.close().await;
+    assert!(
+        sampled.is_ok() && running.as_ref().is_some_and(|key| key.prompt_id == "A"),
+        "expected queued A to start sampling, running={running:?}, outcome={outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn abort_edit_drain_false_clears_hold_without_starting() {
+    let (h, _events, started_a, a_rx) = abort_edit_without_drain(None).await;
+    h.queue_abort_edit(true);
+    assert_head_started(h, started_a, a_rx).await;
 }
 
 #[tokio::test]
 async fn abort_edit_drain_false_then_completed_turn_starts_head() {
-    let started_c = Arc::new(Notify::new());
-    let release_c = Arc::new(Notify::new());
     let started_d = Arc::new(Notify::new());
     let release_d = Arc::new(Notify::new());
-    let started_a = Arc::new(Notify::new());
-    let (h, _, _) = spawn_session(vec![
-        ScriptedResponse::Gated {
-            started: started_c.clone(),
-            release: release_c.clone(),
-            events: vec![completed_event("from-c")],
-        },
-        ScriptedResponse::Gated {
-            started: started_d.clone(),
-            release: release_d.clone(),
-            events: vec![completed_event("from-d")],
-        },
-        ScriptedResponse::Gated {
-            started: started_a.clone(),
-            release: Arc::new(Notify::new()),
-            events: vec![completed_event("from-a")],
-        },
-    ])
+    let (h, _events, started_a, a_rx) = abort_edit_without_drain(Some(ScriptedResponse::Gated {
+        started: started_d.clone(),
+        release: release_d.clone(),
+        events: vec![completed_event("from-d")],
+    }))
     .await;
-    let mut ev = h.subscribe().unwrap();
-    let _c_rx = send_prompt(&h, "C", "running", FollowUpRoute::Queue);
-    timeout(Duration::from_secs(2), started_c.notified())
-        .await
-        .unwrap();
-    let _a_rx = send_prompt(&h, "A", "first-queued", FollowUpRoute::Queue);
-    h.send(SessionCommand::QueueBeginEdit {
-        prompt_id: "A".into(),
-    });
-    release_c.notify_one();
-    wait_queue_state(&mut ev, |running, queued| {
-        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "A"
-    })
-    .await;
-    h.send(SessionCommand::QueueAbortEdit { drain: false });
-    assert!(timeout(Duration::from_millis(200), started_a.notified())
-        .await
-        .is_err());
     let _d_rx = send_prompt(&h, "D", "new-turn", FollowUpRoute::Queue);
     timeout(Duration::from_secs(2), started_d.notified())
         .await
         .expect("idle D starts");
     release_d.notify_one();
-    timeout(Duration::from_secs(2), started_a.notified())
-        .await
-        .expect("Completed D must drip-feed A after Abort(false)");
-    h.send(SessionCommand::Shutdown);
+    assert_head_started(h, started_a, a_rx).await;
 }
 
 #[tokio::test]
@@ -5169,7 +5167,7 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
         Err(oneshot::error::TryRecvError::Empty)
     ));
     let _ = timeout(Duration::from_secs(2), s2_rx).await;
-    h.send(SessionCommand::Shutdown);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -5582,7 +5580,7 @@ fn oversized_provider_state_completed() -> SamplingEvent {
 }
 
 async fn assert_terminal_error_downgrades_steer(
-    h: SessionHandle,
+    h: TempSession,
     started: Arc<Notify>,
     release: Arc<Notify>,
     a_rx: oneshot::Receiver<TurnOutcome>,
@@ -5641,7 +5639,7 @@ async fn assert_terminal_error_downgrades_steer(
         }
     );
     drop(w_rx);
-    h.send(SessionCommand::Shutdown);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -6757,7 +6755,7 @@ async fn terminal_error_tool_stop_preserves_targeted_steer_as_waiting() {
         "tool-stop must not consume S as Steered: {s_outcome:?}"
     );
     drop(w_rx);
-    h.send(SessionCommand::Shutdown);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -7507,7 +7505,7 @@ async fn inject_persist_failure_preserves_unwritten_in_place() {
         running_id.as_deref() == Some("S2") || queued.iter().any(|row| row.prompt_id == "S2"),
         "S2 must stay in place as waiting or start as a normal turn, running={running_id:?} queued={queued:?}"
     );
-    h.send(SessionCommand::Shutdown);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -7567,7 +7565,7 @@ async fn atomic_batch_never_leaves_orphan_reminder() {
         item,
         ConversationItem::User(user) if user.content == "orphan-me" && user.interjection
     )));
-    h.send(SessionCommand::Shutdown);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -7756,7 +7754,7 @@ async fn send_now_after_lease_does_not_inject_old_turn() {
             final_text: "from-w".into()
         }
     );
-    h.send(SessionCommand::Shutdown);
+    h.close().await;
 }
 
 #[tokio::test]
@@ -8824,7 +8822,7 @@ async fn spawn_session_with_sampler_perm(
     sampler: sampler::SamplerHandle,
     probe: ScriptedProbe,
     permission: Arc<dyn PermissionHandle>,
-) -> (SessionHandle, ScriptedProbe, ChatStateHandle, PathBuf) {
+) -> (TempSession, ScriptedProbe, ChatStateHandle, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
@@ -8838,8 +8836,7 @@ async fn spawn_session_with_sampler_perm(
         permission,
         test_wiring(),
     );
-    std::mem::forget(dir);
-    (handle, probe, chat, cwd)
+    (TempSession::new(handle, dir), probe, chat, cwd)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -10792,7 +10789,6 @@ async fn send_now_during_toolless_over_window_hard_compact_at_max_turns_returns_
     assert_eq!(summarizer_submit_count(&probe), 1);
     assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
     h.send(SessionCommand::Shutdown);
-    std::mem::forget(dir);
 }
 
 #[tokio::test]

@@ -73,6 +73,14 @@ pub enum WriteReceipt {
     TransportEnded(TransportTermination),
 }
 
+// An id can be reused before its previous response has been flushed.
+// Keep both facts under one key without treating admission as a write.
+#[derive(Default)]
+struct ResponseHistory {
+    admitted: Option<WriteTicket>,
+    flushed: Option<u64>,
+}
+
 struct State {
     termination: Option<TransportTermination>,
     limit_bytes: usize,
@@ -95,11 +103,8 @@ struct State {
     #[cfg(any(test, feature = "test-support"))]
     written: Vec<WriteTicket>,
     flush_of: HashMap<u64, u64>,
-    response_flush: HashMap<String, u64>,
+    response_history: HashMap<String, ResponseHistory>,
     last_notification: Option<WriteTicket>,
-    // Survives flush so a caller can still name a response ticket after the
-    // queue entry has been popped.
-    last_response: HashMap<String, WriteTicket>,
     content: Option<Arc<ContentBudget>>,
     next_raw: u64,
     raw_holds: HashMap<u64, ContentReservation>,
@@ -201,7 +206,7 @@ impl ControlInner {
             };
             let pending =
                 take_response(&mut state.responses, &id, *token).expect("validated response owner");
-            state.response_flush.insert(id, flush);
+            state.response_history.entry(id).or_default().flushed = Some(flush);
             finish_pending(&mut state, pending, flush);
         }
         drop(state);
@@ -281,7 +286,11 @@ impl ControlInner {
                 token.and_then(|token| take_response(&mut state.responses, id, token))
             {
                 if let Some(flush) = flush {
-                    state.response_flush.insert(id.clone(), flush);
+                    state
+                        .response_history
+                        .entry(id.clone())
+                        .or_default()
+                        .flushed = Some(flush);
                 }
                 settle(&mut state, Some(pending));
             }
@@ -332,9 +341,8 @@ impl SdkTransportControl {
                     #[cfg(any(test, feature = "test-support"))]
                     written: Vec::new(),
                     flush_of: HashMap::new(),
-                    response_flush: HashMap::new(),
+                    response_history: HashMap::new(),
                     last_notification: None,
-                    last_response: HashMap::new(),
                     content: None,
                     next_raw: 1,
                     raw_holds: HashMap::new(),
@@ -574,9 +582,9 @@ impl SdkTransportControl {
             .state
             .lock()
             .expect("transport budget")
-            .response_flush
-            .get(id)
-            .copied()
+            .response_history
+            .get(id)?
+            .flushed
     }
 
     /// Latest regular SDK or legacy response ticket for `id`, even after flush.
@@ -585,9 +593,9 @@ impl SdkTransportControl {
             .state
             .lock()
             .expect("transport budget")
-            .last_response
-            .get(id)
-            .copied()
+            .response_history
+            .get(id)?
+            .admitted
     }
 
     /// Response tickets for `id` that are still queued, in admission order.
@@ -633,12 +641,7 @@ impl SdkTransportControl {
     }
 
     pub(crate) fn is_written(&self, ticket: WriteTicket) -> bool {
-        self.inner
-            .state
-            .lock()
-            .expect("transport budget")
-            .flush_of
-            .contains_key(&ticket.id)
+        self.ticket_flush(ticket).is_some()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -721,7 +724,11 @@ fn admit_state(
         AdmitKind::Request => state.requests.push_back(pending),
         AdmitKind::Response(id) => {
             if receipt != ReceiptKind::Exact {
-                state.last_response.insert(id.clone(), ticket);
+                state
+                    .response_history
+                    .entry(id.clone())
+                    .or_default()
+                    .admitted = Some(ticket);
             }
             let queue = state.responses.entry(id.clone()).or_default();
             // An overlap remains ambiguous to a legacy raw writer even if

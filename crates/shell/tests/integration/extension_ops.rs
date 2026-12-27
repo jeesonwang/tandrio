@@ -1,3 +1,4 @@
+use crate::temp_session::TempSession;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -31,7 +32,7 @@ fn completed_text(text: &str) -> ScriptedResponse {
 }
 
 struct Spawned {
-    handle: SessionHandle,
+    handle: TempSession,
     ops: ExtensionOps,
     probe: ScriptedProbe,
     events: shell::SessionEventReceiver,
@@ -44,7 +45,6 @@ async fn spawn_with_ops(
 ) -> Spawned {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
-    std::mem::forget(dir);
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
@@ -57,7 +57,7 @@ async fn spawn_with_ops(
     );
     let events = handle.subscribe().unwrap();
     Spawned {
-        handle,
+        handle: TempSession::new(handle, dir),
         ops,
         probe,
         events,
@@ -113,7 +113,6 @@ async fn spawn_mcp(configs: impl IntoIterator<Item = McpServerConfig>) -> Spawne
     let (sampler, probe) = scripted_handle(vec![completed_text("unused")]);
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
-    std::mem::forget(dir);
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
@@ -126,7 +125,7 @@ async fn spawn_mcp(configs: impl IntoIterator<Item = McpServerConfig>) -> Spawne
     );
     let events = handle.subscribe().unwrap();
     Spawned {
-        handle,
+        handle: TempSession::new(handle, dir),
         ops: ExtensionOps::disabled(),
         probe,
         events,
@@ -261,6 +260,7 @@ async fn immediate_prompt_waits_for_in_flight_initialize_instead_of_sampling() {
         Some(ExtensionOperationKind::Initialize)
     );
     drop(rx);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -309,6 +309,7 @@ async fn cancel_during_turn_preparation_does_not_sample() {
         Some(ExtensionOperationKind::Initialize),
         "turn cancel during prep must not abort session-level Initialize"
     );
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -352,6 +353,7 @@ async fn dirty_catalog_with_no_in_flight_refresh_is_started_by_next_turn() {
         }
     );
     assert!(spawned.probe.submits.load(Ordering::SeqCst) >= 1);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -491,6 +493,7 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
         spawned.ops.refresh_started() > first_refresh,
         "next turn must start RefreshCatalog after a cancelled refresh"
     );
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -558,6 +561,7 @@ async fn failed_refresh_leaves_dirty_so_next_turn_starts_refresh() {
         other => panic!("expected refresh failure, got {other:?}"),
     }
     assert!(spawned.ops.snapshot().dirty);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -760,7 +764,7 @@ async fn reconnect_named_server_does_not_mark_sibling_connecting() {
         status_of(&spawned.handle, "files"),
         Some(McpServerStatus::Ready)
     );
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -793,7 +797,7 @@ async fn reconnect_unknown_server_does_not_mark_siblings_connecting() {
         status_of(&spawned.handle, "files"),
         Some(McpServerStatus::Ready)
     );
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -865,7 +869,7 @@ async fn reconnect_error_redacts_url_query_token_in_receipt_and_event() {
         }
         other => panic!("expected reconnect error event, got {other:?}"),
     }
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -940,7 +944,7 @@ async fn skills_reload_completion_during_running_turn_does_not_publish_until_idl
         !Arc::ptr_eq(&catalog_before, &spawned.ops.skills()),
         "idle actor must apply the held reload"
     );
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -1014,7 +1018,7 @@ async fn cancel_during_turn_does_not_publish_held_skills_reload() {
         "cancel must not publish a reload that completed during the cancelled turn"
     );
     let _ = release;
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[allow(dead_code)]
@@ -1054,5 +1058,5 @@ async fn cancelled_skills_reload_does_not_publish_catalog() {
         published_before,
         "cancelled spawn_blocking result must not publish a catalog"
     );
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }

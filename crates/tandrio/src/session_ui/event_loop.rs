@@ -16,6 +16,7 @@ use crate::config::{
     ThemePreference, WorktreeConfig, DEFAULT_MODEL,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::termination::TerminationSignals;
 use crate::tui::ToastKind;
 use crate::tui::{skill_slash_entries, NullView, SessionView, SystemKind};
 use crate::ui::{
@@ -2569,15 +2570,6 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
     (finish_session_loop(view, rt.replace_phase, code), path)
 }
 
-struct TerminationSignals {
-    #[cfg(unix)]
-    sigterm: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    sighup: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    sigint: Option<tokio::signal::unix::Signal>,
-}
-
 impl TerminationSignals {
     // A signal during EOF takes precedence over the normal exit code. Keep
     // polling the bounded cleanup, allowing a second signal to interrupt it.
@@ -2598,56 +2590,6 @@ impl TerminationSignals {
                 _ = &mut exit => Some(code),
                 next = self.recv() => Some(next),
             },
-        }
-    }
-
-    fn new() -> Self {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            Self {
-                sigterm: signal(SignalKind::terminate()).ok(),
-                sighup: signal(SignalKind::hangup()).ok(),
-                sigint: signal(SignalKind::interrupt()).ok(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {}
-        }
-    }
-
-    async fn recv(&mut self) -> i32 {
-        #[cfg(unix)]
-        {
-            let term = async {
-                match self.sigterm.as_mut() {
-                    Some(sig) => sig.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let hup = async {
-                match self.sighup.as_mut() {
-                    Some(sig) => sig.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let int = async {
-                match self.sigint.as_mut() {
-                    Some(sig) => sig.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                Some(()) = term => 128 + libc::SIGTERM,
-                Some(()) = hup => 128 + libc::SIGHUP,
-                Some(()) = int => 128 + libc::SIGINT,
-                else => std::future::pending().await,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            std::future::pending::<i32>().await
         }
     }
 }

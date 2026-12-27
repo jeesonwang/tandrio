@@ -97,13 +97,6 @@ fn write_resume_jsonl(path: &Path) {
     std::fs::write(path, "{\"type\":\"system\",\"content\":\"sys\"}\n").unwrap();
 }
 
-fn leak_tempdir() -> PathBuf {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_path_buf();
-    std::mem::forget(dir);
-    path
-}
-
 fn fixture_toml(log: &Path, secret: Option<&str>) -> String {
     let bin = fixture_server_bin().display().to_string();
     let log = log.display();
@@ -305,7 +298,8 @@ env = {{ TOKEN = "{secret}" }}
 
 #[tokio::test]
 async fn no_config_status_is_empty_and_spawn_count_is_zero() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let log = cwd.join("calls.log");
     let wiring = session_wiring_from_app_config(
         &load_config(&empty_cli(), &key_env(), None).unwrap(),
@@ -320,12 +314,13 @@ async fn no_config_status_is_empty_and_spawn_count_is_zero() {
     assert!(handle.mcp_snapshot().is_none());
     assert!(!log.exists());
     assert_eq!(count_log(&log, "spawn"), 0);
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn configured_session_status_is_connecting_ready_or_failed_before_prompt() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let log = cwd.join("calls.log");
     let wiring = wiring_from_toml(&fixture_toml(&log, None), &cwd);
     assert_eq!(wiring.extensions().mcp_servers.len(), 1);
@@ -340,7 +335,7 @@ async fn configured_session_status_is_connecting_ready_or_failed_before_prompt()
         "{status:?}"
     );
     assert_eq!(status[0].name, "docs");
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 async fn assert_spawn_and_list(handle: &SessionHandle, log: &Path) {
@@ -365,29 +360,32 @@ async fn assert_spawn_and_list(handle: &SessionHandle, log: &Path) {
 
 #[tokio::test]
 async fn headless_new_wires_mcp_and_spawns_fixture() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let log = cwd.join("calls.log");
     let wiring = wiring_from_toml(&fixture_toml(&log, None), &cwd);
     let handle = spawn_host(cwd, wiring, None).await;
     assert_spawn_and_list(&handle, &log).await;
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn headless_resume_wires_mcp_and_spawns_fixture() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let log = cwd.join("calls.log");
     let resume = cwd.join("session.jsonl");
     write_resume_jsonl(&resume);
     let wiring = wiring_from_toml(&fixture_toml(&log, None), &cwd);
     let handle = spawn_host(cwd, wiring, Some(resume)).await;
     assert_spawn_and_list(&handle, &log).await;
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn interactive_resume_wires_mcp_and_spawns_fixture() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let log = cwd.join("calls.log");
     let resume = cwd.join("session.jsonl");
     write_resume_jsonl(&resume);
@@ -431,7 +429,8 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
 
 #[tokio::test]
 async fn clear_factory_keeps_mcp_wiring_and_respawns() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let log = cwd.join("calls.log");
     let resume = cwd.join("session.jsonl");
     write_resume_jsonl(&resume);
@@ -462,13 +461,14 @@ async fn clear_factory_keeps_mcp_wiring_and_respawns() {
         count_log(&log, "spawn") > spawned_before,
         "clear must spawn a new MCP process"
     );
-    new_handle.send(SessionCommand::Shutdown);
+    assert!(new_handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn secrets_do_not_appear_in_status_error_or_persist() {
     let secret = "SUPERSECRETTOKEN";
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let log = cwd.join("calls.log");
     let wiring = wiring_from_toml(&fixture_toml(&log, Some(secret)), &cwd);
     let handle = spawn_host(cwd.clone(), wiring, None).await;
@@ -483,12 +483,13 @@ async fn secrets_do_not_appear_in_status_error_or_persist() {
     }
     let persist = std::fs::read_to_string(handle.session_path()).unwrap_or_default();
     assert!(!persist.contains(secret), "{persist}");
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn ask_without_input_returns_error_and_does_not_call_tool() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let log = cwd.join("calls.log");
     let wiring = wiring_from_toml(&fixture_toml(&log, None), &cwd);
     let (sampler, _) = scripted_handle(vec![
@@ -555,7 +556,7 @@ async fn ask_without_input_returns_error_and_does_not_call_tool() {
         "Ask without input must not invoke MCP: {}",
         std::fs::read_to_string(&log).unwrap_or_default()
     );
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[test]

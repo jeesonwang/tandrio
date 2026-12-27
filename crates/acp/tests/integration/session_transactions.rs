@@ -534,6 +534,8 @@ async fn sdk_fork_response_must_be_written_before_target_mutation_admission() {
                 "only non-executing startup updates may precede the fork response: {frame}"
             );
         }
+        rig.close_session(&target).await;
+        rig.close_session(&id).await;
     }
 }
 

@@ -348,7 +348,7 @@ async fn subagent_followup_and_wait() {
     let _ = QUEUE_PREFIX;
     let _ = STEER_PREFIX;
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -518,7 +518,7 @@ async fn subagent_followup_cancel_before_accept() {
     );
     assert!(!child_text(&fixture).contains("cancelled-after-accepted"));
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -625,7 +625,7 @@ async fn subagent_followup_generation_rollback_lets_spawn_commit() {
     assert_eq!(second.task_name, "/root/second");
     wait_status(&manager, "/root/second", AgentStatus::Completed).await;
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -689,7 +689,7 @@ async fn subagent_followup_cancel_after_accept_keeps_running() {
         &fixture.handle.open_checkpoint_taints().unwrap_or_default()
     ));
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -843,7 +843,7 @@ async fn subagent_followup_interrupt_drops_pending_work_and_resumes_only_on_new_
     assert!(!text.contains("discard-"), "{text}");
     assert_eq!(lookup_by_path(&manager, target).await.session_id, child);
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -915,7 +915,7 @@ async fn subagent_followup_interrupt_idle_interrupted_is_idempotent() {
         .expect("resume");
     assert!(resumed.accepted);
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -999,7 +999,7 @@ async fn subagent_wait_reports_summary_without_bodies() {
     );
 
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1216,6 +1216,7 @@ async fn subagent_wait_consumes_existing_activity() {
     assert!(still.message.contains("/root/consumer"), "{still:?}");
 
     let _ = manager.shutdown_descendants().await;
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1292,6 +1293,7 @@ async fn subagent_wait_wakes_when_activity_arrives_after_recheck() {
     assert!(caught.message.contains("/root/recheck_gap"), "{caught:?}");
     manager.set_wait_hooks(WaitTestHooks::default());
     let _ = manager.shutdown_descendants().await;
+    fixture.close().await;
 }
 
 struct NotifyOnDrop(Arc<Notify>);
@@ -1345,7 +1347,7 @@ async fn subagent_wait_concurrent_consumption() {
     let won = usize::from(!left.timed_out) + usize::from(!right.timed_out);
     assert_eq!(won, 1, "left={left:?}, right={right:?}");
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1441,7 +1443,7 @@ async fn subagent_agent_message_persists_without_parent_turn() {
     );
     assert!(lookup_by_path(&manager, "/root/long_child").await.resident);
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1536,7 +1538,7 @@ async fn subagent_agent_message_preserves_queued_results() {
     assert!(final_msgs.iter().any(|m| m.body == "answer-a"));
     assert!(final_msgs.iter().any(|m| m.body == "answer-b"));
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn compact_session(
@@ -2102,7 +2104,7 @@ async fn subagent_overlapping_queue_submits_return_distinct_ids() {
     .await;
     assert!(lookup_by_path(&manager, "/root/initial").await.resident);
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2180,7 +2182,7 @@ async fn subagent_concurrent_reload_starts_one_actor() {
     assert_eq!(fixture.observed.lock().expect("observed").len(), 2);
     assert!(lookup_by_path(&manager, "/root/initial").await.resident);
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2238,7 +2240,7 @@ async fn subagent_aborted_reload_shuts_the_child_down() {
         !snap.resident,
         "aborted uncommitted reload must not stay resident: {snap:?}"
     );
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2314,7 +2316,7 @@ async fn subagent_shutdown_waits_for_paused_reload_cleanup() {
         .expect("cleanup finished");
     assert!(report.is_clean(), "{report:?}");
     wait_until(|| probe.exited()).await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2345,7 +2347,7 @@ async fn subagent_shutdown_keeps_finished_agent_resumable() {
     assert_eq!(snap.status, AgentStatus::Completed);
     assert!(snap.resumable, "{snap:?}");
     assert!(!snap.resident);
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2426,7 +2428,7 @@ async fn subagent_steer_after_last_inject_keeps_its_own_id() {
     assert!(msgs.iter().any(|m| m.body == "follow-answer"));
     let _ = late;
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2563,7 +2565,7 @@ async fn subagent_delayed_notice_keeps_the_newer_segment_running() {
     .expect("final segment completed");
     assert_eq!(done.message.as_deref(), Some("seg-c"));
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 struct ToggleFailResolver {
@@ -2731,7 +2733,7 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
         retry,
         Err(SubagentError::NotResumable("config_changed".into()))
     );
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2760,7 +2762,7 @@ async fn subagent_delete_collects_a_running_child() {
         matches!(result, Ok(Ok(()))),
         "delete must finish while the child stops cleanly: {result:?}"
     );
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2844,7 +2846,7 @@ async fn subagent_wait_does_not_restart_its_deadline() {
         "activity claimed by another waiter restarted the deadline: {elapsed:?}"
     );
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2881,7 +2883,7 @@ async fn subagent_case_alias_cannot_create_a_second_actor() {
         .await;
     let actors = fixture.factory.create_count();
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
     assert!(
         matches!(result, Err(SubagentError::InvalidArguments(_))),
         "{result:?}"
@@ -2950,5 +2952,5 @@ async fn subagent_rejected_reload_preserves_the_last_turn() {
     assert!(after.resumable);
     assert_eq!(after.last_turn_id, original.last_turn_id);
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }

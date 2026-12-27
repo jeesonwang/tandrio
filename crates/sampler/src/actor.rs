@@ -4007,7 +4007,7 @@ mod tests {
         use crate::delivery::SamplingSink;
         use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
         use std::sync::Mutex;
-        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+        use tokio::sync::{broadcast, mpsc, watch};
 
         let mut initial = scoped("https://b.example/v1", 2, crate::DEFAULT_CONTEXT_WINDOW);
         initial.model_discovery = false;
@@ -4030,7 +4030,7 @@ mod tests {
             None,
             None,
         ));
-        let (ack, rx_ack) = oneshot::channel();
+        let (ack, rx_ack) = crate::handle::async_update_ack();
         commands
             .send(SamplerCommand::UpdateModel {
                 model: "A".into(),
@@ -4087,7 +4087,7 @@ mod tests {
                 permit: None,
             })
             .unwrap();
-        let (ack, rx_ack) = oneshot::channel();
+        let (ack, rx_ack) = crate::handle::async_update_ack();
         commands
             .send(SamplerCommand::UpdateModel {
                 model: "B".into(),
@@ -4113,7 +4113,7 @@ mod tests {
         use crate::delivery::SamplingSink;
         use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
         use std::sync::Mutex;
-        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+        use tokio::sync::{broadcast, mpsc, watch};
 
         let mut old = scoped("https://example.invalid/v1", u64::MAX, 50_000);
         old.model_discovery = false;
@@ -4143,7 +4143,7 @@ mod tests {
         let observation = tokio::time::timeout(Duration::from_secs(3), async {
             let mut replacement = EndpointUpdate::from_config(&old);
             replacement.context_window = 60_000;
-            let (ack, rx) = oneshot::channel();
+            let (ack, rx) = crate::handle::async_update_ack();
             commands
                 .send(SamplerCommand::UpdateEndpoint {
                     update: replacement,
@@ -4201,7 +4201,7 @@ mod tests {
         use crate::delivery::SamplingSink;
         use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
         use std::sync::Mutex;
-        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+        use tokio::sync::{broadcast, mpsc, watch};
 
         let mut old = scoped("https://example.invalid/v1", u64::MAX - 1, 50_000);
         old.model_discovery = false;
@@ -4275,7 +4275,7 @@ mod tests {
             let mut replacement = EndpointUpdate::from_config(&old);
             replacement.context_window = 60_000;
             replacement.context_window_overridden = true;
-            let (ack, rx) = oneshot::channel();
+            let (ack, rx) = crate::handle::async_update_ack();
             commands
                 .send(SamplerCommand::UpdateEndpoint {
                     update: replacement.clone(),
@@ -4290,7 +4290,7 @@ mod tests {
             commands.send(completion(stale, 42_000)).ok()?;
             let mut another = replacement.clone();
             another.context_window = 70_000;
-            let (ack, rx) = oneshot::channel();
+            let (ack, rx) = crate::handle::async_update_ack();
             commands
                 .send(SamplerCommand::UpdateEndpoint {
                     update: another,
@@ -4341,7 +4341,7 @@ mod tests {
         use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
         use protocol::ProviderScope;
         use std::sync::Mutex;
-        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+        use tokio::sync::{broadcast, mpsc, watch};
 
         struct NoPermit(SamplingAuthority);
         impl SamplingAccess for NoPermit {
@@ -4394,7 +4394,7 @@ mod tests {
             &replacement.base_url,
         )
         .unwrap();
-        let (ack, rx) = oneshot::channel();
+        let (ack, rx) = crate::handle::async_update_ack();
         let sent = commands
             .send(SamplerCommand::UpdateEndpoint {
                 update: replacement,
@@ -4443,7 +4443,7 @@ mod tests {
         use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
         use protocol::{ConversationItem, ConversationRequest, ProviderScope, RequestBuilder};
         use std::sync::Mutex;
-        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+        use tokio::sync::{broadcast, mpsc, watch};
 
         struct DynamicSource {
             authority: SamplingAuthority,
@@ -4516,7 +4516,7 @@ mod tests {
         assert_ne!(expected_fp, wrong_fp);
 
         // Pre-submit a cancelled request token so GuardedReady processes runtime update without HTTP.
-        let (cancel_ack_tx, cancel_ack_rx) = oneshot::channel();
+        let (cancel_ack_tx, cancel_ack_rx) = crate::handle::async_update_ack();
         let mut cards = std::collections::BTreeMap::new();
         cards.insert(
             initial.model.clone(),
@@ -4600,7 +4600,7 @@ mod tests {
                 permit: Some(permit),
             })
             .unwrap();
-        let (ack, rx_ack) = oneshot::channel();
+        let (ack, rx_ack) = crate::handle::async_update_ack();
         let mut invalid = EndpointUpdate::from_config(&initial);
         invalid.base_url = "invalid URL".into();
         commands
@@ -4637,7 +4637,7 @@ mod tests {
         use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
         use protocol::{ConversationItem, ConversationRequest, ProviderScope, RequestBuilder};
         use std::sync::Mutex;
-        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+        use tokio::sync::{broadcast, mpsc, watch};
 
         struct StaticSource {
             authority: SamplingAuthority,
@@ -4690,7 +4690,7 @@ mod tests {
             Some(access.clone()),
         ));
         let barrier = |commands: &mpsc::UnboundedSender<SamplerCommand>| {
-            let (ack, rx_ack) = oneshot::channel();
+            let (ack, rx_ack) = crate::handle::async_update_ack();
             let mut invalid = EndpointUpdate::from_config(&initial);
             invalid.base_url = "invalid URL".into();
             commands
@@ -4816,7 +4816,7 @@ mod tests {
         use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
         use protocol::ProviderScope;
         use std::sync::Mutex;
-        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+        use tokio::sync::{broadcast, mpsc, watch};
 
         struct GatedSource {
             authority: SamplingAuthority,
@@ -4903,7 +4903,7 @@ mod tests {
             Some(access.clone()),
         ));
         let barrier = |commands: &mpsc::UnboundedSender<SamplerCommand>| {
-            let (ack, rx_ack) = oneshot::channel();
+            let (ack, rx_ack) = crate::handle::async_update_ack();
             let mut invalid = EndpointUpdate::from_config(&cached);
             invalid.base_url = "invalid URL".into();
             commands

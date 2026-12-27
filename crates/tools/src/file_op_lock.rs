@@ -1,8 +1,8 @@
 //! Serializes concurrent mutating tool calls.
 //!
 //! Exclusive waiters stay ahead of later per-path grants so bash cannot start
-//! while a write is only queued. Waiter Drop releases a grant even if the task
-//! is aborted between oneshot send and guard construction.
+//! while a write is only queued. The same guard owns a reservation from
+//! enqueue through use, including cancellation between wakeup and polling.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -46,21 +46,22 @@ impl WaitKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct FileOpLock {
     inner: Arc<Mutex<LockInner>>,
-    next_id: Arc<AtomicU64>,
-    mutation_epoch: Arc<AtomicU64>,
 }
 
+#[derive(Default)]
 struct LockInner {
+    next_id: u64,
+    mutation_epoch: u64,
     active_global_readers: HashSet<u64>,
     active_path_readers: HashMap<u64, String>,
     active_writers: HashMap<u64, String>,
     exclusive_owner: Option<u64>,
     wait_queue: VecDeque<QueuedWaiter>,
     /// Task that holds each grant. Same-task reentry must not deadlock.
-    holders: HashMap<u64, String>,
+    holders: HashMap<u64, tokio::task::Id>,
 }
 
 struct QueuedWaiter {
@@ -70,20 +71,6 @@ struct QueuedWaiter {
     is_upgrade: bool,
 }
 
-struct WaiterTicket {
-    manager: FileOpLock,
-    id: u64,
-    disarmed: bool,
-}
-
-impl Drop for WaiterTicket {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            self.manager.release_id(self.id);
-        }
-    }
-}
-
 impl FileOpLock {
     /// Key for a native file operation. Logical backends keep their own paths.
     pub fn native_path_key(path: &Path) -> std::path::PathBuf {
@@ -91,18 +78,7 @@ impl FileOpLock {
     }
 
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(LockInner {
-                active_global_readers: HashSet::new(),
-                active_path_readers: HashMap::new(),
-                active_writers: HashMap::new(),
-                exclusive_owner: None,
-                wait_queue: VecDeque::new(),
-                holders: HashMap::new(),
-            })),
-            next_id: Arc::new(AtomicU64::new(1)),
-            mutation_epoch: Arc::new(AtomicU64::new(0)),
-        }
+        Self::default()
     }
 
     pub fn ptr_eq(left: &Self, right: &Self) -> bool {
@@ -110,11 +86,7 @@ impl FileOpLock {
     }
 
     pub fn mutation_epoch(&self) -> u64 {
-        self.mutation_epoch.load(Ordering::SeqCst)
-    }
-
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
+        self.lock_inner().mutation_epoch
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, LockInner> {
@@ -125,27 +97,17 @@ impl FileOpLock {
 
     fn release_id(&self, id: u64) {
         let mut inner = self.lock_inner();
-        inner.wait_queue.retain(|waiter| waiter.id != id);
-        inner.active_global_readers.remove(&id);
-        inner.active_path_readers.remove(&id);
-        let mut mutated = inner.active_writers.remove(&id).is_some();
-        if inner.exclusive_owner == Some(id) {
-            inner.exclusive_owner = None;
-            mutated = true;
-        }
-        inner.holders.remove(&id);
-        if mutated {
-            self.mutation_epoch.fetch_add(1, Ordering::SeqCst);
+        if !inner.release_active(id) {
+            let Some(pos) = inner.wait_queue.iter().position(|waiter| waiter.id == id) else {
+                return;
+            };
+            inner.wait_queue.remove(pos);
         }
         inner.process_queue();
     }
 
-    fn current_task() -> Option<String> {
-        tokio::task::try_id().map(|id| id.to_string())
-    }
-
     fn held_by_current_task(&self, path: Option<&str>) -> bool {
-        let Some(task) = Self::current_task() else {
+        let Some(task) = tokio::task::try_id() else {
             return false;
         };
         let inner = self.lock_inner();
@@ -162,63 +124,61 @@ impl FileOpLock {
         }
     }
 
-    fn remember_holder(&self, id: u64) {
-        let Some(task) = Self::current_task() else {
-            return;
-        };
-        self.lock_inner().holders.insert(id, task);
-    }
-
-    fn guard(&self, id: u64, release: bool) -> FileOpLockGuard {
-        if release {
-            self.remember_holder(id);
-        }
+    fn reentrant_guard(&self) -> FileOpLockGuard {
         FileOpLockGuard {
             manager: self.clone(),
-            id,
-            release,
+            id: None,
         }
     }
 
     fn reserve_kind(&self, kind: WaitKind) -> PendingFileOpLock {
-        let id = self.alloc_id();
-        let mut inner = self.lock_inner();
+        self.reserve_locked(&mut self.lock_inner(), kind, false)
+    }
+
+    fn reserve_locked(
+        &self,
+        inner: &mut LockInner,
+        kind: WaitKind,
+        is_upgrade: bool,
+    ) -> PendingFileOpLock {
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1);
+        let pos = if is_upgrade {
+            inner.wait_queue.iter().take_while(|w| w.is_upgrade).count()
+        } else {
+            inner.wait_queue.len()
+        };
         let blocked = inner.conflicts_with_active(&kind)
             || inner
                 .wait_queue
-                .iter()
+                .range(..pos)
                 .any(|w| w.kind.conflicts_with(&kind));
-        if blocked {
+        let ready = if blocked {
             let (tx, rx) = oneshot::channel();
-            inner.wait_queue.push_back(QueuedWaiter {
-                id,
-                kind,
-                tx,
-                is_upgrade: false,
-            });
-            PendingFileOpLock {
-                manager: self.clone(),
-                id,
-                state: PendingState::Queued {
-                    ticket: WaiterTicket {
-                        manager: self.clone(),
-                        id,
-                        disarmed: false,
-                    },
-                    rx,
-                },
-            }
-        } else {
-            inner.activate(id, &kind);
-            PendingFileOpLock {
-                manager: self.clone(),
-                id,
-                state: PendingState::Ready(Some(FileOpLockGuard {
-                    manager: self.clone(),
+            inner.wait_queue.insert(
+                pos,
+                QueuedWaiter {
                     id,
-                    release: true,
-                })),
+                    kind,
+                    tx,
+                    is_upgrade,
+                },
+            );
+            // Giving up the last read grant can unblock an earlier upgrade.
+            if is_upgrade {
+                inner.process_queue();
             }
+            Some(rx)
+        } else {
+            inner.activate(id, kind);
+            None
+        };
+        PendingFileOpLock {
+            guard: FileOpLockGuard {
+                manager: self.clone(),
+                id: Some(id),
+            },
+            ready,
         }
     }
 
@@ -240,14 +200,14 @@ impl FileOpLock {
 
     pub async fn wait_for_shared_read(&self) -> FileOpLockGuard {
         if self.held_by_current_task(None) {
-            return self.guard(0, false);
+            return self.reentrant_guard();
         }
         self.reserve_shared_read().wait().await
     }
 
     pub async fn wait_for_shared_path(&self, path: &str) -> FileOpLockGuard {
         if self.held_by_current_task(Some(path)) {
-            return self.guard(0, false);
+            return self.reentrant_guard();
         }
         self.reserve_shared_path(path).wait().await
     }
@@ -256,7 +216,7 @@ impl FileOpLock {
     /// path is already locked, or an exclusive waiter is ahead in the queue.
     pub async fn wait_for_path(&self, path: &str) -> FileOpLockGuard {
         if self.held_by_current_task(Some(path)) {
-            return self.guard(0, false);
+            return self.reentrant_guard();
         }
         self.reserve_write_path(path).wait().await
     }
@@ -264,228 +224,125 @@ impl FileOpLock {
     /// Acquire an exclusive lock. Blocks until all per-path locks are released
     /// and no other exclusive lock is active.
     pub async fn wait_for_exclusive(&self) -> FileOpLockGuard {
-        if self.held_by_current_task(None) && self.lock_inner().exclusive_owner.is_some() {
-            return self.guard(0, false);
+        if self.held_by_current_task(None) {
+            return self.reentrant_guard();
         }
         self.reserve_exclusive().wait().await
     }
 }
 
-impl Default for FileOpLock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 pub struct FileOpLockGuard {
     manager: FileOpLock,
-    id: u64,
-    release: bool,
+    // Nested operations borrow the enclosing grant and must not release it.
+    id: Option<u64>,
 }
 
 impl FileOpLockGuard {
     /// Atomically trade this held lock for an exclusive reservation ahead of any
     /// non-upgrade waiters already queued, preserving batch execution order.
     pub fn upgrade_to_exclusive(mut self) -> PendingFileOpLock {
-        if !self.release {
-            if self.manager.held_by_current_task(None)
-                && self.manager.lock_inner().exclusive_owner.is_some()
-            {
+        let Some(id) = self.id.take() else {
+            if self.manager.held_by_current_task(None) {
                 return PendingFileOpLock {
-                    manager: self.manager.clone(),
-                    id: 0,
-                    state: PendingState::Ready(Some(FileOpLockGuard {
-                        manager: self.manager.clone(),
-                        id: 0,
-                        release: false,
-                    })),
+                    guard: self,
+                    ready: None,
                 };
             }
             return self.manager.reserve_exclusive();
-        }
-
-        self.release = false;
-        let new_id = self.manager.alloc_id();
+        };
         let mut inner = self.manager.lock_inner();
-        inner.active_global_readers.remove(&self.id);
-        inner.active_path_readers.remove(&self.id);
-        let mut mutated = inner.active_writers.remove(&self.id).is_some();
-        if inner.exclusive_owner == Some(self.id) {
-            inner.exclusive_owner = None;
-            mutated = true;
-        }
-        inner.holders.remove(&self.id);
-        if mutated {
-            self.manager.mutation_epoch.fetch_add(1, Ordering::SeqCst);
-        }
-
-        let pos = inner
-            .wait_queue
-            .iter()
-            .position(|w| !w.is_upgrade)
-            .unwrap_or(inner.wait_queue.len());
-        if pos == 0 && !inner.conflicts_with_active(&WaitKind::Exclusive) {
-            inner.activate(new_id, &WaitKind::Exclusive);
-            PendingFileOpLock {
-                manager: self.manager.clone(),
-                id: new_id,
-                state: PendingState::Ready(Some(FileOpLockGuard {
-                    manager: self.manager.clone(),
-                    id: new_id,
-                    release: true,
-                })),
-            }
-        } else {
-            let (tx, rx) = oneshot::channel();
-            inner.wait_queue.insert(
-                pos,
-                QueuedWaiter {
-                    id: new_id,
-                    kind: WaitKind::Exclusive,
-                    tx,
-                    is_upgrade: true,
-                },
-            );
-            inner.process_queue();
-            PendingFileOpLock {
-                manager: self.manager.clone(),
-                id: new_id,
-                state: PendingState::Queued {
-                    ticket: WaiterTicket {
-                        manager: self.manager.clone(),
-                        id: new_id,
-                        disarmed: false,
-                    },
-                    rx,
-                },
-            }
-        }
+        inner.release_active(id);
+        self.manager
+            .reserve_locked(&mut inner, WaitKind::Exclusive, true)
     }
 }
 
 impl Drop for FileOpLockGuard {
     fn drop(&mut self) {
-        if self.release {
-            self.manager.release_id(self.id);
+        if let Some(id) = self.id {
+            self.manager.release_id(id);
         }
     }
 }
 
 pub struct PendingFileOpLock {
-    manager: FileOpLock,
-    id: u64,
-    state: PendingState,
-}
-
-enum PendingState {
-    Ready(Option<FileOpLockGuard>),
-    Queued {
-        ticket: WaiterTicket,
-        rx: oneshot::Receiver<()>,
-    },
+    // Drop the guard before the receiver so an abandoned waiter is removed
+    // under the queue lock before its wakeup channel can close.
+    guard: FileOpLockGuard,
+    ready: Option<oneshot::Receiver<()>>,
 }
 
 impl PendingFileOpLock {
     pub async fn wait(mut self) -> FileOpLockGuard {
-        match &mut self.state {
-            PendingState::Ready(guard) => {
-                let guard = guard.take().expect("ready guard present");
-                if guard.release {
-                    self.manager.remember_holder(self.id);
-                }
-                guard
-            }
-            PendingState::Queued { ticket, rx } => {
-                if rx.await.is_err() {
-                    unreachable!("PendingFileOpLock waiter dropped before activation");
-                }
-                ticket.disarmed = true;
-                self.manager.remember_holder(self.id);
-                FileOpLockGuard {
-                    manager: self.manager.clone(),
-                    id: self.id,
-                    release: true,
-                }
-            }
+        if let Some(ready) = &mut self.ready {
+            ready
+                .await
+                .expect("queued grant owns its wakeup sender until activation");
         }
+        if let (Some(id), Some(task)) = (self.guard.id, tokio::task::try_id()) {
+            self.guard.manager.lock_inner().holders.insert(id, task);
+        }
+        self.guard
     }
 
     pub fn releaser(&self) -> FileOpLockReleaser {
         FileOpLockReleaser {
-            inner: Arc::clone(&self.manager.inner),
-            id: self.id,
+            manager: self.guard.manager.clone(),
+            id: self.guard.id,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn is_ready(&self) -> bool {
-        matches!(self.state, PendingState::Ready(_))
+        self.ready.is_none()
     }
 }
 
 #[derive(Clone)]
 pub struct FileOpLockReleaser {
-    inner: Arc<Mutex<LockInner>>,
-    id: u64,
+    manager: FileOpLock,
+    id: Option<u64>,
 }
 
 impl FileOpLockReleaser {
     pub fn release_if_active(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let removed_global_reader = inner.active_global_readers.remove(&self.id);
-        let removed_reader = inner.active_path_readers.remove(&self.id).is_some();
-        let removed_writer = inner.active_writers.remove(&self.id).is_some();
-        let removed_exclusive = if inner.exclusive_owner == Some(self.id) {
-            inner.exclusive_owner = None;
-            true
-        } else {
-            false
-        };
-        if removed_global_reader || removed_reader || removed_writer || removed_exclusive {
-            inner.holders.remove(&self.id);
+        let Some(id) = self.id else { return };
+        let mut inner = self.manager.lock_inner();
+        if inner.release_active(id) {
             inner.process_queue();
         }
     }
 }
 
 impl LockInner {
-    fn activate(&mut self, id: u64, kind: &WaitKind) {
+    fn activate(&mut self, id: u64, kind: WaitKind) {
         match kind {
             WaitKind::SharedRead => {
                 self.active_global_readers.insert(id);
             }
             WaitKind::SharedPath(path) => {
-                self.active_path_readers.insert(id, path.clone());
+                self.active_path_readers.insert(id, path);
             }
             WaitKind::WritePath(path) => {
-                self.active_writers.insert(id, path.clone());
+                self.active_writers.insert(id, path);
             }
-            WaitKind::Exclusive => {
-                self.exclusive_owner = Some(id);
-            }
+            WaitKind::Exclusive => self.exclusive_owner = Some(id),
         }
     }
 
-    fn deactivate(&mut self, id: u64, kind: &WaitKind) {
-        match kind {
-            WaitKind::SharedRead => {
-                self.active_global_readers.remove(&id);
-            }
-            WaitKind::SharedPath(_) => {
-                self.active_path_readers.remove(&id);
-            }
-            WaitKind::WritePath(_) => {
-                self.active_writers.remove(&id);
-            }
-            WaitKind::Exclusive => {
-                if self.exclusive_owner == Some(id) {
-                    self.exclusive_owner = None;
-                }
-            }
+    fn release_active(&mut self, id: u64) -> bool {
+        self.holders.remove(&id);
+        if self.active_global_readers.remove(&id) || self.active_path_readers.remove(&id).is_some()
+        {
+            return true;
         }
+        if self.exclusive_owner == Some(id) {
+            self.exclusive_owner = None;
+        } else if self.active_writers.remove(&id).is_none() {
+            return false;
+        }
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        true
     }
 
     fn conflicts_with_active(&self, kind: &WaitKind) -> bool {
@@ -537,12 +394,9 @@ impl LockInner {
                 continue;
             }
             let waiter = self.wait_queue.remove(i).expect("index in bounds");
-            self.activate(waiter.id, &waiter.kind);
+            self.activate(waiter.id, waiter.kind);
             if waiter.tx.send(()).is_err() {
-                // Defensive only: unreachable under current invariants
-                // (WaiterTicket::drop removes the waiter under this mutex first).
-                self.deactivate(waiter.id, &waiter.kind);
-                i = 0;
+                self.release_active(waiter.id);
             }
         }
     }
@@ -1550,6 +1404,48 @@ mod tests {
         let _g = tokio::time::timeout(std::time::Duration::from_millis(100), p_after.wait())
             .await
             .expect("p_after acquires immediately");
+    }
+
+    #[tokio::test]
+    async fn external_release_invalidates_mutating_grants_exactly_once() {
+        let mgr = FileOpLock::new();
+        for pending in [mgr.reserve_write_path("a.rs"), mgr.reserve_exclusive()] {
+            let releaser = pending.releaser();
+            let guard = pending.wait().await;
+            let before = mgr.mutation_epoch();
+            releaser.release_if_active();
+            assert_eq!(mgr.mutation_epoch(), before + 1);
+            releaser.release_if_active();
+            drop(guard);
+            assert_eq!(mgr.mutation_epoch(), before + 1);
+        }
+        let read = mgr.reserve_shared_read();
+        let releaser = read.releaser();
+        let guard = read.wait().await;
+        let before = mgr.mutation_epoch();
+        releaser.release_if_active();
+        drop(guard);
+        assert_eq!(mgr.mutation_epoch(), before);
+    }
+
+    #[tokio::test]
+    async fn cancelled_grants_before_and_after_wakeup_do_not_block_the_queue() {
+        let mgr = FileOpLock::new();
+        let first = mgr.reserve_exclusive().wait().await;
+        let mut pending: VecDeque<_> = (0..256).map(|_| mgr.reserve_write_path("a.rs")).collect();
+        let tail = mgr.reserve_exclusive();
+        drop(first);
+        while !pending.is_empty() {
+            // Alternate a cancelled queued writer and an unclaimed active grant.
+            drop(pending.remove(1));
+            drop(pending.pop_front());
+        }
+        let guard = tokio::time::timeout(std::time::Duration::from_secs(2), tail.wait())
+            .await
+            .expect("the final waiter must be woken");
+        assert!(!mgr.reserve_shared_path("a.rs").is_ready());
+        drop(guard);
+        assert!(mgr.reserve_exclusive().is_ready());
     }
 
     #[tokio::test]

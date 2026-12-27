@@ -1328,43 +1328,7 @@ fn background_task_tools_distinguish_bash_tasks_from_subagents() {
 }
 
 mod task_display {
-    use std::sync::{Arc, Mutex, OnceLock};
-
     use super::*;
-
-    struct BgSession {
-        dir: tempfile::TempDir,
-        bridge: ToolBridge,
-    }
-
-    fn bg_slot() -> &'static Mutex<Option<Arc<BgSession>>> {
-        static SLOT: OnceLock<Mutex<Option<Arc<BgSession>>>> = OnceLock::new();
-        SLOT.get_or_init(|| Mutex::new(None))
-    }
-
-    fn current_session() -> Arc<BgSession> {
-        bg_slot()
-            .lock()
-            .expect("task display session")
-            .clone()
-            .expect("run_background first")
-    }
-
-    async fn run_background(command: &str) -> ToolRunResult {
-        let dir = tempfile::tempdir().unwrap();
-        let bridge = live_bridge(dir.path());
-        let session = Arc::new(BgSession { dir, bridge });
-        *bg_slot().lock().expect("task display session") = Some(Arc::clone(&session));
-        session
-            .bridge
-            .call(
-                ctx(session.dir.path()),
-                "bash",
-                serde_json::json!({"command": command, "block_until_ms": 0}),
-                "c-task-display",
-            )
-            .await
-    }
 
     fn display_task_id(started: &ToolRunResult) -> String {
         if let Some(ToolDisplayData::Execute(display)) = &started.display {
@@ -1373,21 +1337,6 @@ mod task_display {
             }
         }
         task_id(&started.prompt_text)
-    }
-
-    async fn get_task_output(id: &str) -> ToolRunResult {
-        let session = current_session();
-        let out = session
-            .bridge
-            .call(
-                ctx(session.dir.path()),
-                "get_task_output",
-                serde_json::json!({"task_ids": [id], "timeout": 2_000}),
-                "w-task-display",
-            )
-            .await;
-        session.bridge.kill_all_background().await;
-        out
     }
 
     async fn kill_display_status(id: &str) -> ToolDisplayStatus {
@@ -1411,9 +1360,26 @@ mod task_display {
 
     #[tokio::test]
     async fn get_task_output_display_keeps_cr_progress_and_status() {
-        let started = run_background("printf '10%%\\r20%%\\n'").await;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = live_bridge(dir.path());
+        let started = bridge
+            .call(
+                ctx(dir.path()),
+                "bash",
+                serde_json::json!({"command": "printf '10%%\\r20%%\\n'", "block_until_ms": 0}),
+                "c-task-display",
+            )
+            .await;
         let id = display_task_id(&started);
-        let polled = get_task_output(&id).await;
+        let polled = bridge
+            .call(
+                ctx(dir.path()),
+                "get_task_output",
+                serde_json::json!({"task_ids": [id], "timeout": 2_000}),
+                "w-task-display",
+            )
+            .await;
+        bridge.kill_all_background().await;
         let ToolDisplayData::Task(display) = polled.display.expect("task display") else {
             panic!("expected task display");
         };

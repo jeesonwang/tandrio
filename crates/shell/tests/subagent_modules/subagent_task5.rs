@@ -142,7 +142,7 @@ async fn subagent_spawn_remains_available_after_64_healthy_records() {
         .expect("shutdown after retries");
     assert!(report.is_clean(), "{report:?}");
     assert!(!manager.has_open_agents());
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -195,6 +195,7 @@ async fn subagent_pending_recovery_is_idempotent() {
     }
     assert_eq!(fixture.factory.create_count(), 0);
     fixture.handle.shutdown().await.unwrap();
+    fixture.handle.shutdown_history().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -259,6 +260,7 @@ async fn subagent_recovery_rejects_missing_paths_outside_uncommitted_tombstones(
         assert!(matches!(error, SubagentError::Persistence(_)), "{record:?}");
     }
     fixture.handle.shutdown().await.unwrap();
+    fixture.handle.shutdown_history().await.unwrap();
 }
 
 async fn double_unload_frees_one_slot() {
@@ -292,7 +294,7 @@ async fn double_unload_frees_one_slot() {
     assert_eq!(unloaded, 2, "{children:?}");
     assert!(manager.has_open_agents());
     let _ = manager.shutdown_descendants().await.unwrap();
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn shutdown_failure_keeps_resident() {
@@ -337,7 +339,7 @@ async fn shutdown_failure_keeps_resident() {
     ));
     assert!(lookup_by_path(&manager, &oldest).await.resident);
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    close_with_failed_child(&fixture, &oldest).await;
 }
 
 async fn full_pool_unloads_oldest_idle_only() {
@@ -399,7 +401,7 @@ async fn full_pool_unloads_oldest_idle_only() {
         AgentStatus::Interrupted
     );
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 struct KeepTemplateResolver(ChildSessionConfig);
@@ -468,7 +470,7 @@ async fn unloaded_completed_reloads_from_store() {
         assert_eq!(models.last().map(String::as_str), Some("switched-model"));
     }
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn unloaded_terminated_send_is_not_resumable() {
@@ -501,7 +503,7 @@ async fn unloaded_terminated_send_is_not_resumable() {
         .expect_err("terminated is not resumable");
     assert!(matches!(error, SubagentError::NotResumable(_)), "{error:?}");
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn resident_interrupted_send_returns_to_running() {
@@ -541,7 +543,7 @@ async fn resident_interrupted_send_returns_to_running() {
     assert!(after.resident);
     assert!(after.resumable);
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -575,7 +577,7 @@ async fn subagent_internal_stop_of_running_turn_stays_interrupted_resumable_and_
         .await
         .expect_err("terminated stop");
     assert!(matches!(send, SubagentError::NotResumable(_)), "{send:?}");
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -629,6 +631,7 @@ async fn subagent_shutdown_record_crash_recovery_is_not_resumable() {
     }
     assert_eq!(fixture.factory.create_count(), 0);
     fixture.handle.shutdown().await.unwrap();
+    fixture.handle.shutdown_history().await.unwrap();
 }
 
 async fn close_all_aggregates_and_reopens() {
@@ -659,7 +662,7 @@ async fn close_all_aggregates_and_reopens() {
     let reopened = spawn_ok(&manager, "reopened_spawn").await;
     assert_eq!(reopened, "/root/reopened_spawn");
     let _ = manager.on_host_shutdown_flush().await;
-    fixture.release_turn.notify_waiters();
+    close_with_failed_child(&fixture, &failed).await;
 
     let fixture = ParentFixture::boot_with_scripts(1, many_completed(3)).await;
     fixture.open_checkpoint().await;
@@ -682,7 +685,7 @@ async fn close_all_aggregates_and_reopens() {
         .await
         .expect_err("closed");
     assert_eq!(denied, SubagentError::ShuttingDown);
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn shutdown_rejects_new_spawns() {
@@ -709,7 +712,7 @@ async fn shutdown_rejects_new_spawns() {
         .await
         .expect_err("send closed");
     assert_eq!(send, SubagentError::ShuttingDown);
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn dropped_stop_future_still_finishes() {
@@ -741,7 +744,7 @@ async fn dropped_stop_future_still_finishes() {
     let snap = lookup_by_path(&manager, &target).await;
     assert!(!snap.resident);
     assert!(snap.resumable);
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn batch_stop_shares_one_budget() {
@@ -791,7 +794,7 @@ async fn batch_stop_shares_one_budget() {
     assert!(lookup_by_path(&manager, &second).await.resident);
     release_a.notify_waiters();
     release_b.notify_waiters();
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn batch_stop_untracks_finished_child_when_budget_is_spent() {
@@ -836,7 +839,7 @@ async fn batch_stop_untracks_finished_child_when_budget_is_spent() {
     let retry = manager.shutdown_descendants().await.expect("late retry ok");
     assert!(retry.is_clean(), "{retry:?}");
     assert!(!lookup_by_path(&manager, &slow).await.resident);
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn failed_session_shutdown_stays_visible() {
@@ -873,6 +876,7 @@ async fn failed_session_shutdown_stays_visible() {
         .await
         .expect("stopped shutdown");
     assert_eq!(third, Err("cleanup failed".into()));
+    fixture.handle.shutdown_history().await.unwrap();
 }
 
 async fn delete_does_not_start_when_shutdown_fails() {
@@ -887,7 +891,7 @@ async fn delete_does_not_start_when_shutdown_fails() {
     assert!(!error.is_empty());
     assert!(fixture.handle.session_path().exists());
     assert!(fixture.store_dir.join(format!("{sid}.meta.json")).exists());
-    fixture.release_turn.notify_waiters();
+    close_with_failed_child(&fixture, &target).await;
 }
 
 async fn dropped_session_shutdown_still_collects() {
@@ -915,6 +919,7 @@ async fn dropped_session_shutdown_still_collects() {
         .await
         .expect("second shutdown did not stick");
     assert!(second.is_ok());
+    fixture.handle.shutdown_history().await.unwrap();
 }
 
 async fn subagent_taint_refuses_without_stopping_children() {
@@ -991,6 +996,7 @@ async fn subagent_taint_refuses_without_stopping_children() {
     assert!(child_after.resident);
 
     let _ = manager.shutdown_descendants().await;
+    fixture.close().await;
 }
 
 async fn clean_rewind_keeps_files_usage_and_resumable_children() {
@@ -1043,7 +1049,7 @@ async fn clean_rewind_keeps_files_usage_and_resumable_children() {
     fixture.open_checkpoint().await;
     spawn_ok(&manager, "admission_open").await;
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn other_taints_still_rewind_conversation_and_usage() {
@@ -1074,6 +1080,7 @@ async fn other_taints_still_rewind_conversation_and_usage() {
         let report = rewind(&fixture.handle, target).await;
         assert_eq!(report.message, "rewound", "other taint blocked rewind");
         assert_eq!(auth_total(&fixture).await, None);
+        fixture.close().await;
     }
 }
 
@@ -1135,7 +1142,7 @@ async fn recheck_mark_refuses_and_restores_admission() {
     fixture.open_checkpoint().await;
     spawn_ok(&manager, "admission_restored").await;
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn uncommitted_reservation_without_mark_is_cancelled() {
@@ -1190,7 +1197,7 @@ async fn uncommitted_reservation_without_mark_is_cancelled() {
     fixture.open_checkpoint().await;
     spawn_ok(&manager, "slot_free").await;
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 async fn open_agents_taint_new_turns_until_unload() {
@@ -1261,6 +1268,7 @@ async fn open_agents_taint_new_turns_until_unload() {
         "rewinding across unloaded subagent checkpoint should carry advisory taint: {:?}",
         rewound_tainted.taints
     );
+    fixture.close().await;
 }
 
 async fn failed_close_barrier_survives_rewind() {
@@ -1289,7 +1297,7 @@ async fn failed_close_barrier_survives_rewind() {
         .await
         .expect_err("permanent flush barrier stays");
     assert_eq!(denied, SubagentError::ShuttingDown);
-    fixture.release_turn.notify_waiters();
+    close_with_failed_child(&fixture, &id).await;
 }
 
 async fn subagent_store_recovery_and_reload() {
@@ -1824,7 +1832,7 @@ async fn subagent_store_recovery_and_reload() {
         Some("config_changed")
     );
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 fn child_path_display(path: &Path) -> String {
@@ -2013,6 +2021,15 @@ fn arm_failed_shutdown(fixture: &ParentFixture) {
     });
 }
 
+// These cases deliberately keep a failed resident. Confirm the exact failure
+// once and close the test writer without starting an endless retirement retry.
+async fn close_with_failed_child(fixture: &ParentFixture, path: &str) {
+    fixture.release_turn.notify_waiters();
+    let report = fixture.handle.shutdown_tree_with_report().await.unwrap();
+    assert_eq!(report.unconfirmed_agent_paths, [path], "{report:?}");
+    fixture.handle.shutdown_history().await.unwrap();
+}
+
 fn many_completed(count: usize) -> Vec<Vec<ScriptedResponse>> {
     (0..count).map(|_| vec![completed("idle")]).collect()
 }
@@ -2185,8 +2202,9 @@ async fn subagent_busy_accept_is_not_evicted() {
     })
     .await;
     assert!(!fixture.observed.lock().expect("obs")[0].probe.exited());
+    release.notify_one();
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2230,7 +2248,7 @@ async fn subagent_cancelled_unload_returns_without_waiting() {
     release.notify_waiters();
     wait_until(|| fixture.observed.lock().expect("obs")[0].probe.exited()).await;
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2317,7 +2335,7 @@ async fn subagent_disk_only_resumable_record_accepts_send() {
         .iter()
         .any(|row| row.agent_name == "/root/disk_target"));
     let _ = manager.shutdown_descendants().await;
-    fixture.release_turn.notify_waiters();
+    fixture.close().await;
 }
 
 fn jsonl_count(dir: &Path) -> usize {

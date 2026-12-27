@@ -344,6 +344,9 @@ async fn live_errors_notifications_and_unknown_content() {
             .is_some_and(|id| !id.is_empty()),
         "{finished}"
     );
+    // The v2 response only confirms admission. Check the finished, closed
+    // session so that a late history write cannot escape the canary check.
+    finish_single_turn(&mut rig, &session).await;
     let mut payload = String::new();
     {
         let captured = probes.lock().expect("probes");
@@ -363,6 +366,7 @@ async fn live_errors_notifications_and_unknown_content() {
         .iter()
         .map(|path| std::fs::read_to_string(path).unwrap_or_default())
         .collect::<String>();
+    assert!(history_text.contains("secret-free"), "missing final reply");
     for canary in [token, env, helper] {
         assert!(
             !payload.contains(canary),
@@ -440,6 +444,10 @@ async fn one_turn_has_one_final_outcome() {
         )
         .await;
     assert!(prompted.get("result").is_some(), "{prompted}");
+    finish_single_turn(&mut rig, &session).await;
+}
+
+async fn finish_single_turn(rig: &mut AcpTestRig, session: &str) {
     let outcomes = tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {
             let trace = TurnTrace::from_frames(&rig.trace().frames);
@@ -452,6 +460,7 @@ async fn one_turn_has_one_final_outcome() {
     .await
     .unwrap_or_else(|_| panic!("turn did not finish: {:?}", rig.trace().frames));
     assert_eq!(outcomes, 1, "{:?}", rig.trace().frames);
+    rig.close_session(session).await;
 }
 
 fn session_files(root: &std::path::Path, session: &str) -> Vec<std::path::PathBuf> {

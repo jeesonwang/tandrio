@@ -1,6 +1,6 @@
 //! Connection ids and the ordered outbox. Quota stays until the SDK flushes.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -212,7 +212,7 @@ struct ItemAccount {
     admitted_items: usize,
     reservations: VecDeque<Reservation>,
     unmatched: HashSet<u64>,
-    remembered: Vec<(String, WriteTicket)>,
+    remembered: HashMap<String, WriteTicket>,
 }
 
 impl ItemAccount {
@@ -414,11 +414,7 @@ impl OutboxState {
         }
         if let AdmitKind::Response(id) = &kind {
             if !matches!(source, AdmissionSource::RawResponse) {
-                if let Some(slot) = items.remembered.iter_mut().find(|(key, _)| key == id) {
-                    slot.1 = admitted;
-                } else {
-                    items.remembered.push((id.clone(), admitted));
-                }
+                items.remembered.insert(id.clone(), admitted);
             }
         }
         drop(items);
@@ -577,6 +573,33 @@ mod concurrent_admission_tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn reused_response_id_keeps_its_previous_flush_until_the_next_write() {
+        let outbox = OrderedOutbox::new(ServerLimits::default());
+        let hook = outbox.hook();
+        let control = outbox.control();
+        let id = "s:reused";
+        let frame = FlushAccount {
+            responses: vec![id.into()],
+            ..Default::default()
+        };
+        hook.admit(AdmitKind::Response(id.into()), 32).unwrap();
+        let first = outbox.remembered_response(id).unwrap();
+        hook.flushed(&frame);
+        let first_flush = control.ticket_flush(first).unwrap();
+
+        hook.admit(AdmitKind::Response(id.into()), 32).unwrap();
+        let second = outbox.remembered_response(id).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(control.admitted_response(id), Some(second));
+        assert_eq!(control.ticket_flush(second), None);
+        assert_eq!(control.response_flush(id), Some(first_flush));
+        hook.flushed(&frame);
+        assert_eq!(control.ticket_flush(first), Some(first_flush));
+        assert!(control.ticket_flush(second).unwrap() > first_flush);
+        assert_eq!(control.response_flush(id), control.ticket_flush(second));
+    }
 
     #[test]
     fn sdk_notification_admission_binds_only_its_live_reservation() {
@@ -1860,7 +1883,7 @@ impl OrderedOutbox {
                     admitted_items: 0,
                     reservations: VecDeque::new(),
                     unmatched: HashSet::new(),
-                    remembered: Vec::new(),
+                    remembered: HashMap::new(),
                 }),
             }),
         }
@@ -1908,10 +1931,8 @@ impl OrderedOutbox {
             .lock()
             .expect("outbox items")
             .remembered
-            .iter()
-            .rev()
-            .find(|(key, _)| key == id)
-            .map(|(_, ticket)| *ticket)
+            .get(id)
+            .copied()
     }
 
     pub fn enqueue(&self, action: OutboundAction) -> AcpResult<WriteTicket> {

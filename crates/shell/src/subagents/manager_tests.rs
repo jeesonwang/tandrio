@@ -141,7 +141,6 @@ impl ChildConfigResolver for ScriptedTestResolver {
 }
 
 struct TreeHarness {
-    _dir: tempfile::TempDir,
     root_handle: SessionHandle,
     root_id: String,
     root_probe: ScriptedProbe,
@@ -151,6 +150,7 @@ struct TreeHarness {
     child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>>,
     child_handles: Arc<Mutex<HashMap<String, SessionRef>>>,
     created_count: Arc<AtomicUsize>,
+    _dir: tempfile::TempDir,
 }
 
 fn completed_text_response(text: &str) -> ScriptedResponse {
@@ -348,6 +348,11 @@ impl TreeHarness {
             child_handles,
             created_count,
         }
+    }
+
+    async fn close(&self) {
+        self.manager.shutdown_descendants().await.unwrap();
+        self.root_handle.assert_clean_retirement().await;
     }
 
     async fn reboot_manager(&self) -> AgentTreeManager {
@@ -6467,7 +6472,7 @@ async fn terminal_mail_survives_crash_before_routing_and_failed_budget_fallback(
     assert!(h.manager.shared.store.pending_mail().unwrap().is_empty());
     h.manager.set_terminal_route_gate(None);
     gate.release.notify_waiters();
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test]
@@ -6583,7 +6588,7 @@ async fn failed_eviction_reports_stopped_and_uncertain_tasks_separately() {
         false,
         None,
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test]
@@ -8235,7 +8240,7 @@ async fn queue_keeps_active_task_line_until_claimed_and_steer_commits_and_emits(
     assert!(saw_steered_update);
 
     seg2_release.notify_one();
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test]
@@ -8305,7 +8310,7 @@ async fn wake_idle_pre_accept_rollback_restores_prev_task_line() {
     let snap = h.manager.snapshot(&child_sid).unwrap();
     assert_eq!(snap.status, AgentStatus::Completed);
     assert_eq!(snap.task_line.as_deref(), Some("initial-task-line"));
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8475,7 +8480,7 @@ async fn purge_dead_child_runtime_preserves_shutdown_and_wakes_interrupt_waiter(
     if let Some(handle) = removed_handle {
         let _ = handle.shutdown().await;
     }
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8614,7 +8619,7 @@ async fn ensure_resident_and_pinned_rejects_concurrent_terminate_without_resurre
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8741,7 +8746,7 @@ async fn terminate_agent_skips_uncommitted_spawn_placeholder_without_persisting_
         1,
         "no orphaned Shutdown record may remain: {remaining:?}"
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8900,7 +8905,7 @@ async fn rollback_unstarted_turn_and_missing_target_ref_handoff_notify_and_emit_
     if let Some(handle) = removed_handle {
         let _ = handle.shutdown().await;
     }
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8972,7 +8977,7 @@ async fn persist_shutdown_node_write_failure_adds_path_to_unconfirmed_agent_path
 
     // Clean up corrupt file before teardown.
     let _ = std::fs::remove_file(&meta_path);
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[cfg(unix)]
@@ -9070,7 +9075,7 @@ async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
     );
 
     let _ = std::fs::remove_file(&sym_dir);
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9264,6 +9269,7 @@ async fn manager_node_persist_seq_increments_monotonically_across_snapshots() {
         rec_shutdown.persist_seq,
         rec_completed.persist_seq
     );
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9322,7 +9328,7 @@ async fn finalize_spawn_commit_error_rolls_back_without_self_deadlock() {
     let snaps = h.manager.snapshots().await.unwrap();
     assert_eq!(snaps.len(), 1);
     assert_eq!(snaps[0].canonical_path, "/root");
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9421,7 +9427,7 @@ async fn cancelled_turn_ended_routes_streamed_partial_text_before_notifying_fall
         Some("streamed-partial-before-cancel"),
         "partial text must be routed BEFORE event_done.notify_waiters() wakes fallback task: {snap:?}"
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10294,7 +10300,7 @@ async fn on_messages_compacted_marks_in_flight_idle_note_sampled_before_activity
     assert!(wait_res.timed_out);
     h.manager.set_wait_hooks(WaitTestHooks::default());
 
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[test]
@@ -10417,7 +10423,7 @@ async fn spawn_agent_caller_shutting_down_cleans_up_live_handles_and_pending_ini
             .all(|sid| sid == &h.root_id || sid == &lead_sid),
         "caller_shutting_down leaked child actor in live_handles: {live_sids:?}"
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10505,7 +10511,7 @@ async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
         AgentStatus::Errored,
     )
     .await;
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10600,7 +10606,7 @@ async fn spawn_agent_drop_after_accept_commits_accepted_child_and_retry_is_idemp
         AgentStatus::Completed,
     )
     .await;
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10636,8 +10642,14 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
         .unwrap();
     let worker_ref = h.child_handles.lock().unwrap()[&worker_sid].clone();
 
-    // Wait until worker is actively running.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    let submits = h.child_probes.lock().unwrap()["default"][0].submits.clone();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while submits.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker did not reach the sampler");
 
     h.manager
         .send_agent_message(
@@ -10693,9 +10705,24 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
             )
             .await
         });
+        // Dispatch posts InterruptAgent and retires the queued follow-up under
+        // one tree lock. The held actor cannot drain that follow-up itself.
+        let pending = || {
+            h.manager.shared.tree.lock().unwrap().nodes_by_session[&worker_sid]
+                .inbox
+                .has_pending_followup()
+        };
+        assert!(pending());
+        let dispatched = async {
+            while pending() {
+                tokio::task::yield_now().await;
+            }
+        };
         tokio::select! {
-            _ = &mut int_fut => panic!("interrupt_agent should block waiting on Cancel ack while actor is held"),
-            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+            _ = &mut int_fut => panic!("interrupt returned before the held actor acknowledged it"),
+            result = tokio::time::timeout(Duration::from_secs(2), dispatched) => {
+                result.expect("interrupt did not retire the follow-up");
+            }
         }
         drop(int_fut);
     }
@@ -10727,7 +10754,7 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
         AgentStatus::Running,
         "retry after drop post-Cancel must observe cached previous_status=Running"
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10858,7 +10885,7 @@ async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
         Some("turn2-partial"),
         "Turn 1 late TurnEnded must not wipe Turn 2 partial_text: {last_turn_message:?}"
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10905,7 +10932,7 @@ async fn undelivered_result_reason_persists_across_boot_load() {
     let (rec_reason, restored_reason) = h.manager.reload_boot_and_node_for_test(&worker_sid).await;
     assert_eq!(rec_reason.as_deref(), Some("parent queue full"));
     assert_eq!(restored_reason.as_deref(), Some("parent queue full"));
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10999,7 +11026,7 @@ async fn early_terminal_during_commit_initial_turn_never_loses_completion() {
             .segment_elapsed_ms,
         elapsed
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11082,7 +11109,7 @@ async fn uncommitted_pending_init_caller_cannot_spawn_grandchild() {
     h.manager.set_test_gate(None);
     gate.release.notify_waiters();
     let _ = spawn_task.await.unwrap();
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11140,7 +11167,7 @@ async fn send_note_inner_does_not_leak_in_flight_delivery_count_when_live_handle
             .unwrap()
             .insert(w_sid, live);
     }
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11330,7 +11357,7 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 async fn futures_util_or_now<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
@@ -11460,7 +11487,7 @@ async fn offline_task_query_serializes_with_reload_lock() {
     drop(guard);
     let outcome = query_fut.await.unwrap();
     assert_eq!(outcome, tools::KillOutcome::NotFound);
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11533,7 +11560,7 @@ async fn purge_dead_child_runtime_ignores_stale_gen_and_stopping_runtime() {
         let mut state = h.manager.shared.tree.lock().unwrap();
         state.runtimes_by_session.get_mut(&w_sid).unwrap().stopping = false;
     }
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11607,7 +11634,7 @@ async fn rollback_unstarted_turn_ignores_stale_generation_and_preserves_running_
         assert_eq!(node.status, AgentStatus::Completed);
         assert_eq!(node.task_line.as_deref(), Some("old-task"));
     }
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11741,7 +11768,7 @@ async fn uncommitted_and_shutdown_callers_rejected_in_send_and_interrupt() {
         "{int_shut:?}"
     );
 
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11987,7 +12014,7 @@ async fn idle_note_cancel_after_purge_and_reload_still_serializes_with_new_gen_d
             .range_has_subagent(&[], 2),
         "delivered Note drained by gen2 must preserve prompt 2 Subagent taint"
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12398,7 +12425,7 @@ async fn stale_gen1_drain_ready_waiting_on_drain_lock_rejects_after_purge_and_re
     );
     reload_task.await.unwrap().unwrap();
     wait_for_status(&h.manager, &h.root_id, "/root/w", AgentStatus::Completed).await;
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14167,20 +14194,29 @@ async fn pin_residency_rechecks_gen_and_teardown_guard_abandons_cleanly() {
     })
     .await
     .expect("pin_residency must capture old runtime gate before swap");
-    {
+    let resident = {
         let mut state = h.manager.shared.tree.lock().unwrap();
         let next_gen = state.allocate_runtime_gen();
-        state.unload_runtime(&child_sid);
+        let resident = state.unload_runtime(&child_sid).unwrap();
         state.runtimes_by_session.insert(
             child_sid.clone(),
             super::super::tree::ResidentRuntime::new(next_gen),
         );
-    }
+        resident
+    };
     drop(write_guard);
     assert!(
         pin_task.await.unwrap().is_none(),
         "stale pin_residency awaiting old gate must reject mismatched runtime_gen"
     );
+    // Restore the actual child so teardown can match its live handle.
+    h.manager
+        .shared
+        .tree
+        .lock()
+        .unwrap()
+        .runtimes_by_session
+        .insert(child_sid, resident);
 
     // TeardownGuard abandonment releases its TaskTrackerToken cleanly so fence.wait() does not hang.
     let token = h.manager.shared.fence.admit_start().unwrap();
@@ -14190,10 +14226,12 @@ async fn pin_residency_rechecks_gen_and_teardown_guard_abandons_cleanly() {
         super::super::tree::TeardownGuardState::Active
     );
     drop(guard);
-    let _barrier = h.manager.shared.fence.enter_barrier();
+    let barrier = h.manager.shared.fence.enter_barrier();
     tokio::time::timeout(Duration::from_millis(500), h.manager.shared.fence.wait())
         .await
         .expect("abandoned TeardownGuard must release its TaskTrackerToken");
+    drop(barrier);
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14232,13 +14270,16 @@ async fn wait_agent_photo_finish_preserves_winner_class_boundary() {
             tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
                 .await
                 .unwrap();
-            h.manager.set_terminal_route_gate(None);
+            // Both the completion event and the turn observer can route c2.
+            // Keep them blocked until the assertion about c1 is complete.
+            let pending = h.manager.shared.tree.lock().unwrap().nodes_by_session[&h.root_id]
+                .activity_log
+                .peek_unobserved();
             assert!(
-                !h.manager.shared.tree.lock().unwrap().nodes_by_session[&h.root_id]
-                    .activity_log
-                    .has_unobserved(),
-                "the first result must already be consumed"
+                pending.is_empty(),
+                "the first result must already be consumed: {pending:?}"
             );
+            h.manager.set_terminal_route_gate(None);
             gate.release.notify_waiters();
         }
         // A completed status can precede terminal routing. Check publication
@@ -14392,6 +14433,7 @@ async fn wait_agent_photo_finish_preserves_winner_class_boundary() {
         .unwrap();
     assert!(!res4.timed_out);
     assert!(res4.message.contains("note from /root/c2"));
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14484,6 +14526,7 @@ async fn spawn_agent_rejects_invalid_route_and_effort_before_reserving_name() {
         ok_spawn2.is_ok(),
         "valid spawn reusing sc-bad-effort must succeed: {ok_spawn2:?}"
     );
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15129,6 +15172,7 @@ async fn spawn_agent_retry_after_role_reload_returns_cached_receipt() {
         .await
         .expect("idempotent retry after role reload must return cached receipt");
     assert_eq!(retry, first);
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16753,7 +16797,7 @@ async fn structured_output_terminal_state_resolved_before_terminal_route_settles
         route_gate.release.notify_waiters();
     }
 
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -18053,7 +18097,7 @@ async fn host_cancel_at_settlement_drops_queue_before_next_claim() {
     assert_eq!(snap.last_turn_id.as_ref(), Some(&turn_id));
     assert_eq!(h.manager.pending_inbox_len(&sid), 0);
     assert!(!h.manager.has_open_agents());
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test]
@@ -20271,7 +20315,7 @@ async fn check_stranded_followups(host: bool) {
             .any(|ev| ev.message_id.as_ref() == Some(&id)));
         assert!(!tree.nodes_by_session[&sender].activity_log.has_unobserved());
     }
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20366,7 +20410,7 @@ async fn interrupt_agent_cancels_human_turn_and_rejects_uninjected_correction() 
     let requests = h.child_probes.lock().unwrap()["default"][0].captured_requests();
     assert_eq!(requests.len(), 3);
     assert!(!format!("{:?}", requests[2].items).contains("only-this-turn"));
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 async fn hold_child_actor(h: &TreeHarness, sid: &str) -> Arc<Notify> {
@@ -20521,7 +20565,7 @@ async fn interrupt_agent_excludes_delivered_steer_and_preserves_post_cutoff_send
             && history.contains("already injected")
             && !history.contains("obsolete")
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20617,7 +20661,7 @@ async fn interrupt_agent_counts_only_accepted_followups_during_idle_wake_reserva
         .unwrap();
     assert_eq!(activity.message.matches(&accepted.message_id).count(), 1);
     assert_eq!(activity.message.matches("cancelled").count(), 1);
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20655,7 +20699,7 @@ async fn interrupt_agent_fresh_steer_before_held_human_turn_settles() {
     let result = wait_for_published_result(&h.manager, &sid, "fresh").await;
     assert_eq!(result.task_line.as_deref(), Some("after stop"));
     assert_eq!(h.manager.pending_inbox_len(&sid), 0);
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20770,7 +20814,7 @@ async fn interrupt_agent_rolled_back_handoff_notifies_once_and_releases_slot() {
         .await
         .unwrap();
     wait_for_published_result(&h.manager, &sid, "fresh").await;
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20849,7 +20893,7 @@ async fn interrupt_agent_removes_pending_steer_preview_even_after_late_commit() 
             .as_deref(),
         Some("active")
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20923,7 +20967,7 @@ async fn stop_race_human_submit_after_interrupt_command() {
             .len(),
         1
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21005,7 +21049,7 @@ async fn stop_race_human_interrupt_before_acceptance_restores_draft() {
     let requests = h.child_probes.lock().unwrap()["default"][0].captured_requests();
     assert_eq!(requests.len(), 2);
     assert!(!format!("{:?}", requests[1].items).contains("withdrawn input"));
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21125,7 +21169,7 @@ async fn stop_race_completed_turn_chains_fresh_work_without_interrupt_taint() {
             .is_empty(),
         "only the queue was cancelled, T1 completed normally"
     );
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21243,7 +21287,7 @@ async fn check_stop_before_dispatch(host: bool) {
     let items = format!("{:?}", requests[1].items);
     assert!(items.contains("new direction") && !items.contains("discard claimed"));
     drop(pin);
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21505,7 +21549,7 @@ async fn bg_contract_reloaded_child_quarantine_reaches_root_once() {
         text.contains("/root/worker quarantined 1 background task ") && text.contains("/tasks")
     );
     assert!(!text.contains("secret") && !text.contains("untrusted"));
-    h.manager.shutdown_descendants().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

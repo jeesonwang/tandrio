@@ -24,13 +24,6 @@ fn key_env() -> EnvSnapshot {
     }
 }
 
-fn leak_tempdir() -> PathBuf {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_path_buf();
-    std::mem::forget(dir);
-    path
-}
-
 fn write_skill(dir: &Path, name: &str, frontmatter: &str, body: &str) {
     let skill_dir = dir.join(".tandrio").join("skills").join(name);
     std::fs::create_dir_all(&skill_dir).unwrap();
@@ -157,7 +150,8 @@ fn skills_config_defaults_enabled() {
 
 #[tokio::test]
 async fn no_skill_dir_keeps_eight_builtins_without_load_skill() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let handle = spawn_host(
         cwd,
         wiring_from_toml(None, Path::new("/")),
@@ -167,12 +161,13 @@ async fn no_skill_dir_keeps_eight_builtins_without_load_skill() {
     assert_builtin_tools(&handle);
     assert!(!has_load_skill(&handle));
     assert!(handle.skills_status().is_empty());
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn model_invocable_skill_registers_load_skill() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -196,12 +191,13 @@ async fn model_invocable_skill_registers_load_skill() {
         .map(|skill| skill.name)
         .collect();
     assert_eq!(names, vec!["review"]);
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn enabled_false_registers_neither_entry() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -239,12 +235,13 @@ enabled = false
             .all(|item| !matches!(item, ConversationItem::User(_))),
         "{items:?}"
     );
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn user_only_skill_does_not_register_load_skill() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "silent",
@@ -263,12 +260,13 @@ async fn user_only_skill_does_not_register_load_skill() {
     assert_eq!(status.len(), 1);
     assert!(status[0].user_invocable);
     assert!(status[0].disable_model_invocation);
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn unknown_skill_does_not_sample_or_persist_body() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let handle = spawn_host(
         cwd,
         wiring_from_toml(None, Path::new("/")),
@@ -291,12 +289,13 @@ async fn unknown_skill_does_not_sample_or_persist_body() {
             .all(|item| !matches!(item, ConversationItem::User(_))),
         "{items:?}"
     );
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn user_skill_persists_original_input_and_expanded_body() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -338,12 +337,13 @@ async fn user_skill_persists_original_input_and_expanded_body() {
         user.content
     );
     assert_ne!(user.content, original);
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn list_and_reload_do_not_create_user_items() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -365,12 +365,13 @@ async fn list_and_reload_do_not_create_user_items() {
         .expect("oneshot")
         .expect("reload ok");
     assert_eq!(handle.items().await.unwrap().len(), before);
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn reload_busy_while_turn_running() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -421,12 +422,13 @@ async fn reload_busy_while_turn_running() {
         .expect("reload receipt")
         .expect("oneshot");
     assert_eq!(result, Err("busy".into()));
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn set_skill_enabled_hides_user_and_model_entry() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -455,12 +457,13 @@ async fn set_skill_enabled_hides_user_and_model_entry() {
         .find(|s| s.name == "review")
         .unwrap();
     assert!(!review.enabled);
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn set_skill_enabled_busy_during_turn() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -511,12 +514,13 @@ async fn set_skill_enabled_busy_during_turn() {
         .expect("toggle receipt")
         .expect("oneshot");
     assert_eq!(result, Err("busy".into()));
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn reload_adds_and_removes_load_skill() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let handle = spawn_host(
         cwd.clone(),
         wiring_from_toml(None, &cwd),
@@ -546,12 +550,13 @@ async fn reload_adds_and_removes_load_skill() {
         .expect("reload ok");
     assert!(!has_load_skill(&handle));
     assert_builtin_tools(&handle);
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn disabled_name_does_not_leak_body() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "deploy",
@@ -589,12 +594,13 @@ disabled = ["deploy"]
     let items = handle.items().await.unwrap();
     let encoded = serde_json::to_string(&*items).unwrap();
     assert!(!encoded.contains("SECRET_DEPLOY_BODY"), "{encoded}");
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn discover_limit_failure_is_visible_in_skills_diagnostics() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let mut dir = cwd.join(".tandrio").join("skills");
     for i in 0..=MAX_SKILL_DEPTH {
         dir = dir.join(format!("d{i}"));
@@ -621,12 +627,13 @@ async fn discover_limit_failure_is_visible_in_skills_diagnostics() {
         }),
         "Limit discover failure must be visible, got {diagnostics:?}"
     );
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn discover_io_failure_is_visible_in_skills_diagnostics() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -664,12 +671,13 @@ paths = ["~/team-skills"]
         }),
         "Io discover failure must be visible, got {diagnostics:?}"
     );
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn model_and_user_eligibility_are_independent() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "modelish",
@@ -712,12 +720,13 @@ async fn model_and_user_eligibility_are_independent() {
     let encoded = serde_json::to_string(&*items).unwrap();
     assert!(encoded.contains("USER_BODY"), "{encoded}");
     assert!(!encoded.contains("MODEL_BODY"), "{encoded}");
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }
 
 #[tokio::test]
 async fn missing_configured_skill_path_does_not_block_refresh() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     write_skill(
         &cwd,
         "review",
@@ -738,5 +747,5 @@ async fn missing_configured_skill_path_does_not_block_refresh() {
         .await
         .unwrap();
     assert!(refreshed.iter().any(|s| s.name == "review"));
-    handle.send(SessionCommand::Shutdown);
+    assert!(handle.retire().await.unwrap().is_clean());
 }

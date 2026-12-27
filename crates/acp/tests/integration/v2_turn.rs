@@ -454,6 +454,9 @@ async fn v2_queued_prompts_do_not_fill_foreground_slots() {
         "a rejected follow-up must not fill the connection quota: {started_other}"
     );
     release.notify_one();
+    gateway.close_session(&busy).await;
+    gateway.close_session(&other).await;
+    assert_eq!(gateway.session_count(), 0);
 }
 
 /// A budget rejection of the idle update must not ReleaseTurn. The messageId

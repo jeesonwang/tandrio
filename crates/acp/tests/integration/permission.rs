@@ -981,6 +981,7 @@ async fn parent_and_child_wire_ids() -> (String, String) {
         gateway.cwd().join("child.ran").exists(),
         "child allow must execute on the child turn, not a guessed parent turn; cwd={listing}"
     );
+    gateway.close_session(&session).await;
     (parent_wire_id, child_wire_id)
 }
 
@@ -1053,6 +1054,7 @@ async fn v2_title_is_not_the_subject() {
     })
     .await
     .expect("v2 turn did not go idle");
+    gateway.close_session(&session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1147,4 +1149,5 @@ async fn permission_contains_edit_preview(version: ProtocolFlavor) {
         assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "before approval\n");
+    gateway.close_session(&session).await;
 }

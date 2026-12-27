@@ -125,7 +125,7 @@ pub(crate) fn http_transport(
     ))
 }
 
-fn custom_headers(
+pub(crate) fn custom_headers(
     resolved: &ResolvedHttpConfig,
 ) -> Result<HashMap<HeaderName, HeaderValue>, McpError> {
     let mut headers = HashMap::new();
@@ -161,11 +161,19 @@ fn limit_error() -> std::io::Error {
 fn apply_custom_headers(
     mut builder: reqwest::RequestBuilder,
     custom_headers: HashMap<HeaderName, HeaderValue>,
-) -> Result<reqwest::RequestBuilder, StreamableHttpError<reqwest::Error>> {
+) -> reqwest::RequestBuilder {
     for (name, value) in custom_headers {
         builder = builder.header(name, value);
     }
-    Ok(builder)
+    builder
+}
+
+async fn send_request(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, StreamableHttpError<reqwest::Error>> {
+    let response = request.send().await?;
+    classify_status(response.status(), response.headers())?;
+    Ok(response)
 }
 
 fn classify_status(
@@ -220,6 +228,18 @@ fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {
     }
 }
 
+// CR, LF and CRLF are each one line break, even across network chunks.
+pub(crate) fn normalized_sse_bytes<'a>(
+    bytes: &'a [u8],
+    after_cr: &'a mut bool,
+) -> impl Iterator<Item = u8> + 'a {
+    bytes.iter().filter_map(move |&byte| {
+        let paired = *after_cr && byte == b'\n';
+        *after_cr = byte == b'\r';
+        (!paired).then_some(if *after_cr { b'\n' } else { byte })
+    })
+}
+
 struct EventByteLimiter {
     max: usize,
     current: usize,
@@ -238,40 +258,18 @@ impl EventByteLimiter {
     }
 
     fn observe(&mut self, chunk: &[u8]) -> Result<(), ()> {
-        for &byte in chunk {
-            self.observe_byte(byte)?;
-        }
-        Ok(())
-    }
-
-    fn observe_byte(&mut self, byte: u8) -> Result<(), ()> {
-        // SSE line breaks are LF, CR, or CRLF. CRLF is one terminator, so a
-        // pending CR plus LF must not look like two consecutive breaks.
-        if self.pending_cr && byte == b'\n' {
-            self.pending_cr = false;
-            return Ok(());
-        }
-        self.pending_cr = byte == b'\r';
-        if byte == b'\r' || byte == b'\n' {
-            if self.last_was_break {
+        for byte in normalized_sse_bytes(chunk, &mut self.pending_cr) {
+            if byte == b'\n' && self.last_was_break {
                 self.current = 0;
             } else {
-                self.add(1)?;
+                self.current = self.current.saturating_add(1);
+                if self.current > self.max {
+                    return Err(());
+                }
             }
-            self.last_was_break = true;
-            return Ok(());
+            self.last_was_break = byte == b'\n';
         }
-        self.last_was_break = false;
-        self.add(1)
-    }
-
-    fn add(&mut self, n: usize) -> Result<(), ()> {
-        self.current = self.current.saturating_add(n);
-        if self.current > self.max {
-            Err(())
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 }
 
@@ -295,12 +293,12 @@ fn bounded_sse_stream(
     SseStream::from_bytes_stream(limited).boxed()
 }
 
-async fn read_json_body(
+pub(crate) async fn read_bounded_body(
     response: reqwest::Response,
     exceeded: &AtomicBool,
 ) -> Result<Vec<u8>, StreamableHttpError<reqwest::Error>> {
     if let Some(len) = response.content_length() {
-        if len as usize > MAX_RPC_MESSAGE_BYTES {
+        if len > MAX_RPC_MESSAGE_BYTES as u64 {
             exceeded.store(true, Ordering::SeqCst);
             return Err(StreamableHttpError::Io(limit_error()));
         }
@@ -356,13 +354,12 @@ impl StreamableHttpClient for BoundedHttpClient {
         if let Some(auth_header) = auth_header {
             request = request.bearer_auth(auth_header);
         }
-        request = apply_custom_headers(request, custom_headers)?;
+        request = apply_custom_headers(request, custom_headers);
         let session_was_attached = session_id.is_some();
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        let response = request.json(&message).send().await?;
-        classify_status(response.status(), response.headers())?;
+        let response = send_request(request.json(&message)).await?;
         let status = response.status();
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Ok(StreamableHttpPostResponse::Accepted);
@@ -389,7 +386,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             return Ok(StreamableHttpPostResponse::Accepted);
         }
         if !status.is_success() {
-            let body = read_json_body(response, &self.exceeded)
+            let body = read_bounded_body(response, &self.exceeded)
                 .await
                 .unwrap_or_else(|_| b"<failed to read response body>".to_vec());
             let body = String::from_utf8_lossy(&body).into_owned();
@@ -412,7 +409,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             return Ok(StreamableHttpPostResponse::Sse(event_stream, session_id));
         }
         if is_json(content_type.as_deref()) {
-            let body = read_json_body(response, &self.exceeded).await?;
+            let body = read_bounded_body(response, &self.exceeded).await?;
             if body.iter().all(u8::is_ascii_whitespace)
                 && !matches!(message, ClientJsonRpcMessage::Request(_))
             {
@@ -441,12 +438,11 @@ impl StreamableHttpClient for BoundedHttpClient {
             request = request.bearer_auth(auth_header);
         }
         request = request.header(HEADER_SESSION_ID, session.as_ref());
-        request = apply_custom_headers(request, custom_headers)?;
-        let response = request.send().await?;
+        request = apply_custom_headers(request, custom_headers);
+        let response = send_request(request).await?;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Ok(());
         }
-        classify_status(response.status(), response.headers())?;
         let _ = response.error_for_status()?;
         Ok(())
     }
@@ -499,12 +495,11 @@ impl StreamableHttpClient for BoundedHttpClient {
         if let Some(auth_header) = auth_token {
             request = request.bearer_auth(auth_header);
         }
-        request = apply_custom_headers(request, custom_headers)?;
-        let response = request.send().await?;
+        request = apply_custom_headers(request, custom_headers);
+        let response = send_request(request).await?;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
-        classify_status(response.status(), response.headers())?;
         let response = response.error_for_status()?;
         let content_type = content_type(response.headers());
         if !is_sse(content_type.as_deref()) && !is_json(content_type.as_deref()) {

@@ -131,6 +131,34 @@ fn test_wiring(root: &Path) -> SessionWiring {
     .with_policy(SessionPolicy::default())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_subagent_tree_releases_the_root_tool_bridge() {
+    let root = tempfile::tempdir().unwrap();
+    let handle = AgentHost::new_session(
+        root.path().to_path_buf(),
+        sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring(root.path())
+            .with_subagents(true)
+            .with_sampler_override(scripted_handle(vec![]).0),
+    )
+    .await
+    .unwrap();
+    let bridge = Arc::downgrade(&handle.tool_bridge().unwrap());
+    let control = Arc::downgrade(&handle.agent_control().expect("subagents enabled"));
+    handle.shutdown().await.unwrap();
+    handle.shutdown_history().await.unwrap();
+    drop(handle);
+    timeout(Duration::from_secs(2), async {
+        while bridge.strong_count() != 0 || control.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("closed session retained its tool bridge or agent control");
+}
+
 fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
     ToolCall {
         id: id.into(),

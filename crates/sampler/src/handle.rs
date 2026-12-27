@@ -363,6 +363,8 @@ pub(crate) fn build_model_update(
     update
 }
 
+type UpdateAck = std::sync::mpsc::SyncSender<Result<(), String>>;
+
 pub(crate) enum SamplerCommand {
     BindNative(NativeBindingReply),
     BindGuarded {
@@ -442,7 +444,7 @@ pub(crate) enum SamplerCommand {
         scope: Option<ProviderScope>,
         route_name: Option<String>,
         endpoint: Arc<Mutex<Arc<EndpointUpdate>>>,
-        ack: oneshot::Sender<Result<(), String>>,
+        ack: UpdateAck,
     },
     UpdatePreparedEndpoint {
         update: EndpointUpdate,
@@ -450,14 +452,14 @@ pub(crate) enum SamplerCommand {
         route_name: Option<String>,
         endpoint: Arc<Mutex<Arc<EndpointUpdate>>>,
         preview: RoutePreview,
-        ack: oneshot::Sender<Result<(), String>>,
+        ack: UpdateAck,
     },
     UpdateModel {
         model: String,
         context_window: Option<u64>,
         max_completion_tokens: Option<u32>,
         endpoint: Arc<Mutex<Arc<EndpointUpdate>>>,
-        ack: oneshot::Sender<Result<(), String>>,
+        ack: UpdateAck,
     },
     /// Last external handle dropped. Exit even though this actor holds a sender.
     Stop,
@@ -829,14 +831,28 @@ pub(crate) fn lock_endpoint(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn recv_ack(ack_rx: oneshot::Receiver<Result<(), String>>) -> Result<(), EndpointUpdateFailure> {
-    let waited = match tokio::runtime::Handle::try_current() {
-        Ok(_) => tokio::task::block_in_place(|| ack_rx.blocking_recv()),
-        Err(_) => ack_rx.blocking_recv(),
-    };
-    waited
+fn recv_ack(
+    response: std::sync::mpsc::Receiver<Result<(), String>>,
+) -> Result<(), EndpointUpdateFailure> {
+    // A nested Tokio blocking_recv can consume a sibling session's only wake
+    // on Runtime::block_on's thread. Keep this synchronous wait independent.
+    tokio::task::block_in_place(|| response.recv())
         .map_err(|_| EndpointUpdateFailure::Unconfirmed)?
         .map_err(EndpointUpdateFailure::Rejected)
+}
+
+#[cfg(test)]
+pub(crate) fn async_update_ack() -> (
+    UpdateAck,
+    impl std::future::Future<Output = Result<Result<(), String>, std::sync::mpsc::RecvError>>,
+) {
+    // Actor tests also drive commands directly on a single-thread runtime.
+    let (ack, rx) = std::sync::mpsc::sync_channel(1);
+    (ack, async move {
+        tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .unwrap()
+    })
 }
 
 #[cfg(test)]
@@ -1322,19 +1338,30 @@ impl SamplerHandle {
         update: EndpointUpdate,
         provider: &str,
     ) -> Result<(), EndpointUpdateFailure> {
-        let route_name = (!provider.is_empty()).then(|| provider.to_owned());
-        if self.access.is_some() && !provider.is_empty() {
-            let scope = crate::derive_provider_scope(
-                update.api_backend,
-                Some(provider),
-                update.model.clone(),
-                &update.base_url,
-            )
-            .map_err(|err| EndpointUpdateFailure::Rejected(err.to_string()))?;
-            self.update_endpoint_inner(update, Some(scope), route_name)
-        } else {
-            self.update_endpoint_inner(update, None, route_name)
+        let scope = self.update_scope(&update, provider)?;
+        self.update_endpoint_inner(
+            update,
+            scope,
+            (!provider.is_empty()).then(|| provider.to_owned()),
+        )
+    }
+
+    fn update_scope(
+        &self,
+        update: &EndpointUpdate,
+        route: &str,
+    ) -> Result<Option<ProviderScope>, EndpointUpdateFailure> {
+        if self.access.is_none() || route.is_empty() {
+            return Ok(None);
         }
+        crate::derive_provider_scope(
+            update.api_backend,
+            Some(route),
+            update.model.clone(),
+            &update.base_url,
+        )
+        .map(Some)
+        .map_err(|err| EndpointUpdateFailure::Rejected(err.to_string()))
     }
 
     pub fn try_update_prepared_route(
@@ -1343,25 +1370,22 @@ impl SamplerHandle {
         route: &str,
         preview: RoutePreview,
     ) -> Result<(), EndpointUpdateFailure> {
-        let scope = if self.access.is_some() && !route.is_empty() {
-            Some(
-                crate::derive_provider_scope(
-                    update.api_backend,
-                    Some(route),
-                    update.model.clone(),
-                    &update.base_url,
-                )
-                .map_err(|err| EndpointUpdateFailure::Rejected(err.to_string()))?,
-            )
-        } else {
-            None
-        };
-        self.update_prepared_endpoint_inner(
+        let scope = self.update_scope(&update, route)?;
+        match self.submit_update(|ack| SamplerCommand::UpdatePreparedEndpoint {
             update,
             scope,
-            (!route.is_empty()).then(|| route.to_owned()),
+            route_name: (!route.is_empty()).then(|| route.to_owned()),
+            endpoint: Arc::clone(&self.endpoint),
             preview,
-        )
+            ack,
+        }) {
+            Err(EndpointUpdateFailure::Rejected(reason))
+                if reason == "sampler route preview is stale" =>
+            {
+                Err(EndpointUpdateFailure::StalePreview)
+            }
+            result => result,
+        }
     }
 
     /// Preserve the configured provider identity rather than deriving it from a URL.
@@ -1380,72 +1404,46 @@ impl SamplerHandle {
             .map_err(|error| error.to_string())
     }
 
+    fn submit_update(
+        &self,
+        command: impl FnOnce(UpdateAck) -> SamplerCommand,
+    ) -> Result<(), EndpointUpdateFailure> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                return Err(EndpointUpdateFailure::Rejected(
+                    "endpoint update requires the multi-thread runtime".into(),
+                ));
+            }
+        }
+        // One slot lets the actor acknowledge without waiting for the caller.
+        let (ack, response) = std::sync::mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(command(ack))
+            .map_err(|_| EndpointUpdateFailure::Rejected("sampler channel closed".into()))?;
+        recv_ack(response)
+    }
+
     fn update_endpoint_inner(
         &self,
         update: EndpointUpdate,
         scope: Option<ProviderScope>,
         route_name: Option<String>,
     ) -> Result<(), EndpointUpdateFailure> {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-                return Err(EndpointUpdateFailure::Rejected(
-                    "endpoint update requires the multi-thread runtime".into(),
-                ));
-            }
-        }
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(SamplerCommand::UpdateEndpoint {
-                update: update.clone(),
-                scope,
-                route_name,
-                endpoint: Arc::clone(&self.endpoint),
-                ack: ack_tx,
-            })
-            .map_err(|_| EndpointUpdateFailure::Rejected("sampler channel closed".into()))?;
-        recv_ack(ack_rx)?;
+        #[cfg(test)]
+        let observed = update.clone();
+        self.submit_update(|ack| SamplerCommand::UpdateEndpoint {
+            update,
+            scope,
+            route_name,
+            endpoint: Arc::clone(&self.endpoint),
+            ack,
+        })?;
         #[cfg(test)]
         {
             let hook = AFTER_ENDPOINT_ACK.lock().unwrap().clone();
             if let Some(hook) = hook {
-                hook(&update);
+                hook(&observed);
             }
-        }
-        Ok(())
-    }
-
-    fn update_prepared_endpoint_inner(
-        &self,
-        update: EndpointUpdate,
-        scope: Option<ProviderScope>,
-        route_name: Option<String>,
-        preview: RoutePreview,
-    ) -> Result<(), EndpointUpdateFailure> {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-                return Err(EndpointUpdateFailure::Rejected(
-                    "endpoint update requires the multi-thread runtime".into(),
-                ));
-            }
-        }
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(SamplerCommand::UpdatePreparedEndpoint {
-                update,
-                scope,
-                route_name,
-                endpoint: Arc::clone(&self.endpoint),
-                preview,
-                ack: ack_tx,
-            })
-            .map_err(|_| EndpointUpdateFailure::Rejected("sampler channel closed".into()))?;
-        match recv_ack(ack_rx) {
-            Err(EndpointUpdateFailure::Rejected(reason))
-                if reason == "sampler route preview is stale" =>
-            {
-                return Err(EndpointUpdateFailure::StalePreview);
-            }
-            result => result?,
         }
         Ok(())
     }
@@ -1466,22 +1464,14 @@ impl SamplerHandle {
                 hook(&model);
             }
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-                return Err("endpoint update requires the multi-thread runtime".to_string());
-            }
-        }
-        let (ack, response) = oneshot::channel();
-        self.cmd_tx
-            .send(SamplerCommand::UpdateModel {
-                model,
-                context_window,
-                max_completion_tokens,
-                endpoint: Arc::clone(&self.endpoint),
-                ack,
-            })
-            .map_err(|_| "sampler channel closed".to_string())?;
-        recv_ack(response).map_err(|error| error.to_string())
+        self.submit_update(|ack| SamplerCommand::UpdateModel {
+            model,
+            context_window,
+            max_completion_tokens,
+            endpoint: Arc::clone(&self.endpoint),
+            ack,
+        })
+        .map_err(|error| error.to_string())
     }
 
     /// Subscribes to sampler events and returns a broadcast receiver.
@@ -1892,6 +1882,40 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_endpoint_ack_does_not_enter_a_nested_executor() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(Ok(())).unwrap();
+        futures::executor::block_on(async { recv_ack(rx).unwrap() });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endpoint_ack_preserves_a_pending_wake_on_the_runtime_thread() {
+        use std::task::Poll;
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut pending = Some((tx, rx));
+        let caller = std::future::poll_fn(|cx| {
+            let Some((tx, rx)) = pending.take() else {
+                return Poll::Ready(());
+            };
+            // A sibling task became ready in this same poll. Its wake is the
+            // only thing that will drive the next poll of the session driver.
+            cx.waker().wake_by_ref();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tx.send(Ok(())).unwrap();
+            });
+            recv_ack(rx).unwrap();
+            Poll::Pending
+        });
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("endpoint ACK consumed the caller's wake"),
+            () = caller => {}
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn update_model_preserves_endpoint_applied_after_its_stale_read() {
         struct Reset;
         impl Drop for Reset {
@@ -2025,7 +2049,7 @@ mod tests {
         );
         update.context_window = 777_777;
         update.context_window_overridden = true;
-        let (first_ack, first_rx) = oneshot::channel();
+        let (first_ack, first_rx) = async_update_ack();
         handle
             .cmd_tx
             .send(SamplerCommand::UpdateEndpoint {
@@ -2038,7 +2062,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("actor unavailable"));
         let mut invalid = update;
         invalid.base_url = "invalid URL".into();
-        let (second_ack, second_rx) = oneshot::channel();
+        let (second_ack, second_rx) = async_update_ack();
         handle
             .cmd_tx
             .send(SamplerCommand::UpdateEndpoint {
@@ -2152,7 +2176,7 @@ mod tests {
         update.model = "ack-receiver-dropped".into();
         update.context_window = 123_456;
         update.context_window_overridden = true;
-        let (ack, receiver) = oneshot::channel();
+        let (ack, receiver) = async_update_ack();
         drop(receiver);
         handle
             .cmd_tx
@@ -2169,7 +2193,7 @@ mod tests {
         // the successfully applied endpoint or the runtime window.
         let mut invalid = update.clone();
         invalid.base_url = "invalid URL".into();
-        let (ack, receiver) = oneshot::channel();
+        let (ack, receiver) = async_update_ack();
         handle
             .cmd_tx
             .send(SamplerCommand::UpdateEndpoint {
@@ -2296,7 +2320,7 @@ mod tests {
         let mut update = handle.current_endpoint();
         update.model = "scripted-ack-receiver-dropped".into();
         update.context_window = 234_567;
-        let (ack, receiver) = oneshot::channel();
+        let (ack, receiver) = async_update_ack();
         drop(receiver);
         handle
             .cmd_tx
@@ -2308,7 +2332,7 @@ mod tests {
                 ack,
             })
             .unwrap_or_else(|_| panic!("scripted actor unavailable"));
-        let (barrier_ack, barrier) = oneshot::channel();
+        let (barrier_ack, barrier) = async_update_ack();
         handle
             .cmd_tx
             .send(SamplerCommand::UpdateEndpoint {
@@ -2334,7 +2358,7 @@ mod tests {
         probe.reject_endpoint_updates.store(true, Ordering::SeqCst);
         let mut rejected = update.clone();
         rejected.context_window = 345_678;
-        let (ack, receiver) = oneshot::channel();
+        let (ack, receiver) = async_update_ack();
         handle
             .cmd_tx
             .send(SamplerCommand::UpdateEndpoint {
