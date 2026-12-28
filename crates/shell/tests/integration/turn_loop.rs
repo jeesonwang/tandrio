@@ -1354,9 +1354,20 @@ async fn auto_compact_does_not_reenter_while_still_over_threshold() {
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
 }
 
-// Verbatim exceeds these windows. The text-only Lossy projection is
-// identical to Fitted, so only the reduced request is submitted after it.
-const STICKY_OVERFLOWS: usize = 2;
+// The shorter handoff instruction leaves room for two strictly smaller
+// text-only retries after the initial Fitted request in these small windows.
+const STICKY_OVERFLOWS: usize = 3;
+
+fn assert_sticky_overflows(probe: &ScriptedProbe) {
+    let requests = compact_requests(probe);
+    let sizes = requests
+        .iter()
+        .map(|r| sampler::estimate_request_token_budget(r).input_tokens())
+        .collect::<Vec<_>>();
+    assert_eq!(sizes.len(), STICKY_OVERFLOWS, "{sizes:?}");
+    assert!(sizes.windows(2).all(|p| p[0] > p[1]), "{sizes:?}");
+    assert!(requests.iter().all(|r| r.tools.is_empty()));
+}
 
 async fn seed_sticky_history(chat: &ChatStateHandle) {
     seed_user_turns_with(chat, 5, &"x".repeat(2_200)).await;
@@ -1389,7 +1400,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         0,
         "overflow Size fail must not emit CompactionCompleted: {p1_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS);
+    assert_sticky_overflows(&probe);
     while ev.try_recv().is_ok() {}
 
     let p2 = prompt_and_wait(&handle, "p2", "again").await;
@@ -1405,7 +1416,7 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         0,
         "sticky Size fail must skip Auto on the next prompt: {p2_events:?}"
     );
-    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS);
+    assert_sticky_overflows(&probe);
     while ev.try_recv().is_ok() {}
 
     let report = rewind_and_wait(&handle, None).await;
@@ -1439,7 +1450,7 @@ async fn manual_compact_ignores_suppression_and_rejects_oversized_summary() {
         spawn_session_with_chat_context(sticky_scripts, COMPACT_TEST_WINDOW).await;
     seed_sticky_history(&chat).await;
     let _ = prompt_and_wait(&handle, "p1", "go").await;
-    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS);
+    assert_sticky_overflows(&probe);
     assert_eq!(compact_and_wait(&handle).await, Ok(true));
     assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS + 1);
 
@@ -1474,7 +1485,7 @@ async fn set_model_clears_compact_sticky() {
     let mut ev = handle.subscribe().unwrap();
     let _ = prompt_and_wait(&handle, "p1", "go").await;
     let _ = recv_until_ended(&mut ev).await;
-    assert_eq!(summarizer_submit_count(&probe), STICKY_OVERFLOWS);
+    assert_sticky_overflows(&probe);
     handle
         .replace_routes(
             vec![route_snapshot("gpt-5-mini", COMPACT_TEST_WINDOW, 8)],

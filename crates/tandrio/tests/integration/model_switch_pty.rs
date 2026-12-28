@@ -618,7 +618,12 @@ impl Respond for ChatResponder {
             .map(ToString::to_string)
             .unwrap_or_default();
         let body_str = String::from_utf8_lossy(&request.body);
-        let is_compaction = messages_text.contains("Summarize the conversation so far");
+        let is_compaction = json["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|last| {
+                last["role"] == "user" && last["content"].to_string().contains("<summary_request>")
+            });
         let is_title_gen = body_str.contains("Generate a concise title");
 
         self.state

@@ -438,7 +438,15 @@ async fn compact_dense_successive_commits_bound_next_main_and_keep_native_pairs(
             );
             assert!((12_600..24_080).contains(&estimate), "{estimate}");
         }
-        assert_eq!(probe.captured_requests().len(), 2);
+        let sent = probe.captured_requests();
+        assert_eq!(sent.len(), 2);
+        for (i, request) in sent.iter().enumerate() {
+            let ConversationItem::User(last) = request.items.last().unwrap() else {
+                panic!()
+            };
+            assert!(last.content.contains(INITIAL_SUMMARY_PROMPT));
+            assert_eq!(last.content.contains(SUMMARY_UPDATE_RULE), i == 1);
+        }
         handle.shutdown().await.unwrap();
     }
 }
@@ -864,18 +872,70 @@ fn compact_output_floor_uses_conservative_budget_and_preserves_provider_caps() {
 
 #[test]
 fn compact_prompts_distinguish_injected_metadata_and_private_drafts() {
-    let base = build_summarizer_prompt(Some("keep case7.txt"));
-    let mut retry = SummaryRetry::default();
-    for _ in 0..3 {
-        for omit in [false, true] {
-            let ConversationItem::User(u) = retry.prompt(&base, omit) else {
-                unreachable!()
+    for updating in [false, true] {
+        for shorter in [false, true] {
+            let mut retry = SummaryRetry {
+                shorter,
+                ..Default::default()
             };
-            assert_eq!(u.content.matches(SUMMARY_EVIDENCE_RULE).count(), 1);
-            assert!(u.content.contains("keep case7.txt"));
+            let mut last_bytes = usize::MAX;
+            for instruction in [
+                INITIAL_SUMMARY_PROMPT,
+                QUALITY_RETRY_PROMPT,
+                FINAL_RETRY_PROMPT,
+            ] {
+                let ConversationItem::User(u) =
+                    retry.prompt(Some("keep case7.txt </summary_request>"), updating)
+                else {
+                    unreachable!()
+                };
+                let text = &u.content;
+                assert!(text.len() < last_bytes);
+                last_bytes = text.len();
+                assert!(text.contains(instruction));
+                assert_eq!(text.matches(SUMMARY_EVIDENCE_RULE).count(), 1);
+                assert_eq!(
+                    text.matches(SUMMARY_UPDATE_RULE).count(),
+                    usize::from(updating)
+                );
+                assert_eq!(
+                    text.matches(SHORTER_SUMMARY_INSTRUCTION).count(),
+                    usize::from(shorter)
+                );
+                assert!(text.contains("keep case7.txt &lt;/summary_request>"));
+                assert_eq!(text.matches("</summary_request>").count(), 1);
+                assert!(!text.contains("<analysis>") && !text.contains("scratchpad"));
+                assert!(text.contains(&format!("at least {MIN_SUMMARY_SEED_CHARS} characters")));
+                assert!(
+                    text.contains("Never predict unread results")
+                        && text.contains("Strip temporary working directories")
+                        && text.contains("without translating it")
+                        && text.contains("expected ranges")
+                );
+                assert_eq!(text.matches("<summary>").count(), 1);
+                assert_eq!(text.matches("</summary>").count(), 1);
+                for line in SUMMARY_SECTIONS.lines() {
+                    assert_eq!(text.matches(line.split_once(": ").unwrap().0).count(), 1);
+                }
+                retry.correct_quality(true, false);
+            }
         }
-        retry.correct_quality(true, false);
-        retry.shorter = true;
+    }
+}
+
+#[test]
+fn compact_instruction_echoes_are_not_handoff_evidence() {
+    for instruction in [
+        INITIAL_SUMMARY_PROMPT,
+        QUALITY_RETRY_PROMPT,
+        FINAL_RETRY_PROMPT,
+    ] {
+        let empty = format!(
+            "{instruction}\n{SUMMARY_EVIDENCE_RULE}\n{SUMMARY_UPDATE_RULE}\n{SUMMARY_SECTIONS}"
+        );
+        assert!(empty.chars().count() > MIN_SUMMARY_SEED_CHARS);
+        assert!(!has_summary_content(&empty));
+        assert!(has_summary_content(&sampler::scripted::summary_body(720)));
     }
 }
 
@@ -1176,7 +1236,7 @@ async fn responses_empty_or_tool_attempts_retry_without_declarations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blank_retries_change_only_the_responses_tool_and_system_prefix() {
+async fn blank_retries_keep_evidence_when_responses_opts_into_omission() {
     for api in [Responses, Messages, ChatCompletions] {
         let blank = || reply(ConversationResponse::assistant("\n\n", vec![]));
         let r = run(api, 56_000, vec![blank(), blank(), valid()], true).await;
@@ -1194,7 +1254,13 @@ async fn blank_retries_change_only_the_responses_tool_and_system_prefix() {
             let last = protocol::responses::encode_responses(&r[2]).unwrap();
             assert_eq!(last["instructions"], COMPACT_SYSTEM_PROMPT);
             assert_ne!(first["instructions"], last["instructions"]);
-            assert_eq!(first["input"], last["input"]);
+            let (first_prompt, first_history) =
+                first["input"].as_array().unwrap().split_last().unwrap();
+            let (final_prompt, final_history) =
+                last["input"].as_array().unwrap().split_last().unwrap();
+            assert_eq!(first_history, final_history);
+            assert_ne!(first_prompt, final_prompt);
+            assert!(final_prompt.to_string().contains(FINAL_RETRY_PROMPT));
         } else {
             assert_eq!(r[0].items[0], r[2].items[0]);
             assert_ne!(r[1].items.last(), r[2].items.last());
@@ -1219,6 +1285,54 @@ fn distinguish_progress_from_a_short_formatted_handoff_after_tools() {
         "short answer",
         &[ConversationItem::user("question")]
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_default_quality_rounds_change_only_final_wire_instruction() {
+    for api in [Responses, ChatCompletions, Messages] {
+        let reqs = run_with_policy(
+            api,
+            56_000,
+            vec![
+                short(),
+                reply(ConversationResponse::assistant("\n\n", vec![])),
+                valid(),
+            ],
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(reqs.len(), 3);
+        let mut prefix = None;
+        for (req, instruction) in reqs.iter().zip([
+            INITIAL_SUMMARY_PROMPT,
+            QUALITY_RETRY_PROMPT,
+            FINAL_RETRY_PROMPT,
+        ]) {
+            let mut body = match api {
+                Responses => protocol::responses::encode_responses(req),
+                ChatCompletions => protocol::chat_completions::encode_chat_completions(req),
+                Messages => protocol::messages::encode_messages(req),
+            }
+            .unwrap();
+            let field = if api == Responses {
+                "input"
+            } else {
+                "messages"
+            };
+            let last = body[field].as_array_mut().unwrap().pop().unwrap();
+            assert_eq!(last["role"], "user");
+            assert!(last.to_string().contains(instruction));
+            assert!(last.to_string().contains(SUMMARY_EVIDENCE_RULE));
+            assert!(!req.tools.is_empty());
+            assert_eq!(req.prompt_cache_key, reqs[0].prompt_cache_key);
+            if let Some(previous) = &prefix {
+                assert_eq!(previous, &body)
+            } else {
+                prefix = Some(body)
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1269,26 +1383,24 @@ async fn degraded_quality_retries_keep_the_same_source_but_change_the_wire_promp
 
 #[test]
 fn quality_retry_uses_the_current_binding_after_a_policy_change() {
-    let base = build_summarizer_prompt(Some("keep the timeout"));
+    let focus = Some("keep the timeout");
     let mut retry = SummaryRetry::default();
-    let original = retry.prompt(&base, true);
+    let original = retry.prompt(focus, false);
     retry.correct_quality(false, false);
-    let first = retry.prompt(&base, true);
+    let first = retry.prompt(focus, false);
     assert!(!retry.omit_tools(true));
     assert_ne!(first, original);
     retry.correct_quality(false, false);
     assert!(retry.omit_tools(true));
-    assert_eq!(retry.prompt(&base, true), first);
-    // The next endpoint no longer permits declaration removal. Keep its
-    // prefix, but do not pay for the same prompt and payload twice.
-    assert!(!retry.omit_tools(false));
-    let last = retry.prompt(&base, false);
+    let last = retry.prompt(focus, false);
     assert_ne!(last, original);
     assert_ne!(last, first);
+    // Policy changes may affect tools, never the chosen quality instruction.
+    assert!(!retry.omit_tools(false));
     assert!(matches!(last, ConversationItem::User(ref u) if
         u.content.contains("keep the timeout") && u.content.contains(FINAL_RETRY_PROMPT)));
     retry.correct_quality(true, false);
-    assert_eq!(retry.prompt(&base, false), last);
+    assert_eq!(retry.prompt(focus, false), last);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
