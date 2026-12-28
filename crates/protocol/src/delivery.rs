@@ -190,7 +190,7 @@ impl ContentBudget {
 }
 
 /// Guard for one reservation. Not [`Clone`]: [`Self::transfer`] moves it and
-/// [`Self::split`] partitions it. Drop of the last owner returns the quota.
+/// [`Self::split`] partitions it. Drop returns the quota unless explicitly forfeited.
 pub struct ContentReservation {
     pub(crate) budget: Arc<ContentBudget>,
     pub(crate) items: usize,
@@ -217,6 +217,14 @@ impl ContentReservation {
         self.bytes
     }
 
+    /// Leave this usage charged for the remaining lifetime of the budget.
+    /// Use only when cleanup cannot be confirmed and no owner can retry it.
+    /// The reservation still drops its references to the budget and workspace.
+    pub fn forfeit(mut self) {
+        self.items = 0;
+        self.bytes = 0;
+    }
+
     /// Join only credits with the same ledger and exact refund destination.
     /// Unlike `merge_owned`, this preserves an entered workspace's refund.
     pub fn merge_same_owner(&mut self, other: &mut Self) -> Result<(), BudgetExceeded> {
@@ -225,22 +233,12 @@ impl ContentReservation {
             (Some(left), Some(right)) => std::sync::Weak::ptr_eq(left, right),
             _ => false,
         };
-        let items = self.items.checked_add(other.items);
-        let bytes = self.bytes.checked_add(other.bytes);
-        if !Arc::ptr_eq(&self.budget, &other.budget)
-            || !same_owner
-            || items.is_none()
-            || bytes.is_none()
-        {
+        if !same_owner {
             return Err(self
                 .budget
                 .exceeded(other.items, other.bytes, self.items, self.bytes));
         }
-        self.items = items.expect("checked above");
-        self.bytes = bytes.expect("checked above");
-        other.items = 0;
-        other.bytes = 0;
-        Ok(())
+        self.merge_balances(other)
     }
 
     /// Join credits into one actual long-lived allocation owner. Validation is
@@ -248,6 +246,13 @@ impl ContentReservation {
     /// A successful join detaches weak processing-workspace return links; the
     /// actual final owner releases directly to the original shared ledger.
     pub fn merge_owned(&mut self, other: &mut Self) -> Result<(), BudgetExceeded> {
+        self.merge_balances(other)?;
+        self.return_to = None;
+        other.return_to = None;
+        Ok(())
+    }
+
+    fn merge_balances(&mut self, other: &mut Self) -> Result<(), BudgetExceeded> {
         let items = self.items.checked_add(other.items);
         let bytes = self.bytes.checked_add(other.bytes);
         if !Arc::ptr_eq(&self.budget, &other.budget) || items.is_none() || bytes.is_none() {
@@ -259,8 +264,6 @@ impl ContentReservation {
         self.bytes = bytes.expect("checked above");
         other.items = 0;
         other.bytes = 0;
-        self.return_to = None;
-        other.return_to = None;
         Ok(())
     }
 
@@ -272,17 +275,9 @@ impl ContentReservation {
         self
     }
 
-    /// Move the guard. The source is empty, so its drop does not refund twice.
-    pub fn transfer(mut self) -> Self {
-        let moved = Self {
-            budget: Arc::clone(&self.budget),
-            items: self.items,
-            bytes: self.bytes,
-            return_to: self.return_to.take(),
-        };
-        self.items = 0;
-        self.bytes = 0;
-        moved
+    /// Move the guard, preserving its original refund destination.
+    pub fn transfer(self) -> Self {
+        self
     }
 
     /// Partition this reservation. The split piece does not charge the budget again.
@@ -363,6 +358,18 @@ pub(crate) fn keep_encode_copy(reservation: ContentReservation) {
 #[cfg(test)]
 mod storage_owner_tests {
     use super::*;
+
+    #[test]
+    fn forfeiting_workspace_credit_keeps_only_the_unconfirmed_charge() {
+        let budget = ContentBudget::new(2, 4096);
+        let workspace = crate::ContentWorkspace::reserve_with_items(&budget, 2, 512).unwrap();
+        workspace.take(1, 128).unwrap().forfeit();
+        assert_eq!(Arc::weak_count(&workspace), 0);
+        assert!(workspace.take(0, 385).is_err());
+        drop(workspace);
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (1, 128));
+        assert_eq!(Arc::strong_count(&budget), 1);
+    }
 
     #[test]
     fn same_owner_merge_preserves_workspace_refund_and_rejects_foreign_owners() {

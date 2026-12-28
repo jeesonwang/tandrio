@@ -284,6 +284,7 @@ async fn sdk_admission_and_write_barrier() {
         .unwrap();
     assert!(barrier.prompt_cancel_roundtrip);
     let _: WriteTicket = barrier.paused_ticket;
+    barrier.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

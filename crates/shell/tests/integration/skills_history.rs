@@ -487,7 +487,6 @@ async fn compact_dropping_old_body_can_load_again() {
 async fn rewind_does_not_load_skill_files() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().to_path_buf();
-    std::mem::forget(tmp);
     let skill_path = write_skill(&cwd, "review", "Review the diff.", "OLD_BODY rewind");
     let catalog = Arc::new(catalog_at(&cwd));
     let (ctx, chat, _, _rx) = loader_ctx(cwd.clone(), catalog).await;

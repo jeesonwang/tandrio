@@ -100,6 +100,7 @@ async fn ordered_content_roundtrip_and_limits() {
             "audio lacks a verified encoder"
         );
         assert_eq!(probes.lock().unwrap()[0].submits.load(Ordering::SeqCst), 1);
+        rig.close_session(&id).await;
         rig.close_client().await;
     }
 }
@@ -275,6 +276,7 @@ async fn images_reach_sampler_in_their_original_position() {
         );
         let kinds = user.content.clone();
         assert!(kinds.find("urn:custom:opaque").unwrap() < kinds.find("后").unwrap());
+        rig.close_session(&id).await;
         rig.close_client().await;
     }
 }
@@ -709,6 +711,7 @@ async fn future_content_crosses_the_actual_sdk_boundary() {
             })
         }
         assert!(contains_raw(&root));
+        rig.close_session(&id).await;
         rig.close_client().await;
     }
 }

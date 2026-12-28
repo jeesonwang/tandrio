@@ -15,7 +15,7 @@ test-support = []
 tools = { path = "../tools" }
 protocol = { path = "../protocol" }
 chrono = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

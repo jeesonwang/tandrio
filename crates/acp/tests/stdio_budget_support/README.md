@@ -1,6 +1,6 @@
 # Task4 stdio budget evidence and unfinished lifecycle work
 
-This private auxiliary target calls the actual `Gateway::serve_stdio`, original connection ContentBudget and real process stdin/stdout. It is separate from the actual tandrio CLI target in `crates/tandrio/tests/stdio_cleanup.rs`.
+This private auxiliary target calls the actual `Gateway::serve_stdio`, original connection ContentBudget and real process stdin/stdout. It is separate from the actual tandrio CLI target in `crates/tandrio/tests/integration/stdio_cleanup.rs`.
 
 The isolated child allocator observes actual successful 8 MiB/alignment1 piper allocations and deallocations. During each allocation it reads the same existing ledger; no fixture creates a substitute ledger, manually reserves pipe credit, swaps budgets, reduces the 128 MiB frame limit, or allocates dummy 8 MiB blocks. Parent wire payloads remain outside the observed child. For blocked-output cases, a test-only Python helper fills the real stdout OS pipe with whitespace while the parent delays reading; the original descriptor flags are restored before the Gateway writes. The tests require the affected response ticket to remain unflushed until the parent drains the pipe.
 
@@ -15,12 +15,12 @@ The serving implementation currently pre-reserves both 8 MiB capacities plus exa
 Evidence, commands, failures and exact source/log hashes are under `.superpowers/sdd/2026-10-23-acp-finalization/task-4-8-evidence/`; see `task-4-8-stdio-budget-handoff.md`. The skipped libtest entry is only an internal child helper, explicitly invoked by the parents with `--ignored --exact`; it is not an ignored acceptance case.
 
 ```sh
-/private/tmp/acp-cargo-low-disk test --offline --locked -p acp --test stdio_budget_accounting -- --nocapture
-/private/tmp/acp-cargo-low-disk test --offline --locked -p tandrio --test stdio_cleanup -- --nocapture
+cargo test --offline --locked -p acp --test stdio_budget_accounting -- --nocapture
+cargo test --offline --locked -p tandrio --test integration -- stdio_cleanup:: --nocapture
 ```
 
-The latter target contains an actual default5s/30s CLI case, but that default case has NOT been run at this handoff. The short 50ms/200ms CLI case passed, correctly reported the still-unconfirmed actual stdin and retirement thread, and exited1. Its empty connection does not prove in-flight session/helper total deadlines. Additional normal-EOF and physically confirmed stdout-error cases remain OPEN.
+On Unix the CLI cases keep stdin open while the peer closes stdout after initialization. The v1 and v2 cases require exit within three seconds, a nonzero exit status for EPIPE, no pending pipe, and a joined retirement thread. The v2 cases cover both the default deadlines and the short 50 ms / 200 ms configuration. These empty connections do not exercise in-flight session or helper deadlines.
 
-Child guards close only their owned input, release their own gate, kill/wait only the exact Child they spawned, and join capture threads on failure. Ordinary auxiliary cases have a20s process hard bound; child handshakes have10s bounds. The actual CLI default-case hard bound is33s after an initialized second request. No production deadline or legal content/frame limit is reduced by these fixture overrides.
+The gateway probe checks both pipe allocations have been released before the parent closes stdin. The final snapshot after gateway drop still requires zero bytes and items on the original ledger.
 
 Full Task4 remains broader: SDK raw/parsed/typed/batch/outgoing and HTTP/error text, all five consumer Drop/EOF paths, piper Arc/blocking executor/runtime metadata, the Gateway allocation's new receipt-registration field, process-global stdio BufReader/LineWriter, true maximum legal frames and final CLI/SDK/IDE/provider/helper/24-group evidence. No final verified_revision or complete budget PASS is claimed.

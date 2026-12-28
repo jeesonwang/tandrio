@@ -1,3 +1,4 @@
+use crate::temp_session::TempSession;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +31,7 @@ fn completed_text(text: &str) -> ScriptedResponse {
     }])
 }
 
-async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (SessionHandle, ScriptedProbe) {
+async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (TempSession, ScriptedProbe) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let cwd = dir.path().to_path_buf();
@@ -43,11 +44,10 @@ async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (SessionHandle, Script
         Arc::new(AtomicPermission::deny_by_default()),
         test_wiring(),
     );
-    std::mem::forget(dir);
-    (handle, probe)
+    (TempSession::new(handle, dir), probe)
 }
 
-async fn spawn_stub_session() -> SessionHandle {
+async fn spawn_stub_session() -> TempSession {
     spawn_session(vec![]).await.0
 }
 
@@ -221,9 +221,10 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
 
 #[tokio::test]
 async fn new_session_reports_resume_open_error() {
-    let missing = std::env::temp_dir().join("tandrio-no-such-session.jsonl");
+    let workspace = tempfile::tempdir().unwrap();
+    let missing = workspace.path().join("missing.jsonl");
     let err = AgentHost::new_session(
-        std::env::temp_dir(),
+        workspace.path().to_path_buf(),
         SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),

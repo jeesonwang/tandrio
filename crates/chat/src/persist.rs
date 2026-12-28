@@ -3390,30 +3390,74 @@ pub(crate) fn write_private_stream_atomic(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_private_stream_atomic_impl(path, write, || Ok(()), false)
+    write_private_stream_atomic_impl(path, |file, _| write(file), || Ok(()), false, None)
 }
 
 pub(crate) fn write_private_projection_atomic(
     path: &Path,
-    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    prefix: Option<&std::fs::File>,
+    write: impl FnOnce(&mut std::fs::File, bool) -> io::Result<()>,
     before_replace: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    write_private_stream_atomic_impl(path, write, before_replace, true)
+    write_private_stream_atomic_impl(path, write, before_replace, true, prefix)
+}
+
+// A journal append normally publishes a new file containing the entire old
+// prefix. On filesystems with cloning, share the unchanged blocks and verify
+// the staged bytes before appending. Schema upgrades still rewrite the prefix.
+fn open_atomic_stage(
+    tmp: &Path,
+    prefix: Option<&std::fs::File>,
+) -> io::Result<(std::fs::File, bool)> {
+    #[cfg(target_os = "macos")]
+    if let Some(source) = prefix {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let metadata = source.metadata()?;
+        if metadata.is_file() && metadata.mode() & 0o7777 == UNIX_FILE_MODE {
+            let name = std::ffi::CString::new(tmp.as_os_str().as_bytes())?;
+            const CLONE_NOOWNERCOPY: u32 = 0x0002;
+            // SAFETY: the open source and the NUL-terminated destination stay
+            // live through this call. fclonefileat creates a new file only.
+            let result = unsafe {
+                libc::fclonefileat(
+                    source.as_raw_fd(),
+                    libc::AT_FDCWD,
+                    name.as_ptr(),
+                    CLONE_NOOWNERCOPY,
+                )
+            };
+            if result == 0 {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(tmp)?;
+                return Ok((file, true));
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = prefix;
+    open_private_create_new_sync(tmp).map(|file| (file, false))
 }
 
 fn write_private_stream_atomic_impl(
     path: &Path,
-    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    write: impl FnOnce(&mut std::fs::File, bool) -> io::Result<()>,
     before_replace: impl FnOnce() -> io::Result<()>,
     order_projection_write: bool,
+    prefix: Option<&std::fs::File>,
 ) -> io::Result<()> {
     use std::io::Write;
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".atomic-{}.tmp", uuid::Uuid::now_v7()));
     let tmp = path.with_file_name(name);
     let result = (|| {
-        let mut file = open_private_create_new_sync(&tmp)?;
-        write(&mut file)?;
+        let (mut file, cloned) = open_atomic_stage(&tmp, prefix)?;
+        write(&mut file, cloned)?;
         file.flush()?;
         #[cfg(target_os = "macos")]
         let ordered_parent = if order_projection_write {

@@ -46,13 +46,6 @@ const BUILTIN_TOOLS: [&str; 12] = [
 ];
 static MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn leak_tempdir() -> PathBuf {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_path_buf();
-    std::mem::forget(dir);
-    path
-}
-
 fn unique_marker() -> String {
     format!(
         "mcp-e2e-{}-{}",
@@ -285,7 +278,7 @@ struct Spawned {
     handle: SessionHandle,
     probe: ScriptedProbe,
     events: shell::SessionEventReceiver,
-    cwd: PathBuf,
+    cwd: tempfile::TempDir,
     marker: String,
     log: PathBuf,
 }
@@ -297,7 +290,7 @@ async fn spawn_session(
     probe: ScriptedProbe,
     permission: Arc<dyn PermissionHandle>,
     backend: ApiBackend,
-    cwd: PathBuf,
+    cwd: tempfile::TempDir,
     marker: String,
     log: PathBuf,
     policy: Option<SessionPolicy>,
@@ -305,7 +298,7 @@ async fn spawn_session(
 ) -> Spawned {
     let chat = match chat {
         Some(chat) => chat,
-        None => ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        None => ChatStateHandle::spawn(cwd.path().join("session.jsonl"), "sys".into())
             .await
             .unwrap(),
     };
@@ -313,8 +306,13 @@ async fn spawn_session(
     if let Some(policy) = policy {
         wiring = wiring.with_policy(policy);
     }
-    let handle =
-        AgentHost::new_session_with_handles(cwd.clone(), sampler, chat, permission, wiring);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.path().to_path_buf(),
+        sampler,
+        chat,
+        permission,
+        wiring,
+    );
     let events = handle.subscribe().unwrap();
     Spawned {
         handle,
@@ -334,12 +332,12 @@ async fn spawn_fixture(
     with_skill: bool,
     policy: Option<SessionPolicy>,
 ) -> Spawned {
-    let cwd = leak_tempdir();
+    let cwd = tempfile::tempdir().unwrap();
     if with_skill {
-        write_skill(&cwd, "review", "Review the diff.", SKILL_BODY);
+        write_skill(cwd.path(), "review", "Review the diff.", SKILL_BODY);
     }
     let marker = unique_marker();
-    let log = cwd.join("call.log");
+    let log = cwd.path().join("call.log");
     let mut config = stdio_named("docs", fixture_server_bin(), &marker, Some(&log));
     if let Some(mode) = mode {
         config.env.insert("FIXTURE_MODE".into(), mode.into());
@@ -481,8 +479,8 @@ fn tool_results(items: &[ConversationItem]) -> Vec<&protocol::ToolResultItem> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes() {
     let marker = unique_marker();
-    let cwd = leak_tempdir();
-    let log = cwd.join("call.log");
+    let cwd = tempfile::tempdir().unwrap();
+    let log = cwd.path().join("call.log");
     let (sampler, probe) =
         scripted_handle(vec![completed_text("hello"), completed_text("resumed")]);
     let spawned = spawn_session(
@@ -491,7 +489,7 @@ async fn a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes() {
         probe,
         Arc::new(AtomicPermission::allow_all()),
         ApiBackend::ChatCompletions,
-        cwd.clone(),
+        cwd,
         marker.clone(),
         log.clone(),
         None,
@@ -543,7 +541,7 @@ async fn a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes() {
         probe,
         Arc::new(AtomicPermission::allow_all()),
         ApiBackend::ChatCompletions,
-        cwd,
+        spawned.cwd,
         marker.clone(),
         log.clone(),
         None,
@@ -566,10 +564,10 @@ async fn a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a1_model_skill_registers_load_skill() {
-    let cwd = leak_tempdir();
-    write_skill(&cwd, "review", "Review the diff.", SKILL_BODY);
+    let cwd = tempfile::tempdir().unwrap();
+    write_skill(cwd.path(), "review", "Review the diff.", SKILL_BODY);
     let marker = unique_marker();
-    let log = cwd.join("call.log");
+    let log = cwd.path().join("call.log");
     let (sampler, probe) = scripted_handle(vec![completed_text("ok")]);
     let spawned = spawn_session(
         BTreeMap::new(),
@@ -1157,7 +1155,7 @@ async fn compact_then_reload_can_load_skill_again() {
     );
 
     write_skill(
-        &spawned.cwd,
+        spawned.cwd.path(),
         "review",
         "Review the diff.",
         "NEW_BODY after compact",
@@ -1205,7 +1203,7 @@ async fn resume_and_clear_reap_previous_fixture() {
         }
     );
     let path = spawned.handle.session_path();
-    let cwd = spawned.cwd.clone();
+    let cwd = spawned.cwd;
     let old_marker = spawned.marker.clone();
     let old_log = spawned.log.clone();
     spawned.handle.shutdown().await.unwrap();
@@ -1217,7 +1215,7 @@ async fn resume_and_clear_reap_previous_fixture() {
 
     let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let marker = unique_marker();
-    let log = cwd.join("call-resume.log");
+    let log = cwd.path().join("call-resume.log");
     let mut config = stdio_named("docs", fixture_server_bin(), &marker, Some(&log));
     config.env.insert("FIXTURE_MODE".into(), "normal".into());
     let (sampler, probe) = scripted_handle(vec![completed_text("resumed")]);
@@ -1247,9 +1245,9 @@ async fn resume_and_clear_reap_previous_fixture() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fixture_fault_invalid_json_fails_and_reaps() {
-    let cwd = leak_tempdir();
+    let cwd = tempfile::tempdir().unwrap();
     let marker = unique_marker();
-    let log = cwd.join("call.log");
+    let log = cwd.path().join("call.log");
     let mut config = stdio_named("gone", fixture_fault_bin(), &marker, None);
     config
         .env
@@ -1292,9 +1290,9 @@ async fn fixture_fault_invalid_json_fails_and_reaps() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_loopback_echo_roundtrip() {
     let fixture = http_fixture::RunningFixture::spawn().await;
-    let cwd = leak_tempdir();
+    let cwd = tempfile::tempdir().unwrap();
     let marker = unique_marker();
-    let log = cwd.join("call.log");
+    let log = cwd.path().join("call.log");
     let mut config = McpServerConfig::http("docs", fixture.url.clone());
     config.startup_timeout_sec = 5;
     config.tool_timeout_sec = 5;

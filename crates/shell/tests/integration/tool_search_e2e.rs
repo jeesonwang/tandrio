@@ -1,3 +1,4 @@
+use crate::temp_session::retire_test_session;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -22,13 +23,6 @@ use tools::{
 };
 
 static MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn leak_tempdir() -> PathBuf {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_path_buf();
-    std::mem::forget(dir);
-    path
-}
 
 fn unique_marker() -> String {
     format!(
@@ -237,7 +231,8 @@ fn tool_result_for<'a>(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_two_turn_discovery_unwraps_mcp_permissions_kill_task_and_ask_user() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let marker = unique_marker();
     let log = cwd.join("call.log");
     let docs_cfg = stdio_server("docs", &marker, Some(&log), &[]);
@@ -364,12 +359,13 @@ async fn catalog_two_turn_discovery_unwraps_mcp_permissions_kill_task_and_ask_us
     );
     assert!(kill_res.content.contains("t-missing"));
 
-    handle.send(SessionCommand::Shutdown);
+    retire_test_session(&handle).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_mode_defers_bulk_mcp_and_preserves_over_16kb_search_output() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let marker_docs = unique_marker();
     let marker_a = unique_marker();
     let marker_b = unique_marker();
@@ -476,12 +472,13 @@ async fn auto_mode_defers_bulk_mcp_and_preserves_over_16kb_search_output() {
     assert!(echo_res.content.contains("auto-catalog-ok"));
     assert_eq!(count_log(&log, "echo"), 1);
 
-    handle.send(SessionCommand::Shutdown);
+    retire_test_session(&handle).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_restores_and_rewind_or_compact_invalidates_reviewed_declarations() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let session_path = cwd.join("session.jsonl");
     let catalog_cfg = ToolsConfig::default().with_mode(ToolsLoadMode::Catalog);
 
@@ -661,7 +658,8 @@ async fn resume_restores_and_rewind_or_compact_invalidates_reviewed_declarations
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eager_deferred_edit_file_allows_first_edit_and_replay() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let file_path = cwd.join("foo.txt");
     std::fs::write(&file_path, "before\n").unwrap();
     let session_path = cwd.join("session.jsonl");
@@ -791,7 +789,8 @@ async fn eager_deferred_edit_file_allows_first_edit_and_replay() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_batch_tool_search_and_tool_call_is_deterministically_refused() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let marker = unique_marker();
     let log = cwd.join("call.log");
     let mcp_servers = BTreeMap::from([(
@@ -863,7 +862,8 @@ async fn same_batch_tool_search_and_tool_call_is_deterministically_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v4_session_reused_call_ids_preserve_reviewed_declarations() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let session_path = cwd.join("session.jsonl");
     let cfg = ToolsConfig::default().with_mode(ToolsLoadMode::Catalog);
 
@@ -955,7 +955,8 @@ async fn deferred_spawn_keeps_policy_and_exposes_only_configured_grades() {
         }
     }
 
-    let cwd = std::fs::canonicalize(leak_tempdir()).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(workspace.path()).unwrap();
     let cfg = ToolsConfig::default()
         .with_mode(ToolsLoadMode::Auto)
         .with_eager(["read_file"]);
@@ -1113,7 +1114,8 @@ async fn deferred_spawn_keeps_policy_and_exposes_only_configured_grades() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explorer_role_uses_bridge_under_eager_and_keeps_read_only_scope() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     std::fs::write(cwd.join("needle.txt"), "find_me_here\n").unwrap();
     let explorer = agent::RoleCatalog::builtin()
         .get("explorer")
@@ -1213,7 +1215,8 @@ async fn explorer_role_uses_bridge_under_eager_and_keeps_read_only_scope() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bridged_bash_true_stops_after_four_noops() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let cfg = ToolsConfig::default()
         .with_mode(ToolsLoadMode::Catalog)
         .with_eager(["read_file"]);
@@ -1273,7 +1276,8 @@ async fn bridged_bash_true_stops_after_four_noops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bridged_uppercase_read_file_replays_evidence_on_resume() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let target = cwd.join("upper.txt");
     std::fs::write(&target, "alpha\n").unwrap();
     let session_path = cwd.join("session.jsonl");
@@ -1362,7 +1366,8 @@ async fn bridged_uppercase_read_file_replays_evidence_on_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unreviewed_bridged_todo_write_and_load_skill_arg_errors_keep_correct_events_and_hints() {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     std::fs::create_dir_all(cwd.join(".tandrio/skills/hello")).unwrap();
     std::fs::write(
         cwd.join(".tandrio/skills/hello/SKILL.md"),

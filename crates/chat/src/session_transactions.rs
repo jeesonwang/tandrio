@@ -2049,6 +2049,7 @@ mod transaction_boundary_tests {
     }
     /// Actual second process, terminated by its parent at a transaction boundary.
     #[test]
+    #[ignore = "launched by the parent transaction crash test"]
     fn crash_process_probe() {
         let Some(root) = std::env::var_os("CHAT_TXN_CRASH_ROOT") else {
             return;
@@ -2104,10 +2105,12 @@ mod transaction_boundary_tests {
                 .unwrap()
                 .join(format!("{}.jsonl", target.session_id));
             let ready = root.path().join("crash.ready");
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
             command
+                .kill_on_drop(true)
                 .args([
                     "--exact",
+                    "--ignored",
                     "session_transactions::transaction_boundary_tests::crash_process_probe",
                     "--test-threads=1",
                 ])
@@ -2116,6 +2119,7 @@ mod transaction_boundary_tests {
                 .env("CHAT_TXN_CRASH_TARGET", target.session_id)
                 .env("CHAT_TXN_CRASH_READY", &ready)
                 .stdout(std::process::Stdio::null());
+            command.env_remove("CHAT_TXN_CRASH_PUBLISHED");
             if published {
                 command.env("CHAT_TXN_CRASH_PUBLISHED", "1");
             }
@@ -2123,8 +2127,7 @@ mod transaction_boundary_tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !ready.exists() {
                 if std::time::Instant::now() > deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = child.kill().await;
                     panic!("crash helper did not reach boundary");
                 }
                 assert!(
@@ -2141,8 +2144,8 @@ mod transaction_boundary_tests {
                 SessionWriteLease::acquire(&destination),
                 Err(ChatError::WriterActive)
             ));
-            child.kill().unwrap();
-            assert!(!child.wait().unwrap().success());
+            child.start_kill().unwrap();
+            assert!(!child.wait().await.unwrap().success());
             assert_eq!(transactions.recover().await.unwrap(), 1);
             assert_eq!(destination.exists(), published);
             assert!(!stage_path(&destination).exists());

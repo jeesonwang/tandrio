@@ -12,6 +12,8 @@ use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::Transport;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::config::{McpError, McpServerConfig, ResolvedSecrets};
 use crate::{MAX_RPC_MESSAGE_BYTES, MAX_STDERR_TAIL_BYTES, SHUTDOWN_GRACE_SECS};
@@ -72,33 +74,28 @@ fn limit_error() -> std::io::Error {
     )
 }
 
-pub(crate) struct StderrTail {
+#[derive(Default)]
+struct StderrTail {
     bytes: Mutex<VecDeque<u8>>,
 }
 
 impl StderrTail {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            bytes: Mutex::new(VecDeque::new()),
-        })
-    }
-
     fn push(&self, chunk: &[u8]) {
         let mut bytes = self.bytes.lock().unwrap_or_else(|err| err.into_inner());
-        bytes.extend(chunk.iter().copied());
-        while bytes.len() > MAX_STDERR_TAIL_BYTES {
-            bytes.pop_front();
-        }
+        let chunk = &chunk[chunk.len().saturating_sub(MAX_STDERR_TAIL_BYTES)..];
+        let discard = (bytes.len() + chunk.len()).saturating_sub(MAX_STDERR_TAIL_BYTES);
+        bytes.drain(..discard);
+        bytes.extend(chunk);
     }
 
-    pub(crate) fn snapshot(&self) -> String {
+    fn snapshot(&self) -> String {
         let mut bytes = self.bytes.lock().unwrap_or_else(|err| err.into_inner());
         String::from_utf8_lossy(bytes.make_contiguous()).into_owned()
     }
 }
 
-pub(crate) fn spawn_stderr_drain(mut stderr: ChildStderr, tail: Arc<StderrTail>) {
-    tokio::spawn(async move {
+fn spawn_stderr_drain(mut stderr: ChildStderr, tail: Arc<StderrTail>) -> AbortOnDropHandle<()> {
+    AbortOnDropHandle::new(tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         loop {
             match stderr.read(&mut buf).await {
@@ -107,67 +104,74 @@ pub(crate) fn spawn_stderr_drain(mut stderr: ChildStderr, tail: Arc<StderrTail>)
                 Err(_) => break,
             }
         }
-    });
+    }))
 }
 
 pub(crate) struct ProcessGuard {
-    child: Mutex<Option<Child>>,
-    pid: u32,
-    reaped: AtomicBool,
+    child: tokio::sync::Mutex<Option<Child>>,
+    pub(crate) pid: u32,
+    stderr: Arc<StderrTail>,
+    drain: Option<AbortOnDropHandle<()>>,
 }
 
 impl ProcessGuard {
-    fn new(child: Child, pid: u32) -> Arc<Self> {
+    fn new(mut child: Child, pid: u32) -> Arc<Self> {
+        let stderr = Arc::new(StderrTail::default());
+        let drain = child
+            .stderr
+            .take()
+            .map(|pipe| spawn_stderr_drain(pipe, Arc::clone(&stderr)));
         Arc::new(Self {
-            child: Mutex::new(Some(child)),
+            child: tokio::sync::Mutex::new(Some(child)),
             pid,
-            reaped: AtomicBool::new(false),
+            stderr,
+            drain,
         })
     }
 
-    pub(crate) async fn reap(&self) {
-        let child = self
-            .child
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take();
-        if let Some(mut child) = child {
-            match tokio::time::timeout(Duration::from_secs(SHUTDOWN_GRACE_SECS), child.wait()).await
-            {
-                Ok(_) => {
-                    // Leader exited. Kill leftovers now, while the group id is
-                    // still reserved by any descendants, then mark reaped so
-                    // Drop cannot killpg a later-reused pid.
-                    kill_group(self.pid);
-                    self.reaped.store(true, Ordering::SeqCst);
-                    return;
-                }
-                Err(_) => {
-                    kill_group(self.pid);
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    self.reaped.store(true, Ordering::SeqCst);
-                    return;
-                }
-            }
-        }
-        if self.reaped.load(Ordering::SeqCst) {
-            return;
-        }
+    pub(crate) fn stderr_tail(&self) -> String {
+        self.stderr.snapshot()
+    }
+
+    pub(crate) async fn reap(&self) -> std::io::Result<()> {
+        // One budget covers queueing behind another closer, graceful exit and
+        // final wait after SIGKILL. A timed-out wait leaves the child retryable.
+        tokio::time::timeout(
+            Duration::from_secs(2 * SHUTDOWN_GRACE_SECS),
+            self.reap_inner(),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "MCP child exit unconfirmed")
+        })?
+    }
+
+    async fn reap_inner(&self) -> std::io::Result<()> {
+        // Transport close and client shutdown can race. Borrow the child until
+        // wait completes so cancellation leaves it owned by this guard.
+        let mut slot = self.child.lock().await;
+        let Some(child) = slot.as_mut() else {
+            return Ok(());
+        };
+        let status =
+            tokio::time::timeout(Duration::from_secs(SHUTDOWN_GRACE_SECS), child.wait()).await;
+        // Descendants can outlive even a gracefully exiting leader.
         kill_group(self.pid);
-        wait_pid_gone(self.pid).await;
-        self.reaped.store(true, Ordering::SeqCst);
+        if !matches!(status, Ok(Ok(_))) {
+            let _ = child.start_kill();
+            child.wait().await?;
+        }
+        *slot = None;
+        if let Some(drain) = &self.drain {
+            drain.abort();
+        }
+        Ok(())
     }
 }
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self
-            .child
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
+        if let Some(mut child) = self.child.get_mut().take() {
             kill_group(self.pid);
             let _ = child.start_kill();
         }
@@ -175,15 +179,9 @@ impl Drop for ProcessGuard {
 }
 
 pub(crate) struct StdioTransport {
-    guard: Arc<ProcessGuard>,
+    pub(crate) guard: Arc<ProcessGuard>,
     transport: AsyncRwTransport<RoleClient, BoundedLineReader<ChildStdout>, ChildStdin>,
-}
-
-impl StdioTransport {
-    async fn reap(&mut self) {
-        let _ = self.transport.close().await;
-        self.guard.reap().await;
-    }
+    closing: CancellationToken,
 }
 
 impl Transport<RoleClient> for StdioTransport {
@@ -193,7 +191,14 @@ impl Transport<RoleClient> for StdioTransport {
         &mut self,
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.transport.send(item)
+        let closing = self.closing.clone();
+        let write = self.transport.send(item);
+        async move {
+            closing
+                .run_until_cancelled(write)
+                .await
+                .unwrap_or_else(|| Err(std::io::ErrorKind::NotConnected.into()))
+        }
     }
 
     fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
@@ -201,24 +206,20 @@ impl Transport<RoleClient> for StdioTransport {
     }
 
     async fn close(&mut self) -> Result<(), Self::Error> {
-        self.reap().await;
-        Ok(())
+        // A full pipe can hold the SDK writer lock indefinitely. Only interrupt
+        // a partial frame when no subsequent request can reuse this connection.
+        self.closing.cancel();
+        let _ = self.transport.close().await;
+        self.guard.reap().await
     }
-}
-
-pub(crate) struct SpawnedStdio {
-    pub transport: StdioTransport,
-    pub guard: Arc<ProcessGuard>,
-    pub exceeded: Arc<AtomicBool>,
-    pub stderr: Arc<StderrTail>,
-    pub pid: u32,
 }
 
 pub(crate) fn spawn_stdio(
     config: &McpServerConfig,
     session_cwd: &std::path::Path,
     resolved: &ResolvedSecrets,
-) -> Result<SpawnedStdio, McpError> {
+    exceeded: Arc<AtomicBool>,
+) -> Result<StdioTransport, McpError> {
     let command = config
         .command
         .as_ref()
@@ -270,40 +271,20 @@ pub(crate) fn spawn_stdio(
         .stdout
         .take()
         .ok_or_else(|| McpError::Transport(format!("server '{}' stdout missing", config.name)))?;
-    let stderr = child.stderr.take();
     let pid = child
         .id()
         .ok_or_else(|| McpError::Transport(format!("server '{}' pid missing", config.name)))?;
 
-    let exceeded = Arc::new(AtomicBool::new(false));
-    let stderr_tail = StderrTail::new();
-    if let Some(stderr) = stderr {
-        spawn_stderr_drain(stderr, Arc::clone(&stderr_tail));
-    }
-    let stdout = BoundedLineReader::new(stdout, Arc::clone(&exceeded));
-    let guard = ProcessGuard::new(child, pid);
-    Ok(SpawnedStdio {
-        transport: StdioTransport {
-            guard: Arc::clone(&guard),
-            transport: AsyncRwTransport::new(stdout, stdin),
-        },
-        guard,
-        exceeded,
-        stderr: stderr_tail,
-        pid,
+    Ok(StdioTransport {
+        guard: ProcessGuard::new(child, pid),
+        transport: AsyncRwTransport::new(BoundedLineReader::new(stdout, exceeded), stdin),
+        closing: CancellationToken::new(),
     })
-}
-
-pub(crate) fn classify_transport(exceeded: bool, err: impl ToString) -> McpError {
-    if exceeded {
-        McpError::CatalogLimit("RPC message exceeds 8 MiB before decode".into())
-    } else {
-        McpError::Transport(err.to_string())
-    }
 }
 
 fn kill_group(pid: u32) {
     #[cfg(unix)]
+    // SAFETY: the guarded child was spawned as leader of its own process group.
     unsafe {
         libc::killpg(pid as i32, libc::SIGKILL);
     }
@@ -311,34 +292,138 @@ fn kill_group(pid: u32) {
     let _ = pid;
 }
 
-fn pid_exists(pid: u32) -> bool {
-    #[cfg(unix)]
-    unsafe {
-        if libc::kill(pid as i32, 0) == 0 {
-            true
-        } else {
-            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
-async fn wait_pid_gone(pid: u32) {
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(SHUTDOWN_GRACE_SECS.saturating_add(1));
-    while pid_exists(pid) && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[cfg(unix)]
+    fn start_group(script: &str) -> (Arc<ProcessGuard>, ChildStdin, ChildStdout) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .process_group(0)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        (ProcessGuard::new(child, pid), stdin, stdout)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_stderr_drain_releases_the_tail_even_with_a_live_writer() {
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let tail = Arc::new(StderrTail::default());
+        let weak = Arc::downgrade(&tail);
+        {
+            let _drain = spawn_stderr_drain(writer.stderr.take().unwrap(), tail);
+            tokio::task::yield_now().await;
+            assert!(weak.upgrade().is_some());
+        }
+        tokio::task::yield_now().await;
+        let retained = weak.upgrade().is_some();
+        writer.kill().await.unwrap();
+        assert!(!retained, "a detached reader still owns the stderr tail");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_reap_still_cleans_up_descendants_on_drop() {
+        // The sleeper inherits stdout. EOF proves that the whole group exited.
+        let (guard, _stdin, mut stdout) = start_group("sleep 20 & printf x; wait");
+        assert_eq!(stdout.read_u8().await.unwrap(), b'x');
+        let pid = guard.pid;
+        let mut reap = Box::pin(guard.reap());
+        assert!(futures::poll!(&mut reap).is_pending());
+        drop(reap);
+        drop(guard);
+        let mut buf = [0];
+        let eof = tokio::time::timeout(Duration::from_secs(2), stdout.read(&mut buf)).await;
+        if eof.is_err() {
+            kill_group(pid);
+        }
+        assert_eq!(eof.expect("descendant still holds stdout").unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_reaps_a_child_that_never_drains_its_input() {
+        use rmcp::model::{ClientRequest, CustomRequest, JsonRpcMessage, RequestId};
+        let mut config = McpServerConfig::stdio("blocked", "/bin/sh");
+        config.args = vec!["-c".into(), "exec sleep 20".into()];
+        let mut transport = spawn_stdio(
+            &config,
+            &std::env::temp_dir(),
+            &ResolvedSecrets::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        let request = ClientRequest::CustomRequest(CustomRequest::new(
+            "write",
+            Some(serde_json::json!({"data": "x".repeat(2 * 1024 * 1024)})),
+        ));
+        let mut send =
+            Box::pin(transport.send(JsonRpcMessage::request(request, RequestId::Number(1))));
+        assert!(futures::poll!(&mut send).is_pending());
+        let closed = tokio::time::timeout(Duration::from_secs(SHUTDOWN_GRACE_SECS + 2), async {
+            tokio::join!(transport.close(), send)
+        })
+        .await;
+        if closed.is_err() {
+            kill_group(transport.guard.pid);
+            transport.guard.reap().await.unwrap();
+        }
+        let (close, write) = closed.expect("blocked send prevented process cleanup");
+        close.unwrap();
+        assert!(write.is_err());
+        assert!(transport.guard.child.lock().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_times_out_behind_a_stalled_closer_and_can_retry() {
+        let (guard, stdin, _stdout) = start_group("read line");
+        let stalled = guard.child.lock().await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2 * SHUTDOWN_GRACE_SECS + 1),
+            guard.reap(),
+        )
+        .await
+        .expect("reap blocked indefinitely on the other closer");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(stalled.is_some());
+        drop(stalled);
+        drop(stdin);
+        guard.reap().await.unwrap();
+        assert!(guard.child.lock().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_reap_preserves_the_grace_period() {
+        use tokio::io::AsyncWriteExt;
+
+        let (guard, mut stdin, mut stdout) = start_group("read line && printf %s \"$line\"");
+        let mut first = Box::pin(guard.reap());
+        let mut second = Box::pin(guard.reap());
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        stdin.write_all(b"finished\n").await.unwrap();
+        tokio::try_join!(first, second).unwrap();
+        let mut output = String::new();
+        stdout.read_to_string(&mut output).await.unwrap();
+        assert_eq!(output, "finished");
+    }
 
     #[tokio::test]
     async fn oversized_stream_errors_before_8_mib_plus_chunk() {

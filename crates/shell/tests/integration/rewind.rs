@@ -51,6 +51,7 @@ struct Spawned {
     handle: shell::SessionHandle,
     chat: ChatStateHandle,
     cwd: PathBuf,
+    _workspace: tempfile::TempDir,
 }
 
 async fn spawn_allowed(scripts: Vec<ScriptedResponse>) -> Spawned {
@@ -67,8 +68,12 @@ async fn spawn_allowed(scripts: Vec<ScriptedResponse>) -> Spawned {
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(),
     );
-    std::mem::forget(dir);
-    Spawned { handle, chat, cwd }
+    Spawned {
+        handle,
+        chat,
+        cwd,
+        _workspace: dir,
+    }
 }
 
 async fn prompt_and_wait(

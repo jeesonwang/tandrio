@@ -288,6 +288,17 @@ fn completed_text(text: &str) -> ScriptedResponse {
     }])
 }
 
+fn gated_text(started: &Arc<Notify>, release: &Arc<Notify>, text: &str) -> ScriptedResponse {
+    ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(text, vec![]),
+        }],
+    }
+}
+
 fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
@@ -1646,17 +1657,15 @@ fn spawn_latched_handle_at(
 async fn spawn_scripted(
     scripts: Vec<ScriptedResponse>,
     permission: Arc<dyn PermissionHandle>,
-) -> (SessionHandle, PathBuf) {
+) -> (SessionHandle, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(scripts);
-    let handle =
-        AgentHost::new_session_with_handles(cwd.clone(), sampler, chat, permission, test_wiring());
-    std::mem::forget(dir);
-    (handle, cwd)
+    let handle = AgentHost::new_session_with_handles(cwd, sampler, chat, permission, test_wiring());
+    (handle, dir)
 }
 
 struct NotifyOnRequest {
@@ -1914,11 +1923,12 @@ async fn wait_for_recorded(texts: &Arc<Mutex<Vec<String>>>, expected: &str) {
 
 #[tokio::test]
 async fn rename_title_appends_session_meta_and_reports_plain_text() {
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![completed_text("ok")],
         Arc::new(AtomicPermission::deny_by_default()),
     )
     .await;
+    let cwd = workspace.path();
     let path = cwd.join("session.jsonl");
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
     let (ui, input_tx, systems, _toasts, _overlay) =
@@ -1947,11 +1957,12 @@ async fn rename_title_appends_session_meta_and_reports_plain_text() {
 
 #[tokio::test]
 async fn rename_reset_appends_null_title() {
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![completed_text("ok")],
         Arc::new(AtomicPermission::deny_by_default()),
     )
     .await;
+    let cwd = workspace.path();
     let path = cwd.join("session.jsonl");
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
     let (ui, input_tx, systems, _toasts, _overlay) =
@@ -1988,11 +1999,12 @@ async fn rename_reset_appends_null_title() {
 
 #[tokio::test]
 async fn rename_bare_prints_title_and_usage() {
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![completed_text("ok")],
         Arc::new(AtomicPermission::deny_by_default()),
     )
     .await;
+    let cwd = workspace.path();
     let path = cwd.join("session.jsonl");
     {
         use std::io::Write;
@@ -2028,11 +2040,12 @@ async fn rename_bare_prints_title_and_usage() {
 
 #[tokio::test]
 async fn rename_bare_does_not_append() {
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![completed_text("ok")],
         Arc::new(AtomicPermission::deny_by_default()),
     )
     .await;
+    let cwd = workspace.path();
     let path = cwd.join("session.jsonl");
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
     let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
@@ -2069,7 +2082,7 @@ async fn rename_bare_does_not_append() {
 async fn rename_is_allowed_while_busy() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![ScriptedResponse::Gated {
             started: started.clone(),
             release: release.clone(),
@@ -2081,6 +2094,7 @@ async fn rename_is_allowed_while_busy() {
         Arc::new(AtomicPermission::deny_by_default()),
     )
     .await;
+    let cwd = workspace.path();
     let path = cwd.join("session.jsonl");
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
     let (ui, input_tx, systems, toasts, _overlay) =
@@ -2122,11 +2136,12 @@ async fn rename_is_allowed_while_busy() {
 
 #[tokio::test]
 async fn rename_truncates_title_to_preview_chars() {
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![completed_text("ok")],
         Arc::new(AtomicPermission::deny_by_default()),
     )
     .await;
+    let cwd = workspace.path();
     let path = cwd.join("session.jsonl");
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
     let (ui, input_tx, systems, _toasts, _overlay) =
@@ -2208,7 +2223,7 @@ async fn wait_for_queued_count(queue: &Arc<Mutex<PromptQueueView>>, n: usize) {
 
 #[tokio::test]
 async fn queue_empty_prints_queue_empty() {
-    let (handle, _) = spawn_scripted(
+    let (handle, _workspace) = spawn_scripted(
         vec![completed_text("ok")],
         Arc::new(AtomicPermission::deny_by_default()),
     )
@@ -2240,7 +2255,7 @@ async fn queue_empty_prints_queue_empty() {
 async fn queue_null_view_prints_preview_fifo() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let (handle, _) = spawn_scripted(
+    let (handle, _workspace) = spawn_scripted(
         vec![
             ScriptedResponse::Gated {
                 started: started.clone(),
@@ -2290,7 +2305,7 @@ async fn queue_null_view_prints_preview_fifo() {
 async fn queue_take_replaces_draft_and_reports_plain_text() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let (handle, _) = spawn_scripted(
+    let (handle, _workspace) = spawn_scripted(
         vec![
             ScriptedResponse::Gated {
                 started: started.clone(),
@@ -4317,7 +4332,7 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
         inner: permission.clone(),
         hit: hit.clone(),
     });
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![
             completed_with_calls(
                 "",
@@ -4340,6 +4355,7 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
         wrapped,
     )
     .await;
+    let cwd = workspace.path();
     let events = handle.subscribe().unwrap();
     let (input_tx, input_rx) = input_event_channel();
 
@@ -4381,7 +4397,7 @@ async fn permission_a_grants_path_and_allows() {
         inner: permission.clone(),
         hit: hit.clone(),
     });
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![
             completed_with_calls(
                 "",
@@ -4396,6 +4412,7 @@ async fn permission_a_grants_path_and_allows() {
         wrapped,
     )
     .await;
+    let cwd = workspace.path();
     let events = handle.subscribe().unwrap();
     let (input_tx, input_rx) = input_event_channel();
 
@@ -4452,7 +4469,7 @@ async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_byp
         inner: permission.clone(),
         hit: hit.clone(),
     });
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![
             completed_with_calls(
                 "",
@@ -4475,6 +4492,7 @@ async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_byp
         wrapped,
     )
     .await;
+    let cwd = workspace.path();
     let events = handle.subscribe().unwrap();
     let (input_tx, input_rx) = input_event_channel();
 
@@ -4652,7 +4670,7 @@ async fn clear_and_exit_wait_for_cancel_ack() {
 
 #[tokio::test]
 async fn clear_creation_failure_keeps_old_session_alive() {
-    let (handle, _) = spawn_scripted(
+    let (handle, _workspace) = spawn_scripted(
         vec![completed_text("still alive")],
         Arc::new(AtomicPermission::deny_by_default()),
     )
@@ -4813,7 +4831,7 @@ async fn session_actor_death_exits_nonzero() {
 
 #[tokio::test]
 async fn reasoning_delta_does_not_change_final_text() {
-    let (handle, _) = spawn_scripted(
+    let (handle, _workspace) = spawn_scripted(
         vec![ScriptedResponse::Events(vec![
             SamplingEvent::ReasoningDelta {
                 request_id: String::new(),
@@ -18323,15 +18341,6 @@ async fn root_manual_compact_allows_child_steer_at_safe_point_and_idle_skill() {
     let child_release = Arc::new(Notify::new());
     let compact_started = Arc::new(Notify::new());
     let compact_release = Arc::new(Notify::new());
-    let gated =
-        |started: &Arc<Notify>, release: &Arc<Notify>, text: &str| ScriptedResponse::Gated {
-            started: started.clone(),
-            release: release.clone(),
-            events: vec![SamplingEvent::Completed {
-                request_id: String::new(),
-                response: ConversationResponse::assistant(text, vec![]),
-            }],
-        };
     let (root, _) = scripted_handle(vec![
         completed_with_calls(
             "",
@@ -18342,14 +18351,14 @@ async fn root_manual_compact_allows_child_steer_at_safe_point_and_idle_skill() {
             )],
         ),
         completed_text("worker started"),
-        gated(
+        gated_text(
             &compact_started,
             &compact_release,
             &"summary of the work ".repeat(50),
         ),
     ]);
     let (child, probe) = scripted_handle(vec![
-        gated(&child_started, &child_release, "first sample"),
+        gated_text(&child_started, &child_release, "first sample"),
         completed_text("review updated"),
         completed_text("skill ran"),
     ]);
@@ -20979,7 +20988,7 @@ async fn permission_path_and_command_grants_scope_strictly_and_stale_actions_dro
     use crate::ui::PermissionAction;
 
     let (permission, mut asks_rx) = InteractivePermission::pair();
-    let (handle, cwd) = spawn_scripted(
+    let (handle, workspace) = spawn_scripted(
         vec![
             completed_with_calls(
                 "",
@@ -21023,6 +21032,7 @@ async fn permission_path_and_command_grants_scope_strictly_and_stale_actions_dro
         permission.clone(),
     )
     .await;
+    let cwd = workspace.path();
 
     let mut rt = runtime_with_handle(handle);
     rt.permission = permission.clone();
@@ -22160,9 +22170,11 @@ mod resume_live_source_tests {
             })
             .with_session_creation_source(protocol::SessionCreationSource::Interactive)
             .with_sampler_override(resume_sampler);
+        let compact_started = Arc::new(Notify::new());
+        let compact_release = Arc::new(Notify::new());
         let (tui_sampler, _) = scripted_handle(vec![
             completed_text("fork answer three"),
-            completed_text(&fork_summary),
+            gated_text(&compact_started, &compact_release, &fork_summary),
         ]);
         let mut factory_wiring = test_wiring()
             .with_storage(chat::SessionStorageLayout {
@@ -22198,6 +22210,8 @@ mod resume_live_source_tests {
         let mut view = RecordingView::new();
         let bound_changes = view.bound_changes.clone();
         let turn_ended = view.turn_ended.clone();
+        let queue = view.queue.clone();
+        let idle = view.cancelling_cleared.clone();
         let systems = view.systems.clone();
         let ui = tokio::spawn(async move {
             run_session_loop_with_factory(
@@ -22295,22 +22309,28 @@ mod resume_live_source_tests {
             .send(InputEvent::Line("turn three".into()))
             .unwrap();
         wait_fork_cond(
-            || turn_ended.load(Ordering::SeqCst) >= 1,
+            || turn_ended.load(Ordering::SeqCst) >= 1 && !queue.lock().unwrap().busy(),
             "fork turn finishes",
         )
         .await;
         input_tx.send(InputEvent::Line("/compact".into())).unwrap();
+        timeout(Duration::from_secs(15), compact_started.notified())
+            .await
+            .expect("fork compact starts");
+        // The file can be published before the UI receives the compact reply.
+        // Count idle transitions only after this compact is in flight.
+        let before_idle = idle.load(Ordering::SeqCst);
+        compact_release.notify_one();
         wait_fork_cond(
             || {
-                std::fs::read_to_string(&fork_path)
-                    .map(|text| text.contains("fork compact summary"))
-                    .unwrap_or(false)
+                idle.load(Ordering::SeqCst) > before_idle
+                    && std::fs::read_to_string(&fork_path)
+                        .map(|text| text.contains("fork compact summary"))
+                        .unwrap_or(false)
             },
             "fork compact finishes",
         )
         .await;
-        // Let event_loop drain compact_rx before sending RewindConfirm.
-        sleep(Duration::from_millis(100)).await;
         input_tx
             .send(InputEvent::RewindConfirm { target: 2 })
             .unwrap();

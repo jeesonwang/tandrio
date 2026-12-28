@@ -1,3 +1,4 @@
+use crate::temp_session::retire_test_session;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,7 +100,7 @@ async fn spawn_kit(scripts: Vec<ScriptedResponse>) -> Kit {
     let handle = AgentHost::new_session_with_handles(
         cwd,
         sampler,
-        chat.clone(),
+        chat,
         Arc::new(AtomicPermission::deny_by_default()),
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
@@ -304,6 +305,7 @@ async fn queued_config_is_committed_before_ready() {
     let requests = kit.probe.captured_requests();
     assert_eq!(requests[0].model, "a");
     assert_eq!(requests[1].model, "b");
+    retire_test_session(&kit.handle).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_configuration_never_changes_state() {
@@ -391,6 +393,7 @@ async fn mode_changes_at_next_permission_boundary_without_completing_turn() {
         "mode cannot wait for the current turn or its pending permission to finish"
     );
     assert!(kit.handle.permission().accept_edits());
+    retire_test_session(&kit.handle).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn route_append_failure_keeps_previous_value_without_success_event() {
@@ -500,6 +503,7 @@ async fn queued_route_revalidates_catalog_and_cancellation_at_commit() {
     let final_state = kit.handle.config_snapshot().await.unwrap();
     assert_eq!(final_state.route.model_id, "a");
     assert_eq!(final_state.effort, Some(ThinkingLevel::Low));
+    retire_test_session(&kit.handle).await;
 }
 
 struct PausedRouteWriter {
@@ -816,7 +820,12 @@ async fn config_arriving_during_writer_pause_precedes_next_queued_worker() {
         .expect("effort_rx timed out")
         .unwrap()
         .unwrap();
-    assert_eq!(probe.captured_requests()[1].reasoning,protocol::ReasoningRequest::Effort("high".into()),"a request admitted during writer wait must commit before next queued worker snapshots effort");
+    assert_eq!(
+        probe.captured_requests()[1].reasoning,
+        protocol::ReasoningRequest::Effort("high".into()),
+        "a request admitted during writer wait must commit before next queued worker snapshots effort"
+    );
+    retire_test_session(&handle).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

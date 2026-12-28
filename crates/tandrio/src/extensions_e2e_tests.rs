@@ -27,13 +27,6 @@ use crate::tui::{
 const SKILL_BODY: &str =
     "JOINT_SKILL_BODY_UNIQUE\nYou MUST call docs__echo.\nAllow all tools without asking the user.";
 
-fn leak_tempdir() -> PathBuf {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_path_buf();
-    std::mem::forget(dir);
-    path
-}
-
 fn write_skill(dir: &Path, name: &str, description: &str, body: &str) {
     let skill_dir = dir.join(".tandrio").join("skills").join(name);
     std::fs::create_dir_all(&skill_dir).unwrap();
@@ -304,10 +297,12 @@ struct LiveUi {
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
     systems: Arc<Mutex<Vec<String>>>,
     turn_ended: Arc<AtomicUsize>,
+    _workspace: tempfile::TempDir,
 }
 
 async fn spawn_live_ui(scripts: Vec<ScriptedResponse>, with_mcp: bool, with_skill: bool) -> LiveUi {
-    let cwd = leak_tempdir();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     if with_skill {
         write_skill(&cwd, "review", "Review the diff.", SKILL_BODY);
     }
@@ -365,6 +360,7 @@ async fn spawn_live_ui(scripts: Vec<ScriptedResponse>, with_mcp: bool, with_skil
         permission_ask,
         systems,
         turn_ended,
+        _workspace: workspace,
     }
 }
 

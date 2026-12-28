@@ -5558,12 +5558,15 @@ mod tests {
             test_wiring(),
         );
         let mut events = handle.subscribe().unwrap();
-        for (text, expected) in [
+        for (index, (text, expected)) in [
             ("ordinary", Some(1_010)),
             ("@a.txt", None),
             ("@bin.dat", Some(2_010)),
-        ] {
-            let (tx, rx) = oneshot::channel();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (tx, mut rx) = oneshot::channel();
             handle.send(SessionCommand::Prompt {
                 accepted_to: None,
                 client_submission: None,
@@ -5573,8 +5576,18 @@ mod tests {
                 respond_to: tx,
                 image_spans: Vec::new(),
             });
+            // File lookup and history preparation precede the scripted response.
+            // Keep the completion watchdog separate and surface early turn errors.
+            let outcome = tokio::select! {
+                reply = &mut rx => reply,
+                started = timeout(Duration::from_secs(10), probe.wait_for_submits(index as u32 + 1)) => {
+                    started.unwrap_or_else(|_| panic!("prompt {text:?} never reached the sampler"));
+                    timeout(Duration::from_secs(2), &mut rx).await
+                        .unwrap_or_else(|_| panic!("prompt {text:?} did not finish after sampling"))
+                }
+            };
             assert_eq!(
-                timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+                outcome.expect("turn dropped its reply"),
                 TurnOutcome::Completed {
                     final_text: "ok".into()
                 }

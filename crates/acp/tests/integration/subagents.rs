@@ -309,8 +309,7 @@ async fn resident_limit_includes_roots_and_child_actors() {
         result.is_err(),
         "root plus root already exhaust resident budget; got {result:?}"
     );
-    let close = r.call("session/close", json!({"sessionId":second})).await;
-    assert!(close.get("result").is_some(), "{close}");
+    r.close_session(&second).await;
     let child = spawn_v2(
         &c,
         "released slot".into(),
@@ -321,6 +320,8 @@ async fn resident_limit_includes_roots_and_child_actors() {
     assert!(child.resident);
     f.release.notify_one();
     r.wait_id(&prompt).await;
+    r.close_session(&root).await;
+    assert_eq!(r.session_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -968,6 +969,7 @@ async fn parent_idle_child_permission_has_same_display_id_and_cancel_is_targeted
             .get("result")
             .is_some());
         h.shutdown_subagents().await.unwrap();
+        r.close_session(&root).await;
     }
 }
 
@@ -1274,6 +1276,10 @@ async fn four_foreground_roots_reject_fifth_while_parent_waits_for_background_ch
     for prompt in prompts.iter().skip(1) {
         r.wait_id(prompt).await;
     }
+    for root in roots {
+        r.close_session(&root).await;
+    }
+    assert_eq!(r.session_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1330,13 +1336,11 @@ async fn completed_child_keeps_resident_slot_until_actor_and_writer_stop() {
         "completed actor still occupies residency {denied}"
     );
     h.shutdown_subagents().await.unwrap();
-    let admitted = r
-        .call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
-        .await;
-    assert!(
-        admitted.get("result").is_some(),
-        "confirmed child stop frees its slot {admitted}"
-    );
+    let admitted = r.open_session().await;
+    assert_ne!(admitted, root, "confirmed child stop frees its slot");
+    r.close_session(&root).await;
+    r.close_session(&admitted).await;
+    assert_eq!(r.session_count(), 0);
 }
 
 #[test]
@@ -1656,6 +1660,7 @@ async fn child_reuse_waits_for_real_outer_writer_receipt() {
         f.release.notify_one();
         r.wait_id(&prompt).await;
         h.shutdown_subagents().await.unwrap();
+        r.close_session(&root).await;
     }
 }
 
@@ -1951,7 +1956,9 @@ async fn identical_provider_call_ids_are_scoped_to_root_and_each_child() {
         h.shutdown_subagents().await.unwrap();
         r.notify("session/cancel", json!({"sessionId":root})).await;
         r.wait_id(&prompt).await;
+        r.close_session(&root).await;
         assert!(!r.cwd().join("child-permission-executed").exists());
+        assert_eq!(r.session_count(), 0);
     }
 }
 
@@ -2039,8 +2046,9 @@ async fn disabled_new_child_is_rejected_before_sampler_construction() {
 async fn default_sixteen_resident_slots_count_actual_roots_and_completed_child() {
     let (mut r, f) = rig(ProtocolFlavor::V1, true).await;
     let root = r.open_session().await;
+    let mut other_roots = Vec::new();
     for _ in 0..14 {
-        r.open_session().await;
+        other_roots.push(r.open_session().await);
     }
     let prompt = r
         .begin_call(
@@ -2087,13 +2095,14 @@ async fn default_sixteen_resident_slots_count_actual_roots_and_completed_child()
         .get("error")
         .is_some());
     h.shutdown_subagents().await.unwrap();
-    assert!(r
-        .call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
-        .await
-        .get("result")
-        .is_some());
+    other_roots.push(r.open_session().await);
     f.release.notify_one();
     r.wait_id(&prompt).await;
+    r.close_session(&root).await;
+    for id in other_roots {
+        r.close_session(&id).await;
+    }
+    assert_eq!(r.session_count(), 0);
 }
 
 async fn completed_child_history(
@@ -7129,6 +7138,7 @@ async fn child_next_sample_waits_for_actual_outer_bash_output() {
         factory.release.notify_one();
         rig.wait_id(&root_prompt).await;
         handle.shutdown_subagents().await.unwrap();
+        rig.close_session(&root).await;
     }
 }
 

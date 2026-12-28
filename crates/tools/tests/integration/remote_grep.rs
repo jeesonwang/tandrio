@@ -444,90 +444,100 @@ async fn remote_search_does_not_require_remote_cwd_on_agent_host() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn remote_search_cancellation_reaps_rg_child() {
-    if let Ok(root) = std::env::var("ACP_REMOTE_GREP_CANCEL_CHILD") {
-        let root = PathBuf::from(root);
-        let pid_file = PathBuf::from(std::env::var("ACP_REMOTE_GREP_PID_FILE").unwrap());
-        let backend = Arc::new(FixtureBackend::from_directory(&root));
-        let cancellation = CancellationToken::new();
-        let ctx = ToolContext::new(root, cancellation.clone()).with_files(backend);
-        let search = tokio::spawn(async move {
-            GrepTool
-                .run(
-                    &ctx,
-                    args(serde_json::json!({"pattern":"needle", "path":"note.txt"})),
-                )
-                .await
-        });
-        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if let Ok(pid) = std::fs::read_to_string(&pid_file) {
-                    if let Ok(pid) = pid.trim().parse::<libc::pid_t>() {
-                        break pid;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        if ready.is_err() {
-            cancellation.cancel();
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), search).await;
-            panic!("controlled rg child never entered file search: {outcome:?}");
-        }
-        let pid = ready.unwrap();
-        let alive = unsafe { libc::kill(pid, 0) };
-        assert_eq!(
-            alive,
-            0,
-            "controlled rg child exited before cancellation: {}",
-            std::io::Error::last_os_error()
-        );
-        cancellation.cancel();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), search)
-            .await
-            .expect("cancelled search must return")
-            .unwrap();
-        assert!(
-            !result.ok && result.summary.contains("cancelled"),
-            "{result:?}"
-        );
-        let probe = unsafe { libc::kill(pid, 0) };
-        let error = std::io::Error::last_os_error();
-        assert_eq!(probe, -1, "rg child {pid} still exists");
-        assert_eq!(
-            error.raw_os_error(),
-            Some(libc::ESRCH),
-            "rg child {pid} absence was not confirmed: {error}"
-        );
-        return;
+async fn grep_fixture(test: &str, mode: &str, timeout_secs: u64) -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("TANDRIO_TEST_RG_ROOT") {
+        return Some(root.into());
     }
 
-    use std::os::unix::fs::PermissionsExt;
+    // Keep RG_BIN_PATH private to this test. Reuse the executable but never
+    // share the input, PID or release files between concurrent children.
     let root = tempfile::tempdir().unwrap();
     write(root.path(), "note.txt", "needle\n");
-    let slow_rg = root.path().join("slow-rg.sh");
-    std::fs::write(&slow_rg, "#!/bin/sh\nIFS= read -r line || exit 1\nprintf '%s' \"$$\" > \"$ACP_REMOTE_GREP_PID_FILE\"\nexec sleep 10\n").unwrap();
-    std::fs::set_permissions(&slow_rg, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
     child
-        .arg("--exact")
-        .arg("remote_grep::remote_search_cancellation_reaps_rg_child")
-        .arg("--nocapture")
-        .env("ACP_REMOTE_GREP_CANCEL_CHILD", root.path())
-        .env("ACP_REMOTE_GREP_PID_FILE", root.path().join("child.pid"))
-        .env("RG_BIN_PATH", &slow_rg)
+        .args(["--exact", &format!("remote_grep::{test}"), "--nocapture"])
+        .env("TANDRIO_TEST_RG_ROOT", root.path())
+        .env("TANDRIO_TEST_RG_MODE", mode)
+        .env(
+            "RG_BIN_PATH",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/controlled-rg.sh"),
+        )
         .kill_on_drop(true);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.output())
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.output())
         .await
-        .expect("isolated cancellation test must finish")
+        .unwrap_or_else(|_| panic!("isolated {test} must finish"))
+        .unwrap();
+    // A stale test filter also returns success. Keep nested summaries off
+    // their own lines so the outer test reporter counts this case only once.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated {test} failed with {}: {stdout:?} {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_search_cancellation_reaps_rg_child() {
+    let Some(root) = grep_fixture("remote_search_cancellation_reaps_rg_child", "cancel", 15).await
+    else {
+        return;
+    };
+    let pid_file = root.join("rg.pid");
+    let backend = Arc::new(FixtureBackend::from_directory(&root));
+    let cancellation = CancellationToken::new();
+    let ctx = ToolContext::new(root, cancellation.clone()).with_files(backend);
+    let search = tokio::spawn(async move {
+        GrepTool
+            .run(
+                &ctx,
+                args(serde_json::json!({"pattern":"needle", "path":"note.txt"})),
+            )
+            .await
+    });
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = pid.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if ready.is_err() {
+        cancellation.cancel();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), search).await;
+        panic!("controlled rg child never entered file search: {outcome:?}");
+    }
+    let pid = ready.unwrap();
+    let alive = unsafe { libc::kill(pid, 0) };
+    assert_eq!(
+        alive,
+        0,
+        "controlled rg child exited before cancellation: {}",
+        std::io::Error::last_os_error()
+    );
+    cancellation.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), search)
+        .await
+        .expect("cancelled search must return")
         .unwrap();
     assert!(
-        result.status.success(),
-        "isolated test failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        !result.ok && result.summary.contains("cancelled"),
+        "{result:?}"
+    );
+    let probe = unsafe { libc::kill(pid, 0) };
+    let error = std::io::Error::last_os_error();
+    assert_eq!(probe, -1, "rg child {pid} still exists");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(libc::ESRCH),
+        "rg child {pid} absence was not confirmed: {error}"
     );
 }
 
@@ -813,180 +823,114 @@ async fn head_limit_one_keeps_the_first_matching_line() {
 #[cfg(unix)]
 #[tokio::test]
 async fn remote_capped_rg_error_is_not_reported_as_success() {
-    if let Ok(root) = std::env::var("ACP_REMOTE_GREP_ERROR_CHILD") {
-        let root = PathBuf::from(root);
-        let backend = Arc::new(FixtureBackend::from_directory(&root));
-        let ctx = ToolContext::new(root, CancellationToken::new()).with_files(backend);
-        let result = GrepTool
-            .run(
-                &ctx,
-                args(serde_json::json!({"pattern":"needle", "path":"note.txt", "head_limit":1})),
-            )
-            .await;
-        assert!(
-            !result.ok,
-            "rg exit 2 must not become capped success: {result:?}"
-        );
+    let Some(root) = grep_fixture(
+        "remote_capped_rg_error_is_not_reported_as_success",
+        "error",
+        8,
+    )
+    .await
+    else {
         return;
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    write(root.path(), "note.txt", "needle\n");
-    let fake_rg = root.path().join("error-rg.sh");
-    std::fs::write(&fake_rg, "#!/bin/sh\nIFS= read -r line || exit 1\nprintf '<stdin>\\n1:needle\\n2:other\\n'\nprintf 'controlled rg failure\\n' >&2\nexit 2\n").unwrap();
-    std::fs::set_permissions(&fake_rg, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-    child
-        .arg("--exact")
-        .arg("remote_grep::remote_capped_rg_error_is_not_reported_as_success")
-        .arg("--nocapture")
-        .env("ACP_REMOTE_GREP_ERROR_CHILD", root.path())
-        .env("RG_BIN_PATH", &fake_rg)
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(8), child.output())
-        .await
-        .expect("isolated rg failure test must finish")
-        .unwrap();
+    };
+    let backend = Arc::new(FixtureBackend::from_directory(&root));
+    let ctx = ToolContext::new(root, CancellationToken::new()).with_files(backend);
+    let result = GrepTool
+        .run(
+            &ctx,
+            args(serde_json::json!({"pattern":"needle", "path":"note.txt", "head_limit":1})),
+        )
+        .await;
     assert!(
-        output.status.success(),
-        "isolated test failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        !result.ok,
+        "rg exit 2 must not become capped success: {result:?}"
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn native_grep_normal_stdout_eof_does_not_kill_running_rg() {
-    if let Ok(root) = std::env::var("ACP_NATIVE_GREP_EOF_CHILD") {
-        let root = PathBuf::from(root);
-        let pid_file = root.join("rg.pid");
-        let release = root.join("release");
-        let ctx = ToolContext::new(root, CancellationToken::new());
-        let mut search = tokio::spawn(async move {
-            GrepTool
-                .run(
-                    &ctx,
-                    args(serde_json::json!({"pattern":"needle", "path":"note.txt"})),
-                )
-                .await
-        });
-        let ready = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                if pid_file.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        if ready.is_err() {
-            search.abort();
-            panic!("controlled rg never closed stdout and entered its gate");
-        }
-        if let Ok(early) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), &mut search).await
-        {
-            panic!("stdout EOF ended or killed rg before the gate was released: {early:?}");
-        }
-        std::fs::write(release, "released").unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), search)
-            .await
-            .expect("released rg must finish")
-            .unwrap();
-        assert!(
-            result.ok && result.prompt_text.contains("needle"),
-            "{result:?}"
-        );
+    let Some(root) = grep_fixture(
+        "native_grep_normal_stdout_eof_does_not_kill_running_rg",
+        "eof",
+        8,
+    )
+    .await
+    else {
         return;
+    };
+    let pid_file = root.join("rg.pid");
+    let release = root.join("release");
+    let ctx = ToolContext::new(root, CancellationToken::new());
+    let mut search = tokio::spawn(async move {
+        GrepTool
+            .run(
+                &ctx,
+                args(serde_json::json!({"pattern":"needle", "path":"note.txt"})),
+            )
+            .await
+    });
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if ready.is_err() {
+        search.abort();
+        panic!("controlled rg never closed stdout and entered its gate");
     }
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    write(root.path(), "note.txt", "needle\n");
-    let fake_rg = root.path().join("eof-rg.sh");
-    std::fs::write(&fake_rg, "#!/bin/sh\nIFS= read -r line || exit 1\nprintf '<stdin>\\n1:needle\\n'\nexec 1>&-\nprintf '%s' \"$$\" > \"$ACP_NATIVE_GREP_PID\"\ni=0\nwhile [ ! -f \"$ACP_NATIVE_GREP_RELEASE\" ]; do i=$((i+1)); [ \"$i\" -lt 2000000 ] || exit 88; done\nexit 0\n").unwrap();
-    std::fs::set_permissions(&fake_rg, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-    child
-        .arg("--exact")
-        .arg("remote_grep::native_grep_normal_stdout_eof_does_not_kill_running_rg")
-        .arg("--nocapture")
-        .env("ACP_NATIVE_GREP_EOF_CHILD", root.path())
-        .env("ACP_NATIVE_GREP_PID", root.path().join("rg.pid"))
-        .env("ACP_NATIVE_GREP_RELEASE", root.path().join("release"))
-        .env("RG_BIN_PATH", &fake_rg)
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(8), child.output())
+    if let Ok(early) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut search).await
+    {
+        panic!("stdout EOF ended or killed rg before the gate was released: {early:?}");
+    }
+    std::fs::write(release, "released").unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), search)
         .await
-        .expect("isolated EOF test must finish")
+        .expect("released rg must finish")
         .unwrap();
     assert!(
-        output.status.success(),
-        "isolated test failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        result.ok && result.prompt_text.contains("needle"),
+        "{result:?}"
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn native_grep_capped_stdout_stops_and_reaps_rg() {
-    if let Ok(root) = std::env::var("ACP_NATIVE_GREP_CAPPED_CHILD") {
-        let root = PathBuf::from(root);
-        let ctx = ToolContext::new(root.clone(), CancellationToken::new());
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            GrepTool.run(
-                &ctx,
-                args(serde_json::json!({"pattern":"needle", "path":"note.txt", "head_limit":1})),
-            ),
-        )
-        .await
-        .expect("capped rg must be stopped before its 3 second natural exit");
-        assert!(
-            result.ok
-                && result.prompt_text.contains("needle")
-                && result.summary.contains("truncated"),
-            "{result:?}"
-        );
-        let pid: libc::pid_t = std::fs::read_to_string(root.join("rg.pid"))
-            .unwrap()
-            .parse()
-            .unwrap();
-        let probe = unsafe { libc::kill(pid, 0) };
-        let error = std::io::Error::last_os_error();
-        assert_eq!(probe, -1, "capped rg child still exists");
-        assert_eq!(
-            error.raw_os_error(),
-            Some(libc::ESRCH),
-            "child absence was not confirmed: {error}"
-        );
+    let Some(root) =
+        grep_fixture("native_grep_capped_stdout_stops_and_reaps_rg", "capped", 8).await
+    else {
         return;
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    write(root.path(), "note.txt", "needle\n");
-    let fake_rg = root.path().join("capped-rg.sh");
-    std::fs::write(&fake_rg, "#!/bin/sh\nIFS= read -r line || exit 1\nprintf '%s' \"$$\" > \"$ACP_NATIVE_GREP_PID\"\nprintf '<stdin>\\n1:needle\\n2:other\\n'\nexec sleep 3\n").unwrap();
-    std::fs::set_permissions(&fake_rg, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-    child
-        .arg("--exact")
-        .arg("remote_grep::native_grep_capped_stdout_stops_and_reaps_rg")
-        .arg("--nocapture")
-        .env("ACP_NATIVE_GREP_CAPPED_CHILD", root.path())
-        .env("ACP_NATIVE_GREP_PID", root.path().join("rg.pid"))
-        .env("RG_BIN_PATH", &fake_rg)
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(8), child.output())
-        .await
-        .expect("isolated capped test must finish")
-        .unwrap();
+    };
+    let ctx = ToolContext::new(root.clone(), CancellationToken::new());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        GrepTool.run(
+            &ctx,
+            args(serde_json::json!({"pattern":"needle", "path":"note.txt", "head_limit":1})),
+        ),
+    )
+    .await
+    .expect("capped rg must be stopped before its 3 second natural exit");
     assert!(
-        output.status.success(),
-        "isolated test failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        result.ok && result.prompt_text.contains("needle") && result.summary.contains("truncated"),
+        "{result:?}"
+    );
+    let pid: libc::pid_t = std::fs::read_to_string(root.join("rg.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let probe = unsafe { libc::kill(pid, 0) };
+    let error = std::io::Error::last_os_error();
+    assert_eq!(probe, -1, "capped rg child still exists");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(libc::ESRCH),
+        "child absence was not confirmed: {error}"
     );
 }
 

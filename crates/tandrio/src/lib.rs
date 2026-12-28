@@ -20,6 +20,7 @@ mod session_ui;
 mod session_ui_tests;
 mod settings_menu;
 mod subagent_resolve;
+mod termination;
 mod tui;
 mod ui;
 mod worktree;
@@ -677,69 +678,11 @@ async fn run_with_tracing(
     let permission = Arc::new(HeadlessPermission::new(cli.bypass));
     apply_cli_permission_flags(permission.as_ref(), &cli);
     let interrupt = CancellationToken::new();
-    let sig = interrupt.clone();
-    let sig_task = tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut sigterm = signal(SignalKind::terminate()).ok();
-            let mut sighup = signal(SignalKind::hangup()).ok();
-            let mut sigint = signal(SignalKind::interrupt()).ok();
-            async fn next_term_signal(
-                sigterm: &mut Option<tokio::signal::unix::Signal>,
-                sighup: &mut Option<tokio::signal::unix::Signal>,
-                sigint: &mut Option<tokio::signal::unix::Signal>,
-            ) -> i32 {
-                let term = async {
-                    match sigterm.as_mut() {
-                        Some(s) => s.recv().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                let hup = async {
-                    match sighup.as_mut() {
-                        Some(s) => s.recv().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                let int = async {
-                    match sigint.as_mut() {
-                        Some(s) => s.recv().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    Some(()) = term => libc::SIGTERM,
-                    Some(()) = hup => libc::SIGHUP,
-                    Some(()) = int => libc::SIGINT,
-                    else => std::future::pending().await,
-                }
-            }
-            let _first = next_term_signal(&mut sigterm, &mut sighup, &mut sigint).await;
-            sig.cancel();
-            let second = next_term_signal(&mut sigterm, &mut sighup, &mut sigint).await;
-            unsafe {
-                libc::signal(second, libc::SIG_DFL);
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                if libc::sigemptyset(&mut set) == 0 && libc::sigaddset(&mut set, second) == 0 {
-                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                }
-                libc::raise(second);
-            }
-            std::process::exit(128 + second);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-            sig.cancel();
-            let _ = tokio::signal::ctrl_c().await;
-            std::process::exit(130);
-        }
-    });
+    let _signals = termination::watch_shutdown(interrupt.clone());
 
     let headless_wiring = headless_session_wiring(wiring);
 
-    let exit = match AgentHost::new_session_with_max_turns(
+    match AgentHost::new_session_with_max_turns(
         effective_cwd,
         sampler,
         permission,
@@ -768,9 +711,7 @@ async fn run_with_tracing(
             }
             ProcessExit::Code(2)
         }
-    };
-    sig_task.abort();
-    exit
+    }
 }
 
 pub fn run_worktree_cli_to(

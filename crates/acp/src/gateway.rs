@@ -17,6 +17,7 @@ use serde_json::Value;
 use shell::{EventDeliveryPolicy, ToolBackends};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tools::{interaction::InteractionHandle, NativeFileBackend, SessionPolicy};
 
 use crate::agent::build_router;
@@ -88,8 +89,7 @@ pub(crate) struct GatewayInner {
     pub content: Arc<ContentBudget>,
     pub workspace: WorkspaceProfile,
     pub shutdown: CancellationToken,
-    #[cfg(all(test, feature = "test-local-accepted"))]
-    shutdown_watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    shutdown_watcher: Mutex<Option<AbortOnDropHandle<()>>>,
     shell_helper: Mutex<Option<Arc<dyn crate::client_terminal::TerminalHelper>>>,
     workspace_mcp: Mutex<Option<mcp::McpWorkspaceBinding>>,
     shared_helper_root: Mutex<Option<PathBuf>>,
@@ -186,7 +186,7 @@ impl Gateway {
         let session_lifecycle = Arc::new(Mutex::new(None));
         let peer = ClientPeer {
             tx: peer_tx.clone(),
-            resources: Arc::clone(&resources),
+            resources: Arc::downgrade(&resources),
             pending: Arc::clone(&pending_reverse),
             limit: options.limits.reverse_rpcs_per_connection,
             permissions_per_session: options.limits.permissions_per_session,
@@ -199,7 +199,9 @@ impl Gateway {
         };
         let mcp_registry = crate::AcpMcpRegistry::new(connection_id, Arc::new(peer.clone()));
         let notify_peer = peer.clone();
-        let transport_stop = CancellationToken::new();
+        // External shutdown must wake an idle reader even if the peer keeps
+        // stdin open. A local input stop still lets the SDK drain its writer.
+        let transport_stop = options.shutdown.child_token();
         let close_connection = transport_stop.clone();
         let capabilities = Arc::new(Mutex::new(Value::Null));
         let links = SessionLinks {
@@ -232,7 +234,6 @@ impl Gateway {
             content,
             workspace: options.workspace,
             shutdown: options.shutdown.clone(),
-            #[cfg(all(test, feature = "test-local-accepted"))]
             shutdown_watcher: Mutex::new(None),
             shell_helper: Mutex::new(None),
             workspace_mcp: Mutex::new(None),
@@ -257,19 +258,17 @@ impl Gateway {
             hosted: Mutex::new(Vec::new()),
             stdio_receipt: Mutex::new(None),
         });
-        let watch = Arc::clone(&inner);
+        let watch = Arc::downgrade(&inner);
         let shutdown = options.shutdown.clone();
         let watcher = tokio::spawn(async move {
             shutdown.cancelled().await;
-            watch.mcp_registry.close();
-            *watch.phase.lock().expect("phase") = Phase::Closed;
+            if let Some(watch) = watch.upgrade() {
+                watch.mcp_registry.close();
+                *watch.phase.lock().expect("phase") = Phase::Closed;
+            }
         });
-        #[cfg(all(test, feature = "test-local-accepted"))]
-        {
-            *inner.shutdown_watcher.lock().expect("shutdown watcher") = Some(watcher);
-        }
-        #[cfg(not(all(test, feature = "test-local-accepted")))]
-        drop(watcher);
+        *inner.shutdown_watcher.lock().expect("shutdown watcher") =
+            Some(AbortOnDropHandle::new(watcher));
         let weak = Arc::downgrade(&inner);
         inner.lifecycle.set_recreator(Arc::new(move |origin| {
             let weak = weak.clone();
@@ -405,6 +404,7 @@ impl Gateway {
             .lock()
             .expect("shutdown watcher")
             .take()
+            .map(AbortOnDropHandle::detach)
     }
 
     pub fn lifecycle(&self) -> SessionLifecycleService {
@@ -526,16 +526,25 @@ impl Gateway {
     {
         let outgoing = GatedWrite::new(outgoing, self.inner.control.clone())
             .with_output_idle(self.inner.limits.output_idle);
-        let outgoing = match progress {
-            Some(progress) => outgoing.with_stdio_progress(progress),
+        let outgoing = match &progress {
+            Some(progress) => outgoing.with_stdio_progress(progress.clone()),
             None => outgoing.with_prepaid_output_idle(self.claim_output_idle_credit()?),
         };
+        let stop = self.inner.transport_stop.clone().cancelled_owned();
         let streams = ByteStreams::new(
             outgoing,
             LimitedRead::new(
                 StopRead {
                     inner: incoming,
-                    stop: Box::pin(self.inner.transport_stop.clone().cancelled_owned()),
+                    stop: Box::pin(async move {
+                        stop.await;
+                        // Only an observed stop request interrupts the real input
+                        // worker. Dropping a waiter does not confirm retirement.
+                        #[cfg(unix)]
+                        if let Some(receipt) = progress {
+                            receipt.request_input_stop();
+                        }
+                    }),
                 },
                 self.inner.limits.frame_bytes.max(1),
             ),
@@ -602,6 +611,9 @@ impl Gateway {
             receipt.clone()
         };
         if let Some(receipt) = receipt {
+            // A failed stdout write can end serve before StopRead observes cancellation.
+            #[cfg(unix)]
+            receipt.request_input_stop();
             crate::stdio::shutdown(&receipt).await
         } else {
             crate::StdioCleanupStatus {
@@ -748,7 +760,9 @@ impl PreparedPeerRequest<'_> {
 #[derive(Clone)]
 pub struct ClientPeer {
     tx: mpsc::UnboundedSender<PeerCmd>,
-    resources: Arc<ResourceRegistry>,
+    // Registered terminals and writes use a peer for cleanup. The lifecycle
+    // owns the registry, so those entries must not keep it alive themselves.
+    resources: Weak<ResourceRegistry>,
     pending: Arc<AtomicUsize>,
     limit: usize,
     permissions_per_session: usize,
@@ -849,12 +863,15 @@ impl ClientPeer {
         self.prepare_request(ClientMethod::CreateTerminal, params, owner, cancel, true)
     }
 
-    pub(crate) fn register_write_task(
+    pub(crate) fn register_resource(
         &self,
         owner: ResourceOwner,
         resource: Box<dyn crate::resources::OwnedResource>,
     ) -> AcpResult<crate::resources::ResourceLease> {
-        self.resources.register(owner, resource)
+        self.resources
+            .upgrade()
+            .ok_or_else(|| ProtocolError::internal("connection is closed"))?
+            .register(owner, resource)
     }
 
     async fn request_inner(
@@ -913,8 +930,7 @@ impl ClientPeer {
         };
         let lease = if register_rpc {
             Some(
-                self.resources
-                    .register(owner, Box::new(CancelResource::new(cancel.clone())))
+                self.register_resource(owner, Box::new(CancelResource::new(cancel.clone())))
                     .map_err(PeerDispatchError::BeforeSend)?,
             )
         } else {
@@ -1331,7 +1347,7 @@ impl GatewayInner {
             }
         }
         if shares_local_filesystem(&self.workspace.namespace) {
-            return caps.shared(crate::client_terminal::private_terminal_root(cwd));
+            return caps.shared(std::env::temp_dir());
         }
         caps.remote()
     }
@@ -2293,13 +2309,11 @@ mod receipt_tests {
         assert_eq!(budget.snapshot().bytes, 0);
     }
 
-    #[tokio::test]
-    async fn stop_request_retains_driver_until_physical_close() {
-        let home = tempfile::tempdir().unwrap();
+    fn shutdown_fixture(home: &tempfile::TempDir) -> Gateway {
         let storage = SessionStorageLayout {
             root: home.path().to_path_buf(),
         };
-        let gateway = Gateway::new(
+        Gateway::new(
             Arc::new(crate::ShellSessionFactory::new(storage.clone())),
             AcpServerOptions {
                 limits: ServerLimits::default(),
@@ -2310,7 +2324,42 @@ mod receipt_tests {
                 },
                 shutdown: CancellationToken::new(),
             },
+        )
+    }
+
+    #[tokio::test]
+    async fn shutdown_watcher_does_not_retain_an_unused_gateway() {
+        let home = tempfile::tempdir().unwrap();
+        let gateway = shutdown_fixture(&home);
+        let weak = Arc::downgrade(&gateway.inner);
+        let shutdown = gateway.inner.shutdown.clone();
+        drop(gateway);
+        tokio::task::yield_now().await;
+        assert!(weak.upgrade().is_none());
+        assert!(!shutdown.is_cancelled(), "caller still owns the token");
+    }
+
+    #[tokio::test]
+    async fn external_shutdown_interrupts_idle_input_without_waiting_for_eof() {
+        let home = tempfile::tempdir().unwrap();
+        let gateway = shutdown_fixture(&home);
+        let mut serve = Box::pin(gateway.serve_streams(PendingRead, futures::io::sink()));
+        assert!(serve.as_mut().now_or_never().is_none());
+        gateway.inner.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), serve)
+            .await
+            .expect("shutdown did not wake the idle reader")
+            .unwrap();
+        assert_eq!(
+            gateway.control().termination(),
+            Some(agent_client_protocol::TransportTermination::Closed)
         );
+    }
+
+    #[tokio::test]
+    async fn stop_request_retains_driver_until_physical_close() {
+        let home = tempfile::tempdir().unwrap();
+        let gateway = shutdown_fixture(&home);
         let closed = Arc::new(AtomicBool::new(false));
         let mut serve = Box::pin(gateway.serve_streams(PendingRead, CloseGate(closed.clone())));
         assert!(serve.as_mut().now_or_never().is_none());

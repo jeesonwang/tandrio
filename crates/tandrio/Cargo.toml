@@ -34,7 +34,6 @@ chrono = { workspace = true }
 clap = { workspace = true }
 crossterm = { workspace = true }
 dirs = { workspace = true }
-futures = { workspace = true }
 ignore = { workspace = true }
 serde_json = { workspace = true }
 agent = { path = "../agent" }
@@ -53,7 +52,7 @@ rmcp = { workspace = true, features = [
 serde = { workspace = true }
 syntect = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net", "signal"] }
 tracing = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }

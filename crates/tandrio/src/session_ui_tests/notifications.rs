@@ -108,8 +108,12 @@ async fn transient_busy_commands_preserve_the_inflight_operation() {
 async fn transient_steer_save_failure_preserves_the_active_setting() {
     for hosted in [false, true] {
         let dir = tempfile::tempdir().unwrap();
+        // A directory still rejects the save, and its sibling lock is now
+        // owned by the same temporary workspace.
+        let invalid_config = dir.path().join("config.toml");
+        std::fs::create_dir(&invalid_config).unwrap();
         let mut rt = test_runtime();
-        rt.config_path = Some(dir.path().to_path_buf());
+        rt.config_path = Some(invalid_config);
         let before = rt.follow_up;
         let mut view = RecordingView::new();
         view.hosted = hosted;
@@ -445,7 +449,7 @@ async fn audit_fixes_rename_failure_keeps_the_exact_editable_draft() {
 
 #[tokio::test]
 async fn audit_fixes_rename_success_closes_after_the_save_acknowledgement() {
-    let (handle, cwd) =
+    let (handle, workspace) =
         spawn_scripted(Vec::new(), Arc::new(AtomicPermission::deny_by_default())).await;
     let mut rt = test_runtime();
     rt.handle = handle;
@@ -462,7 +466,7 @@ async fn audit_fixes_rename_success_closes_after_the_save_acknowledgement() {
     rt.dispatch_input(event, &mut view).await;
     assert!(!view.overlay_open(OverlayKind::Rename));
     assert_eq!(
-        last_session_meta(&cwd.join("session.jsonl"))
+        last_session_meta(&workspace.path().join("session.jsonl"))
             .unwrap()
             .title
             .as_deref(),

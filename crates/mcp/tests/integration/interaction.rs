@@ -1646,6 +1646,8 @@ struct ReverseGate {
     pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Value, McpRpcError>>>>,
     reverse_tx: tokio::sync::mpsc::UnboundedSender<McpReverseRequest>,
     reverse_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<McpReverseRequest>>>,
+    no_notifications: bool,
+    stalled: Option<tokio::sync::mpsc::UnboundedSender<CancellationToken>>,
 }
 
 impl ReverseGate {
@@ -1656,6 +1658,8 @@ impl ReverseGate {
             pending: Mutex::new(HashMap::new()),
             reverse_tx,
             reverse_rx: Mutex::new(Some(reverse_rx)),
+            no_notifications: false,
+            stalled: None,
         }
     }
 
@@ -1706,6 +1710,17 @@ impl McpMessageTransport for ReverseGate {
                     .and_then(|value| value.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if name == "stall" {
+                    // An injected provider can ignore its cancellation token.
+                    let dropped = CancellationToken::new();
+                    self.stalled
+                        .as_ref()
+                        .unwrap()
+                        .send(dropped.clone())
+                        .unwrap();
+                    let _guard = dropped.drop_guard();
+                    return std::future::pending().await;
+                }
                 if name != "ask" {
                     return Ok(json!({
                         "content": [{"type": "text", "text": "echo-ok"}]
@@ -1751,7 +1766,11 @@ impl McpMessageTransport for ReverseGate {
     }
 
     fn notification_stream(&self) -> McpNotificationStream {
-        Box::pin(futures::stream::pending())
+        if self.no_notifications {
+            Box::pin(futures::stream::empty())
+        } else {
+            Box::pin(futures::stream::pending())
+        }
     }
 
     fn reverse_requests(&self) -> McpReverseStream {
@@ -1779,6 +1798,179 @@ impl McpMessageTransport for ReverseGate {
                 "reverse request is not owned by this connection",
                 None,
             )),
+        }
+    }
+}
+
+#[tokio::test]
+async fn injected_cancellation_stays_in_the_local_request_id_space() {
+    let transport = Arc::new(ReverseGate::new());
+    let client = mcp::McpClient::connect_injected_with_handler(
+        McpServerConfig::stdio("docs", "unused"),
+        transport.clone(),
+        CancellationToken::new(),
+        "sess",
+        Arc::new(AcceptMarker),
+    )
+    .await
+    .unwrap();
+    let peer = client.message_transport();
+    for id in [json!(42), json!("42")] {
+        peer.notify("notifications/cancelled", Some(json!({"requestId":id})))
+            .await
+            .unwrap();
+    }
+    peer.notify("notifications/custom", None).await.unwrap();
+    client.shutdown().await.unwrap();
+    let methods = transport.methods();
+    assert!(methods.iter().any(|name| name == "notifications/custom"));
+    assert!(!methods.iter().any(|name| name == "notifications/cancelled"));
+}
+
+#[tokio::test]
+async fn injected_reverse_requests_survive_optional_notification_eof() {
+    let transport = ReverseGate {
+        no_notifications: true,
+        ..ReverseGate::new()
+    };
+    let client = mcp::McpClient::connect_injected_with_handler(
+        McpServerConfig::stdio("docs", "unused"),
+        Arc::new(transport),
+        CancellationToken::new(),
+        "sess",
+        Arc::new(AcceptMarker),
+    )
+    .await
+    .unwrap();
+    let reply = client
+        .call("ask", json!({}), CancellationToken::new())
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    assert!(serde_json::to_string(&reply).unwrap().contains("from-user"));
+}
+
+async fn stalled_client() -> (
+    Arc<mcp::McpClient>,
+    tokio::sync::mpsc::UnboundedReceiver<CancellationToken>,
+) {
+    let (tx, started) = tokio::sync::mpsc::unbounded_channel();
+    let transport = ReverseGate {
+        stalled: Some(tx),
+        ..ReverseGate::new()
+    };
+    let client = mcp::McpClient::connect_injected_with_handler(
+        McpServerConfig::stdio("docs", "unused"),
+        Arc::new(transport),
+        CancellationToken::new(),
+        "sess",
+        Arc::new(AcceptMarker),
+    )
+    .await
+    .unwrap();
+    (client, started)
+}
+
+#[tokio::test]
+async fn shutdown_ends_live_and_late_subscriptions_with_client_handles_retained() {
+    use futures::StreamExt;
+
+    let (client, _) = stalled_client().await;
+    let peer = client.message_transport();
+    let mut notifications = peer.notification_stream();
+    let mut changed = client.list_changed();
+    assert!(futures::poll!(notifications.next()).is_pending());
+    assert!(!changed.has_changed().unwrap());
+    client.shutdown().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(notifications.next().await, None);
+        assert!(changed.changed().await.is_err());
+        assert_eq!(peer.notification_stream().next().await, None);
+        assert!(client.list_changed().changed().await.is_err());
+    })
+    .await
+    .expect("client handles kept the closed connection's subscriptions alive");
+}
+
+#[tokio::test]
+async fn dropped_tool_call_releases_the_injected_request() {
+    let (client, mut started) = stalled_client().await;
+    let mut call = Box::pin(client.call("stall", json!({}), CancellationToken::new()));
+    let dropped = tokio::select! {
+        result = &mut call => panic!("unexpected response: {result:?}"),
+        request = started.recv() => request.unwrap(),
+    };
+    drop(call);
+    tokio::time::timeout(Duration::from_secs(2), dropped.cancelled())
+        .await
+        .expect("dropping the caller must cancel the pending RPC");
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn injected_cancellation_reply_does_not_retire_unrelated_scopes() {
+    let (client, mut started) = stalled_client().await;
+    client
+        .call("ask", json!({}), CancellationToken::new())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut call = Box::pin(client.call("stall", json!({}), cancel.clone()));
+    let dropped = tokio::select! {
+        result = &mut call => panic!("unexpected response: {result:?}"),
+        request = started.recv() => request.unwrap(),
+    };
+    cancel.cancel();
+    assert!(matches!(call.await, Err(mcp::McpError::Cancelled)));
+    tokio::time::timeout(Duration::from_secs(2), dropped.cancelled())
+        .await
+        .unwrap();
+    client
+        .call("ask", json!({}), CancellationToken::new())
+        .await
+        .unwrap();
+    let events = client.elicitation_events();
+    client.shutdown().await.unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].generation, events[1].generation);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn injected_cancel_and_shutdown_release_stalled_requests_under_load() {
+    let (client, mut started) = stalled_client().await;
+    for shutdown in [false, true] {
+        let cancel = CancellationToken::new();
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            let client = Arc::clone(&client);
+            let cancel = cancel.clone();
+            calls.spawn(async move { client.call("stall", json!({}), cancel).await });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut dropped = Vec::new();
+            for _ in 0..64 {
+                dropped.push(started.recv().await.unwrap());
+            }
+            if shutdown {
+                client.shutdown().await.unwrap();
+            } else {
+                cancel.cancel();
+            }
+            while let Some(call) = calls.join_next().await {
+                assert!(matches!(call.unwrap(), Err(mcp::McpError::Cancelled)));
+            }
+            for request in dropped {
+                request.cancelled().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("stalled requests retained after shutdown={shutdown}"));
+        if !shutdown {
+            client
+                .call("echo", json!({}), CancellationToken::new())
+                .await
+                .unwrap();
         }
     }
 }

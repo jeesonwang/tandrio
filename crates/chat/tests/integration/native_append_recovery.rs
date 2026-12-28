@@ -53,15 +53,19 @@ async fn original_short_prefix_repeated_fault_and_dropped_receiver_resume_once()
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
+            "--ignored",
             "native_append_recovery::native_lease_probe",
-            "--nocapture",
         ])
         .env("ACP_NATIVE_LEASE_PROBE", &path)
-        .status()
+        .output()
         .unwrap();
+    // Keep the nested harness summary out of Cargo's test totals. A stale
+    // --exact filter also exits successfully, but runs no probe.
+    let stdout = String::from_utf8_lossy(&child.stdout);
     assert!(
-        child.success(),
-        "a real second process must be excluded during native recovery"
+        child.status.success() && stdout.contains("1 passed"),
+        "second process did not confirm writer exclusion: {stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
     );
     for n in 2..=4 {
         chat::persist_fault::fail_short_append_for(path.clone());
@@ -312,10 +316,9 @@ async fn true_zero_write_open_error_retries_original_request_after_permission_re
 }
 
 #[test]
+#[ignore = "launched by the parent native recovery test with a live writer"]
 fn native_lease_probe() {
-    let Some(path) = std::env::var_os("ACP_NATIVE_LEASE_PROBE") else {
-        return;
-    };
+    let path = std::env::var_os("ACP_NATIVE_LEASE_PROBE").expect("parent writer path");
     assert!(matches!(
         SessionWriteLease::acquire(std::path::Path::new(&path)),
         Err(chat::ChatError::WriterActive)

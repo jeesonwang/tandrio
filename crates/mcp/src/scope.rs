@@ -91,14 +91,10 @@ pub fn bind_reverse_scope(
 #[derive(Clone, Debug)]
 pub struct OutboundTurn(pub Option<String>);
 
-struct PendingReverse {
-    cancel: CancellationToken,
-    outbound: Option<String>,
-}
-
 struct BookInner {
     source: ReverseSource,
-    pending: BTreeMap<String, PendingReverse>,
+    generation_cancel: CancellationToken,
+    origins: BTreeMap<String, CancellationToken>,
 }
 
 /// Per-connection scope book. Outbound ids are registered before the bytes leave.
@@ -124,7 +120,8 @@ impl ScopeBook {
                     consumers,
                     outbound: BTreeMap::new(),
                 },
-                pending: BTreeMap::new(),
+                generation_cancel: CancellationToken::new(),
+                origins: BTreeMap::new(),
             }),
         })
     }
@@ -142,10 +139,27 @@ impl ScopeBook {
             .insert(typed_id(id), OutboundScope { generation, turn });
     }
 
-    pub fn bind(&self, origin: ReverseOrigin<'_>) -> Result<ReverseScope, ReverseBindError> {
+    /// Acquire the cancellation token while the origin is still bound. A
+    /// concurrent cancellation cannot slip between lookup and registration.
+    pub fn bind_request(
+        &self,
+        origin: ReverseOrigin<'_>,
+    ) -> Result<(ReverseScope, CancellationToken), ReverseBindError> {
         let mut inner = self.lock();
         inner.source.consumers = (self.consumer_count)();
-        bind_reverse_scope(origin, &inner.source)
+        let scope = bind_reverse_scope(origin, &inner.source)?;
+        let BookInner {
+            origins,
+            generation_cancel,
+            ..
+        } = &mut *inner;
+        let parent = match origin {
+            ReverseOrigin::Outbound(key) => origins
+                .entry(key.to_owned())
+                .or_insert_with(|| generation_cancel.child_token()),
+            ReverseOrigin::Unassociated => generation_cancel,
+        };
+        Ok((scope, parent.child_token()))
     }
 
     /// Keep generation and consumer ownership stable until the callback has
@@ -168,46 +182,51 @@ impl ScopeBook {
         self.lock().source.generation
     }
 
-    pub fn track(&self, reverse_id: &Value, outbound: Option<String>, cancel: CancellationToken) {
-        self.lock()
-            .pending
-            .insert(typed_id(reverse_id), PendingReverse { cancel, outbound });
-    }
-
-    pub fn finish_reverse(&self, reverse_id: &Value) {
-        self.lock().pending.remove(&typed_id(reverse_id));
-    }
-
-    /// Normal completion only drops that outbound id.
-    /// A cancel retires the generation only when this request has no recorded origin.
-    /// An origin cancels the pending reverse requests bound to that id.
-    pub fn on_outer_end(&self, id: &Value, cancelled: bool) {
+    /// Only a transport failure with no recorded owner retires the generation.
+    pub fn cancel_outer(&self, id: &Value) {
         let key = typed_id(id);
+        let cancel = {
+            let mut inner = self.lock();
+            if inner.source.outbound.remove(&key).is_some() {
+                inner.origins.remove(&key)
+            } else {
+                inner.source.generation = inner.source.generation.saturating_add(1);
+                inner.source.outbound.clear();
+                inner.origins.clear();
+                Some(std::mem::take(&mut inner.generation_cancel))
+            }
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+    }
+
+    /// Only responses get rmcp's numeric-string fallback, after an exact match.
+    /// Reverse requests and cancellation notifications keep their typed ids.
+    pub fn finish_response(&self, id: &Value) {
         let mut inner = self.lock();
-        let has_origin = inner.source.outbound.contains_key(&key);
-        if cancelled && !has_origin {
-            inner.source.generation = inner.source.generation.saturating_add(1);
-            inner.source.outbound.clear();
-            for pending in inner.pending.values() {
-                pending.cancel.cancel();
-            }
-            inner.pending.clear();
-            return;
+        let mut key = typed_id(id);
+        if inner.source.outbound.remove(&key).is_none() {
+            let Some(number) = id.as_str().and_then(|text| text.parse::<i64>().ok()) else {
+                return;
+            };
+            key = format!("n:{number}");
+            inner.source.outbound.remove(&key);
         }
-        if cancelled {
-            let doomed: Vec<String> = inner
-                .pending
-                .iter()
-                .filter(|(_, pending)| pending.outbound.as_deref() == Some(key.as_str()))
-                .map(|(key, _)| key.clone())
-                .collect();
-            for pending_key in doomed {
-                if let Some(pending) = inner.pending.remove(&pending_key) {
-                    pending.cancel.cancel();
-                }
-            }
+        inner.origins.remove(&key);
+    }
+
+    /// A late reply or cancellation notification can only affect its own id.
+    pub fn finish_registered(&self, id: &Value, cancelled: bool) {
+        let key = typed_id(id);
+        let cancel = {
+            let mut inner = self.lock();
+            inner.source.outbound.remove(&key);
+            inner.origins.remove(&key)
+        };
+        if let Some(cancel) = cancel.filter(|_| cancelled) {
+            cancel.cancel();
         }
-        inner.source.outbound.remove(&key);
     }
 }
 
@@ -251,27 +270,52 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_origin_cannot_admit_a_late_reverse_request() {
+        let book = ScopeBook::shared("docs", "sess", Arc::new(|| 1));
+        let id = json!(1);
+        let key = typed_id(&id);
+        book.register_outbound(&id, Some("turn-a".into()));
+        let (_, cancel) = book.bind_request(ReverseOrigin::Outbound(&key)).unwrap();
+        book.cancel_outer(&id);
+        assert_eq!(
+            book.bind_request(ReverseOrigin::Outbound(&key))
+                .unwrap_err(),
+            ReverseBindError::UnboundOrigin
+        );
+        assert!(cancel.is_cancelled(), "request escaped its cancelled owner");
+    }
+
+    #[test]
+    fn response_alias_cannot_shadow_an_exact_id_or_broaden_cancellation() {
+        let book = ScopeBook::shared("docs", "sess", Arc::new(|| 1));
+        book.register_outbound(&json!(7), None);
+        book.register_outbound(&json!("7"), None);
+        book.finish_response(&json!("7"));
+        assert!(book.bind_request(ReverseOrigin::Outbound("s:7")).is_err());
+        book.finish_registered(&json!("7"), true);
+        assert!(book.bind_request(ReverseOrigin::Outbound("n:7")).is_ok());
+    }
+
+    #[test]
     fn origin_cancel_does_not_retire_other_pending_requests() {
         let book = ScopeBook::shared("docs", "sess", std::sync::Arc::new(|| 1));
         book.register_outbound(&json!(1), Some("turn-a".into()));
         book.register_outbound(&json!(2), Some("turn-b".into()));
-        let keep = CancellationToken::new();
-        let drop_this = CancellationToken::new();
-        book.track(
-            &json!("rev-a"),
-            Some(typed_id(&json!(1))),
-            drop_this.clone(),
-        );
-        book.track(&json!("rev-b"), Some(typed_id(&json!(2))), keep.clone());
+        let (_, drop_this) = book
+            .bind_request(ReverseOrigin::Outbound(&typed_id(&json!(1))))
+            .unwrap();
+        let (_, keep) = book
+            .bind_request(ReverseOrigin::Outbound(&typed_id(&json!(2))))
+            .unwrap();
         let generation = book.generation();
-        book.on_outer_end(&json!(1), true);
+        book.cancel_outer(&json!(1));
         assert_eq!(book.generation(), generation);
         assert!(drop_this.is_cancelled());
         assert!(!keep.is_cancelled());
-        let loose = CancellationToken::new();
-        book.track(&json!("rev-c"), None, loose.clone());
-        book.on_outer_end(&json!(99), true);
+        let (_, loose) = book.bind_request(ReverseOrigin::Unassociated).unwrap();
+        book.cancel_outer(&json!(99));
         assert!(book.generation() > generation);
         assert!(loose.is_cancelled());
+        assert!(keep.is_cancelled());
     }
 }

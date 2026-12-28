@@ -10,11 +10,12 @@ use chat::{
     WriterPause,
 };
 
-fn foreign_probe(path: &Path, op: &str) -> Result<(), String> {
+fn lease_probe_command(path: &Path, op: &str) -> Command {
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
         .args([
             "--exact",
+            "--ignored",
             "session_lease::lease_process_probe",
             "--test-threads=1",
         ])
@@ -23,7 +24,11 @@ fn foreign_probe(path: &Path, op: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = child.spawn().unwrap().wait_with_output().unwrap();
+    child
+}
+
+fn foreign_probe(path: &Path, op: &str) -> Result<(), String> {
+    let output = lease_probe_command(path, op).output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     match output.status.code() {
@@ -63,18 +68,8 @@ impl Drop for ChildGuard {
 
 fn hold_probe(path: &Path, op: &str, ready: &Path) -> ChildGuard {
     ChildGuard(
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "session_lease::lease_process_probe",
-                "--test-threads=1",
-            ])
-            .env("CHAT_SESSION_LEASE_PROBE", path)
-            .env("CHAT_SESSION_LEASE_OP", op)
+        lease_probe_command(path, op)
             .env("CHAT_SESSION_LEASE_READY", ready)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     )
@@ -90,10 +85,10 @@ fn wait_ready(ready: &Path) {
     }
 }
 
-/// Second process, invoked with `--exact lease_process_probe`.
 #[test]
+#[ignore = "launched by the parent session lease tests with a path and operation"]
 fn lease_process_probe() {
-    let Ok(path) = std::env::var("CHAT_SESSION_LEASE_PROBE") else {
+    let Some(path) = std::env::var_os("CHAT_SESSION_LEASE_PROBE") else {
         return;
     };
     let path = PathBuf::from(path);

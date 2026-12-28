@@ -1780,7 +1780,10 @@ mod tests {
         let mut staged = super::StagedImages::new(store);
         let fitted = fit_image(&tiny_png()).unwrap();
         let img = staged.store(&fitted).unwrap();
-        std::mem::forget(staged);
+        // Leave the image and pending record on disk, but release the store
+        // and staging permit before exercising restart recovery.
+        staged.retain_for_possible_append(true);
+        drop(staged);
 
         let pending = super::pending_images_path(&session);
         let original_pending = std::fs::read_to_string(&pending).unwrap();

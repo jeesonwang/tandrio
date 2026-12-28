@@ -785,8 +785,7 @@ struct AppendPublication {
     schema_version: u32,
     upgrade: Option<HeaderUpgrade>,
     track: bool,
-    #[cfg(unix)]
-    expected_name: Option<ExpectedProjectionName>,
+    expected_name: ExpectedProjectionName,
 }
 
 struct HeaderUpgrade {
@@ -795,32 +794,39 @@ struct HeaderUpgrade {
     legacy_rows: usize,
 }
 
-#[cfg(unix)]
+#[derive(PartialEq, Eq)]
 enum ExpectedProjectionName {
     Absent,
-    Present { device: u64, inode: u64 },
+    Present {
+        #[cfg(unix)]
+        identity: (u64, u64),
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    },
 }
 
-#[cfg(unix)]
 impl ExpectedProjectionName {
     fn current_file(opened: Option<&std::fs::File>) -> std::io::Result<Self> {
+        match opened {
+            Some(file) => Ok(Self::from_metadata(&file.metadata()?)),
+            None => Ok(Self::Absent),
+        }
+    }
+
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        if let Some(file) = opened {
-            let metadata = file.metadata()?;
-            Ok(Self::Present {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            })
-        } else {
-            Ok(Self::Absent)
+        Self::Present {
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
         }
     }
 
     fn matches(&self, path: &Path) -> std::io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(path) {
-            Ok(named) => Ok(matches!(self, Self::Present { device, inode }
-                if named.is_file() && (named.dev(), named.ino()) == (*device, *inode))),
+            Ok(named) => Ok(named.is_file() && *self == Self::from_metadata(&named)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(matches!(self, Self::Absent))
             }
@@ -1993,8 +1999,7 @@ impl ProjectionJournal {
         if input.metadata()?.len() != old.len {
             return Ok(false);
         }
-        #[cfg(unix)]
-        let expected_name = Some(ExpectedProjectionName::current_file(Some(&input))?);
+        let expected_name = ExpectedProjectionName::current_file(Some(&input))?;
         // From this point a failed prefix verification exits before rename.
         // Never fall back to a cold write under a stale snapshot.
         work.validation.as_mut().expect("cache present").file = None;
@@ -2008,7 +2013,6 @@ impl ProjectionJournal {
                 schema_version: old.schema_version,
                 upgrade: None,
                 track: true,
-                #[cfg(unix)]
                 expected_name,
             },
         );
@@ -2325,6 +2329,7 @@ impl ProjectionJournal {
         for (slot, row) in borrowed[1..rows.len()].iter_mut().zip(rows.iter().skip(1)) {
             *slot = BorrowedLine::record(row.id, row.kind, row.source, row.payload);
         }
+        let expected_name = ExpectedProjectionName::current_file(Some(input))?;
         match self.write_public_append_batch(
             &mut work.line,
             &borrowed[..rows.len()],
@@ -2335,8 +2340,7 @@ impl ProjectionJournal {
                 schema_version: old.schema_version,
                 upgrade: None,
                 track: true,
-                #[cfg(unix)]
-                expected_name: None,
+                expected_name,
             },
         ) {
             Ok(next) => {
@@ -2425,6 +2429,7 @@ impl ProjectionJournal {
                             mutate();
                         }
                     });
+                    let expected_name = ExpectedProjectionName::current_file(Some(input))?;
                     match self.write_public_append(
                         &mut work.line,
                         row,
@@ -2435,8 +2440,7 @@ impl ProjectionJournal {
                             schema_version: old.schema_version,
                             upgrade: None,
                             track: true,
-                            #[cfg(unix)]
-                            expected_name: None,
+                            expected_name,
                         },
                     ) {
                         Ok(next) => {
@@ -2621,12 +2625,10 @@ impl ProjectionJournal {
         } else {
             version
         };
-        #[cfg(unix)]
-        let expected_name = (upgrade.is_some() || packing && !nonempty)
-            .then(|| ExpectedProjectionName::current_file(file.as_ref()))
-            .transpose()?;
-        let next = self
-            .write_public_append(
+        let mut expected_name = ExpectedProjectionName::current_file(file.as_ref())?;
+        let mut retry = !packing;
+        let next = loop {
+            let failure = match self.write_public_append(
                 &mut work.line,
                 row,
                 file.as_mut().filter(|_| nonempty),
@@ -2634,13 +2636,29 @@ impl ProjectionJournal {
                 verified,
                 AppendPublication {
                     schema_version,
-                    upgrade,
+                    upgrade: upgrade.take(),
                     track: work.validation.is_some() || recovered.is_some(),
-                    #[cfg(unix)]
                     expected_name,
                 },
-            )
-            .map_err(|failure| failure.error)?;
+            ) {
+                Ok(next) => break next,
+                Err(failure) => failure,
+            };
+            // A metadata-only touch can invalidate the rename check. Retry once
+            // against the same open file, after verifying its entire prefix.
+            if !retry || !matches!(failure.error, ChatError::ConcurrentMutation) {
+                return Err(failure.error);
+            }
+            let (Some(input), Some(witness)) = (file.as_mut(), verified) else {
+                return Err(failure.error);
+            };
+            expected_name = ExpectedProjectionName::current_file(Some(input))?;
+            input.seek(SeekFrom::Start(0))?;
+            if !witness.matches_file(input)? || !expected_name.matches(&self.path)? {
+                return Err(failure.error);
+            }
+            retry = false;
+        };
         if recovered.is_some() {
             work.validation = recovered;
         }
@@ -2698,17 +2716,20 @@ impl ProjectionJournal {
         }
         let mut changed = false;
         let mut prefix_verified = false;
-        #[cfg(unix)]
         let mut source_replaced = false;
         let mut next = None;
+        let file = file.as_deref();
+        let prefix = file.filter(|_| verified.is_some() && publication.upgrade.is_none());
         let result = crate::persist::write_private_projection_atomic(
             &self.path,
-            |output| {
+            prefix,
+            |staged, cloned| {
                 let mut output =
-                    ValidationWriter::new(output, publication.track || verified.is_some());
-                if let Some(file) = file {
+                    ValidationWriter::new(&*staged, publication.track || verified.is_some());
+                if let Some(mut file) = file {
                     if let Some(expected) = verified {
-                        let input = (&mut *file).take(expected.len.saturating_add(1));
+                        let source = if cloned { &*staged } else { file };
+                        let input = source.take(expected.len.saturating_add(1));
                         // Scanning and parsing have already released their IO
                         // buffers. Reuse that prepaid space for the verified copy.
                         let mut input =
@@ -2722,19 +2743,30 @@ impl ProjectionJournal {
                                 expected.schema_version,
                             )?
                         } else {
-                            copy_projection_prefix(&mut input, &mut output)?;
+                            if cloned {
+                                // Reading the clone verifies the exact bytes we
+                                // will publish and positions it at the append point.
+                                let mut check = output.with_output(std::io::sink());
+                                copy_projection_prefix(&mut input, &mut check)?;
+                                output = check.with_output(&*staged);
+                            } else {
+                                copy_projection_prefix(&mut input, &mut output)?;
+                            }
                             output.validated(expected.schema_version)
                         };
-                        // The buffered read may already have taken in bytes that
-                        // were truncated while the writer was draining the buffer.
+                        // The read buffer or clone may already contain the old
+                        // bytes, even when another writer changed the same inode.
+                        let current = file.metadata()?;
                         changed = !actual.is_some_and(|actual| expected.matches(actual))
-                            || file.metadata()?.len() != expected.len;
+                            || current.len() != expected.len
+                            || publication.expected_name
+                                != ExpectedProjectionName::from_metadata(&current);
                         if changed {
                             return Err(std::io::Error::other("projection changed during append"));
                         }
                         prefix_verified = true;
                     } else {
-                        std::io::copy(file, output.untracked_output())?;
+                        std::io::copy(&mut file, output.untracked_output())?;
                     }
                     if !final_newline {
                         output.write_all(b"\n")?;
@@ -2760,29 +2792,22 @@ impl ProjectionJournal {
                 Ok(())
             },
             || {
-                #[cfg(unix)]
-                if let Some(expected) = publication.expected_name.as_ref() {
-                    #[cfg(test)]
-                    if let Some(replace) =
-                        BEFORE_PACKED_RENAME.with(|slot| slot.borrow_mut().take())
-                    {
-                        replace()?;
-                    }
-                    if !expected.matches(&self.path)? {
-                        source_replaced = true;
-                        return Err(std::io::Error::other(
-                            "projection source changed before version upgrade",
-                        ));
-                    }
+                #[cfg(all(test, unix))]
+                if let Some(replace) = BEFORE_PACKED_RENAME.with(|slot| slot.borrow_mut().take()) {
+                    replace()?;
+                }
+                // An open reader can still name an old inode after another
+                // writer atomically replaces the journal at the same path.
+                if !publication.expected_name.matches(&self.path)? {
+                    source_replaced = true;
+                    return Err(std::io::Error::other(
+                        "projection source changed before rename",
+                    ));
                 }
                 Ok(())
             },
         );
-        #[cfg(unix)]
-        {
-            changed |= source_replaced;
-        }
-        if changed {
+        if changed || source_replaced {
             return Err(AppendWriteFailure {
                 error: ChatError::ConcurrentMutation,
                 prefix_verified,
@@ -3711,6 +3736,8 @@ mod once_tests {
         enum Fault {
             Shorten,
             Extend,
+            ReplaceTail,
+            ReplaceFile,
             PartialWrite,
             ExtendAndFail,
         }
@@ -3718,6 +3745,8 @@ mod once_tests {
         for fault in [
             Fault::Shorten,
             Fault::Extend,
+            Fault::ReplaceTail,
+            Fault::ReplaceFile,
             Fault::PartialWrite,
             Fault::ExtendAndFail,
         ] {
@@ -3759,9 +3788,11 @@ mod once_tests {
             match fault {
                 Fault::Shorten => expected.truncate(short_len),
                 Fault::Extend | Fault::ExtendAndFail => expected.push(b'{'),
+                Fault::ReplaceTail | Fault::ReplaceFile => expected[short_len] = 0,
                 Fault::PartialWrite => {}
             }
             let write_only = matches!(fault, Fault::PartialWrite);
+            let replaced = matches!(fault, Fault::ReplaceFile);
             let path = journal.path.clone();
             AFTER_CACHED_PREFIX.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
@@ -3778,6 +3809,21 @@ mod once_tests {
                                 .open(path)?
                                 .write_all(b"{")?;
                         }
+                        Fault::ReplaceTail => {
+                            use std::io::{Seek, SeekFrom};
+                            // The old tail may already be in the read buffer.
+                            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+                            file.seek(SeekFrom::Start(short_len as u64))?;
+                            file.write_all(&[0])?;
+                            file.set_modified(std::time::UNIX_EPOCH)?;
+                        }
+                        Fault::ReplaceFile => {
+                            let mut other = std::fs::read(&path)?;
+                            other[short_len] = 0;
+                            let replacement = path.with_extension("incoming");
+                            std::fs::write(&replacement, other)?;
+                            std::fs::rename(replacement, path)?;
+                        }
                         Fault::PartialWrite => {}
                     }
                     if matches!(fault, Fault::PartialWrite | Fault::ExtendAndFail) {
@@ -3791,7 +3837,9 @@ mod once_tests {
                 AFTER_CACHED_PREFIX.with(|slot| slot.borrow().is_none()),
                 "copy fault did not run"
             );
-            if write_only {
+            if replaced {
+                assert!(matches!(result, Err(ChatError::ConcurrentMutation)));
+            } else if write_only {
                 assert!(
                     matches!(result, Err(ChatError::Io(error)) if error.kind() == ErrorKind::BrokenPipe)
                 );
@@ -4131,6 +4179,64 @@ mod once_tests {
         assert!(journal.transaction_snapshot().is_err());
         assert!(append("must-not-append", &serde_json::json!({"text":"ignored"})).is_err());
         assert_eq!(std::fs::read(&journal.path).unwrap(), damaged.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_append_rechecks_a_touch_but_preserves_concurrent_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "history-fixture".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            history_epoch: 0,
+        };
+        for edit in [false, true] {
+            let journal =
+                ProjectionJournal::open(&dir.path().join(format!("test-{edit}.jsonl"))).unwrap();
+            let budget = protocol::ContentBudget::new(32, 1024 * 1024);
+            let kind = DisplayKind::Tool;
+            journal
+                .append_public(kind, source.clone(), serde_json::json!({"previous":1}))
+                .unwrap();
+            let path = journal.path.clone();
+            let original = std::fs::read_to_string(&path).unwrap();
+            let edited = original.replace(r#""previous":1"#, r#""previous":2"#);
+            assert_ne!(original, edited);
+            let incoming = edited.clone();
+            BEFORE_PACKED_RENAME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    if edit {
+                        std::fs::write(&path, incoming)?;
+                    }
+                    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+                    file.set_modified(
+                        file.metadata()?.modified()? + std::time::Duration::from_secs(10),
+                    )
+                }));
+            });
+            let append = || {
+                journal.append_public_once(
+                    "added",
+                    kind,
+                    &source,
+                    &serde_json::json!({"new":1}),
+                    &budget,
+                )
+            };
+            if edit {
+                assert!(matches!(append(), Err(ChatError::ConcurrentMutation)));
+                assert_eq!(std::fs::read_to_string(&journal.path).unwrap(), edited);
+            } else {
+                append().unwrap();
+                append().unwrap();
+                let output = std::fs::read_to_string(&journal.path).unwrap();
+                assert!(output.starts_with(&original));
+                assert_eq!(output.matches(r#""new":1"#).count(), 1);
+            }
+        }
     }
 
     #[cfg(unix)]

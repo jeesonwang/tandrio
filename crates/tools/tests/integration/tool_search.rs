@@ -1380,47 +1380,21 @@ fn tool_snapshot_caches_plan_surface_across_repeated_queries() {
 
 #[tokio::test]
 async fn deferred_catalog_caps_at_16kb_without_dangling_headers_and_preserves_search() {
-    struct NamedDefTool {
-        id: &'static str,
-        desc: &'static str,
-    }
-    #[async_trait::async_trait]
-    impl Tool for NamedDefTool {
-        type Args = serde_json::Value;
-        type Output = ToolRunResult;
-        fn id(&self) -> &'static str {
-            self.id
-        }
-        fn description(&self) -> &'static str {
-            self.desc
-        }
-        fn should_defer(&self) -> bool {
-            true
-        }
-        async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {
-            ToolRunResult::new(true, "ok", "ok")
-        }
-    }
-
     let bridge = ToolBridge::mvp()
         .with_tools_config(tools::ToolsConfig::default().with_mode(tools::ToolsLoadMode::Catalog));
-    let mut mcp_tools = Vec::new();
-    for idx in 0..800 {
-        let name: &'static str =
-            Box::leak(format!("srv_{:02}__tool_{:03}", idx / 20, idx).into_boxed_str());
-        let desc: &'static str =
-            Box::leak(format!("tool number {idx} {}", "a".repeat(120)).into_boxed_str());
-        let server = format!("srv_{:02}", idx / 20);
-        mcp_tools.push(RegisteredTool {
-            tool: Arc::new(tools::ToolAdapter(NamedDefTool { id: name, desc })),
-            origin: ToolOrigin::Mcp {
-                server,
-                tool: format!("tool_{idx:03}"),
-                config_fingerprint: "fp".into(),
-            },
-            access: RegistrationAccess::Mcp,
-        });
-    }
+    let parameters = tools::generate_schema::<Value>();
+    let mcp_tools = (0..800)
+        .map(|idx| {
+            mcp_stub(
+                &format!("srv_{:02}", idx / 20),
+                &format!("tool_{idx:03}"),
+                &format!("tool number {idx} {}", "a".repeat(120)),
+                parameters.clone(),
+                "fp",
+                "",
+            )
+        })
+        .collect();
     bridge.replace_mcp_tools(1, mcp_tools).unwrap();
     let snap = bridge.snapshot();
     let reminder = snap.render_deferred_tools_reminder();
@@ -1510,7 +1484,7 @@ fn no_bridge_prunes_schema_preserving_description_param_and_reports_dropped() {
 
     let mut bridge = ToolBridge::new();
     bridge.register(HeavyRecoverable {
-        desc: Box::leak("d".repeat(11_000).into_boxed_str()),
+        desc: std::str::from_utf8(&[b'd'; 11_000]).unwrap(),
     });
     bridge.register(HugePropSchema);
     let snap = bridge.snapshot();

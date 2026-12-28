@@ -146,6 +146,100 @@ async fn empty_initialize_does_not_spawn_processes() {
     assert!(runtime.child_pids().is_empty());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn reinitialize_invalidates_published_tools_on_failure_or_cancellation() {
+    for cancelled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("server");
+        std::os::unix::fs::symlink(fixture_server_bin(), &bin).unwrap();
+        let runtime = McpRuntime::new(map([stdio("docs", bin.clone())]), dir.path().into());
+        runtime.initialize(CancellationToken::new()).await.unwrap();
+        let bridge = ToolBridge::new();
+        let before = runtime.snapshot();
+        bridge
+            .replace_mcp_tools(before.generation, before.registrations)
+            .unwrap();
+        assert!(bridge.snapshot().contains("docs__echo"));
+        std::fs::remove_file(bin).unwrap();
+        let cancel = CancellationToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        let result = runtime.initialize(cancel).await;
+        if cancelled {
+            assert!(matches!(result, Err(mcp::McpError::Cancelled)));
+        } else {
+            result.unwrap();
+            assert_eq!(runtime.snapshot().statuses["docs"], McpServerStatus::Failed);
+        }
+        let after = runtime.snapshot();
+        assert!(after.generation > before.generation);
+        bridge
+            .replace_mcp_tools(after.generation, after.registrations)
+            .unwrap();
+        assert!(!bridge.snapshot().contains("docs__echo"));
+        runtime.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reinitialize_bounds_retirement_and_shutdown_reaps_all_stopped_servers() {
+    for cancelled in [true, false] {
+        let runtime = McpRuntime::with_startup_limits(
+            map((0..4).map(|i| healthy(&format!("server{i}")))),
+            std::env::temp_dir(),
+            4,
+            Duration::from_secs(1),
+        );
+        runtime.initialize(CancellationToken::new()).await.unwrap();
+        let pids = runtime.child_pids();
+        assert_eq!(pids.len(), 4);
+        for pid in &pids {
+            assert!(std::process::Command::new("kill")
+                .args(["-STOP", &pid.to_string()])
+                .status()
+                .unwrap()
+                .success());
+        }
+        let cancel = CancellationToken::new();
+        let mut init = Box::pin(runtime.initialize(cancel.clone()));
+        assert!(futures::poll!(&mut init).is_pending());
+        if cancelled {
+            cancel.cancel();
+        }
+        let budget = if cancelled { 500 } else { 1600 };
+        let result = tokio::time::timeout(Duration::from_millis(budget), init)
+            .await
+            .expect("old servers exceeded the startup/cancel budget");
+        if cancelled {
+            assert!(matches!(result, Err(mcp::McpError::Cancelled)));
+            // An immediate retry must join the same retirement, never launch
+            // another copy alongside the stopped server.
+            let retry = runtime.reconnect("server0", CancellationToken::new());
+            assert!(tokio::time::timeout(Duration::from_millis(200), retry)
+                .await
+                .is_err());
+            assert!(runtime.child_pids().is_empty());
+        } else {
+            result.unwrap();
+            assert!(runtime
+                .snapshot()
+                .statuses
+                .values()
+                .all(|s| *s == McpServerStatus::Failed));
+        }
+        tokio::time::timeout(Duration::from_secs(5), runtime.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        for pid in pids {
+            assert!(!process_alive(pid), "retired child {pid} is still alive");
+        }
+    }
+}
+
 #[tokio::test]
 async fn healthy_and_hang_respect_global_deadline() {
     let runtime = McpRuntime::with_startup_limits(
@@ -330,6 +424,21 @@ async fn initialize_failure_preserves_last_error() {
 }
 
 #[tokio::test]
+async fn closing_invalid_catalog_preserves_the_original_startup_error() {
+    let mut config = healthy("docs");
+    config
+        .env
+        .insert("FIXTURE_MODE".into(), "repeat_cursor".into());
+    let runtime = McpRuntime::new(map([config]), std::env::temp_dir());
+    runtime.initialize(CancellationToken::new()).await.unwrap();
+    let snapshot = runtime.snapshot();
+    runtime.shutdown().await.unwrap();
+    assert_eq!(snapshot.statuses["docs"], McpServerStatus::Failed);
+    assert!(snapshot.last_errors["docs"].contains("repeated tools/list cursor"));
+    assert!(snapshot.registrations.is_empty());
+}
+
+#[tokio::test]
 async fn reconnect_honors_cancel_during_handshake() {
     let mut config = hang_list("docs");
     config.startup_timeout_sec = 8;
@@ -425,6 +534,139 @@ async fn invoke_sends_one_rpc_and_cancel_does_not_retry() {
         "one invoke must send one RPC: {body}"
     );
     runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn dropping_last_runtime_releases_clients_and_server_processes() {
+    let runtime = McpRuntime::new(map([healthy("docs")]), std::env::temp_dir());
+    runtime.initialize(CancellationToken::new()).await.unwrap();
+    let client = runtime.connected_client("docs").unwrap();
+    let pid = client.child_pid();
+    let weak = Arc::downgrade(&client);
+    drop(client);
+    let last = runtime.clone();
+    drop(runtime);
+    assert!(weak.upgrade().is_some());
+    drop(last);
+    if let Some(client) = weak.upgrade() {
+        client.shutdown().await.unwrap();
+        panic!("the list-change listener retained the client");
+    }
+    wait_until(|| !process_alive(pid)).await;
+}
+
+#[tokio::test]
+async fn refresh_after_reconnect_commits_to_the_configured_slot() {
+    let runtime = McpRuntime::new(
+        BTreeMap::from([("slot".into(), grow_on_refresh("docs", 9))]),
+        std::env::temp_dir(),
+    );
+    runtime
+        .reconnect("slot", CancellationToken::new())
+        .await
+        .unwrap();
+    let client = runtime.connected_client("slot").unwrap();
+    assert_eq!(client.registrations().unwrap().len(), 2);
+    runtime.mark_dirty("slot");
+    runtime.refresh_dirty().await.unwrap();
+    let names: Vec<_> = client
+        .registrations()
+        .unwrap()
+        .iter()
+        .map(|tool| tool.tool.id().to_owned())
+        .collect();
+    assert_eq!(names.len(), 9);
+    assert_eq!(tool_names(&runtime), names);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn refresh_from_previous_connection_cannot_evict_the_replacement() {
+    let runtime = McpRuntime::new(map([hang_refresh("docs")]), std::env::temp_dir());
+    runtime.initialize(CancellationToken::new()).await.unwrap();
+    runtime.mark_dirty("docs");
+    let mut refresh = Box::pin(runtime.refresh_dirty());
+    assert!(futures::poll!(&mut refresh).is_pending());
+    runtime
+        .reconnect("docs", CancellationToken::new())
+        .await
+        .unwrap();
+    let replacement = runtime.connected_client("docs").unwrap();
+    let _ = refresh.await;
+    let current = runtime.connected_client("docs");
+    let status = runtime.snapshot().statuses["docs"];
+    runtime.shutdown().await.unwrap();
+    assert_eq!(status, McpServerStatus::Ready);
+    assert!(current.is_some_and(|client| Arc::ptr_eq(&client, &replacement)));
+}
+
+#[tokio::test]
+async fn manual_change_during_refresh_requires_another_refresh() {
+    let runtime = McpRuntime::new(map([healthy("docs")]), std::env::temp_dir());
+    runtime.initialize(CancellationToken::new()).await.unwrap();
+    runtime.mark_dirty("docs");
+    let mut refresh = Box::pin(runtime.refresh_dirty());
+    assert!(futures::poll!(&mut refresh).is_pending());
+    runtime.mark_dirty("docs");
+    refresh.await.unwrap();
+    assert!(runtime.is_dirty(), "a newer invalidation was lost");
+    runtime.refresh_dirty().await.unwrap();
+    assert!(!runtime.is_dirty());
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_a_connection_attempt_does_not_leave_connecting() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let runtime = McpRuntime::new(
+        map([McpServerConfig::http("docs", url)]),
+        std::env::temp_dir(),
+    );
+    for initial in [true, false] {
+        let mut attempt = Box::pin(async {
+            if initial {
+                runtime.initialize(CancellationToken::new()).await
+            } else {
+                runtime.reconnect("docs", CancellationToken::new()).await
+            }
+        });
+        assert!(futures::poll!(&mut attempt).is_pending());
+        assert_eq!(
+            runtime.snapshot().statuses["docs"],
+            McpServerStatus::Connecting
+        );
+        drop(attempt);
+        assert_eq!(runtime.snapshot().generation, 0, "no catalog was published");
+        assert_eq!(
+            runtime.snapshot().statuses["docs"],
+            McpServerStatus::Stopped
+        );
+    }
+}
+
+#[tokio::test]
+async fn dropping_superseded_reconnect_leaves_the_new_attempt_in_control() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let runtime = McpRuntime::new(
+        map([McpServerConfig::http("docs", url)]),
+        std::env::temp_dir(),
+    );
+    let mut older = Box::pin(runtime.reconnect("docs", CancellationToken::new()));
+    let mut newer = Box::pin(runtime.reconnect("docs", CancellationToken::new()));
+    assert!(futures::poll!(&mut older).is_pending());
+    assert!(futures::poll!(&mut newer).is_pending());
+    drop(older);
+    assert_eq!(
+        runtime.snapshot().statuses["docs"],
+        McpServerStatus::Connecting
+    );
+    drop(newer);
+    assert_eq!(
+        runtime.snapshot().statuses["docs"],
+        McpServerStatus::Stopped
+    );
 }
 
 #[tokio::test]
@@ -629,6 +871,54 @@ async fn refresh_does_not_evict_unrelated_ready_servers() {
         snap.statuses
     );
     runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cancelling_a_later_refresh_page_keeps_the_earlier_client_catalog_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("beta.log");
+    let mut beta = hang_refresh("beta");
+    beta.env
+        .insert("CALL_LOG".into(), log.display().to_string());
+    let runtime = McpRuntime::new(
+        map([grow_on_refresh("alpha", 9), beta]),
+        dir.path().to_owned(),
+    );
+    runtime.initialize(CancellationToken::new()).await.unwrap();
+    let alpha = runtime.connected_client("alpha").unwrap();
+    assert_eq!(alpha.registrations().unwrap().len(), 2);
+    let before = tool_names(&runtime);
+    let lists = || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "list")
+            .count()
+    };
+    let initial = lists();
+    runtime.mark_dirty("alpha");
+    runtime.mark_dirty("beta");
+    let cancel = CancellationToken::new();
+    let mut refresh = Box::pin(runtime.refresh_dirty_with_cancel(cancel.clone()));
+    // Alpha has returned a larger catalog when the second server gets its request.
+    tokio::select! {
+        result = &mut refresh => panic!("refresh finished too soon: {result:?}"),
+        _ = wait_until(|| lists() > initial) => {}
+    }
+    cancel.cancel();
+    assert!(matches!(refresh.await, Err(mcp::McpError::Cancelled)));
+    assert_eq!(tool_names(&runtime), before);
+    assert_eq!(alpha.registrations().unwrap().len(), 2);
+    runtime.refresh_dirty().await.unwrap();
+    assert_eq!(alpha.registrations().unwrap().len(), 9);
+    assert_eq!(
+        tool_names(&runtime)
+            .iter()
+            .filter(|name| name.starts_with("alpha__"))
+            .count(),
+        9
+    );
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]

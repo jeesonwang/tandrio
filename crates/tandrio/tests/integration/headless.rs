@@ -25,17 +25,6 @@ fn test_wiring() -> SessionWiring {
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-fn cwd() -> PathBuf {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_path_buf();
-    std::mem::forget(dir);
-    path
-}
-
-fn tempfile_path() -> PathBuf {
-    cwd().join("session.jsonl")
-}
-
 fn completed_text(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
@@ -61,19 +50,19 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
 async fn spawn_headless(
     scripts: Vec<ScriptedResponse>,
     permission: Arc<HeadlessPermission>,
-) -> (shell::SessionHandle, PathBuf) {
-    let cwd = cwd();
+) -> (shell::SessionHandle, tempfile::TempDir) {
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(scripts);
-    let handle =
-        AgentHost::new_session_with_handles(cwd.clone(), sampler, chat, permission, test_wiring());
-    (handle, cwd)
+    let handle = AgentHost::new_session_with_handles(cwd, sampler, chat, permission, test_wiring());
+    (handle, workspace)
 }
 
 async fn run_captured(prompt: &str) -> (i32, String, String) {
-    let (handle, _) = spawn_headless(
+    let (handle, _workspace) = spawn_headless(
         vec![ScriptedResponse::Events(vec![
             SamplingEvent::TextDelta {
                 request_id: String::new(),
@@ -121,7 +110,7 @@ async fn stdout_is_exactly_final_text_not_concatenated_deltas() {
 #[tokio::test]
 async fn empty_is_exit_0() {
     // 空 items（无 reasoning / text / tools）→ Empty，stdout 为空。
-    let (handle, _) = spawn_headless(
+    let (handle, _workspace) = spawn_headless(
         vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response: ConversationResponse::with_items(vec![]),
@@ -225,7 +214,7 @@ async fn provider_failures_show_only_safe_user_guidance_without_extra_requests()
 #[tokio::test]
 async fn error_is_exit_1() {
     // SamplingError::Auth
-    let (handle, _) = spawn_headless(
+    let (handle, _workspace) = spawn_headless(
         vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
             error: SamplingError::Auth {
@@ -260,7 +249,8 @@ async fn error_is_exit_1() {
 async fn session_creation_error_is_exit_2_without_sending_prompt() {
     // resume_path 不存在或 ChatState failing opener；断言 stderr 有原因、sampler submits == 0。
     let (_sampler, probe) = scripted_handle(vec![completed_text("should not sample")]);
-    let cwd = cwd();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let missing = cwd.join("missing.jsonl");
     let started = AgentHost::new_session(
         cwd,
@@ -342,10 +332,12 @@ async fn session_creation_error_is_exit_2_without_sending_prompt() {
 #[tokio::test]
 async fn interrupt_sends_cancel_and_exits_1() {
     let (sampler, probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+    let workspace = tempfile::tempdir().unwrap();
+    let history = tempfile::tempdir().unwrap();
     let handle = AgentHost::new_session_with_handles(
-        cwd(),
+        workspace.path().to_path_buf(),
         sampler,
-        ChatStateHandle::spawn(tempfile_path(), "sys".into())
+        ChatStateHandle::spawn(history.path().join("session.jsonl"), "sys".into())
             .await
             .unwrap(),
         Arc::new(HeadlessPermission::new(false)),
@@ -369,7 +361,7 @@ async fn interrupt_sends_cancel_and_exits_1() {
 
 #[tokio::test]
 async fn default_cancels_write_and_bash_without_yes() {
-    let (handle, cwd) = spawn_headless(
+    let (handle, workspace) = spawn_headless(
         vec![
             completed_with_calls(
                 "",
@@ -387,6 +379,7 @@ async fn default_cancels_write_and_bash_without_yes() {
         Arc::new(HeadlessPermission::new(false)),
     )
     .await;
+    let cwd = workspace.path();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let code = run_headless(
@@ -405,7 +398,7 @@ async fn default_cancels_write_and_bash_without_yes() {
 
 #[tokio::test]
 async fn default_allows_readonly_without_yes() {
-    let (handle, _) = spawn_headless(
+    let (handle, _workspace) = spawn_headless(
         vec![
             completed_with_calls(
                 "",
@@ -460,11 +453,12 @@ fn without_p_print_is_false() {
 
 #[tokio::test]
 async fn headless_prints_attach_skip_notice_to_stderr() {
-    let (handle, cwd) = spawn_headless(
+    let (handle, workspace) = spawn_headless(
         vec![completed_text("ok")],
         Arc::new(HeadlessPermission::new(false)),
     )
     .await;
+    let cwd = workspace.path();
     std::fs::write(cwd.join("bin.dat"), b"ok\0no").unwrap();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -487,7 +481,7 @@ async fn headless_prints_attach_skip_notice_to_stderr() {
 
 #[tokio::test]
 async fn bash_output_delta_goes_to_stderr_not_stdout() {
-    let (handle, _) = spawn_headless(
+    let (handle, _workspace) = spawn_headless(
         vec![
             completed_with_calls(
                 "",
@@ -525,7 +519,7 @@ async fn bash_output_delta_goes_to_stderr_not_stdout() {
 
 #[tokio::test]
 async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unconfirmed() {
-    let (handle, _) = spawn_headless(
+    let (handle, _workspace) = spawn_headless(
         vec![completed_text("all done")],
         Arc::new(HeadlessPermission::new(true)),
     )
@@ -559,7 +553,7 @@ async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unc
         "stderr must include unconfirmed task id {task_id}, got: {err}"
     );
 
-    let (handle2, _) = spawn_headless(
+    let (handle2, _workspace2) = spawn_headless(
         vec![completed_text("cancelled turn")],
         Arc::new(HeadlessPermission::new(true)),
     )
@@ -596,7 +590,8 @@ async fn bg_contract_e2e_headless() {
 }
 
 async fn headless_verification(missing: bool) {
-    let cwd = cwd();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
@@ -698,7 +693,7 @@ async fn headless_verification(missing: bool) {
 
 #[tokio::test]
 async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_exits_1() {
-    let (handle, _) = spawn_headless(
+    let (handle, _workspace) = spawn_headless(
         vec![
             completed_with_calls(
                 "",
@@ -768,7 +763,8 @@ async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_ex
 
 #[tokio::test]
 async fn headless_mode_omits_ask_user_and_instructs_non_interactive() {
-    let cwd = cwd();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let (sampler, probe) = scripted_handle(vec![completed_text("headless-ok")]);
     // Intentionally leave ToolScope::All on wiring to verify defensive stripping in AgentHost.
     let provider_scope = derive_provider_scope(
@@ -865,7 +861,7 @@ async fn pc_observe_headless() {
         completeness: protocol::UsageCompleteness::Partial,
         ..Default::default()
     });
-    let (handle, _) = spawn_headless(
+    let (handle, _workspace) = spawn_headless(
         vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response,
@@ -1490,7 +1486,8 @@ async fn headless_log_file_writes_redacted_traces_with_debug_level() {
 
 #[tokio::test]
 async fn bg_contract_headless() {
-    let cwd = cwd();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
@@ -1548,7 +1545,8 @@ async fn bg_contract_headless() {
 
 #[tokio::test]
 async fn bg_contract_headless_detached_running_and_finished() {
-    let cwd = cwd();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();

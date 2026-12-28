@@ -151,6 +151,7 @@ pub enum InteractionError {
 
 pub use pattern::{
     is_match as pattern_is_match, run_pattern_worker, set_pattern_worker, with_pattern_scope,
+    PatternError,
 };
 
 /// Notified only when a reverse interaction RPC actually starts and ends.

@@ -7259,13 +7259,11 @@ impl AgentTreeManager {
         let ext = self.shared.root_ref.extensions();
         let catalog = if ext.skills_dirty() {
             let scan_cancel = barrier_cancel.child_token();
+            let bridge = self.shared.root_ref.bridge();
             let refreshed = tokio::select! {
                 biased;
                 _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                res = ext.refresh_dirty_for_bridge(
-                    self.shared.root_ref.bridge().map(Arc::as_ref),
-                    &scan_cancel,
-                ) => res,
+                res = ext.refresh_dirty_for_bridge(bridge.as_deref(), &scan_cancel) => res,
             };
             match refreshed {
                 Ok(catalog) => catalog,

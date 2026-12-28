@@ -360,9 +360,10 @@ async fn v1_cancel_keeps_session_usable() {
         vec![write_file(), done_turn()],
         vec![bash("echo waiting"), done_turn()],
     ]);
-    let (mut gateway, _, probes) = start(scripts, None).await;
+    let (mut gateway, _, scripts) = start(scripts, None).await;
 
     let session = open(&mut gateway).await;
+    let model = scripts.probes.lock().expect("probes")[0].clone();
     gateway
         .begin_call_id(
             "model-cancel",
@@ -370,14 +371,12 @@ async fn v1_cancel_keeps_session_usable() {
             prompt(&session, json!([text_block("hang")])),
         )
         .await;
-    timeout(Duration::from_secs(5), async {
-        while probes.submits() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the model turn did not start");
-    let submits = probes.submits();
+    // Use the peer's bounded response wait to surface an early error or EOF.
+    tokio::select! {
+        response = gateway.wait_id("model-cancel") => panic!("prompt ended before cancellation: {response}"),
+        () = model.wait_for_submits(1) => {}
+    }
+    let submits = scripts.submits();
     gateway
         .begin_call_id(
             "second",
@@ -389,7 +388,7 @@ async fn v1_cancel_keeps_session_usable() {
     assert!(rejected.get("error").is_some(), "{rejected}");
     assert!(rejected.get("result").is_none(), "{rejected}");
     assert_eq!(
-        probes.submits(),
+        scripts.submits(),
         submits,
         "a rejected prompt has no side effect"
     );

@@ -1,3 +1,4 @@
+use crate::temp_session::TempSession;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ fn completed_compact_summary(marker: &str) -> ScriptedResponse {
     completed_text(&compacted_summary(marker))
 }
 
-async fn spawn_session(scripts: Vec<ScriptedResponse>) -> SessionHandle {
+async fn spawn_session(scripts: Vec<ScriptedResponse>) -> TempSession {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
@@ -49,8 +50,7 @@ async fn spawn_session(scripts: Vec<ScriptedResponse>) -> SessionHandle {
         Arc::new(AtomicPermission::deny_by_default()),
         test_wiring(),
     );
-    std::mem::forget(dir);
-    handle
+    TempSession::new(handle, dir)
 }
 
 fn complete_usage(total: u64) -> TokenUsage {

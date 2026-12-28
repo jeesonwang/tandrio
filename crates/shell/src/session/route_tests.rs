@@ -283,6 +283,7 @@ async fn session_route_write_failure_keeps_endpoint() {
     let disk = std::fs::read_to_string(kit.handle.session_path()).unwrap();
     assert!(disk.starts_with("{\"schema_version\":2}\n"));
     assert!(!disk.contains("other-model"));
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -321,7 +322,7 @@ async fn invalid_route_scope_is_rejected_before_route_persistence() {
     let after_rows = route_rows(&kit.handle).await;
     let after_endpoint = kit.sampler.current_endpoint();
     let after_disk = std::fs::read(kit.handle.session_path()).unwrap();
-    kit.handle.send(SessionCommand::Shutdown);
+    kit.handle.assert_clean_retirement().await;
 
     assert_eq!(result, Err("model switch failed".into()));
     assert_eq!(
@@ -380,7 +381,7 @@ async fn invalid_same_route_endpoint_keeps_committed_state() {
     let after_rows = route_rows(&kit.handle).await;
     let after_endpoint = kit.sampler.current_endpoint();
     let after_disk = std::fs::read(kit.handle.session_path()).unwrap();
-    kit.handle.send(SessionCommand::Shutdown);
+    kit.handle.assert_clean_retirement().await;
 
     assert_eq!(result, Err("model switch failed".into()));
     assert_eq!(
@@ -458,6 +459,7 @@ async fn session_route_sampler_closed_writes_compensating_route() {
     assert_eq!(routes[2].provider, "alpha");
     assert_eq!(routes[2].model, "alpha-model");
     assert_eq!(routes[2].thinking, Some(ThinkingLevel::High));
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -542,6 +544,7 @@ async fn session_route_compensating_append_failure_skips_submit() {
         }
     );
     assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -631,6 +634,7 @@ async fn session_route_blocked_same_route_realigns_sampling() {
         requests[0].reasoning,
         ReasoningRequest::Effort("high-wire".into())
     );
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -729,6 +733,7 @@ async fn session_route_set_effort_during_running_changes_next_request() {
     assert_eq!(requests[0].provider_scope.model, "m-1");
     assert_eq!(requests[1].provider_scope.model, "m-1");
     assert_eq!(kit.sampler.model(), model_after_route);
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -768,6 +773,7 @@ async fn session_route_set_effort_current_level_does_not_append() {
     assert_eq!(err, Ok(()));
     assert_eq!(route_rows(&kit.handle).await.len(), 1);
     assert_eq!(kit.sampler.model(), "m-1");
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -857,6 +863,7 @@ async fn session_route_base_url_changes_provider_scope() {
     assert!(disk.contains("\"type\":\"route\""));
     assert!(disk.contains("hello-scope"));
     assert!(disk.contains("\"provider\":\"acme\""));
+    kit.handle.assert_clean_retirement().await;
 }
 
 fn slot_snapshot(slot: &Mutex<RouteSnapshot>) -> RouteSnapshot {
@@ -988,7 +995,7 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
     assert_eq!(missing_live.model_id, "startup-model");
     assert_eq!(missing_live.endpoint.context_window, 100_000);
     assert!(missing_live.endpoint.accepts_images);
-    resumed.send(SessionCommand::Shutdown);
+    resumed.assert_clean_retirement().await;
 
     let catalogued = ChatStateHandle::spawn(cwd.join("catalogued.jsonl"), "sys".into())
         .await
@@ -1017,7 +1024,7 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
     let catalogued_live = slot_snapshot(&live);
     assert_eq!(catalogued_live.model_id, "startup-model");
     assert_eq!(catalogued_live.endpoint.context_window, 100_000);
-    resumed_catalog.send(SessionCommand::Shutdown);
+    resumed_catalog.assert_clean_retirement().await;
 
     let recorded_beta = ChatStateHandle::spawn(cwd.join("beta.jsonl"), "sys".into())
         .await
@@ -1053,8 +1060,8 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
         Some(ThinkingLevel::High),
         "resume publishes the clamped in-effect level, not the catalog startup thinking"
     );
-    resumed_beta.send(SessionCommand::Shutdown);
-    handle.send(SessionCommand::Shutdown);
+    resumed_beta.assert_clean_retirement().await;
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1109,7 +1116,7 @@ async fn session_route_effort_publishes_live_thinking() {
     let routes = route_rows(&handle).await;
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].thinking, Some(ThinkingLevel::High));
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1197,7 +1204,7 @@ async fn session_route_failed_rewind_bind_does_not_publish_live() {
         }
     );
     assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1289,7 +1296,7 @@ async fn session_route_effort_align_clears_sampling_blocked() {
         requests[0].reasoning,
         ReasoningRequest::Effort("low-wire".into())
     );
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1372,7 +1379,7 @@ async fn session_route_effort_during_rewind_applies_after_bind() {
         request.reasoning,
         ReasoningRequest::Effort("low-wire".into())
     );
-    kit.handle.send(SessionCommand::Shutdown);
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1445,6 +1452,7 @@ async fn session_route_rewind_before_second_route_restores_first_model() {
     assert_eq!(routes[0].provider, "alpha");
     assert_eq!(routes[0].model, "alpha-model");
     assert_eq!(kit.sampler.model(), "alpha-model");
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1520,6 +1528,7 @@ async fn session_route_set_model_during_rewind_returns_busy() {
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].provider, "alpha");
     assert_eq!(routes[0].model, "alpha-model");
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1583,6 +1592,7 @@ async fn session_route_switch_recomputes_thinking_from_target() {
         request.reasoning,
         ReasoningRequest::Effort("med-wire".into())
     );
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1653,6 +1663,7 @@ async fn session_route_messages_effort_stamps_adaptive_and_off() {
     assert_eq!(routes.len(), 3);
     assert_eq!(routes[2].provider, "plain");
     assert_eq!(routes[2].thinking, None);
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1686,6 +1697,7 @@ async fn session_route_unknown_model_writes_nothing() {
     assert_eq!(kit.sampler.model(), model_before);
     assert_eq!(kit.sampler.context_window(), window_before);
     assert!(route_rows(&kit.handle).await.is_empty());
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1798,6 +1810,7 @@ async fn session_route_blocked_queue_completes_both_without_sampling() {
     );
     assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
     let _ = timeout(Duration::from_secs(2), rewind_rx).await;
+    handle.assert_clean_retirement().await;
 }
 
 fn send_prompt(
@@ -1914,7 +1927,7 @@ async fn session_route_same_model_applies_changed_endpoint() {
     let request = captured.last().expect("sampled request");
     assert_eq!(request.provider_scope.provider_id, expected.provider_id);
     assert_ne!(request.provider_scope.provider_id, previous.provider_id);
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2044,7 +2057,7 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
         probe.captured_requests().last().unwrap().reasoning,
         ReasoningRequest::Omit
     );
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 const USAGE_STARTUP_WINDOW: u64 = 100_000;
@@ -2872,7 +2885,7 @@ async fn unaligned_first_window_remains_ordinary() {
         "initial usage and first runtime window must remain visible"
     );
     assert_eq!(slot_model(&live), other.model_id);
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 async fn assert_route_switch_emits_current_usage(target_window: u64, with_live_slot: bool) {
@@ -3006,7 +3019,7 @@ async fn assert_route_switch_emits_current_usage(target_window: u64, with_live_s
         }),
         Some((target_window, COMPLETION_WINDOW))
     );
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3091,7 +3104,7 @@ async fn discovered_windows_patch_live_slot_without_resetting_on_reselect() {
     let kept = slot_snapshot(&live);
     assert_eq!(kept.endpoint.context_window, 12_345);
     assert_eq!(kept.endpoint.max_completion_tokens, 67);
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 #[test]
@@ -3245,7 +3258,7 @@ async fn config_notification_reads_auth_outside_catalog_callback() {
     assert_eq!(config.compact_threshold, 80);
     assert!(entered.load(Ordering::SeqCst));
     assert!(access.reads.load(Ordering::SeqCst) > before);
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3311,7 +3324,7 @@ async fn reported_zero_does_not_follow_model_switch() {
         events.finish_write();
     }
     assert!(received_usage);
-    kit.handle.send(SessionCommand::Shutdown);
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3422,7 +3435,7 @@ async fn route_refresh_uses_cached_sampler_window_for_unoverridden_target() {
         },
         &snap,
     );
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3609,7 +3622,7 @@ async fn route_discovery_between_reservation_and_confirmation_commits_known_wind
     assert_eq!(committed.context_window, 256_000);
     assert!(committed.context_window_known);
     assert_eq!(committed.max_output, 1024);
-    handle.send(SessionCommand::Shutdown);
+    handle.assert_clean_retirement().await;
     discovery_task.await.expect("discovery task");
 }
 
@@ -3646,7 +3659,7 @@ async fn route_stale_preview_is_reprepared_once_before_confirmation() {
     );
     assert_eq!(kit.sampler.model(), "target-model");
     assert_eq!(route_rows(&kit.handle).await.len(), 1);
-    kit.handle.send(SessionCommand::Shutdown);
+    kit.handle.assert_clean_retirement().await;
 }
 
 #[tokio::test]
@@ -3705,5 +3718,5 @@ async fn local_query_holds_actor_until_release_without_writing_or_overlapping_tu
             ("next".to_string(), false)
         ]
     );
-    kit.handle.send(SessionCommand::Shutdown);
+    kit.handle.assert_clean_retirement().await;
 }

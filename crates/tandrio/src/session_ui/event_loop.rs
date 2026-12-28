@@ -16,6 +16,7 @@ use crate::config::{
     ThemePreference, WorktreeConfig, DEFAULT_MODEL,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::termination::TerminationSignals;
 use crate::tui::ToastKind;
 use crate::tui::{skill_slash_entries, NullView, SessionView, SystemKind};
 use crate::ui::{
@@ -1270,31 +1271,35 @@ async fn prompt_workspace_root(
     view: &mut crate::tui::TuiView,
 ) -> Result<Option<bool>, i32> {
     use crate::tui::startup_trust::Action;
-    let mut signals = TerminationSignals::new();
     let mut id = uuid::Uuid::now_v7();
     view.draw_with_startup_card(Instant::now(), Some(card))
         .map_err(|_| 2)?;
     // Arm only after paint. Already buffered input cannot grant trust or reach the composer.
     permission.set_presented_prompt(Some(id));
     let result = loop {
-        let event = tokio::select! {
-            code = signals.recv() => break Err(code),
-            event = input.recv(true) => match event {
-                Some(Err(message)) => {
-                    view.system(message, SystemKind::Error);
+        let event = match input.recv(true).await {
+            Some(Err(message)) => {
+                view.system(message, SystemKind::Error);
+                break Err(2);
+            }
+            Some(Ok(captured)) if captured.blocked_prompt == Some(id) => {
+                card.blocked = true;
+                if view
+                    .draw_with_startup_card(Instant::now(), Some(card))
+                    .is_err()
+                {
                     break Err(2);
                 }
-                Some(Ok(captured)) if captured.blocked_prompt == Some(id) => {
-                    card.blocked = true;
-                    if view.draw_with_startup_card(Instant::now(), Some(card)).is_err() {
-                        break Err(2);
-                    }
-                    continue;
-                }
-                Some(Ok(captured)) if captured.prompt_id == Some(id) || matches!(captured.event, Event::Resize(..)) => captured.event,
-                Some(_) => continue,
-                None => break Err(2),
+                continue;
             }
+            Some(Ok(captured))
+                if captured.prompt_id == Some(id)
+                    || matches!(captured.event, Event::Resize(..)) =>
+            {
+                captured.event
+            }
+            Some(_) => continue,
+            None => break Err(2),
         };
         let could_choose = card.choices_visible();
         match card.handle(event) {
@@ -1374,6 +1379,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         endpoint_override_notice,
         worktree,
         startup_notices,
+        TerminationSignals::new(),
         view,
     )
     .await
@@ -1406,6 +1412,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
     endpoint_override_notice: Option<&'static str>,
     worktree: WorktreeConfig,
     startup_notices: Vec<String>,
+    mut term_signals: TerminationSignals,
     view: &mut V,
 ) -> (i32, PathBuf) {
     let mcp_cache = handle.mcp_status();
@@ -1589,8 +1596,6 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             view.set_queue(&rt.queue);
         }
     }
-
-    let mut term_signals = TerminationSignals::new();
 
     let code = 'session: loop {
         // This loop is biased toward session events. Flush even under continuous output.
@@ -2569,15 +2574,6 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
     (finish_session_loop(view, rt.replace_phase, code), path)
 }
 
-struct TerminationSignals {
-    #[cfg(unix)]
-    sigterm: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    sighup: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    sigint: Option<tokio::signal::unix::Signal>,
-}
-
 impl TerminationSignals {
     // A signal during EOF takes precedence over the normal exit code. Keep
     // polling the bounded cleanup, allowing a second signal to interrupt it.
@@ -2598,56 +2594,6 @@ impl TerminationSignals {
                 _ = &mut exit => Some(code),
                 next = self.recv() => Some(next),
             },
-        }
-    }
-
-    fn new() -> Self {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            Self {
-                sigterm: signal(SignalKind::terminate()).ok(),
-                sighup: signal(SignalKind::hangup()).ok(),
-                sigint: signal(SignalKind::interrupt()).ok(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {}
-        }
-    }
-
-    async fn recv(&mut self) -> i32 {
-        #[cfg(unix)]
-        {
-            let term = async {
-                match self.sigterm.as_mut() {
-                    Some(sig) => sig.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let hup = async {
-                match self.sighup.as_mut() {
-                    Some(sig) => sig.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let int = async {
-                match self.sigint.as_mut() {
-                    Some(sig) => sig.recv().await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                Some(()) = term => 128 + libc::SIGTERM,
-                Some(()) = hup => 128 + libc::SIGHUP,
-                Some(()) = int => 128 + libc::SIGINT,
-                else => std::future::pending().await,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            std::future::pending::<i32>().await
         }
     }
 }

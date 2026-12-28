@@ -11,11 +11,13 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::trace::Trace;
 
 pub struct Peer {
     writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>,
+    _reader: AbortOnDropHandle<()>,
     write_in_progress: bool,
     write_abandoned: bool,
     incoming: mpsc::UnboundedReceiver<PeerEvent>,
@@ -70,7 +72,9 @@ impl Peer {
         let observed_complete = reader_complete.clone();
         let strict_reader_complete = Arc::new(AtomicBool::new(true));
         let strict_complete = strict_reader_complete.clone();
-        tokio::spawn(async move {
+        // Both halves own the duplex stream. An idle read must not keep the
+        // agent connected after the test client goes away.
+        let task = tokio::spawn(async move {
             let mut reader = BufReader::new(reader);
             let mut line = String::new();
             let mut delimited = true;
@@ -135,6 +139,7 @@ impl Peer {
         });
         Self {
             writer: Box::new(writer),
+            _reader: AbortOnDropHandle::new(task),
             write_in_progress: false,
             write_abandoned: false,
             incoming,

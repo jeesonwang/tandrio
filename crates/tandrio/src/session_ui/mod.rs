@@ -390,6 +390,8 @@ pub async fn run_session_ui_with_input_options(
         .await
     } else {
         let cwd = handle.cwd();
+        // Keep the same listener from before raw mode through the last frame.
+        let mut term_signals = crate::termination::TerminationSignals::new();
         let mut view = match TuiView::enter() {
             Ok(view) => view,
             Err(err) => {
@@ -411,16 +413,17 @@ pub async fn run_session_ui_with_input_options(
         view.reset_usage();
         let mut term_rx = spawn_crossterm_events(permission.clone());
         if let (Some(path), Some(trust)) = (config_path.as_deref(), startup_trust) {
-            if let Err(code) = event_loop::confirm_workspace_trust(
-                &handle,
-                &trust,
-                path,
-                &permission,
-                &mut term_rx,
-                &mut view,
-            )
-            .await
-            {
+            let result = tokio::select! {
+                biased;
+                code = term_signals.recv() => {
+                    permission.set_presented_prompt(None);
+                    Err(code)
+                }
+                result = event_loop::confirm_workspace_trust(
+                    &handle, &trust, path, &permission, &mut term_rx, &mut view,
+                ) => result,
+            };
+            if let Err(code) = result {
                 drop(view);
                 handle_exit(&handle, false).await;
                 return code;
@@ -456,6 +459,7 @@ pub async fn run_session_ui_with_input_options(
             endpoint_override_notice,
             worktree,
             startup_notices,
+            term_signals,
             &mut view,
         )
         .await;
@@ -2628,14 +2632,14 @@ id = "gpt-5"
                     .enabled,
                 local
             );
-            handle.send(SessionCommand::Shutdown);
-            resumed.send(SessionCommand::Shutdown);
+            assert!(handle.retire().await.unwrap().is_clean());
+            assert!(resumed.retire().await.unwrap().is_clean());
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reloaded_catalog_reaches_new_and_resumed_sessions() {
         use protocol::{ConversationItem, RouteItem, ThinkingLevel};
-        use shell::{sampler_config_from_route, SessionCommand};
+        use shell::sampler_config_from_route;
         use std::sync::{Arc, Mutex};
 
         let mut startup = windowed_route("startup-model", 100_000, 1000);
@@ -2703,7 +2707,7 @@ id = "gpt-5"
             assert_eq!(slot.model_id, "beta-model");
             assert_eq!(slot.endpoint.base_url, "https://beta.example/v1");
         }
-        handle.send(SessionCommand::Shutdown);
+        assert!(handle.retire().await.unwrap().is_clean());
 
         *live.lock().expect("live") = startup.clone();
         let recorded = chat::ChatStateHandle::spawn(dir.path().join("resumed.jsonl"), "sys".into())
@@ -2733,7 +2737,7 @@ id = "gpt-5"
             assert_eq!(slot.endpoint.base_url, "https://beta.example/v1");
         }
         let handle = resumed.guard.take().expect("handle");
-        handle.send(SessionCommand::Shutdown);
+        assert!(handle.retire().await.unwrap().is_clean());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2878,7 +2882,7 @@ thinking_level_map = { low = "low", high = "high" }
             live.lock().unwrap().startup_thinking,
             Some(ThinkingLevel::High)
         );
-        handle.send(SessionCommand::Shutdown);
+        assert!(handle.retire().await.unwrap().is_clean());
     }
 
     #[tokio::test]
@@ -3618,7 +3622,7 @@ id = "gpt-5-mini"
         )
         .await;
         assert_empty_config_policy(&handle);
-        handle.send(SessionCommand::Shutdown);
+        assert!(handle.retire().await.unwrap().is_clean());
     }
 
     #[tokio::test]
@@ -3710,7 +3714,7 @@ id = "gpt-5-mini"
         .await;
         let percent = handle.auto_compact_threshold_percent().await.unwrap();
         assert_eq!(percent, 90);
-        handle.send(SessionCommand::Shutdown);
+        assert!(handle.retire().await.unwrap().is_clean());
     }
 
     #[tokio::test]

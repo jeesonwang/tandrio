@@ -1,10 +1,11 @@
 //! ECMA-262 `u` patterns are an unanchored search. Rust regex is not that engine.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tools::interaction::{set_pattern_worker, FormSchema, InteractionError};
+use tools::interaction::{
+    pattern_is_match, set_pattern_worker, FormSchema, InteractionError, PatternError,
+};
 
 #[test]
 fn pattern_executor_failure_is_not_an_answer_mismatch() {
@@ -98,11 +99,8 @@ fn unicode_digit_and_lookahead_follow_ecma_not_rust_regex() {
 #[test]
 fn catastrophic_pattern_does_not_outrun_the_worker_deadline() {
     install_worker();
-    let started = Instant::now();
-    let result = tools::interaction::pattern_is_match("^(a+)+$", &format!("{}!", "a".repeat(40)));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "worker was not killed"
-    );
-    assert!(result.is_err(), "catastrophic match must not succeed");
+    // The JS interrupt and the parent's hard stop both report cancellation.
+    // A separate stalled-worker test verifies the deadline and actual reap.
+    let result = pattern_is_match("^(a+)+$", &format!("{}!", "a".repeat(40)));
+    assert!(matches!(result, Err(PatternError::Cancelled)), "{result:?}");
 }

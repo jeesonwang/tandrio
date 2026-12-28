@@ -44,7 +44,7 @@ fn stdio_admission_rejects_insufficient_total_credit_before_either_pipe() {
 
 #[cfg(unix)]
 #[test]
-fn stdio_output_error_cannot_report_cleanup_while_actual_input_is_blocked() {
+fn stdio_output_error_retires_both_pipes_before_peer_closes_input() {
     support::assert_pipe_credit(&[support::run_case(support::Scenario::WriterError)]);
 }
 

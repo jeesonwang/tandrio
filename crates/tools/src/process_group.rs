@@ -97,22 +97,52 @@ impl ChildOwnershipGuard {
     pub(crate) fn reap_notification(&self) -> tokio_util::sync::CancellationToken {
         self.reaped.clone()
     }
+
+    fn kill_owned_group(&self) -> io::Result<()> {
+        if self.ownership_valid && !self.is_reaped() {
+            // SAFETY: the unreaped leader still anchors this private group.
+            if unsafe { libc::kill(-self.pgid, libc::SIGKILL) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Only for a dedicated supervisor thread that holds admission until exit.
+    /// Signal descendants before wait releases the leader's PID.
+    pub(crate) fn kill_and_wait_blocking(mut self) -> io::Result<ExitStatus> {
+        let killed = self.kill_owned_group();
+        self.mark_ownership_lost();
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing child"))?;
+        if killed.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        self.reaped.cancel();
+        // macOS reports EPERM for a group containing only the exited leader.
+        // After reaping, only probe the PGID. Never signal it again.
+        if let Err(error) = killed {
+            if !group_is_gone(self.pgid) {
+                return Err(error);
+            }
+        }
+        Ok(status)
+    }
 }
 
 impl Drop for ChildOwnershipGuard {
     fn drop(&mut self) {
-        if self.ownership_valid && !self.is_reaped() {
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
-            }
-        }
+        let _ = self.kill_owned_group();
         if !self.is_reaped() && self.child.is_some() {
             let _ = reap_leader(self);
         }
     }
 }
 
-fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL, 0);
         if flags < 0 {
@@ -202,11 +232,13 @@ pub fn poll_leader_unreaped(guard: &mut ChildOwnershipGuard) -> Option<LeaderExi
                 return None;
             }
             let status = unsafe { info.si_status() };
-            return Some(if info.si_code == libc::CLD_EXITED {
-                LeaderExit::Exited(status)
-            } else {
-                LeaderExit::Signaled(status)
-            });
+            // macOS can report CLD_STOPPED even with WEXITED alone. A stop,
+            // trap or continuation does not make the child safe to reap.
+            return match info.si_code {
+                libc::CLD_EXITED => Some(LeaderExit::Exited(status)),
+                libc::CLD_KILLED | libc::CLD_DUMPED => Some(LeaderExit::Signaled(status)),
+                _ => None,
+            };
         }
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EINTR) {
@@ -485,6 +517,43 @@ mod tests {
         drop(guard.child.as_mut().unwrap().stdin.take());
         wait_leader_unreaped(&mut guard, None).await;
         reap_leader(&mut guard).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopped_leader_is_not_an_exit_and_can_resume() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "kill -STOP $$; exit 7"]);
+        let (mut guard, _stdout, _stderr) = spawn_pgid_leader_with_pipes(cmd).unwrap();
+        let pid = guard.leader_pid();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // SAFETY: observe only our own child without consuming its stop.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WSTOPPED | libc::WNOWAIT | libc::WNOHANG,
+                    )
+                };
+                assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+                if info.si_code == libc::CLD_STOPPED {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(poll_leader_unreaped(&mut guard), None);
+            // SAFETY: this child has not been reaped.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+            assert_eq!(
+                wait_leader_unreaped(&mut guard, None).await,
+                LeaderExit::Exited(7)
+            );
+            assert_eq!(reap_leader(&mut guard).unwrap().code(), Some(7));
+        })
+        .await
+        .expect("stopped leader did not resume and exit");
     }
 
     #[tokio::test]

@@ -139,7 +139,7 @@ fn command_spec(dir: &Path, command: &str, session: &str) -> CommandSpec {
     spec
 }
 
-fn gateway() -> (Gateway, CancellationToken) {
+fn gateway() -> (Gateway, CancellationToken, tempfile::TempDir) {
     let home = tempfile::tempdir().expect("home");
     let storage = SessionStorageLayout {
         root: home.path().to_path_buf(),
@@ -158,8 +158,26 @@ fn gateway() -> (Gateway, CancellationToken) {
             shutdown: shutdown.clone(),
         },
     );
-    std::mem::forget(home);
-    (gateway, shutdown)
+    (gateway, shutdown, home)
+}
+
+#[tokio::test]
+async fn retained_peer_does_not_pin_the_resource_registry() {
+    let (gateway, _shutdown, _home) = gateway();
+    let peer = gateway.peer();
+    let registry = Arc::downgrade(&gateway.lifecycle().registry());
+    drop(gateway);
+    assert!(registry.upgrade().is_none());
+    let owner = owner_for(peer.connection_id(), "closed");
+    assert!(peer
+        .request(
+            acp::ClientMethod::CreateTerminal,
+            json!({}),
+            owner,
+            CancellationToken::new()
+        )
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -365,7 +383,7 @@ async fn terminal_cancel_and_background_ownership() {
 
 #[tokio::test]
 async fn required_sandbox_does_not_create() {
-    let (gateway, _shutdown) = gateway();
+    let (gateway, _shutdown, _home) = gateway();
     let registry = gateway.lifecycle().registry();
     let caps = TerminalCaps::new(true)
         .with_peer(gateway.peer(), "sess")
@@ -657,7 +675,7 @@ async fn shared_path_keeps_state_remote_does_not_claim_it() {
 
 #[tokio::test]
 async fn no_terminal_capability_uses_native() {
-    let (gateway, _shutdown) = gateway();
+    let (gateway, _shutdown, _home) = gateway();
     let registry = gateway.lifecycle().registry();
     let disabled = select_command_backend(TerminalCaps::new(false), Arc::clone(&registry))
         .expect("native fallback");
@@ -685,6 +703,85 @@ async fn no_terminal_capability_uses_native() {
         assert_eq!(output.stdout, b"hi");
         handle.release().await.expect("release");
     }
+}
+
+#[tokio::test]
+async fn aborted_create_waiter_still_releases_a_late_terminal() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let script = Script::new();
+    script.hold_create.store(true, Ordering::SeqCst);
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true).with_peer(gateway.peer(), "aborted-create"),
+        gateway.lifecycle().registry(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf late", "aborted-create");
+    let create = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until_fast(&mut rig, &script, || terminal.creates() == 1).await;
+    create.abort();
+    assert!(create.await.is_err_and(|error| error.is_cancelled()));
+    script.hold_create.store(false, Ordering::SeqCst);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        drive_without_frames(&mut rig, &script, || {
+            script.release_count.load(Ordering::SeqCst) == 1
+        }),
+    )
+    .await
+    .expect("the late terminal was left running until backend shutdown");
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 1);
+    assert_eq!(terminal.live_terminal_ids(), ["term-1"]);
+}
+
+#[tokio::test]
+async fn a_cancelled_create_cannot_kill_an_already_owned_terminal_id() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let script = Script::new();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true).with_peer(gateway.peer(), "same-id"),
+        gateway.lifecycle().registry(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let start = |cancel| {
+        let terminal = terminal.clone();
+        let spec = command_spec(dir.path(), "printf same", "same-id");
+        tokio::spawn(async move { terminal.spawn(spec, cancel).await })
+    };
+    let first = start(CancellationToken::new());
+    drive_until_fast(&mut rig, &script, || first.is_finished()).await;
+    let handle = first.await.unwrap().unwrap();
+    let id = handle.terminal_label().unwrap();
+
+    script.hold_create.store(true, Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    let second = start(cancel.clone());
+    drive_until_fast(&mut rig, &script, || terminal.creates() == 2).await;
+    cancel.cancel();
+    assert!(second.await.unwrap().is_err());
+    // The peer answers the cancelled request with the first terminal's ID.
+    script.next_id.store(1, Ordering::SeqCst);
+    script.hold_create.store(false, Ordering::SeqCst);
+    drive_until_fast(&mut rig, &script, || {
+        script.next_id.load(Ordering::SeqCst) == 2 && gateway.pending_reverse_requests() == 0
+    })
+    .await;
+    assert_eq!(terminal.live_terminal_ids(), [id.clone()]);
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 0);
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 0);
+    script.exited.lock().unwrap().insert(id);
+    let release = tokio::spawn(async move { handle.release().await });
+    drive_until_fast(&mut rig, &script, || release.is_finished()).await;
+    release.await.unwrap().unwrap();
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -919,6 +1016,11 @@ async fn stdout_and_stderr_keep_head_and_tail() {
     let gateway = rig.gateway();
     let registry = gateway.lifecycle().registry();
     let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
     let script = Script::new();
     let caps = TerminalCaps::new(true)
         .with_timeout(Duration::from_secs(5))
@@ -967,11 +1069,26 @@ async fn stdout_and_stderr_keep_head_and_tail() {
     });
     drive_until(&mut rig, &script, || release_task.is_finished()).await;
     release_task.await.expect("release");
+    assert!(
+        root.path().is_dir(),
+        "the caller still owns the shared root"
+    );
+    assert_mode(root.path(), 0o750);
+    assert!(!job.exists(), "the terminal still owns a job directory");
 }
 
 #[tokio::test]
 async fn closed_peer_before_enqueue_cleans_client_and_helper_lease() {
-    let (gateway, shutdown) = gateway();
+    check_closed_peer_cleanup(false).await;
+}
+
+#[tokio::test]
+async fn closed_peer_before_enqueue_releases_the_shared_job() {
+    check_closed_peer_cleanup(true).await;
+}
+
+async fn check_closed_peer_cleanup(shared: bool) {
+    let (gateway, shutdown, _home) = gateway();
     let peer = gateway.peer();
     let registry = gateway.lifecycle().registry();
     let connection = gateway.connection_id();
@@ -985,8 +1102,12 @@ async fn closed_peer_before_enqueue_cleans_client_and_helper_lease() {
     let caps = TerminalCaps::new(true)
         .with_timeout(Duration::from_millis(200))
         .with_peer(peer, "dead-sess")
-        .remote()
         .with_helper_lease(lease.clone());
+    let caps = if shared {
+        caps.shared(helper.path().to_owned())
+    } else {
+        caps.remote()
+    };
     let terminal = ClientTerminalBackend::new(caps, Arc::clone(&registry));
     let dir = tempfile::tempdir().unwrap();
     let error = match terminal
@@ -1013,6 +1134,7 @@ async fn closed_peer_before_enqueue_cleans_client_and_helper_lease() {
     assert!(again.unconfirmed.is_empty());
     assert!(!lease.exists(), "retry must not resurrect the helper lease");
     assert_eq!(again.failed.len(), 0);
+    assert!(helper.path().read_dir().unwrap().next().is_none());
 }
 
 #[tokio::test]
@@ -1515,6 +1637,11 @@ async fn private_script_stays_outside_the_workspace() {
         "must not write {{cwd}}/.tandrio/terminals"
     );
     let job_dir = script_path.parent().expect("job dir");
+    assert_eq!(
+        job_dir.parent(),
+        Some(std::env::temp_dir().as_path()),
+        "fallback should not create a persistent process directory"
+    );
     assert_mode(job_dir, 0o700);
     assert_mode(&script_path, 0o600);
     let state_path = script_path.with_file_name("state");
@@ -1842,11 +1969,12 @@ async fn v2_terminal_ids_stay_on_one_agent_owned_id() {
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
     let session = rig.open_session().await;
-    rig.begin_call(
-        "session/prompt",
-        json!({"sessionId": session, "prompt": [{"type": "text", "text": "background"}]}),
-    )
-    .await;
+    let prompt = rig
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "background"}]}),
+        )
+        .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut answered = HashSet::new();
     loop {
@@ -1873,8 +2001,15 @@ async fn v2_terminal_ids_stay_on_one_agent_owned_id() {
                     .as_array()
                     .is_some_and(|items| items.iter().any(|item| item["type"] == "terminal"))
         });
-        let saw_bytes = ids.iter().any(|id| id == &expected);
-        if finished && saw_bytes {
+        if finished && ids.contains(&expected) {
+            // Terminal updates can arrive before the turn's final sidecar writes.
+            // Keep the fixture home alive until the session has shut down.
+            let done = rig.wait_id(&prompt).await;
+            assert!(done.get("result").is_some(), "{done}");
+            rig.close_session(&session).await;
+            assert_eq!(rig.session_count(), 0);
+            let ids = terminal_ids(&session_updates(&rig));
+            assert!(!ids.is_empty());
             assert!(
                 ids.iter().all(|id| id == &expected),
                 "chunk, snapshot, and finished tool reference switched ids: {ids:?}"
@@ -3655,9 +3790,13 @@ async fn terminal_release_waits_for_held_wait_then_retires_once() {
     .await;
     assert!(!wait.is_finished(), "held wait must stay pending");
 
-    let (presentation_ack, presentation) = tools::TerminalPresentation::channel(None);
+    let budget = protocol::ContentBudget::new(1, 128);
+    let (presentation_ack, presentation) =
+        tools::TerminalPresentation::channel(Some(budget.try_reserve(1, 128).unwrap()));
     handle.attach_presentation(presentation);
     presentation_ack.confirm(tools::TerminalPresentationStatus::Written);
+    drop(presentation_ack);
+    assert_eq!(budget.snapshot().bytes, 128);
     let release = tokio::spawn({
         let handle = handle.clone();
         async move { handle.release().await }
@@ -3722,6 +3861,12 @@ async fn terminal_release_waits_for_held_wait_then_retires_once() {
     assert!(
         !lease.exists(),
         "local lease must be removed after confirmed release"
+    );
+    drop(handle);
+    assert_eq!(
+        budget.snapshot().bytes,
+        0,
+        "the receipt must not retain terminal state"
     );
     let report = registry.cleanup(owner).await;
     assert_eq!(report.confirmed, 1, "cleanup must confirm after release");

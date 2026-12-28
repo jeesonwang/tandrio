@@ -80,7 +80,7 @@ pub struct AcpTestRig {
     writer_idle_bytes: usize,
     physical_observer: Option<super::physical_observer::Observer>,
     _agent: tokio::task::JoinHandle<()>,
-    _home: tempfile::TempDir,
+    _home: Arc<tempfile::TempDir>,
 }
 
 impl AcpTestRig {
@@ -236,7 +236,11 @@ impl AcpTestRig {
         let (agent_read, agent_write) = tokio::io::split(agent);
         let (ready_tx, ready_rx) = oneshot::channel();
         let gateway_task = gateway.clone();
+        // EOF cleanup may still publish session files after the client drops.
+        let home = Arc::new(home);
+        let agent_home = Arc::clone(&home);
         let agent_task = tokio::spawn(async move {
+            let _home = agent_home;
             let read = agent_read.compat();
             let write = agent_write.compat_write();
             let _ = ready_tx.send(());
@@ -478,6 +482,12 @@ impl AcpTestRig {
             .as_str()
             .unwrap_or_else(|| panic!("session/new failed: {opened}"))
             .to_string()
+    }
+
+    // A prompt reply (especially a v2 admission) can precede the final writes.
+    pub async fn close_session(&mut self, id: &str) {
+        let reply = self.call("session/close", json!({"sessionId": id})).await;
+        assert!(reply.get("result").is_some(), "{reply}");
     }
 
     pub async fn wait_id(&mut self, id: &str) -> Value {

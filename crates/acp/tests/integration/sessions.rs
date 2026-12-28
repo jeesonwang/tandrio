@@ -317,6 +317,17 @@ async fn idle_v1_barrier_timeout_retains_source_until_actual_writer_receipt() {
     assert_eq!(rig.content_bytes(), 0);
 }
 
+async fn wait_for_actor_exit(handle: &shell::SessionHandle) {
+    let probe = handle.actor_exit_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !probe.exited() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("session actor did not exit");
+}
+
 async fn idle_consumer_fault(flavor: ProtocolFlavor, kind: &str) {
     let home = tempfile::tempdir().unwrap();
     let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -416,6 +427,10 @@ async fn idle_consumer_fault(flavor: ProtocolFlavor, kind: &str) {
     } else {
         let closed = rig.wait_id("connection-must-close-after-idle-fault").await;
         assert_eq!(closed["error"]["message"], "connection closed");
+        // The consumer only enqueues Shutdown. Transport EOF and even the
+        // serving task's exit can precede the actor's final writes.
+        rig.join_agent().await;
+        wait_for_actor_exit(&handle).await;
     }
     assert!(cell.consumer_failure().is_some());
 }
@@ -830,7 +845,28 @@ async fn missing_route_resume_notice_uses_prepaid_source_and_closes() {
     }
 }
 
+async fn assert_replay_in_another_process(root: &std::path::Path, id: &str, large_image: bool) {
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "--ignored", "sessions::subprocess_resume_helper"])
+        .env("TANDRIO_TEST_RESUME_ROOT", root)
+        .env("TANDRIO_TEST_RESUME_ID", id)
+        .env_remove("TANDRIO_TEST_LARGE_REPLAY")
+        .kill_on_drop(true);
+    if large_image {
+        child.env("TANDRIO_TEST_LARGE_REPLAY", "1");
+    }
+    let output = child.output().await.unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child replay failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
+#[ignore = "launched by the parent replay tests with a stored session"]
 async fn subprocess_resume_helper() {
     let Some(root) = std::env::var_os("TANDRIO_TEST_RESUME_ROOT") else {
         return;
@@ -945,28 +981,7 @@ async fn legal_32mib_raw_image_loads_with_original_block_in_another_process() {
     let closed = rig.call("session/close", json!({"sessionId":id})).await;
     assert!(closed.get("result").is_some(), "{closed}");
     drop(rig);
-    let root = storage.path().to_path_buf();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sessions::subprocess_resume_helper",
-                "--nocapture",
-            ])
-            .env("TANDRIO_TEST_RESUME_ROOT", root)
-            .env("TANDRIO_TEST_RESUME_ID", id)
-            .env("TANDRIO_TEST_LARGE_REPLAY", "1")
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_replay_in_another_process(storage.path(), &id, true).await;
 }
 
 #[tokio::test]
@@ -1032,27 +1047,7 @@ async fn another_process_loads_the_same_root_logical_id() {
         .unwrap();
     let closed = rig.call("session/close", json!({"sessionId":id})).await;
     assert!(closed.get("result").is_some(), "{closed}");
-    let root = storage.path().to_path_buf();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sessions::subprocess_resume_helper",
-                "--nocapture",
-            ])
-            .env("TANDRIO_TEST_RESUME_ROOT", root)
-            .env("TANDRIO_TEST_RESUME_ID", id)
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "child failed: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_replay_in_another_process(storage.path(), &id, false).await;
 }
 
 struct RetryCleanup(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -1146,14 +1141,7 @@ async fn close_waits_for_drop_cleanup_receipt_and_retains_failed_resident() {
     let close = rig
         .begin_call("session/close", json!({"sessionId":id}))
         .await;
-    let probe = handle.actor_exit_probe();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !probe.exited() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_actor_exit(&handle).await;
     let rejected = rig
         .call(
             "session/prompt",
@@ -1416,6 +1404,7 @@ async fn running_restore_rejects_before_rebinding_or_replay() {
         } else {
             assert!(rig.wait_id(&running).await.get("result").is_some());
         }
+        rig.close_session(&id).await;
     }
 }
 

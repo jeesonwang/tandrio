@@ -760,7 +760,7 @@ impl FileBackend for ClientFileBackend {
         // handshake if it races the spawn on another runtime worker.
         let launch = move || -> BoxedBackendResult<()> {
             let lease = peer
-                .register_write_task(owner.clone(), Box::new(resource))
+                .register_resource(owner.clone(), Box::new(resource))
                 .map_err(|_| BackendError::io("could not register client write owner"))?;
             let fallback_authority = authority.clone();
             let fallback_keys = admission_keys.clone();

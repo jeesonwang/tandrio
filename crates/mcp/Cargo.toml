@@ -24,9 +24,7 @@ protocol = { path = "../protocol" }
 reqwest = { workspace = true }
 rmcp = { workspace = true, features = [
     "client",
-    "reqwest",
     "transport-async-rw",
-    "transport-child-process",
     "transport-streamable-http-client-reqwest",
 ] }
 serde = { workspace = true }
@@ -34,7 +32,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 sse-stream = "0.2"
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-std"] }
+tokio = { workspace = true }
 tokio-util = { workspace = true }
 url = { workspace = true }
 
@@ -44,7 +42,7 @@ libc = { workspace = true }
 [dev-dependencies]
 mcp = { path = ".", features = ["test-support"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["net"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 

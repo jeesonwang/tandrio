@@ -170,6 +170,81 @@ async fn stdio_binary_and_cli_conflicts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_session_startup_needs_no_extra_input_to_finish() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_tandrio"));
+    let server = serde_json::to_string(&mcp::fixture_server_bin()).unwrap();
+    let mock = Mock::spawn().await;
+    for version in [1, 2] {
+        let state = tempfile::tempdir().unwrap();
+        let cwd = state.path().join("workspace");
+        let log = state.path().join("mcp.log");
+        std::fs::create_dir(&cwd).unwrap();
+        write_config(state.path(), &mock.url, "startup-test-secret");
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(state.path().join(".tandrio/config.toml"))
+            .unwrap();
+        writeln!(config, "\n[mcp_servers.docs]\ncommand = {server}").unwrap();
+        writeln!(
+            config,
+            "env = {{ CALL_LOG = {} }}",
+            serde_json::to_string(&log).unwrap()
+        )
+        .unwrap();
+
+        let mut agent = Agent::spawn(bin, state.path());
+        agent.login(version, "concurrent-startup").await;
+        let requests: Vec<_> = (0..4)
+            .map(|_| agent.begin_call("session/new", json!({"cwd":cwd,"mcpServers":[]})))
+            .collect();
+        // Sending another frame can mask a lost wake in the session driver.
+        let mut sessions = std::collections::BTreeSet::new();
+        for request in requests {
+            let reply = agent.wait_id(&request, Duration::from_secs(20)).await;
+            let id = reply["result"]["sessionId"].as_str().expect("session/new");
+            assert!(sessions.insert(id.to_owned()), "{reply}");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| *l == "spawn")
+                .count()
+                < sessions.len()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all session MCP servers must start");
+        for id in sessions {
+            let reply = agent.call("session/close", json!({"sessionId":id})).await;
+            assert!(reply.get("result").is_some(), "{reply}");
+        }
+        let (_, stderr, status) = agent.close().await;
+        assert!(status.success(), "{stderr}");
+        assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_closes_idle_acp_input_even_with_the_client_pipe_open() {
+    let state = tempfile::tempdir().unwrap();
+    let mock = Mock::spawn().await;
+    write_config(state.path(), &mock.url, "signal-test-secret");
+    let mut agent = Agent::spawn(Path::new(env!("CARGO_BIN_EXE_tandrio")), state.path());
+    agent.login(1, "shutdown-test").await;
+    let _session = open_session(&mut agent, state.path()).await;
+    let pid = agent.child.as_ref().unwrap().id();
+    // SAFETY: this is our unreaped child. Keep its stdin open through exit.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+    let (_, stderr, status) = agent.wait_for_exit(Duration::from_secs(8)).await;
+    assert!(status.success(), "{stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn responses_full_fork_reuses_parent_request_surface_and_delivers_structured_result() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock as HttpMock, MockServer, Request, ResponseTemplate};
@@ -581,26 +656,7 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
             config.push_str(&format!("\n[headers]\nx-fixture-private = \"{header}\"\n[query_params]\ncredential = \"{query}\"\n"));
             std::fs::write(&config_file, config).unwrap();
             let mut agent = Agent::spawn(&bin, state.path());
-            let params = if version == 1 {
-                json!({"protocolVersion": 1, "clientCapabilities": {}})
-            } else {
-                json!({"protocolVersion": 2, "info": {"name": "credential-canary", "version": "0"}, "capabilities": {}})
-            };
-            assert!(agent
-                .call("initialize", params)
-                .await
-                .get("result")
-                .is_some());
-            let login = if version == 1 {
-                "authenticate"
-            } else {
-                "auth/login"
-            };
-            assert!(agent
-                .call(login, json!({"methodId": "configured_credentials"}))
-                .await
-                .get("result")
-                .is_some());
+            agent.login(version, "credential-canary").await;
             let session = open_session(&mut agent, &cwd).await;
             let prompt = agent
                 .call(
@@ -815,6 +871,26 @@ impl Drop for DockerTerminalClient {
 }
 
 impl Agent {
+    async fn login(&mut self, version: u64, name: &str) {
+        let (params, login) = if version == 1 {
+            (
+                json!({"protocolVersion": 1, "clientCapabilities": {}}),
+                "authenticate",
+            )
+        } else {
+            (
+                json!({"protocolVersion": 2, "info": {"name": name, "version": "0"}, "capabilities": {}}),
+                "auth/login",
+            )
+        };
+        let init = self.call("initialize", params).await;
+        assert_eq!(init["result"]["protocolVersion"], version, "{init}");
+        let auth = self
+            .call(login, json!({"methodId": "configured_credentials"}))
+            .await;
+        assert!(auth.get("result").is_some(), "{auth}");
+    }
+
     fn spawn(bin: &Path, state: &Path) -> Self {
         let mut child = Command::new(bin)
             .args(["--acp", "--acp-state-dir"])
@@ -1004,15 +1080,26 @@ impl Agent {
 
     async fn close(mut self) -> (Vec<String>, String, std::process::ExitStatus) {
         drop(self.stdin.take());
-        let status = tokio::time::timeout(Duration::from_secs(20), async {
-            let mut child = self.child.take().unwrap();
-            tokio::task::spawn_blocking(move || child.wait())
-                .await
-                .unwrap()
-                .unwrap()
+        self.wait_for_exit(Duration::from_secs(20)).await
+    }
+
+    async fn wait_for_exit(
+        mut self,
+        budget: Duration,
+    ) -> (Vec<String>, String, std::process::ExitStatus) {
+        // Keep the child in the guard across cancellation and timeout.
+        let child = self.child.as_mut().unwrap();
+        let status = tokio::time::timeout(budget, async {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         })
         .await
-        .expect("agent did not exit after stdin EOF");
+        .expect("agent did not exit before the deadline");
+        self.child.take();
         let stdout = self.stdout_task.take().unwrap().await.unwrap();
         let stderr = self.stderr_task.take().unwrap().await.unwrap();
         (stdout, stderr, status)
@@ -1023,6 +1110,7 @@ impl Drop for Agent {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }

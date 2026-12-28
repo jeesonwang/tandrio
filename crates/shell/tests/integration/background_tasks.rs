@@ -106,6 +106,22 @@ struct TestSession {
     _dir: tempfile::TempDir,
 }
 
+impl TestSession {
+    async fn close(&self) {
+        crate::temp_session::retire_test_session(&self.handle).await;
+    }
+
+    async fn close_with_test_task(&self, id: &str) {
+        // A synthetic blocker has no process that can report its own exit.
+        self.handle
+            .tasks()
+            .unwrap()
+            .commit_terminal(id, TerminationReason::Exited(0), false, false, None)
+            .expect("finish test blocker");
+        self.close().await;
+    }
+}
+
 async fn spawn_session(scripts: Vec<ScriptedResponse>) -> TestSession {
     spawn_session_with_wiring(scripts, test_wiring()).await
 }
@@ -194,6 +210,7 @@ async fn item1_mode_matrix_block_until_zero_events() {
         saw_completed,
         "TaskCompleted must be emitted with Exited(0)"
     );
+    s.close().await;
 }
 
 #[tokio::test]
@@ -236,6 +253,7 @@ async fn item1_mode_matrix_block_until_zero() {
         saw_completed,
         "TaskCompleted must be emitted after block_until_ms=0 handoff"
     );
+    s.close().await;
 }
 
 #[tokio::test]
@@ -285,6 +303,7 @@ async fn item1_mode_matrix_block_until_positive_no_120s_timeout() {
         saw_completed,
         "TaskCompleted must be emitted after block_until_ms handoff"
     );
+    s.close().await;
 }
 
 #[tokio::test]
@@ -327,6 +346,7 @@ async fn item1_mode_matrix_explicit_timeout() {
         saw_timed_out,
         "TaskCompleted must report TimedOut when timeout exceeded"
     );
+    s.close().await;
 }
 
 #[test]
@@ -405,6 +425,7 @@ async fn item2_all_terminal_reasons_exited_zero() {
         .record_snapshots()
         .iter()
         .any(|r| r.observed.is_some()));
+    s.close().await;
 }
 
 #[tokio::test]
@@ -458,6 +479,7 @@ async fn item2_all_terminal_reasons_exited_nonzero() {
         .record_snapshots()
         .iter()
         .any(|r| r.observed.is_some()));
+    s.close().await;
 }
 
 #[tokio::test]
@@ -511,6 +533,7 @@ async fn item2_all_terminal_reasons_signaled() {
         .record_snapshots()
         .iter()
         .any(|r| r.observed.is_some()));
+    s.close().await;
 }
 
 #[tokio::test]
@@ -565,6 +588,7 @@ async fn item2_all_terminal_reasons_user_stopped() {
     })
     .await;
     assert!(saw_t3);
+    s.close().await;
 }
 
 #[tokio::test]
@@ -594,6 +618,7 @@ async fn item2_model_stopped_via_kill_task_tool() {
 
     let snap = tasks.record_snapshot(&task_id).unwrap();
     assert_eq!(snap.termination, Some(TerminationReason::ModelStopped));
+    s.close().await;
 }
 
 #[tokio::test]
@@ -646,6 +671,7 @@ async fn item2_natural_exit_vs_kill_task_race_single_convergence_and_already_exi
 
     let snap = tasks.record_snapshot(&task_id).unwrap();
     assert_eq!(snap.termination, Some(TerminationReason::Exited(0)));
+    s.close().await;
 }
 
 // ============================================================================
@@ -683,6 +709,7 @@ async fn item3_descendant_pipe_hold_respects_drain_cap() {
     .await;
 
     assert!(saw_completed, "Pipe hold must complete within drain cap");
+    s.close().await;
 }
 
 #[tokio::test]
@@ -718,6 +745,7 @@ async fn item3_user_stopped_drain_completes_within_budget() {
 
     let snap = tasks.record_snapshot(&task_id).unwrap();
     assert_eq!(snap.termination, Some(TerminationReason::UserStopped));
+    s.close().await;
 }
 
 #[tokio::test]
@@ -826,6 +854,7 @@ async fn item3_natural_exit_terminates_pgid_descendant_sleep_600() {
         !is_alive,
         "Detached sleep 600 descendant must be terminated before TaskCompleted commits"
     );
+    s2.close().await;
 }
 
 #[tokio::test]
@@ -924,6 +953,7 @@ async fn item4_task_started_before_task_completed_and_zero_lost_deltas() {
         combined_deltas.contains("delta-line-2"),
         "delta-line-2 must not be lost"
     );
+    s.close().await;
 }
 
 // ============================================================================
@@ -1004,6 +1034,7 @@ async fn item5_idle_wake_no_user_item_and_no_prompt_index() {
         "Only the real initial user item should exist"
     );
     assert_eq!(notice_count, 1, "One BackgroundTaskNotice must exist");
+    s.close().await;
 }
 
 #[tokio::test]
@@ -1071,6 +1102,7 @@ async fn item5_busy_deferral_and_real_user_preempts_synthetic_wake() {
         notice_pos.unwrap() < user2_pos.unwrap(),
         "Notice injected before real prompt 2"
     );
+    s.close().await;
 }
 
 #[tokio::test]
@@ -1164,6 +1196,7 @@ async fn item5_multi_task_overflow_splits_batch_keeping_remainder_pending() {
     assert_eq!(notices[0].remaining_pending, 2);
     assert_eq!(notices[1].entries.len(), 2);
     assert_eq!(notices[1].remaining_pending, 0);
+    s.close().await;
 }
 
 #[tokio::test]
@@ -1211,6 +1244,7 @@ async fn item5_auto_wake_disabled_injects_notice_on_next_user_turn() {
         notice.is_some(),
         "BackgroundTaskNotice must be delivered on next user turn"
     );
+    s.close().await;
 }
 
 #[test]
@@ -1404,6 +1438,7 @@ async fn item6_cancel_pauses_auto_wake_until_next_user_prompt() {
     assert!(items
         .iter()
         .any(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_))));
+    s.close().await;
 }
 
 // ============================================================================
@@ -1429,7 +1464,7 @@ async fn item7_log_pagination_above_64_kib() {
     for _ in 0..10 {
         store.append_chunk(&task_id, &chunk);
     }
-    store.quiesce_for_delete().await;
+    store.flush().await.unwrap();
 
     let page1 = store.read_log_page(&task_id, 0, 32768).expect("page 1");
     assert_eq!(page1.content.len(), 32768);
@@ -1444,6 +1479,7 @@ async fn item7_log_pagination_above_64_kib() {
     let page3 = store.read_log_page(&task_id, 65536, 32768).expect("page 3");
     assert_eq!(page3.content.len(), 16384);
     assert!(page3.eof);
+    s.close_with_test_task(&task_id).await;
 }
 
 #[test]
@@ -1663,6 +1699,8 @@ async fn item7_child_parent_session_isolation() {
         !saw_parent_event,
         "Child task completed event must not leak to parent session"
     );
+    parent.close().await;
+    child.close().await;
 }
 
 // ============================================================================
@@ -1819,6 +1857,7 @@ async fn item8_checkpoint_taint_background_task_non_blocking() {
     let report = rewind_and_wait(&s.handle, Some(2)).await;
     assert_eq!(report.message, "rewound");
     assert!(report.taints.contains(&CheckpointTaint::BackgroundTask));
+    s.close().await;
 }
 
 #[test]
@@ -1962,6 +2001,7 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
             final_text: "done".into()
         }
     );
+    s.close().await;
 }
 
 #[tokio::test]
@@ -2108,6 +2148,7 @@ async fn e2e_delayed_background_tasks_panel_inspects_and_kills() {
             final_text: "done".into()
         }
     );
+    s.close().await;
 }
 
 #[tokio::test]
@@ -2248,6 +2289,7 @@ async fn reopening_session_delivers_previously_pending_completion_on_next_prompt
     let items = second.items().await.unwrap();
     assert!(items.iter().any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(notice) if notice.entries.iter().any(|entry| entry.task_id == id))));
     second.shutdown().await.unwrap();
+    second.shutdown_history().await.unwrap();
 }
 
 #[tokio::test]
@@ -2432,6 +2474,7 @@ async fn bg_contract_service_backlog_one_input() {
         }
         let service_reminders = s._probe.captured_requests().len().checked_sub(1).unwrap();
         assert_eq!((service_wakes, service_reminders), (0, 0));
+        s.close().await;
     }
 }
 
@@ -2752,6 +2795,7 @@ async fn bg_contract_submit_observation_builtin() {
     ));
     assert_eq!(proof.anchor.turn_id, "tool");
     assert_eq!(tasks.undelivered_count(), 0);
+    s.close().await;
 }
 
 #[tokio::test]
@@ -2918,6 +2962,7 @@ async fn bg_contract_end_paths() {
                 1
             );
         }
+        s.close_with_test_task(&id).await;
     }
 }
 
@@ -3002,6 +3047,7 @@ async fn bg_contract_invalidated_report() {
             .unwrap()
             .observed
             .is_some());
+        s.close().await;
     }
 }
 
@@ -3097,6 +3143,7 @@ async fn bg_contract_end_paths_third_reminder_then_exit_seven() {
             .turn_id,
         "original"
     );
+    s.close().await;
 }
 
 #[tokio::test]
@@ -3139,6 +3186,7 @@ async fn bg_contract_end_paths_wait_deadline() {
     assert!(requests[1].items.iter().any(
         |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
     ));
+    s.close_with_test_task(&id).await;
 }
 
 #[tokio::test]
@@ -3209,6 +3257,7 @@ async fn assert_refusal_with_blocker(text: Option<&str>) {
         .unwrap();
     assert_eq!(report.unresolved.len(), 1);
     assert_eq!(report.unresolved[0].task_id, id);
+    s.close_with_test_task(&id).await;
 }
 
 #[tokio::test]
@@ -3275,6 +3324,7 @@ async fn bg_contract_refusal_after_veto_and_observation() {
             report.reason,
             Some(protocol::BackgroundReportReason::MissingReport)
         );
+        s.close().await;
     }
 }
 
@@ -3294,6 +3344,7 @@ async fn bg_contract_refusal_without_background_work_preserves_outcome() {
             })
         );
         assert_eq!(s._probe.captured_requests().len(), 1);
+        s.close().await;
     }
 }
 

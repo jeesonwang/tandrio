@@ -1,3 +1,4 @@
+use crate::temp_session::TempSession;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use protocol::{ApiBackend, ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
     AgentHost, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, FollowUpRoute,
-    SessionCommand, SessionEvent, SessionHandle, SessionWiring, TurnOutcome, TurnPreparation,
+    SessionCommand, SessionEvent, SessionWiring, TurnOutcome, TurnPreparation,
 };
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -49,7 +50,7 @@ fn servers(
 }
 
 struct Spawned {
-    handle: SessionHandle,
+    handle: TempSession,
     probe: ScriptedProbe,
     events: shell::SessionEventReceiver,
 }
@@ -61,7 +62,6 @@ async fn spawn_with(
 ) -> Spawned {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
-    std::mem::forget(dir);
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
@@ -74,7 +74,7 @@ async fn spawn_with(
     );
     let events = handle.subscribe().unwrap();
     Spawned {
-        handle,
+        handle: TempSession::new(handle, dir),
         probe,
         events,
     }
@@ -124,7 +124,7 @@ async fn handle_return_is_connecting_before_any_prompt() {
     );
     assert_eq!(snap.in_flight, Some(ExtensionOperationKind::Initialize));
     assert_eq!(spawned.probe.submits.load(Ordering::SeqCst), 0);
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -156,7 +156,7 @@ async fn immediate_prompt_waits_for_initialize_instead_of_sampling() {
     .await;
     assert_eq!(spawned.probe.submits.load(Ordering::SeqCst), 0);
     drop(rx);
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -206,7 +206,7 @@ async fn cancel_hanging_initialize_without_prompt() {
             final_text: "later".into()
         }
     );
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -302,7 +302,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
             final_text: "resume".into()
         }
     );
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -381,7 +381,7 @@ async fn cancel_hanging_list_changed_refresh() {
         }
     );
     assert!(spawned.handle.extension_snapshot().generation > generation);
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -428,7 +428,7 @@ async fn notify_during_refresh_does_not_block_sampling() {
         spawned.probe.submits.load(Ordering::SeqCst) >= 1,
         "model request count must be > 0 after a bounded catalog refresh"
     );
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -485,7 +485,7 @@ async fn next_prompt_after_idle_dirty_refreshes_generation() {
         after > before,
         "refresh must bump generation {before} -> {after}"
     );
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -554,14 +554,13 @@ async fn failed_refresh_removes_that_server_and_keeps_others() {
         .registrations
         .iter()
         .any(|tool| tool.tool.id() == "ok__echo"));
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
 async fn completed_refresh_applies_when_turn_cancels_at_the_same_moment() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
-    std::mem::forget(dir);
     let runtime = Arc::new(mcp::McpRuntime::new(servers([stdio("docs")]), cwd));
     runtime
         .initialize(CancellationToken::new())
@@ -607,7 +606,6 @@ async fn completed_refresh_applies_when_turn_cancels_at_the_same_moment() {
 async fn cancelled_reconnect_does_not_replace_at_same_generation() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
-    std::mem::forget(dir);
     let mut delayed = stdio("docs");
     delayed.env.insert("LIST_DELAY_MS".into(), "800".into());
     let runtime = Arc::new(mcp::McpRuntime::new(servers([delayed]), cwd));
@@ -635,25 +633,20 @@ async fn cancelled_reconnect_does_not_replace_at_same_generation() {
     };
     wait_until(|| {
         let snap = runtime.snapshot();
-        snap.generation == applied
+        snap.generation > applied
             && snap.statuses.get("docs") == Some(&McpServerStatus::Connecting)
             && snap.registrations.is_empty()
     })
     .await;
 
-    // Actor still calls apply_mcp_tools on cancelled Reconnect/Reload.
+    // Closing the old client invalidates its adapters even if the replacement
+    // is aborted. The bridge must apply that removal exactly once.
+    let removed = runtime.snapshot().generation;
     ops.apply_mcp_tools(&bridge);
-    assert_eq!(
-        ops.mcp_replace_generations(),
-        attempts_before,
-        "cancelled reconnect must not call replace_mcp_tools with a non-increasing generation ({applied}); CAS swallowing StaleGeneration would hide a wipe of {:?}",
-        runtime.snapshot().registrations
-    );
-    assert_eq!(bridge.snapshot().generation, applied);
-    assert!(
-        bridge.contains("docs__echo"),
-        "same-generation replace must not drop tools"
-    );
+    assert_eq!(bridge.snapshot().generation, removed);
+    assert!(!bridge.contains("docs__echo"));
+    ops.apply_mcp_tools(&bridge);
+    assert_eq!(ops.mcp_replace_generations(), vec![applied, removed]);
 
     cancel.cancel();
     worker.abort();
@@ -668,10 +661,11 @@ async fn cancelled_reconnect_does_not_replace_at_same_generation() {
     ops.apply_mcp_tools(&bridge);
     assert_eq!(
         ops.mcp_replace_generations(),
-        attempts_before,
-        "cancelled reload must not call replace_mcp_tools at generation {applied}"
+        vec![applied, removed],
+        "cancelled reload must not reapply generation {removed}"
     );
-    assert!(bridge.contains("docs__echo"));
+    assert_eq!(bridge.snapshot().generation, removed);
+    assert!(!bridge.contains("docs__echo"));
     let _ = runtime.shutdown().await;
 }
 
@@ -780,7 +774,7 @@ async fn prompt_during_reconnect_waits_for_extensions() {
         }
     );
     assert!(spawned.probe.submits.load(Ordering::SeqCst) >= 1);
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }
 
 #[tokio::test]
@@ -834,5 +828,5 @@ async fn no_mcp_config_does_not_start_initialize() {
         ExtensionServerStatus::Disabled
     );
     let _ = SESSION_STARTUP_DEADLINE_SECS;
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.close().await;
 }

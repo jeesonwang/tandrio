@@ -27,6 +27,9 @@ pub(crate) use receipt::{OutputTimerPermit, Receipt};
 const PIPE_BYTES: usize = 8 * 1024 * 1024;
 
 enum StdioIo {
+    #[cfg(unix)]
+    Input(std::fs::File),
+    #[cfg(not(unix))]
     Input(io::Stdin),
     #[cfg(any(unix, windows))]
     Output(std::fs::File),
@@ -95,20 +98,53 @@ impl Write for StdioIo {
 
 struct ProgressIo {
     inner: StdioIo,
-    output_receipt: Option<Receipt>,
+    receipt: Option<Receipt>,
 }
 
 impl Read for ProgressIo {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        if let (StdioIo::Input(input), Some(receipt)) = (&self.inner, &self.receipt) {
+            if bytes.is_empty() || !wait_for_stdin(input, receipt)? {
+                return Ok(0);
+            }
+        }
         self.inner.read(bytes)
     }
+}
+
+#[cfg(unix)]
+fn wait_for_stdin(input: &std::fs::File, receipt: &Receipt) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    // The peer can keep its write end open after SIGTERM. Check for a stop
+    // between bounded waits without changing the shared stdin file flags.
+    let mut fd = libc::pollfd {
+        fd: input.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while !receipt.input_stop_requested() {
+        // SAFETY: input owns the descriptor and fd is one writable pollfd.
+        let ready = unsafe { libc::poll(&mut fd, 1, 100) };
+        if ready > 0 {
+            return Ok(true);
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    Ok(false)
 }
 
 impl Write for ProgressIo {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let result = self.inner.write(bytes);
         if result.as_ref().is_ok_and(|written| *written > 0) {
-            if let Some(receipt) = &self.output_receipt {
+            if let Some(receipt) = &self.receipt {
                 receipt.note_output_progress();
             }
         }
@@ -214,7 +250,18 @@ pub(crate) fn open(
         limits,
         shutdown,
         &REAPER,
-        || Ok((StdioIo::Input(io::stdin()), open_stdout()?)),
+        || {
+            // Read unbuffered on Unix so poll also sees bytes beyond a
+            // partial pipe fill. A buffered Stdin could hide those bytes.
+            #[cfg(unix)]
+            let input = {
+                use std::os::fd::AsFd;
+                std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?)
+            };
+            #[cfg(not(unix))]
+            let input = io::stdin();
+            Ok((StdioIo::Input(input), open_stdout()?))
+        },
         || Ok(()),
     )
 }
@@ -281,12 +328,11 @@ impl BudgetedStdio {
         shutdown: CancellationToken,
         direction: usize,
     ) -> Self {
-        let output_receipt = (direction == 2).then(|| receipt.clone());
         let node = Box::new(Node {
             io: Pipe::new(
                 ProgressIo {
                     inner: io,
-                    output_receipt,
+                    receipt: Some(receipt.clone()),
                 },
                 credit,
                 DirectionCompletion {
@@ -791,7 +837,7 @@ mod tests {
         }
         let mut output = ProgressIo {
             inner: open_stdout().expect("open stdout"),
-            output_receipt: None,
+            receipt: None,
         };
         std::io::Write::write_all(&mut output, b"ACP_RAW_STDOUT_PAYLOAD_72FCB")
             .expect("write stdout probe");
@@ -1410,11 +1456,9 @@ mod tests {
         });
         let retained = budget.snapshot().bytes;
         let pending = receipt.status().pending_directions;
-        // Always physically release only our own real blocked UnixStream and
-        // wait for its actual fd EOF before reporting the ownership failure.
-        // Darwin rejects timeout setup on a socket whose peer has closed.
+        // A single half-close unblocks the reader. Sending a byte first lets
+        // the reader exit before shutdown, which fails with ENOTCONN on Darwin.
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        peer.write_all(b"x").unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         if pending != 0 {
             // The repaired implementation will resume the retained IO owner.
@@ -1514,7 +1558,6 @@ mod tests {
         input_peer
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        input_peer.write_all(b"x").unwrap();
         input_peer.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(input_peer.read(&mut byte).unwrap(), 0);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1589,7 +1632,7 @@ mod tests {
         static SERVICE: Reaper = Reaper::new();
         static ENTERED: AtomicBool = AtomicBool::new(false);
         let budget = ContentBudget::new(4, owner_bytes() * 2 + Receipt::bytes());
-        let (mut input, mut peer) = pair(3, false);
+        let (mut input, peer) = pair(3, false);
         if let StdioIo::Probe(probe) = &mut input {
             probe.entered = Some(&ENTERED);
         }
@@ -1614,7 +1657,6 @@ mod tests {
         let second = tokio::spawn(async move { second_receipt.wait().await });
         assert!(!first.is_finished());
         assert!(!second.is_finished());
-        peer.write_all(b"x").unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(1), first)
             .await

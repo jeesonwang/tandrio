@@ -326,6 +326,7 @@ async fn prepublish_cleanup_failure_keeps_intent_until_recovery_is_confirmed() {
 }
 
 #[test]
+#[ignore = "launched by the parent transaction test with a live foreign writer"]
 fn transaction_foreign_lease_process() {
     let Some(path) = std::env::var_os("CHAT_TRANSACTION_FOREIGN_PATH") else {
         return;
@@ -364,9 +365,11 @@ async fn foreign_live_writer_rejects_delete_prepare_and_fork_without_intent_side
     let home = tempfile::tempdir().unwrap();
     let (layout, workspace, id, path) = history(home.path()).await;
     let ready = home.path().join("foreign.ready");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .kill_on_drop(true)
         .args([
             "--exact",
+            "--ignored",
             "session_transactions::transaction_foreign_lease_process",
             "--test-threads=1",
         ])
@@ -377,6 +380,10 @@ async fn foreign_live_writer_rejects_delete_prepare_and_fork_without_intent_side
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !ready.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "foreign writer exited early"
+        );
         assert!(std::time::Instant::now() < deadline);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
@@ -388,7 +395,7 @@ async fn foreign_live_writer_rejects_delete_prepare_and_fork_without_intent_side
     let fork = transactions.fork(&id, descriptor.clone()).await;
     // Release even when one assertion fails; never leave a helper holding a lease.
     std::fs::write(ready.with_extension("release"), b"release").unwrap();
-    assert!(child.wait().unwrap().success());
+    assert!(child.wait().await.unwrap().success());
     assert!(
         matches!(prepare, Err(chat::ChatError::WriterActive)),
         "prepare must prove exclusive writer ownership: {prepare:?}"

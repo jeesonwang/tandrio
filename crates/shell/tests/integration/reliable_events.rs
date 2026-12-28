@@ -1,3 +1,4 @@
+use crate::temp_session::TempSession;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -193,7 +194,7 @@ fn bash_true(id: &str) -> ScriptedResponse {
 async fn spawn_reliable(
     budget: Arc<ContentBudget>,
     scripts: Vec<ScriptedResponse>,
-) -> (SessionHandle, ScriptedProbe, std::path::PathBuf) {
+) -> (TempSession, ScriptedProbe, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
@@ -208,8 +209,7 @@ async fn spawn_reliable(
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(budget),
     );
-    std::mem::forget(dir);
-    (handle, probe, cwd)
+    (TempSession::new(handle, dir), probe, cwd)
 }
 
 fn send_prompt(
@@ -879,7 +879,6 @@ async fn lagged_sampler_events_release_skipped_reservations() {
     );
     release_turn(&handle, "p-lag");
     handle.send(SessionCommand::Shutdown);
-    std::mem::forget(dir);
 }
 
 #[tokio::test]
@@ -1632,7 +1631,6 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
     let _ = timeout(Duration::from_secs(2), parent_turn).await;
     release_turn(&handle, "p-parent");
     handle.send(SessionCommand::Shutdown);
-    std::mem::forget(dir);
     assert!(
         !saw_body,
         "SubagentTranscript text larger than the content budget was delivered"
@@ -2129,7 +2127,6 @@ async fn subagent_updated_budget_ends_child_with_error() {
     let _ = timeout(Duration::from_secs(2), parent_turn).await;
     release_turn(&handle, "p-parent");
     handle.send(SessionCommand::Shutdown);
-    std::mem::forget(dir);
     assert!(
         !saw_update,
         "SubagentUpdated status text larger than the content budget was delivered"
@@ -2380,7 +2377,6 @@ async fn holding_release_queues_prompt_skill_and_subagent() {
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(budget.clone()),
     );
-    std::mem::forget(dir);
     let mut events = handle.subscribe().unwrap();
     let first_written = Arc::new(tokio::sync::Notify::new());
     let written = first_written.clone();
