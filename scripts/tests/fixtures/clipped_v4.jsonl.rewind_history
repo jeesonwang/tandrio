@@ -1,0 +1,14 @@
+{"schema_version":4}
+{"type":"identity_watermark","version":1,"namespace":"00001111222233334444555566667777","history_epoch":0,"next_sequence":4}
+{"type":"system","content":"fixture"}
+{"type":"user","content":"run","prompt_index":1}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"tool_batch_identity","version":1,"batch_id":"b:00001111222233334444555566667777:1","turn_id":"fork:00001111222233334444555566667777:2","executor_id":"clipped_v4","history_epoch":0,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"x","selected":true,"display_id":"tool:v4:00001111222233334444555566667777:10:clipped_v4:0:1","sequence":1}]}
+{"type":"tool_result","tool_call_id":"x","content":"same","acp_identity":{"version":1,"batch_id":"b:00001111222233334444555566667777:1","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:00001111222233334444555566667777:10:clipped_v4:0:1","provider_call_id":"x","source":"observed"}}
+{"type":"user","content":"run","prompt_index":2}
+{"type":"assistant","content":"progress","phase":"commentary"}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"assistant","content":"","tool_calls":[{"id":"y","name":"bash","arguments":"{}"}]}
+{"type":"tool_batch_identity","version":1,"batch_id":"b:00001111222233334444555566667777:2","turn_id":"fork:00001111222233334444555566667777:5","executor_id":"clipped_v4","history_epoch":0,"mode":"normal","assistant_count":3,"entries":[{"assistant_offset":1,"raw_index":0,"provider_call_id":"x","selected":true,"display_id":"tool:v4:00001111222233334444555566667777:10:clipped_v4:0:2","sequence":2},{"assistant_offset":2,"raw_index":0,"provider_call_id":"y","selected":true,"display_id":"tool:v4:00001111222233334444555566667777:10:clipped_v4:0:3","sequence":3}]}
+{"type":"tool_result","tool_call_id":"x","content":"same","acp_identity":{"version":1,"batch_id":"b:00001111222233334444555566667777:2","assistant_offset":1,"raw_index":0,"display_id":"tool:v4:00001111222233334444555566667777:10:clipped_v4:0:2","provider_call_id":"x","source":"observed"}}
+{"type":"tool_result","tool_call_id":"y","content":"same","acp_identity":{"version":1,"batch_id":"b:00001111222233334444555566667777:2","assistant_offset":2,"raw_index":0,"display_id":"tool:v4:00001111222233334444555566667777:10:clipped_v4:0:3","provider_call_id":"y","source":"observed"}}

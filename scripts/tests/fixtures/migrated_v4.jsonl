@@ -1,0 +1,13 @@
+{"schema_version":4}
+{"type":"identity_watermark","version":1,"namespace":"11112222333344445555666677778888","history_epoch":1,"next_sequence":3}
+{"type":"system","content":"fixture"}
+{"type":"user","content":"run","prompt_index":2}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"tool_batch_identity","version":1,"batch_id":"b:11112222333344445555666677778888:1","turn_id":"fork:11112222333344445555666677778888:2","executor_id":"migrated_v4","history_epoch":1,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"x","selected":true,"display_id":"tool:v4:11112222333344445555666677778888:11:migrated_v4:1:1","sequence":1}]}
+{"type":"tool_result","tool_call_id":"x","content":"same","acp_identity":{"version":1,"batch_id":"b:11112222333344445555666677778888:1","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:11112222333344445555666677778888:11:migrated_v4:1:1","provider_call_id":"x","source":"observed"}}
+{"type":"system_reminder","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nsummary","compaction_summary":true}
+{"type":"user","content":"again","prompt_index":3}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"tool_batch_identity","version":1,"batch_id":"b:11112222333344445555666677778888:2","turn_id":"fork:11112222333344445555666677778888:6","executor_id":"migrated_v4","history_epoch":1,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"x","selected":true,"display_id":"tool:v4:11112222333344445555666677778888:11:migrated_v4:1:2","sequence":2}]}
+{"type":"tool_result","tool_call_id":"x","content":"same","acp_identity":{"version":1,"batch_id":"b:11112222333344445555666677778888:2","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:11112222333344445555666677778888:11:migrated_v4:1:2","provider_call_id":"x","source":"observed"}}
+{"type":"turn_aborted","reason":"cancelled"}

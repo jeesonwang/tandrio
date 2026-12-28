@@ -1,0 +1,10 @@
+{"schema_version":4}
+{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":1,"next_sequence":3}
+{"type":"system","content":"fixture"}
+{"type":"user","content":"run","prompt_index":2}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"tool_batch_identity","version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:2","turn_id":"turn-2","executor_id":"executor","history_epoch":0,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"x","selected":true,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:2","sequence":2}]}
+{"type":"tool_result","tool_call_id":"x","content":"same","acp_identity":{"version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:2","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:2","provider_call_id":"x","source":"observed"}}
+{"type":"system_reminder","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nsummary","compaction_summary":true}
+{"type":"assistant","content":"Compaction completed.\n\nsummary","display":{"id":"fallback-01234567-89ab-7def-8123-456789abcdef","source":{"owner":{"session_id":"session","executor_id":null,"turn_id":null},"history_epoch":1},"fallback":"compaction_summary"}}
+{"type":"assistant","content":"continued"}

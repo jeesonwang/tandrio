@@ -1,0 +1,8 @@
+{"schema_version":3}
+{"type":"system","content":"fixture"}
+{"type":"user","content":"run","prompt_index":1}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"tool_result","tool_call_id":"x","content":"same"}
+{"type":"user","content":"run","prompt_index":2}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"tool_result","tool_call_id":"x","content":"same"}

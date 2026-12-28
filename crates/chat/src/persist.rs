@@ -3981,6 +3981,9 @@ pub mod fault {
 }
 
 #[cfg(test)]
+mod measurement_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::handle::ChatStateHandle;
