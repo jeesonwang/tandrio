@@ -230,7 +230,10 @@ fn completed(text: &str) -> ScriptedResponse {
 }
 
 fn compact_summary(marker: &str) -> ScriptedResponse {
-    completed(&format!("<summary>{marker} {}</summary>", "s".repeat(520)))
+    completed(&format!(
+        "<summary>{marker} {}</summary>",
+        sampler::scripted::summary_body(520)
+    ))
 }
 
 fn completed_with_usage(text: &str, total: u64) -> ScriptedResponse {

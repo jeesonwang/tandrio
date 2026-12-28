@@ -590,12 +590,8 @@ fn chat_sse_with_usage(text: &str, prompt_tokens: u64, completion_tokens: u64) -
     format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
 }
 
-fn valid_summary(tag: &str, repeat_words: usize) -> String {
-    let mut body = format!("{tag} ").repeat(repeat_words.max(1));
-    while body.chars().count() < 560 {
-        body.push_str(tag);
-        body.push(' ');
-    }
+fn valid_summary(tag: &str) -> String {
+    let body = format!("{tag} {}", sampler::scripted::summary_body(560));
     format!(
         "<analysis>Chronological summary.</analysis>\n\
          <summary>\n\
@@ -647,7 +643,7 @@ impl Respond for ChatResponder {
                     }
                 }));
             }
-            let body_text = valid_summary("COMPACT-SUMMARY-MARKER", 20);
+            let body_text = valid_summary("COMPACT-SUMMARY-MARKER");
             let mut resp = ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(chat_sse_with_usage(&body_text, 1200, 180));
@@ -843,6 +839,94 @@ PATH="$ORIGINAL_PATH" exec git "$@"
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_and_print_deliver_the_terminal_answer_once() {
+    let server = MockServer::start().await;
+    let replies = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(move |_: &Request| {
+            let (delta, answer) = match replies.fetch_add(1, Ordering::SeqCst) {
+                0 => ("", "TERMINAL-ONLY"),
+                1 => ("START-", "START-AND-END"),
+                2 => ("EARLIER-PROGRESS", "NEW-ANSWER"),
+                _ => ("", "PRINT-EXACTLY-ONCE"),
+            };
+            let mut body = String::new();
+            if !delta.is_empty() {
+                let chunk = serde_json::json!({
+                    "type": "response.output_text.delta", "delta": delta, "output_index": 0,
+                });
+                body.push_str(&format!("data: {chunk}\n\n"));
+            }
+            let done = serde_json::json!({
+                "type":"response.completed",
+                "response":{"status":"completed","output":[{
+                    "type":"message","role":"assistant","phase":"final_answer",
+                    "content":[{"type":"output_text","text":answer}]
+                }]}
+            });
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("{body}data: {done}\n\n"))
+        })
+        .expect(4)
+        .mount(&server)
+        .await;
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
+    let config = home.path().join(".tandrio/config.toml");
+    let responses = fs::read_to_string(&config)
+        .unwrap()
+        .replace("chat_completions", "responses");
+    fs::write(config, responses).unwrap();
+    let mut pty = PtySession::spawn(home.path(), cwd.path());
+    pty.wait_for_screen(Duration::from_secs(10), "model footer", |_, footer| {
+        footer.contains("big-model")
+    })
+    .await;
+    for (prompt, answer) in [
+        ("no deltas", "TERMINAL-ONLY"),
+        ("prefix only", "START-AND-END"),
+        ("progress first", "NEW-ANSWER"),
+    ] {
+        pty.send_line(prompt);
+        pty.wait_for_screen(Duration::from_secs(10), answer, |text, _| {
+            text.split_once(answer)
+                .is_some_and(|(_, rest)| rest.contains("Worked "))
+        })
+        .await;
+        let screen = pty.screen_text();
+        assert_eq!(screen.matches(answer).count(), 1, "{screen}");
+        assert!(!screen.contains("START-START-"), "{screen}");
+        assert!(!screen.contains("EARLIER-PROGRESSNEW-ANSWER"), "{screen}");
+    }
+    pty.exit_output().await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_tandrio"))
+            .args(["--print", "only once"])
+            .current_dir(cwd.path())
+            .env("HOME", home.path())
+            .env_remove("TANDRIO_HOME")
+            .env_remove("TANDRIO_MODEL")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "PRINT-EXACTLY-ONCE"
     );
 }
 

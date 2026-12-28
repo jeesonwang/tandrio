@@ -13,6 +13,9 @@ pub(super) fn merge_cache_overrides(
         supports_prompt_cache_key: model
             .supports_prompt_cache_key
             .or(provider.supports_prompt_cache_key),
+        allow_compaction_tool_omission: model
+            .allow_compaction_tool_omission
+            .or(provider.allow_compaction_tool_omission),
         shared_prompt_cache: model.shared_prompt_cache.or(provider.shared_prompt_cache),
         supports_prompt_cache_breakpoints: model
             .supports_prompt_cache_breakpoints
@@ -171,6 +174,8 @@ pub(crate) fn resolve_prompt_cache_detailed(
     Ok(PromptCachePolicy {
         enabled: global && local.prompt_cache.unwrap_or(true),
         supports_prompt_cache_key: openai && local.supports_prompt_cache_key.unwrap_or(default_key),
+        allow_compaction_tool_omission: api == ApiBackend::Responses
+            && local.allow_compaction_tool_omission.unwrap_or(false),
         shared_prompt_cache: local.shared_prompt_cache.unwrap_or(false),
         pinned_key: local
             .prompt_cache_key
@@ -267,6 +272,44 @@ mod tests {
         PromptCacheMode::{Explicit, Implicit},
         PromptCacheTtl::{Hours12, Minutes30},
     };
+
+    #[test]
+    fn compaction_tool_omission_is_an_explicit_responses_route_preference() {
+        let local = |flag| PromptCacheOverrides {
+            allow_compaction_tool_omission: flag,
+            ..Default::default()
+        };
+        for (provider, model, allowed) in [
+            (None, None, false),
+            (Some(true), None, true),
+            (Some(true), Some(false), false),
+            (Some(false), Some(true), true),
+        ] {
+            let merged = merge_cache_overrides(&local(provider), &local(model));
+            for api in [
+                ApiBackend::ChatCompletions,
+                ApiBackend::Messages,
+                ApiBackend::Responses,
+            ] {
+                for global in [false, true] {
+                    let policy = resolve_prompt_cache(
+                        global,
+                        &merged,
+                        api,
+                        "https://gateway.example/v1",
+                        "model",
+                        &mut vec![],
+                    )
+                    .unwrap();
+                    assert_eq!(policy.enabled, global);
+                    assert_eq!(
+                        policy.allow_compaction_tool_omission,
+                        allowed && api == ApiBackend::Responses
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn pc_route_options_validate_supported_backend_even_with_cache_disabled() {

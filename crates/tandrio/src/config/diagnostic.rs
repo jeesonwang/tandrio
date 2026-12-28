@@ -295,6 +295,7 @@ pub(super) fn invalid_field<T: serde::de::DeserializeOwned>(
             | "prompt_cache"
             | "shared_prompt_cache"
             | "supports_prompt_cache_key"
+            | "allow_compaction_tool_omission"
             | "supports_prompt_cache_breakpoints" => "true or false",
             "prompt_cache_mode" => "a string (implicit or explicit)",
             "prompt_cache_ttl" => "a string (30m or 12h)",

@@ -28,6 +28,7 @@ use tools::{
 use super::compact::{format_unconfirmed, CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
 use super::context::{ContextState, Projection};
+use super::events::AssistantDelivery;
 use super::mentions::{
     attach_for_turn, emit_attach_skip_notices, request_reads, AttachResult, MentionInput,
 };
@@ -120,7 +121,8 @@ pub(crate) struct TurnFinished {
 pub(crate) enum SampleOut {
     Response {
         response: ConversationResponse,
-        opened_text: bool,
+        delivery: AssistantDelivery,
+        clean_stop: bool,
     },
     Cancelled {
         partial: PartialSample,
@@ -147,19 +149,21 @@ impl Drop for CurrentRequestGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn persist_sample_response(
     ctx: &TurnCtx,
     anchor: chat::RequestAnchor,
+    deferred_overflow: Option<chat::usage::DeferredOverflow>,
     mut response: ConversationResponse,
     cache_trace: &sampler::CacheTraceFields,
     request_id: &str,
-    opened_text: bool,
+    delivery: AssistantDelivery,
     report_turn: Option<&str>,
 ) -> Result<Option<chat::ToolBatchRecord>, ChatError> {
     chat::validate_jsonl_items(&response.items)?;
     let display_content = ctx
         .events
-        .prepare_native_assistants(&mut response.items, opened_text)
+        .prepare_native_assistants(&mut response.items, delivery)
         .map_err(ChatError::PersistenceFailed)?;
     let batch_request = if response
         .items
@@ -204,13 +208,14 @@ async fn persist_sample_response(
     });
     let committed = ctx
         .chat
-        .commit_sample_with_batch_policy(
+        .commit_sample_with_overflow(
             anchor,
             response.items,
             response.usage.clone().unwrap_or_default(),
             &extension,
             display_content,
             batch_request,
+            deferred_overflow,
         )
         .await?;
     if let (Some(turn_id), Some(drainer)) = (report_turn, &ctx.inbox_drainer) {
@@ -273,7 +278,14 @@ async fn persist_cancelled_sample(
     chat::validate_jsonl_items(&items)?;
     let mut display_content = ctx
         .events
-        .prepare_native_assistants(&mut items, opened_text)
+        .prepare_native_assistants(
+            &mut items,
+            if opened_text {
+                AssistantDelivery::Stream { byte_offset: 0 }
+            } else {
+                AssistantDelivery::Unopened
+            },
+        )
         .map_err(ChatError::PersistenceFailed)?;
     // Transfer the stream copy's ownership through the actor mailbox.
     if let Some(mut hold) = reservation {
@@ -372,7 +384,9 @@ async fn try_hard_compact(
             }
             match kind {
                 CompactFailKind::Size => ctx.compact.suppress_sticky_for(bound_window),
-                CompactFailKind::Transient => ctx.compact.suppress_turn(),
+                CompactFailKind::Transient
+                | CompactFailKind::Quality
+                | CompactFailKind::Rejected => ctx.compact.suppress_turn(),
             }
             HardCompactAction::FallThrough
         }
@@ -2131,6 +2145,17 @@ async fn process_conversation_turn(
         .decision;
         let has_compaction_continuation = request_has_compaction_continuation(&req.items);
         let window = binding.window();
+        // A matching oversize completion is a hard preflight signal even
+        // on text-only routes and after the in-memory anchor was lost.
+        let deferred = window.and_then(|w| {
+            chat_request.ledger.deferred_overflow_tokens(
+                binding.scope(),
+                ctx.accepts_images,
+                sample_anchor.history_epoch,
+                w,
+            )
+        });
+        let estimated_input_tokens = estimated_input_tokens.max(deferred.unwrap_or_default());
         let suppressed = ctx.compact.load_for(window);
         let threshold_percent = ctx.sampler.auto_compact_threshold_percent();
         let auto = turn.allow(CompactTrigger::Auto, suppressed, estimated_input_tokens)
@@ -2142,8 +2167,9 @@ async fn process_conversation_turn(
         tracing::debug!(target: "tandrio::compaction", kind = "compaction_decision",
             session_id = ctx.executor_session_id.as_str(), turn_id = ctx.trace_turn_id().as_deref(),
             history_epoch = ctx.events.history_epoch(), estimated_input_tokens, context_window = window,
-            threshold_percent, auto, hard, suppression_mode = suppressed,
+            threshold_percent, auto, hard, deferred_overflow = deferred.is_some(), suppression_mode = suppressed,
             previous_compactions = turn.successful);
+        let mut deferred_failure = None;
         if auto || hard {
             if cancel.is_cancelled() {
                 return TurnOutcome::Cancelled;
@@ -2184,14 +2210,19 @@ async fn process_conversation_turn(
                     }
                 }
                 Ok(CompactOutcome::Failed {
-                    kind, bound_window, ..
+                    message,
+                    kind,
+                    bound_window,
                 }) => {
                     if let Some(outcome) = budget_turn_outcome(&ctx.events) {
                         return outcome;
                     }
+                    deferred_failure = Some(message);
                     match kind {
                         CompactFailKind::Size => ctx.compact.suppress_sticky_for(bound_window),
-                        CompactFailKind::Transient => ctx.compact.suppress_turn(),
+                        CompactFailKind::Transient
+                        | CompactFailKind::Quality
+                        | CompactFailKind::Rejected => ctx.compact.suppress_turn(),
                     }
                 }
                 Ok(CompactOutcome::Cancelled) => {
@@ -2210,6 +2241,7 @@ async fn process_conversation_turn(
                     if committed || terminal_undelivered {
                         return TurnOutcome::Error { message };
                     }
+                    deferred_failure = Some(message);
                     ctx.compact.suppress_turn();
                 }
                 Err(error) => request_failure!(error),
@@ -2220,6 +2252,14 @@ async fn process_conversation_turn(
         }
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
+        }
+        if deferred.is_some() {
+            // Success rebuilds the request above. Do not submit known
+            // oversized history if compaction failed or is suppressed.
+            let message = deferred_failure.unwrap_or_else(|| {
+                "The previous answer filled the context window. Compact the session, rewind, or switch models before continuing.".into()
+            });
+            stop_with!(TurnOutcome::Error { message }, Stop::ContextLimit);
         }
         if has_evidence && binding.window().is_some_and(|w| estimated_input_tokens > w) {
             stop_with!(
@@ -2504,11 +2544,12 @@ async fn process_conversation_turn(
                 .submitted(background.sample, included.as_ref().map(|r| &r.id), cut);
         }
         let at_limit = ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit);
-        let (mut response, opened_text) = match sample {
+        let (mut response, delivery, clean_stop) = match sample {
             SampleOut::Response {
                 response,
-                opened_text,
-            } => (response, opened_text),
+                delivery,
+                clean_stop,
+            } => (response, delivery, clean_stop),
             SampleOut::Cancelled {
                 partial,
                 opened_text,
@@ -2628,42 +2669,39 @@ async fn process_conversation_turn(
         };
         drop(_current);
 
-        let answer_text = if background.turn.vetoed.is_some() {
-            // Only the new final channel (or a provider without phases)
-            // qualifies after a veto. Keep all phases in the transcript.
-            response
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    ConversationItem::Assistant(a)
-                        if matches!(
-                            a.phase,
-                            None | Some(protocol::AssistantPhase::FinalAnswer)
-                        ) =>
-                    {
-                        Some(a.content.as_str())
-                    }
-                    _ => None,
-                })
-                .collect::<String>()
-        } else {
-            response.answer_text()
-        };
-        let has_visible_answer = !answer_text.trim().is_empty();
-        let is_commentary_only = !has_visible_answer
-            && response.items.iter().any(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Assistant(a)
-                        if !a.content.trim().is_empty()
-                            && a.phase
-                                .as_ref()
-                                .is_some_and(protocol::AssistantPhase::is_commentary)
-                )
-            });
         repair_assistant_tool_arguments(&mut response.items);
         let tool_calls = response.tool_calls();
         let stop_reason = response.stop_reason;
+        // Partial text is useful only as a fallback while waiting for a
+        // continuation. A veto requires a new final answer.
+        let (answer_text, unclassified) = if background.turn.vetoed.is_none()
+            && matches!(
+                stop_reason,
+                Some(StopReason::PauseTurn | StopReason::MaxTokens | StopReason::ProviderRefusal)
+            ) {
+            (response.answer_text(), false)
+        } else {
+            match response.assistant_answer() {
+                Some(protocol::AssistantAnswer::Final(text)) => (text, false),
+                // Preserve a clean stop from a provider with an unfamiliar
+                // phase, without treating it as a verified background report.
+                Some(protocol::AssistantAnswer::Unclassified(text))
+                    if clean_stop && background.turn.vetoed.is_none() =>
+                {
+                    (text, true)
+                }
+                _ => (String::new(), false),
+            }
+        };
+        let has_visible_answer = !answer_text.trim().is_empty();
+        let non_final_only = !has_visible_answer
+            && response.items.iter().any(|item| {
+                matches!(item, ConversationItem::Assistant(a) if !a.content.trim().is_empty())
+            });
+        // A confirmed stop with a usable answer needs no replacement
+        // sample. Keep the normal completion and safe-point checks below.
+        let toolless_stop = clean_stop && tool_calls.is_empty();
+        let finished_answer = toolless_stop && has_visible_answer;
         let finish_limit = if at_limit {
             Some(Stop::MaxTurns)
         } else if stop_reason == Some(StopReason::ModelContextWindowExceeded) {
@@ -2676,7 +2714,11 @@ async fn process_conversation_turn(
                 .turn_stop_log()
                 .observe(target.generation, Evidence::from_response(stop_reason));
         }
-        if stop_reason == Some(StopReason::ProviderRefusal) {
+        // A refusal without calls is terminal regardless of the background
+        // policy. Never recover it as an overflow or return a paused draft.
+        let refused = stop_reason == Some(StopReason::ProviderRefusal);
+        if refused {
+            last_paused_text = None;
             ctx.events
                 .set_stop_cause(super::events::StopCause::ProviderRefusal);
             if let Err(error) = super::file_read_history::exclude_file_read_turn(
@@ -2706,7 +2748,6 @@ async fn process_conversation_turn(
         // completion whose input already exceeds the window, or a length stop that
         // produced no output after filling at least 99% of it. Cached tokens are
         // already inside input_tokens. Compact before persisting either case.
-        let refused = checking && stop_reason == Some(StopReason::ProviderRefusal);
         let pause_turn_capped = stop_reason == Some(StopReason::PauseTurn)
             && (paused_turn_continuations >= MAX_PAUSED_TURN_CONTINUATIONS
                 || total_paused_turn_continuations >= MAX_TOTAL_PAUSED_TURN_CONTINUATIONS);
@@ -2756,7 +2797,7 @@ async fn process_conversation_turn(
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
-            if refused {
+            if checking && refused {
                 boundary = Boundary::refusal(TurnOutcome::Empty);
                 continue;
             }
@@ -2817,7 +2858,7 @@ async fn process_conversation_turn(
             }
         }
         let parent_history_len = sample_anchor.item_count as usize;
-        let complete = stop_reason != Some(StopReason::ProviderRefusal)
+        let complete = !refused
             && response
                 .usage
                 .as_ref()
@@ -2830,13 +2871,42 @@ async fn process_conversation_turn(
         if let Some(dispatcher) = &stream_dispatcher {
             dispatcher.resolve_approval_ids(&tool_calls);
         }
+        // Request-only attachments and restored reports are not stable
+        // history. Their usage must not force compaction after they go away.
+        // A tool batch can consume the last permitted request. In that case
+        // there is no final sample to supersede its measured input. Carry only
+        // proven input overflow, never the cost of generating tool arguments.
+        let last_tool_request = at_limit
+            && !tool_calls.is_empty()
+            && matches!(stop_reason, Some(StopReason::ToolCalls | StopReason::Stop));
+        let deferred_overflow = match (window, response.usage.as_ref()) {
+            (Some(window), Some(usage))
+                if attachment_row.is_none()
+                    && !restored_reports
+                    && (toolless_stop
+                        || (last_tool_request
+                            && usage.input_tokens.is_some_and(|n| n > window))) =>
+            {
+                chat::usage::DeferredOverflow::from_sample(
+                    &sample_projection.scope,
+                    sample_projection.images,
+                    sample_anchor.history_epoch,
+                    &step_surface.effective_system_prompt,
+                    &step_surface.tool_specs,
+                    window,
+                    usage,
+                )
+            }
+            _ => None,
+        };
         let committed_batch = match persist_sample_response(
             &ctx,
             sample_anchor,
+            deferred_overflow,
             response,
             &cache_trace,
             &request_id,
-            opened_text,
+            delivery,
             background
                 .turn
                 .vetoed
@@ -2886,7 +2956,7 @@ async fn process_conversation_turn(
                     TurnOutcome::Completed {
                         final_text: text.clone(),
                     }
-                } else if is_commentary_only || pause_turn_capped {
+                } else if non_final_only || pause_turn_capped {
                     TurnOutcome::Empty
                 } else {
                     TurnOutcome::Completed {
@@ -2894,11 +2964,11 @@ async fn process_conversation_turn(
                     }
                 }
             };
-            if refused {
+            if checking && refused {
                 boundary = Boundary::refusal(terminal_outcome(&None));
                 continue;
             }
-            if stop_reason != Some(StopReason::PauseTurn) {
+            if !finished_answer && !refused && stop_reason != Some(StopReason::PauseTurn) {
                 let post_revision = ctx.context_state.revision();
                 let chat_request = match ctx
                     .chat
@@ -2944,16 +3014,27 @@ async fn process_conversation_turn(
                     ctx.accepts_images,
                     token_estimate,
                 );
-                let ledger_effective = occ.used;
-                let occupancy = occ.decision;
-                let has_compaction_continuation = request_has_compaction_continuation(&req.items);
-                let over_window = window.is_some_and(|w| {
-                    if ctx.accepts_images {
-                        ledger_effective > w
-                    } else {
-                        occupancy > w
-                    }
+                // A confirmed stop can still be only a draft. In that case
+                // consume the matching overflow immediately, even on text-only
+                // routes where arbitrary historical image usage is ignored.
+                let measured_overflow = window.and_then(|w| {
+                    chat_request.ledger.deferred_overflow_tokens(
+                        binding.scope(),
+                        ctx.accepts_images,
+                        chat_request.anchor.history_epoch,
+                        w,
+                    )
                 });
+                let occupancy = occ.decision.max(measured_overflow.unwrap_or_default());
+                let has_compaction_continuation = request_has_compaction_continuation(&req.items);
+                let over_window = measured_overflow.is_some()
+                    || window.is_some_and(|w| {
+                        if ctx.accepts_images {
+                            occ.used > w
+                        } else {
+                            occupancy > w
+                        }
+                    });
                 if over_window
                     && turn.allow(
                         CompactTrigger::Hard,
@@ -3016,9 +3097,9 @@ async fn process_conversation_turn(
             }
             let capped_without_answer =
                 pause_turn_capped && !has_visible_answer && last_paused_text.is_none();
-            if stop_reason != Some(StopReason::ProviderRefusal)
+            if !refused
                 && !capped_without_answer
-                && !is_commentary_only
+                && !non_final_only
                 && !cancel.is_cancelled()
                 && is_root_primary_session(&ctx)
             {
@@ -3030,7 +3111,10 @@ async fn process_conversation_turn(
                 }
                 boundary = Boundary {
                     candidate: terminal_outcome(&last_paused_text),
-                    channel: if has_visible_answer && stop_reason != Some(StopReason::PauseTurn) {
+                    channel: if has_visible_answer
+                        && !unclassified
+                        && stop_reason != Some(StopReason::PauseTurn)
+                    {
                         ReportChannel::Final
                     } else {
                         ReportChannel::Fallback
@@ -3074,10 +3158,7 @@ async fn process_conversation_turn(
             }
         }
 
-        if stop_reason != Some(StopReason::ProviderRefusal)
-            && !cancel.is_cancelled()
-            && is_root_primary_session(&ctx)
-        {
+        if !refused && !cancel.is_cancelled() && is_root_primary_session(&ctx) {
             ctx.sampler.note_primary_success(binding.attempt());
         }
 
@@ -3264,9 +3345,10 @@ async fn process_conversation_turn(
                         continue;
                     }
                 }
-                // A settled tool group consumes its step even on refusal.
-                // Preserve an exhausted limit before closing without resampling.
-                if refused {
+                // The background checker closes a refused batch after applying
+                // its request limit. Automatic wake keeps the normal tool
+                // continuation, with the refused turn excluded from context.
+                if checking && refused {
                     boundary = Boundary::refusal(TurnOutcome::Empty);
                     continue;
                 }
@@ -3412,7 +3494,61 @@ pub(crate) struct PartialSample {
     reservation: Option<protocol::ContentReservation>,
 }
 
+enum TerminalDisplay {
+    Append,
+    Separate,
+    AlreadyShown(usize),
+}
+
 impl PartialSample {
+    /// A live display can span several assistant rows. Append only if the
+    /// delivered bytes are an exact prefix. Some endpoints omit the earlier
+    /// progress from a standalone final packet, so keep that message distinct.
+    fn terminal_display<'a>(
+        &self,
+        response: &'a ConversationResponse,
+    ) -> Option<(TerminalDisplay, impl Iterator<Item = &'a str>)> {
+        if self.truncated {
+            return None;
+        }
+        let mut seen = self.text.as_str();
+        let mut bodies = response.items.iter().filter_map(|item| match item {
+            ConversationItem::Assistant(a) if !a.content.is_empty() => Some(a.content.as_str()),
+            _ => None,
+        });
+        while let Some(body) = bodies.next() {
+            if let Some(rest) = seen.strip_prefix(body) {
+                seen = rest;
+                continue;
+            }
+            if response.items.iter().any(
+                |item| matches!(item, ConversationItem::Assistant(a) if !a.tool_calls.is_empty()),
+            ) {
+                return None;
+            }
+            let answer = response.assistant_answer()?;
+            let (target, text) = match body.strip_prefix(seen) {
+                Some(tail) => (TerminalDisplay::Append, Some(tail)),
+                None if matches!(answer, protocol::AssistantAnswer::Final(_))
+                    && response
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i, ConversationItem::Assistant(_)))
+                        .count()
+                        == 1 =>
+                {
+                    match self.text.strip_suffix(body) {
+                        Some(prefix) => (TerminalDisplay::AlreadyShown(prefix.len()), None),
+                        None => (TerminalDisplay::Separate, Some(body)),
+                    }
+                }
+                None => return None,
+            };
+            return Some((target, text.into_iter().chain(bodies)));
+        }
+        None
+    }
+
     fn append(&mut self, events: &SessionEventSender, delta: &str) -> Result<(), ()> {
         if self.truncated || delta.is_empty() {
             return Ok(());
@@ -3473,6 +3609,7 @@ pub(crate) async fn drain_sample(
     let mut pending_text: Option<HeldText> = None;
     let mut opened_text = false;
     let mut opened_thought = false;
+    let mut stream_started = false;
     let drain_cancel = loop {
         tokio::select! {
             _ = cancel.cancelled() => break drain_cancel,
@@ -3500,9 +3637,9 @@ pub(crate) async fn drain_sample(
                         if let Some(capture) = &root_text {
                             capture.lock().unwrap_or_else(|p| p.into_inner()).push(text);
                         }
-                    }
-                    if events.is_reliable() {
-                        if let SamplingEvent::TextDelta { text, .. } = &event {
+                        if events.is_reliable() {
+                            // An empty delta can clear an open message (ACP v2).
+                            // Keep it in the normal event stream.
                             if let Some(out) = append_pending_text(
                                 events,
                                 &sampler,
@@ -3516,20 +3653,78 @@ pub(crate) async fn drain_sample(
                             }
                             continue;
                         }
-                        let flushed = pending_text.is_some();
-                        if let Some(out) = flush_text(
-                            events,
-                            &sampler,
-                            cancel,
-                            request_id,
-                            &mut pending_text,
-                            &mut opened_text,
-                        ) {
-                            return out;
+                        // Native consumers receive each delta directly below.
+                        opened_text |= !text.is_empty();
+                    }
+                    let mut stream_offset = 0;
+                    let mut terminal_rows = false;
+                    let mut clean_stop = false;
+                    if let SamplingEvent::Completed { response, .. } = &event {
+                        // [DONE] and message_stop may end a stream without a
+                        // provider reason. The sampler never completes a bare
+                        // EOF or fault. Use that evidence for delivery only;
+                        // keep the raw reason for tracing and TURN_STOP.
+                        clean_stop = response.stop_reason == Some(StopReason::Stop)
+                            || (stream_started && response.stop_reason.is_none()
+                                && response.items.iter().any(|item| {
+                                    matches!(item, ConversationItem::Assistant(a) if !a.content.trim().is_empty())
+                                }));
+                        let supplement = partial.as_ref()
+                            .filter(|_| clean_stop && !cancel.is_cancelled())
+                            .and_then(|sample| sample.terminal_display(response));
+                        if let Some((target, suffix)) = supplement {
+                            match target {
+                                TerminalDisplay::Append => {}
+                                TerminalDisplay::AlreadyShown(offset) => stream_offset = offset,
+                                TerminalDisplay::Separate => {
+                                    if let Some(out) = flush_text(
+                                        events, &sampler, cancel, request_id, &mut pending_text, &mut opened_text,
+                                    ) {
+                                        return out;
+                                    }
+                                    opened_text = false;
+                                }
+                            }
+                            // With no live stream, a multiphase completion has
+                            // separate, unambiguous native message boundaries.
+                            // Publish those rows with their own IDs at commit.
+                            terminal_rows = !opened_text
+                                && pending_text.as_ref().is_none_or(|held| held.text.is_empty())
+                                && events.is_reliable()
+                                && response.items.iter().filter(|item| {
+                                    matches!(item, ConversationItem::Assistant(_))
+                                }).nth(1).is_some();
+                            if terminal_rows {
+                                // An unflushed empty prefix has no display to clear.
+                                pending_text = None;
+                            }
+                            for text in suffix {
+                                if !terminal_rows {
+                                    if let Some(out) = append_pending_text(
+                                        events, &sampler, cancel, request_id, &mut pending_text, text, None,
+                                    ) {
+                                        return out;
+                                    }
+                                }
+                                if let Some(capture) = &root_text {
+                                    capture.lock().unwrap_or_else(|p| p.into_inner()).push(text);
+                                }
+                            }
                         }
-                        if flushed {
-                            opened_thought = false;
-                        }
+                    }
+                    let flushed = pending_text.is_some();
+                    if let Some(out) = flush_text(
+                        events,
+                        &sampler,
+                        cancel,
+                        request_id,
+                        &mut pending_text,
+                        &mut opened_text,
+                    ) {
+                        return out;
+                    }
+                    if flushed {
+                        opened_thought = false;
                     }
                     if matches!(event, SamplingEvent::ReasoningDelta { .. }) && !opened_thought {
                         if let Ok(super::events::DisplayAllocation { id, source, reservation, sender }) = events.display_id(protocol::DisplayKind::Thought)
@@ -3583,7 +3778,10 @@ pub(crate) async fn drain_sample(
                                 d.push(call.clone());
                             }
                         }
+                        SamplingEvent::StreamStarted { .. } => stream_started = true,
+                        SamplingEvent::RetryAttemptStarted { .. } => stream_started = false,
                         SamplingEvent::Retrying { .. } => {
+                            stream_started = false;
                             if let Some(sample) = &mut partial {
                                 *sample = PartialSample::default();
                             }
@@ -3598,8 +3796,15 @@ pub(crate) async fn drain_sample(
                         }
                         _ => {}
                     }
+                    let delivery = if terminal_rows {
+                        AssistantDelivery::TerminalRows
+                    } else if opened_text {
+                        AssistantDelivery::Stream { byte_offset: stream_offset }
+                    } else {
+                        AssistantDelivery::Unopened
+                    };
                     if let Some(out) =
-                        handle_sample_event(event, request_id, events, &sampler, cancel, opened_text)
+                        handle_sample_event(event, request_id, events, &sampler, cancel, delivery, clean_stop)
                     {
                         drop(reservation);
                         return out;
@@ -3722,7 +3927,7 @@ fn flush_text(
     opened_text: &mut bool,
 ) -> Option<SampleOut> {
     let held = pending_text.take()?;
-    if !*opened_text && events.is_reliable() {
+    if !*opened_text {
         if let Ok(super::events::DisplayAllocation {
             id,
             source,
@@ -3802,7 +4007,8 @@ fn handle_sample_event(
     events: &SessionEventSender,
     sampler: &SamplerHandle,
     cancel: &CancellationToken,
-    opened_text: bool,
+    delivery: AssistantDelivery,
+    clean_stop: bool,
 ) -> Option<SampleOut> {
     if sampling_request_id(&event) != request_id {
         return None;
@@ -3842,7 +4048,8 @@ fn handle_sample_event(
         ),
         SamplingEvent::Completed { response, .. } => Some(SampleOut::Response {
             response,
-            opened_text,
+            delivery,
+            clean_stop,
         }),
         SamplingEvent::Error { error, .. } => Some(SampleOut::Error(error)),
         SamplingEvent::StreamStarted { .. } => deliver_session(
@@ -3903,7 +4110,7 @@ fn handle_sample_event(
 
 /// `input_tokens` already includes cache reads. Adding `cached_input_tokens`
 /// would count those tokens twice.
-fn reported_overflow_input(response: &ConversationResponse, window: u64) -> Option<u64> {
+pub(super) fn reported_overflow_input(response: &ConversationResponse, window: u64) -> Option<u64> {
     if window == 0 {
         return None;
     }
@@ -4518,7 +4725,10 @@ mod tests {
     }
 
     fn compacted_summary(marker: &str) -> String {
-        format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+        format!(
+            "<summary>\n{marker}\n{}\n</summary>",
+            sampler::scripted::summary_body(500)
+        )
     }
 
     fn completed_compact_summary(marker: &str) -> ScriptedResponse {
@@ -4612,6 +4822,7 @@ mod tests {
                 let mut forged = ConversationItem::assistant("arbitrary assistant", vec![]);
                 if let ConversationItem::Assistant(a) = &mut forged {
                     a.display = Some(protocol::NativeAssistantDisplay {
+                        fallback: None,
                         stream: None,
                         id: "forged-display".into(),
                         source: protocol::DisplaySource {
@@ -8036,7 +8247,11 @@ mod tests {
         let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
             .await
             .unwrap();
-        let (sampler, _probe) = scripted_handle_with_limits(vec![], 100_000, 100);
+        let (sampler, probe) = scripted_handle_with_limits(
+            vec![completed_compact_summary("fork handoff")],
+            100_000,
+            4096,
+        );
         let (events, _rx) = crate::session::session_event_channel();
         let bridge = Arc::new(tools::ToolBridge::new());
         let rewind = Arc::new(crate::session::RewindState::new(jsonl));
@@ -8044,7 +8259,7 @@ mod tests {
         let change_turn = crate::session::TurnCtx::idle_change_turn();
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let ctx = crate::session::TurnCtx {
+        let mut ctx = crate::session::TurnCtx {
             sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
             sampler,
             current_request_id: Arc::new(Mutex::new(None)),
@@ -8136,6 +8351,44 @@ mod tests {
         };
         let tools_out = exec.request_tools(&ctx);
         assert_eq!(tools_out, vec![spawn_spec]);
+
+        // A restored fork can still carry the old wait_agent schema. Both
+        // the actual turn and its summarizer must use the refreshed surface.
+        let inherited = Arc::make_mut(ctx.inherited_fork_surface.as_mut().unwrap());
+        inherited.tool_specs.push(protocol::ToolSpec {
+            name: "wait_agent".into(),
+            description: "stale".into(),
+            parameters: serde_json::json!({"properties":{"ids":{}, "timeout_ms":{}}}),
+        });
+        let expected = exec.request_tools(&ctx);
+        assert!(expected[1].parameters["properties"].get("ids").is_none());
+        ctx.chat
+            .push_indexed_user_message("previous".into(), 1)
+            .await
+            .unwrap();
+        ctx.chat
+            .push_item(ConversationItem::assistant("finished", vec![]))
+            .await
+            .unwrap();
+        ctx.chat
+            .push_indexed_user_message("next".into(), 2)
+            .await
+            .unwrap();
+        let _ = crate::session::compact::compact_chat(
+            &ctx,
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            &exec.tools,
+            "",
+            &std::sync::atomic::AtomicBool::new(false),
+            None,
+            crate::session::compact::CompactReason::Manual,
+        )
+        .await
+        .unwrap();
+        let captured = probe.captured_requests();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].tools, expected);
     }
 
     async fn wait_for_text_delta(events: &mut crate::SessionEventReceiver, expected_substr: &str) {

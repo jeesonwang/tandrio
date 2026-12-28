@@ -1287,6 +1287,182 @@ fn data_only_sse_and_response_done_dispatch_end_turn_and_status() {
 }
 
 #[test]
+fn empty_final_channel_cannot_promote_an_unphased_draft() {
+    let draft = serde_json::json!({"type":"message","role":"assistant",
+        "content":[{"type":"output_text","text":"draft"}]});
+    let empty = serde_json::json!({"type":"message","role":"assistant","phase":"final_answer","content":[]});
+    for (a, b) in [(&draft, &empty), (&empty, &draft)] {
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        let data = serde_json::json!({"response":{"status":"completed","output":[a,b]}});
+        apply_responses(&mut acc, "response.completed", &data.to_string());
+        let r = acc.into_response().unwrap();
+        assert_eq!(r.text(), "draft");
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.assistant_answer(), None);
+    }
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.output_item.added",
+        r#"{"output_index":0,"item":{"type":"message","id":"first"}}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.output_text.delta",
+        r#"{"output_index":0,"item_id":"first","delta":"draft"}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.output_item.added",
+        r#"{"output_index":1,"item":{"type":"message","id":"final","phase":"final_answer"}}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"response":{"status":"completed"}}"#,
+    );
+    let r = acc.into_response().unwrap();
+    assert_eq!(r.text(), "draft");
+    assert_eq!(r.assistant_answer(), None);
+}
+
+#[test]
+fn unfinished_final_keeps_its_boundary_even_when_the_body_is_omitted() {
+    let draft = serde_json::json!({"type":"message","id":"preview",
+        "content":[{"type":"output_text","text":"unphased preview"}]});
+    let final_message = serde_json::json!({"type":"message","id":"final","phase":"final_answer",
+        "content":[{"type":"output_text","text":"confirmed"}]});
+    for status in ["incomplete", "in_progress", "failed", "cancelled"] {
+        for text in ["", " \n", "unfinished"] {
+            let unfinished = serde_json::json!({"type":"message","id":"unfinished",
+                "status":status,"phase":"final_answer","content":[{"type":"output_text","text":text}]});
+            for output in [
+                vec![&draft, &unfinished],
+                vec![&unfinished, &draft],
+                vec![&draft, &unfinished, &final_message],
+            ] {
+                let mut acc = ResponsesAccumulator::new(responses_scope());
+                let data = serde_json::json!({"response":{"status":"completed","output":output}});
+                apply_responses(&mut acc, "response.completed", &data.to_string());
+                let response = acc.into_response().unwrap();
+                let expected = (output.len() == 3).then_some("confirmed");
+                assert_eq!(
+                    response.final_answer_text().as_deref(),
+                    expected,
+                    "{output:?}"
+                );
+                assert_eq!(response.assistant_answer().is_some(), expected.is_some());
+                assert_eq!(
+                    response.items.len(),
+                    output.len() - usize::from(text.is_empty())
+                );
+                assert!(response.text().contains("unphased preview"));
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_partial_only_invalidates_unphased_text_before_it() {
+    let preview =
+        serde_json::json!({"type":"message","content":[{"type":"output_text","text":"preview"}]});
+    let answer =
+        serde_json::json!({"type":"message","content":[{"type":"output_text","text":"answer"}]});
+    for partial in [
+        serde_json::json!({"type":"message","phase":"partial_answer","content":[]}),
+        serde_json::json!({"type":"message","status":"incomplete"}),
+        serde_json::json!({"type":"message","status":"failed","content":[{"type":"output_text","text":" "}]}),
+    ] {
+        for output in [vec![&preview, &partial], vec![&preview, &partial, &answer]] {
+            let mut acc = ResponsesAccumulator::new(responses_scope());
+            for (index, item) in output.iter().enumerate() {
+                let event = serde_json::json!({"output_index":index,"item":item});
+                apply_responses(&mut acc, "response.output_item.done", &event.to_string());
+            }
+            apply_responses(
+                &mut acc,
+                "response.completed",
+                r#"{"response":{"status":"completed"}}"#,
+            );
+            let response = acc.into_response().unwrap();
+            assert_eq!(
+                response.final_answer_text().as_deref(),
+                (output.len() == 3).then_some("answer"),
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_messages_keep_phase_only_from_the_same_streamed_item() {
+    let result = |added: &str, done: &str, terminal: &str| {
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        for (kind, item) in [
+            ("response.output_item.added", added),
+            ("response.output_item.done", done),
+        ] {
+            if !item.is_empty() {
+                apply_responses(
+                    &mut acc,
+                    kind,
+                    &format!(r#"{{"output_index":0,"item":{item}}}"#),
+                );
+            }
+        }
+        let response = if terminal.is_empty() {
+            r#"{"response":{"status":"completed"}}"#.to_owned()
+        } else {
+            format!(r#"{{"response":{{"status":"completed","output":[{terminal}]}}}}"#)
+        };
+        apply_responses(&mut acc, "response.completed", &response);
+        acc.into_response().unwrap().final_answer_text()
+    };
+    let draft = r#"{"type":"message","id":"a","phase":"partial_answer"}"#;
+    let working = r#"{"type":"message","id":"a","status":"in_progress"}"#;
+    let answer = r#"{"type":"message","id":"a","content":[{"type":"output_text","text":"text"}]}"#;
+    let explicit = r#"{"type":"message","id":"a","phase":"final_answer","content":[{"type":"output_text","text":"final"}]}"#;
+    let other = answer.replace(r#""id":"a""#, r#""id":"b""#);
+    assert_eq!(result(draft, "", answer), None);
+    assert_eq!(result("", draft, answer), None);
+    assert_eq!(result(draft, answer, ""), None);
+    assert_eq!(result(draft, answer, answer), None);
+    assert_eq!(result("", working, answer), None);
+    assert_eq!(result(working, "", answer).as_deref(), Some("text"));
+    assert_eq!(result(draft, draft, &other).as_deref(), Some("text"));
+    assert_eq!(result(draft, draft, explicit).as_deref(), Some("final"));
+    assert_eq!(result(draft, explicit, answer).as_deref(), Some("text"));
+}
+
+#[test]
+fn unfinished_terminal_message_is_not_a_clean_final_answer() {
+    for status in ["incomplete", "in_progress", "failed", "cancelled"] {
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        let data = serde_json::json!({"output_index":0,"item":{"type":"message","status":status,
+            "phase":"final_answer","content":[{"type":"output_text","text":"unfinished"}]}});
+        apply_responses(&mut acc, "response.output_item.done", &data.to_string());
+        apply_responses(
+            &mut acc,
+            "response.completed",
+            r#"{"response":{"status":"completed"}}"#,
+        );
+        let r = acc.into_response().unwrap();
+        assert_eq!(r.text(), "unfinished");
+        assert_eq!(r.final_answer_text(), None, "{status}");
+    }
+    // An actual length stop has a separate, validated recovery path.
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.incomplete",
+        r#"{"response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","status":"incomplete","phase":"final_answer","content":[{"type":"output_text","text":"truncated"}]}]}}"#,
+    );
+    let r = acc.into_response().unwrap();
+    assert_eq!(r.stop_reason, Some(StopReason::MaxTokens));
+    assert_eq!(r.final_answer_text().as_deref(), Some("truncated"));
+}
+
+#[test]
 fn multi_phase_toolless_messages_split_while_tool_group_stays_single_assistant() {
     // 1) Toolless multi-phase messages split into separate AssistantItems.
     let mut acc = ResponsesAccumulator::new(responses_scope());

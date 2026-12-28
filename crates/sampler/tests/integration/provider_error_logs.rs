@@ -340,6 +340,89 @@ async fn prefix_drift_warns_once_without_rewriting_or_retrying_the_request() {
 }
 
 #[tokio::test]
+async fn history_prefix_retries_compare_to_the_previous_completed_main() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let capture = global_capture();
+    let server = MockServer::start().await;
+    let sequence = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            let body = if sequence.fetch_add(1, Ordering::SeqCst) == 1 {
+                ": keepalive\n\n"
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body)
+        })
+        .expect(4)
+        .mount(&server)
+        .await;
+    let config = trace_config(&server);
+    let scope = config.provider_scope.clone();
+    let handle = SamplerHandle::spawn(config);
+    let mut rx = handle.subscribe();
+    let guard = protocol::PrefixEpochGuard::default();
+    for (index, text) in [
+        "private-history-A",
+        "private-history-B",
+        "private-history-B",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let req = ConversationRequest::new(
+            scope.clone(),
+            vec![
+                ConversationItem::system("stable"),
+                ConversationItem::user(*text),
+            ],
+            vec![],
+        );
+        let estimate = sampler::estimate_request_token_budget(&req);
+        let completed_attempt = Arc::new(std::sync::atomic::AtomicU32::default());
+        let payload = protocol::RequestPayload::from(req)
+            .with_prefix_guard(&guard, 0)
+            .with_trace_context(protocol::RequestTraceContext {
+                successful_attempt: Some(completed_attempt.clone()),
+                request_kind: "main",
+                ..Default::default()
+            });
+        handle.submit_with_token_estimate(format!("history-retry-{index}"), payload, estimate);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    SamplingEvent::Completed { .. } => break,
+                    SamplingEvent::Error { error, .. } => panic!("{error:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            completed_attempt.load(Ordering::Acquire),
+            if index == 1 { 2 } else { 1 }
+        );
+    }
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent[1].body, sent[2].body);
+    let logs = capture.0.lock().unwrap();
+    let rows: Vec<_> = logs
+        .lines()
+        .filter(|l| l.contains("history_prefix") && l.contains("history-retry-"))
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for (i, line) in rows[..2].iter().enumerate() {
+        assert!(line.contains("history-retry-1") && line.contains("matched_items=0"));
+        assert!(line.contains(&format!("attempt={}", i + 1)));
+    }
+    assert!(rows[2].contains("history-retry-2") && rows[2].contains("matched_items=1"));
+    assert!(!logs.contains("private-history-"));
+}
+
+#[tokio::test]
 async fn one_shot_failure_and_cancel_keep_separate_identifiers() {
     let capture = global_capture();
     let server = MockServer::start().await;

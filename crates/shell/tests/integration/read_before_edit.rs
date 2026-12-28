@@ -65,7 +65,7 @@ async fn file_mentions_only_authorize_requests_that_include_the_attachment() {
             response: ConversationResponse::assistant(
                 format!(
                     "<summary>\nretained attachment test\n{}\n</summary>",
-                    "x".repeat(500)
+                    sampler::scripted::summary_body(500)
                 ),
                 vec![],
             ),
@@ -1595,7 +1595,7 @@ async fn successful_compact_reconciles_file_evidence() {
             response: ConversationResponse::assistant(
                 format!(
                     "<summary>\nManual read history compact. Read archived before compaction.\n{}\n</summary>",
-                    "x".repeat(500)
+                    sampler::scripted::summary_body(500)
                 ),
                 vec![],
             ),

@@ -26,9 +26,13 @@ pub struct IdentityWatermark {
 
 impl IdentityWatermark {
     pub(crate) fn fresh(history_epoch: u64) -> Self {
+        Self::new(fresh_namespace(), history_epoch)
+    }
+
+    pub(crate) fn new(namespace: String, history_epoch: u64) -> Self {
         Self {
             version: IDENTITY_WATERMARK_VERSION,
-            namespace: fresh_namespace(),
+            namespace,
             history_epoch,
             next_sequence: 1,
         }
@@ -97,6 +101,52 @@ pub struct ToolResultBinding {
     pub display_id: String,
     pub provider_call_id: String,
     pub source: ToolResultSource,
+}
+
+impl ToolBatchRecord {
+    /// A compacted window may start after leading assistant commentary.
+    /// Every actual call must still occupy the same slot counted from the end.
+    pub(crate) fn same_call_slots(&self, retained: &Self) -> bool {
+        let Some(shift) = self.assistant_count.checked_sub(retained.assistant_count) else {
+            return false;
+        };
+        self.mode == retained.mode
+            && self.entries.len() == retained.entries.len()
+            && self.entries.iter().zip(&retained.entries).all(|(a, b)| {
+                a.assistant_offset.checked_sub(shift) == Some(b.assistant_offset)
+                    && a.raw_index == b.raw_index
+                    && a.provider_call_id == b.provider_call_id
+                    && a.selected == b.selected
+            })
+    }
+
+    pub(crate) fn same_occurrence(&self, retained: &Self) -> bool {
+        self.batch_id == retained.batch_id
+            && self.version == retained.version
+            && self.turn_id == retained.turn_id
+            && self.executor_id == retained.executor_id
+            && self.history_epoch == retained.history_epoch
+            && self.same_call_slots(retained)
+            && self
+                .entries
+                .iter()
+                .zip(&retained.entries)
+                .all(|(a, b)| a.display_id == b.display_id && a.sequence == b.sequence)
+    }
+}
+
+impl ToolResultBinding {
+    /// Both histories are validated independently. A selected display ID is
+    /// unique and bound to one slot, even if its assistant window got shorter.
+    pub(crate) fn same_occurrence(&self, retained: &Self) -> bool {
+        self.batch_id == retained.batch_id
+            && self.display_id == retained.display_id
+            && self.version == retained.version
+            && self.provider_call_id == retained.provider_call_id
+            && self.raw_index == retained.raw_index
+            && self.source == retained.source
+            && self.assistant_offset >= retained.assistant_offset
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -278,19 +328,14 @@ pub(crate) fn is_synthetic_repair(result: &protocol::ToolResultItem) -> bool {
 pub(crate) fn upgrade_legacy_observations(
     history: &mut crate::history_items::HistoryItems,
     executor: &str,
-    history_epoch: u64,
-    namespace: Option<String>,
+    watermark: IdentityWatermark,
 ) -> ChatResult<Option<IdentityWatermark>> {
     let legacy_observed = legacy_observed_calls(history);
-    if legacy_observed.is_empty() && history_epoch == 0 {
-        return Ok(None);
+    if legacy_observed.is_empty() {
+        return Ok(
+            (watermark.history_epoch != 0 || watermark.next_sequence > 1).then_some(watermark),
+        );
     }
-    let watermark = IdentityWatermark {
-        version: IDENTITY_WATERMARK_VERSION,
-        namespace: namespace.unwrap_or_else(fresh_namespace),
-        history_epoch,
-        next_sequence: 1,
-    };
     let identities = ForkToolHistory {
         legacy_observed,
         is_v4: true,

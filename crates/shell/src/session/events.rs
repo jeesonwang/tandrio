@@ -54,6 +54,9 @@ impl Clone for OutputBarrierReceipt {
 impl Drop for OutputBarrierReceipt {
     fn drop(&mut self) {
         if self.state.receipts.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // The waiter shares this state, including the sender. Close an
+            // unconfirmed channel when its last possible writer disappears.
+            self.abandon();
             self.state.receipts_dropped.notify_one();
         }
     }
@@ -282,6 +285,14 @@ pub enum SessionOperation {
     ReviewingTool,
     Compacting,
     Rewinding,
+}
+
+/// Bind native assistant rows to the display produced by this sample.
+#[derive(Clone, Copy)]
+pub(crate) enum AssistantDelivery {
+    Unopened,
+    Stream { byte_offset: usize },
+    TerminalRows,
 }
 
 /// One display allocation and its exact immutable envelope source. Keeping the
@@ -2446,7 +2457,7 @@ impl SessionEventSender {
     pub(crate) fn prepare_native_assistants(
         &self,
         items: &mut [protocol::ConversationItem],
-        mut opened_text: bool,
+        delivery: AssistantDelivery,
     ) -> Result<Option<protocol::ContentReservation>, String> {
         let policy = self.delivery_policy();
         if matches!(policy, EventDeliveryPolicy::Native) {
@@ -2478,7 +2489,12 @@ impl SessionEventSender {
         // Simultaneous response/next history copies and encoded metadata are
         // funded before claim allocates source/id copies. General history body
         // snapshot funding remains with its separate container ownership slice.
-        let shared_stream = opened_text && count > 1;
+        let mut opened_text = matches!(delivery, AssistantDelivery::Stream { .. });
+        let mut byte_offset = match delivery {
+            AssistantDelivery::Stream { byte_offset } => byte_offset,
+            _ => 0,
+        };
+        let shared_stream = opened_text && (count > 1 || byte_offset != 0);
         let bytes = count.saturating_mul(
             identity
                 .source_bytes()
@@ -2495,16 +2511,26 @@ impl SessionEventSender {
                     .map_err(|_| "content budget exceeded".to_string())
             })
             .transpose()?;
+        if matches!(delivery, AssistantDelivery::TerminalRows) {
+            // No streamed prefix owns these messages. Use the normal display
+            // allocator for each row and persist exactly the IDs it published.
+            drop(identity);
+            for item in items {
+                if let protocol::ConversationItem::Assistant(a) = item {
+                    self.deliver_terminal_row(a)?;
+                }
+            }
+            return Ok(hold);
+        }
         let mut first_display = None;
-        let mut byte_offset = 0;
         for item in items {
             if let protocol::ConversationItem::Assistant(a) = item {
                 let mut display =
                     identity.claim_native_assistant(std::mem::take(&mut opened_text))?;
                 if shared_stream {
-                    // drain_sample opens one public assistant display per sample.
-                    // Native rows keep their own identities and record which part
-                    // of that stream can cover their body during history repair.
+                    // A stream may include earlier progress missing from the
+                    // terminal packet. Keep the verified byte position so replay
+                    // can recover the native row without discarding that progress.
                     let message_id = first_display.get_or_insert_with(|| display.id.clone());
                     display.stream = Some(protocol::AssistantStreamSpan {
                         message_id: message_id.clone(),
@@ -2516,6 +2542,56 @@ impl SessionEventSender {
             }
         }
         Ok(hold)
+    }
+
+    fn deliver_terminal_row(&self, row: &mut protocol::AssistantItem) -> Result<(), String> {
+        let DisplayAllocation {
+            id,
+            source,
+            reservation,
+            sender,
+        } = self.display_id(DisplayKind::Assistant)?;
+        // The caller has reserved the native copies. The live copies carry
+        // their own funding through the writer, just like streamed deltas.
+        row.display = Some(protocol::NativeAssistantDisplay {
+            id: id.clone(),
+            source: source.clone(),
+            fallback: None,
+            stream: None,
+        });
+        if row.content.is_empty() {
+            return Ok(());
+        }
+        let budget_error = || {
+            self.note_budget_failure();
+            "content budget exceeded".to_string()
+        };
+        let body = self
+            .reserve_content(1, row.content.len())
+            .map_err(|_| budget_error())?;
+        let send = |event, hold: Option<ContentReservation>| {
+            let mut failure = None;
+            sender
+                .send_with_reservations(event, hold.into_iter().collect(), &mut failure)
+                .map_err(|error| match error {
+                    SessionSendFailure::Budget => budget_error(),
+                    SessionSendFailure::Closed => "session event channel closed".to_string(),
+                })
+        };
+        send(
+            SessionEvent::DisplayStarted {
+                id,
+                kind: DisplayKind::Assistant,
+                source,
+            },
+            reservation,
+        )?;
+        send(
+            SessionEvent::TextDelta {
+                text: row.content.clone(),
+            },
+            body,
+        )
     }
 
     pub(crate) fn native_history_position(&self, next: u64) -> Result<(), String> {
@@ -6349,6 +6425,26 @@ mod tests {
         );
         drop(receipt);
         assert!(waiter.await.is_ok());
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn output_barrier_fails_only_when_the_last_unconfirmed_receipt_is_dropped() {
+        let budget = ContentBudget::new(8, 4096);
+        let (receipt, mut waiter) = OutputBarrierReceipt::channel(Some(&budget)).unwrap();
+        let forwarded = receipt.clone();
+        drop(receipt);
+        assert_eq!(
+            waiter.receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        drop(forwarded);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiter.wait())
+                .await
+                .expect("the last consumer disappeared")
+                .is_err()
+        );
         assert_eq!(budget.snapshot().bytes, 0);
     }
 

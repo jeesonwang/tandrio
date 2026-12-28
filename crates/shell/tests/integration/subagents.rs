@@ -1040,7 +1040,10 @@ fn saw_prompt_queued(ev: &mut SessionEventReceiver, prompt_id: &str) -> bool {
 }
 
 fn summary_event() -> SamplingEvent {
-    let body = format!("<summary>\n{}\n</summary>", "y".repeat(520));
+    let body = format!(
+        "<summary>\n{}\n</summary>",
+        sampler::scripted::summary_body(520)
+    );
     SamplingEvent::Completed {
         request_id: String::new(),
         response: ConversationResponse::assistant(body, Vec::<ToolCall>::new()),

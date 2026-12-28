@@ -1550,6 +1550,7 @@ impl JsonVisit<'_> {
                     | "input_tokens"
                     | "output_tokens"
                     | "cached_input_tokens"
+                    | "uncached_input_tokens"
                     | "cache_creation_input_tokens"
                     | "total_tokens"
                     | "reasoning_tokens"
@@ -1558,6 +1559,8 @@ impl JsonVisit<'_> {
                     | "saved_tokens"
                     | "request_tokens"
                     | "request_input_tokens"
+                    | "conservative_input_tokens"
+                    | "available_output_tokens"
                     | "context_tokens"
                     | "estimated_tokens"
                     | "estimated_input_tokens"
@@ -1610,6 +1613,9 @@ impl JsonVisit<'_> {
                     | "current_backend"
                     | "input_stage"
                     | "request_kind"
+                    | "previous_request_kind"
+                    | "previous_request_id"
+                    | "projection_reason"
                     | "request_type"
                     | "stage"
                     | "phase"
@@ -1631,7 +1637,9 @@ impl JsonVisit<'_> {
 
 impl Visit for JsonVisit<'_> {
     fn record_bool(&mut self, field: &Field, value: bool) {
-        if !secret_field(field.name()) || field.name() == "cache_key_expected" {
+        if !secret_field(field.name())
+            || matches!(field.name(), "cache_key_expected" | "same_cache_key")
+        {
             self.fields.insert(field.name().into(), value.into());
         }
     }
@@ -1704,7 +1712,7 @@ struct RedactingVisit<'a> {
 
 impl Visit for RedactingVisit<'_> {
     fn record_bool(&mut self, field: &Field, value: bool) {
-        if self.cache_target && field.name() == "cache_key_expected" {
+        if self.cache_target && matches!(field.name(), "cache_key_expected" | "same_cache_key") {
             self.append(field.name(), if value { "true" } else { "false" });
         } else {
             self.record_debug(field, &value);
@@ -1727,7 +1735,10 @@ impl Visit for RedactingVisit<'_> {
         if self.cache_target
             && matches!(
                 field.name(),
-                "input_tokens" | "cached_input_tokens" | "cache_creation_input_tokens"
+                "input_tokens"
+                    | "cached_input_tokens"
+                    | "uncached_input_tokens"
+                    | "cache_creation_input_tokens"
             )
         {
             self.append(field.name(), &value.to_string());
@@ -3421,7 +3432,7 @@ headers = {{ "x-shared" = "from-model", "X-Local-Model" = "LOCAL_MODEL_CANARY" }
 fn pc_observe_trace_field_redaction() {
     use tracing::callsite::Callsite;
     let site = tracing::callsite!(name:"cache field test", kind:tracing::metadata::Kind::EVENT,
-        fields: prompt_cache_key, api_key, auth_header, input_tokens, cache_hit_percent);
+        fields: prompt_cache_key, api_key, auth_header, input_tokens, uncached_input_tokens, same_cache_key, cache_hit_percent);
     let field = |name| site.metadata().fields().field(name).unwrap();
     let secrets = vec!["credential".into()];
     for cache_target in [false, true] {
@@ -3433,6 +3444,13 @@ fn pc_observe_trace_field_redaction() {
         visitor.record_str(&field("prompt_cache_key"), "visible");
         visitor.record_u64(&field("input_tokens"), 100);
         visitor.record_f64(&field("cache_hit_percent"), 25.0);
+        visitor.record_u64(&field("uncached_input_tokens"), 75);
+        visitor.record_bool(&field("same_cache_key"), true);
+        assert_eq!(
+            visitor.fields.contains("uncached_input_tokens=75"),
+            cache_target
+        );
+        assert_eq!(visitor.fields.contains("same_cache_key=true"), cache_target);
         assert_eq!(
             visitor.fields.contains("prompt_cache_key=visible"),
             cache_target
@@ -3582,8 +3600,11 @@ fn rolling_log_records_redacted_prefix_warning_without_console_sink() {
             session_id = "s", turn_id = "t", request_id = "r", attempt = 2,
             cache_key_expected = true, cache_hit_percent = 25.5, first_token_ms = 25_u64,
             response_headers_ms = 7_u128, input_tokens = 100, cached_input_tokens = 25,
+            uncached_input_tokens = 75, same_cache_key = true,
             output_tokens = 30, total_tokens = 130, before_tokens = 100, after_tokens = 50,
             estimated_input_tokens = 98, request_input_tokens = 97, request_tokens = 96,
+            previous_request_id = "previous-private-value", retry_reason = "input_overflow",
+            quality_round = 1, stage_attempt = 2, reasoning_wire_blocks = 1,
             saved_tokens = -5, access_token = 123456, pid = 0);
         tracing::warn!(name: "static_warning", target: "tandrio::request",
             event = "spoofed", first_token_ms = "unsafe measurement", input_tokens = "sensitive",
@@ -3628,12 +3649,19 @@ fn rolling_log_records_redacted_prefix_warning_without_console_sink() {
     assert_eq!(rows[1]["turn_id"], "t");
     assert_eq!(rows[1]["request_id"], "r");
     assert_eq!(rows[1]["attempt"], 2);
+    assert_eq!(rows[1]["previous_request_id"], "previous-<redacted>");
+    assert_eq!(rows[1]["retry_reason"], "input_overflow");
+    assert_eq!(rows[1]["quality_round"], 1);
+    assert_eq!(rows[1]["stage_attempt"], 2);
+    assert_eq!(rows[1]["reasoning_wire_blocks"], 1);
     assert_eq!(rows[1]["cache_key_expected"], true);
     assert_eq!(rows[1]["cache_hit_percent"], 25.5);
     assert_eq!(rows[1]["first_token_ms"], 25);
     assert_eq!(rows[1]["response_headers_ms"], 7);
     assert_eq!(rows[1]["input_tokens"], 100);
     assert_eq!(rows[1]["cached_input_tokens"], 25);
+    assert_eq!(rows[1]["uncached_input_tokens"], 75);
+    assert_eq!(rows[1]["same_cache_key"], true);
     assert_eq!(rows[1]["output_tokens"], 30);
     assert_eq!(rows[1]["total_tokens"], 130);
     assert_eq!(rows[1]["before_tokens"], 100);

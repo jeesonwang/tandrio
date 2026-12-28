@@ -44,6 +44,9 @@ pub struct PromptCacheOverrides {
     pub prompt_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_prompt_cache_key: Option<bool>,
+    /// Opt in to changing the tool prefix on Responses summary retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_compaction_tool_omission: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_prompt_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +74,8 @@ impl std::fmt::Debug for PromptCacheOverrides {
 pub struct PromptCachePolicy {
     pub enabled: bool,
     pub supports_prompt_cache_key: bool,
+    /// Endpoint compatibility, independent of the global cache switch.
+    pub allow_compaction_tool_omission: bool,
     pub shared_prompt_cache: bool,
     pub pinned_key: Option<String>,
     pub session_header: Option<String>,
@@ -88,6 +93,7 @@ impl Default for PromptCachePolicy {
         Self {
             enabled: true,
             supports_prompt_cache_key: false,
+            allow_compaction_tool_omission: false,
             shared_prompt_cache: false,
             pinned_key: None,
             session_header: None,

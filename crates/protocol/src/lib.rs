@@ -13,7 +13,9 @@ pub mod image;
 mod model_token;
 pub use model_token::{resolve_model_identity, ModelTokenError};
 mod prefix_guard;
-pub use prefix_guard::{PrefixDiagnostic, PrefixEpochGuard};
+pub use prefix_guard::{
+    HistoryObservation, HistoryPrefixDiagnostic, PrefixDiagnostic, PrefixEpochGuard, SummaryHistory,
+};
 mod prompt_cache;
 pub mod thinking;
 pub mod types;

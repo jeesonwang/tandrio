@@ -9,11 +9,15 @@ struct RequestAllocation {
     // Rust drops fields in declaration order: actual data before its claims.
     request: ConversationRequest,
     claim: Option<ContentReservation>,
+    // Local response policy, independent of tracing and wire options.
+    preserve_pause_turn: bool,
 }
 
 /// Local correlation metadata. Never serialized, persisted or included in token estimates.
 #[derive(Clone, Default)]
 pub struct RequestTraceContext {
+    pub successful_attempt: Option<Arc<std::sync::atomic::AtomicU32>>,
+    pub summary_history: Option<crate::SummaryHistory>,
     pub session_id: String,
     pub turn_id: Option<String>,
     pub parent_session_id: Option<String>,
@@ -47,6 +51,7 @@ impl From<ConversationRequest> for RequestPayload {
             Arc::new(RequestAllocation {
                 request,
                 claim: None,
+                preserve_pause_turn: false,
             }),
             None,
             None,
@@ -86,6 +91,38 @@ impl RequestPayload {
         self
     }
 
+    /// Stage an observation of the negotiated body. Pass its actual encoded
+    /// length, or None to skip comparison when the length is unknown.
+    pub fn prepare_history_prefix(
+        &self,
+        backend: crate::ApiBackend,
+        body: &serde_json::Value,
+        kind: &str,
+        encoded_bytes: Option<usize>,
+    ) -> Option<crate::HistoryObservation> {
+        self.1
+            .as_ref()?
+            .observe_history(self, backend, body, kind, encoded_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_prefix_diagnostic(
+        &self,
+        backend: crate::ApiBackend,
+        body: &serde_json::Value,
+        kind: &str,
+    ) -> Option<crate::HistoryPrefixDiagnostic> {
+        let attempt = self.prepare_history_prefix(
+            backend,
+            body,
+            kind,
+            Some(serde_json::to_vec(body).ok()?.len()),
+        )?;
+        let diagnostic = attempt.diagnostic();
+        attempt.commit();
+        diagnostic
+    }
+
     /// Observe the final JSON once, including the negotiated provider cache format.
     pub fn prefix_diagnostic(
         &self,
@@ -114,6 +151,9 @@ impl RequestPayload {
     pub fn belongs_to(&self, budget: &Arc<ContentBudget>) -> bool {
         self.budget().is_some_and(|b| Arc::ptr_eq(b, budget))
     }
+    pub fn preserves_pause_turn(&self) -> bool {
+        self.0.preserve_pause_turn
+    }
     pub fn max_output_tokens(&self) -> Option<u32> {
         self.0.request.max_output_tokens
     }
@@ -128,6 +168,7 @@ impl RequestPayload {
             allocation: RequestAllocation {
                 request: self.0.request.clone(),
                 claim,
+                preserve_pause_turn: self.0.preserve_pause_turn,
             },
         })
     }
@@ -155,6 +196,59 @@ impl RequestBuilder {
     /// Text used in place of an omitted prefix of an attachment list.
     pub const IMAGE_OMISSION: &'static str = "(earlier image omitted due to request limits)";
 
+    /// A native ACP display copy belongs in the transcript, never in model
+    /// input. Check before copying: request construction strips display IDs.
+    pub fn is_compaction_display_copy(source: &[ConversationItem], index: usize) -> bool {
+        let Some(ConversationItem::Assistant(a)) = source.get(index) else {
+            return false;
+        };
+        let Some(display) = &a.display else {
+            return false;
+        };
+        if !a.tool_calls.is_empty() || a.phase.is_some() || display.stream.is_some() {
+            return false;
+        }
+        if let Some(kind) = display.fallback {
+            return kind == crate::NativeFallbackKind::CompactionSummary;
+        }
+
+        // Before fallback kinds were persisted, native fallbacks had a
+        // reserved ID. Concurrent deliveries can be spliced into the
+        // envelope at commit, but a new prompt or response ends the search.
+        let Some(id) = display.id.strip_prefix("fallback-") else {
+            return false;
+        };
+        if id.len() != 36
+            || !id.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                14 => b == b'7',
+                _ => b.is_ascii_hexdigit(),
+            })
+        {
+            return false;
+        }
+        let Some(body) = a.content.strip_prefix("Compaction completed.\n\n") else {
+            return false;
+        };
+        for item in source[..index].iter().rev() {
+            match item {
+                ConversationItem::SystemReminder(r) if r.compaction_summary => {
+                    return !body.is_empty()
+                        && r.content
+                            .strip_prefix(crate::CONTINUATION_PREFIX)
+                            .is_some_and(|s| s.trim() == body);
+                }
+                ConversationItem::SystemReminder(_)
+                | ConversationItem::SessionMeta(_)
+                | ConversationItem::Route(_)
+                | ConversationItem::BackgroundTaskNotice(_)
+                | ConversationItem::AgentMessage(_) => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn selected_indices<'a>(
         source: &'a [ConversationItem],
         excluded: &'a BTreeSet<u64>,
@@ -163,7 +257,7 @@ impl RequestBuilder {
         source
             .iter()
             .enumerate()
-            .filter(move |(_, item)| {
+            .filter(move |(index, item)| {
                 if let ConversationItem::User(u) = item {
                     skipping = u.prompt_index.is_some_and(|i| excluded.contains(&i));
                 }
@@ -172,7 +266,7 @@ impl RequestBuilder {
                     ConversationItem::System(_)
                         | ConversationItem::SessionMeta(_)
                         | ConversationItem::Route(_)
-                ) || !skipping
+                ) || (!skipping && !Self::is_compaction_display_copy(source, *index))
             })
             .map(|(index, _)| index)
     }
@@ -189,9 +283,41 @@ impl RequestBuilder {
             request_bytes(&request, false),
         )?;
         Ok(Self {
-            allocation: RequestAllocation { request, claim },
+            allocation: RequestAllocation {
+                request,
+                claim,
+                preserve_pause_turn: false,
+            },
         })
     }
+    /// Transfer a temporary projection reservation to the immutable request.
+    /// Reconcile actual capacities without double charging the retained rows.
+    pub fn adopt_projected(
+        request: ConversationRequest,
+        mut scratch: Option<ContentReservation>,
+    ) -> Result<Self, BudgetExceeded> {
+        if let Some(credit) = scratch.as_mut() {
+            let items = request_items(&request);
+            let bytes = request_bytes(&request, false);
+            let additional_items = items.saturating_sub(credit.items());
+            let additional_bytes = bytes.saturating_sub(credit.bytes());
+            if additional_items != 0 || additional_bytes != 0 {
+                let mut extra = credit
+                    .budget()
+                    .try_reserve(additional_items, additional_bytes)?;
+                credit.merge_owned(&mut extra)?;
+            }
+            drop(credit.split(credit.items() - items, credit.bytes() - bytes)?);
+        }
+        Ok(Self {
+            allocation: RequestAllocation {
+                request,
+                claim: scratch,
+                preserve_pause_turn: false,
+            },
+        })
+    }
+
     /// Native chat construction. Select and size borrowed source rows before the
     /// first independent history/extension/model/path/cache allocation.
     pub fn copy_model_context(
@@ -266,9 +392,19 @@ impl RequestBuilder {
             name.into()
         });
         Ok(Self {
-            allocation: RequestAllocation { request, claim },
+            allocation: RequestAllocation {
+                request,
+                claim,
+                preserve_pause_turn: false,
+            },
         })
     }
+    /// A summary must distinguish a provider pause from a completed handoff.
+    /// This policy travels with the allocation, never with the serialized DTO.
+    pub fn preserve_pause_turn(&mut self) {
+        self.allocation.preserve_pause_turn = true;
+    }
+
     pub fn freeze(self) -> RequestPayload {
         RequestPayload(Arc::new(self.allocation), None, None)
     }
@@ -337,6 +473,94 @@ impl RequestBuilder {
             );
         }
     }
+    fn refund_removed(&mut self, old_items: usize, old_bytes: usize) {
+        let items = old_items - request_items(self);
+        let bytes = old_bytes - request_bytes(self, false);
+        if let Some(claim) = &mut self.allocation.claim {
+            drop(
+                claim
+                    .split(items, bytes)
+                    .expect("removed summary storage was admitted"),
+            );
+        }
+    }
+
+    /// Only delete rows here. The chat actor repairs incomplete groups before
+    /// projection, so a summary never needs to synthesize tool results in place.
+    pub fn retain_summary_source(&mut self, keep: impl FnMut(&ConversationItem) -> bool) {
+        let old = (request_items(self), request_bytes(self, false));
+        let rows = &mut self.allocation.request.items;
+        rows.retain(keep);
+        while matches!(rows.last(), Some(ConversationItem::Reasoning(_)))
+            || matches!(rows.last(), Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty())
+        {
+            rows.pop();
+        }
+        self.refund_removed(old.0, old.1);
+    }
+
+    /// Consume a prepaid projection or the previous attempt. Retire removed
+    /// storage first, then admit the instruction, any new system row and the
+    /// entire replacement vector before allocating them.
+    pub fn into_summary(
+        mut self,
+        include_tools: bool,
+        system: Option<&str>,
+        prompt: &str,
+        replace_prompt: bool,
+    ) -> Result<Self, BudgetExceeded> {
+        let old = (request_items(&self), request_bytes(&self, false));
+        let request = &mut self.allocation.request;
+        if replace_prompt {
+            debug_assert!(matches!(
+                request.items.last(),
+                Some(ConversationItem::User(_))
+            ));
+            request.items.pop();
+        }
+        if system.is_some() {
+            request
+                .items
+                .retain(|r| !matches!(r, ConversationItem::System(_)));
+        }
+        if !include_tools {
+            request.tools = Vec::new();
+        }
+        request.tool_choice = ToolChoice::None;
+        self.refund_removed(old.0, old.1);
+        let count = 1 + usize::from(system.is_some());
+        let size = self.items.len() + count;
+        let old_capacity = self.items.capacity();
+        let growth = if size > old_capacity {
+            size * size_of::<ConversationItem>()
+        } else {
+            0
+        };
+        self.admit(
+            count,
+            growth
+                .saturating_add(prompt.len())
+                .saturating_add(system.map_or(0, str::len)),
+        )?;
+        if size > old_capacity {
+            let mut rows = Vec::with_capacity(size);
+            rows.append(&mut self.allocation.request.items);
+            self.allocation.request.items = rows;
+            self.retire_bytes(old_capacity * size_of::<ConversationItem>());
+        }
+        if let Some(system) = system {
+            self.allocation
+                .request
+                .items
+                .insert(0, ConversationItem::system(system));
+        }
+        self.allocation
+            .request
+            .items
+            .push(ConversationItem::user(prompt));
+        Ok(self)
+    }
+
     /// Replace a request-only projection, transferring the existing claim
     /// and admitting the net growth before publishing the new layout.
     pub fn replace_projected_items(
@@ -739,6 +963,107 @@ impl serde::Serialize for RequestPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_scratch_transfers_exact_capacity_and_unwinds_on_shortfall() {
+        let make = || {
+            ConversationRequest::new(
+                ProviderScope::new(crate::ApiBackend::Responses, "test", "m"),
+                vec![ConversationItem::user("evidence")],
+                vec![],
+            )
+        };
+        let n = request_bytes(&make(), false);
+        let budget = ContentBudget::new(6, n + 16);
+        for bytes in [n - 1, n + 16] {
+            let claim = budget.try_reserve(4, bytes).unwrap();
+            let builder = RequestBuilder::adopt_projected(make(), Some(claim)).unwrap();
+            assert_eq!(budget.snapshot().bytes, n);
+            assert_eq!(budget.snapshot().items, 2);
+            drop(builder);
+            assert_eq!(budget.snapshot().bytes, 0);
+        }
+        let hold = budget.try_reserve(0, 17).unwrap();
+        let claim = budget.try_reserve(4, n - 1).unwrap();
+        assert!(RequestBuilder::adopt_projected(make(), Some(claim)).is_err());
+        assert_eq!(budget.snapshot().bytes, 17);
+        drop(hold);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+
+    #[test]
+    fn compact_projection_moves_storage_and_releases_quota_even_on_failure() {
+        let raw = ConversationRequest::new(
+            ProviderScope::new(crate::ApiBackend::Responses, "test", "m"),
+            vec![ConversationItem::user("x".repeat(64 * 1024))],
+            vec![],
+        );
+        let budget = ContentBudget::new(4, 80 * 1024);
+        let builder = RequestBuilder::adopt(raw, Some(&budget)).unwrap();
+        let ConversationItem::User(user) = &builder.items[0] else {
+            panic!()
+        };
+        let ptr = user.content.as_ptr();
+        let summary = builder.into_summary(true, None, "summary", false).unwrap();
+        assert!(
+            matches!(&summary.items[0], ConversationItem::User(u) if u.content.as_ptr() == ptr)
+        );
+        assert_eq!(budget.snapshot().bytes, request_bytes(&summary, false));
+        assert_eq!(budget.snapshot().items, request_items(&summary));
+        assert!(summary
+            .into_summary(true, None, &"y".repeat(64 * 1024), true)
+            .is_err());
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+
+    #[test]
+    fn compact_filter_releases_credit_before_prompt_and_retry_reuses_the_slot() {
+        let raw = ConversationRequest::new(
+            ProviderScope::new(crate::ApiBackend::Responses, "test", "m"),
+            vec![
+                ConversationItem::user("keep"),
+                ConversationItem::user("x".repeat(4096)),
+            ],
+            vec![],
+        );
+        let budget = ContentBudget::new(request_items(&raw), request_bytes(&raw, false));
+        let mut b = RequestBuilder::adopt(raw, Some(&budget)).unwrap();
+        b.retain_summary_source(
+            |item| matches!(item,ConversationItem::User(u) if u.content=="keep"),
+        );
+        let b = b
+            .into_summary(true, None, &"z".repeat(4096), false)
+            .unwrap();
+        let b = b.into_summary(true, None, &"r".repeat(4096), true).unwrap();
+        assert_eq!(budget.snapshot().items, request_items(&b));
+        assert_eq!(budget.snapshot().bytes, request_bytes(&b, false));
+        assert_eq!(b.items.len(), 2);
+        drop(b);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn pause_policy_survives_rebuilding_without_changing_the_request() {
+        let raw = ConversationRequest::new(
+            ProviderScope::new(crate::ApiBackend::Messages, "test", "m"),
+            vec![ConversationItem::user("same payload")],
+            vec![],
+        );
+        let normal = RequestPayload::from(raw.clone());
+        let mut builder = RequestBuilder::adopt(raw, None).unwrap();
+        builder.preserve_pause_turn();
+        let summary = builder.freeze();
+        assert!(!normal.preserves_pause_turn());
+        for req in [
+            summary.clone(),
+            summary.clone().into_builder().unwrap().freeze(),
+            summary.try_to_builder().unwrap().freeze(),
+        ] {
+            assert!(req.preserves_pause_turn());
+            assert_eq!(*req, *normal);
+        }
+    }
+
     #[test]
     fn named_tool_replacement_is_admitted_before_the_old_name_is_released() {
         let provider = ProviderScope::new(crate::ApiBackend::ChatCompletions, "aa", "m");

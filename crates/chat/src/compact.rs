@@ -4,8 +4,7 @@ use protocol::{AgentMessageKind, ConversationItem, ProviderRawItem};
 
 use crate::usage::estimate_items_tokens;
 
-pub const CONTINUATION_PREFIX: &str =
-    "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n";
+pub use protocol::CONTINUATION_PREFIX;
 
 /// Local token estimate (bytes/4) kept after the last real user turn.
 pub const WORKING_TAIL_TOKEN_BUDGET: u64 = 16_000;
@@ -160,8 +159,10 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
     items.iter().enumerate().any(|(i, item)| match item {
         ConversationItem::User(_) if item.is_environment_context() => false,
         ConversationItem::User(_) => anchor != Some(i),
-        ConversationItem::Assistant(_)
-        | ConversationItem::ToolResult(_)
+        ConversationItem::Assistant(_) => {
+            !protocol::RequestBuilder::is_compaction_display_copy(items, i)
+        }
+        ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
         ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_) => {
@@ -203,8 +204,9 @@ pub fn assemble_compacted_history_with(
     }
     if let Some(index) = last_turn_anchor_index(items) {
         out.push(items[index].clone());
-        out.extend(select_working_tail(
-            &items[index + 1..],
+        out.extend(select_working_tail_from(
+            items,
+            index + 1,
             options.tail_token_budget,
         ));
     }
@@ -251,7 +253,15 @@ pub fn fit_conversation_to_budget(
     conversation: Vec<ConversationItem>,
     max_tokens: u64,
 ) -> Vec<ConversationItem> {
-    if estimate_items_tokens(&conversation) <= max_tokens {
+    fit_items(conversation, max_tokens, false)
+}
+
+fn fit_items(
+    conversation: Vec<ConversationItem>,
+    max_tokens: u64,
+    working_tail: bool,
+) -> Vec<ConversationItem> {
+    if !working_tail && estimate_items_tokens(&conversation) <= max_tokens {
         return drop_orphan_tool_results(conversation);
     }
     let mut head: Vec<ConversationItem> = Vec::new();
@@ -263,7 +273,11 @@ pub fn fit_conversation_to_budget(
     let mut remaining = budget;
     let mut start = body.len();
     for i in (0..body.len()).rev() {
-        let cost = item_tokens(&body[i]);
+        let cost = if working_tail {
+            working_bytes(&body[i]).div_ceil(4) as u64
+        } else {
+            item_tokens(&body[i])
+        };
         if cost > remaining {
             break;
         }
@@ -273,12 +287,130 @@ pub fn fit_conversation_to_budget(
     while start < body.len() && matches!(body[start], ConversationItem::ToolResult(_)) {
         start += 1;
     }
+    if working_tail {
+        let safe = complete_working_start(&body, start);
+        if safe > start && safe == body.len() {
+            return head;
+        }
+        start = safe;
+    }
     if start < body.len() {
         head.extend(body.into_iter().skip(start));
+    } else if working_tail {
+        head.extend(recover_working_tail(body, budget));
     } else {
         head.extend(recover_truncated_tail_unit(body, budget));
     }
     drop_orphan_tool_results(head)
+}
+
+// A stored preview keeps one complete invocation and its metadata. Never
+// attach a control record or a full-file read proof to shortened text.
+fn previewable_tool(item: &protocol::ToolResultItem) -> bool {
+    item.control.is_none()
+        && item
+            .display
+            .as_ref()
+            .is_none_or(|d| d.get("file_read_evidence").is_none())
+}
+
+fn recover_working_tail(mut body: Vec<ConversationItem>, budget: u64) -> Vec<ConversationItem> {
+    match body.last() {
+        Some(ConversationItem::ToolResult(_)) => {}
+        Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty() => return Vec::new(),
+        // Only Chat Completions can keep a shortened stand-alone text
+        // thought. Never truncate a signed block or a backend invocation.
+        Some(ConversationItem::Reasoning(r))
+            if r.scope.backend != protocol::ApiBackend::ChatCompletions =>
+        {
+            return Vec::new()
+        }
+        Some(ConversationItem::BackendToolCall(_)) => return Vec::new(),
+        _ => return recover_truncated_tail_unit(body, budget),
+    }
+    let [.., ConversationItem::Assistant(a), ConversationItem::ToolResult(r)] = body.as_slice()
+    else {
+        return Vec::new();
+    };
+    let start = body.len() - 2;
+    if !previewable_tool(r)
+        || a.tool_calls.len() != 1
+        || a.tool_calls[0].id != r.tool_call_id
+        || complete_working_start(&body, start) != start
+        || r.content
+            .rsplit_once("\n[... truncated ")
+            .is_some_and(|(_, end)| {
+                end.strip_suffix(" bytes ...]")
+                    .is_some_and(|n| n.parse::<usize>().is_ok())
+            })
+    {
+        return Vec::new();
+    }
+    // Only the text can shrink. Leave the cost of any images untouched.
+    let fixed = item_tokens(&body[start + 1]).saturating_sub(r.content.len().div_ceil(4) as u64);
+    let remaining = budget
+        .saturating_sub(item_tokens(&body[start]))
+        .saturating_sub(fixed);
+    if remaining <= (MARKER_RESERVE / 4) as u64 {
+        return Vec::new();
+    }
+    let remaining = if crate::usage::dense_tool_bytes(&r.content) > 0 {
+        remaining / 4
+    } else {
+        remaining
+    };
+    if remaining <= (MARKER_RESERVE / 4) as u64 {
+        return Vec::new();
+    }
+    let result = body.pop().unwrap();
+    vec![
+        body.pop().unwrap(),
+        truncate_item_to_tokens(result, remaining),
+    ]
+}
+
+/// A preview occupies the last position before the host summary. Compare
+/// both the complete invocation and the exact byte cut produced by this
+/// writer. A later result with the same ID is still a separate occurrence.
+pub(crate) fn same_retained_item(
+    source: &[ConversationItem],
+    i: usize,
+    live: &[ConversationItem],
+    j: usize,
+) -> bool {
+    if source[i] == live[j] {
+        return true;
+    }
+    let (ConversationItem::ToolResult(old), ConversationItem::ToolResult(short)) =
+        (&source[i], &live[j])
+    else {
+        return false;
+    };
+    if !matches!(live.get(j + 1), Some(ConversationItem::SystemReminder(r)) if r.compaction_summary)
+        || i == 0
+        || j == 0
+        || source[i - 1] != live[j - 1]
+        || !matches!(&live[j-1], ConversationItem::Assistant(a)
+            if a.tool_calls.len() == 1 && a.tool_calls[0].id == short.tool_call_id)
+        || !previewable_tool(old)
+        || !previewable_tool(short)
+        || old.tool_call_id != short.tool_call_id
+        || old.ok != short.ok
+        || old.images != short.images
+        || old.display != short.display
+        || old.outcome != short.outcome
+    {
+        return false;
+    }
+    let Some((prefix, marker)) = short.content.rsplit_once("\n[... truncated ") else {
+        return false;
+    };
+    let bytes = prefix.len().next_multiple_of(4);
+    !prefix.is_empty()
+        && prefix.len().saturating_add(MARKER_RESERVE) < old.content.len()
+        && old.content.starts_with(prefix)
+        && floor_char_boundary_idx(&old.content, bytes) == prefix.len()
+        && marker == format!("{} bytes ...]", old.content.len() - prefix.len())
 }
 
 fn recover_truncated_tail_unit(
@@ -500,11 +632,12 @@ fn truncate_assistant_to_bytes(item: &mut protocol::AssistantItem, max_bytes: us
     }
 }
 
+const MARKER_RESERVE: usize = 64;
+
 fn truncate_text_to_bytes(s: &str, max_bytes: usize) -> Option<String> {
     if s.len() <= max_bytes {
         return None;
     }
-    const MARKER_RESERVE: usize = 64;
     let keep = max_bytes.saturating_sub(MARKER_RESERVE);
     let mut end = keep.min(s.len());
     while end > 0 && !s.is_char_boundary(end) {
@@ -628,7 +761,7 @@ pub fn fit_skeleton_working_tail(
     let fitted = if max_tokens <= protected {
         Vec::new()
     } else {
-        fit_conversation_to_budget(keepable, max_tokens - protected)
+        fit_items(keepable, max_tokens - protected, true)
     };
 
     let mut out = prefix;
@@ -643,50 +776,131 @@ pub fn fit_skeleton_working_tail(
     out
 }
 
+fn working_bytes(row: &ConversationItem) -> usize {
+    let extra = match row {
+        ConversationItem::ToolResult(t) => {
+            crate::usage::dense_tool_bytes(&t.content).saturating_mul(3)
+        }
+        _ => 0,
+    };
+    crate::usage::estimate_items_bytes(std::iter::once(row)).saturating_add(extra)
+}
+
 pub fn select_working_tail(tail: &[ConversationItem], max_tokens: u64) -> Vec<ConversationItem> {
-    let keepable: Vec<ConversationItem> = tail
+    select_working_tail_from(tail, 0, max_tokens)
+}
+
+/// A concurrent followup may become the turn anchor between a continuation
+/// reminder and its legacy display. Check provenance against the full history.
+pub fn select_working_tail_from(
+    items: &[ConversationItem],
+    start: usize,
+    max_tokens: u64,
+) -> Vec<ConversationItem> {
+    let keepable: Vec<&ConversationItem> = items
         .iter()
-        .filter(|item| is_keepable_tail_item(item))
-        .cloned()
+        .enumerate()
+        .skip(start)
+        .filter(|(index, item)| {
+            is_keepable_tail_item(item)
+                && !protocol::RequestBuilder::is_compaction_display_copy(items, *index)
+        })
+        .map(|(_, item)| item)
         .collect();
     if keepable.is_empty() || max_tokens == 0 {
         return Vec::new();
     }
-    if estimate_items_tokens(&keepable) <= max_tokens {
-        return drop_orphan_tool_results(keepable);
-    }
-
+    // Price the suffix once, including dense tool output. A four-byte
+    // estimate for every token retained entire numeric files repeatedly.
+    let mut left = max_tokens.saturating_mul(4);
     let mut start = keepable.len();
     for index in (0..keepable.len()).rev() {
-        if estimate_items_tokens(&keepable[index..]) <= max_tokens {
-            start = index;
-        } else {
+        let Some(rest) = left.checked_sub(working_bytes(keepable[index]) as u64) else {
             break;
-        }
+        };
+        left = rest;
+        start = index;
     }
     while start < keepable.len() && matches!(keepable[start], ConversationItem::ToolResult(_)) {
         start += 1;
     }
-    if start >= keepable.len() {
-        return Vec::new();
+    let start = complete_working_start(&keepable, start);
+    drop_orphan_tool_results(keepable.into_iter().skip(start).cloned().collect())
+}
+
+// The two cuts serve different purposes. A summarizer may inspect a
+// truncated pair. A persisted tail must not split the batch across calls.
+fn complete_working_start<T: std::borrow::Borrow<ConversationItem>>(
+    items: &[T],
+    start: usize,
+) -> usize {
+    // A retained native tool call may depend on a preceding signed
+    // thought or server-side reasoning block. A cut through either is a
+    // cut through the sample, even if all tool results would still fit.
+    let cut_call = items[..start]
+        .iter()
+        .map(|r| r.borrow())
+        .rev()
+        .take_while(|row| {
+            !matches!(
+                row,
+                ConversationItem::User(_)
+                    | ConversationItem::TurnAborted(_)
+                    | ConversationItem::ToolResult(_)
+            )
+        })
+        .any(|row| {
+            matches!(row, ConversationItem::Assistant(a) if !a.tool_calls.is_empty())
+                || matches!(
+                    row,
+                    ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)
+                )
+        });
+    if !cut_call {
+        return start;
     }
-    drop_orphan_tool_results(keepable[start..].to_vec())
+    // If a single sample spans multiple assistant rows and a call was cut,
+    // the remaining rows cannot claim its batch or be replayed independently.
+    let mut kept_call = false;
+    let mut after = start;
+    for (i, row) in items.iter().enumerate().skip(start) {
+        match row.borrow() {
+            ConversationItem::User(_) | ConversationItem::TurnAborted(_) => break,
+            ConversationItem::Assistant(_) if after != start => break,
+            ConversationItem::Assistant(a) => kept_call |= !a.tool_calls.is_empty(),
+            ConversationItem::ToolResult(_) if !kept_call => break,
+            ConversationItem::ToolResult(_) => after = i + 1,
+            _ => {}
+        }
+    }
+    after
 }
 
 fn drop_orphan_tool_results(items: Vec<ConversationItem>) -> Vec<ConversationItem> {
+    // IDs may be reused by later samples. Only preceding calls in the
+    // current group can justify retaining a result after a cut.
     let mut ids = BTreeSet::new();
-    for item in &items {
-        let ConversationItem::Assistant(assistant) = item else {
-            continue;
-        };
-        for call in &assistant.tool_calls {
-            ids.insert(call.id.clone());
-        }
-    }
+    let mut saw_result = false;
     items
         .into_iter()
         .filter(|item| match item {
-            ConversationItem::ToolResult(result) => ids.contains(&result.tool_call_id),
+            ConversationItem::User(_) | ConversationItem::TurnAborted(_) => {
+                ids.clear();
+                saw_result = false;
+                true
+            }
+            ConversationItem::Assistant(a) => {
+                if saw_result {
+                    ids.clear();
+                    saw_result = false;
+                }
+                ids.extend(a.tool_calls.iter().map(|call| call.id.clone()));
+                true
+            }
+            ConversationItem::ToolResult(result) => {
+                saw_result = true;
+                ids.contains(&result.tool_call_id)
+            }
             _ => true,
         })
         .collect()
@@ -812,12 +1026,84 @@ pub(crate) struct HistoryPosition {
     pub(crate) environment: bool,
 }
 
+/// Remember verified legacy provenance on copies that are about to lose
+/// the original display ID (fork) or the matching reminder (rewind).
+pub(crate) fn mark_summary_copy(item: &mut ConversationItem) {
+    if let ConversationItem::Assistant(a) = item {
+        if let Some(display) = &mut a.display {
+            display.fallback = Some(protocol::NativeFallbackKind::CompactionSummary);
+        }
+    }
+}
+
+// A legacy rewind sidecar can outlive the live file's V4 upgrade. Compare
+// actual payloads under unique user anchors before sharing any identities.
+pub(crate) fn legacy_compaction_overlap<'a>(
+    archive: &'a [ConversationItem],
+    live: &'a [ConversationItem],
+) -> Option<impl Iterator<Item = (usize, usize)> + Clone + 'a> {
+    fn payload(
+        rows: &[ConversationItem],
+        start: usize,
+    ) -> impl DoubleEndedIterator<Item = usize> + Clone + '_ {
+        (start..rows.len()).filter(move |&i| {
+            !skip_rewind_history_item(&rows[i])
+                && !matches!(rows[i], ConversationItem::Route(_))
+                && !protocol::RequestBuilder::is_compaction_display_copy(rows, i)
+        })
+    }
+    fn unique(rows: &[ConversationItem], user: &ConversationItem) -> Option<usize> {
+        let anchor = rewind_user_index(user)?;
+        let mut matches = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| rewind_user_index(row) == Some(anchor));
+        let (i, row) = matches.next()?;
+        (row == user && matches.next().is_none()).then_some(i)
+    }
+    let mut boundaries = live.iter().enumerate().filter_map(|(i, row)| {
+        matches!(row, ConversationItem::SystemReminder(r) if r.compaction_summary).then_some(i)
+    });
+    let boundary = boundaries.next()?;
+    if boundaries.next().is_some() {
+        return None;
+    }
+    let b = last_turn_anchor_index(&live[..boundary])?;
+    unique(live, &live[b])?;
+    let a = unique(archive, &live[b])?;
+    let last = last_turn_anchor_index(archive)?;
+    let end = if last == a {
+        boundary
+    } else {
+        // A later capture can commit before the next summary fails. Only
+        // extend the match past the summary if a later numbered prompt proves
+        // which execution was captured, even for byte-identical tool calls.
+        let later = unique(live, &archive[last])?;
+        unique(archive, &archive[last])?;
+        if last < a || later <= boundary {
+            return None;
+        }
+        payload(live, later).nth(payload(archive, last + 1).count())? + 1
+    };
+    let old = payload(archive, a + 1).rev();
+    let new = payload(&live[..end], b + 1).rev();
+    let mut suffix = old.clone();
+    if !new.clone().all(|j| suffix.next().is_some_and(|i| same_retained_item(archive, i, live, j)))
+        || suffix.any(|i| matches!(&archive[i], ConversationItem::User(u) if !u.interjection)
+            || matches!(&archive[i], ConversationItem::AgentMessage(m) if m.kind == AgentMessageKind::Followup))
+    {
+        return None;
+    }
+    Some(old.zip(new))
+}
+
 fn extend_merged_rewind_tail_positions(
     archive: &[ConversationItem],
     live: &[ConversationItem],
     out: &mut Vec<HistoryPosition>,
     archive_tail: Vec<HistoryPosition>,
     live_tail: Vec<HistoryPosition>,
+    same_identity: &dyn Fn(usize, usize) -> bool,
 ) {
     let at = |p: HistoryPosition| {
         if p.live {
@@ -826,9 +1112,83 @@ fn extend_merged_rewind_tail_positions(
             &archive[p.index]
         }
     };
-    let equal = |a: &[HistoryPosition], b: &[HistoryPosition]| {
-        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| at(*a) == at(*b))
+    let same = |a: &HistoryPosition, b: &HistoryPosition| {
+        if same_retained_item(archive, a.index, live, b.index) {
+            return same_identity(a.index, b.index);
+        }
+        // A retried capture can compare a promoted archive copy to the
+        // original legacy display. Require the same native occurrence.
+        let (ConversationItem::Assistant(x), ConversationItem::Assistant(y)) = (at(*a), at(*b))
+        else {
+            return false;
+        };
+        x.content == y.content
+            && protocol::RequestBuilder::is_compaction_display_copy(archive, a.index)
+            && protocol::RequestBuilder::is_compaction_display_copy(live, b.index)
+            && x.display
+                .as_ref()
+                .zip(y.display.as_ref())
+                .is_some_and(|(x, y)| x.id == y.id && x.source == y.source)
     };
+    let equal = |a: &[HistoryPosition], b: &[HistoryPosition]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+    };
+    // Only the working tail *before* the host's summary is copied. Routes
+    // move to the end of the envelope and ACP display copies stay in the
+    // archive. Neither should interrupt the match or disappear from replay.
+    if let Some(boundary) = live
+        .iter()
+        .rposition(|row| matches!(row, ConversationItem::SystemReminder(r) if r.compaction_summary))
+    {
+        let cut = live_tail.partition_point(|p| p.index < boundary);
+        let (copied, later) = live_tail.split_at(cut);
+        let payload = |p: &HistoryPosition| {
+            let source = if p.live { live } else { archive };
+            !matches!(at(*p), ConversationItem::Route(_))
+                && !protocol::RequestBuilder::is_compaction_display_copy(source, p.index)
+        };
+        if copied.iter().any(payload)
+            || later
+                .first()
+                .is_some_and(|p| matches!(at(*p), ConversationItem::Route(_)))
+        {
+            // A capture may have succeeded before a failed rewrite. In that
+            // case some of the later rows are already archived as well.
+            // Only a relocated copy of the active route can be skipped.
+            // Earlier route transitions remain in their original positions.
+            let mut later = later;
+            if let Some(p) = later
+                .first()
+                .filter(|p| matches!(at(**p), ConversationItem::Route(_)))
+            {
+                if archive
+                    .iter()
+                    .rev()
+                    .find(|r| matches!(r, ConversationItem::Route(_)))
+                    == Some(at(*p))
+                {
+                    later = &later[1..];
+                }
+            }
+            for overlap in (0..=archive_tail.len().min(later.len())).rev() {
+                let (earlier, suffix) = archive_tail.split_at(archive_tail.len() - overlap);
+                if !equal(suffix, &later[..overlap]) {
+                    continue;
+                }
+                let mut prior = earlier.iter().rev().filter(|p| payload(p));
+                if copied
+                    .iter()
+                    .rev()
+                    .filter(|p| payload(p))
+                    .all(|b| prior.next().is_some_and(|a| same(a, b)))
+                {
+                    out.extend(archive_tail);
+                    out.extend_from_slice(&later[overlap..]);
+                    return;
+                }
+            }
+        }
+    }
     if archive_tail.is_empty()
         || live_tail.len() >= archive_tail.len()
             && equal(&archive_tail, &live_tail[..archive_tail.len()])
@@ -875,6 +1235,7 @@ fn collect_filtered_positions(
 fn rewind_positions_by_agent_message(
     archive: &[ConversationItem],
     live: &[ConversationItem],
+    same_identity: &dyn Fn(usize, usize) -> bool,
 ) -> Vec<HistoryPosition> {
     let live_after_fork = live_after_fork_index(live);
     let Some(last_archive_msg_pos) = archive
@@ -889,7 +1250,14 @@ fn rewind_positions_by_agent_message(
                 let mut out = Vec::with_capacity(archive.len() + live.len() + 2);
                 let tail = collect_filtered_positions(archive, false, 0, archive.len());
                 let current = collect_filtered_positions(live, true, live_after_fork, live.len());
-                extend_merged_rewind_tail_positions(archive, live, &mut out, tail, current);
+                extend_merged_rewind_tail_positions(
+                    archive,
+                    live,
+                    &mut out,
+                    tail,
+                    current,
+                    same_identity,
+                );
                 return out;
             }
             return (0..live.len())
@@ -958,7 +1326,14 @@ fn rewind_positions_by_agent_message(
         let archive_tail =
             collect_filtered_positions(archive, false, archive_shared_pos + 1, archive.len());
         let live_tail = collect_filtered_positions(live, true, live_shared_pos + 1, live.len());
-        extend_merged_rewind_tail_positions(archive, live, &mut out, archive_tail, live_tail);
+        extend_merged_rewind_tail_positions(
+            archive,
+            live,
+            &mut out,
+            archive_tail,
+            live_tail,
+            same_identity,
+        );
         return out;
     }
 
@@ -996,7 +1371,14 @@ fn rewind_positions_by_agent_message(
     }
 
     let live_tail = collect_filtered_positions(live, true, live_after_fork, live.len());
-    extend_merged_rewind_tail_positions(archive, live, &mut out, archive_tail, live_tail);
+    extend_merged_rewind_tail_positions(
+        archive,
+        live,
+        &mut out,
+        archive_tail,
+        live_tail,
+        same_identity,
+    );
     out
 }
 
@@ -1019,6 +1401,15 @@ pub(crate) fn rewind_positions(
     archive: &[ConversationItem],
     live: &[ConversationItem],
     overlay: bool,
+) -> Vec<HistoryPosition> {
+    rewind_positions_with_identities(archive, live, overlay, &|_, _| true)
+}
+
+pub(crate) fn rewind_positions_with_identities(
+    archive: &[ConversationItem],
+    live: &[ConversationItem],
+    overlay: bool,
+    same_identity: &dyn Fn(usize, usize) -> bool,
 ) -> Vec<HistoryPosition> {
     let at = |p: HistoryPosition| {
         if p.live {
@@ -1052,7 +1443,14 @@ pub(crate) fn rewind_positions(
                 index,
                 environment: false,
             }));
-            extend_merged_rewind_tail_positions(archive, live, &mut out, archive_tail, live_tail);
+            extend_merged_rewind_tail_positions(
+                archive,
+                live,
+                &mut out,
+                archive_tail,
+                live_tail,
+                same_identity,
+            );
         } else if let Some(start) = live
             .iter()
             .position(|item| rewind_user_index(item).is_some_and(|i| i > last))
@@ -1063,7 +1461,7 @@ pub(crate) fn rewind_positions(
                     .iter()
                     .any(|item| rewind_agent_message_id(item).is_some())
             {
-                out = rewind_positions_by_agent_message(archive, live);
+                out = rewind_positions_by_agent_message(archive, live, same_identity);
             } else {
                 out.extend((0..=a).map(|index| HistoryPosition {
                     live: false,
@@ -1080,6 +1478,7 @@ pub(crate) fn rewind_positions(
                         &mut out,
                         archive_tail,
                         current,
+                        same_identity,
                     );
                 } else {
                     out.extend(archive_tail);
@@ -1101,7 +1500,7 @@ pub(crate) fn rewind_positions(
                 .iter()
                 .any(|item| rewind_agent_message_id(item).is_some())
             {
-                out = rewind_positions_by_agent_message(archive, live);
+                out = rewind_positions_by_agent_message(archive, live, same_identity);
             } else if live[live_after_fork..].iter().any(task_history_item) {
                 out.extend((0..=a).map(|index| HistoryPosition {
                     live: false,
@@ -1109,7 +1508,14 @@ pub(crate) fn rewind_positions(
                     environment: false,
                 }));
                 let current = collect_filtered_positions(live, true, live_after_fork, live.len());
-                extend_merged_rewind_tail_positions(archive, live, &mut out, archive_tail, current);
+                extend_merged_rewind_tail_positions(
+                    archive,
+                    live,
+                    &mut out,
+                    archive_tail,
+                    current,
+                    same_identity,
+                );
             } else {
                 out.extend((0..archive.len()).map(|index| HistoryPosition {
                     live: false,
@@ -1119,7 +1525,7 @@ pub(crate) fn rewind_positions(
             }
         }
     } else {
-        out = rewind_positions_by_agent_message(archive, live);
+        out = rewind_positions_by_agent_message(archive, live, same_identity);
     }
     // A shortened copy is not a second delivery. Preserve the original
     // entries and their positions in the archive, even for synthetic turns.
@@ -1291,6 +1697,472 @@ pub fn overlay_live_envelope(
 mod tests {
     use super::*;
     use protocol::ToolCall;
+
+    fn summary_fallback(kind: Option<protocol::NativeFallbackKind>) -> ConversationItem {
+        let mut item = ConversationItem::assistant("Compaction completed.\n\nkept summary", vec![]);
+        let ConversationItem::Assistant(a) = &mut item else {
+            unreachable!()
+        };
+        a.display = Some(protocol::NativeAssistantDisplay {
+            id: crate::native_fallback_display_id(),
+            source: protocol::DisplaySource {
+                owner: protocol::ExecutionOwner {
+                    session_id: "session".into(),
+                    executor_id: Some("session".into()),
+                    turn_id: Some("turn".into()),
+                },
+                history_epoch: 1,
+            },
+            stream: None,
+            fallback: kind,
+        });
+        item
+    }
+
+    async fn compact_in_place(chat: &crate::ChatStateHandle, concurrent: bool) {
+        let snapshot = chat.snapshot_for_compact().await.unwrap();
+        let candidate = assemble_compacted_history(&snapshot.items, "kept summary").unwrap();
+        if concurrent {
+            chat.append_background_task_notice(protocol::BackgroundTaskNoticeDraft {
+                delivery_id: "background".into(),
+                entries: vec![],
+                remaining_pending: 0,
+                summary: "done".into(),
+            })
+            .await
+            .unwrap();
+            chat.append_agent_message(protocol::AgentMessageDraft {
+                message_id: "agent".into(),
+                sender_session_id: "worker".into(),
+                sender_path: "/root/worker".into(),
+                recipient_session_id: "session".into(),
+                recipient_path: "/root".into(),
+                kind: AgentMessageKind::Message,
+                turn_id: None,
+                status: None,
+                body: "done".into(),
+                background_tasks: None,
+                truncated: false,
+            })
+            .await
+            .unwrap();
+        }
+        chat.capture_rewind_history(&snapshot.items).await.unwrap();
+        assert!(
+            chat.commit_compact(
+                snapshot,
+                candidate,
+                crate::CompactCommitBudget {
+                    context_window: 65536,
+                    estimate: std::sync::Arc::new(estimate_items_tokens),
+                }
+            )
+            .await
+            .unwrap()
+            .applied
+        );
+    }
+
+    #[tokio::test]
+    async fn consecutive_compactions_replay_each_v4_batch_and_display_once() {
+        for route in [false, true] {
+            for legacy in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("replay.jsonl");
+                std::fs::write(
+                    &path,
+                    include_bytes!(
+                        "../../../scripts/tests/fixtures/compacted_v4.jsonl.rewind_history"
+                    ),
+                )
+                .unwrap();
+                let chat = crate::ChatStateHandle::load(path.clone(), "fixture".into())
+                    .await
+                    .unwrap();
+                if route {
+                    chat.append_route(protocol::RouteItem {
+                        provider: "test".into(),
+                        model: "model".into(),
+                        thinking: None,
+                    })
+                    .await
+                    .unwrap();
+                }
+                let original = chat.replay_history_bundle().await.unwrap();
+                compact_in_place(&chat, false).await;
+                chat.push_item(summary_fallback(
+                    (!legacy).then_some(protocol::NativeFallbackKind::CompactionSummary),
+                ))
+                .await
+                .unwrap();
+                chat.push_item(ConversationItem::assistant("continued", vec![]))
+                    .await
+                    .unwrap();
+                // Simulate a captured archive whose first rewrite did not commit.
+                chat.capture_rewind_history(&chat.items().await.unwrap())
+                    .await
+                    .unwrap();
+                compact_in_place(&chat, false).await;
+                chat.push_item(summary_fallback(Some(
+                    protocol::NativeFallbackKind::CompactionSummary,
+                )))
+                .await
+                .unwrap();
+                let check = |b: &crate::ReplayHistoryBundle| {
+                    assert_eq!(b.tool_batches, original.tool_batches);
+                    assert_eq!(b.tool_result_bindings, original.tool_result_bindings);
+                    assert_eq!(b.observed_calls().len(), 2);
+                    assert_eq!(
+                        b.items
+                            .iter()
+                            .filter(|x| matches!(x, ConversationItem::Route(_)))
+                            .count(),
+                        usize::from(route)
+                    );
+                    let texts: Vec<_> = b
+                        .items
+                        .iter()
+                        .filter_map(|r| match r {
+                            ConversationItem::Assistant(a) if !a.content.is_empty() => {
+                                Some(a.content.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        texts,
+                        [
+                            "Compaction completed.\n\nkept summary",
+                            "continued",
+                            "Compaction completed.\n\nkept summary"
+                        ]
+                    );
+                };
+                check(&chat.replay_history_bundle().await.unwrap());
+                chat.shutdown_history().await.unwrap();
+                drop(chat);
+                let restored = crate::ChatStateHandle::load(path, "fixture".into())
+                    .await
+                    .unwrap();
+                check(&restored.replay_history_bundle().await.unwrap());
+                let visible = restored.model_context_items().await.unwrap();
+                assert_eq!(
+                    crate::retained_compaction_summary(&visible).as_deref(),
+                    Some("kept summary")
+                );
+                assert!(!visible.iter().any(|r| matches!(r,ConversationItem::Assistant(a) if a.content.starts_with("Compaction completed."))));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_summary_survives_notices_recovery_and_fork_id_remapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            protocol::WorkspaceIdentity::new("test".into(), dir.path().to_owned(), vec![]).unwrap();
+        let layout = crate::SessionStorageLayout {
+            root: dir.path().to_owned(),
+        };
+        let (id, path) = crate::create_session(&layout, &workspace).unwrap();
+        let chat = crate::ChatStateHandle::spawn(path.clone(), "system".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("user".into(), 1)
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::assistant("real", vec![]))
+            .await
+            .unwrap();
+        compact_in_place(&chat, true).await;
+        chat.push_item(summary_fallback(None)).await.unwrap();
+        chat.shutdown_history().await.unwrap();
+        drop(chat);
+        let source = std::fs::read(&path).unwrap();
+        let fork = crate::SessionTransactions::new(layout)
+            .fork(
+                &id,
+                crate::SessionDescriptor {
+                    session_id: uuid::Uuid::now_v7().to_string(),
+                    workspace,
+                    title: None,
+                    updated_at: "2026-12-27T00:00:00Z".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+        for (path, remapped) in [(path, false), (fork.path, true)] {
+            let restored = crate::ChatStateHandle::load(path, "system".into())
+                .await
+                .unwrap();
+            let raw = restored.items().await.unwrap();
+            let visible = restored.model_context_items().await.unwrap();
+            assert_eq!(raw.len(), visible.len() + 1);
+            let mut followup = raw.to_vec();
+            for row in &mut followup {
+                if let ConversationItem::AgentMessage(message) = row {
+                    message.kind = AgentMessageKind::Followup;
+                }
+            }
+            let selected = prepare_compact_history(followup.clone());
+            assert_eq!(
+                assemble_compacted_history(&followup, "next").unwrap(),
+                assemble_compacted_history(&selected, "next").unwrap()
+            );
+            assert_eq!(
+                visible.iter().filter(|r| r.notice_seq().is_some()).count(),
+                2
+            );
+            let Some(ConversationItem::Assistant(a)) = raw.last() else {
+                panic!("missing display")
+            };
+            let display = a.display.as_ref().unwrap();
+            assert_eq!(display.id.starts_with("fork-"), remapped);
+            assert_eq!(
+                display.fallback,
+                remapped.then_some(protocol::NativeFallbackKind::CompactionSummary)
+            );
+            let replay = restored.replay_history_bundle().await.unwrap();
+            assert_eq!(
+                replay
+                    .items
+                    .iter()
+                    .filter(|r| matches!(r,ConversationItem::Assistant(row)
+                if row.content==a.content && row.display.as_ref().is_some_and(|d|d.id==display.id)))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn empty_working_tail_replays_relocated_route_and_both_summaries_once() {
+        let route = ConversationItem::Route(protocol::RouteItem {
+            provider: "test".into(),
+            model: "model".into(),
+            thinking: None,
+        });
+        let display = || summary_fallback(Some(protocol::NativeFallbackKind::CompactionSummary));
+        let mut archive = vec![
+            ConversationItem::system("system"),
+            ConversationItem::indexed_user("prompt", 1),
+            route.clone(),
+            display(),
+            ConversationItem::assistant("continued", vec![]),
+        ];
+        let mut live = assemble_compacted_history_with(
+            &archive,
+            "kept summary",
+            CompactAssembleOptions {
+                tail_token_budget: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let next = display();
+        live.extend([route, next.clone()]);
+        let merged = merge_rewind_history(&archive, &live);
+        archive.push(next);
+        assert_eq!(merged, archive);
+        assert_eq!(merge_rewind_history(&merged, &live), archive);
+    }
+
+    #[test]
+    fn compaction_fallback_is_display_only_after_reload_and_during_recompaction() {
+        use protocol::NativeFallbackKind;
+        for kind in [None, Some(NativeFallbackKind::CompactionSummary)] {
+            let history = vec![
+                ConversationItem::system("system"),
+                ConversationItem::indexed_user("last", 1),
+            ];
+            let mut items = assemble_compacted_history(&history, "kept summary").unwrap();
+            items.push(ConversationItem::system_reminder("extra"));
+            items.push(ConversationItem::Route(protocol::RouteItem {
+                provider: "provider".into(),
+                model: "model".into(),
+                thinking: None,
+            }));
+            let visible = items.clone();
+            items.push(summary_fallback(kind));
+            let saved = serde_json::to_vec(&items).unwrap();
+            let loaded: Vec<ConversationItem> = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(loaded, items);
+            assert!(!is_compactable(&loaded));
+            assert_eq!(prepare_compact_history(loaded.clone()), visible);
+            for backend in [
+                protocol::ApiBackend::ChatCompletions,
+                protocol::ApiBackend::Messages,
+                protocol::ApiBackend::Responses,
+            ] {
+                let request = protocol::RequestBuilder::copy_model_context(
+                    &loaded,
+                    &BTreeSet::new(),
+                    protocol::ProviderScope::new(backend, "provider", "model"),
+                    vec![],
+                    "",
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(request.items, visible);
+                let wire = match backend {
+                    protocol::ApiBackend::ChatCompletions => {
+                        protocol::encode_chat_completions(&request)
+                    }
+                    protocol::ApiBackend::Messages => protocol::messages::encode_messages(&request),
+                    protocol::ApiBackend::Responses => {
+                        protocol::responses::encode_responses(&request)
+                    }
+                }
+                .unwrap()
+                .to_string();
+                assert_eq!(wire.matches("kept summary").count(), 1);
+                assert!(!wire.contains("Compaction completed."));
+            }
+            assert_eq!(
+                assemble_compacted_history(&loaded, "new summary").unwrap(),
+                assemble_compacted_history(&visible, "new summary").unwrap()
+            );
+            assert_eq!(
+                crate::omit_excluded_turns(&loaded, &BTreeSet::from([1])),
+                vec![visible[0].clone(), visible[4].clone()]
+            );
+            let mut usage = crate::TokenLedger {
+                usage_anchor_item_count: visible.len() as u64,
+                authoritative_total: Some(200),
+                ..Default::default()
+            };
+            usage.restore_against_items(&loaded);
+            assert_eq!(usage.authoritative_total, Some(200));
+            assert_eq!(usage.estimated_since_model, 0);
+            let seed = crate::TokenLedger::reseeded_for_items(&loaded);
+            assert_eq!(
+                seed.estimate_at_last_response,
+                estimate_items_tokens(&visible)
+            );
+            assert_eq!(seed.usage_anchor_item_count, loaded.len() as u64);
+        }
+    }
+
+    #[test]
+    fn compaction_fallback_never_suppresses_similar_dialog_or_notices() {
+        let mut history = assemble_compacted_history(
+            &[
+                ConversationItem::system("sys"),
+                ConversationItem::indexed_user("last", 1),
+            ],
+            "kept summary",
+        )
+        .unwrap();
+        let legacy = summary_fallback(None);
+        let same_text = "Compaction completed.\n\nkept summary";
+        let mut ordinary = legacy.clone();
+        let ConversationItem::Assistant(a) = &mut ordinary else {
+            unreachable!()
+        };
+        a.display.as_mut().unwrap().id = "ordinary-reply".into();
+        let mut changed = legacy.clone();
+        let ConversationItem::Assistant(a) = &mut changed else {
+            unreachable!()
+        };
+        a.content.push_str(" plus a real answer");
+        for row in [
+            ConversationItem::assistant(same_text, vec![]),
+            ConversationItem::user(same_text),
+            summary_fallback(Some(protocol::NativeFallbackKind::Notice)),
+            ordinary,
+            changed,
+        ] {
+            history.push(row);
+            assert_eq!(
+                crate::omit_excluded_turns(&history, &BTreeSet::new()),
+                history
+            );
+            history.pop();
+        }
+        history.push(ConversationItem::indexed_user("new prompt", 2));
+        history.push(legacy.clone());
+        assert_eq!(
+            crate::omit_excluded_turns(&history, &BTreeSet::new()),
+            history
+        );
+        let untrusted = vec![
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}kept summary")),
+            legacy,
+        ];
+        assert_eq!(
+            crate::omit_excluded_turns(&untrusted, &BTreeSet::new()),
+            untrusted
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_fallback_preserves_history_and_projected_tool_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let chat = crate::ChatStateHandle::spawn(path, "system".into())
+            .await
+            .unwrap();
+        let mut rows = assemble_compacted_history(
+            &[
+                ConversationItem::system("system"),
+                ConversationItem::indexed_user("last", 1),
+            ],
+            "kept summary",
+        )
+        .unwrap();
+        rows.remove(0); // The file-backed chat already has its system message.
+        rows.push(summary_fallback(Some(
+            protocol::NativeFallbackKind::CompactionSummary,
+        )));
+        for (id, tool) in [("a", "list_dir"), ("b", "list_dir"), ("c", "tool_search")] {
+            rows.push(ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: id.into(),
+                    name: tool.into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            let mut result = ConversationItem::tool_result(id, "listing".repeat(30));
+            if let ConversationItem::ToolResult(r) = &mut result {
+                r.ok = Some(true);
+                r.outcome = Some(protocol::InvocationOutcome::Succeeded);
+                r.display = Some(serde_json::json!({
+                    "type":"list", "data":{"truncated":false},
+                    "executed_tool":{"version":1,"name":tool,"origin":"builtin","bridged":false}
+                }));
+            }
+            rows.push(result);
+        }
+        chat.push_items_batch(rows).await.unwrap();
+        let raw = chat.items().await.unwrap();
+        let visible = chat.model_context_items().await.unwrap();
+        assert_eq!(raw.len(), visible.len() + 1);
+        assert_eq!(
+            chat.working_replay_bundle(false).await.unwrap().0.items,
+            raw
+        );
+        let (projected, _) = chat.model_context_usage_snapshot().await.unwrap();
+        let built = chat
+            .build_request(
+                vec![],
+                protocol::ProviderScope::new(protocol::ApiBackend::Responses, "test", "model"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(built.anchor.item_count, raw.len() as u64);
+        assert_eq!(built.request.items, projected.as_ref());
+        assert_eq!(
+            built.observed_tool_search_rows.as_slice(),
+            &[projected.len() - 1]
+        );
+        assert!(
+            matches!(&projected[projected.len()-3],ConversationItem::ToolResult(r)
+            if r.content.starts_with("[list_dir unchanged]"))
+        );
+        assert_eq!(chat.items().await.unwrap(), raw);
+    }
 
     #[test]
     fn compact_and_rewind_preserve_creation_source_and_manual_rename_without_overwriting_title() {
@@ -2122,6 +2994,210 @@ mod tests {
         assert!(!out.iter().any(|item| {
             matches!(item, ConversationItem::Assistant(a) if a.content.len() > 100)
         }));
+    }
+
+    #[test]
+    fn compact_working_tail_never_splits_signed_thinking_from_tools() {
+        for backend in [
+            protocol::ApiBackend::Responses,
+            protocol::ApiBackend::Messages,
+            protocol::ApiBackend::ChatCompletions,
+        ] {
+            let thought = ConversationItem::Reasoning(protocol::ReasoningItem {
+                scope: protocol::ProviderScope::new(backend, "test", "m"),
+                text: Some("a".repeat(8192)),
+                encrypted: Some("signature".into()),
+                id: Some("rs_1".into()),
+                raw: None,
+                duration_ms: None,
+            });
+            let (call, result) = tool_pair("one", "ok");
+            let (next, answer) = tool_pair("two", "next result");
+            let tail = vec![thought, call, result, next.clone(), answer.clone()];
+            let small = estimate_items_tokens(&tail[1..]) + 16;
+            assert_eq!(
+                select_working_tail(&tail, small),
+                vec![next.clone(), answer.clone()]
+            );
+            let mut history = vec![
+                ConversationItem::system("s"),
+                ConversationItem::indexed_user("q", 1),
+            ];
+            history.extend(tail.clone());
+            let skeleton = assemble_compacted_history(&history, "done").unwrap();
+            let overhead =
+                estimate_items_tokens(&skeleton[..2]) + item_tokens(skeleton.last().unwrap());
+            let fitted = fit_skeleton_working_tail(skeleton, small + overhead);
+            assert_eq!(&fitted[2..fitted.len() - 1], &[next, answer]);
+            assert!(select_working_tail(&tail[..3], small).is_empty());
+            assert_eq!(select_working_tail(&tail, 16_000), tail);
+        }
+    }
+
+    #[test]
+    fn compact_dense_tail_price_does_not_change_ordinary_ledger_or_text() {
+        let (call, result) = tool_pair("read", "12345678 ".repeat(1400));
+        assert_eq!(item_tokens(&result), 3150);
+        assert_eq!(working_bytes(&result), 50400);
+        let tagged = format!("{}验收代码 = V77，超时 37 秒", "12345678 ".repeat(1400));
+        assert_eq!(crate::usage::dense_tool_bytes(&tagged), tagged.len());
+        let (_, plain) = tool_pair("read", "a".repeat(12600));
+        assert_eq!(working_bytes(&plain), 12600);
+        let tail = vec![call.clone(), result.clone(), call.clone(), result.clone()];
+        assert_eq!(select_working_tail(&tail, 16_000), vec![call, result]);
+    }
+
+    #[test]
+    fn both_working_tail_cuts_keep_only_whole_tool_groups() {
+        let (large, first) = tool_pair("a", "a result");
+        let ConversationItem::Assistant(mut large) = large else {
+            unreachable!()
+        };
+        large.content = "progress".repeat(1024);
+        let (second, last) = tool_pair("b", "b result");
+        let (later, result) = tool_pair("b", "later result");
+        let mut group = vec![ConversationItem::Assistant(large), second, first, last];
+        let complete = group.clone();
+        let later = vec![later, result];
+        for expected in [vec![], later.clone()] {
+            group.truncate(complete.len());
+            group.extend_from_slice(&expected);
+            let tail_budget = estimate_items_tokens(&group[1..]) + 16;
+            assert_eq!(select_working_tail(&group, tail_budget), expected);
+            let mut history = vec![
+                ConversationItem::system("sys"),
+                ConversationItem::indexed_user("ask", 1),
+            ];
+            history.extend(group.clone());
+            let skeleton = assemble_compacted_history(&history, "summary").unwrap();
+            let protected =
+                estimate_items_tokens(&skeleton[..2]) + item_tokens(skeleton.last().unwrap());
+            let fitted = fit_skeleton_working_tail(skeleton, protected + tail_budget);
+            assert_eq!(&fitted[2..fitted.len() - 1], expected.as_slice());
+        }
+        assert_eq!(select_working_tail(&complete, u64::MAX), complete);
+    }
+
+    #[test]
+    fn an_orphan_cannot_borrow_a_later_call_with_the_same_provider_id() {
+        let (call, result) = tool_pair("same", "real");
+        let orphan = ConversationItem::tool_result("same", "orphan");
+        let notice = ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+            reason: "cancelled".into(),
+        });
+        let rows = [notice.clone(), orphan, call.clone(), result.clone()];
+        assert_eq!(select_working_tail(&rows, u64::MAX), [notice, call, result]);
+    }
+
+    #[test]
+    fn stored_tool_preview_replays_only_the_verified_full_result() {
+        use crate::history_items::HistoryItems;
+        let (call, result) = tool_pair("a", "数字".repeat(1024));
+        let history = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("ask", 1),
+            call,
+            result,
+        ];
+        let skeleton = assemble_compacted_history(&history, "summary").unwrap();
+        let fitted = fit_skeleton_working_tail(skeleton, 120);
+        assert_eq!(fitted.len(), 5);
+        assert!(estimate_items_tokens(&fitted) <= 120);
+        assert!(
+            matches!(&fitted[3], ConversationItem::ToolResult(r) if r.content.contains("[... truncated "))
+        );
+        assert!(same_retained_item(&history, 3, &fitted, 3));
+        assert_eq!(merge_rewind_history(&history, &fitted), history);
+
+        for edit in ["text", "count", "status", "args", "marker"] {
+            let mut changed = fitted.clone();
+            let ConversationItem::ToolResult(r) = &mut changed[3] else {
+                unreachable!()
+            };
+            match edit {
+                "text" => r.content.insert(0, 'x'),
+                "count" => r.content = r.content.replace("truncated ", "truncated 0"),
+                "status" => r.ok = Some(false),
+                "args" => {
+                    let ConversationItem::Assistant(a) = &mut changed[2] else {
+                        unreachable!()
+                    };
+                    a.tool_calls[0].arguments = "changed".into();
+                }
+                _ => {
+                    changed.pop();
+                }
+            }
+            assert!(!same_retained_item(&history, 3, &changed, 3), "{edit}");
+        }
+
+        let mut old = HistoryItems::adopt(history.clone(), None).unwrap();
+        crate::identity_batch::upgrade_legacy_observations(
+            &mut old,
+            "session",
+            crate::IdentityWatermark::fresh(0),
+        )
+        .unwrap();
+        let mut live = HistoryItems::adopt(fitted, None).unwrap();
+        crate::actor::attach_compact_identities(&old, &mut live).unwrap();
+        assert_eq!(live.tool_result_binding(3), old.tool_result_binding(3));
+        let replay = old.merged_replay_bundle(&live, true).unwrap();
+        assert_eq!(replay.observed_calls(), [(2, 0, 3)]);
+        assert_eq!(&replay.items[..], history.as_slice());
+    }
+
+    #[test]
+    fn stored_preview_preserves_images_and_charges_their_full_cost() {
+        let (call, mut result) = tool_pair("a", "data".repeat(1024));
+        let ConversationItem::ToolResult(r) = &mut result else {
+            unreachable!()
+        };
+        r.images.push(protocol::ImageRef::path("placeholder.png"));
+        let history = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("ask", 1),
+            call,
+            result,
+        ];
+        let skeleton = assemble_compacted_history(&history, "summary").unwrap();
+        assert_eq!(fit_skeleton_working_tail(skeleton.clone(), 120).len(), 3);
+        let mut fitted = fit_skeleton_working_tail(skeleton, 6120);
+        assert_eq!(fitted.len(), 5);
+        assert!(estimate_items_tokens(&fitted) <= 6120);
+        assert!(same_retained_item(&history, 3, &fitted, 3));
+        let ConversationItem::ToolResult(r) = &mut fitted[3] else {
+            unreachable!()
+        };
+        r.images.clear();
+        assert!(!same_retained_item(&history, 3, &fitted, 3));
+    }
+
+    #[test]
+    fn stored_preview_never_truncates_invocations_or_read_evidence() {
+        for proof in [false, true] {
+            let (mut call, mut result) = tool_pair("a", "data".repeat(1024));
+            if proof {
+                let ConversationItem::ToolResult(r) = &mut result else {
+                    unreachable!()
+                };
+                r.display = Some(serde_json::json!({"file_read_evidence": {}}));
+            } else {
+                let ConversationItem::Assistant(a) = &mut call else {
+                    unreachable!()
+                };
+                a.tool_calls[0].arguments = "z".repeat(2048);
+            }
+            let history = vec![
+                ConversationItem::system("sys"),
+                ConversationItem::indexed_user("ask", 1),
+                call,
+                result,
+            ];
+            let skeleton = assemble_compacted_history(&history, "summary").unwrap();
+            assert_eq!(fit_skeleton_working_tail(skeleton, 120).len(), 3);
+            assert!(fit_conversation_to_budget(history, 120).iter().any(|row|
+                matches!(row, ConversationItem::ToolResult(r) if r.content.contains("[... truncated "))));
+        }
     }
 
     #[test]

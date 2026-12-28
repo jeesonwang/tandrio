@@ -116,6 +116,7 @@ impl std::fmt::Debug for SamplerConfig {
 
 /// Public fields safe to retain for one completed sample's diagnostic.
 pub struct CacheTraceFields {
+    pub successful_attempt: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub session_id: String,
     pub model: String,
     pub backend: protocol::ApiBackend,
@@ -153,6 +154,7 @@ impl SamplerConfig {
             }
         };
         CacheTraceFields {
+            successful_attempt: Default::default(),
             session_id: redactor.trace_id(session_id),
             model: identifier(&self.model),
             backend: self.api_backend,

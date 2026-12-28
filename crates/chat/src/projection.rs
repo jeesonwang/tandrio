@@ -852,6 +852,46 @@ pub(crate) enum JournalLine {
     },
 }
 
+impl JournalLine {
+    /// Older forks remapped both the journal and the display, but missed
+    /// the optional v1 chunk ID. Use the same display as native history and
+    /// cross-version replay. Only repair in-memory replay and fork copies.
+    pub(crate) fn align_v1_fork_chunk(&mut self) {
+        fn fork_id(id: &str) -> bool {
+            id.strip_prefix("fork-").is_some_and(|suffix| {
+                suffix.len() == 36
+                    && uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.get_version_num() == 7)
+            })
+        }
+        let Self::Record {
+            id, kind, payload, ..
+        } = self
+        else {
+            return;
+        };
+        if payload["acpPublic"] != 1
+            || payload["flavor"] != 1
+            || !matches!(
+                (&*kind, payload["update"]["sessionUpdate"].as_str()),
+                (DisplayKind::Assistant, Some("agent_message_chunk"))
+                    | (DisplayKind::Thought, Some("agent_thought_chunk"))
+            )
+            || !fork_id(id)
+        {
+            return;
+        }
+        let Some(display) = payload["displayId"].as_str().filter(|id| fork_id(id)) else {
+            return;
+        };
+        if payload["update"]["messageId"]
+            .as_str()
+            .is_some_and(|id| id != display)
+        {
+            payload["update"]["messageId"] = Value::String(display.to_owned());
+        }
+    }
+}
+
 impl Serialize for JournalLine {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let (raw, id, kind, source, payload) = match self {
@@ -1834,6 +1874,10 @@ impl ProjectionJournal {
         lines
             .into_iter()
             .enumerate()
+            .map(|(index, mut line)| {
+                line.align_v1_fork_chunk();
+                (index, line)
+            })
             .filter_map(|(index, line)| match line {
                 JournalLine::Record {
                     id,

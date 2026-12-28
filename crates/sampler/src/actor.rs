@@ -2142,6 +2142,14 @@ impl StreamSession {
         }
     }
 
+    fn for_request(kind: StreamKind, scope: ProviderScope, request: &RequestPayload) -> Self {
+        let mut session = Self::new(kind, scope);
+        if let Self::Messages(messages) = &mut session {
+            messages.preserve_pause_turn = request.preserves_pause_turn();
+        }
+        session
+    }
+
     pub(crate) fn apply(&mut self, ev: &ParsedSseEvent) -> Result<Vec<Delta>, SamplingError> {
         match self {
             Self::Chat(acc) => push_sse_line(acc, &format!("data: {}", ev.raw_data)),
@@ -2483,6 +2491,16 @@ async fn run_request(
         .await;
         match outcome {
             AttemptOutcome::Success(response) => {
+                if let Some(counter) = &terminal.trace.context.successful_attempt {
+                    counter.store(terminal.trace.attempt, std::sync::atomic::Ordering::Release);
+                }
+                if let Some(history) = format.history.take() {
+                    if let Some(summaries) = &terminal.trace.context.summary_history {
+                        summaries.commit(history, terminal.trace.attempt, &terminal.trace.id);
+                    } else {
+                        history.commit();
+                    }
+                }
                 if format.accepted_directly && format.current != format.initial {
                     cache_limit.confirm(format.current);
                 }
@@ -2602,6 +2620,7 @@ struct RequestCacheFormat {
     sent: MessagesCacheFormat,
     accepted_directly: bool,
     prefix_checked: bool,
+    history: Option<protocol::HistoryObservation>,
 }
 
 impl RequestCacheFormat {
@@ -2612,6 +2631,7 @@ impl RequestCacheFormat {
             sent: MessagesCacheFormat::Disabled,
             accepted_directly: false,
             prefix_checked: false,
+            history: None,
         }
     }
 }
@@ -2684,9 +2704,10 @@ async fn do_attempt(
     let _ = event_tx.send(SamplingEvent::StreamStarted {
         request_id: request_id.to_string(),
     });
-    let mut session = StreamSession::new(
+    let mut session = StreamSession::for_request(
         StreamKind::from_backend(config.api_backend),
         config.provider_scope.clone(),
+        request,
     );
     let mut parser = SseParser::default();
     let mut stream = response.bytes_stream();
@@ -2935,6 +2956,10 @@ async fn send_encoded(
                 }
             }));
         }
+        let encoded_bytes = http
+            .body()
+            .and_then(|body| body.as_bytes())
+            .map(<[u8]>::len);
         let (response, redirect) = tokio::select! {
             _ = cancel.cancelled() => return Err(Box::new(AttemptOutcome::Cancelled)),
             res = async {
@@ -2965,6 +2990,62 @@ async fn send_encoded(
         }
         let redirected = redirect == RedirectOutcome::Followed;
         if status == 200 {
+            // A retry after an interrupted HTTP 200 has the same logical ID.
+            // Compare each accepted encoding to the previous completed main.
+            format.history = None;
+            if tracing::enabled!(target: "tandrio::prompt_cache", tracing::Level::INFO) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    format.history = request.prepare_history_prefix(
+                        config.api_backend,
+                        &body,
+                        trace.context.request_kind,
+                        encoded_bytes,
+                    );
+                    let Some(history) = &format.history else {
+                        return;
+                    };
+                    if trace.context.summary_history.is_some() {
+                        tracing::info!(target: "tandrio::prompt_cache", kind = "summary_encoding",
+                            request_id = trace.id.as_str(), attempt = trace.attempt,
+                            reasoning_wire_blocks = history.encoded_reasoning_blocks());
+                    }
+                    if let Some((previous_request_id, previous_attempt, d)) = trace
+                        .context
+                        .summary_history
+                        .as_ref()
+                        .and_then(|s| s.compare(history))
+                    {
+                        tracing::info!(target: "tandrio::prompt_cache", kind = "summary_prefix",
+                            request_id = trace.id.as_str(), session_id = trace.session(),
+                            request_kind = trace.context.request_kind, previous_request_kind = "compaction",
+                            attempt = trace.attempt, previous_attempt, previous_request_id = previous_request_id.as_str(),
+                            previous_items = d.previous_items, current_items = d.current_items,
+                            matched_items = d.matched_items, matched_json_bytes = d.matched_json_bytes,
+                            comparison_truncated = d.comparison_truncated, same_route = d.same_route,
+                            same_epoch = d.same_epoch, same_system = d.same_system, same_tools = d.same_tools,
+                            same_cache_key = d.same_cache_key, same_tool_choice = d.same_tool_choice,
+                            same_output_limit = d.same_output_limit);
+                    }
+                    if history.skipped() {
+                        tracing::info!(target: "tandrio::prompt_cache", kind = "history_prefix",
+                            request_id = trace.id.as_str(), session_id = trace.session(),
+                            request_kind = trace.context.request_kind, attempt = trace.attempt,
+                            comparison_truncated = true, encoded_bytes);
+                    } else if let Some(event) = history.diagnostic() {
+                        tracing::info!(target: "tandrio::prompt_cache", kind = "history_prefix",
+                            attempt = trace.attempt,
+                            request_id = trace.id.as_str(), session_id = trace.session(),
+                            request_kind = trace.context.request_kind,
+                            previous_main_items = event.previous_items, current_items = event.current_items,
+                            matched_items = event.matched_items, matched_json_bytes = event.matched_json_bytes,
+                            comparison_truncated = event.comparison_truncated,
+                            same_route = event.same_route, same_epoch = event.same_epoch,
+                            same_system = event.same_system, same_tools = event.same_tools,
+                            same_cache_key = event.same_cache_key, same_tool_choice = event.same_tool_choice,
+                            same_output_limit = event.same_output_limit);
+                    }
+                }));
+            }
             return Ok((response, redirected, sent));
         }
         let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
@@ -3256,6 +3337,114 @@ mod tests {
     use crate::retry::{classify_stream_payload, RetryClass};
     use crate::stream::{ParsedSseEvent, StreamKind};
     use crate::SamplingError;
+
+    #[test]
+    fn messages_pause_is_distinct_only_when_the_request_requires_it() {
+        use protocol::{ConversationRequest, ProviderScope, RequestBuilder, StopReason};
+        for preserve in [false, true] {
+            for (reason, expected) in [
+                (
+                    "pause_turn",
+                    if preserve {
+                        StopReason::PauseTurn
+                    } else {
+                        StopReason::Stop
+                    },
+                ),
+                ("end_turn", StopReason::Stop),
+                ("stop_sequence", StopReason::Stop),
+                ("max_tokens", StopReason::MaxTokens),
+            ] {
+                let scope = ProviderScope::new(ApiBackend::Messages, "test", "model");
+                let mut request = RequestBuilder::adopt(
+                    ConversationRequest::new(scope.clone(), vec![], vec![]),
+                    None,
+                )
+                .unwrap();
+                if preserve {
+                    request.preserve_pause_turn();
+                }
+                let mut s =
+                    StreamSession::for_request(StreamKind::Messages, scope, &request.freeze());
+                for (event, value) in [
+                    (
+                        "content_block_start",
+                        serde_json::json!({"index":0,"content_block":{"type":"text","text":""}}),
+                    ),
+                    (
+                        "content_block_delta",
+                        serde_json::json!({"index":0,"delta":{"type":"text_delta","text":"long draft ".repeat(100)}}),
+                    ),
+                    ("content_block_stop", serde_json::json!({"index":0})),
+                    (
+                        "message_delta",
+                        serde_json::json!({"delta":{"stop_reason":reason}}),
+                    ),
+                    ("message_stop", serde_json::json!({"type":"message_stop"})),
+                ] {
+                    s.apply(&ParsedSseEvent {
+                        event: event.into(),
+                        raw_data: value.to_string(),
+                    })
+                    .unwrap();
+                }
+                let response = s.into_response().unwrap();
+                assert_eq!(response.stop_reason, Some(expected));
+                assert_eq!(response.answer_text(), "long draft ".repeat(100));
+            }
+        }
+    }
+
+    #[test]
+    fn clean_stream_terminators_do_not_fabricate_a_provider_stop_reason() {
+        for (api, events, terminal) in [
+            (
+                ApiBackend::ChatCompletions,
+                vec![(
+                    "",
+                    r#"{"choices":[{"delta":{"content":"answer"},"finish_reason":null}]}"#,
+                )],
+                ("", "[DONE]"),
+            ),
+            (
+                ApiBackend::Messages,
+                vec![
+                    (
+                        "content_block_start",
+                        r#"{"index":0,"content_block":{"type":"text","text":""}}"#,
+                    ),
+                    (
+                        "content_block_delta",
+                        r#"{"index":0,"delta":{"type":"text_delta","text":"answer"}}"#,
+                    ),
+                    ("content_block_stop", r#"{"index":0}"#),
+                ],
+                ("message_stop", r#"{"type":"message_stop"}"#),
+            ),
+        ] {
+            let apply = |s: &mut StreamSession, (event, raw_data): (&str, &str)| {
+                s.apply(&ParsedSseEvent {
+                    event: event.into(),
+                    raw_data: raw_data.into(),
+                })
+                .unwrap();
+            };
+            for ended in [false, true] {
+                let scope = protocol::ProviderScope::new(api, "test", "model");
+                let mut s = StreamSession::new(StreamKind::from_backend(api), scope);
+                for pair in &events {
+                    apply(&mut s, *pair);
+                }
+                if ended {
+                    apply(&mut s, terminal);
+                }
+                assert_eq!(s.is_finished(), ended, "{api:?}");
+                let r = s.into_response().unwrap();
+                assert_eq!(r.answer_text(), "answer");
+                assert_eq!(r.stop_reason, None, "{api:?}");
+            }
+        }
+    }
 
     fn stream_error_outcome(backend: ApiBackend, raw_data: &str) -> AttemptOutcome {
         stream_error_outcome_with_event(backend, "error", raw_data)

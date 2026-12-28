@@ -1050,6 +1050,7 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
             );
             assert_eq!(usage["input_tokens"], 100);
             assert_eq!(usage["cached_input_tokens"], 25);
+            assert_eq!(usage["uncached_input_tokens"], 75);
             assert_eq!(usage["cache_hit_percent"], 25.0);
             continue;
         }

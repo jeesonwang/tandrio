@@ -12,6 +12,24 @@ use crate::handle::{
     SamplerRuntimeConfig,
 };
 
+/// An ASCII handoff of a predictable size for compaction and window tests.
+/// Distinct steps exercise the same content checks as real provider replies.
+pub fn summary_body(bytes: usize) -> String {
+    use std::fmt::Write;
+    let mut body = String::with_capacity(bytes);
+    let mut step = 1;
+    while body.len() < bytes {
+        writeln!(body, "Step {step} verified module_{step}.rs against the user's requirements and recorded the remaining work for case {step}.").unwrap();
+        step += 1;
+    }
+    body.truncate(bytes);
+    if body.ends_with(char::is_whitespace) {
+        body.pop();
+        body.push('.');
+    }
+    body
+}
+
 pub enum ScriptedResponse {
     Events(Vec<SamplingEvent>),
     HangUntilCancel,

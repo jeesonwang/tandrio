@@ -662,7 +662,11 @@ impl TranscriptModel {
             } => {
                 self.running_prompt_id = running_prompt_id.clone();
             }
-            SessionEvent::StreamStarted => {
+            SessionEvent::StreamStarted
+            | SessionEvent::DisplayStarted {
+                kind: protocol::DisplayKind::Assistant,
+                ..
+            } => {
                 self.finish_thought(tick);
                 self.finish_assistant();
             }

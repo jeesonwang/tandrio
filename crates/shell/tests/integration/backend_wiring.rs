@@ -1743,7 +1743,10 @@ async fn remote_environment_context_does_not_read_host_git_or_resolve_host_symli
         commands: Arc::new(NativeCommandBackend::new()),
         discovery_files: discovery,
     };
-    let summary = format!("<summary>\n{}\n</summary>", "x".repeat(500));
+    let summary = format!(
+        "<summary>\n{}\n</summary>",
+        sampler::scripted::summary_body(500)
+    );
     let (sampler, _) = scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
         sampler::SamplingEvent::Completed {
             request_id: String::new(),
@@ -4181,7 +4184,7 @@ async fn acp_logical_workspace_rediscovers_trimmed_directory_via_discovery_files
         sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
             request_id: String::new(),
             response: protocol::ConversationResponse::assistant(
-                "remote summary ".repeat(40),
+                format!("remote summary {}", sampler::scripted::summary_body(585)),
                 vec![],
             ),
         }]),

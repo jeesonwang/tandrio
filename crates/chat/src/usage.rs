@@ -9,9 +9,75 @@ fn missing_cache_history() -> bool {
     true
 }
 
+/// A tool-free stop or the last allowed tool request exceeded the window.
+/// Only a matching projection may use this signal after a restart. Never
+/// persist a URL, model name, cache key or request body as part of the signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredOverflow {
+    projection: [u8; 32],
+    prefix: [u8; 32],
+    // last_input_tokens can belong to an earlier response if the latest
+    // provider returned a total only. Never infer input overflow from it.
+    input_tokens: Option<u64>,
+}
+
+impl DeferredOverflow {
+    pub fn from_sample(
+        scope: &protocol::ProviderScope,
+        images: bool,
+        history_epoch: u64,
+        system: &str,
+        tools: &[protocol::ToolSpec],
+        window: u64,
+        usage: &TokenUsage,
+    ) -> Option<Self> {
+        let total = usage.authoritative_context_total()?;
+        if window == 0 || total <= window {
+            return None;
+        }
+        Some(Self {
+            projection: Self::projection(scope, images, history_epoch),
+            prefix: Self::prefix(system, tools)?,
+            input_tokens: usage.input_tokens.filter(|&n| n <= total),
+        })
+    }
+
+    fn prefix(system: &str, tools: &[protocol::ToolSpec]) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        // Hash in place. No copy of the tool schemas or system prompt is held.
+        let mut digest = Sha256::new();
+        digest.update((system.len() as u64).to_le_bytes());
+        digest.update(system.as_bytes());
+        serde_json::to_writer(&mut digest, tools).ok()?;
+        Some(digest.finalize().into())
+    }
+
+    pub(crate) fn matches_prefix(&self, request: &protocol::ConversationRequest) -> bool {
+        let system = match request.items.first() {
+            Some(ConversationItem::System(s)) => s.content.as_str(),
+            _ => "",
+        };
+        Self::prefix(system, &request.tools) == Some(self.prefix)
+    }
+
+    fn projection(scope: &protocol::ProviderScope, images: bool, history_epoch: u64) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for field in [scope.backend.as_str(), &scope.provider_id, &scope.model] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+        digest.update([u8::from(images)]);
+        digest.update(history_epoch.to_le_bytes());
+        digest.finalize().into()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenLedger {
     pub authoritative_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_overflow: Option<DeferredOverflow>,
     pub estimate_at_last_response: u64,
     pub estimated_since_model: u64,
     pub last_usage_completeness: UsageCompleteness,
@@ -31,6 +97,9 @@ pub struct TokenLedger {
     pub total_cached_input_tokens: u64,
     #[serde(default = "missing_cache_history")]
     pub cache_counts_incomplete: bool,
+    /// Distinguish a real unmeasured sample from a legacy empty ledger.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saw_synthesized_input: bool,
     #[serde(default)]
     pub reported_zero: bool,
 }
@@ -45,17 +114,20 @@ impl TokenLedger {
         current_item_count: u64,
     ) {
         self.update_context_baseline(usage, current_estimate, current_item_count);
-        if let Some(input_tokens) = usage
-            .input_tokens
-            .filter(|_| usage.completeness != UsageCompleteness::Missing)
-        {
+        if usage.input_tokens_synthesized {
+            self.saw_synthesized_input = true;
+            self.last_input_tokens = None;
+            self.last_cached_input_tokens = None;
+            self.cache_counts_incomplete = true;
+        } else if let Some(input_tokens) = usage.measured_input() {
             self.last_input_tokens = Some(input_tokens);
-            self.last_cached_input_tokens = usage.cached_input_tokens;
+            let cached = usage.cached_input_tokens.filter(|&n| n <= input_tokens);
+            self.last_cached_input_tokens = cached;
             self.total_input_tokens = self.total_input_tokens.saturating_add(input_tokens);
             self.total_cached_input_tokens = self
                 .total_cached_input_tokens
-                .saturating_add(usage.cached_input_tokens.unwrap_or(0));
-            self.cache_counts_incomplete |= usage.cached_input_tokens.is_none();
+                .saturating_add(cached.unwrap_or(0));
+            self.cache_counts_incomplete |= cached.is_none();
         }
     }
 
@@ -65,6 +137,7 @@ impl TokenLedger {
         current_estimate: u64,
         current_item_count: u64,
     ) {
+        self.deferred_overflow = None;
         self.last_usage_completeness = usage.completeness;
         self.authoritative_total = usage.authoritative_context_total();
         self.reported_zero = usage.completeness == UsageCompleteness::Complete
@@ -75,6 +148,41 @@ impl TokenLedger {
         self.estimate_at_last_response = current_estimate;
         self.estimated_since_model = 0;
         self.usage_anchor_item_count = current_item_count;
+    }
+
+    /// This is a compaction trigger, not a substitute for a fresh estimate
+    /// or permission to reuse arbitrary historical image usage.
+    pub fn deferred_overflow_tokens(
+        &self,
+        scope: &protocol::ProviderScope,
+        images: bool,
+        history_epoch: u64,
+        window: u64,
+    ) -> Option<u64> {
+        let pending = self.deferred_overflow?;
+        let total = self.authoritative_total?;
+        (window > 0
+            && total > window
+            && self.last_usage_completeness == UsageCompleteness::Complete
+            && pending.projection == DeferredOverflow::projection(scope, images, history_epoch))
+        .then_some(total)
+    }
+
+    /// Only skip the original summarizer input if the last request's
+    /// input alone exceeded the window. Output may include hidden reasoning.
+    pub fn deferred_input_exceeds_window(
+        &self,
+        scope: &protocol::ProviderScope,
+        images: bool,
+        history_epoch: u64,
+        window: u64,
+    ) -> bool {
+        self.deferred_overflow_tokens(scope, images, history_epoch, window)
+            .is_some()
+            && self
+                .deferred_overflow
+                .and_then(|d| d.input_tokens)
+                .is_some_and(|n| n > window)
     }
 
     pub fn effective_input_tokens(&self, full_estimate: u64) -> u64 {
@@ -96,6 +204,7 @@ impl TokenLedger {
 
     /// After compaction, reseed with `new_estimate * total / base`, capped at the previous total.
     pub fn reseed_after_compaction(&mut self, new_estimate: u64, new_item_count: u64) {
+        self.deferred_overflow = None;
         if let Some(total) = self.authoritative_total {
             let base = self.estimate_at_last_response;
             let reseeded = if base == 0 {
@@ -114,7 +223,7 @@ impl TokenLedger {
     /// Seed a local context estimate from the supplied history.
     pub fn reseeded_for_items(items: &[ConversationItem]) -> Self {
         Self {
-            estimate_at_last_response: estimate_items_tokens(items),
+            estimate_at_last_response: estimate_model_history(items, &Default::default()),
             usage_anchor_item_count: items.len() as u64,
             ..Self::default()
         }
@@ -126,22 +235,28 @@ impl TokenLedger {
             total_input_tokens: self.total_input_tokens,
             total_cached_input_tokens: self.total_cached_input_tokens,
             cache_counts_incomplete: self.cache_counts_incomplete,
+            saw_synthesized_input: self.saw_synthesized_input,
             ..Self::reseeded_for_items(items)
         }
     }
 
     /// Start a fresh cache-usage account when copying history into a new session.
     pub fn reset_cache_usage_for_fork(&mut self) {
+        self.deferred_overflow = None;
         self.last_input_tokens = None;
         self.last_cached_input_tokens = None;
         self.total_input_tokens = 0;
         self.total_cached_input_tokens = 0;
+        self.saw_synthesized_input = false;
         self.cache_counts_incomplete = false;
         self.reported_zero = false;
     }
 
     pub(crate) fn clear_incomplete_if_no_input_history(&mut self) {
-        if self.total_input_tokens == 0 && self.last_input_tokens.is_none() {
+        if !self.saw_synthesized_input
+            && self.total_input_tokens == 0
+            && self.last_input_tokens.is_none()
+        {
             self.cache_counts_incomplete = false;
         }
     }
@@ -172,7 +287,9 @@ impl TokenLedger {
         }
         let omitted = omitted_turn_positions(items, excluded_indexes);
         let tail_has_provider = items[anchor..].iter().enumerate().any(|(offset, item)| {
-            !omitted.contains(&(anchor + offset)) && is_provider_output_item(item)
+            !omitted.contains(&(anchor + offset))
+                && is_provider_output_item(item)
+                && !protocol::RequestBuilder::is_compaction_display_copy(items, anchor + offset)
         });
         if tail_has_provider {
             self.clear_authoritative();
@@ -214,6 +331,7 @@ impl TokenLedger {
     }
 
     pub(crate) fn clear_authoritative(&mut self) {
+        self.deferred_overflow = None;
         self.authoritative_total = None;
         self.reported_zero = false;
         self.estimated_since_model = 0;
@@ -221,6 +339,14 @@ impl TokenLedger {
         self.usage_anchor_item_count = 0;
         self.authoritative_notice_seq = 0;
     }
+}
+
+pub(crate) fn estimate_model_history(
+    items: &[ConversationItem],
+    excluded: &std::collections::BTreeSet<u64>,
+) -> u64 {
+    let visible = protocol::RequestBuilder::selected_indices(items, excluded).map(|i| &items[i]);
+    estimate_visible_tokens(visible, "", 0)
 }
 
 pub fn estimate_items_tokens_with_extension_context(
@@ -287,7 +413,9 @@ fn delta_outside_exclusion(
         return extra;
     }
     for (offset, item) in items[anchor..].iter().enumerate() {
-        if omitted.contains(&(anchor + offset)) {
+        if omitted.contains(&(anchor + offset))
+            || protocol::RequestBuilder::is_compaction_display_copy(items, anchor + offset)
+        {
             continue;
         }
         if matches!(
@@ -339,7 +467,22 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
     estimate_items_bytes(items).div_ceil(4) as u64
 }
 
-fn estimate_items_bytes<'a>(items: impl IntoIterator<Item = &'a ConversationItem>) -> usize {
+/// High-density numeric tables in tool results can cost one token per
+/// byte. Use this guard only when choosing a retained working tail or
+/// pricing its successor request. Do not change ledger or wire accounting.
+pub fn dense_tool_bytes(text: &str) -> usize {
+    if text.len() >= 1024
+        && text.bytes().filter(u8::is_ascii_digit).count() >= text.len().div_ceil(2)
+    {
+        text.len()
+    } else {
+        0
+    }
+}
+
+pub(crate) fn estimate_items_bytes<'a>(
+    items: impl IntoIterator<Item = &'a ConversationItem>,
+) -> usize {
     let mut bytes = 0usize;
     for item in items {
         match item {
@@ -1064,6 +1207,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deferred_overflow_is_only_for_a_matching_still_over_window_sample() {
+        let scope = protocol::ProviderScope::new(protocol::ApiBackend::Responses, "test", "m");
+        let usage = TokenUsage {
+            input_tokens: Some(81_000),
+            output_tokens: Some(80),
+            cached_input_tokens: Some(75_000),
+            completeness: UsageCompleteness::Complete,
+            ..Default::default()
+        };
+        let mut ledger = TokenLedger::default();
+        ledger.record_usage(&usage, 30_000, 2);
+        let old = serde_json::to_value(&ledger).unwrap();
+        assert!(old.get("deferred_overflow").is_none());
+        let legacy: TokenLedger = serde_json::from_value(old).unwrap();
+        assert!(legacy
+            .deferred_overflow_tokens(&scope, false, 7, 56_000)
+            .is_none());
+        ledger.deferred_overflow =
+            DeferredOverflow::from_sample(&scope, false, 7, "sys", &[], 56_000, &usage);
+        assert!(ledger.deferred_input_exceeds_window(&scope, false, 7, 56_000));
+        assert!(!ledger.deferred_input_exceeds_window(&scope, false, 7, 81_000));
+        assert!(!ledger.deferred_input_exceeds_window(&scope, true, 7, 56_000));
+        let total_only = TokenUsage {
+            total_tokens: Some(81_080),
+            completeness: UsageCompleteness::Complete,
+            ..Default::default()
+        };
+        let mut stale = ledger.clone();
+        stale.record_usage(&total_only, 30_000, 2);
+        stale.deferred_overflow =
+            DeferredOverflow::from_sample(&scope, false, 7, "sys", &[], 56_000, &total_only);
+        assert_eq!(stale.last_input_tokens, Some(81_000));
+        assert!(!stale.deferred_input_exceeds_window(&scope, false, 7, 56_000));
+        let copy: TokenLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            copy.deferred_overflow_tokens(&scope, false, 7, 56_000),
+            Some(81_080)
+        );
+        assert_eq!(
+            copy.deferred_overflow_tokens(&scope, false, 7, 81_080),
+            None
+        );
+        assert_eq!(copy.deferred_overflow_tokens(&scope, true, 7, 56_000), None);
+        assert_eq!(
+            copy.deferred_overflow_tokens(&scope, false, 8, 56_000),
+            None
+        );
+        let other = protocol::ProviderScope::new(protocol::ApiBackend::Responses, "test", "new");
+        assert_eq!(
+            copy.deferred_overflow_tokens(&other, false, 7, 56_000),
+            None
+        );
+        let other =
+            protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "m");
+        assert_eq!(
+            copy.deferred_overflow_tokens(&other, false, 7, 56_000),
+            None
+        );
+        assert_eq!(copy.for_rewind(&[]).deferred_overflow, None);
+        let mut compacted = copy.clone();
+        compacted.reseed_after_compaction(29_000, 2);
+        assert_eq!(compacted.deferred_overflow, None);
+        let mut fork = copy.clone();
+        fork.reset_cache_usage_for_fork();
+        assert_eq!(fork.deferred_overflow, None);
+        let mut changed = copy.clone();
+        changed.invalidate_if_generation_changed(9);
+        assert_eq!(changed.deferred_overflow, None);
+        let mut replaced = copy.clone();
+        replaced.record_usage(&usage, 30_000, 3);
+        assert_eq!(replaced.deferred_overflow, None);
+        let mut restored = copy;
+        restored.restore_against_items(&[ConversationItem::user("shorter")]);
+        assert_eq!(restored.deferred_overflow, None);
+    }
+
+    #[test]
+    fn cache_ledger_ignores_synthesized_messages_input_across_restore() {
+        let mut ledger = TokenLedger::default();
+        let mut usage = TokenUsage {
+            input_tokens: Some(10),
+            cached_input_tokens: Some(5),
+            completeness: UsageCompleteness::Partial,
+            ..Default::default()
+        };
+        ledger.record_usage(&usage, 42, 1);
+        usage.input_tokens_synthesized = true;
+        usage.input_tokens = Some(5);
+        let restored: TokenUsage =
+            serde_json::from_value(serde_json::to_value(&usage).unwrap()).unwrap();
+        assert_eq!(restored.measured_input(), None);
+        let mut only = TokenLedger::default();
+        only.record_usage(&restored, 45, 2);
+        let mut only: TokenLedger =
+            serde_json::from_value(serde_json::to_value(only).unwrap()).unwrap();
+        only.clear_incomplete_if_no_input_history();
+        assert!(only.cache_counts_incomplete);
+        let mut rewind = only.for_rewind(&[]);
+        rewind.clear_incomplete_if_no_input_history();
+        assert!(rewind.cache_counts_incomplete);
+        rewind.reset_cache_usage_for_fork();
+        assert!(!rewind.saw_synthesized_input && !rewind.cache_counts_incomplete);
+        ledger.record_usage(&restored, 45, 2);
+        assert_eq!(ledger.last_input_tokens, None);
+        assert_eq!(ledger.last_cached_input_tokens, None);
+        assert_eq!(
+            (ledger.total_input_tokens, ledger.total_cached_input_tokens),
+            (10, 5)
+        );
+        assert!(ledger.cache_counts_incomplete);
+        assert_eq!(ledger.usage_anchor_item_count, 2);
+        let restored: TokenLedger =
+            serde_json::from_value(serde_json::to_value(ledger).unwrap()).unwrap();
+        assert!(restored.cache_counts_incomplete);
+        assert_eq!(restored.total_input_tokens, 10);
+    }
+
+    #[test]
     fn pc_usage_ledger_input_presence_and_saturation() {
         let mut ledger = TokenLedger::default();
         let partial = |input_tokens, cached_input_tokens| TokenUsage {
@@ -1075,7 +1337,12 @@ mod tests {
         let stats = |ledger: &TokenLedger| serde_json::to_value(ledger).unwrap();
 
         ledger.record_usage(&partial(Some(u64::MAX - 1), Some(u64::MAX - 2)), 1, 2);
-        ledger.record_usage(&partial(Some(3), Some(4)), 2, 3);
+        ledger.record_usage(&partial(Some(4), Some(4)), 2, 3);
+        let mut invalid = TokenLedger::default();
+        invalid.record_usage(&partial(Some(3), Some(4)), 2, 3);
+        assert_eq!(invalid.last_cached_input_tokens, None);
+        assert_eq!(invalid.total_cached_input_tokens, 0);
+        assert!(invalid.cache_counts_incomplete);
         assert_eq!(ledger.authoritative_total, None);
         assert_eq!(stats(&ledger)["total_input_tokens"], u64::MAX);
         assert_eq!(stats(&ledger)["total_cached_input_tokens"], u64::MAX);

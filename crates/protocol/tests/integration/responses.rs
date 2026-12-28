@@ -1009,6 +1009,45 @@ fn conversation_response_answer_text_excludes_only_commentary() {
 }
 
 #[test]
+fn final_answer_uses_one_authoritative_channel_and_preserves_formatting() {
+    use AssistantPhase::*;
+    let row = |s: &str, p| ConversationItem::assistant_with_phase(s, vec![], p);
+    let answer = |rows| ConversationResponse::with_items(rows).final_answer_text();
+    assert_eq!(
+        answer(vec![row(" one", None), row(" two\n", None)]).as_deref(),
+        Some(" one two\n")
+    );
+    let mixed = vec![
+        row("preview", None),
+        row("draft", Some(PartialAnswer)),
+        row("??", Some(Other("future".into()))),
+        row("only", Some(FinalAnswer)),
+        row("ignore", Some(Commentary)),
+        row(" final", Some(FinalAnswer)),
+        row("unphased", None),
+    ];
+    assert_eq!(answer(mixed).as_deref(), Some("only final"));
+    assert!(answer(vec![
+        row("old", Some(FinalAnswer)),
+        row("draft", Some(PartialAnswer))
+    ])
+    .is_none());
+    assert!(answer(vec![row("draft", None), row("", Some(FinalAnswer))]).is_none());
+    assert_eq!(
+        answer(vec![row("draft", Some(PartialAnswer)), row("done", None)]).as_deref(),
+        Some("done")
+    );
+    let future =
+        ConversationResponse::with_items(vec![row("visible", Some(Other("future".into())))]);
+    assert!(future.final_answer_text().is_none());
+    assert_eq!(
+        future.assistant_answer(),
+        Some(AssistantAnswer::Unclassified("visible".into()))
+    );
+    assert!(answer(vec![row("  <tool_call>  ", None)]).is_none());
+}
+
+#[test]
 fn stop_reason_pause_turn_serializes_as_snake_case() {
     let encoded = serde_json::to_string(&StopReason::PauseTurn).unwrap();
     assert_eq!(encoded, r#""pause_turn""#);

@@ -1698,7 +1698,7 @@ async fn subagent_agent_message_enters_summary_when_working_tail_exceeds_budget(
         "tail-budget.jsonl",
         vec![completed(&format!(
             "<summary>\n{MARKER}\n{}\n</summary>",
-            "y".repeat(520)
+            sampler::scripted::summary_body(520)
         ))],
         256_000,
     )
@@ -1744,8 +1744,14 @@ async fn subagent_agent_message_enters_summary_when_working_tail_exceeds_budget(
 async fn subagent_agent_message_enters_summary_when_final_fit_drops_it() {
     const MARKER: &str = "CHILD_RESULT_MUST_SURVIVE_FINAL_FIT";
     let dir = tempfile::tempdir().unwrap();
-    let first_summary = format!("<summary>\n{}\n</summary>", "y".repeat(3_500));
-    let second_summary = format!("<summary>\n{MARKER}\n{}\n</summary>", "y".repeat(520));
+    let first_summary = format!(
+        "<summary>\n{}\n</summary>",
+        sampler::scripted::summary_body(3_500)
+    );
+    let second_summary = format!(
+        "<summary>\n{MARKER}\n{}\n</summary>",
+        sampler::scripted::summary_body(520)
+    );
     let (handle, probe) = compact_session(
         dir.path(),
         "fitted-tail.jsonl",

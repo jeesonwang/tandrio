@@ -196,6 +196,7 @@ pub(crate) fn token_usage_from_observed(
         UsageCompleteness::Partial
     };
     Some(TokenUsage {
+        input_tokens_synthesized: input_tokens.is_some() && !input_observed,
         input_tokens,
         output_tokens,
         total_tokens,
@@ -583,6 +584,8 @@ mod tests {
             false,
         )
         .unwrap();
+        assert!(synthesized.input_tokens_synthesized);
+        assert!(!zero_is_present.input_tokens_synthesized);
         assert_eq!(synthesized.input_tokens, Some(7));
         assert_eq!(synthesized.completeness, UsageCompleteness::Partial);
         assert_eq!(synthesized.authoritative_context_total(), None);

@@ -798,6 +798,7 @@ fn messages_cache_and_output_without_input_tokens_is_partial() {
     let response = acc.into_response().unwrap();
     let usage = response.usage.as_ref().expect("usage");
     assert_eq!(usage.input_tokens, Some(8));
+    assert!(usage.input_tokens_synthesized);
     assert_eq!(usage.output_tokens, Some(2));
     assert_eq!(usage.cached_input_tokens, Some(5));
     assert_eq!(usage.completeness, UsageCompleteness::Partial);

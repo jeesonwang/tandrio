@@ -3350,7 +3350,14 @@ async fn bg_contract_refusal_without_background_work_preserves_outcome() {
 
 #[tokio::test]
 async fn bg_contract_refusal_tool_batch_preserves_max_turns() {
-    for (limit, blocked) in [(1, true), (1, false), (2, true), (2, false)] {
+    for (limit, blocked, auto_wake) in [
+        (1, true, false),
+        (1, false, false),
+        (2, true, false),
+        (2, false, false),
+        (1, false, true),
+        (2, false, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("README"), "test fixture").unwrap();
         let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
@@ -3370,21 +3377,28 @@ async fn bg_contract_refusal_tool_batch_preserves_max_turns() {
                 request_id: String::new(),
                 response,
             }]),
-            completed_text("unexpected correction"),
+            completed_text("tool continuation"),
         ]);
         let handle = AgentHost::new_session_with_handles_and_max_turns(
             dir.path().into(),
             sampler,
             chat,
             Arc::new(AtomicPermission::allow_all()),
-            test_wiring().with_background_task_auto_wake(false),
+            test_wiring().with_background_task_auto_wake(auto_wake),
             Some(limit),
         );
         let blocker = blocked.then(|| ordinary_running(&handle));
         let receipt = handle.subscribe_turn_report("refused");
         let outcome = prompt_and_wait(&handle, "refused", "verify").await;
         let report = handle.receive_turn_report(receipt).await.unwrap();
-        assert_eq!(probe.captured_requests().len(), 1);
+        let requests = probe.captured_requests();
+        let continued = auto_wake && limit > 1;
+        assert_eq!(requests.len(), 1 + usize::from(continued));
+        if continued {
+            assert!(!requests[1].items.iter().any(|item| {
+                matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == "inspect")
+            }));
+        }
         let items = handle.items().await.unwrap();
         assert!(items.iter().any(|item| {
             matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == "inspect" && r.ok == Some(true))
@@ -3406,6 +3420,10 @@ async fn bg_contract_refusal_tool_batch_preserves_max_turns() {
                 outcome,
                 if limit == 1 {
                     TurnOutcome::MaxTurnsReached { limit }
+                } else if continued {
+                    TurnOutcome::Completed {
+                        final_text: "tool continuation".into(),
+                    }
                 } else {
                     TurnOutcome::Empty
                 }
@@ -3879,7 +3897,7 @@ async fn bg_contract_e2e_recovery_cut() {
             },
             completed_text(&format!(
                 "<summary>verification {}</summary>",
-                "s".repeat(520)
+                sampler::scripted::summary_body(520)
             )),
         ],
     );

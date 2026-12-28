@@ -1099,6 +1099,7 @@ pub(crate) async fn run(
                         &mut ledger,
                         &mut failed,
                         &rewind_pause,
+                        history_epoch,
                         item,
                         binding,
                     )
@@ -1454,13 +1455,15 @@ pub(crate) async fn run(
                     continue;
                 }
                 let result = snapshot(&failed, || ())
+                    .and_then(|()| ensure_archive())
                     .and_then(|()| rewind_history.task_history_snapshot(&items, &notices))
                     .map(|history| (history, notices.observations.clone().unwrap_or_default()));
                 let _ = reply.send(result);
             }
             ChatCommand::RewindHistory { reply } => {
-                let result =
-                    snapshot(&failed, || ()).and_then(|()| rewind_history.merged_snapshot(&items));
+                let result = snapshot(&failed, || ())
+                    .and_then(|()| ensure_archive())
+                    .and_then(|()| rewind_history.merged_snapshot(&items));
                 let _ = reply.send(result);
             }
             ChatCommand::WorkingReplayBundle {
@@ -2225,6 +2228,7 @@ pub(crate) async fn run(
             }
             ChatCommand::CommitSample {
                 anchor,
+                deferred_overflow,
                 response_items,
                 usage,
                 extension_context: context,
@@ -2262,6 +2266,7 @@ pub(crate) async fn run(
                             usage,
                             &context,
                             tool_batch_request,
+                            deferred_overflow,
                         )
                         .await
                     }
@@ -2342,11 +2347,55 @@ fn upgrade_legacy_archive(
     let watermark = crate::identity_batch::upgrade_legacy_observations(
         &mut next,
         executor,
-        history_epoch,
-        Some(namespace),
+        crate::IdentityWatermark::new(namespace, history_epoch),
     )?;
-    if live.starts_with(&next) && live.has_v4_metadata() {
-        attach_prefix_identities(live, &mut next)?;
+    if live.has_v4_metadata() {
+        // A restart refreshes the system and environment before the next
+        // capture. Require the entire archived conversation to be a prefix.
+        let body = |rows: &[ConversationItem]| {
+            rows.iter()
+                .take_while(|row| crate::identity_batch::is_leading_envelope_item(row))
+                .count()
+        };
+        if live[body(live)..].starts_with(&next[body(&next)..]) {
+            attach_prefix_identities(live, &mut next)?;
+        } else if let Some(overlap) = crate::compact::legacy_compaction_overlap(archive, live) {
+            // Keep already-published live IDs for the copied rows. Leave
+            // archive-only batches in their own namespace and never promote
+            // a synthetic or unbound record to an observed result.
+            let compatible = overlap.clone().all(|(a, l)| {
+                let same_batch = match (next.tool_batch(a), live.tool_batch(l)) {
+                    (Some(old), Some(retained)) => old.same_call_slots(retained),
+                    (None, None) => true,
+                    _ => false,
+                };
+                // Legacy observations have unique provider IDs per batch.
+                // The shifted slot was checked on the batch above.
+                same_batch
+                    && next
+                        .tool_result_binding(a)
+                        .map(|r| (r.raw_index, &r.provider_call_id, r.source))
+                        == live
+                            .tool_result_binding(l)
+                            .map(|r| (r.raw_index, &r.provider_call_id, r.source))
+            });
+            if compatible {
+                for (a, l) in overlap {
+                    if live.tool_batch(l).is_some() || live.tool_result_binding(l).is_some() {
+                        next.set_identities_at(
+                            a,
+                            live.tool_batch(l).cloned(),
+                            live.tool_result_binding(l).cloned(),
+                        )?;
+                    }
+                }
+                crate::identity_batch::validate_history_identities(
+                    &next,
+                    &next.tool_batches_vec(),
+                    &next.tool_result_bindings_vec(),
+                )?;
+            }
+        }
     }
     if watermark.is_some() && persistence.watermark().is_none() {
         // A marker-only V4 transcript may have no allocator yet. Its next
@@ -2515,8 +2564,8 @@ async fn push_batch(
     let batch = HistoryItems::adopt_stamped(batch, items.budget())?;
     persist::validate_jsonl_items(&batch)?;
     let mut next = items.try_clone()?;
-    let watermark = if matches!(batch.last(), Some(ConversationItem::TurnAborted(_))) {
-        prepare_cancel_upgrade(persistence, &mut next, history_epoch)?
+    let watermark = if batch.iter().any(persist::requires_v4) {
+        prepare_legacy_upgrade(persistence, &mut next, history_epoch, None)?
     } else {
         None
     };
@@ -2775,19 +2824,6 @@ async fn push(
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
-    if matches!(item, ConversationItem::TurnAborted(_)) && v4_file_needs_upgrade(persistence) {
-        return push_batch(
-            persistence,
-            items,
-            ledger,
-            failed,
-            rewind_pause,
-            history_epoch,
-            vec![item],
-            None,
-        )
-        .await;
-    }
     if starts_prompt_user(&item) && items.has_missing_tool_repairs(true) {
         let mut next = items.try_clone()?;
         if next.repair(1)? > 0 {
@@ -2801,7 +2837,16 @@ async fn push(
         }
     }
     let prepared_item = items.prepare_item(item, true)?;
-    append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
+    append_prepared_item(
+        persistence,
+        items,
+        ledger,
+        failed,
+        history_epoch,
+        prepared_item,
+        None,
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -2895,7 +2940,10 @@ fn collect_auto_title_context(
                 });
             }
             ConversationItem::Assistant(assistant) => {
-                if skipping || assistant.content.trim().is_empty() {
+                if skipping
+                    || assistant.content.trim().is_empty()
+                    || protocol::RequestBuilder::is_compaction_display_copy(items, index)
+                {
                     continue;
                 }
                 if recent.len() == max_messages {
@@ -3036,16 +3084,27 @@ async fn push_auto_title_if_unset(
         }),
         true,
     )?;
-    append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await?;
+    append_prepared_item(
+        persistence,
+        items,
+        ledger,
+        failed,
+        history_epoch,
+        prepared_item,
+        None,
+    )
+    .await?;
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn push_tool_result_with_binding(
     persistence: &mut ChatPersistence,
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
     item: protocol::ToolResultItem,
     binding: Option<crate::ToolResultBinding>,
 ) -> ChatResult<()> {
@@ -3123,16 +3182,26 @@ async fn push_tool_result_with_binding(
     }
     let prepared_item =
         items.prepare_item_with_binding(ConversationItem::ToolResult(item), binding, true)?;
-    append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
+    append_prepared_item(
+        persistence,
+        items,
+        ledger,
+        failed,
+        history_epoch,
+        prepared_item,
+        None,
+    )
+    .await
 }
 
-// A cancellation marker upgrades a legacy transcript to V4. V4 replay only
-// trusts explicit bindings, so carry over the same closed, unambiguous calls
-// that legacy replay observed. Never infer bindings in an existing V4 log.
-fn prepare_cancel_upgrade(
+// V4 replay trusts only explicit bindings. Convert closed, unambiguous
+// observations once, on the write that actually upgrades the transcript.
+// Never infer bindings for an unbound row in an existing V4 log.
+fn prepare_legacy_upgrade(
     persistence: &ChatPersistence,
     history: &mut HistoryItems,
     history_epoch: u64,
+    planned: Option<crate::IdentityWatermark>,
 ) -> ChatResult<Option<crate::IdentityWatermark>> {
     if !v4_file_needs_upgrade(persistence) {
         return Ok(None);
@@ -3142,7 +3211,8 @@ fn prepare_cancel_upgrade(
         .and_then(|p| p.file_stem())
         .and_then(|s| s.to_str())
         .unwrap_or("legacy");
-    crate::identity_batch::upgrade_legacy_observations(history, executor, history_epoch, None)
+    let watermark = planned.unwrap_or_else(|| crate::IdentityWatermark::fresh(history_epoch));
+    crate::identity_batch::upgrade_legacy_observations(history, executor, watermark)
 }
 
 async fn append_prepared_item(
@@ -3150,19 +3220,24 @@ async fn append_prepared_item(
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
+    history_epoch: u64,
     prepared_item: crate::history_items::PreparedItem,
     workspace: Option<&Arc<protocol::ContentWorkspace>>,
 ) -> ChatResult<()> {
-    if matches!(prepared_item.item(), ConversationItem::AgentMessage(_))
-        && v4_file_needs_upgrade(persistence)
-    {
+    if persist::requires_v4(prepared_item.item()) && v4_file_needs_upgrade(persistence) {
         persist::validate_jsonl_items(std::slice::from_ref(prepared_item.item()))?;
         let is_provider_output = is_provider_output_item(prepared_item.item());
         let estimated_tokens = estimate_items_tokens(std::slice::from_ref(prepared_item.item()));
         let mut next = items.try_clone()?;
+        let watermark = prepare_legacy_upgrade(persistence, &mut next, history_epoch, None)?;
         next.try_push_prepared(prepared_item)?;
-        let rewrite = persistence.rewrite(&next).await;
+        let rewrite = persistence
+            .rewrite_guarded_v4(&next, None, watermark.as_ref(), None, None, None)
+            .await;
         if recover_committed_rewrite(persistence, rewrite, failed).await? {
+            if let Some(wm) = watermark {
+                persistence.advance_watermark(wm);
+            }
             if !is_provider_output {
                 ledger.estimated_since_model = ledger
                     .estimated_since_model
@@ -3510,11 +3585,20 @@ async fn repair_and_build(
         items.budget(),
     )?;
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
+    let mut projected_ledger = projection.ledger(ledger);
+    if projected_ledger
+        .deferred_overflow
+        .is_some_and(|pending| !pending.matches_prefix(&request))
+    {
+        // A changed system prompt or tool roster can remove the overflow.
+        // Only invalidate this projection, leaving the source ledger intact.
+        projected_ledger.clear_authoritative();
+    }
     Ok(ChatRequest {
         live_rows,
         observed_tool_search_rows,
         request: request.freeze(),
-        ledger: projection.ledger(ledger),
+        ledger: projected_ledger,
         anchor: RequestAnchor {
             history_epoch,
             item_count: items.len() as u64,
@@ -4230,6 +4314,7 @@ async fn restore_after_rewind_rollback(
         *history_epoch = meta.history_epoch;
         if invalidate {
             ledger.authoritative_total = None;
+            ledger.deferred_overflow = None;
             ledger.reported_zero = false;
             ledger.authoritative_notice_seq = 0;
         }
@@ -5091,6 +5176,7 @@ async fn append_agent_message(
                 items,
                 ledger,
                 failed,
+                history_epoch,
                 prepared,
                 Some(workspace),
             )
@@ -5163,6 +5249,7 @@ async fn commit_sample(
     usage: TokenUsage,
     extension_context: &str,
     tool_batch_request: Option<crate::SampleToolBatch>,
+    deferred_overflow: Option<crate::usage::DeferredOverflow>,
 ) -> ChatResult<crate::CommittedSample> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -5196,7 +5283,7 @@ async fn commit_sample(
         _ => None,
     };
     let has_response_items = !response_items.is_empty();
-    let (planned_batch, candidate_watermark) = match request {
+    let (planned_batch, mut candidate_watermark) = match request {
         Some(request) if has_response_items => {
             let existing_batches = items.tool_batches_vec();
             let existing_bindings = items.tool_result_bindings_vec();
@@ -5226,12 +5313,10 @@ async fn commit_sample(
     let mut filtered_copy = None;
     // This migration allocates no externally visible identities until
     // the sample commits. Keep the old format floor for a metadata rollback.
-    let mut cancel_watermark = None;
+    let mut migration_watermark = None;
     if has_response_items {
-        let cancelled = matches!(
-            response_items.last(),
-            Some(ConversationItem::TurnAborted(_))
-        );
+        let upgrade = v4_file_needs_upgrade(persistence)
+            && (candidate_watermark.is_some() || response_items.iter().any(persist::requires_v4));
         let batch =
             HistoryItems::adopt_stamped_with_batch(response_items, planned_batch, items.budget())?;
         let batch_batches = batch.tool_batches_vec();
@@ -5242,12 +5327,22 @@ async fn commit_sample(
             return Err(commit_persistence_error(error));
         }
         let mut next = items.try_clone()?;
-        if cancelled && candidate_watermark.is_none() {
-            cancel_watermark = prepare_cancel_upgrade(persistence, &mut next, history_epoch)?;
+        if upgrade {
+            // The new sample already reserved its IDs. Allocate the prefix
+            // after that range without changing the sample's published slots.
+            migration_watermark = prepare_legacy_upgrade(
+                persistence,
+                &mut next,
+                history_epoch,
+                candidate_watermark.take(),
+            )?;
         }
         next.try_extend(&batch)?;
         filtered_copy = Some(next.prepare_readonly_clone()?);
-        let rewrite = match candidate_watermark.as_ref().or(cancel_watermark.as_ref()) {
+        let rewrite = match candidate_watermark
+            .as_ref()
+            .or(migration_watermark.as_ref())
+        {
             Some(wm) => {
                 persistence
                     .rewrite_guarded_v4(
@@ -5305,6 +5400,7 @@ async fn commit_sample(
         let item_count = items.len() as u64;
         if has_response_items {
             ledger.record_usage(&usage, estimate, item_count);
+            ledger.deferred_overflow = deferred_overflow;
         } else {
             ledger.update_context_baseline(&usage, estimate, item_count);
         }
@@ -5357,7 +5453,7 @@ async fn commit_sample(
             return Err(ChatError::PersistenceFailed(error.to_string()));
         }
     }
-    if let Some(wm) = cancel_watermark {
+    if let Some(wm) = migration_watermark {
         persistence.advance_watermark(wm);
     }
     meta_state.streamed_approvals.clear();
@@ -5388,17 +5484,16 @@ pub(crate) fn attach_compact_identities(
         ) {
             continue;
         }
-        if let Some(rel) = snapshot_items[src_tail_start..src_cursor]
-            .iter()
-            .rposition(|item| *item == next[dst_idx])
+        if let Some(src_idx) = (src_tail_start..src_cursor)
+            .rev()
+            .find(|&i| crate::compact::same_retained_item(snapshot_items, i, next, dst_idx))
         {
-            let src_idx = src_tail_start + rel;
             matched_src[dst_idx] = Some(src_idx);
             src_cursor = src_idx;
         }
     }
 
-    let mut surviving_batches = std::collections::HashMap::<String, usize>::new();
+    let mut surviving_batches = std::collections::HashMap::new();
     for (dst_idx, maybe_src) in matched_src.iter().enumerate() {
         let Some(src_idx) = *maybe_src else {
             continue;
@@ -5406,29 +5501,47 @@ pub(crate) fn attach_compact_identities(
         let Some(batch) = snapshot_items.tool_batch(src_idx) else {
             continue;
         };
-        let dst_window = crate::identity_batch::batch_assistant_indices(
-            next,
-            |p| p < dst_idx && next.tool_batch(p).is_some(),
-            dst_idx,
-            batch.assistant_count,
-        );
-        let src_window = crate::identity_batch::batch_assistant_indices(
+        let Ok(src_window) = crate::identity_batch::batch_assistant_indices(
             snapshot_items,
             |p| p < src_idx && snapshot_items.tool_batch(p).is_some(),
             src_idx,
             batch.assistant_count,
-        );
-        let intact_window = match (dst_window, src_window) {
-            (Ok(dw), Ok(sw)) => dw
-                .into_iter()
-                .zip(sw)
-                .all(|(d, s)| matched_src[d] == Some(s)),
-            _ => false,
+        ) else {
+            continue;
         };
-        if intact_window {
-            next.set_identities_at(dst_idx, Some(batch.clone()), None)?;
-            surviving_batches.insert(batch.batch_id.clone(), dst_idx);
+        // Preserve all call-bearing rows. If compaction only removed leading
+        // commentary, rebase the surviving window and every bound slot together.
+        let intact = |skip: usize| {
+            crate::identity_batch::batch_assistant_indices(
+                next,
+                |p| p < dst_idx && next.tool_batch(p).is_some(),
+                dst_idx,
+                batch.assistant_count - skip,
+            )
+            .is_ok_and(|window| {
+                window
+                    .into_iter()
+                    .zip(&src_window[skip..])
+                    .all(|(d, &s)| matched_src[d] == Some(s))
+            })
+        };
+        let mut retained = batch.clone();
+        let mut shift = 0;
+        if !intact(0) {
+            let Some(first) = batch.entries.first() else {
+                continue;
+            };
+            shift = first.assistant_offset;
+            if shift == 0 || shift >= batch.assistant_count || !intact(shift) {
+                continue;
+            }
+            retained.assistant_count -= shift;
+            for entry in &mut retained.entries {
+                entry.assistant_offset -= shift;
+            }
         }
+        next.set_identities_at(dst_idx, Some(retained), None)?;
+        surviving_batches.insert(batch.batch_id.as_str(), (dst_idx, shift));
     }
 
     for (dst_idx, maybe_src) in matched_src.iter().enumerate() {
@@ -5438,19 +5551,20 @@ pub(crate) fn attach_compact_identities(
         let Some(binding) = snapshot_items.tool_result_binding(src_idx) else {
             continue;
         };
-        let enclosed = surviving_batches
-            .get(&binding.batch_id)
-            .is_some_and(|&batch_dst_idx| {
-                batch_dst_idx < dst_idx
-                    && !next[batch_dst_idx + 1..dst_idx].iter().any(|item| {
-                        matches!(
-                            item,
-                            ConversationItem::User(_) | ConversationItem::Assistant(_)
-                        )
-                    })
-            });
-        if enclosed {
-            next.set_identities_at(dst_idx, None, Some(binding.clone()))?;
+        let Some(&(batch_dst_idx, shift)) = surviving_batches.get(binding.batch_id.as_str()) else {
+            continue;
+        };
+        if batch_dst_idx < dst_idx
+            && !next[batch_dst_idx + 1..dst_idx].iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::User(_) | ConversationItem::Assistant(_)
+                )
+            })
+        {
+            let mut retained = binding.clone();
+            retained.assistant_offset -= shift;
+            next.set_identities_at(dst_idx, None, Some(retained))?;
         }
     }
 
@@ -6046,6 +6160,7 @@ mod idle_native_display_identity_tests {
             let mut item = ConversationItem::assistant("notice", vec![]);
             if let ConversationItem::Assistant(assistant) = &mut item {
                 assistant.display = Some(NativeAssistantDisplay {
+                    fallback: None,
                     stream: None,
                     id: "fallback-id".into(),
                     source: DisplaySource {
@@ -6533,6 +6648,7 @@ mod idle_native_display_identity_tests {
             &mut items,
             &mut ledger,
             &mut failed,
+            0,
             prepared,
             Some(&workspace),
         )

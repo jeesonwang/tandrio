@@ -168,7 +168,10 @@ fn completed_text_with_usage(text: &str, total: u64) -> ScriptedResponse {
 }
 
 fn compacted_summary(marker: &str) -> String {
-    format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+    format!(
+        "<summary>\n{marker}\n{}\n</summary>",
+        sampler::scripted::summary_body(500)
+    )
 }
 
 fn completed_compact_summary(marker: &str) -> ScriptedResponse {
@@ -178,7 +181,7 @@ fn completed_compact_summary(marker: &str) -> ScriptedResponse {
 fn bulky_compact_summary(marker: &str) -> ScriptedResponse {
     completed_text(&format!(
         "<summary>\n{marker}\n{}\n</summary>",
-        "x".repeat(8_000)
+        sampler::scripted::summary_body(8_000)
     ))
 }
 
@@ -235,6 +238,7 @@ fn completed_with_stop_usage(
         cached_input_tokens: cached,
         cache_creation_input_tokens: None,
         reasoning_tokens: None,
+        input_tokens_synthesized: false,
         completeness: UsageCompleteness::Complete,
     });
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
@@ -1350,9 +1354,9 @@ async fn auto_compact_does_not_reenter_while_still_over_threshold() {
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
 }
 
-// Verbatim exceeds these test windows. Reject Fitted, Lossy and both
-// successive halvings before the fixed prompt prevents another reduction.
-const STICKY_OVERFLOWS: usize = 4;
+// Verbatim exceeds these windows. The text-only Lossy projection is
+// identical to Fitted, so only the reduced request is submitted after it.
+const STICKY_OVERFLOWS: usize = 2;
 
 async fn seed_sticky_history(chat: &ChatStateHandle) {
     seed_user_turns_with(chat, 5, &"x".repeat(2_200)).await;
@@ -1528,10 +1532,12 @@ async fn compacted_responses_history_leaves_room_for_the_next_sample() {
     let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    seed_user_turns(&chat, 1).await;
-    chat.push_user_message("z".repeat(16_000)).await.unwrap();
     let (sampler, probe) = scripted_handle_with_limits(
-        vec![overflow_response(), completed_compact_summary("fits")],
+        vec![
+            completed_text("seeded"),
+            overflow_response(),
+            completed_compact_summary("fits"),
+        ],
         8192,
         4096,
     );
@@ -1542,9 +1548,23 @@ async fn compacted_responses_history_leaves_room_for_the_next_sample() {
         Arc::new(AtomicPermission::deny_by_default()),
         SessionWiring::new(scope.clone()),
     );
-    assert_eq!(compact_and_wait(&h).await, Ok(true));
+    // Capture the actual main declarations before filling the window. The
+    // first summary must skip Verbatim when it leaves no useful output room.
+    assert!(matches!(
+        prompt_and_wait(&h, "seed", "first").await,
+        TurnOutcome::Completed { .. }
+    ));
     let tools = probe.captured_requests()[0].tools.clone();
     assert!(!tools.is_empty());
+    chat.push_user_message("z".repeat(16_000)).await.unwrap();
+    assert_eq!(compact_and_wait(&h).await, Ok(true));
+    let sent = probe.captured_requests();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1].tools.is_empty());
+    for summary in &sent[1..] {
+        let estimate = sampler::estimate_request_token_budget(summary);
+        assert!(sampler::resolve_output_budget(estimate, 8192, 4096, 16).unwrap() >= 512);
+    }
     let next = chat.build_request(tools, scope).await.unwrap();
     let estimate = sampler::estimate_request_token_budget(&next.request);
     assert!(
@@ -1760,6 +1780,56 @@ async fn truncated_tool_batch_does_not_execute_valid_calls() {
     assert!(results
         .iter()
         .all(|result| !result.content.contains("readme body")));
+}
+
+#[tokio::test]
+async fn refusal_over_window_does_not_compact_or_replace_the_terminal_outcome() {
+    // The default automatic-wake route does not run the background checker.
+    // Both the empty-input recovery and the post-sample estimate must still
+    // respect a provider refusal. A previous pause is not a fallback for it.
+    for (paused, text) in [
+        (false, String::new()),
+        (true, String::new()),
+        (false, "declined".repeat(12_000)),
+    ] {
+        let mut scripts = Vec::new();
+        if paused {
+            scripts.push(paused_text(
+                "unfinished draft",
+                Some(AssistantPhase::PartialAnswer),
+            ));
+        }
+        scripts.extend([
+            completed_with_stop_usage(
+                &text,
+                vec![],
+                Some(StopReason::ProviderRefusal),
+                Some(USAGE_WINDOW + 1),
+                Some(0),
+                None,
+                Some(USAGE_WINDOW + 1),
+            ),
+            completed_compact_summary("unexpected compact"),
+            completed_text("unexpected replacement"),
+        ]);
+        let (handle, probe, chat) = spawn_session_with_chat_context(scripts, USAGE_WINDOW).await;
+        seed_user_turns(&chat, 1).await;
+        let outcome = prompt_and_wait(&handle, "declined", "go").await;
+        assert_eq!(summarizer_submit_count(&probe), 0);
+        assert_eq!(probe.captured_requests().len(), 1 + usize::from(paused));
+        if text.is_empty() {
+            assert_eq!(outcome, TurnOutcome::Empty);
+        } else {
+            assert!(matches!(outcome, TurnOutcome::Completed { final_text } if final_text == text));
+        }
+        assert!(chat
+            .usage_snapshot()
+            .await
+            .unwrap()
+            .deferred_overflow
+            .is_none());
+        handle.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2040,6 +2110,775 @@ async fn capped_provider_overflow_hard_compacts_and_resamples() {
         item,
         ConversationItem::SystemReminder(reminder) if reminder.content.contains("capped-overflow")
     )));
+}
+
+fn over_window_stop(phase: Option<AssistantPhase>, text: &str) -> ScriptedResponse {
+    let mut answer =
+        ConversationResponse::with_items(vec![ConversationItem::assistant_with_phase(
+            text,
+            vec![],
+            phase,
+        )]);
+    answer.stop_reason = Some(StopReason::Stop);
+    answer.usage = Some(TokenUsage {
+        input_tokens: Some(71_359),
+        output_tokens: Some(105),
+        total_tokens: Some(71_464),
+        cached_input_tokens: Some(57_664),
+        completeness: UsageCompleteness::Complete,
+        ..Default::default()
+    });
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: answer,
+    }])
+}
+
+#[tokio::test]
+async fn final_stop_over_window_waits_for_the_next_real_request() {
+    for (phase, implicit) in [
+        (None, false),
+        (Some(AssistantPhase::FinalAnswer), false),
+        (None, true),
+    ] {
+        let mut first = over_window_stop(phase, "Tulip-729, 37 seconds");
+        if implicit {
+            // A clean [DONE] or message_stop need not include a finish reason.
+            let ScriptedResponse::Events(events) = &mut first else {
+                unreachable!()
+            };
+            let [SamplingEvent::Completed { response, .. }] = events.as_mut_slice() else {
+                unreachable!()
+            };
+            response.stop_reason = None;
+            events.insert(
+                0,
+                SamplingEvent::StreamStarted {
+                    request_id: String::new(),
+                },
+            );
+        }
+        let (handle, probe, chat) = spawn_session_with_chat_context(
+            vec![
+                first,
+                completed_compact_summary("deferred compact"),
+                completed_text("next answer"),
+            ],
+            56_000,
+        )
+        .await;
+        seed_user_turns(&chat, 3).await;
+        let outcome = prompt_and_wait(&handle, "answer", "recall").await;
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                final_text: "Tulip-729, 37 seconds".into()
+            }
+        );
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+        assert_eq!(summarizer_submit_count(&probe), 0);
+        let items = chat.items().await.unwrap();
+        assert!(items.iter().any(
+            |item| matches!(item, ConversationItem::Assistant(a) if a.content.contains("Tulip-729"))
+        ));
+        assert!(chat::retained_compaction_summary(&items).is_none());
+        assert_eq!(
+            prompt_and_wait(&handle, "next", "go on").await,
+            TurnOutcome::Completed {
+                final_text: "next answer".into()
+            }
+        );
+        assert_eq!(summarizer_submit_count(&probe), 1);
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+        let requests = probe.captured_requests();
+        assert!(requests[1].tools.is_empty());
+        assert!(requests[1]
+            .items
+            .iter()
+            .any(|i| matches!(i, ConversationItem::User(u) if u.content.starts_with("go on\n"))));
+        handle.shutdown().await.unwrap();
+    }
+}
+
+fn deferred_session(
+    chat: &ChatStateHandle,
+    provider: &str,
+    images: bool,
+    window: u64,
+    scripts: Vec<ScriptedResponse>,
+) -> (SessionHandle, ScriptedProbe) {
+    deferred_session_with_limit(chat, provider, images, window, scripts, None)
+}
+
+fn deferred_session_with_limit(
+    chat: &ChatStateHandle,
+    provider: &str,
+    images: bool,
+    window: u64,
+    scripts: Vec<ScriptedResponse>,
+    max_turns: Option<u32>,
+) -> (SessionHandle, ScriptedProbe) {
+    let (sampler, probe) = scripted_handle_with_limits(scripts, window, 8192);
+    let scope = ProviderScope::new(ApiBackend::Responses, provider, "model");
+    let mut endpoint = sampler.current_endpoint();
+    endpoint.api_backend = scope.backend;
+    endpoint.model.clone_from(&scope.model);
+    endpoint.accepts_images = images;
+    sampler
+        .update_endpoint_scoped(endpoint, scope.clone())
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        chat.path().parent().unwrap().to_path_buf(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(scope),
+        max_turns,
+    );
+    (handle, probe)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_overflow_after_last_permitted_tool_waits_for_the_next_prompt() {
+    for (images, input, total, expect) in [
+        (false, Some(84_332), 84_397, true),
+        (true, Some(84_332), 84_397, true),
+        (false, Some(55_999), 56_064, false),
+        (false, None, 84_397, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(dir.path().join("README"), "last read").unwrap();
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        seed_user_turns(&chat, 3).await;
+        let tool = completed_with_stop_usage(
+            "",
+            vec![tool_call("last", "read_file", r#"{"file_path":"README"}"#)],
+            Some(StopReason::ToolCalls),
+            input,
+            Some(65),
+            None,
+            Some(total),
+        );
+        let (h, probe) =
+            deferred_session_with_limit(&chat, "local", images, 56_000, vec![tool], Some(1));
+        assert_eq!(
+            prompt_and_wait(&h, "last", "read").await,
+            TurnOutcome::MaxTurnsReached { limit: 1 }
+        );
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+        assert!(chat.items().await.unwrap().iter().any(|r| matches!(r,
+            ConversationItem::ToolResult(t) if t.ok == Some(true) && t.content.contains("last read"))));
+        h.shutdown().await.unwrap();
+        chat.shutdown_history().await.unwrap();
+
+        let restored = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let mut scripts = vec![];
+        if expect {
+            scripts.push(completed_compact_summary("after tool limit"));
+        }
+        scripts.push(completed_text("answer"));
+        let (h, p) = deferred_session(&restored, "local", images, 56_000, scripts);
+        assert_eq!(
+            prompt_and_wait(&h, "next", "recall").await,
+            TurnOutcome::Completed {
+                final_text: "answer".into()
+            }
+        );
+        assert_eq!(summarizer_submit_count(&p), usize::from(expect));
+        let sent = p.captured_requests();
+        if expect {
+            assert!(sent[0].tools.is_empty());
+            assert!(sent[0].items.iter().any(
+                |r| matches!(r, ConversationItem::User(u) if u.content.contains("last read"))
+            ));
+        }
+        assert!(!sent.last().unwrap().tools.is_empty());
+        h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_overflow_text_only_checks_before_the_next_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    seed_user_turns(&chat, 3).await;
+    let (h, p) = deferred_session(
+        &chat,
+        "local",
+        false,
+        56_000,
+        vec![
+            over_window_stop(None, "finished"),
+            completed_compact_summary("at next prompt"),
+            completed_text("second"),
+            completed_text("third"),
+        ],
+    );
+    assert_eq!(
+        prompt_and_wait(&h, "a", "one").await,
+        TurnOutcome::Completed {
+            final_text: "finished".into()
+        }
+    );
+    assert_eq!(p.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        prompt_and_wait(&h, "b", "two").await,
+        TurnOutcome::Completed {
+            final_text: "second".into()
+        }
+    );
+    assert_eq!(summarizer_submit_count(&p), 1);
+    assert_eq!(
+        prompt_and_wait(&h, "c", "three").await,
+        TurnOutcome::Completed {
+            final_text: "third".into()
+        }
+    );
+    assert_eq!(summarizer_submit_count(&p), 1);
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_overflow_is_scoped_to_the_actual_system_and_tool_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    seed_user_turns(&chat, 3).await;
+    let (h, p) = deferred_session(
+        &chat,
+        "local",
+        false,
+        56_000,
+        vec![over_window_stop(None, "finished"), completed_text("next")],
+    );
+    assert_eq!(
+        prompt_and_wait(&h, "a", "one").await,
+        TurnOutcome::Completed {
+            final_text: "finished".into()
+        }
+    );
+    let first = p.captured_requests().remove(0);
+    let scope = first.provider_scope.clone();
+    let mut changed = first.tools.clone();
+    changed[0].description.push_str("different schema");
+    let projected = chat.build_request(changed, scope.clone()).await.unwrap();
+    assert!(projected.ledger.deferred_overflow.is_none());
+    assert!(projected.ledger.authoritative_total.is_none());
+    let unchanged = chat
+        .build_request(first.tools.clone(), scope)
+        .await
+        .unwrap();
+    assert!(unchanged.ledger.deferred_overflow.is_some());
+    assert_eq!(unchanged.ledger.authoritative_total, Some(71_464));
+    assert!(chat.update_system_prompt("new".into()).await.unwrap());
+    assert_eq!(
+        prompt_and_wait(&h, "b", "two").await,
+        TurnOutcome::Completed {
+            final_text: "next".into()
+        }
+    );
+    assert_eq!(summarizer_submit_count(&p), 0);
+    assert_eq!(p.submits.load(Ordering::SeqCst), 2);
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_summary_fits_only_a_confirmed_oversized_input() {
+    for (input, fitted) in [(Some(71_359), true), (Some(55_990), false), (None, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message("read the logs".into())
+            .await
+            .unwrap();
+        for n in 1..=7 {
+            let id = format!("k{n}");
+            chat.push_item(ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: id.clone(),
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"file_path":"case{n}.txt"}}"#),
+                }],
+            ))
+            .await
+            .unwrap();
+            let body = format!(
+                "HEAD-{n} {} MIDDLE-{n} {} TAIL-{n}",
+                "1".repeat(5500),
+                "2".repeat(5500)
+            );
+            chat.push_item(ConversationItem::tool_result(id, body))
+                .await
+                .unwrap();
+        }
+        let mut answer = ConversationResponse::assistant("correct answer", vec![]);
+        answer.stop_reason = Some(StopReason::Stop);
+        answer.usage = Some(TokenUsage {
+            input_tokens: input,
+            output_tokens: Some(105),
+            total_tokens: Some(input.unwrap_or(71_359) + 105),
+            completeness: UsageCompleteness::Complete,
+            ..Default::default()
+        });
+        let (h, p) = deferred_session(
+            &chat,
+            "local",
+            false,
+            56_000,
+            vec![
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: answer,
+                }]),
+                completed_compact_summary("next prompt"),
+                completed_text("next"),
+            ],
+        );
+        assert_eq!(
+            prompt_and_wait(&h, "a", "one").await,
+            TurnOutcome::Completed {
+                final_text: "correct answer".into()
+            }
+        );
+        assert_eq!(p.submits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            prompt_and_wait(&h, "b", "two").await,
+            TurnOutcome::Completed {
+                final_text: "next".into()
+            }
+        );
+        let requests = p.captured_requests();
+        assert_eq!(requests.len(), 3);
+        let summary = &requests[1];
+        assert_eq!(summary.tool_choice, ToolChoice::None);
+        assert_eq!(summary.tools.is_empty(), fitted, "reported input {input:?}");
+        let text = summary
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(u) => Some(u.content.as_str()),
+                ConversationItem::ToolResult(t) => Some(t.content.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        for n in 1..=7 {
+            assert!(text.contains(&format!("HEAD-{n}")));
+            assert!(text.contains(&format!("TAIL-{n}")));
+            assert_eq!(text.contains(&format!("MIDDLE-{n}")), !fitted);
+        }
+        assert!(!requests[2].tools.is_empty());
+        h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_deferred_compaction_does_not_send_known_oversize_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("sample.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    seed_user_turns(&chat, 3).await;
+    let (h, p) = deferred_session(
+        &chat,
+        "local",
+        false,
+        56_000,
+        vec![
+            over_window_stop(None, "finished"),
+            completed_text("short"),
+            completed_text("short"),
+            completed_text("short"),
+            completed_compact_summary("next retry"),
+            completed_text("next"),
+        ],
+    );
+    assert!(matches!(
+        prompt_and_wait(&h, "a", "one").await,
+        TurnOutcome::Completed { .. }
+    ));
+    // This integration target uses two real three-second retry delays.
+    let failure = timeout(
+        Duration::from_secs(15),
+        send_prompt(&h, "b", "two", FollowUpRoute::Queue),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(failure, TurnOutcome::Error { ref message }
+        if message.contains("invalid or insufficient summary")),
+        "{failure:?}"
+    );
+    assert_eq!(summarizer_submit_count(&p), 3);
+    assert_eq!(p.submits.load(Ordering::SeqCst), 4);
+    let items = chat.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|item| matches!(item,ConversationItem::Assistant(a) if a.content=="finished")));
+    assert!(chat
+        .usage_snapshot()
+        .await
+        .unwrap()
+        .deferred_overflow
+        .is_some());
+    assert_eq!(
+        prompt_and_wait(&h, "c", "retry").await,
+        TurnOutcome::Completed {
+            final_text: "next".into()
+        }
+    );
+    assert!(chat
+        .usage_snapshot()
+        .await
+        .unwrap()
+        .deferred_overflow
+        .is_none());
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_deferred_compaction_retries_on_restart_without_losing_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    seed_user_turns(&chat, 3).await;
+    let started = Arc::new(Notify::new());
+    let (h, p) = deferred_session(
+        &chat,
+        "local",
+        false,
+        56_000,
+        vec![
+            over_window_stop(None, "keep me"),
+            gated_until_cancel(started.clone()),
+        ],
+    );
+    assert_eq!(
+        prompt_and_wait(&h, "a", "first").await,
+        TurnOutcome::Completed {
+            final_text: "keep me".into()
+        }
+    );
+    let pending = chat
+        .usage_snapshot()
+        .await
+        .unwrap()
+        .deferred_overflow
+        .unwrap();
+    let reply = send_prompt(&h, "b", "interrupt", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let (respond_to, ack) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(5), reply)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(5), ack).await.unwrap().unwrap();
+    assert_eq!(p.submits.load(Ordering::SeqCst), 2);
+    assert_eq!(summarizer_submit_count(&p), 1);
+    h.shutdown().await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    let restored = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert_eq!(
+        restored.usage_snapshot().await.unwrap().deferred_overflow,
+        Some(pending)
+    );
+    let items = restored.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|r| matches!(r,ConversationItem::Assistant(a) if a.content=="keep me")));
+    assert!(items
+        .iter()
+        .any(|r| matches!(r, ConversationItem::TurnAborted(_))));
+    assert!(chat::retained_compaction_summary(&items).is_none());
+    let (h, p) = deferred_session(
+        &restored,
+        "local",
+        false,
+        56_000,
+        vec![
+            completed_compact_summary("after cancellation"),
+            completed_text("next"),
+        ],
+    );
+    assert_eq!(
+        prompt_and_wait(&h, "c", "retry").await,
+        TurnOutcome::Completed {
+            final_text: "next".into()
+        }
+    );
+    assert_eq!(p.captured_requests()[0].tool_choice, ToolChoice::None);
+    assert_eq!(p.submits.load(Ordering::SeqCst), 2);
+    assert!(restored
+        .usage_snapshot()
+        .await
+        .unwrap()
+        .deferred_overflow
+        .is_none());
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_overflow_survives_restart_only_under_matching_projection() {
+    for (first_images, provider, images, window, expected) in [
+        (false, "local", false, 56_000, 1),
+        (true, "local", true, 56_000, 1),
+        (true, "local", false, 56_000, 0),
+        (false, "other", false, 56_000, 0),
+        (true, "local", true, 128_000, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        seed_user_turns(&chat, 3).await;
+        let (h, p) = deferred_session(
+            &chat,
+            "local",
+            first_images,
+            56_000,
+            vec![over_window_stop(None, "finished")],
+        );
+        assert_eq!(
+            prompt_and_wait(&h, "a", "one").await,
+            TurnOutcome::Completed {
+                final_text: "finished".into()
+            }
+        );
+        assert_eq!(p.submits.load(Ordering::SeqCst), 1);
+        h.shutdown().await.unwrap();
+        chat.shutdown_history().await.unwrap();
+        let restored = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let mut scripts = vec![];
+        if expected == 1 {
+            scripts.push(completed_compact_summary("after reload"));
+        }
+        scripts.push(completed_text("next"));
+        let (h, p) = deferred_session(&restored, provider, images, window, scripts);
+        let result = prompt_and_wait(&h, "b", "two").await;
+        assert_eq!(
+            summarizer_submit_count(&p),
+            expected,
+            "{first_images} {provider} {images} {window}"
+        );
+        assert_eq!(
+            result,
+            TurnOutcome::Completed {
+                final_text: "next".into()
+            }
+        );
+        h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn incomplete_stop_over_window_still_recovers() {
+    for (phase, text) in [
+        (Some(AssistantPhase::Commentary), "working"),
+        (Some(AssistantPhase::PartialAnswer), "partial"),
+        (Some(AssistantPhase::FinalAnswer), "  "),
+    ] {
+        let (handle, probe, chat) = spawn_session_with_chat_context(
+            vec![
+                over_window_stop(phase, text),
+                completed_compact_summary("recover incomplete answer"),
+                completed_text("recovered"),
+            ],
+            56_000,
+        )
+        .await;
+        seed_user_turns(&chat, 3).await;
+        assert_eq!(
+            prompt_and_wait(&handle, "incomplete", "recall").await,
+            TurnOutcome::Completed {
+                final_text: "recovered".into()
+            }
+        );
+        assert_eq!(summarizer_submit_count(&probe), 1);
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_only_non_final_stop_over_window_recovers_before_ending_the_turn() {
+    for (phase, text) in [
+        (Some(AssistantPhase::Commentary), "working"),
+        (Some(AssistantPhase::PartialAnswer), "partial"),
+        (Some(AssistantPhase::FinalAnswer), "  "),
+        (None, "<tool_call>"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        seed_user_turns(&chat, 3).await;
+        let (h, p) = deferred_session(
+            &chat,
+            "local",
+            false,
+            56_000,
+            vec![
+                over_window_stop(phase, text),
+                completed_compact_summary("recover in this turn"),
+                completed_text("recovered"),
+            ],
+        );
+        assert_eq!(
+            prompt_and_wait(&h, "incomplete", "question").await,
+            TurnOutcome::Completed {
+                final_text: "recovered".into()
+            }
+        );
+        let requests = p.captured_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].tool_choice, ToolChoice::None);
+        assert!(requests[1].tools.is_empty());
+        assert!(chat
+            .usage_snapshot()
+            .await
+            .unwrap()
+            .deferred_overflow
+            .is_none());
+        h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mixed_phase_over_window_uses_only_a_finished_answer() {
+    let row = |text: &str, phase| ConversationItem::assistant_with_phase(text, vec![], phase);
+    for (items, expected, submissions) in [
+        (
+            vec![
+                row("draft", Some(AssistantPhase::PartialAnswer)),
+                row("only final", Some(AssistantPhase::FinalAnswer)),
+            ],
+            "only final",
+            1,
+        ),
+        (
+            vec![
+                row("working", None),
+                row("unfinished", Some(AssistantPhase::PartialAnswer)),
+            ],
+            "recovered",
+            3,
+        ),
+        (
+            vec![
+                row("working", None),
+                row("unfinished", Some(AssistantPhase::Other("planning".into()))),
+            ],
+            "recovered",
+            3,
+        ),
+        (
+            vec![
+                row("preview", None),
+                row("only final", Some(AssistantPhase::FinalAnswer)),
+            ],
+            "only final",
+            1,
+        ),
+        (
+            vec![row(
+                "only final",
+                Some(AssistantPhase::Other("future".into())),
+            )],
+            "only final",
+            1,
+        ),
+        (
+            vec![
+                row("draft", Some(AssistantPhase::Other("planning".into()))),
+                row("only final", None),
+            ],
+            "only final",
+            1,
+        ),
+        (
+            vec![
+                row("only final", Some(AssistantPhase::FinalAnswer)),
+                row("side channel", Some(AssistantPhase::Other("extra".into()))),
+            ],
+            "only final",
+            1,
+        ),
+        (
+            vec![
+                row("   ", None),
+                row(
+                    "unknown answer",
+                    Some(AssistantPhase::Other("future".into())),
+                ),
+            ],
+            "unknown answer",
+            1,
+        ),
+        (vec![row("<tool_call>", None)], "recovered", 3),
+        (
+            vec![row(r#"<tool_call>{"name":"read_file""#, None)],
+            "recovered",
+            3,
+        ),
+        (
+            vec![row("<tool_call> is an opening tag.", None)],
+            "<tool_call> is an opening tag.",
+            1,
+        ),
+        (
+            vec![row("A literal `<tool_call>` in documentation.", None)],
+            "A literal `<tool_call>` in documentation.",
+            1,
+        ),
+    ] {
+        let mut first = over_window_stop(None, "ignored");
+        let ScriptedResponse::Events(ref mut events) = first else {
+            unreachable!()
+        };
+        let SamplingEvent::Completed { response, .. } = &mut events[0] else {
+            unreachable!()
+        };
+        response.items = items;
+        let (handle, probe, chat) = spawn_session_with_chat_context(
+            vec![
+                first,
+                completed_compact_summary("retry"),
+                completed_text("recovered"),
+            ],
+            56_000,
+        )
+        .await;
+        seed_user_turns(&chat, 3).await;
+        assert_eq!(
+            prompt_and_wait(&handle, "mixed", "go").await,
+            TurnOutcome::Completed {
+                final_text: expected.into()
+            }
+        );
+        assert_eq!(probe.submits.load(Ordering::SeqCst), submissions);
+        handle.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2347,6 +3186,14 @@ async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
     );
 
     let rewind = chat.rewind_history().await.unwrap();
+    let originals = rewind
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(r) if r.tool_call_id == "c1" => Some(r.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(originals, ["x".repeat(TOOL_PAYLOAD)]);
     assert!(
         rewind.iter().any(|item| matches!(
             item,
@@ -10805,7 +11652,7 @@ async fn send_now_during_overflow_hard_compact_fallthrough_returns_cancelled() {
                 error: context_overflow_error(),
             }],
         },
-        overflow_response(),
+        // This tiny text-only history cannot shrink again after Fitted.
         overflow_response(),
         completed_text("from-w"),
     ])
@@ -10845,7 +11692,12 @@ async fn send_now_during_overflow_hard_compact_fallthrough_returns_cancelled() {
             final_text: "from-w".into(),
         }
     );
-    assert_eq!(summarizer_submit_count(&probe), 3);
+    let compact = compact_requests(&probe);
+    assert_eq!(compact.len(), 2);
+    assert!(
+        sampler::estimate_request_token_budget(&compact[1]).input_tokens()
+            < sampler::estimate_request_token_budget(&compact[0]).input_tokens()
+    );
     h.send(SessionCommand::Shutdown);
 }
 

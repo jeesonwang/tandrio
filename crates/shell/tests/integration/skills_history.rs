@@ -265,7 +265,7 @@ fn completed_text(text: &str) -> ScriptedResponse {
 fn completed_compact_summary(marker: &str) -> ScriptedResponse {
     completed_text(&format!(
         "<summary>\n{marker}\n{}\n</summary>",
-        "x".repeat(500)
+        sampler::scripted::summary_body(500)
     ))
 }
 

@@ -32,6 +32,7 @@ pub struct MessagesAccumulator {
     pub block_order: Vec<u32>,
     pub saw_output: bool,
     pub stopped: bool,
+    pub(crate) preserve_pause_turn: bool,
     pub usage: Option<TokenUsage>,
     pub stop_reason: Option<StopReason>,
     pub fault: Option<StreamFault>,
@@ -65,6 +66,7 @@ impl MessagesAccumulator {
             block_order: Vec::new(),
             saw_output: false,
             stopped: false,
+            preserve_pause_turn: false,
             usage: None,
             stop_reason: None,
             fault: None,
@@ -380,7 +382,11 @@ impl MessagesAccumulator {
                             self.stop_reason = Some(StopReason::ModelContextWindowExceeded);
                         }
                         "tool_use" => self.stop_reason = Some(StopReason::ToolCalls),
-                        // pause_turn can be resubmitted. A normal stop keeps the turn.
+                        // Main requests keep their normal Messages stop behavior.
+                        // A paused summary cannot replace the source transcript.
+                        "pause_turn" if self.preserve_pause_turn => {
+                            self.stop_reason = Some(StopReason::PauseTurn)
+                        }
                         "end_turn" | "stop_sequence" | "pause_turn" => {
                             self.stop_reason = Some(StopReason::Stop)
                         }

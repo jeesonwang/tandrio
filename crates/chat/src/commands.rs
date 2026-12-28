@@ -387,6 +387,7 @@ pub(crate) enum ChatCommand {
     },
     CommitSample {
         anchor: RequestAnchor,
+        deferred_overflow: Option<crate::usage::DeferredOverflow>,
         response_items: Vec<ConversationItem>,
         usage: TokenUsage,
         extension_context: String,

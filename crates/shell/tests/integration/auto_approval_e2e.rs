@@ -3288,7 +3288,7 @@ async fn effort_auto_classifies_difficulty_commits_cleanly_and_preserves_auto_on
             // Compaction request: must NOT inherit turn override (uses stored Medium)
             completed_text(&format!(
                 "<summary>\ncompact summary\n{}\n</summary>",
-                "x".repeat(520)
+                sampler::scripted::summary_body(520)
             )),
             // Turn 2: difficulty timeout -> fallback Medium
             completed_text("turn2-ok"),

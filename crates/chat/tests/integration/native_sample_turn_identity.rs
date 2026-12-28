@@ -220,6 +220,367 @@ async fn cancelling_preserves_legacy_tool_observations_across_reload() {
 }
 
 #[tokio::test]
+async fn cancel_upgrade_deduplicates_the_compacted_legacy_tail_across_views() {
+    for partial in [false, true] {
+        let (_dir, chat) = legacy_chat().await;
+        for index in 1..=2 {
+            chat.push_indexed_user_message(format!("question {index}"), index)
+                .await
+                .unwrap();
+            read_result(&chat, "same", "unchanged").await;
+        }
+        let history = chat.items().await.unwrap();
+        chat.capture_rewind_history(&history).await.unwrap();
+        let compact = chat::assemble_compacted_history(&history, "retained summary").unwrap();
+        chat.replace_items(compact).await.unwrap();
+        assert!(!chat.working_replay_bundle(false).await.unwrap().0.is_v4);
+        chat.push_indexed_user_message("interrupt".into(), 3)
+            .await
+            .unwrap();
+        if partial {
+            cancel_partial(&chat).await.unwrap();
+        } else {
+            chat.push_item(cancelled()).await.unwrap();
+        }
+        let check = async |chat: &ChatStateHandle| {
+            let working = chat.working_replay_bundle(false).await.unwrap().0;
+            assert_eq!(working.observed_calls().len(), 1);
+            let current_id = &working.tool_result_bindings[0].1.display_id;
+            let rewind = chat.rewind_history().await.unwrap();
+            let tasks = chat.task_history().await.unwrap().0;
+            let merged = chat.replay_history_bundle().await.unwrap();
+            let results = |items: &[ConversationItem]| {
+                items
+                    .iter()
+                    .filter(|row| matches!(row, ConversationItem::ToolResult(_)))
+                    .count()
+            };
+            assert_eq!(
+                (
+                    results(&rewind),
+                    results(&tasks),
+                    merged.observed_calls().len()
+                ),
+                (2, 2, 2)
+            );
+            assert_ne!(merged.tool_result_bindings[0].1.display_id, *current_id);
+            assert_eq!(&merged.tool_result_bindings[1].1.display_id, current_id);
+            assert_eq!(merged.items.last(), Some(&cancelled()));
+            merged.tool_result_bindings
+        };
+        let before = check(&chat).await;
+        let chat = reopen(chat).await;
+        assert_eq!(check(&chat).await, before);
+        chat.capture_rewind_history(&chat.items().await.unwrap())
+            .await
+            .unwrap();
+        let chat = reopen(chat).await;
+        assert_eq!(check(&chat).await, before);
+    }
+}
+
+async fn commit_bound_read(
+    chat: &ChatStateHandle,
+    mut rows: Vec<ConversationItem>,
+) -> Result<String, ChatError> {
+    rows.push(read_call("read"));
+    let expected_rows = rows.len();
+    let request = chat
+        .build_request(
+            vec![],
+            ProviderScope::new(ApiBackend::ChatCompletions, "test", "model"),
+        )
+        .await
+        .unwrap();
+    let batch = chat
+        .commit_sample_with_batch(
+            request.anchor,
+            rows,
+            TokenUsage::default(),
+            "",
+            None,
+            Some(chat::ToolBatchRequest {
+                mode: chat::ToolBatchMode::Normal,
+                turn_id: "p1".into(),
+                executor_id: "exec".into(),
+                session_id: "sess".into(),
+            }),
+        )
+        .await?
+        .tool_batch
+        .unwrap();
+    assert_eq!(batch.assistant_count, expected_rows);
+    let ConversationItem::ToolResult(result) = ConversationItem::tool_result("read", "contents")
+    else {
+        unreachable!()
+    };
+    chat.push_tool_result_with_binding(
+        result,
+        Some(chat::ToolResultBinding {
+            version: chat::TOOL_RESULT_BINDING_VERSION,
+            batch_id: batch.batch_id,
+            assistant_offset: expected_rows - 1,
+            raw_index: 0,
+            display_id: batch.entries[0].display_id.clone().unwrap(),
+            provider_call_id: "read".into(),
+            source: chat::ToolResultSource::Observed,
+        }),
+    )
+    .await?;
+    Ok(batch.entries[0].display_id.clone().unwrap())
+}
+
+#[tokio::test]
+async fn cancel_upgrade_after_system_and_environment_refresh_keeps_the_last_call_once() {
+    let (_dir, chat) = legacy_chat().await;
+    chat.push_indexed_user_message("one".into(), 1)
+        .await
+        .unwrap();
+    read_result(&chat, "read", "contents").await;
+    chat.capture_rewind_history(&chat.items().await.unwrap())
+        .await
+        .unwrap();
+    let path = chat.path();
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load_with_environment(
+        path,
+        "new system".into(),
+        Some("<environment_context>refreshed</environment_context>".into()),
+    )
+    .await
+    .unwrap();
+    chat.push_indexed_user_message("two".into(), 2)
+        .await
+        .unwrap();
+    chat.push_item(cancelled()).await.unwrap();
+    let working = chat.working_replay_bundle(false).await.unwrap().0;
+    assert_eq!(working.observed_calls(), [(3, 0, 4)]);
+    let check = async |chat: &ChatStateHandle| {
+        let replay = chat.replay_history_bundle().await.unwrap();
+        assert_eq!(replay.observed_calls().len(), 1);
+        assert_eq!(
+            replay.tool_result_bindings[0].1,
+            working.tool_result_bindings[0].1
+        );
+    };
+    check(&chat).await;
+    let chat = reopen(chat).await;
+    check(&chat).await;
+}
+
+#[tokio::test]
+async fn cancel_upgrade_after_capture_without_new_summary_keeps_each_call_once() {
+    let (_dir, chat) = legacy_chat().await;
+    for index in 1..=2 {
+        chat.push_indexed_user_message(format!("question {index}"), index)
+            .await
+            .unwrap();
+        read_result(&chat, "same", "unchanged").await;
+    }
+    let history = chat.items().await.unwrap();
+    chat.capture_rewind_history(&history).await.unwrap();
+    chat.replace_items(chat::assemble_compacted_history(&history, "first").unwrap())
+        .await
+        .unwrap();
+    chat.push_indexed_user_message("later".into(), 3)
+        .await
+        .unwrap();
+    read_result(&chat, "same", "unchanged").await;
+    // The sidecar was saved, but publication of the next summary failed.
+    chat.capture_rewind_history(&chat.items().await.unwrap())
+        .await
+        .unwrap();
+    chat.push_indexed_user_message("interrupt".into(), 4)
+        .await
+        .unwrap();
+    chat.push_item(cancelled()).await.unwrap();
+    let chat = reopen(chat).await;
+    let working = chat.working_replay_bundle(false).await.unwrap().0;
+    let replay = chat.replay_history_bundle().await.unwrap();
+    assert_eq!(replay.observed_calls().len(), 3);
+    assert_eq!(working.observed_calls().len(), 2);
+    for (old, live) in replay.tool_result_bindings[1..]
+        .iter()
+        .zip(&working.tool_result_bindings)
+    {
+        assert_eq!(old.1, live.1);
+    }
+    chat.capture_rewind_history(&chat.items().await.unwrap())
+        .await
+        .unwrap();
+    let chat = reopen(chat).await;
+    assert_eq!(
+        chat.replay_history_bundle()
+            .await
+            .unwrap()
+            .tool_result_bindings,
+        replay.tool_result_bindings
+    );
+}
+
+#[tokio::test]
+async fn agent_message_preserves_legacy_bindings_before_a_later_cancel() {
+    let (_dir, chat) = legacy_chat().await;
+    chat.push_indexed_user_message("one".into(), 1)
+        .await
+        .unwrap();
+    read_result(&chat, "read", "contents").await;
+    chat.append_agent_message(protocol::AgentMessageDraft {
+        message_id: "completion".into(),
+        sender_session_id: "worker".into(),
+        sender_path: "/root/worker".into(),
+        recipient_session_id: "legacy".into(),
+        recipient_path: "/root".into(),
+        kind: protocol::AgentMessageKind::Message,
+        turn_id: None,
+        status: None,
+        body: "done".into(),
+        background_tasks: None,
+        truncated: false,
+    })
+    .await
+    .unwrap();
+    let upgraded = chat.working_replay_bundle(false).await.unwrap().0;
+    assert!(upgraded.is_v4);
+    assert_eq!(upgraded.observed_calls(), [(2, 0, 3)]);
+    chat.push_item(cancelled()).await.unwrap();
+    let chat = reopen(chat).await;
+    assert_eq!(
+        chat.replay_history_bundle()
+            .await
+            .unwrap()
+            .tool_result_bindings,
+        upgraded.tool_result_bindings
+    );
+}
+
+#[tokio::test]
+async fn first_required_tool_migrates_legacy_history_before_a_later_cancel() {
+    let (_dir, chat) = legacy_chat().await;
+    for index in 1..=2 {
+        chat.push_indexed_user_message(format!("question {index}"), index)
+            .await
+            .unwrap();
+        read_result(&chat, "read", "contents").await;
+    }
+    let history = chat.items().await.unwrap();
+    chat.capture_rewind_history(&history).await.unwrap();
+    chat.replace_items(chat::assemble_compacted_history(&history, "summary").unwrap())
+        .await
+        .unwrap();
+    chat.push_indexed_user_message("new tool".into(), 3)
+        .await
+        .unwrap();
+    let original = std::fs::read(chat.path()).unwrap();
+    let mut tmp = chat::usage::meta_path_for(&chat.path()).into_os_string();
+    tmp.push(".tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(commit_bound_read(&chat, vec![]).await.is_err());
+    std::fs::remove_dir(&tmp).unwrap();
+    assert_eq!(std::fs::read(chat.path()).unwrap(), original);
+    assert!(!chat.working_replay_bundle(false).await.unwrap().0.is_v4);
+
+    let last_id = commit_bound_read(&chat, vec![]).await.unwrap();
+    chat.push_item(cancelled()).await.unwrap();
+    let chat = reopen(chat).await;
+    let working = chat.working_replay_bundle(false).await.unwrap().0;
+    assert_eq!(working.observed_calls().len(), 2);
+    let replay = chat.replay_history_bundle().await.unwrap();
+    assert_eq!(replay.observed_calls().len(), 3);
+    assert_eq!(replay.tool_result_bindings[2].1.display_id, last_id);
+    assert_eq!(
+        replay.tool_result_bindings[1].1,
+        working.tool_result_bindings[0].1
+    );
+    assert_ne!(working.tool_result_bindings[0].1.display_id, last_id);
+}
+
+#[tokio::test]
+async fn clipped_progress_preserves_cancelled_legacy_call() {
+    check_clipped_progress(true).await;
+}
+
+#[tokio::test]
+async fn clipped_progress_preserves_v4_call() {
+    check_clipped_progress(false).await;
+}
+
+async fn check_clipped_progress(legacy: bool) {
+    let (_dir, chat) = legacy_chat().await;
+    chat.push_indexed_user_message("one".into(), 1)
+        .await
+        .unwrap();
+    let progress = ConversationItem::assistant_with_phase(
+        "progress ".repeat(512),
+        vec![],
+        Some(protocol::AssistantPhase::Commentary),
+    );
+    if legacy {
+        chat.push_item(progress).await.unwrap();
+        read_result(&chat, "read", "contents").await;
+    } else {
+        commit_bound_read(&chat, vec![progress]).await.unwrap();
+    }
+    let snapshot = chat.snapshot_for_compact().await.unwrap();
+    assert_eq!(snapshot.is_v4, !legacy);
+    let candidate = chat::assemble_compacted_history_with(
+        &snapshot.items,
+        "summary",
+        chat::CompactAssembleOptions {
+            tail_token_budget: 128,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(candidate[2], snapshot.items[3]);
+    chat.capture_rewind_history(&snapshot.items).await.unwrap();
+    assert!(
+        chat.commit_compact(
+            snapshot,
+            candidate,
+            chat::CompactCommitBudget {
+                context_window: u64::MAX,
+                estimate: std::sync::Arc::new(chat::estimate_items_tokens),
+            }
+        )
+        .await
+        .unwrap()
+        .applied
+    );
+    chat.push_indexed_user_message("two".into(), 2)
+        .await
+        .unwrap();
+    chat.push_item(cancelled()).await.unwrap();
+    let check = async |chat: &ChatStateHandle| {
+        let working = chat.working_replay_bundle(false).await.unwrap().0;
+        assert_eq!(working.observed_calls(), [(2, 0, 3)], "legacy={legacy}");
+        let merged = chat.replay_history_bundle().await.unwrap();
+        assert_eq!(merged.observed_calls(), [(3, 0, 4)], "legacy={legacy}");
+        assert_eq!(
+            merged
+                .items
+                .iter()
+                .filter(|r| matches!(r, ConversationItem::ToolResult(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            working.tool_result_bindings[0].1.display_id,
+            merged.tool_result_bindings[0].1.display_id
+        );
+        merged.tool_result_bindings
+    };
+    let bindings = check(&chat).await;
+    let chat = reopen(chat).await;
+    assert_eq!(check(&chat).await, bindings);
+    chat.capture_rewind_history(&chat.items().await.unwrap())
+        .await
+        .unwrap();
+    let chat = reopen(chat).await;
+    assert_eq!(check(&chat).await, bindings);
+}
+
+#[tokio::test]
 async fn cancel_upgrade_keeps_archive_only_calls_separate_from_reused_live_ids() {
     let (_dir, chat) = legacy_chat().await;
     chat.push_indexed_user_message("first".into(), 1)
@@ -371,6 +732,7 @@ async fn commit(
         unreachable!()
     };
     assistant.display = Some(NativeAssistantDisplay {
+        fallback: None,
         stream: None,
         id: "actual-sample-display".into(),
         source: DisplaySource {

@@ -111,7 +111,7 @@ fn messages_sse(text: &str) -> String {
 fn summary_body() -> String {
     format!(
         "<summary>ordinary compaction summary with enough detail to continue. {}</summary>",
-        "continued context detail. ".repeat(32)
+        sampler::scripted::summary_body(832)
     )
 }
 

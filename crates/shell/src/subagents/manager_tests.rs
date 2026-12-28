@@ -9455,7 +9455,10 @@ async fn compaction_advances_activity_cursor_and_sampling_tracks_only_in_flight_
                 }),
             )]),
             completed_text_response("turn-1-ok"),
-            completed_text_response(&"valid summary ".repeat(50)),
+            completed_text_response(&format!(
+                "valid summary {}",
+                sampler::scripted::summary_body(686)
+            )),
         ],
         vec![(
             "default",

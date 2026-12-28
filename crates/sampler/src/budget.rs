@@ -5,7 +5,7 @@ use protocol::{ApiBackend, ConversationItem, ConversationRequest, ProviderScope}
 // Token estimates intentionally stay lightweight and provider-independent. Keep
 // additional room for chat templates and tokenizer differences that are not
 // represented in ConversationRequest.
-pub(crate) const REQUEST_TOKEN_SAFETY_MARGIN: u64 = 1_024;
+pub const REQUEST_TOKEN_SAFETY_MARGIN: u64 = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestTokenEstimate {

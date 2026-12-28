@@ -6699,7 +6699,15 @@ fn queue_compaction_fallback_bound(
                 text.push_str("\n\n");
                 text.push_str(&summary.text);
             }
-            queue_fallback_bound(inner, root_buffer(text, owner, bytes), binding)?;
+            let kind = if matches!(status, shell::CompactionTerminal::Completed)
+                && error.as_deref().is_none_or(str::is_empty)
+                && summary.as_ref().is_some_and(|s| !s.text.is_empty())
+            {
+                protocol::NativeFallbackKind::CompactionSummary
+            } else {
+                protocol::NativeFallbackKind::Notice
+            };
+            queue_fallback_bound(inner, root_buffer(text, owner, bytes), binding, kind)?;
             summary.take();
         }
         _ => {}
@@ -6731,7 +6739,12 @@ fn queue_notice_fallback_bound(
     let mut fallback = String::with_capacity(length);
     fallback.push_str(prefix);
     fallback.push_str(text);
-    queue_fallback_bound(inner, root_buffer(fallback, owner, bytes), binding)?;
+    queue_fallback_bound(
+        inner,
+        root_buffer(fallback, owner, bytes),
+        binding,
+        protocol::NativeFallbackKind::Notice,
+    )?;
     Ok(())
 }
 
@@ -6739,6 +6752,7 @@ fn queue_fallback_bound(
     inner: &SessionInner,
     text: PaidBuffer<String>,
     binding: &RootBinding,
+    kind: protocol::NativeFallbackKind,
 ) -> AcpResult<()> {
     // Prepare and fund the native copy/encoded row/scanner before this entry
     // accepts the fallback responsibility. Ownership moves into the same actor.
@@ -6781,6 +6795,7 @@ fn queue_fallback_bound(
     );
     drop(turn);
     let display = protocol::NativeAssistantDisplay {
+        fallback: Some(kind),
         stream: None,
         id: id.clone(),
         source,
