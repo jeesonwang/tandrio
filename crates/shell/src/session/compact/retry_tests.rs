@@ -948,7 +948,10 @@ fn compact_prompts_distinguish_injected_metadata_and_private_drafts() {
                 let text = &u.content;
                 assert!(text.len() < last_bytes);
                 last_bytes = text.len();
-                assert!(text.contains(&format!("{instruction}\n</summary_request>")));
+                assert!(text.starts_with(&format!(
+                    "<summary_request>\n{instruction}\n{SUMMARY_OUTPUT_RULE}\n"
+                )));
+                assert_eq!(text.matches(instruction).count(), 1);
                 assert!(text.contains("does not change task status or user authorization"));
                 assert!(text.contains("The transcript ends before this message"));
                 assert!(text.contains("system reminders and this message"));
@@ -982,6 +985,34 @@ fn compact_prompts_distinguish_injected_metadata_and_private_drafts() {
                 }
                 retry.correct_quality(true, false);
             }
+        }
+    }
+}
+
+#[test]
+fn compact_frontloads_task_switch_without_changing_the_evidence_budget() {
+    for instruction in [
+        INITIAL_SUMMARY_PROMPT,
+        QUALITY_RETRY_PROMPT,
+        FINAL_RETRY_PROMPT,
+    ] {
+        for updating in [false, true] {
+            let mut common =
+                format!("{SUMMARY_OUTPUT_RULE}\n{SUMMARY_SECTIONS}\n{SUMMARY_EVIDENCE_RULE}");
+            if updating {
+                common.push('\n');
+                common.push_str(SUMMARY_UPDATE_RULE);
+            }
+            let previous =
+                format!("<summary_request>\n{common}\n{instruction}\n</summary_request>");
+            let current = build_summarizer_prompt(instruction, None, updating);
+            assert_eq!(
+                current,
+                format!("<summary_request>\n{instruction}\n{common}\n</summary_request>")
+            );
+            assert_eq!(current.len(), previous.len());
+            let estimate = |text| estimate_items_tokens(&[ConversationItem::user(text)]);
+            assert_eq!(estimate(current), estimate(previous));
         }
     }
 }
@@ -1286,7 +1317,9 @@ async fn mixed_failures_leave_both_quality_corrections_and_freeze_transport_retr
                 "changed {api:?} prefix at attempt {}",
                 i + 1
             );
-            assert!(last.contains(instruction));
+            assert!(last.contains(&format!(
+                r"<summary_request>\n{instruction}\n{SUMMARY_OUTPUT_RULE}"
+            )));
             assert_eq!(last.contains(SHORTER_SUMMARY_INSTRUCTION), i > 0);
             assert_eq!(r.prompt_cache_key, first.prompt_cache_key);
         }
@@ -1572,7 +1605,9 @@ async fn compact_default_quality_rounds_change_only_final_wire_instruction() {
             FINAL_RETRY_PROMPT,
         ]) {
             let (body, last) = split_wire_instruction(api, req);
-            assert!(last.contains(instruction));
+            assert!(last.contains(&format!(
+                r"<summary_request>\n{instruction}\n{SUMMARY_OUTPUT_RULE}"
+            )));
             assert!(last.contains(SUMMARY_EVIDENCE_RULE));
             for section in SUMMARY_SECTIONS.lines() {
                 assert!(last.contains(section));

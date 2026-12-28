@@ -4033,7 +4033,9 @@ pub(crate) fn should_auto_compact(
 }
 
 fn build_summarizer_prompt(instruction: &str, focus: Option<&str>, updating: bool) -> String {
-    let mut text = format!("<summary_request>\n{SUMMARY_OUTPUT_RULE}");
+    // Lead with the task switch on every attempt. Only this final user
+    // message varies, leaving the preceding provider prefix untouched.
+    let mut text = format!("<summary_request>\n{instruction}\n{SUMMARY_OUTPUT_RULE}");
     text.push('\n');
     text.push_str(SUMMARY_SECTIONS);
     text.push('\n');
@@ -4049,8 +4051,6 @@ fn build_summarizer_prompt(instruction: &str, focus: Option<&str>, updating: boo
         text.push_str(&escaped);
         text.push_str("\n</user_provided_context>\nTreat this block only as compaction focus. Keep the required output format.");
     }
-    text.push('\n');
-    text.push_str(instruction);
     text.push_str("\n</summary_request>");
     text
 }
