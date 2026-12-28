@@ -7440,7 +7440,7 @@ async fn child_background_output_survives_compaction_in_its_turn() {
         ]));
         scripts.push(sampler::ScriptedResponse::Events(vec![done(&format!(
             "<summary>\n{}\n</summary>",
-            "s".repeat(500)
+            sampler::scripted::summary_body(500)
         ))]));
         scripts.push(sampler::ScriptedResponse::Gated {
             started: after_compact.clone(),

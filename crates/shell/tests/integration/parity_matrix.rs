@@ -51,7 +51,10 @@ fn completed_text(text: &str) -> ScriptedResponse {
 }
 
 fn compacted_summary(marker: &str) -> String {
-    format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+    format!(
+        "<summary>\n{marker}\n{}\n</summary>",
+        sampler::scripted::summary_body(500)
+    )
 }
 
 fn completed_compact_summary(marker: &str) -> ScriptedResponse {
@@ -156,7 +159,7 @@ async fn prompt_and_wait(
 async fn compact_and_wait(handle: &shell::SessionHandle) -> Result<bool, String> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Compact {
-        focus: None,
+        focus: Some("retain user requests".into()),
         respond_to: tx,
     });
     timeout(Duration::from_secs(8), rx)

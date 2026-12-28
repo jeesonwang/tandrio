@@ -5316,6 +5316,7 @@ async fn native_identity_actual_provider_interleaving_preserves_wire_native_and_
                 &cell.inner,
                 root_buffer(body.to_owned(), owner, bytes),
                 &binding,
+                protocol::NativeFallbackKind::Notice,
             )
             .unwrap();
             fallback_ids.push(
@@ -9751,6 +9752,42 @@ async fn multiphase_sample_without_stored_spans_preserves_each_native_body() {
 }
 
 #[tokio::test]
+async fn v2_clear_precedes_a_separate_terminal_answer_in_live_and_replay() {
+    use sampler::SamplingEvent;
+    let mut response = protocol::ConversationResponse::assistant("Ready.", vec![]);
+    response.stop_reason = Some(protocol::StopReason::Stop);
+    let events = vec![
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "Checking.".into(),
+        },
+        SamplingEvent::ReasoningDelta {
+            request_id: String::new(),
+            text: "Progress.".into(),
+        },
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: String::new(),
+        },
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        },
+    ];
+    let (sampler, _) = sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(events)]);
+    let (live, replay) = run_v2_sample_and_resume(sampler, |_| {}).await;
+    let messages = v2_agent_messages(&live);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["content"][0]["text"], "Checking.");
+    assert_eq!(messages[1]["sessionUpdate"], "agent_message");
+    assert!(messages[1]["content"].is_null());
+    assert_eq!(messages[1]["messageId"], messages[0]["messageId"]);
+    assert_eq!(messages[2]["content"][0]["text"], "Ready.");
+    assert_ne!(messages[2]["messageId"], messages[0]["messageId"]);
+    assert_eq!(v2_agent_messages(&replay), messages);
+}
+
+#[tokio::test]
 async fn multiphase_sample_does_not_claim_an_earlier_uncommitted_stream() {
     let previous = protocol::ConversationResponse {
         stop_reason: Some(protocol::StopReason::PauseTurn),
@@ -9778,10 +9815,13 @@ async fn multiphase_sample_does_not_claim_an_earlier_uncommitted_stream() {
     let live = v2_agent_messages(&live);
     let replay = v2_agent_messages(&replay);
     assert_eq!(replay.len(), 3, "{replay:?}");
-    assert_eq!(replay[0], live[0]);
+    assert_eq!(replay, live);
+    assert_eq!(replay[0]["content"][0]["text"], "Checking.Ready.");
     assert_eq!(replay[1]["content"][0]["text"], "Checking.");
     assert_eq!(replay[2]["content"][0]["text"], "Ready.");
     assert_ne!(replay[0]["messageId"], replay[1]["messageId"]);
+    assert_ne!(replay[0]["messageId"], replay[2]["messageId"]);
+    assert_ne!(replay[1]["messageId"], replay[2]["messageId"]);
 }
 
 #[tokio::test]

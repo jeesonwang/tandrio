@@ -12,7 +12,10 @@ type Fingerprint = [u8; 32];
 /// One active route per session. Switching away and back starts a fresh epoch.
 /// Keep only digests, never a copy of the prompt, schemas, or conversation.
 #[derive(Clone, Default)]
-pub struct PrefixEpochGuard(Arc<Mutex<Option<Baseline>>>);
+pub struct PrefixEpochGuard(
+    Arc<Mutex<Option<Baseline>>>,
+    Arc<Mutex<Option<WireHistory>>>,
+);
 
 impl std::fmt::Debug for PrefixEpochGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -33,6 +36,231 @@ pub struct PrefixDiagnostic {
     pub current_tool_count: usize,
     pub previous_epoch: u64,
     pub epoch: u64,
+}
+
+/// Match complete JSON history items against the last completed main
+/// request. Counts exclude array punctuation and do not represent KV tokens.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryPrefixDiagnostic {
+    pub previous_items: usize,
+    pub current_items: usize,
+    pub matched_items: usize,
+    pub matched_json_bytes: usize,
+    pub comparison_truncated: bool,
+    pub same_route: bool,
+    pub same_epoch: bool,
+    pub same_system: bool,
+    pub same_tools: bool,
+    pub same_cache_key: bool,
+    pub same_tool_choice: bool,
+    pub same_output_limit: bool,
+}
+
+const MAX_HISTORY_FINGERPRINTS: usize = 2048;
+// Use the length of the already serialized HTTP body. Even counting a huge
+// base64 string through serde would scan it on the async runtime.
+const MAX_HISTORY_JSON_BYTES: usize = 256 * 1024;
+
+/// Owned by one compaction operation, independent of the session's main
+/// baseline. Stores only the previous successful attempt's bounded digests.
+#[derive(Clone, Default)]
+pub struct SummaryHistory(Arc<Mutex<Option<CompletedSummary>>>);
+
+struct CompletedSummary {
+    request_id: String,
+    attempt: u32,
+    history: WireHistory,
+}
+
+impl SummaryHistory {
+    pub fn compare(
+        &self,
+        observation: &HistoryObservation,
+    ) -> Option<(String, u32, HistoryPrefixDiagnostic)> {
+        if observation.main {
+            return None;
+        }
+        let current = observation.candidate.as_ref()?;
+        let guard = self.0.try_lock().ok()?;
+        let previous = guard.as_ref()?;
+        Some((
+            previous.request_id.clone(),
+            previous.attempt,
+            previous.history.compare(current),
+        ))
+    }
+
+    pub fn commit(&self, observation: HistoryObservation, attempt: u32, request_id: &str) {
+        if !observation.main {
+            if let Ok(mut previous) = self.0.try_lock() {
+                *previous = observation.candidate.map(|history| CompletedSummary {
+                    request_id: request_id.to_owned(),
+                    attempt,
+                    history,
+                });
+            }
+        }
+    }
+}
+
+/// A physical attempt cannot replace the main baseline until the SSE stream
+/// completes. Dropping a failed attempt leaves the previous baseline intact.
+pub struct HistoryObservation {
+    guard: PrefixEpochGuard,
+    candidate: Option<WireHistory>,
+    main: bool,
+}
+
+impl HistoryObservation {
+    /// Counts encoded blocks, not historical DTO rows. Chat Completions
+    /// can merge multiple fragments into one reasoning_content field.
+    pub fn encoded_reasoning_blocks(&self) -> Option<usize> {
+        self.candidate.as_ref()?.reasoning_blocks
+    }
+
+    pub fn skipped(&self) -> bool {
+        self.candidate.is_none()
+    }
+
+    pub fn diagnostic(&self) -> Option<HistoryPrefixDiagnostic> {
+        let current = self.candidate.as_ref()?;
+        self.guard
+            .1
+            .try_lock()
+            .ok()?
+            .as_ref()
+            .map(|prev| prev.compare(current))
+    }
+
+    pub fn commit(self) {
+        if self.main {
+            if let Ok(mut previous) = self.guard.1.try_lock() {
+                // Also invalidate stale history when a completed main was too large.
+                *previous = self.candidate;
+            }
+        }
+    }
+}
+
+struct WireHistory {
+    epoch: u64,
+    route: Fingerprint,
+    system: Fingerprint,
+    tools: Fingerprint,
+    key: Fingerprint,
+    choice: Fingerprint,
+    limit: Fingerprint,
+    count: usize,
+    rows: Vec<(Fingerprint, usize)>,
+    reasoning_blocks: Option<usize>,
+}
+
+impl WireHistory {
+    fn capture(
+        request: &ConversationRequest,
+        body: &Value,
+        epoch: u64,
+        summary: bool,
+    ) -> Option<Self> {
+        let (system, rows) = match request.provider_scope.backend {
+            ApiBackend::Responses => (
+                measure(&body.get("instructions"))?.0,
+                body.get("input")?.as_array()?.as_slice(),
+            ),
+            ApiBackend::Messages => (
+                measure(&body.get("system"))?.0,
+                body.get("messages")?.as_array()?.as_slice(),
+            ),
+            ApiBackend::ChatCompletions => {
+                let messages = body.get("messages")?.as_array()?;
+                let count = messages
+                    .iter()
+                    .take_while(|m| {
+                        matches!(
+                            m.get("role").and_then(Value::as_str),
+                            Some("system" | "developer")
+                        )
+                    })
+                    .count();
+                (measure(&messages[..count])?.0, &messages[count..])
+            }
+        };
+        Some(Self {
+            epoch,
+            route: measure(&(&request.provider_scope, body.get("model")))?.0,
+            system,
+            tools: measure(&body.get("tools"))?.0,
+            key: measure(&body.get("prompt_cache_key"))?.0,
+            choice: measure(&body.get("tool_choice"))?.0,
+            limit: measure(&(
+                body.get("max_output_tokens"),
+                body.get("max_tokens"),
+                body.get("max_completion_tokens"),
+            ))?
+            .0,
+            count: rows.len(),
+            reasoning_blocks: (summary && rows.len() <= MAX_HISTORY_FINGERPRINTS).then(|| {
+                rows.iter()
+                    .map(|row| match request.provider_scope.backend {
+                        ApiBackend::Responses => usize::from(
+                            row.get("type").and_then(Value::as_str) == Some("reasoning"),
+                        ),
+                        ApiBackend::ChatCompletions => usize::from(
+                            row.get("role").and_then(Value::as_str) == Some("assistant")
+                                && row
+                                    .get("reasoning_content")
+                                    .and_then(Value::as_str)
+                                    .is_some(),
+                        ),
+                        ApiBackend::Messages => row
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| {
+                                matches!(
+                                    b.get("type").and_then(Value::as_str),
+                                    Some("thinking" | "redacted_thinking")
+                                )
+                            })
+                            .count(),
+                    })
+                    .sum()
+            }),
+            rows: rows
+                .iter()
+                .take(MAX_HISTORY_FINGERPRINTS)
+                .map(measure)
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    fn compare(&self, next: &Self) -> HistoryPrefixDiagnostic {
+        let mut matched_items = 0;
+        let mut matched_json_bytes = 0usize;
+        for (a, b) in self.rows.iter().zip(&next.rows) {
+            if a != b {
+                break;
+            }
+            matched_items += 1;
+            matched_json_bytes = matched_json_bytes.saturating_add(a.1);
+        }
+        HistoryPrefixDiagnostic {
+            previous_items: self.count,
+            current_items: next.count,
+            matched_items,
+            matched_json_bytes,
+            comparison_truncated: matched_items == MAX_HISTORY_FINGERPRINTS
+                && matched_items < self.count.min(next.count),
+            same_route: self.route == next.route,
+            same_epoch: self.epoch == next.epoch,
+            same_system: self.system == next.system,
+            same_tools: self.tools == next.tools,
+            same_cache_key: self.key == next.key,
+            same_tool_choice: self.choice == next.choice,
+            same_output_limit: self.limit == next.limit,
+        }
+    }
 }
 
 struct Epoch {
@@ -199,6 +427,27 @@ impl PrefixBinding {
             history,
             sections: SectionHashes::from_spans(request, spans),
         }
+    }
+
+    pub(crate) fn observe_history(
+        &self,
+        request: &ConversationRequest,
+        backend: ApiBackend,
+        body: &Value,
+        kind: &str,
+        encoded_bytes: Option<usize>,
+    ) -> Option<HistoryObservation> {
+        if backend != request.provider_scope.backend || !matches!(kind, "main" | "compaction") {
+            return None;
+        }
+        let candidate = encoded_bytes
+            .filter(|n| *n <= MAX_HISTORY_JSON_BYTES)
+            .and_then(|_| WireHistory::capture(request, body, self.history, kind == "compaction"));
+        Some(HistoryObservation {
+            guard: self.guard.clone(),
+            candidate,
+            main: kind == "main",
+        })
     }
 
     pub(crate) fn observe(
@@ -379,6 +628,181 @@ mod tests {
         ApiBackend::Messages,
         ApiBackend::ChatCompletions,
     ];
+
+    #[test]
+    fn summary_prefix_counts_only_encoded_reasoning() {
+        for (backend, body, expected) in [
+            (
+                ApiBackend::Responses,
+                json!({"input":[{"type":"reasoning"},{"type":"message"}]}),
+                1,
+            ),
+            (
+                ApiBackend::ChatCompletions,
+                json!({"messages":[{"role":"assistant","reasoning_content":"a\\nb"},{"role":"user","content":"b"}]}),
+                1,
+            ),
+            (
+                ApiBackend::Messages,
+                json!({"messages":[{"role":"assistant","content":[{"type":"thinking"},{"type":"redacted_thinking"},{"type":"text"}]}]}),
+                2,
+            ),
+        ] {
+            let guard = PrefixEpochGuard::default();
+            let payload = RequestPayload::from(request(backend)).with_prefix_guard(&guard, 1);
+            let count = |size| {
+                payload
+                    .prepare_history_prefix(backend, &body, "compaction", Some(size))
+                    .unwrap()
+                    .encoded_reasoning_blocks()
+            };
+            assert_eq!(count(512), Some(expected));
+            assert_eq!(count(MAX_HISTORY_JSON_BYTES + 1), None);
+        }
+    }
+
+    #[test]
+    fn summary_prefix_tracks_only_completed_attempts_in_one_compaction() {
+        let backend = ApiBackend::Responses;
+        let guard = PrefixEpochGuard::default();
+        let payload = RequestPayload::from(request(backend)).with_prefix_guard(&guard, 1);
+        let summaries = SummaryHistory::default();
+        let observe = |kind, body: &Value| {
+            payload
+                .prepare_history_prefix(
+                    backend,
+                    body,
+                    kind,
+                    Some(serde_json::to_vec(body).unwrap().len()),
+                )
+                .unwrap()
+        };
+        observe("main", &json!({"input":["a"]})).commit();
+        let first = observe("compaction", &json!({"input":["a","b","first"]}));
+        assert!(summaries.compare(&first).is_none());
+        summaries.commit(first, 2, "first-request");
+        drop(observe("compaction", &json!({"input":["interrupted"]})));
+        let next = observe("compaction", &json!({"input":["a","b","retry"]}));
+        let (id, attempt, comparison) = summaries.compare(&next).unwrap();
+        assert_eq!(id, "first-request");
+        assert_eq!((attempt, comparison.matched_items), (2, 2));
+        assert_eq!(next.diagnostic().unwrap().matched_items, 1);
+        assert!(SummaryHistory::default().compare(&next).is_none());
+        summaries.commit(
+            observe(
+                "compaction",
+                &json!({"input":["x".repeat(MAX_HISTORY_JSON_BYTES)]}),
+            ),
+            1,
+            "too-large",
+        );
+        assert!(summaries.compare(&next).is_none());
+    }
+
+    #[test]
+    fn history_prefix_stream_retry_and_large_requests_do_not_corrupt_the_baseline() {
+        let backend = ApiBackend::Responses;
+        let guard = PrefixEpochGuard::default();
+        let payload = RequestPayload::from(request(backend)).with_prefix_guard(&guard, 1);
+        let observation = |body: &Value| {
+            payload
+                .prepare_history_prefix(
+                    backend,
+                    body,
+                    "main",
+                    Some(serde_json::to_vec(body).unwrap().len()),
+                )
+                .unwrap()
+        };
+        let initial = json!({"input":["initial"]});
+        let changed = json!({"input":["next"]});
+        observation(&initial).commit();
+        let interrupted = observation(&changed);
+        assert_eq!(interrupted.diagnostic().unwrap().matched_items, 0);
+        drop(interrupted);
+        let retry = observation(&changed);
+        assert_eq!(retry.diagnostic().unwrap().matched_items, 0);
+        retry.commit();
+        assert_eq!(observation(&changed).diagnostic().unwrap().matched_items, 1);
+        let huge = json!({"input":[{"image_url":"x".repeat(MAX_HISTORY_JSON_BYTES)}]});
+        let skipped = observation(&huge);
+        assert!(skipped.skipped());
+        assert!(skipped.diagnostic().is_none());
+        drop(skipped);
+        assert_eq!(observation(&changed).diagnostic().unwrap().matched_items, 1);
+        observation(&huge).commit();
+        assert!(observation(&changed).diagnostic().is_none());
+    }
+
+    #[test]
+    fn history_diagnostics_compare_compactions_to_main_without_mutating_the_wire() {
+        for backend in BACKENDS {
+            let guard = PrefixEpochGuard::default();
+            let req = request(backend);
+            let original = encode(&req);
+            let payload = RequestPayload::from(req).with_prefix_guard(&guard, 7);
+            let observe =
+                |body: &Value, kind| payload.history_prefix_diagnostic(backend, body, kind);
+            assert_eq!(observe(&original, "main"), None);
+            let mut next = original.clone();
+            let field = if backend == ApiBackend::Responses {
+                "input"
+            } else {
+                "messages"
+            };
+            let first = next[field].as_array().unwrap().len() - 1;
+            let bytes = serde_json::to_vec(&next[field][first]).unwrap().len();
+            next[field]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"user","content":"private summary"}));
+            next["tool_choice"] = json!("none");
+            next["max_tokens"] = json!(1234);
+            let unchanged = next.clone();
+            let a = observe(&next, "compaction").unwrap();
+            assert_eq!(a.matched_items, 1);
+            assert_eq!(a.matched_json_bytes, bytes);
+            assert_eq!(a.current_items, 2);
+            assert!(
+                a.same_tools && a.same_system && a.same_route && a.same_epoch && a.same_cache_key
+            );
+            assert!(!a.same_tool_choice && !a.same_output_limit && !a.comparison_truncated);
+            assert!(!format!("{a:?}").contains("private"));
+            assert_eq!(next, unchanged);
+            next[field][first] = json!({"role":"user","content":"changed"});
+            next["prompt_cache_key"] = json!("another");
+            next["tools"] = json!([]);
+            let b = observe(&next, "compaction").unwrap();
+            assert_eq!(b.matched_items, 0);
+            assert!(!b.same_cache_key && !b.same_tools);
+            assert_eq!(observe(&original, "main").unwrap().matched_items, 1);
+            assert_eq!(observe(&original, "other"), None);
+        }
+    }
+
+    #[test]
+    fn history_diagnostics_bound_storage_and_mark_incomplete_matches() {
+        let backend = ApiBackend::Responses;
+        let guard = PrefixEpochGuard::default();
+        let payload = RequestPayload::from(request(backend)).with_prefix_guard(&guard, 1);
+        let rows = vec![json!("x"); MAX_HISTORY_FINGERPRINTS + 1];
+        let body = json!({"input":rows});
+        assert_eq!(
+            payload.history_prefix_diagnostic(backend, &body, "main"),
+            None
+        );
+        let a = payload
+            .history_prefix_diagnostic(backend, &body, "main")
+            .unwrap();
+        assert!(a.comparison_truncated);
+        assert_eq!(a.matched_items, MAX_HISTORY_FINGERPRINTS);
+        let lock = guard.1.lock().unwrap();
+        assert_eq!(
+            payload.history_prefix_diagnostic(backend, &body, "main"),
+            None
+        );
+        drop(lock);
+    }
 
     #[test]
     fn attributes_only_verified_wire_text_and_measures_encoded_bytes() {

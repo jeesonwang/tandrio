@@ -253,13 +253,23 @@ struct ResponseOutput {
     text: String,
     tools: Vec<ToolCall>,
     phase: Option<AssistantPhase>,
+    saw_final: bool,
+    empty_partial_at: usize,
     completed_web_search: bool,
     refused: bool,
 }
 
 impl ResponseOutput {
-    fn start_message(&mut self, phase: Option<AssistantPhase>) {
-        if self.tools.is_empty() && !self.text.is_empty() && self.phase != phase {
+    fn start_message(&mut self, phase: Option<AssistantPhase>, unfinished: bool) {
+        // Even a failed final message rules out treating an unphased
+        // preview as the answer. Remember its channel before downgrading it.
+        self.saw_final |= phase == Some(AssistantPhase::FinalAnswer);
+        let phase = if unfinished {
+            Some(AssistantPhase::PartialAnswer)
+        } else {
+            phase
+        };
+        if self.tools.is_empty() && self.phase != phase {
             self.flush_assistant();
         }
         if self.phase.is_none() || (self.text.is_empty() && self.tools.is_empty()) {
@@ -269,6 +279,14 @@ impl ResponseOutput {
 
     fn flush_assistant(&mut self) {
         let phase = self.phase.take();
+        if phase == Some(AssistantPhase::PartialAnswer)
+            && self.tools.is_empty()
+            && self.text.trim().is_empty()
+        {
+            // An empty draft leaves no visible row to separate the preceding
+            // preview from any later unphased answer.
+            self.empty_partial_at = self.items.len();
+        }
         if !self.text.is_empty() || !self.tools.is_empty() {
             self.items.push(ConversationItem::assistant_with_phase(
                 std::mem::take(&mut self.text),
@@ -283,6 +301,7 @@ fn items_from_output(
     scope: &ProviderScope,
     output: &[(u64, CapturedOutputItem)],
     reasoning_timings: &ReasoningTimings,
+    length_stop: bool,
 ) -> ResponseOutput {
     let mut result = ResponseOutput::default();
     let only_reasoning_item = output
@@ -312,7 +331,14 @@ fn items_from_output(
                     }));
             }
             Some("message") => {
-                result.start_message(parse_assistant_phase(item["phase"].as_str()));
+                // "in_progress" on output_item.added is normal. Here the
+                // message came from terminal output or output_item.done.
+                let unfinished = match item["status"].as_str() {
+                    Some("failed" | "cancelled" | "in_progress") => true,
+                    Some("incomplete") => !length_stop,
+                    _ => false,
+                };
+                result.start_message(parse_assistant_phase(item["phase"].as_str()), unfinished);
                 if let Some(parts) = item["content"].as_array() {
                     for part in parts {
                         let text = match part["type"].as_str() {
@@ -436,7 +462,6 @@ impl ResponsesAccumulator {
                     .map(|(index, item)| (index as u64, item))
                     .collect(),
             );
-            self.done_items.clear();
             self.provider_state_bytes = total;
         } else if !self.done_items.is_empty() {
             self.output_items = Some(
@@ -446,6 +471,48 @@ impl ResponsesAccumulator {
                     .collect(),
             );
         }
+        if let Some(output) = &mut self.output_items {
+            for (index, captured) in output {
+                let item = &mut captured.value;
+                if item["type"] != "message" {
+                    continue;
+                }
+                // A terminal copy can omit the phase from an earlier event.
+                // Trust explicit terminal fields first. Never inherit across
+                // message IDs or from a tool occupying the same output slot.
+                let id = item["id"].as_str();
+                let done = u32::try_from(*index)
+                    .ok()
+                    .and_then(|i| self.done_items.get(&i))
+                    .map(|x| &x.value)
+                    .filter(|d| d["type"] == "message" && d["id"].as_str() == id);
+                let streamed = self
+                    .streamed_items
+                    .get(index)
+                    .filter(|s| s.message_id.as_deref() == id);
+                if item["phase"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                    if let Some(phase) = done
+                        .and_then(|d| d["phase"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            streamed
+                                .and_then(|s| s.phase.as_ref())
+                                .map(AssistantPhase::as_str)
+                        })
+                    {
+                        item["phase"] = serde_json::Value::String(phase.to_owned());
+                    }
+                }
+                // Only the done event carries a terminal status. An added
+                // message normally starts out in progress.
+                if item["status"].is_null() {
+                    if let Some(status) = done.and_then(|d| d["status"].as_str()) {
+                        item["status"] = serde_json::Value::String(status.to_owned());
+                    }
+                }
+            }
+        }
+        self.done_items.clear();
         Ok(())
     }
 
@@ -790,7 +857,12 @@ impl ResponsesAccumulator {
         self.reasoning_timings.clock.finish(Instant::now());
         let streamed_reasoning = self.reasoning;
         let mut output = match self.output_items {
-            Some(output) => items_from_output(&self.scope, &output, &self.reasoning_timings),
+            Some(output) => items_from_output(
+                &self.scope,
+                &output,
+                &self.reasoning_timings,
+                self.stop_reason == Some(StopReason::MaxTokens),
+            ),
             None if self.current_message.is_none() => ResponseOutput {
                 text: self.content,
                 tools: self
@@ -807,7 +879,7 @@ impl ResponsesAccumulator {
                         || item.phase.is_some()
                         || !item.text_ranges.is_empty()
                     {
-                        result.start_message(item.phase);
+                        result.start_message(item.phase, false);
                         for range in item.text_ranges {
                             result.text.push_str(&self.content[range]);
                         }
@@ -821,6 +893,24 @@ impl ResponsesAccumulator {
         };
         output.flush_assistant();
         let mut items = output.items;
+        // Empty messages are omitted from history. Preserve their boundaries
+        // without adding synthetic display rows or touching tool batches.
+        let draft_end = if !output.saw_final {
+            output.empty_partial_at
+        } else if items.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a) if a.phase == Some(AssistantPhase::FinalAnswer))
+        }) {
+            0
+        } else {
+            items.len()
+        };
+        for item in &mut items[..draft_end] {
+            if let ConversationItem::Assistant(a) = item {
+                if a.phase.is_none() && a.tool_calls.is_empty() {
+                    a.phase = Some(AssistantPhase::PartialAnswer);
+                }
+            }
+        }
         // A terminal reasoning item, including xisoft's completed output, stays
         // the replay source. Deltas fill in a packet that has none.
         if !streamed_reasoning.is_empty() && !items.iter().any(reasoning_item_covers_replay) {

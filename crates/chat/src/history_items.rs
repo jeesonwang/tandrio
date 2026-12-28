@@ -75,6 +75,20 @@ struct SlotOwner {
     tool_result_binding: Option<crate::ToolResultBinding>,
 }
 
+impl SlotOwner {
+    fn same_tool_identity(&self, retained: &Self) -> bool {
+        match (&self.tool_batch, &retained.tool_batch) {
+            (Some(a), Some(b)) => a.same_occurrence(b),
+            (None, None) => match (&self.tool_result_binding, &retained.tool_result_binding) {
+                (Some(a), Some(b)) => a.same_occurrence(b),
+                (None, None) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
 pub(crate) struct HistoryItems {
     items: Vec<ConversationItem>,
     owners: Vec<SlotOwner>,
@@ -174,7 +188,7 @@ impl HistoryItems {
             let owner = &source.owners[index];
             if owner.live_row.is_some()
                 && matches.next().is_none()
-                && self.owners[dest].tool_result_binding == owner.tool_result_binding
+                && owner.same_tool_identity(&self.owners[dest])
                 && self.items.iter().filter(|row| *row == item).take(2).count() == 1
             {
                 self.owners[dest].live_row = owner.live_row.clone();
@@ -895,26 +909,24 @@ impl HistoryItems {
         permit: ClonePermit,
     ) -> ChatResult<Self> {
         let mut out = self.clone_prepaid(permit)?;
-        out.retain_visible(excluded);
+        out.retain_visible(self, excluded);
         Ok(out)
     }
 
-    fn retain_visible(&mut self, excluded: &std::collections::BTreeSet<u64>) {
-        if excluded.is_empty() {
-            return;
-        }
-        let mut skipping = false;
-        self.retain(|item| {
-            if let ConversationItem::User(user) = item {
-                skipping = user.prompt_index.is_some_and(|i| excluded.contains(&i));
-                return !skipping;
-            }
-            matches!(
-                item,
-                ConversationItem::System(_)
-                    | ConversationItem::SessionMeta(_)
-                    | ConversationItem::Route(_)
-            ) || !skipping
+    fn retain_visible(
+        &mut self,
+        source: &[ConversationItem],
+        excluded: &std::collections::BTreeSet<u64>,
+    ) {
+        // RequestProjection indexes the selected sequence, while owners and
+        // the usage anchor still refer to the original persisted positions.
+        debug_assert_eq!(self.len(), source.len());
+        let mut selected = protocol::RequestBuilder::selected_indices(source, excluded).peekable();
+        let mut index = 0;
+        self.retain(|_| {
+            let keep = selected.next_if_eq(&index).is_some();
+            index += 1;
+            keep
         });
     }
     pub(crate) fn proves(&self, epoch: u64, index: usize, item: &ConversationItem) -> bool {
@@ -1025,7 +1037,10 @@ impl HistoryItems {
             (2 * (self.len() + live.len()) + 2)
                 .saturating_mul(size_of::<crate::compact::HistoryPosition>()),
         )?;
-        let positions = crate::compact::rewind_positions(self, live, overlay);
+        let positions =
+            crate::compact::rewind_positions_with_identities(self, live, overlay, &|a, b| {
+                self.owners[a].same_tool_identity(&live.owners[b])
+            });
         let n = positions.len();
         let bytes = positions.iter().fold(
             n.saturating_mul(native_history_growth_bytes()),
@@ -1056,7 +1071,7 @@ impl HistoryItems {
         for position in positions {
             let source = if position.live { live } else { self };
             let item = &source[position.index];
-            let (copy, paid, proof, tool_batch, tool_result_binding) = if position.environment {
+            let (mut copy, paid, proof, tool_batch, tool_result_binding) = if position.environment {
                 let ConversationItem::User(user) = item else {
                     unreachable!()
                 };
@@ -1088,6 +1103,11 @@ impl HistoryItems {
                     owner.tool_result_binding.clone(),
                 )
             };
+            if !self.is_empty()
+                && protocol::RequestBuilder::is_compaction_display_copy(source, position.index)
+            {
+                crate::compact::mark_summary_copy(&mut copy);
+            }
             items.push(copy);
             owners.push(SlotOwner {
                 _content: paid,
@@ -1390,7 +1410,7 @@ impl crate::CompactSnapshot {
         } else {
             RequestProjection::new(&next, self.is_v4, excluded, u64::MAX)
         };
-        next.retain_visible(excluded);
+        next.retain_visible(candidate, excluded);
         projection.apply(&mut next.items);
         next.items
     }

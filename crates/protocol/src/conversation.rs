@@ -23,6 +23,8 @@ mod notice_encode_tests;
 
 pub const MAX_PROVIDER_ITEM_BYTES: usize = 1024 * 1024;
 pub const MAX_PROVIDER_STATE_PER_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub const CONTINUATION_PREFIX: &str =
+    "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -509,11 +511,23 @@ pub struct UserItem {
     pub user_authored_text: Option<String>,
 }
 
+/// Source of a host-authored assistant row. Absent in older histories.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeFallbackKind {
+    /// Display copy of the retained compaction reminder.
+    CompactionSummary,
+    /// Other chat notices, including unsuccessful compaction terminals.
+    Notice,
+}
+
 /// Durable presentation identity of this exact native row. Never model input.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NativeAssistantDisplay {
     pub id: String,
     pub source: crate::DisplaySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<NativeFallbackKind>,
     /// Position of this row's body when one live message spans multiple native rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<AssistantStreamSpan>,
@@ -875,6 +889,10 @@ pub enum UsageCompleteness {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenUsage {
+    /// Local evidence for cache diagnostics. Messages may synthesize a partial
+    /// input total from cache counters when the ordinary input field is absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_tokens_synthesized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -892,6 +910,14 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// Cache ratios need the original input reading, even if the output
+    /// reading is missing. Never use a cache-only subtotal as the denominator.
+    pub fn measured_input(&self) -> Option<u64> {
+        self.input_tokens.filter(|_| {
+            !self.input_tokens_synthesized && self.completeness != UsageCompleteness::Missing
+        })
+    }
+
     /// Establishes an authoritative context baseline only when the adapter
     /// explicitly marks the usage as complete.
     pub fn authoritative_context_total(&self) -> Option<u64> {
@@ -1147,6 +1173,14 @@ pub struct ConversationResponse {
     pub stop_reason: Option<StopReason>,
 }
 
+/// The deliverable part of one assistant response. An unknown phase can
+/// still carry visible output, but cannot attest to a completed handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssistantAnswer {
+    Final(String),
+    Unclassified(String),
+}
+
 impl ConversationResponse {
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
@@ -1191,6 +1225,77 @@ impl ConversationResponse {
             })
             .collect::<Vec<_>>()
             .join("")
+    }
+
+    /// Prefer the explicit final channel. Without one, accept only unphased
+    /// text after the last draft. A trailing partial invalidates earlier text.
+    /// The caller still checks the transport stop reason and tool calls.
+    pub fn assistant_answer(&self) -> Option<AssistantAnswer> {
+        let explicit = self.items.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a)
+                if a.phase == Some(AssistantPhase::FinalAnswer))
+        });
+        let mut text = String::new();
+        let mut unknown_only = !explicit;
+        for item in &self.items {
+            let ConversationItem::Assistant(a) = item else {
+                continue;
+            };
+            match a.phase {
+                Some(AssistantPhase::Commentary) => continue,
+                Some(AssistantPhase::Other(_)) => {
+                    // Future side channels cannot revoke an explicit final.
+                    if !explicit && !a.content.trim().is_empty() {
+                        text.clear();
+                    }
+                }
+                Some(AssistantPhase::PartialAnswer) => {
+                    if !a.content.trim().is_empty() {
+                        unknown_only = false;
+                        text.clear();
+                    }
+                }
+                Some(AssistantPhase::FinalAnswer) => text.push_str(&a.content),
+                None if !explicit => {
+                    unknown_only &= a.content.trim().is_empty();
+                    text.push_str(&a.content);
+                }
+                None => {}
+            }
+        }
+        if unknown_only {
+            text.clear();
+            for item in &self.items {
+                if let ConversationItem::Assistant(a) = item {
+                    if matches!(a.phase, Some(AssistantPhase::Other(_))) {
+                        text.push_str(&a.content);
+                    }
+                }
+            }
+        }
+        let trimmed = text.trim();
+        // A dangling tool delimiter is not a completed answer. Leave inline
+        // examples, ordinary prose and code blocks untouched.
+        let unfinished_call = trimmed.strip_prefix("<tool_call>").is_some_and(|body| {
+            let body = body.trim_start();
+            body.is_empty() || (body.starts_with(['{', '[', '<']) && !body.contains("</tool_call>"))
+        });
+        if trimmed.is_empty() || unfinished_call {
+            return None;
+        }
+        Some(if unknown_only {
+            AssistantAnswer::Unclassified(text)
+        } else {
+            AssistantAnswer::Final(text)
+        })
+    }
+
+    /// Only a final channel may supply a summary, including truncated recovery.
+    pub fn final_answer_text(&self) -> Option<String> {
+        match self.assistant_answer()? {
+            AssistantAnswer::Final(text) => Some(text),
+            AssistantAnswer::Unclassified(_) => None,
+        }
     }
 
     pub fn tool_calls(&self) -> Vec<ToolCall> {
@@ -2104,6 +2209,7 @@ mod tests {
         let mut item = ConversationItem::assistant("public body", vec![]);
         if let ConversationItem::Assistant(a) = &mut item {
             a.display = Some(NativeAssistantDisplay {
+                fallback: None,
                 stream: None,
                 id: "private-native-display-sentinel".into(),
                 source: crate::DisplaySource {

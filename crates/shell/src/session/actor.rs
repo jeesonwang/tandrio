@@ -15236,7 +15236,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compaction_diagnostics_link_requests_and_terminal_outcomes() {
         let dir = tempfile::tempdir().unwrap();
-        let summary = "private-summary ".repeat(50);
+        let summary = format!("private-summary {}", sampler::scripted::summary_body(784));
         let (mut actor, _tx, _, probe, _events) = build_actor_for_test(
             dir.path().join("compact.jsonl"),
             dir.path().to_owned(),

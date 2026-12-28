@@ -20,7 +20,10 @@ const SENTINEL_HIDDEN: &str = "SENTINEL_PROVIDER_HIDDEN";
 const SAFE_SUMMARY: &str = "SAFE_SUMMARY_RETAINED";
 
 fn summary_text(marker: &str) -> String {
-    format!("<summary>\n{marker}\n{}\n</summary>", "y".repeat(520))
+    format!(
+        "<summary>\n{marker}\n{}\n</summary>",
+        sampler::scripted::summary_body(520)
+    )
 }
 
 fn completed(text: impl Into<String>) -> ScriptedResponse {
@@ -28,6 +31,11 @@ fn completed(text: impl Into<String>) -> ScriptedResponse {
         request_id: String::new(),
         response: ConversationResponse::assistant(text, vec![]),
     }])
+}
+
+// Leave enough real history to exercise the manual compaction lifecycle.
+fn compaction_seed() -> ScriptedResponse {
+    completed(sampler::scripted::summary_body(640))
 }
 
 fn updates(rig: &AcpTestRig) -> Vec<Value> {
@@ -180,7 +188,10 @@ async fn v2_manual_and_replay() {
         ProtocolFlavor::V2,
         json!({}),
         vec![
-            completed(format!("seed assistant {SENTINEL_HIDDEN}")),
+            completed(format!(
+                "seed assistant {SENTINEL_HIDDEN} {}",
+                sampler::scripted::summary_body(640)
+            )),
             completed(summary_text(SAFE_SUMMARY)),
             completed("after compact"),
             completed(summary_text("SAFE_SUMMARY_SECOND")),
@@ -268,7 +279,7 @@ async fn v1_capability_matrix() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps,
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -341,7 +352,7 @@ async fn v1_capability_matrix() {
     let mut blind = start(
         ProtocolFlavor::V1,
         json!({}),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = blind.open_session().await;
@@ -394,6 +405,242 @@ async fn v1_capability_matrix() {
     assert_eq!(summary_hits, 1, "{replayed:?}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_only_answer_has_one_live_display_and_one_durable_identity() {
+    const FINAL: &str = "terminal-only ✓";
+    const PROGRESS: &str = "进度…";
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        for earlier in ["", PROGRESS, "进度…terminal-only ✓"] {
+            let mut response = ConversationResponse::with_items(vec![
+                protocol::ConversationItem::assistant_with_phase(
+                    FINAL,
+                    vec![],
+                    (!earlier.is_empty()).then_some(protocol::AssistantPhase::FinalAnswer),
+                ),
+            ]);
+            response.stop_reason = Some(protocol::StopReason::Stop);
+            let mut events = vec![SamplingEvent::StreamStarted {
+                request_id: String::new(),
+            }];
+            if !earlier.is_empty() {
+                events.push(SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: earlier.into(),
+                });
+            }
+            events.push(SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            });
+            let mut rig = start(version, json!({}), vec![ScriptedResponse::Events(events)]).await;
+            let id = rig.open_session().await;
+            let result = prompt_turn(&mut rig, &id, "send once").await;
+            assert!(result.get("result").is_some(), "{result}");
+            let _ = rig.collect().await;
+            let live = updates(&rig);
+            let displayed = |rows: &[Value]| {
+                rows.iter()
+                    .filter(|u| {
+                        matches!(
+                            u["sessionUpdate"].as_str(),
+                            Some("agent_message" | "agent_message_chunk")
+                        )
+                    })
+                    .map(|u| {
+                        let text = if u["sessionUpdate"] == "agent_message" {
+                            &u["content"][0]["text"]
+                        } else {
+                            &u["content"]["text"]
+                        };
+                        (
+                            u["messageId"].as_str().unwrap().to_owned(),
+                            text.as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let messages = displayed(&live);
+            if earlier == PROGRESS {
+                assert_eq!(messages.len(), 2);
+                assert_ne!(messages[0].0, messages[1].0);
+                assert_eq!(messages[0].1, PROGRESS);
+                assert_eq!(messages[1].1, FINAL);
+            } else {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(
+                    messages[0].1,
+                    if earlier.is_empty() { FINAL } else { earlier }
+                );
+            }
+            let cell = rig.gateway().lifecycle().session(&id).unwrap();
+            let items = cell.handle().items().await.unwrap();
+            let native: Vec<_> = items
+                .iter()
+                .filter_map(|row| match row {
+                    protocol::ConversationItem::Assistant(a) => Some(a),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(native.len(), 1);
+            assert_eq!(native[0].content, FINAL);
+            let display = native[0].display.as_ref().unwrap();
+            assert_eq!(display.id, messages.last().unwrap().0);
+            if earlier.ends_with(FINAL) {
+                let span = display.stream.as_ref().unwrap();
+                assert_eq!(span.byte_offset, PROGRESS.len());
+                assert_eq!(span.message_id, display.id);
+            }
+            drop(cell);
+            if version == ProtocolFlavor::V1 {
+                let cwd = rig.cwd().to_path_buf();
+                let loaded = rig
+                    .call(
+                        "session/load",
+                        json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+                    )
+                    .await;
+                assert!(loaded.get("result").is_some(), "{loaded}");
+                let _ = rig.collect().await;
+                assert_eq!(displayed(&updates(&rig)[live.len()..]), messages);
+                if earlier.ends_with(FINAL) {
+                    let fork = rig
+                        .call(
+                            "session/fork",
+                            json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+                        )
+                        .await;
+                    let branch = fork["result"]["sessionId"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{fork}"));
+                    let _ = rig.collect().await;
+                    let start = updates(&rig).len();
+                    let replay = rig
+                        .call(
+                            "session/load",
+                            json!({"sessionId":branch,"cwd":cwd,"mcpServers":[]}),
+                        )
+                        .await;
+                    assert!(replay.get("result").is_some(), "{replay}");
+                    let _ = rig.collect().await;
+                    let copy = displayed(&updates(&rig)[start..]);
+                    assert_eq!(copy.len(), 1);
+                    assert_eq!(copy[0].1, earlier);
+                    assert_ne!(copy[0].0, display.id);
+                    let branch = rig.gateway().lifecycle().session(branch).unwrap();
+                    let rows = branch.handle().items().await.unwrap();
+                    let mapped = rows
+                        .iter()
+                        .find_map(|row| match row {
+                            protocol::ConversationItem::Assistant(a) => a.display.as_ref(),
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert_eq!(copy[0].0, mapped.id);
+                    assert_eq!(mapped.stream.as_ref().unwrap().message_id, mapped.id);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_plain_session_skips_manual_compaction_and_keeps_the_next_answer() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let mut rig = start(
+            version,
+            caps_on(),
+            vec![completed("你好"), completed("第二次回答")],
+        )
+        .await;
+        let id = rig.open_session().await;
+        for text in ["问好", "/compact", "再问一次"] {
+            let result = prompt_turn(&mut rig, &id, text).await;
+            assert!(result.get("result").is_some(), "{result}");
+        }
+        let _ = rig.collect().await;
+        let live = updates(&rig);
+        assert!(kind(&live, "compaction_update").is_empty());
+        let cell = rig.gateway().lifecycle().session(&id).unwrap();
+        let items = cell.handle().items().await.unwrap();
+        assert!(chat::retained_compaction_summary(&items).is_none());
+        for expected in ["你好", "第二次回答"] {
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|item| matches!(
+                        item, protocol::ConversationItem::Assistant(a) if a.content == expected
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_summary_is_replayed_but_not_resubmitted() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().to_path_buf();
+    let (sampler, probe) = scripted_handle(vec![
+        compaction_seed(),
+        completed(summary_text(SAFE_SUMMARY)),
+        completed("continue after compact"),
+        completed(summary_text("SECOND_RETAINED")),
+    ]);
+    let factory = acp::ShellSessionFactory::new(acp::SessionStorageLayout { root })
+        .with_sampler_factory(move || sampler.clone());
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        Arc::new(factory),
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(json!({}));
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    for prompt in ["remember this", "/compact"] {
+        let response = prompt_turn(&mut rig, &id, prompt).await;
+        assert!(response.get("result").is_some(), "{response}");
+    }
+    let _ = rig.collect().await;
+    let live = updates(&rig);
+    let copies = |events: &[Value]| {
+        events
+            .iter()
+            .filter(|e| {
+                e["sessionUpdate"] == "agent_message_chunk" && e.to_string().contains(SAFE_SUMMARY)
+            })
+            .count()
+    };
+    assert_eq!(copies(&live), 1);
+    let cell = rig.gateway().lifecycle().session(&id).unwrap();
+    let items = cell.handle().items().await.unwrap();
+    assert_eq!(history_text(&items).matches(SAFE_SUMMARY).count(), 2);
+    drop(cell);
+    let cwd = rig.cwd().to_path_buf();
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let _ = rig.collect().await;
+    assert_eq!(copies(&updates(&rig)[live.len()..]), 1);
+    for prompt in ["continue", "/compact"] {
+        let response = prompt_turn(&mut rig, &id, prompt).await;
+        assert!(response.get("result").is_some(), "{response}");
+    }
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[2..] {
+        let text = history_text(&request.items);
+        assert_eq!(text.matches(SAFE_SUMMARY).count(), 1);
+        assert!(!text.contains("Compaction completed."));
+    }
+}
+
 async fn cancelled_compaction_is_a_terminal() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -401,7 +648,7 @@ async fn cancelled_compaction_is_a_terminal() {
         ProtocolFlavor::V2,
         json!({}),
         vec![
-            completed("seed"),
+            compaction_seed(),
             ScriptedResponse::Gated {
                 started: Arc::clone(&started),
                 release,
@@ -447,7 +694,7 @@ async fn failed_compaction_is_a_terminal() {
         ProtocolFlavor::V2,
         json!({}),
         vec![
-            completed("seed"),
+            compaction_seed(),
             completed("too short"),
             completed("too short"),
             completed("too short"),
@@ -664,7 +911,7 @@ async fn budget_summary_send_is_not_a_clean_compact() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(marker))],
+        vec![compaction_seed(), completed(summary_text(marker))],
     )
     .await;
     let id = rig.open_session().await;
@@ -705,7 +952,7 @@ async fn closed_summary_send_is_not_content_budget() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -734,7 +981,7 @@ async fn identity_failure_does_not_report_compacted() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -774,7 +1021,7 @@ async fn failed_terminal_send_is_not_dropped() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), overflow(), overflow(), overflow()],
+        vec![compaction_seed(), overflow(), overflow(), overflow()],
     )
     .await;
     let id = rig.open_session().await;
@@ -803,7 +1050,7 @@ async fn cancelled_terminal_send_is_not_dropped() {
         ProtocolFlavor::V1,
         caps_on(),
         vec![
-            completed("seed"),
+            compaction_seed(),
             ScriptedResponse::Gated {
                 started: Arc::clone(&started),
                 release,
@@ -840,7 +1087,7 @@ async fn compaction_replay_shares_one_epoch() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -935,7 +1182,7 @@ async fn journal_and_fallback_failure_fails_the_turn() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -952,7 +1199,7 @@ async fn journal_and_fallback_failure_fails_the_turn() {
     let mut blind = start(
         ProtocolFlavor::V1,
         json!({}),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = blind.open_session().await;
@@ -978,7 +1225,7 @@ async fn replacement_terminal_close() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -1021,7 +1268,7 @@ async fn failed_terminal_close() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), overflow(), overflow(), overflow()],
+        vec![compaction_seed(), overflow(), overflow(), overflow()],
     )
     .await;
     let id = rig.open_session().await;

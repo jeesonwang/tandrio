@@ -1758,12 +1758,37 @@ impl ChatStateHandle {
         display_content: Option<protocol::ContentReservation>,
         tool_batch_request: Option<crate::SampleToolBatch>,
     ) -> ChatResult<crate::CommittedSample> {
+        self.commit_sample_with_overflow(
+            anchor,
+            response_items,
+            usage,
+            extension_context,
+            display_content,
+            tool_batch_request,
+            None,
+        )
+        .await
+    }
+
+    /// Commit the signal and the sample atomically with the same usage anchor.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_sample_with_overflow(
+        &self,
+        anchor: RequestAnchor,
+        response_items: Vec<ConversationItem>,
+        usage: TokenUsage,
+        extension_context: &str,
+        display_content: Option<protocol::ContentReservation>,
+        tool_batch_request: Option<crate::SampleToolBatch>,
+        deferred_overflow: Option<crate::usage::DeferredOverflow>,
+    ) -> ChatResult<crate::CommittedSample> {
         if let Some(content) = &display_content {
             self.bind_native_budget(content.budget())?;
         }
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::CommitSample {
+                deferred_overflow,
                 display_content,
                 anchor,
                 response_items,
@@ -2018,6 +2043,8 @@ fn load_validated_ledger(
             let (notices, invalidate) = usage::reconcile_notice_keys(&meta, items);
             let mut ledger = meta.usage;
             ledger.clear_incomplete_if_no_input_history();
+            let boundary = crate::model_context::ModelContextBoundary::load(path);
+            let indexes = boundary.applicable_indexes(items, meta.history_epoch);
             if meta.jsonl_item_count > item_count || ledger.usage_anchor_item_count > item_count {
                 tracing::warn!(
                     meta_items = meta.jsonl_item_count,
@@ -2026,13 +2053,11 @@ fn load_validated_ledger(
                     "session meta item count or usage anchor is ahead of JSONL; discarding the context baseline"
                 );
                 ledger.clear_authoritative();
-                ledger.estimate_at_last_response = usage::estimate_items_tokens(items);
+                ledger.estimate_at_last_response = usage::estimate_model_history(items, &indexes);
             } else {
                 if invalidate {
                     ledger.clear_authoritative();
                 }
-                let boundary = crate::model_context::ModelContextBoundary::load(path);
-                let indexes = boundary.applicable_indexes(items, meta.history_epoch);
                 ledger.restore_against_items_excluding(items, &indexes);
             }
             (
@@ -2682,6 +2707,64 @@ mod tests {
         pc_usage_assert_stats(&ledger, (180, 60), Some((80, 20)));
         assert_eq!(ledger.authoritative_total, Some(82));
         assert_eq!(usage::read_meta(&sidecar).unwrap().unwrap().usage, ledger);
+    }
+
+    #[test]
+    fn stale_compaction_usage_counts_visible_rows_and_keeps_cumulative_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut items = crate::assemble_compacted_history(
+            &[
+                ConversationItem::system("system"),
+                ConversationItem::indexed_user("last", 1),
+            ],
+            "body",
+        )
+        .unwrap();
+        let expected = usage::estimate_items_tokens(&items);
+        let mut fallback = ConversationItem::assistant("Compaction completed.\n\nbody", vec![]);
+        if let ConversationItem::Assistant(a) = &mut fallback {
+            a.display = Some(protocol::NativeAssistantDisplay {
+                fallback: Some(protocol::NativeFallbackKind::CompactionSummary),
+                id: crate::native_fallback_display_id(),
+                stream: None,
+                source: protocol::DisplaySource {
+                    owner: protocol::ExecutionOwner {
+                        session_id: "s".into(),
+                        executor_id: None,
+                        turn_id: None,
+                    },
+                    history_epoch: 1,
+                },
+            });
+        }
+        items.extend([fallback, ConversationItem::indexed_user("excluded", 2)]);
+        let mut boundary = crate::model_context::ModelContextBoundary::default();
+        boundary.associate("hidden", 2);
+        boundary.exclude("hidden", &items, 1);
+        boundary.store(&path).unwrap();
+        for (count, anchor) in [(100, 1), (1, 100)] {
+            let mut meta = usage::SessionMeta::new(
+                3,
+                count,
+                TokenLedger {
+                    usage_anchor_item_count: anchor,
+                    authoritative_total: Some(3000),
+                    total_input_tokens: 1234,
+                    total_cached_input_tokens: 500,
+                    ..Default::default()
+                },
+            );
+            meta.history_epoch = 1;
+            let ledger = super::load_validated_ledger(&path, Ok(Some(meta)), &items).0;
+            assert_eq!(ledger.estimate_at_last_response, expected);
+            assert_eq!(ledger.authoritative_total, None);
+            assert_eq!(ledger.usage_anchor_item_count, 0);
+            assert_eq!(
+                (ledger.total_input_tokens, ledger.total_cached_input_tokens),
+                (1234, 500)
+            );
+        }
     }
 
     #[tokio::test]

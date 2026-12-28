@@ -52,17 +52,19 @@ impl PersistenceFormat {
     }
 }
 
+pub(crate) fn requires_v4(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+    )
+}
+
 pub(crate) fn effective_header_version(
     items: &[ConversationItem],
     version_floor: u32,
     has_v4_metadata: bool,
 ) -> u32 {
-    let has_v4_items = items.iter().any(|item| {
-        matches!(
-            item,
-            ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
-        )
-    });
+    let has_v4_items = items.iter().any(requires_v4);
     if has_v4_metadata || has_v4_items {
         JSONL_SCHEMA_VERSION
     } else if version_floor >= ROUTE_SCHEMA_VERSION
@@ -3977,6 +3979,9 @@ pub mod fault {
         }
     }
 }
+
+#[cfg(test)]
+mod measurement_fixture;
 
 #[cfg(test)]
 mod tests {

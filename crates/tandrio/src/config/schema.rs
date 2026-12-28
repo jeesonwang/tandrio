@@ -687,6 +687,7 @@ pub(super) struct WorktreeFileConfig {
 pub(super) const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "prompt_cache",
     "supports_prompt_cache_key",
+    "allow_compaction_tool_omission",
     "shared_prompt_cache",
     "supports_prompt_cache_breakpoints",
     "prompt_cache_key",

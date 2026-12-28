@@ -1,0 +1,11 @@
+{"schema_version":4}
+{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":3}
+{"type":"system","content":"fixture"}
+{"type":"user","content":"run","prompt_index":1}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"tool_batch_identity","version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","turn_id":"turn-1","executor_id":"executor","history_epoch":0,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"x","selected":true,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:1","sequence":1}]}
+{"type":"tool_result","tool_call_id":"x","content":"same","acp_identity":{"version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:1","provider_call_id":"x","source":"observed"}}
+{"type":"user","content":"run","prompt_index":2}
+{"type":"assistant","content":"","tool_calls":[{"id":"x","name":"bash","arguments":"{}"}]}
+{"type":"tool_batch_identity","version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:2","turn_id":"turn-2","executor_id":"executor","history_epoch":0,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"x","selected":true,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:2","sequence":2}]}
+{"type":"tool_result","tool_call_id":"x","content":"same","acp_identity":{"version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:2","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:2","provider_call_id":"x","source":"observed"}}

@@ -138,6 +138,40 @@ impl SamplingError {
         }
     }
 
+    /// Whether another logical attempt can retry this failure without
+    /// changing the request. Input overflow is handled separately by callers.
+    pub fn is_retryable(&self) -> bool {
+        use crate::retry::{classify_stream_payload, classify_with_retry_hint, RetryClass};
+        let class = match self {
+            Self::Transport { .. } => return true,
+            Self::Api {
+                status,
+                message,
+                error_code,
+                should_retry,
+            } => classify_with_retry_hint(
+                *status,
+                message,
+                error_code.as_deref(),
+                None,
+                None,
+                *should_retry,
+            ),
+            Self::Stream {
+                message,
+                error_code,
+                should_retry,
+            } if *should_retry != Some(false) => {
+                classify_stream_payload(message, error_code.as_deref())
+            }
+            _ => return false,
+        };
+        matches!(
+            class,
+            RetryClass::RetryTransient | RetryClass::RetryRateLimit { .. }
+        )
+    }
+
     pub fn is_context_overflow_hint(&self) -> bool {
         match self {
             Self::ContextWindowExceeded | Self::ContextOverflow(_) | Self::OutputBudget { .. } => {

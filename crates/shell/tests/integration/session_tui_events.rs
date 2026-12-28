@@ -29,7 +29,10 @@ fn completed_text(text: &str) -> ScriptedResponse {
 }
 
 fn compacted_summary(marker: &str) -> String {
-    format!("<summary>\n{marker}\n{}\n</summary>", "x".repeat(500))
+    format!(
+        "<summary>\n{marker}\n{}\n</summary>",
+        sampler::scripted::summary_body(500)
+    )
 }
 
 fn completed_compact_summary(marker: &str) -> ScriptedResponse {
@@ -361,7 +364,7 @@ async fn operation_compact_success_emits_started_usage_finished() {
     ];
     let handle = spawn_session(scripts).await;
     let mut ev = handle.subscribe().unwrap();
-    let _ = prompt(&handle, "1", "one").await;
+    let _ = prompt(&handle, "1", &"one ".repeat(150)).await;
     let _ = prompt(&handle, "2", "two").await;
     let _ = prompt(&handle, "3", "three").await;
     while ev.try_recv().is_ok() {}
@@ -395,7 +398,7 @@ async fn operation_compact_cancel_emits_started_finished_pair() {
     ])
     .await;
     let mut ev = handle.subscribe().unwrap();
-    let _ = prompt(&handle, "1", "one").await;
+    let _ = prompt(&handle, "1", &"one ".repeat(150)).await;
     let _ = prompt(&handle, "2", "two").await;
     let _ = prompt(&handle, "3", "three").await;
     while ev.try_recv().is_ok() {}
@@ -532,7 +535,7 @@ async fn compact_then_thinking_turn_emits_no_extra_operation_events() {
     ];
     let handle = spawn_session(scripts).await;
     let mut ev = handle.subscribe().unwrap();
-    let _ = prompt(&handle, "1", "one").await;
+    let _ = prompt(&handle, "1", &"one ".repeat(150)).await;
     let _ = prompt(&handle, "2", "two").await;
     let _ = prompt(&handle, "3", "three").await;
     while ev.try_recv().is_ok() {}

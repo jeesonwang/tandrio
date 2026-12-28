@@ -323,7 +323,7 @@ impl RequestTrace {
                         .and_then(|r| r.stop_reason.as_ref())
                         .map(|s| format!("{s:?}"))
                         .as_deref(),
-                    input_tokens = usage.and_then(|u| u.input_tokens),
+                    input_tokens = usage.and_then(protocol::TokenUsage::measured_input),
                     output_tokens = usage.and_then(|u| u.output_tokens),
                     cached_input_tokens = usage.and_then(|u| u.cached_input_tokens),
                     cache_creation_input_tokens = usage.and_then(|u| u.cache_creation_input_tokens),

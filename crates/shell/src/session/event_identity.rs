@@ -365,6 +365,7 @@ impl EventIdentity {
             self.display_id(DisplayKind::Assistant)?
         };
         Ok(protocol::NativeAssistantDisplay {
+            fallback: None,
             stream: None,
             id,
             source: self.source(),

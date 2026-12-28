@@ -183,6 +183,7 @@ fn completed_with_usage(text: &str, input_tokens: u64, output_tokens: u64) -> Sc
         cached_input_tokens: None,
         cache_creation_input_tokens: None,
         reasoning_tokens: None,
+        input_tokens_synthesized: false,
         completeness: UsageCompleteness::Complete,
     });
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
@@ -598,7 +599,7 @@ async fn reload_agents_md_replaces_startup_seed_when_inlined_file_degrades_to_pa
         completed_text("done"),
         completed_text(&format!(
             "<summary>compacted: {}</summary>",
-            "x".repeat(600)
+            sampler::scripted::summary_body(600)
         )),
     ]);
     let handle = AgentHost::new_session(

@@ -219,6 +219,15 @@ fn messages_user_content(user: &UserItem) -> Result<Value, ProviderStateError> {
     Ok(json!(parts))
 }
 
+/// Only these blocks can be replayed without reclassifying a draft as text.
+pub fn has_native_thinking(reasoning: &ReasoningItem) -> bool {
+    reasoning
+        .encrypted
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || redacted_thinking_data(reasoning).is_some()
+}
+
 fn messages_reasoning_block(
     reasoning: &ReasoningItem,
     scope: &super::ProviderScope,

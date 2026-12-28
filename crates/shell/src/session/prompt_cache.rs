@@ -230,8 +230,17 @@ pub(super) fn trace_context(
         parent_session_id: correlation.and_then(|c| c.parent_session_id.clone()),
         tool_call_id: correlation.and_then(|c| c.tool_call_id.clone()),
         history_epoch: Some(ctx.events.history_epoch()),
+        successful_attempt: Some(cache.successful_attempt.clone()),
+        summary_history: None,
         request_kind,
     }
+}
+
+fn cache_metrics(input: Option<u64>, cached: Option<u64>) -> (Option<u64>, Option<f64>) {
+    let Some((n, c)) = input.zip(cached).filter(|(n, c)| c <= n) else {
+        return (None, None);
+    };
+    (Some(n - c), (n > 0).then(|| c as f64 * 100.0 / n as f64))
 }
 
 /// Record this response's own usage, including a completion with no readings.
@@ -241,19 +250,48 @@ pub(super) fn record_completion(
     kind: CacheRequestKind,
     usage: Option<&protocol::TokenUsage>,
 ) {
-    let input = usage.and_then(|u| u.input_tokens);
+    let input = usage.and_then(protocol::TokenUsage::measured_input);
     let cached = usage.and_then(|u| u.cached_input_tokens);
-    let percent = cached
-        .zip(input.filter(|n| *n > 0))
-        .map(|(c, n)| c as f64 * 100.0 / n as f64);
+    let (uncached_input_tokens, percent) = cache_metrics(input, cached);
     let kind = match kind {
         CacheRequestKind::Main => "main",
         CacheRequestKind::Compaction => "compaction",
     };
-    tracing::info!(target: "tandrio::prompt_cache", kind, request_id,
+    let attempt = context
+        .successful_attempt
+        .load(std::sync::atomic::Ordering::Acquire);
+    tracing::info!(target: "tandrio::prompt_cache", kind, request_id, attempt = (attempt != 0).then_some(attempt),
         session_id = context.session_id.as_str(), model = context.model.as_str(), backend = context.backend.as_str(),
         prompt_cache_key = context.prompt_cache_key.as_deref(), input_tokens = input, cached_input_tokens = cached,
-        cache_hit_percent = percent, cache_creation_input_tokens = usage.and_then(|u| u.cache_creation_input_tokens));
+        uncached_input_tokens, cache_hit_percent = percent, cache_creation_input_tokens = usage.and_then(|u| u.cache_creation_input_tokens));
+}
+
+#[test]
+fn cache_metrics_distinguish_partial_input_from_missing_output() {
+    let mut usage = protocol::TokenUsage {
+        input_tokens: Some(8),
+        input_tokens_synthesized: true,
+        cached_input_tokens: Some(5),
+        cache_creation_input_tokens: Some(3),
+        completeness: protocol::UsageCompleteness::Partial,
+        ..Default::default()
+    };
+    let metrics =
+        |u: &protocol::TokenUsage| cache_metrics(u.measured_input(), u.cached_input_tokens);
+    assert_eq!(metrics(&usage), (None, None));
+    usage.input_tokens_synthesized = false;
+    assert_eq!(metrics(&usage), (Some(3), Some(62.5)));
+    usage.completeness = protocol::UsageCompleteness::Missing;
+    assert_eq!(metrics(&usage), (None, None));
+}
+
+#[test]
+fn cache_metrics_require_valid_provider_readings() {
+    assert_eq!(cache_metrics(Some(200), Some(50)), (Some(150), Some(25.0)));
+    assert_eq!(cache_metrics(Some(0), Some(0)), (Some(0), None));
+    assert_eq!(cache_metrics(None, Some(0)), (None, None));
+    assert_eq!(cache_metrics(Some(200), None), (None, None));
+    assert_eq!(cache_metrics(Some(200), Some(201)), (None, None));
 }
 
 #[cfg(test)]

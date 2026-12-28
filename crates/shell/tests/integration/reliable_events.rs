@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
     ApiBackend, ClientMessageMeta, ContentBudget, ConversationItem, ConversationRequest,
-    ConversationResponse, ProviderScope, TokenUsage, ToolCall, UsageCompleteness,
+    ConversationResponse, ProviderScope, StopReason, TokenUsage, ToolCall, UsageCompleteness,
 };
 use sampler::{
     scripted_handle, scripted_handle_with_event_capacity, PreludeGate, SamplingError,
@@ -276,6 +276,9 @@ async fn reliable_text_deltas_preserve_every_chunk() {
     for (chunks, expected) in [
         (vec!["你好", "你好"], "你好你好"),
         (vec!["你", "好"], "你好"),
+        // A completion-only provider may omit both StreamStarted and a stop reason.
+        (vec![], "你好"),
+        (vec!["你"], "你好"),
     ] {
         let budget = request_budget();
         let mut response_events: Vec<_> = chunks
@@ -312,6 +315,158 @@ async fn reliable_text_deltas_preserve_every_chunk() {
             }
         );
         assert_eq!(text, expected);
+    }
+}
+
+#[tokio::test]
+async fn reliable_terminal_answer_appends_only_a_verified_suffix_or_opens_a_fresh_final() {
+    use protocol::AssistantPhase::{Commentary, FinalAnswer, PartialAnswer};
+    let final_row = || ConversationItem::assistant_with_phase("完成✓", vec![], Some(FinalAnswer));
+    let progress = || ConversationItem::assistant_with_phase("进度", vec![], Some(Commentary));
+    let plain = || ConversationItem::assistant("完成✓", vec![]);
+    for (chunks, items, stop, visible) in [
+        (vec![], vec![plain()], StopReason::Stop, "完成✓"),
+        (
+            vec![],
+            vec![progress(), final_row()],
+            StopReason::Stop,
+            "进度完成✓",
+        ),
+        (
+            vec![""],
+            vec![progress(), final_row()],
+            StopReason::Stop,
+            "进度完成✓",
+        ),
+        (vec!["完"], vec![final_row()], StopReason::Stop, "完成✓"),
+        (
+            vec!["完", "成✓"],
+            vec![final_row()],
+            StopReason::Stop,
+            "完成✓",
+        ),
+        (
+            vec!["进度"],
+            vec![progress(), final_row()],
+            StopReason::Stop,
+            "进度完成✓",
+        ),
+        (vec!["other"], vec![plain()], StopReason::Stop, "other完成✓"),
+        (
+            vec!["进度…"],
+            vec![final_row()],
+            StopReason::Stop,
+            "进度…完成✓",
+        ),
+        (
+            vec!["进度…完成✓"],
+            vec![final_row()],
+            StopReason::Stop,
+            "进度…完成✓",
+        ),
+        (vec![], vec![progress()], StopReason::Stop, ""),
+        (
+            vec![],
+            vec![ConversationItem::assistant_with_phase(
+                "draft",
+                vec![],
+                Some(PartialAnswer),
+            )],
+            StopReason::Stop,
+            "",
+        ),
+        (vec![], vec![plain()], StopReason::ProviderRefusal, ""),
+        (vec![], vec![plain()], StopReason::MaxTokens, ""),
+    ] {
+        let mut sequence: Vec<_> = chunks
+            .iter()
+            .map(|chunk| SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: (*chunk).into(),
+            })
+            .collect();
+        let mut response = ConversationResponse::with_items(items);
+        response.stop_reason = Some(stop);
+        sequence.push(SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        });
+        let (handle, probe, _) =
+            spawn_reliable(request_budget(), vec![ScriptedResponse::Events(sequence)]).await;
+        let mut events = handle.subscribe().unwrap();
+        let prompt = send_prompt(&handle, "answer", "send the terminal body");
+        let mut text = String::new();
+        let mut displays = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                events.finish_write();
+                match event {
+                    SessionEvent::TextDelta { text: delta } => text.push_str(&delta),
+                    SessionEvent::DisplayStarted {
+                        id,
+                        kind: protocol::DisplayKind::Assistant,
+                        ..
+                    } => displays.push(id),
+                    SessionEvent::TurnEnded { .. } => return,
+                    _ => {}
+                }
+            }
+            panic!("turn did not finish");
+        })
+        .await
+        .unwrap();
+        let outcome = prompt.await.unwrap();
+        assert_eq!(text, visible, "{chunks:?} {stop:?} {outcome:?}");
+        if chunks.iter().all(|s| s.is_empty()) && visible == "进度完成✓" {
+            assert_eq!(displays.len(), 2);
+            assert_ne!(displays[0], displays[1]);
+            let items = handle.items().await.unwrap();
+            let stored: Vec<_> = items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::Assistant(a) => {
+                        let display = a.display.as_ref().unwrap();
+                        assert!(display.stream.is_none());
+                        Some(&display.id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stored, [&displays[0], &displays[1]]);
+        } else if chunks == ["进度…"] || chunks == ["other"] || chunks == ["进度…完成✓"]
+        {
+            let history = handle.items().await.unwrap();
+            let persisted = history
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    ConversationItem::Assistant(a) => a.display.as_ref(),
+                    _ => None,
+                })
+                .unwrap();
+            if chunks == ["进度…完成✓"] {
+                assert_eq!(displays.len(), 1);
+                let span = persisted.stream.as_ref().unwrap();
+                assert_eq!(span.message_id, displays[0]);
+                assert_eq!(span.byte_offset, "进度…".len());
+            } else {
+                assert_eq!(displays.len(), 2);
+                assert_ne!(displays[0], displays[1]);
+                assert_eq!(persisted.id, displays[1]);
+            }
+        } else {
+            assert_eq!(displays.len(), usize::from(!visible.is_empty()));
+        }
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+        if visible.ends_with("完成✓") {
+            assert_eq!(
+                outcome,
+                TurnOutcome::Completed {
+                    final_text: "完成✓".into()
+                }
+            );
+        }
+        handle.shutdown().await.unwrap();
     }
 }
 
@@ -517,7 +672,9 @@ async fn reliable_events_preserve_identity_and_stop() {
             _ => None,
         })
         .collect();
-    assert_eq!(collected_text, "你好你好");
+    // The two live deltas and all four completion-only replies arrive once,
+    // in order, even though those replies omit the provider stop reason.
+    assert_eq!(collected_text, "你好你好done-adone-brecoveredprobe-done");
 
     let mut tool_ids = Vec::new();
     for event in &seen {
@@ -1103,7 +1260,10 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
 #[tokio::test]
 async fn compaction_omits_refused_text_and_rewind_drops_stale_exclusion() {
     let budget = request_budget();
-    let summary = format!("<summary>\nkept going\n{}\n</summary>", "y".repeat(500));
+    let summary = format!(
+        "<summary>\nkept going\n{}\n</summary>",
+        sampler::scripted::summary_body(500)
+    );
     let (summarizer, started, release) = request_gate(completed_text(&summary));
     let scripts = vec![
         completed_text("ok-a"),
@@ -1119,7 +1279,7 @@ async fn compaction_omits_refused_text_and_rewind_drops_stale_exclusion() {
     let (handle, probe, _cwd) = spawn_reliable(budget.clone(), scripts).await;
     let mut events = handle.subscribe().unwrap();
     let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
-    let kept = send_prompt(&handle, "p-kept", "kept-user-turn");
+    let kept = send_prompt(&handle, "p-kept", &"kept-user-turn ".repeat(40));
     timeout(Duration::from_secs(5), kept)
         .await
         .unwrap()
@@ -2712,6 +2872,198 @@ fn fix1_dequeue_tokens_release_only_the_named_event_and_native_needs_no_token() 
     native_rx.try_recv().unwrap();
     assert_eq!(native_rx.last_write_token(), None);
     native_rx.finish_write();
+}
+
+#[tokio::test]
+async fn automatic_compaction_waits_for_fallback_delivery_before_the_next_tool() {
+    for mode in ["confirmed", "abandoned", "dropped", "cancelled", "failed"] {
+        let failed = mode == "failed";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README"), "real tool result").unwrap();
+        let budget = request_budget();
+        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            shell::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 1024,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("old".into(), 1)
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::assistant("previous", vec![]))
+            .await
+            .unwrap();
+        let mut scripts = if failed {
+            // A soft threshold failure resumes the ordinary turn, after
+            // delivering the failure notice from the exhausted retries.
+            (0..3).map(|_| completed_text("still working")).collect()
+        } else {
+            vec![
+                ScriptedResponse::Events(vec![SamplingEvent::Error {
+                    request_id: String::new(),
+                    error: SamplingError::ContextWindowExceeded,
+                }]),
+                completed_text(&sampler::scripted::summary_body(1024)),
+            ]
+        };
+        let before_tool = scripts.len();
+        scripts.extend([
+            completed_with_calls(vec![tool_call(
+                "fast",
+                "read_file",
+                r#"{"file_path":"README"}"#,
+            )]),
+            completed_text("done"),
+        ]);
+        let (sampler, probe) = sampler::scripted_handle_with_limits(scripts, 56_000, 8192);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            test_wiring(budget.clone()).with_delivery_policy(
+                EventDeliveryPolicy::ReliablePrepared(budget.clone(), processing),
+            ),
+        );
+        if failed {
+            handle.set_auto_compact_threshold(1);
+            assert_eq!(handle.auto_compact_threshold_percent().await.unwrap(), 1);
+        }
+        let mut events = handle.subscribe().unwrap();
+        let reply = send_prompt(&handle, "fast", "read");
+        // Integration builds use the real three-second delay between attempts.
+        let terminal_timeout = Duration::from_secs(if failed { 15 } else { 5 });
+        let receipt = timeout(terminal_timeout, async {
+            let mut finished = false;
+            loop {
+                let event = events.recv().await.unwrap();
+                events.finish_write();
+                match event {
+                    SessionEvent::CompactionFinished { status, .. } => {
+                        let expected = if failed {
+                            shell::CompactionTerminal::Failed
+                        } else {
+                            shell::CompactionTerminal::Completed
+                        };
+                        assert_eq!(status, expected);
+                        finished = true;
+                    }
+                    SessionEvent::OutputBarrier { receipt } => {
+                        assert!(finished);
+                        break receipt;
+                    }
+                    SessionEvent::TurnEnded { outcome, .. } => panic!("premature end: {outcome:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // A delayed consumer must be able to commit its fallback before a
+        // new provider assistant or its tool binding reaches the writer.
+        assert_eq!(probe.submits.load(Ordering::SeqCst) as usize, before_tool);
+        let stored = chat.items().await.unwrap();
+        let summary = chat::retained_compaction_summary(&stored);
+        let (text, kind) = if failed {
+            assert!(summary.is_none());
+            (
+                "Compaction failed.".to_owned(),
+                protocol::NativeFallbackKind::Notice,
+            )
+        } else {
+            (
+                format!("Compaction completed.\n\n{}", summary.unwrap()),
+                protocol::NativeFallbackKind::CompactionSummary,
+            )
+        };
+        let display = protocol::NativeAssistantDisplay {
+            id: chat::native_fallback_display_id(),
+            source: protocol::DisplaySource {
+                owner: protocol::ExecutionOwner {
+                    session_id: "session".into(),
+                    executor_id: None,
+                    turn_id: None,
+                },
+                history_epoch: chat.history_epoch().await.unwrap(),
+            },
+            stream: None,
+            fallback: Some(kind),
+        };
+        // Only a receipted native display append can legitimately advance
+        // the history after preflight without invalidating its sample anchor.
+        let mut append = chat
+            .prepare_native_assistant_display(&text, &display, &budget)
+            .unwrap();
+        let written = append.resume().await.unwrap();
+        assert_eq!(written.history_epoch, display.source.history_epoch);
+        drop(append);
+        assert_eq!(probe.submits.load(Ordering::SeqCst) as usize, before_tool);
+        if mode == "cancelled" {
+            let (ack, stopped) = oneshot::channel();
+            handle.send(SessionCommand::Cancel {
+                drop_queue: false,
+                quiet_drop: false,
+                respond_to: ack,
+            });
+            timeout(Duration::from_secs(3), stopped)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(3), reply)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                TurnOutcome::Cancelled
+            );
+            assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+            drop(receipt);
+        } else {
+            if mode == "confirmed" || failed {
+                receipt.confirm();
+            } else if mode == "abandoned" {
+                receipt.abandon();
+            }
+            drop(receipt);
+            let outcome = timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    events.finish_write();
+                    match event {
+                        SessionEvent::OutputBarrier { receipt } => receipt.confirm(),
+                        SessionEvent::TurnEnded { outcome, .. } => break outcome,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(reply.await.unwrap(), outcome);
+            if mode == "confirmed" || failed {
+                assert_eq!(
+                    outcome,
+                    TurnOutcome::Completed {
+                        final_text: "done".into()
+                    }
+                );
+                let requests = probe.captured_requests();
+                assert_eq!(requests.len(), before_tool + 2);
+                assert!(!context_text(&requests[before_tool]).contains("Compaction completed."));
+                assert!(context_text(&requests[before_tool + 1]).contains("real tool result"));
+            } else {
+                assert!(
+                    matches!(outcome, TurnOutcome::Error { message } if message.contains("output delivery"))
+                );
+                assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+            }
+        }
+        handle.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

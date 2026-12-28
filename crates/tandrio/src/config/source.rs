@@ -253,6 +253,7 @@ fn file_ref(path: &Path, selector: String, definition: &str) -> ConfigRef {
 /// Top-level keys that build the implicit `default` provider.
 const TOP_LEVEL_DEFINITION_KEYS: &[&str] = &[
     "supports_prompt_cache_key",
+    "allow_compaction_tool_omission",
     "shared_prompt_cache",
     "supports_prompt_cache_breakpoints",
     "prompt_cache_key",

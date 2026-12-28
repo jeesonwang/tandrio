@@ -182,35 +182,7 @@ pub fn omit_excluded_turns(
     items: &[ConversationItem],
     excluded_indexes: &BTreeSet<u64>,
 ) -> Vec<ConversationItem> {
-    if excluded_indexes.is_empty() {
-        return items.to_vec();
-    }
-    let mut skipping = false;
-    let mut kept = Vec::with_capacity(items.len());
-    for item in items {
-        if let ConversationItem::User(user) = item {
-            skipping = user
-                .prompt_index
-                .is_some_and(|index| excluded_indexes.contains(&index));
-            if skipping {
-                continue;
-            }
-            kept.push(item.clone());
-            continue;
-        }
-        if matches!(
-            item,
-            ConversationItem::System(_)
-                | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_)
-        ) {
-            kept.push(item.clone());
-            continue;
-        }
-        if skipping {
-            continue;
-        }
-        kept.push(item.clone());
-    }
-    kept
+    protocol::RequestBuilder::selected_indices(items, excluded_indexes)
+        .map(|index| items[index].clone())
+        .collect()
 }

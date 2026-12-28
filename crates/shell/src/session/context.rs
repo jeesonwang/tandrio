@@ -99,6 +99,14 @@ fn unsplit_system_span(text: &str) -> agent::PromptSpan {
 }
 
 impl ContextState {
+    pub(super) fn guard_compaction_request(
+        &self,
+        request: protocol::RequestPayload,
+        history_epoch: u64,
+    ) -> protocol::RequestPayload {
+        request.with_prefix_guard(&self.prefix_guard, history_epoch)
+    }
+
     /// Forks may share a routing key, but never a session's diagnostic state.
     pub(super) fn guard_main_request(
         &self,

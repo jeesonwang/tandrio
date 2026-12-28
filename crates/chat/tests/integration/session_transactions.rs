@@ -836,6 +836,113 @@ async fn fork_copies_full_rewind_archive_and_keeps_native_ordinal_bindings() {
 }
 
 #[tokio::test]
+async fn v1_chunk_ids_follow_the_display_through_two_forks_without_rewriting_content() {
+    let home = tempfile::tempdir().unwrap();
+    let (layout, workspace, id, path) = history(home.path()).await;
+    let journal = chat::ProjectionJournal::open(&path).unwrap();
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: id.clone(),
+            executor_id: Some(id.clone()),
+            turn_id: Some("user-turn".into()),
+        },
+        history_epoch: 0,
+    };
+    let content = serde_json::json!({"type":"text","text":"same","messageId":"same"});
+    let metadata = serde_json::json!({"messageId":"same","displayId":"same"});
+    for (kind, update) in [
+        (protocol::DisplayKind::User, "user_message_chunk"),
+        (protocol::DisplayKind::Assistant, "agent_message_chunk"),
+        (protocol::DisplayKind::Assistant, "agent_message_chunk"),
+        (protocol::DisplayKind::Thought, "agent_thought_chunk"),
+    ] {
+        journal.append_public(kind,source.clone(),serde_json::json!({
+            "acpPublic":1,"flavor":1,"displayId":"same",
+            "update":{"sessionUpdate":update,"messageId":"same","content":content,"_meta":metadata}
+        })).unwrap();
+    }
+    let transactions = SessionTransactions::new(layout);
+    let mut parent = id;
+    let mut seen = std::collections::BTreeSet::from(["same".to_string()]);
+    for _ in 0..2 {
+        let fork = transactions
+            .fork(&parent, target(workspace.clone()))
+            .await
+            .unwrap();
+        let rows = chat::ProjectionJournal::open(&fork.path)
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            let message = &row.payload["update"];
+            assert_eq!(row.source.owner.session_id, fork.id);
+            assert_eq!(message["messageId"], row.payload["displayId"]);
+            assert_eq!(message["content"], content);
+            assert_eq!(message["_meta"], metadata);
+        }
+        assert_eq!(rows[1].payload["displayId"], rows[2].payload["displayId"]);
+        for idx in [0, 1, 3] {
+            assert!(seen.insert(rows[idx].payload["displayId"].as_str().unwrap().to_owned()));
+        }
+        parent = fork.id;
+    }
+}
+
+#[tokio::test]
+async fn old_v1_fork_chunk_reconciles_on_replay_and_refork_without_touching_source() {
+    let home = tempfile::tempdir().unwrap();
+    let (layout, workspace, id, path) = history(home.path()).await;
+    let journal = chat::ProjectionJournal::open(&path).unwrap();
+    let fork_id = || format!("fork-{}", uuid::Uuid::now_v7());
+    let display = fork_id();
+    let chunk = serde_json::json!({
+        "type":"record","id":fork_id(),"kind":"assistant",
+        "source":{"owner":{"session_id":id,"executor_id":id,"turn_id":"turn"},"history_epoch":0},
+        "payload":{"acpPublic":1,"flavor":1,"displayId":display,
+            "update":{"sessionUpdate":"agent_message_chunk","messageId":"parent",
+                "content":{"type":"text","text":"parent"},"_meta":{"messageId":"parent"}}}
+    });
+    let mut ordinary = chunk.clone();
+    ordinary["id"] = "ordinary".into();
+    let mut unknown = chunk.clone();
+    unknown["id"] = fork_id().into();
+    unknown["payload"]["update"]["sessionUpdate"] = "future_message".into();
+    let bytes = format!("{{\"schema_version\":1}}\n{chunk}\n{ordinary}\n{unknown}\n");
+    let projection = chat::projection_path(&path);
+    std::fs::write(&projection, &bytes).unwrap();
+    let replay = journal
+        .snapshot_bounded_with_packing(bytes.len() as u64)
+        .await
+        .unwrap();
+    assert_eq!(replay[0].0.payload["update"]["messageId"], display);
+    assert_eq!(replay[0].0.payload["update"]["content"]["text"], "parent");
+    assert_eq!(
+        replay[0].0.payload["update"]["_meta"]["messageId"],
+        "parent"
+    );
+    assert_eq!(replay[1].0.payload, ordinary["payload"]);
+    assert_eq!(replay[2].0.payload, unknown["payload"]);
+    let fork = SessionTransactions::new(layout)
+        .fork(&id, target(workspace))
+        .await
+        .unwrap();
+    let copied = chat::ProjectionJournal::open(&fork.path)
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    assert_ne!(copied[0].payload["displayId"], display);
+    assert_eq!(
+        copied[0].payload["displayId"],
+        copied[0].payload["update"]["messageId"]
+    );
+    assert_eq!(copied[2].payload, unknown["payload"]);
+    assert_eq!(std::fs::read_to_string(projection).unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn fork_separates_same_literal_display_ids_by_kind_and_keeps_identity_provider_pairing() {
     let home = tempfile::tempdir().unwrap();
     let (layout, workspace, id, path) = history(home.path()).await;
@@ -1232,6 +1339,7 @@ async fn native_identity_fork_maps_exact_native_occurrences_and_preserves_unknow
     let mut originals = Vec::new();
     for n in 0..2 {
         let display = protocol::NativeAssistantDisplay {
+            fallback: None,
             stream: None,
             id: format!("native-original-{n}"),
             source: source.clone(),

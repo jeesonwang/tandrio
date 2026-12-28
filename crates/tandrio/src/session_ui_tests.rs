@@ -18354,7 +18354,10 @@ async fn root_manual_compact_allows_child_steer_at_safe_point_and_idle_skill() {
         gated_text(
             &compact_started,
             &compact_release,
-            &"summary of the work ".repeat(50),
+            &format!(
+                "summary of the work {}",
+                sampler::scripted::summary_body(980)
+            ),
         ),
     ]);
     let (child, probe) = scripted_handle(vec![
@@ -21843,7 +21846,9 @@ mod resume_live_source_tests {
         let storage_dir = tempfile::tempdir().unwrap();
         let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
 
-        let (init_sampler, _) = scripted_handle(vec![completed_text("reply one")]);
+        // Keep the first reply above the short-history cutoff even after the prompt rewrite.
+        let (init_sampler, _) =
+            scripted_handle(vec![completed_text(&sampler::scripted::summary_body(640))]);
         let init_wiring = crate::interactive_session_wiring(
             test_wiring()
                 .with_storage(chat::SessionStorageLayout {
@@ -21939,7 +21944,7 @@ mod resume_live_source_tests {
         // (b) Rename, compact, and rewind on the same session, reopening picker after each step.
         let compact_summary = format!(
             "<summary>\nreopen compact summary {}\n</summary>",
-            "z".repeat(520)
+            sampler::scripted::summary_body(520)
         );
         let (reopen_sampler, _) = scripted_handle(vec![
             completed_text("reply two"),
@@ -22104,10 +22109,13 @@ mod resume_live_source_tests {
         let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
 
         // Case A: Headless session with compacted rewind archive + manual title, resumed in TUI and forked.
-        let headless_summary =
-            format!("<summary>\ncompact summary {}\n</summary>", "x".repeat(520));
+        let headless_summary = format!(
+            "<summary>\ncompact summary {}\n</summary>",
+            sampler::scripted::summary_body(520)
+        );
         let (headless_sampler, _) = scripted_handle(vec![
-            completed_text("answer one"),
+            // The fork must inherit an actual compacted archive.
+            completed_text(&sampler::scripted::summary_body(640)),
             completed_text("answer two"),
             completed_text(&headless_summary),
         ]);
@@ -22161,7 +22169,7 @@ mod resume_live_source_tests {
 
         let fork_summary = format!(
             "<summary>\nfork compact summary {}\n</summary>",
-            "y".repeat(520)
+            sampler::scripted::summary_body(520)
         );
         let (resume_sampler, _) = scripted_handle(vec![]);
         let resume_wiring = test_wiring()

@@ -223,6 +223,7 @@ The same model fields work in `[[models]]` for the implicit provider. Use `[mode
 - `reasoning` defaults to `false`, which ignores the map. With `reasoning = true`, provide at least one valid mapping or Tandrio skips the model. Keys are Tandrio levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Values are the nonempty strings the provider expects. Include only supported levels.
 - A model's `thinking_level` selects a key in its map. If missing or invalid, Tandrio uses the top-level `default_thinking_level` (default `medium`) adjusted to the model's supported levels. The example starts at `high`.
 - `auto_compact_threshold_percent` sets the percentage of the context window that triggers automatic compaction. It defaults to `85`. Use an integer from `1` to `100`. Tandrio warns and ignores values of `0` or `101`–`255`. Values outside `0`–`255` fail to parse.
+- `allow_compaction_tool_omission` defaults to `false`. Enable it only on a Responses endpoint that accepts historical tool calls and results without a matching `tools` declaration. Set it in `[[providers.models]]` to override `[[providers]]`, or use `[[models]]` and the top level for the implicit provider. This permits a summary quality retry to omit `tools` and `tool_choice`, which can reduce cache hits. Ordinary agent requests keep their tools. The global cache switch does not change this preference.
 
 ## Prompt cache
 

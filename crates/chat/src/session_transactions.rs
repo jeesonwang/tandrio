@@ -1553,17 +1553,12 @@ fn update_schema(payload: &serde_json::Value, packed: bool) -> Option<(u64, &str
 }
 fn display_fields(flavor: u64, kind: &str) -> &'static [&'static str] {
     match kind {
-        "session_message" | "session_message_chunk" => &["messageId"],
-        "user_message"
+        "session_message"
+        | "session_message_chunk"
         | "user_message_chunk"
-        | "agent_message"
-        | "agent_thought"
         | "agent_message_chunk"
-        | "agent_thought_chunk"
-            if flavor == 2 =>
-        {
-            &["messageId"]
-        }
+        | "agent_thought_chunk" => &["messageId"],
+        "user_message" | "agent_message" | "agent_thought" if flavor == 2 => &["messageId"],
         "tool_call" | "tool_call_update" | "tool_call_content_chunk" => &["toolCallId"],
         "plan_removed" => &["planId"],
         "compaction_update" | "compaction_summary_chunk" => &["compactionId"],
@@ -2205,6 +2200,7 @@ fn fork_journal(
     items: &mut [ConversationItem],
     tool_batches: &mut [Option<crate::ToolBatchRecord>],
     tool_result_bindings: &mut [Option<crate::ToolResultBinding>],
+    source_namespace: Option<&str>,
     new_namespace: &str,
     orig_archive_len: usize,
     archive_len: usize,
@@ -2358,8 +2354,11 @@ fn fork_journal(
             })
             .clone()
     }
-    for (index, line) in lines.iter().enumerate() {
-        let (id, source, payload, display_kind) = match line {
+    for (index, line) in lines.iter_mut().enumerate() {
+        // An old v1 branch may still have its parent's wire message ID.
+        // Reconcile before allocating the next branch's identities.
+        line.align_v1_fork_chunk();
+        let (id, source, payload, display_kind) = match &*line {
             JournalLine::Unknown(_) => continue,
             JournalLine::Reserve {
                 id, source, kind, ..
@@ -2479,6 +2478,16 @@ fn fork_journal(
                 *value = agent;
             } else if let Some(native) = plan.executor(source_path, &key.id)? {
                 *value = native;
+            }
+        }
+    }
+    // Validate in each original history independently, before replacing any
+    // fallback-* IDs with fork-* IDs. Never infer from a fork ID or its text.
+    let (archive, live) = items.split_at_mut(archive_len);
+    for history in [archive, live] {
+        for i in 0..history.len() {
+            if protocol::RequestBuilder::is_compaction_display_copy(history, i) {
+                crate::compact::mark_summary_copy(&mut history[i]);
             }
         }
     }
@@ -2604,7 +2613,11 @@ fn fork_journal(
         }
     }
     let mut batch_id_map = BTreeMap::<String, String>::new();
-    let mut remapped_entry_ids = BTreeMap::<(String, usize, usize), String>::new();
+    // A migrated rewind archive can contain other allocators whose sequences
+    // overlap the live one. Keep their copies out of the new live allocator.
+    let source_prefix = source_namespace.map(|ns| format!("b:{ns}:"));
+    let archive_namespace = Uuid::now_v7().simple();
+    let mut remapped_entry_ids = BTreeMap::<(String, String), String>::new();
     for batch in tool_batches.iter_mut().flatten() {
         let mut owner = root_source.clone();
         owner.history_epoch = batch.history_epoch;
@@ -2612,12 +2625,19 @@ fn fork_journal(
         owner.owner.turn_id = Some(batch.turn_id.clone());
 
         let old_batch_id = batch.batch_id.clone();
-        let new_batch_id = match old_batch_id.rsplit_once(':') {
-            Some((_, suffix)) => format!("b:{new_namespace}:{suffix}"),
-            None => format!("b:{new_namespace}:0"),
-        };
-        batch_id_map.insert(old_batch_id.clone(), new_batch_id.clone());
-        batch.batch_id = new_batch_id;
+        let ordinal = batch_id_map.len() + 1;
+        batch.batch_id = batch_id_map
+            .entry(old_batch_id.clone())
+            .or_insert_with(|| {
+                match source_prefix
+                    .as_ref()
+                    .and_then(|prefix| old_batch_id.strip_prefix(prefix))
+                {
+                    Some(sequence) => format!("b:{new_namespace}:{sequence}"),
+                    None => format!("b:{archive_namespace}:{ordinal}"),
+                }
+            })
+            .clone();
 
         batch.executor_id = if let Some(native) = plan.executor(source_path, &batch.executor_id)? {
             native
@@ -2652,14 +2672,10 @@ fn fork_journal(
                     display_id,
                     "tool",
                 );
-                remapped_entry_ids.insert(
-                    (
-                        old_batch_id.clone(),
-                        entry.assistant_offset,
-                        entry.raw_index,
-                    ),
-                    mapped.clone(),
-                );
+                // Offsets can differ between the archived and compacted
+                // windows. Both have already validated the same display ID.
+                remapped_entry_ids
+                    .insert((old_batch_id.clone(), display_id.clone()), mapped.clone());
                 *display_id = mapped;
             }
         }
@@ -2671,7 +2687,7 @@ fn fork_journal(
             .cloned()
             .ok_or_else(|| invalid("tool result binding references unknown batch on fork"))?;
         binding.display_id = remapped_entry_ids
-            .get(&(old_batch_id, binding.assistant_offset, binding.raw_index))
+            .get(&(old_batch_id, binding.display_id.clone()))
             .cloned()
             .ok_or_else(|| invalid("tool result binding references unknown entry on fork"))?;
     }
@@ -3331,6 +3347,10 @@ async fn prepare_history_copy_with_creation_source(
         items,
         &mut combined_batches,
         &mut combined_bindings,
+        source_transcript
+            .watermark
+            .as_ref()
+            .map(|w| w.namespace.as_str()),
         &new_namespace,
         orig_archive_len,
         archive_len,
@@ -3839,6 +3859,92 @@ mod task21_bounded_read_tests {
                 assert_eq!(source_meta.usage.total_cached_input_tokens, 20);
             }
             assert!(!crate::usage::meta_path_for(&target).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn v4_fork_preserves_distinct_migrated_and_clipped_archive_calls() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests/fixtures");
+        for (stem, captured, expected_batches) in [
+            ("migrated_v4", false, 3),
+            ("migrated_v4", true, 3),
+            ("clipped_v4", false, 2),
+            ("clipped_v4", true, 2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let original = dir.path().join(format!("{stem}.jsonl"));
+            for suffix in ["", ".rewind_history"] {
+                let name = format!("{stem}.jsonl{suffix}");
+                std::fs::copy(fixtures.join(&name), dir.path().join(&name)).unwrap();
+            }
+            let workspace =
+                protocol::WorkspaceIdentity::new("test".into(), dir.path().to_path_buf(), vec![])
+                    .unwrap();
+            let mut source = original;
+            let mut previous = std::collections::BTreeSet::new();
+            for name in ["first", "second"] {
+                let chat = crate::ChatStateHandle::load(source.clone(), "fixture".into())
+                    .await
+                    .unwrap();
+                let replay = chat.replay_history_bundle().await.unwrap();
+                assert_eq!(replay.observed_calls().len(), 3);
+                if captured {
+                    chat.capture_rewind_history(&chat.items().await.unwrap())
+                        .await
+                        .unwrap();
+                }
+                chat.shutdown_history().await.unwrap();
+
+                let target = dir.path().join(format!("{name}.jsonl"));
+                let source_id = source.file_stem().unwrap().to_str().unwrap();
+                let plan =
+                    ForkCopyPlan::new(&source, &target, &protocol::ForkTree::default(), None)
+                        .unwrap();
+                let mut items = crate::persist::read_jsonl_transcript(&source)
+                    .unwrap()
+                    .items;
+                prepare_history_copy(
+                    HistoryCopyPaths {
+                        source: &source,
+                        staged: &target,
+                        path: &target,
+                    },
+                    ForkIds {
+                        source_id,
+                        target_id: name,
+                    },
+                    &workspace,
+                    &mut items,
+                    &[],
+                    &plan,
+                )
+                .await
+                .unwrap();
+                let chat = crate::ChatStateHandle::load(target.clone(), "fixture".into())
+                    .await
+                    .unwrap();
+                let replay = chat.replay_history_bundle().await.unwrap();
+                assert_eq!(replay.observed_calls().len(), 3, "captured={captured}");
+                let batches: std::collections::BTreeSet<_> = replay
+                    .tool_batches
+                    .iter()
+                    .map(|(_, b)| b.batch_id.clone())
+                    .collect();
+                assert_eq!(batches.len(), expected_batches);
+                assert_eq!(
+                    replay
+                        .tool_result_bindings
+                        .iter()
+                        .map(|(_, r)| &r.display_id)
+                        .collect::<BTreeSet<_>>()
+                        .len(),
+                    3
+                );
+                assert!(previous.is_disjoint(&batches));
+                previous = batches;
+                chat.shutdown_history().await.unwrap();
+                source = target;
+            }
         }
     }
 
