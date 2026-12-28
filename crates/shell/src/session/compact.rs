@@ -2532,7 +2532,7 @@ async fn compact_full_replace(
                         ) && !requested_tools
                         {
                             let summary = format_compact_summary(&answer);
-                            if has_summary_content(&summary) {
+                            if usable_handoff(&summary, false) {
                                 break 'stages (summary, current, stage_bound_window);
                             }
                         }
@@ -4281,6 +4281,65 @@ fn repeats_summary_prefix(text: &[u8]) -> bool {
     period <= text.len() / 2
 }
 
+// Match the prompt's titles at line boundaries, allowing the decoration
+// used by Markdown renderers and full-width punctuation in CJK responses.
+fn section_text<'a>(line: &'a str, title: &str) -> Option<&'a str> {
+    let (number, heading) = title.split_once(". ")?;
+    let trim = |c: char| c.is_whitespace() || matches!(c, '#' | '*' | '_' | '-');
+    let line = line.trim_start_matches(trim);
+    let line = line
+        .strip_prefix(number)
+        .and_then(|s| s.strip_prefix(['.', ')', '、']))
+        .unwrap_or(line)
+        .trim_start_matches(trim);
+    let (start, rest) = line.split_at_checked(heading.len())?;
+    (start.eq_ignore_ascii_case(heading)
+        && rest
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ':' | '：' | '*' | '_' | '-' | '—')))
+    .then_some(rest)
+}
+
+// Only newly generated handoffs pass this gate. Long task reports, including
+// ones wrapped in <summary>, must not replace the conversation. Require the
+// sections in order and actual content in more than one of them.
+fn has_handoff_structure(body: &str, truncated: bool) -> bool {
+    let mut titles = SUMMARY_SECTIONS
+        .lines()
+        .filter_map(|s| s.split_once(": ").map(|(title, _)| title));
+    let mut expected = titles.next();
+    let mut matched = 0;
+    let mut populated = 0;
+    let mut in_empty_section = false;
+    for line in body.lines() {
+        let text = if let Some(rest) = expected.and_then(|title| section_text(line, title)) {
+            matched += 1;
+            expected = titles.next();
+            in_empty_section = true;
+            rest
+        } else {
+            line
+        };
+        if in_empty_section {
+            let content = text.trim_matches(|c: char| !c.is_alphanumeric());
+            if !content.is_empty()
+                && !content.eq_ignore_ascii_case("none")
+                && !content.eq_ignore_ascii_case("n/a")
+            {
+                populated += 1;
+                in_empty_section = false;
+            }
+        }
+    }
+    // A second length stop can interrupt a valid handoff mid-section.
+    populated >= 2 && (expected.is_none() || (truncated && matched >= 2))
+}
+
+fn usable_handoff(body: &str, truncated: bool) -> bool {
+    has_handoff_structure(body, truncated) && has_summary_content(body)
+}
+
 /// Count short windows of letters/digits so unsegmented languages work too.
 fn has_summary_content(body: &str) -> bool {
     const MIN_DISTINCT_WINDOWS: usize = 64;
@@ -4336,7 +4395,7 @@ fn usable_truncated_summary(response: &protocol::ConversationResponse) -> Option
     } else {
         format_compact_summary(rest)
     };
-    if !has_summary_content(&body) {
+    if !usable_handoff(&body, true) {
         return None;
     }
     Some(format!("{TRUNCATED_SUMMARY_MARKER}\n{body}"))
@@ -4344,7 +4403,7 @@ fn usable_truncated_summary(response: &protocol::ConversationResponse) -> Option
 
 #[cfg(test)]
 fn is_degenerate_summary(raw: &str) -> bool {
-    !has_summary_content(&format_compact_summary(raw))
+    !usable_handoff(&format_compact_summary(raw), false)
 }
 
 #[cfg(test)]
@@ -6928,7 +6987,8 @@ mod tests {
     }
 
     fn partial_summary_body() -> String {
-        (1..=14).map(|n| format!("Task {n}: reviewed src/module_{n}.rs and verified regression test case {n}. 已核实文件内容。\n")).collect()
+        let details: String = (1..=14).map(|n| format!("Task {n}: reviewed src/module_{n}.rs and verified regression test case {n}. 已核实文件内容。\n")).collect();
+        format!("1. Primary Request and Intent: verify modules\n2. Files and Code: {details}")
     }
 
     fn truncated_text(text: &str) -> ScriptedResponse {

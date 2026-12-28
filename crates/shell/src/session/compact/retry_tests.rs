@@ -986,6 +986,81 @@ fn compact_prompts_distinguish_injected_metadata_and_private_drafts() {
     }
 }
 
+fn task_report() -> String {
+    let mut report =
+        String::from("## Verification complete\n\n| File | Code | Result |\n|---|---|---|\n");
+    for i in 1..=12 {
+        report.push_str(&format!(
+            "| case{i}.txt | R-{:04} | read_file returned row {} |\n",
+            i * 713,
+            i * 23
+        ));
+    }
+    report
+}
+
+#[test]
+fn handoff_structure_distinguishes_reports_from_plain_and_markdown_summaries() {
+    let report = task_report();
+    assert!(has_summary_content(&report));
+    let empty = SUMMARY_SECTIONS
+        .lines()
+        .map(|s| format!("{}: None\n", s.split_once(": ").unwrap().0))
+        .collect::<String>();
+    assert!(is_degenerate_summary(&format!("{report}\n{empty}")));
+    assert!(is_degenerate_summary(&format!("{empty}\n{report}")));
+    for text in [
+        report.clone(),
+        format!("<summary>{report}</summary>"),
+        format!("<summary>{report}"),
+    ] {
+        assert!(is_degenerate_summary(&text));
+        assert!(usable_truncated_summary(&ConversationResponse::assistant(text, vec![])).is_none());
+    }
+    let body = sampler::scripted::summary_body(800);
+    for valid in [
+        body.clone(),
+        body.replace("\n1. ", "\n### **1.** ").replace(": ", "："),
+        body.replace("2. Files and Code", "## Files and Code"),
+    ] {
+        assert!(!is_degenerate_summary(&valid));
+        assert!(!is_degenerate_summary(&format!(
+            "<summary>{valid}</summary>"
+        )));
+    }
+    for invalid in [
+        body.replace("4. All User Messages", "4. More details"),
+        body.replace(
+            "5. Current Work and Next Step",
+            "5. Current Work and Next Steps",
+        ),
+        body.replace("3. Errors and Fixes", "4. All User Messages")
+            .replace(
+                "4. All User Messages: review",
+                "3. Errors and Fixes: review",
+            ),
+    ] {
+        assert!(is_degenerate_summary(&invalid));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_task_reports_retry_without_replacing_history_or_changing_the_prefix() {
+    for api in [Responses, ChatCompletions, Messages] {
+        let report = || reply(ConversationResponse::assistant(task_report(), vec![]));
+        for (last, success) in [(valid(), true), (report(), false)] {
+            let sent =
+                run_with_policy(api, 56_000, vec![report(), report(), last], success, false).await;
+            assert_eq!(sent.len(), 3);
+            let (prefix, _) = split_wire_instruction(api, &sent[0]);
+            for request in &sent[1..] {
+                assert_eq!(split_wire_instruction(api, request).0, prefix);
+                assert_eq!(request.prompt_cache_key, sent[0].prompt_cache_key);
+            }
+        }
+    }
+}
+
 #[test]
 fn handoff_sections_keep_user_revisions_and_authority_in_order() {
     let focus = "Keep /tmp/other/repro.log and config/repro.toml";
