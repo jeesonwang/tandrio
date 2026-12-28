@@ -2876,19 +2876,26 @@ async fn process_conversation_turn(
         }
         // Request-only attachments and restored reports are not stable
         // history. Their usage must not force compaction after they go away.
-        // A tool batch can consume the last permitted request. In that case
-        // there is no final sample to supersede its measured input. Carry only
-        // proven input overflow, never the cost of generating tool arguments.
-        let last_tool_request = at_limit
-            && !tool_calls.is_empty()
-            && matches!(stop_reason, Some(StopReason::ToolCalls | StopReason::Stop));
+        // The next sample after a tool batch can be in this loop or after a
+        // restart. Either way, never resubmit a known oversized prefix with
+        // another result appended. Generating tool arguments alone is not proof.
+        let tool_sample = !tool_calls.is_empty()
+            && matches!(
+                stop_reason,
+                None | Some(StopReason::ToolCalls | StopReason::Stop)
+            );
         let deferred_overflow = match (window, response.usage.as_ref()) {
             (Some(window), Some(usage))
                 if attachment_row.is_none()
                     && !restored_reports
                     && (toolless_stop
-                        || (last_tool_request
-                            && usage.input_tokens.is_some_and(|n| n > window))) =>
+                        || (tool_sample
+                            && usage.measured_input().is_some_and(|n| {
+                                n > window
+                                    && usage
+                                        .authoritative_context_total()
+                                        .is_some_and(|total| n <= total)
+                            }))) =>
             {
                 chat::usage::DeferredOverflow::from_sample(
                     &sample_projection.scope,

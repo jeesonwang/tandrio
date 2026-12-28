@@ -2265,6 +2265,73 @@ fn deferred_session_with_limit(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn measured_tool_input_overflow_fits_before_continuing_the_same_turn() {
+    for (api, images, stop) in [
+        (ApiBackend::Responses, true, Some(StopReason::ToolCalls)),
+        (ApiBackend::ChatCompletions, false, Some(StopReason::Stop)),
+        (ApiBackend::Messages, false, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("README"),
+            "evidence after the oversized request",
+        )
+        .unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("tool.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        seed_user_turns(&chat, 3).await;
+        let scripts = vec![
+            completed_with_stop_usage(
+                "",
+                vec![tool_call("read", "read_file", r#"{"file_path":"README"}"#)],
+                stop,
+                Some(58_154),
+                Some(58),
+                Some(44_608),
+                Some(58_212),
+            ),
+            completed_compact_summary("fitted handoff"),
+            completed_text("answer"),
+        ];
+        let (sampler, probe) = scripted_handle_with_limits(scripts, 56_000, 8192);
+        let scope = ProviderScope::new(api, "local", "model");
+        let mut ep = sampler.current_endpoint();
+        ep.api_backend = api;
+        ep.model.clone_from(&scope.model);
+        ep.accepts_images = images;
+        sampler.update_endpoint_scoped(ep, scope.clone()).unwrap();
+        let h = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            SessionWiring::new(scope),
+        );
+        assert_eq!(
+            prompt_and_wait(&h, "task", "read the file").await,
+            TurnOutcome::Completed {
+                final_text: "answer".into()
+            }
+        );
+        let sent = probe.captured_requests();
+        assert_eq!(sent.len(), 3, "{api:?}");
+        assert!(sent[1].tools.is_empty());
+        assert_eq!(sent[1].tool_choice, ToolChoice::None);
+        assert!(sent[1].items.iter().any(|r| matches!(r,ConversationItem::User(u) if u.content.contains("evidence after the oversized request"))));
+        assert!(!sent[0].tools.is_empty());
+        assert_eq!(sent[0].tools, sent[2].tools);
+        assert!(chat
+            .usage_snapshot()
+            .await
+            .unwrap()
+            .deferred_overflow
+            .is_none());
+        h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_overflow_after_last_permitted_tool_waits_for_the_next_prompt() {
     for (images, input, total, expect) in [
         (false, Some(84_332), 84_397, true),

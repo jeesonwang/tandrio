@@ -9,7 +9,7 @@ fn missing_cache_history() -> bool {
     true
 }
 
-/// A tool-free stop or the last allowed tool request exceeded the window.
+/// A tool-free stop or the measured input of a tool request exceeded the window.
 /// Only a matching projection may use this signal after a restart. Never
 /// persist a URL, model name, cache key or request body as part of the signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +38,7 @@ impl DeferredOverflow {
         Some(Self {
             projection: Self::projection(scope, images, history_epoch),
             prefix: Self::prefix(system, tools)?,
-            input_tokens: usage.input_tokens.filter(|&n| n <= total),
+            input_tokens: usage.measured_input().filter(|&n| n <= total),
         })
     }
 
@@ -1229,6 +1229,14 @@ mod tests {
         assert!(ledger.deferred_input_exceeds_window(&scope, false, 7, 56_000));
         assert!(!ledger.deferred_input_exceeds_window(&scope, false, 7, 81_000));
         assert!(!ledger.deferred_input_exceeds_window(&scope, true, 7, 56_000));
+        let synthesized = TokenUsage {
+            input_tokens_synthesized: true,
+            ..usage.clone()
+        };
+        let mut synthetic = ledger.clone();
+        synthetic.deferred_overflow =
+            DeferredOverflow::from_sample(&scope, false, 7, "sys", &[], 56_000, &synthesized);
+        assert!(!synthetic.deferred_input_exceeds_window(&scope, false, 7, 56_000));
         let total_only = TokenUsage {
             total_tokens: Some(81_080),
             completeness: UsageCompleteness::Complete,
