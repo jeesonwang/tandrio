@@ -3490,6 +3490,20 @@ fn user_rejected_message(tool_name: &str) -> String {
     format!("User rejected the execution for tool `{tool_name}`")
 }
 
+pub(super) fn policy_denial_message(reason: &str) -> String {
+    format!(
+        "permission denied: {reason}\n\
+         It did not run. Do not retry the same action or attempt it through another tool or script. \
+         Continue with unrelated work or a genuinely safer alternative. If essential, report the blocker."
+    )
+}
+
+pub(super) fn writable_root_denial_message() -> String {
+    let mut message = policy_denial_message("path is outside configured writable roots");
+    message.push_str(" If appropriate, choose a path within the configured writable roots.");
+    message
+}
+
 fn permission_rejection_message(tool_name: &str, reason: Option<&'static str>) -> String {
     reason.map_or_else(|| user_rejected_message(tool_name), str::to_owned)
 }
@@ -3526,13 +3540,10 @@ pub(crate) fn evaluate_effective_policy(
             matches!(a, ToolAccess::Edit(p) if !policy.policy.contains_write_path(p, cwd, &policy.writable_roots))
         });
     if let Some(PolicyVerdict::Deny(reason)) = &verdict {
-        return (evaluated, Some(format!("permission denied: {reason}")));
+        return (evaluated, Some(policy_denial_message(reason)));
     }
     if outside_boundary {
-        return (
-            evaluated,
-            Some("permission denied: path is outside configured writable roots".into()),
-        );
+        return (evaluated, Some(writable_root_denial_message()));
     }
     (evaluated, None)
 }
@@ -3575,7 +3586,7 @@ fn shell_grant(
         return Err(Box::new(ExecutedCall::terminal(
             "bash",
             InvocationOutcome::Denied,
-            "permission denied: remembered rejection",
+            policy_denial_message("remembered rejection"),
         )));
     }
     Ok((Some(grant), remembered == Some(PermissionDecision::Allow)))
@@ -3902,12 +3913,10 @@ fn check_live_auto_or_explicit_permission(
         ctx.permission.remembered_decision(&scope)
     });
     if matches!(remembered, Some(PermissionDecision::Deny)) {
-        return LiveAutoCheck::ExplicitDenied(
-            "permission denied: remembered rejection".to_string(),
-        );
+        return LiveAutoCheck::ExplicitDenied(policy_denial_message("remembered rejection"));
     }
     if let Some(PolicyVerdict::Deny(reason)) = &evaluated.verdict {
-        return LiveAutoCheck::ExplicitDenied(format!("permission denied: {reason}"));
+        return LiveAutoCheck::ExplicitDenied(policy_denial_message(reason));
     }
     if !trust.is_trusted() {
         if native_origin.is_some_and(|(origin, tool_id)| {
@@ -4456,7 +4465,7 @@ fn classify_call(
             ExecutedCall::terminal(
                 &effective_name,
                 InvocationOutcome::Denied,
-                "permission denied: remembered rejection",
+                policy_denial_message("remembered rejection"),
             )
             .with_mcp_identity(&registered.origin, &args, false),
         ));
@@ -9893,7 +9902,7 @@ pub(super) mod tests {
         args.as_object_mut().unwrap().remove("block_until_ms");
         assert!(matches!(
             super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel).await,
-            Err(super::ShellApprovalFailure::Denied(_))
+            Err(super::ShellApprovalFailure::Denied(reason)) if !reason.contains("Do not retry")
         ));
     }
 
@@ -10328,6 +10337,60 @@ pub(super) mod tests {
         );
         assert!(!dir.path().join("a.txt").exists());
         assert!(!dir.path().join("b.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn policy_denials_guide_file_and_bash_calls_without_suggesting_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("sibling.txt"), "private").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, chat) = turn_ctx(cwd, permission, ask_txt_policy()).await;
+        run_tool_calls(
+            vec![
+                tool_call("read", "read_file", r#"{"file_path":"sibling.txt"}"#),
+                tool_call("cat", "bash", r#"{"command":"cat sibling.txt"}"#),
+                tool_call(
+                    "write",
+                    "write_file",
+                    r#"{"file_path":"../out","content":"x"}"#,
+                ),
+                tool_call("touch", "bash", r#"{"command":"touch ../out"}"#),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+
+        let results = tool_results(&chat.items().await.unwrap());
+        let [read, cat, write, touch] = results.as_slice() else {
+            panic!("expected four denials: {results:?}");
+        };
+        assert_eq!(read, cat);
+        assert_eq!(write, touch);
+        assert!(
+            read.starts_with("permission denied: denied by permission rule"),
+            "{read}"
+        );
+        assert!(read.contains("(**/sibling.txt)"));
+        assert!(!read.contains("writable roots"));
+        assert!(
+            write.starts_with("permission denied: path is outside configured writable roots"),
+            "{write}"
+        );
+        assert!(write.contains("choose a path within the configured writable roots"));
+        for message in [read, write] {
+            assert!(
+                message.contains("It did not run. Do not retry the same action"),
+                "{message}"
+            );
+            assert!(message.contains("another tool or script"), "{message}");
+            assert!(message.contains("genuinely safer alternative"), "{message}");
+            assert!(message.contains("report the blocker"), "{message}");
+            assert!(!message.contains("manual approval"), "{message}");
+        }
+        assert!(!dir.path().join("out").exists());
     }
 
     #[tokio::test]
@@ -14509,7 +14572,8 @@ pub(super) mod tests {
                     crate::host::WorkspaceTrust::Trusted,
                     None,
                 ),
-                super::LiveAutoCheck::ExplicitDenied(_)
+                super::LiveAutoCheck::ExplicitDenied(message)
+                    if message.starts_with("permission denied: forbidden\nIt did not run. Do not retry")
             ));
             // The next case reopens the same history file.
             chat.shutdown_history().await.unwrap();
@@ -14519,8 +14583,8 @@ pub(super) mod tests {
             remembered: Some(PermissionDecision::Deny),
             auto: true,
         });
-        let (deny_ctx, _chat, _rx) = turn_ctx_with_events(cwd, deny_perm, empty_policy()).await;
-        assert!(matches!(
+        let (deny_ctx, chat, _rx) = turn_ctx_with_events(cwd, deny_perm, empty_policy()).await;
+        let super::LiveAutoCheck::ExplicitDenied(message) =
             super::check_live_auto_or_explicit_permission(
                 &deny_ctx,
                 "bash",
@@ -14528,9 +14592,31 @@ pub(super) mod tests {
                 &ask_eval,
                 crate::host::WorkspaceTrust::Trusted,
                 None,
-            ),
-            super::LiveAutoCheck::ExplicitDenied(_)
-        ));
+            )
+        else {
+            panic!("remembered denial must beat Ask");
+        };
+        assert!(message
+            .starts_with("permission denied: remembered rejection\nIt did not run. Do not retry"));
+
+        // Initial admission and the shell-specific grant must agree with the live recheck.
+        let cancel = CancellationToken::new();
+        let call = tool_call("bash", "bash", r#"{"command":"echo hi"}"#);
+        run_tool_calls(vec![call], &deny_ctx, &cancel).await;
+        assert_eq!(
+            tool_results(&chat.items().await.unwrap()),
+            [message.as_str()]
+        );
+
+        let tool_ctx = tools::ToolContext::new(deny_ctx.cwd.clone(), cancel.clone());
+        let args = serde_json::json!({"command":"echo hi"});
+        let evidence =
+            super::prepare_current_shell_approval(&deny_ctx, &tool_ctx, &args, true, &cancel)
+                .await
+                .ok()
+                .unwrap();
+        let denied = super::shell_grant(&deny_ctx, "echo hi", &evidence).unwrap_err();
+        assert_eq!(denied.content, message);
     }
 
     #[tokio::test]

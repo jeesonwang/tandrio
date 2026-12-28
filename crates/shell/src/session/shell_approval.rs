@@ -9,7 +9,10 @@ use tools::{
     ShellPolicyEvaluation, ShellStateSnapshot, ToolContext,
 };
 
-use super::{tool_calls::operation_policy, TurnCtx};
+use super::{
+    tool_calls::{operation_policy, policy_denial_message, writable_root_denial_message},
+    TurnCtx,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ShellReviewRequirement {
@@ -152,9 +155,7 @@ pub(super) async fn prepare_shell_approval(
         return Err(ShellApprovalFailure::Cancelled);
     }
     if let Some(PolicyVerdict::Deny(reason)) = policy.bash_verdict() {
-        return Err(ShellApprovalFailure::Denied(format!(
-            "permission denied: {reason}"
-        )));
+        return Err(ShellApprovalFailure::Denied(policy_denial_message(&reason)));
     }
     let mut inputs = ShellApprovalInputs {
         mode: ShellPermissionMode::current(ctx),
@@ -254,14 +255,10 @@ pub(super) async fn prepare_shell_approval(
         return Err(ShellApprovalFailure::Denied(reason));
     }
     if let Some(PolicyVerdict::Deny(reason)) = &evaluated.evaluation.verdict {
-        return Err(ShellApprovalFailure::Denied(format!(
-            "permission denied: {reason}"
-        )));
+        return Err(ShellApprovalFailure::Denied(policy_denial_message(reason)));
     }
     if evaluated.outside_write_boundary {
-        return Err(ShellApprovalFailure::Denied(
-            "permission denied: path is outside configured writable roots".into(),
-        ));
+        return Err(ShellApprovalFailure::Denied(writable_root_denial_message()));
     }
     let auto = inputs.mode.auto;
     let mut requirement = review_requirement(&analysis, &evaluated, auto);
