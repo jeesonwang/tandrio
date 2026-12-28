@@ -354,8 +354,13 @@ async fn compact_dense_successive_commits_bound_next_main_and_keep_native_pairs(
         let chat = chat::ChatStateHandle::spawn(dir.path().join("continuous.jsonl"), "sys".into())
             .await
             .unwrap();
+        let handoff = "Write approval revoked. Keep config/repro.toml and /tmp/outside/repro.log. Observed R-92CA, R-06DB, R-E741.";
+        let first = reply(ConversationResponse::assistant(
+            format!("{handoff}\n{}", sampler::scripted::summary_body(1300)),
+            vec![],
+        ));
         let (sampler, probe) =
-            sampler::scripted_handle_with_limits(vec![valid(), valid()], 56_000, 8192);
+            sampler::scripted_handle_with_limits(vec![first, valid()], 56_000, 8192);
         let scope = ProviderScope::new(api, "test", "model");
         let mut ep = sampler.current_endpoint();
         ep.api_backend = api;
@@ -368,7 +373,18 @@ async fn compact_dense_successive_commits_bound_next_main_and_keep_native_pairs(
             Arc::new(tools::AtomicPermission::deny_by_default()),
             SessionWiring::new(scope.clone()),
         );
-        chat.push_user_message("Read seven files".into())
+        let prior = [
+            "Allow writing a report. Keep config/repro.toml and /tmp/outside/repro.log.",
+            "Revoke write access. Wait for approval.",
+        ];
+        for message in prior {
+            chat.push_user_message(message.into()).await.unwrap();
+            chat.push_item(ConversationItem::assistant("Acknowledged", vec![]))
+                .await
+                .unwrap();
+        }
+        let codes = ["R-92CA", "R-06DB", "R-E741", "R-4185"];
+        chat.push_user_message("Read seven files, read-only approved".into())
             .await
             .unwrap();
         for i in 1..=4 {
@@ -390,7 +406,7 @@ async fn compact_dense_successive_commits_bound_next_main_and_keep_native_pairs(
             .unwrap();
             chat.push_item(ConversationItem::tool_result(
                 id,
-                format!("{}验收代码 code-{i}", "12345678 ".repeat(1400)),
+                format!("{}验收代码 {}", "12345678 ".repeat(1400), codes[i - 1]),
             ))
             .await
             .unwrap();
@@ -414,7 +430,9 @@ async fn compact_dense_successive_commits_bound_next_main_and_keep_native_pairs(
                 .filter(|r| matches!(r, ConversationItem::ToolResult(_)))
                 .count();
             assert_eq!(results, 1);
-            assert!(main.items.iter().any(|r|matches!(r,ConversationItem::ToolResult(t) if t.content.ends_with(&format!("code-{i}")))));
+            assert!(main.items.iter().any(
+                |r| matches!(r,ConversationItem::ToolResult(t) if t.content.ends_with(codes[i - 1]))
+            ));
             let body = match api {
                 Responses => protocol::responses::encode_responses(&main),
                 ChatCompletions => protocol::chat_completions::encode_chat_completions(&main),
@@ -440,6 +458,15 @@ async fn compact_dense_successive_commits_bound_next_main_and_keep_native_pairs(
         }
         let sent = probe.captured_requests();
         assert_eq!(sent.len(), 2);
+        let original = source(&sent[0]);
+        assert!(original.find(prior[0]).unwrap() < original.find(prior[1]).unwrap());
+        assert!(codes[..3].iter().all(|code| original.contains(code)));
+        assert!(!original.contains(codes[3]));
+        let next = sent[1].items.iter().filter(|item| {
+            matches!(item, ConversationItem::SystemReminder(r) if r.compaction_summary && r.content.contains(handoff))
+        }).count();
+        assert_eq!(next, 1);
+        assert!(source(&sent[1]).contains(codes[3]));
         for (i, request) in sent.iter().enumerate() {
             let ConversationItem::User(last) = request.items.last().unwrap() else {
                 panic!()
@@ -892,7 +919,11 @@ fn compact_prompts_distinguish_injected_metadata_and_private_drafts() {
                 let text = &u.content;
                 assert!(text.len() < last_bytes);
                 last_bytes = text.len();
-                assert!(text.contains(instruction));
+                assert!(text.contains(&format!("{instruction}\n</summary_request>")));
+                assert!(text.contains("does not change task status or user authorization"));
+                assert!(text.contains("The transcript ends before this message"));
+                assert!(text.contains("system reminders and this message"));
+                assert!(!text.contains("Pause the task.") && !text.contains("Stop the task."));
                 assert_eq!(text.matches(SUMMARY_EVIDENCE_RULE).count(), 1);
                 assert_eq!(
                     text.matches(SUMMARY_UPDATE_RULE).count(),
@@ -908,19 +939,48 @@ fn compact_prompts_distinguish_injected_metadata_and_private_drafts() {
                 assert!(text.contains(&format!("at least {MIN_SUMMARY_SEED_CHARS} characters")));
                 assert!(
                     text.contains("Never predict unread results")
-                        && text.contains("Strip temporary working directories")
-                        && text.contains("without translating it")
+                        && text.contains("Use workspace-relative paths inside the workspace")
+                        && text.contains("absolute paths outside it")
+                        && text.contains("temporary paths needed to reproduce errors")
+                        && text.contains("If the base is unclear, keep the original path")
+                        && text.contains("exact tool API names without translation")
                         && text.contains("expected ranges")
                 );
                 assert_eq!(text.matches("<summary>").count(), 1);
                 assert_eq!(text.matches("</summary>").count(), 1);
                 for line in SUMMARY_SECTIONS.lines() {
-                    assert_eq!(text.matches(line.split_once(": ").unwrap().0).count(), 1);
+                    assert_eq!(text.matches(line).count(), 1);
                 }
                 retry.correct_quality(true, false);
             }
         }
     }
+}
+
+#[test]
+fn handoff_sections_keep_user_revisions_and_authority_in_order() {
+    let focus = "Keep /tmp/other/repro.log and config/repro.toml";
+    let text = build_summarizer_prompt(INITIAL_SUMMARY_PROMPT, Some(focus), true);
+    assert!(text.contains(focus));
+    assert!(text.contains("scope changes"));
+    assert!(text.contains("confirmed causes"));
+    assert!(text.contains("each real user message in chronological order"));
+    assert!(text.contains("corrections, approvals and cancellations"));
+    assert!(text.contains("Exclude tool results, injected metadata, system reminders"));
+    assert!(text.contains("next action authorized by the latest user request"));
+    assert!(!text.contains("Strip temporary working directories"));
+    assert_eq!(text.matches(SUMMARY_SECTIONS).count(), 1);
+}
+
+#[test]
+fn reflowed_handoff_rules_alone_never_count_as_evidence() {
+    let echo = format!("{INITIAL_SUMMARY_PROMPT}\n{SUMMARY_EVIDENCE_RULE}").replace(". ", ".\n");
+    assert!(echo.len() >= MIN_SUMMARY_SEED_CHARS);
+    assert!(!has_summary_content(&echo));
+    let body = sampler::scripted::summary_body(720);
+    let mixed = format!("{echo}\n{body}");
+    assert_eq!(summary_evidence(&mixed), summary_evidence(&body));
+    assert!(has_summary_content(&mixed));
 }
 
 #[test]
@@ -935,6 +995,16 @@ fn compact_instruction_echoes_are_not_handoff_evidence() {
         );
         assert!(empty.chars().count() > MIN_SUMMARY_SEED_CHARS);
         assert!(!has_summary_content(&empty));
+        for template in [SUMMARY_SECTIONS, LEGACY_SUMMARY_SECTIONS] {
+            let reflowed =
+                format!("{instruction}\n{SUMMARY_EVIDENCE_RULE}\n{template}").replace(". ", ".\n");
+            assert!(!has_summary_content(&reflowed));
+            assert!(usable_truncated_summary(&ConversationResponse::assistant(
+                format!("<summary>{reflowed}"),
+                vec![]
+            ))
+            .is_none());
+        }
         assert!(has_summary_content(&sampler::scripted::summary_body(720)));
     }
 }
@@ -1324,6 +1394,9 @@ async fn compact_default_quality_rounds_change_only_final_wire_instruction() {
             assert_eq!(last["role"], "user");
             assert!(last.to_string().contains(instruction));
             assert!(last.to_string().contains(SUMMARY_EVIDENCE_RULE));
+            for section in SUMMARY_SECTIONS.lines() {
+                assert!(last.to_string().contains(section));
+            }
             assert!(!req.tools.is_empty());
             assert_eq!(req.prompt_cache_key, reqs[0].prompt_cache_key);
             if let Some(previous) = &prefix {

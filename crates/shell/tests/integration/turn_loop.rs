@@ -1354,8 +1354,8 @@ async fn auto_compact_does_not_reenter_while_still_over_threshold() {
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
 }
 
-// The shorter handoff instruction leaves room for two strictly smaller
-// text-only retries after the initial Fitted request in these small windows.
+// The first two requests retain assistant evidence. The final, smaller
+// request can still carry the real user prompt before the instruction.
 const STICKY_OVERFLOWS: usize = 3;
 
 fn assert_sticky_overflows(probe: &ScriptedProbe) {
@@ -1367,6 +1367,17 @@ fn assert_sticky_overflows(probe: &ScriptedProbe) {
     assert_eq!(sizes.len(), STICKY_OVERFLOWS, "{sizes:?}");
     assert!(sizes.windows(2).all(|p| p[0] > p[1]), "{sizes:?}");
     assert!(requests.iter().all(|r| r.tools.is_empty()));
+    let evidence = "x".repeat(64);
+    for (idx, request) in requests.iter().enumerate() {
+        assert!(request.items.iter().any(|item| matches!(
+            item, ConversationItem::User(u) if u.content.lines().any(|line| line.trim() == "go")
+        )));
+        if idx < 2 {
+            assert!(request.items.iter().any(
+                |item| matches!(item, ConversationItem::Assistant(a) if a.content.contains(&evidence))
+            ));
+        }
+    }
 }
 
 async fn seed_sticky_history(chat: &ChatStateHandle) {
