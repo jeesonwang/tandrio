@@ -2625,9 +2625,10 @@ impl ProjectionJournal {
         } else {
             version
         };
-        let expected_name = ExpectedProjectionName::current_file(file.as_ref())?;
-        let next = self
-            .write_public_append(
+        let mut expected_name = ExpectedProjectionName::current_file(file.as_ref())?;
+        let mut retry = !packing;
+        let next = loop {
+            let failure = match self.write_public_append(
                 &mut work.line,
                 row,
                 file.as_mut().filter(|_| nonempty),
@@ -2635,12 +2636,29 @@ impl ProjectionJournal {
                 verified,
                 AppendPublication {
                     schema_version,
-                    upgrade,
+                    upgrade: upgrade.take(),
                     track: work.validation.is_some() || recovered.is_some(),
                     expected_name,
                 },
-            )
-            .map_err(|failure| failure.error)?;
+            ) {
+                Ok(next) => break next,
+                Err(failure) => failure,
+            };
+            // A metadata-only touch can invalidate the rename check. Retry once
+            // against the same open file, after verifying its entire prefix.
+            if !retry || !matches!(failure.error, ChatError::ConcurrentMutation) {
+                return Err(failure.error);
+            }
+            let (Some(input), Some(witness)) = (file.as_mut(), verified) else {
+                return Err(failure.error);
+            };
+            expected_name = ExpectedProjectionName::current_file(Some(input))?;
+            input.seek(SeekFrom::Start(0))?;
+            if !witness.matches_file(input)? || !expected_name.matches(&self.path)? {
+                return Err(failure.error);
+            }
+            retry = false;
+        };
         if recovered.is_some() {
             work.validation = recovered;
         }
@@ -4161,6 +4179,64 @@ mod once_tests {
         assert!(journal.transaction_snapshot().is_err());
         assert!(append("must-not-append", &serde_json::json!({"text":"ignored"})).is_err());
         assert_eq!(std::fs::read(&journal.path).unwrap(), damaged.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_append_rechecks_a_touch_but_preserves_concurrent_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "history-fixture".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            history_epoch: 0,
+        };
+        for edit in [false, true] {
+            let journal =
+                ProjectionJournal::open(&dir.path().join(format!("test-{edit}.jsonl"))).unwrap();
+            let budget = protocol::ContentBudget::new(32, 1024 * 1024);
+            let kind = DisplayKind::Tool;
+            journal
+                .append_public(kind, source.clone(), serde_json::json!({"previous":1}))
+                .unwrap();
+            let path = journal.path.clone();
+            let original = std::fs::read_to_string(&path).unwrap();
+            let edited = original.replace(r#""previous":1"#, r#""previous":2"#);
+            assert_ne!(original, edited);
+            let incoming = edited.clone();
+            BEFORE_PACKED_RENAME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    if edit {
+                        std::fs::write(&path, incoming)?;
+                    }
+                    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+                    file.set_modified(
+                        file.metadata()?.modified()? + std::time::Duration::from_secs(10),
+                    )
+                }));
+            });
+            let append = || {
+                journal.append_public_once(
+                    "added",
+                    kind,
+                    &source,
+                    &serde_json::json!({"new":1}),
+                    &budget,
+                )
+            };
+            if edit {
+                assert!(matches!(append(), Err(ChatError::ConcurrentMutation)));
+                assert_eq!(std::fs::read_to_string(&journal.path).unwrap(), edited);
+            } else {
+                append().unwrap();
+                append().unwrap();
+                let output = std::fs::read_to_string(&journal.path).unwrap();
+                assert!(output.starts_with(&original));
+                assert_eq!(output.matches(r#""new":1"#).count(), 1);
+            }
+        }
     }
 
     #[cfg(unix)]

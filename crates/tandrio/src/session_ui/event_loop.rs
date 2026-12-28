@@ -1271,31 +1271,35 @@ async fn prompt_workspace_root(
     view: &mut crate::tui::TuiView,
 ) -> Result<Option<bool>, i32> {
     use crate::tui::startup_trust::Action;
-    let mut signals = TerminationSignals::new();
     let mut id = uuid::Uuid::now_v7();
     view.draw_with_startup_card(Instant::now(), Some(card))
         .map_err(|_| 2)?;
     // Arm only after paint. Already buffered input cannot grant trust or reach the composer.
     permission.set_presented_prompt(Some(id));
     let result = loop {
-        let event = tokio::select! {
-            code = signals.recv() => break Err(code),
-            event = input.recv(true) => match event {
-                Some(Err(message)) => {
-                    view.system(message, SystemKind::Error);
+        let event = match input.recv(true).await {
+            Some(Err(message)) => {
+                view.system(message, SystemKind::Error);
+                break Err(2);
+            }
+            Some(Ok(captured)) if captured.blocked_prompt == Some(id) => {
+                card.blocked = true;
+                if view
+                    .draw_with_startup_card(Instant::now(), Some(card))
+                    .is_err()
+                {
                     break Err(2);
                 }
-                Some(Ok(captured)) if captured.blocked_prompt == Some(id) => {
-                    card.blocked = true;
-                    if view.draw_with_startup_card(Instant::now(), Some(card)).is_err() {
-                        break Err(2);
-                    }
-                    continue;
-                }
-                Some(Ok(captured)) if captured.prompt_id == Some(id) || matches!(captured.event, Event::Resize(..)) => captured.event,
-                Some(_) => continue,
-                None => break Err(2),
+                continue;
             }
+            Some(Ok(captured))
+                if captured.prompt_id == Some(id)
+                    || matches!(captured.event, Event::Resize(..)) =>
+            {
+                captured.event
+            }
+            Some(_) => continue,
+            None => break Err(2),
         };
         let could_choose = card.choices_visible();
         match card.handle(event) {
@@ -1375,6 +1379,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         endpoint_override_notice,
         worktree,
         startup_notices,
+        TerminationSignals::new(),
         view,
     )
     .await
@@ -1407,6 +1412,7 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
     endpoint_override_notice: Option<&'static str>,
     worktree: WorktreeConfig,
     startup_notices: Vec<String>,
+    mut term_signals: TerminationSignals,
     view: &mut V,
 ) -> (i32, PathBuf) {
     let mcp_cache = handle.mcp_status();
@@ -1590,8 +1596,6 @@ pub(crate) async fn run_session_loop_with_question_rx<V: SessionView + TerminalE
             view.set_queue(&rt.queue);
         }
     }
-
-    let mut term_signals = TerminationSignals::new();
 
     let code = 'session: loop {
         // This loop is biased toward session events. Flush even under continuous output.

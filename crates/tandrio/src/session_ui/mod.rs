@@ -390,6 +390,8 @@ pub async fn run_session_ui_with_input_options(
         .await
     } else {
         let cwd = handle.cwd();
+        // Keep the same listener from before raw mode through the last frame.
+        let mut term_signals = crate::termination::TerminationSignals::new();
         let mut view = match TuiView::enter() {
             Ok(view) => view,
             Err(err) => {
@@ -411,16 +413,17 @@ pub async fn run_session_ui_with_input_options(
         view.reset_usage();
         let mut term_rx = spawn_crossterm_events(permission.clone());
         if let (Some(path), Some(trust)) = (config_path.as_deref(), startup_trust) {
-            if let Err(code) = event_loop::confirm_workspace_trust(
-                &handle,
-                &trust,
-                path,
-                &permission,
-                &mut term_rx,
-                &mut view,
-            )
-            .await
-            {
+            let result = tokio::select! {
+                biased;
+                code = term_signals.recv() => {
+                    permission.set_presented_prompt(None);
+                    Err(code)
+                }
+                result = event_loop::confirm_workspace_trust(
+                    &handle, &trust, path, &permission, &mut term_rx, &mut view,
+                ) => result,
+            };
+            if let Err(code) = result {
                 drop(view);
                 handle_exit(&handle, false).await;
                 return code;
@@ -456,6 +459,7 @@ pub async fn run_session_ui_with_input_options(
             endpoint_override_notice,
             worktree,
             startup_notices,
+            term_signals,
             &mut view,
         )
         .await;

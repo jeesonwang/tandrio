@@ -42,7 +42,7 @@ tool_timeout_sec = 60
 | `url` | HTTP | `https://…` required except loopback, which may use `http://`. No userinfo in the URL. |
 | `bearer_token_env_var` | HTTP | Environment variable whose value is sent as `Authorization: Bearer …`. |
 | `headers` | HTTP | Extra request headers. Sampler API keys, cookies, and query params are **not** reused. |
-| `startup_timeout_sec` | both | Handshake / first `tools/list` budget for this server. |
+| `startup_timeout_sec` | both | One budget shared by transport setup, the `initialize` handshake and the first `tools/list` (including pagination). |
 | `tool_timeout_sec` | both | Per `tools/call` budget. |
 
 stdio children inherit only `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, and `LC_ALL` (on Windows also `SystemRoot`, `TEMP`, `PATHEXT`). Model API keys are never inherited. Use `env` or `env_vars` for everything else.
@@ -67,7 +67,9 @@ In a session:
 | `/mcps` | List cached status, tool counts, and the last redacted error. Does not connect. |
 | `/mcps reconnect <server>` | Close and reconnect that server when idle. A running turn returns `busy`. |
 
-Status values: `disabled`, `connecting`, `ready`, `failed`, `auth required`, `stopped`. Connecting still accepts Ctrl-C. Session startup waits at most 30s with up to 4 concurrent connects; shutdown grace is 2s. `/rewind` cannot undo remote MCP side effects. Status, errors, Debug, and JSONL omit URL query, header values, env values, bearer tokens, and config fingerprints.
+For legacy SSE connections (v1 only), the GET event stream owns the connection. After EOF, queued messages drain and a late POST response cannot reopen the stream. A failed request may already have run on the server. Check its effects before retrying.
+
+Status values: `disabled`, `connecting`, `ready`, `failed`, `auth required`, `stopped`. Connecting still accepts Ctrl-C. The session startup budget is 30s, including retirement of previous clients, with up to 4 concurrent connects. Child processes get 2s to exit gracefully. If exit cannot be confirmed after forced termination, shutdown reports an error. `/rewind` cannot undo remote MCP side effects. Status, errors, Debug, and JSONL omit URL query, header values, env values, bearer tokens, and config fingerprints.
 
 Not in this release: MCP resources/prompts/sampling, MCP Apps, native audio forwarding, a shared connection pool, or writing MCP config back from slash commands.
 

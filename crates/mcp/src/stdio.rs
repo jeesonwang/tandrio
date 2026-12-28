@@ -133,24 +133,39 @@ impl ProcessGuard {
         self.stderr.snapshot()
     }
 
-    pub(crate) async fn reap(&self) {
+    pub(crate) async fn reap(&self) -> std::io::Result<()> {
+        // One budget covers queueing behind another closer, graceful exit and
+        // final wait after SIGKILL. A timed-out wait leaves the child retryable.
+        tokio::time::timeout(
+            Duration::from_secs(2 * SHUTDOWN_GRACE_SECS),
+            self.reap_inner(),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "MCP child exit unconfirmed")
+        })?
+    }
+
+    async fn reap_inner(&self) -> std::io::Result<()> {
         // Transport close and client shutdown can race. Borrow the child until
         // wait completes so cancellation leaves it owned by this guard.
         let mut slot = self.child.lock().await;
         let Some(child) = slot.as_mut() else {
-            return;
+            return Ok(());
         };
         let status =
             tokio::time::timeout(Duration::from_secs(SHUTDOWN_GRACE_SECS), child.wait()).await;
         // Descendants can outlive even a gracefully exiting leader.
         kill_group(self.pid);
         if !matches!(status, Ok(Ok(_))) {
-            let _ = child.kill().await;
+            let _ = child.start_kill();
+            child.wait().await?;
         }
         *slot = None;
         if let Some(drain) = &self.drain {
             drain.abort();
         }
+        Ok(())
     }
 }
 
@@ -195,8 +210,7 @@ impl Transport<RoleClient> for StdioTransport {
         // a partial frame when no subsequent request can reuse this connection.
         self.closing.cancel();
         let _ = self.transport.close().await;
-        self.guard.reap().await;
-        Ok(())
+        self.guard.reap().await
     }
 }
 
@@ -367,12 +381,31 @@ mod tests {
         .await;
         if closed.is_err() {
             kill_group(transport.guard.pid);
-            transport.guard.reap().await;
+            transport.guard.reap().await.unwrap();
         }
         let (close, write) = closed.expect("blocked send prevented process cleanup");
         close.unwrap();
         assert!(write.is_err());
         assert!(transport.guard.child.lock().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_times_out_behind_a_stalled_closer_and_can_retry() {
+        let (guard, stdin, _stdout) = start_group("read line");
+        let stalled = guard.child.lock().await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2 * SHUTDOWN_GRACE_SECS + 1),
+            guard.reap(),
+        )
+        .await
+        .expect("reap blocked indefinitely on the other closer");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(stalled.is_some());
+        drop(stalled);
+        drop(stdin);
+        guard.reap().await.unwrap();
+        assert!(guard.child.lock().await.is_none());
     }
 
     #[cfg(unix)]
@@ -386,7 +419,7 @@ mod tests {
         assert!(futures::poll!(&mut first).is_pending());
         assert!(futures::poll!(&mut second).is_pending());
         stdin.write_all(b"finished\n").await.unwrap();
-        tokio::join!(first, second);
+        tokio::try_join!(first, second).unwrap();
         let mut output = String::new();
         stdout.read_to_string(&mut output).await.unwrap();
         assert_eq!(output, "finished");

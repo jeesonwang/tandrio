@@ -364,17 +364,17 @@ pub fn run_child() {
                 .unwrap()
                 .unwrap()
                 .unwrap_err();
-            assert_eq!(
-                live_blocks(baseline_blocks),
-                1,
-                "actual input remains physically blocked after output error"
-            );
+            // The parent still holds stdin open. Confirm physical retirement
+            // independently of the transport error returned to serve's caller.
+            let status = gateway.stdio_cleanup_status().unwrap();
+            assert!(status.confirmed(), "{status:?}");
+            assert_eq!(live_blocks(baseline_blocks), 0);
             let mut state = snapshot("after-output-error", true);
             state.serve_error = Some(error.message);
             save_snapshot(&directory, &state);
             until(
                 || directory.join("release-io").exists(),
-                "actual stdin release after unconfirmed close",
+                "parent acknowledgement after confirmed retirement",
             )
             .await;
         } else if matches!(scenario, Scenario::WriterFlush) {
@@ -800,11 +800,13 @@ pub fn run_case(scenario: Scenario) -> Observation {
             .iter()
             .find(|snapshot| snapshot.stage == "after-output-error")
             .unwrap();
-        assert_eq!(
-            error.serve_error.as_deref(),
-            Some("stdio cleanup unconfirmed"),
-            "actual blocked input must prevent ordinary output-error completion"
-        );
+        let message = error
+            .serve_error
+            .as_deref()
+            .expect("stdout EPIPE must surface");
+        assert!(!message.is_empty());
+        assert_ne!(message, "stdio cleanup unconfirmed");
+        assert_eq!(error.live_pipe_blocks, 0);
     }
     if matches!(scenario, Scenario::WriterFlush) {
         assert!(
@@ -851,6 +853,11 @@ pub fn assert_pipe_credit(observations: &[Observation]) {
             if snapshot.live_pipe_bytes == 0 {
                 assert_eq!(snapshot.live_pipe_blocks, 0);
                 assert_eq!(snapshot.content_items, 0);
+                if snapshot.stage == "after-output-error" {
+                    // The gateway still owns its receipt until the final snapshot.
+                    assert!(snapshot.content_bytes < PIPE_BYTES, "{snapshot:?}");
+                    continue;
+                }
                 assert_eq!(
                     snapshot.content_bytes, 0,
                     "last real owners must release the exact same ledger"

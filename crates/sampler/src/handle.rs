@@ -2535,6 +2535,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_model_from_a_plain_thread_returns_after_publication() {
+        let (handle, _probe) = crate::scripted::scripted_handle(Vec::new());
+        let target = handle.clone();
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            target.update_model("plain".into(), None, None).unwrap();
+            assert_eq!(target.model(), "plain");
+        })
+        .join()
+        .unwrap();
+        assert_eq!(handle.model(), "plain");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn update_model_resets_parallel_tool_calls() {
         let config = sampler_config(ProviderScope::new(
             ApiBackend::Responses,

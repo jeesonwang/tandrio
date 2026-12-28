@@ -611,6 +611,9 @@ impl Gateway {
             receipt.clone()
         };
         if let Some(receipt) = receipt {
+            // A failed stdout write can end serve before StopRead observes cancellation.
+            #[cfg(unix)]
+            receipt.request_input_stop();
             crate::stdio::shutdown(&receipt).await
         } else {
             crate::StdioCleanupStatus {

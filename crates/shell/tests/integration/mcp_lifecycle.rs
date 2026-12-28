@@ -633,25 +633,20 @@ async fn cancelled_reconnect_does_not_replace_at_same_generation() {
     };
     wait_until(|| {
         let snap = runtime.snapshot();
-        snap.generation == applied
+        snap.generation > applied
             && snap.statuses.get("docs") == Some(&McpServerStatus::Connecting)
             && snap.registrations.is_empty()
     })
     .await;
 
-    // Actor still calls apply_mcp_tools on cancelled Reconnect/Reload.
+    // Closing the old client invalidates its adapters even if the replacement
+    // is aborted. The bridge must apply that removal exactly once.
+    let removed = runtime.snapshot().generation;
     ops.apply_mcp_tools(&bridge);
-    assert_eq!(
-        ops.mcp_replace_generations(),
-        attempts_before,
-        "cancelled reconnect must not call replace_mcp_tools with a non-increasing generation ({applied}); CAS swallowing StaleGeneration would hide a wipe of {:?}",
-        runtime.snapshot().registrations
-    );
-    assert_eq!(bridge.snapshot().generation, applied);
-    assert!(
-        bridge.contains("docs__echo"),
-        "same-generation replace must not drop tools"
-    );
+    assert_eq!(bridge.snapshot().generation, removed);
+    assert!(!bridge.contains("docs__echo"));
+    ops.apply_mcp_tools(&bridge);
+    assert_eq!(ops.mcp_replace_generations(), vec![applied, removed]);
 
     cancel.cancel();
     worker.abort();
@@ -666,10 +661,11 @@ async fn cancelled_reconnect_does_not_replace_at_same_generation() {
     ops.apply_mcp_tools(&bridge);
     assert_eq!(
         ops.mcp_replace_generations(),
-        attempts_before,
-        "cancelled reload must not call replace_mcp_tools at generation {applied}"
+        vec![applied, removed],
+        "cancelled reload must not reapply generation {removed}"
     );
-    assert!(bridge.contains("docs__echo"));
+    assert_eq!(bridge.snapshot().generation, removed);
+    assert!(!bridge.contains("docs__echo"));
     let _ = runtime.shutdown().await;
 }
 

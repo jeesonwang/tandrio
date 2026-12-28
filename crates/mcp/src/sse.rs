@@ -407,6 +407,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_eof_rejects_a_successful_in_flight_post_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (events, mut rx) = mpsc::channel(1);
+        let state = PostState {
+            client: reqwest::Client::new(),
+            post_url: format!("http://{}/rpc", listener.local_addr().unwrap()),
+            headers: HeaderMap::new(),
+            events: events.downgrade(),
+            cancel: CancellationToken::new(),
+            exceeded: Arc::default(),
+        };
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n{}") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            // Finish the GET reader while the POST is awaiting headers.
+            read_sse_stream(
+                futures::stream::empty(),
+                events,
+                state.cancel.clone(),
+                Arc::default(),
+            )
+            .await;
+            assert!(rx.recv().await.is_none());
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}").await.unwrap();
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(state.post(b"{}".to_vec()), server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            response.unwrap_err().to_string(),
+            "sse event channel closed"
+        );
+    }
+
+    #[tokio::test]
     async fn cancelling_legacy_sse_interrupts_a_post_waiting_for_headers() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (events, _rx) = mpsc::channel(1);

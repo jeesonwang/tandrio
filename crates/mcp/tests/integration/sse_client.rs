@@ -147,6 +147,54 @@ async fn legacy_sse_startup_timeout_includes_response_headers() {
 }
 
 #[tokio::test]
+async fn legacy_sse_handshake_and_first_list_share_one_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = McpServerConfig::sse(
+        "docs",
+        format!("http://{}/sse", listener.local_addr().unwrap()),
+    );
+    config.startup_timeout_sec = 1;
+    let connect = McpClient::connect(config, std::env::temp_dir(), CancellationToken::new());
+    let server = async {
+        let (mut get, _) = listener.accept().await.unwrap();
+        read_request(&mut get).await.unwrap();
+        write_chunked_head(&mut get).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        write_chunk(&mut get, b"event: endpoint\ndata: /message\n\n")
+            .await
+            .unwrap();
+        for method in ["initialize", "notifications/initialized", "tools/list"] {
+            let (mut post, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut post).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["method"], method);
+            write_head(&mut post, 202, "Accepted", &[("Content-Length", "0")], &[])
+                .await
+                .unwrap();
+            if method == "initialize" {
+                write_chunk(
+                    &mut get,
+                    &sse_message(&initialize_result(&body, &body["id"])),
+                )
+                .await
+                .unwrap();
+            } else if method == "tools/list" {
+                // Both waits fit separately. Only a reset deadline could accept this list.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = write_chunk(&mut get, &sse_message(&tools_result(&body["id"]))).await;
+            }
+        }
+        get
+    };
+    let (result, _get) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(connect, server)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(McpError::Timeout)), "{result:?}");
+}
+
+#[tokio::test]
 async fn legacy_sse_eof_before_endpoint_fails_without_waiting_for_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/sse", listener.local_addr().unwrap());

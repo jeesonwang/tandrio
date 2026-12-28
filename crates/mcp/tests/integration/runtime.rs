@@ -146,6 +146,100 @@ async fn empty_initialize_does_not_spawn_processes() {
     assert!(runtime.child_pids().is_empty());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn reinitialize_invalidates_published_tools_on_failure_or_cancellation() {
+    for cancelled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("server");
+        std::os::unix::fs::symlink(fixture_server_bin(), &bin).unwrap();
+        let runtime = McpRuntime::new(map([stdio("docs", bin.clone())]), dir.path().into());
+        runtime.initialize(CancellationToken::new()).await.unwrap();
+        let bridge = ToolBridge::new();
+        let before = runtime.snapshot();
+        bridge
+            .replace_mcp_tools(before.generation, before.registrations)
+            .unwrap();
+        assert!(bridge.snapshot().contains("docs__echo"));
+        std::fs::remove_file(bin).unwrap();
+        let cancel = CancellationToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        let result = runtime.initialize(cancel).await;
+        if cancelled {
+            assert!(matches!(result, Err(mcp::McpError::Cancelled)));
+        } else {
+            result.unwrap();
+            assert_eq!(runtime.snapshot().statuses["docs"], McpServerStatus::Failed);
+        }
+        let after = runtime.snapshot();
+        assert!(after.generation > before.generation);
+        bridge
+            .replace_mcp_tools(after.generation, after.registrations)
+            .unwrap();
+        assert!(!bridge.snapshot().contains("docs__echo"));
+        runtime.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reinitialize_bounds_retirement_and_shutdown_reaps_all_stopped_servers() {
+    for cancelled in [true, false] {
+        let runtime = McpRuntime::with_startup_limits(
+            map((0..4).map(|i| healthy(&format!("server{i}")))),
+            std::env::temp_dir(),
+            4,
+            Duration::from_secs(1),
+        );
+        runtime.initialize(CancellationToken::new()).await.unwrap();
+        let pids = runtime.child_pids();
+        assert_eq!(pids.len(), 4);
+        for pid in &pids {
+            assert!(std::process::Command::new("kill")
+                .args(["-STOP", &pid.to_string()])
+                .status()
+                .unwrap()
+                .success());
+        }
+        let cancel = CancellationToken::new();
+        let mut init = Box::pin(runtime.initialize(cancel.clone()));
+        assert!(futures::poll!(&mut init).is_pending());
+        if cancelled {
+            cancel.cancel();
+        }
+        let budget = if cancelled { 500 } else { 1600 };
+        let result = tokio::time::timeout(Duration::from_millis(budget), init)
+            .await
+            .expect("old servers exceeded the startup/cancel budget");
+        if cancelled {
+            assert!(matches!(result, Err(mcp::McpError::Cancelled)));
+            // An immediate retry must join the same retirement, never launch
+            // another copy alongside the stopped server.
+            let retry = runtime.reconnect("server0", CancellationToken::new());
+            assert!(tokio::time::timeout(Duration::from_millis(200), retry)
+                .await
+                .is_err());
+            assert!(runtime.child_pids().is_empty());
+        } else {
+            result.unwrap();
+            assert!(runtime
+                .snapshot()
+                .statuses
+                .values()
+                .all(|s| *s == McpServerStatus::Failed));
+        }
+        tokio::time::timeout(Duration::from_secs(5), runtime.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        for pid in pids {
+            assert!(!process_alive(pid), "retired child {pid} is still alive");
+        }
+    }
+}
+
 #[tokio::test]
 async fn healthy_and_hang_respect_global_deadline() {
     let runtime = McpRuntime::with_startup_limits(

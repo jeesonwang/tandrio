@@ -523,15 +523,22 @@ impl McpClient {
         *self.events.list_changed.borrow()
     }
 
-    pub async fn shutdown(&self) -> Result<(), McpError> {
+    pub(crate) fn request_shutdown(&self) {
         self.lifetime.cancel();
+    }
+
+    pub async fn shutdown(&self) -> Result<(), McpError> {
+        self.request_shutdown();
         if let Some(mut service) = self.service.lock().await.take() {
             let _ = service
                 .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
                 .await;
         }
         if let Some(guard) = &self.guard {
-            guard.reap().await;
+            guard
+                .reap()
+                .await
+                .map_err(|err| McpError::Transport(err.to_string()))?;
         }
         Ok(())
     }
@@ -694,7 +701,7 @@ impl ClientStartup {
             Ok(service) => service,
             Err(err) => {
                 if let Some(guard) = guard {
-                    guard.reap().await;
+                    let _ = guard.reap().await;
                 }
                 return Err(err);
             }
@@ -711,7 +718,7 @@ impl ClientStartup {
                     .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
                     .await;
                 if let Some(guard) = guard {
-                    guard.reap().await;
+                    let _ = guard.reap().await;
                 }
                 return Err(if self.exceeded.load(Ordering::SeqCst) {
                     rpc_size_error()

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::{join_all, BoxFuture, Shared};
+use futures::FutureExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -53,6 +55,10 @@ struct CatalogVersion {
     manual: u64,
 }
 
+// The slot, replacement attempts and shutdown share one cleanup task. Only
+// an unconfirmed shutdown retains the old client for a later reap attempt.
+type Retirement = Shared<BoxFuture<'static, Result<(), (String, Option<Arc<McpClient>>)>>>;
+
 struct ServerSlot {
     attempt: u64,
     manual_changes: u64,
@@ -60,11 +66,38 @@ struct ServerSlot {
     status: McpServerStatus,
     role: McpServerRole,
     client: Option<Arc<McpClient>>,
+    retiring: Option<Retirement>,
     registrations: Vec<RegisteredTool>,
     last_error: Option<String>,
 }
 
 impl ServerSlot {
+    fn retire(&mut self) -> Option<Retirement> {
+        let client = match self.retiring.take() {
+            Some(task) => match task.peek() {
+                None => {
+                    self.retiring = Some(task.clone());
+                    return Some(task);
+                }
+                Some(Err((_, client))) => client.clone()?,
+                Some(Ok(())) => self.client.take()?,
+            },
+            None => self.client.take()?,
+        };
+        client.request_shutdown();
+        let task = tokio::spawn(async move {
+            client
+                .shutdown()
+                .await
+                .map_err(|err| (err.to_string(), Some(client)))
+        })
+        .map(|result| result.unwrap_or_else(|err| Err((err.to_string(), None))))
+        .boxed()
+        .shared();
+        self.retiring = Some(task.clone());
+        Some(task)
+    }
+
     // Check the current client's counter on demand. A background watch task
     // holding the runtime alive would also keep its own sender alive.
     fn pending_refresh(&self) -> Option<(&Arc<McpClient>, CatalogVersion)> {
@@ -153,6 +186,7 @@ impl McpRuntime {
                     },
                     role: config.role,
                     client: None,
+                    retiring: None,
                     registrations: Vec::new(),
                     last_error: None,
                 },
@@ -368,6 +402,24 @@ impl McpRuntime {
         }
     }
 
+    async fn wait_for_retirement(
+        &self,
+        tasks: Vec<Retirement>,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), McpError> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(McpError::Cancelled),
+            _ = self.inner.lifetime.cancelled() => Err(McpError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(McpError::Timeout),
+            result = finish_retirement(tasks) => result,
+        }
+    }
+
     pub async fn initialize(&self, cancel: CancellationToken) -> Result<(), McpError> {
         let enabled: Vec<McpServerConfig> = self
             .inner
@@ -380,11 +432,22 @@ impl McpRuntime {
             return Ok(());
         }
 
+        let deadline = tokio::time::Instant::now() + self.inner.startup_deadline;
         let (attempt, old) = self
             .inner
             .begin_connect(enabled.iter().map(|c| c.name.as_str()));
-        close_late(old).await;
-        let deadline = tokio::time::Instant::now() + self.inner.startup_deadline;
+        if let Err(err) = self.wait_for_retirement(old, &cancel, deadline).await {
+            if matches!(err, McpError::Cancelled) {
+                return Err(err);
+            }
+            let mut state = self.inner.lock_state();
+            for config in &enabled {
+                if attempt.owns(&state, &config.name) {
+                    fail_slot(&mut state, &config.name, &err);
+                }
+            }
+            return Ok(());
+        }
         let semaphore = Arc::new(Semaphore::new(self.inner.concurrency));
         let mut joins = JoinSet::new();
         for config in enabled {
@@ -448,7 +511,7 @@ impl McpRuntime {
             }
         }
         drop(attempt);
-        close_late(late).await;
+        close_clients(&late).await?;
         if cancel.is_cancelled() || self.inner.lifetime.is_cancelled() {
             Err(McpError::Cancelled)
         } else {
@@ -549,7 +612,7 @@ impl McpRuntime {
                 }
             }
         }
-        close_late(late).await;
+        close_clients(&late).await?;
         Ok(())
     }
 
@@ -563,27 +626,31 @@ impl McpRuntime {
         if !config.enabled {
             return Err(McpError::Config(format!("server '{server}' is disabled")));
         }
+        let deadline = tokio::time::Instant::now() + self.inner.startup_deadline;
         let (attempt, old) = self.inner.begin_connect([server]);
-        close_late(old).await;
         let connect_lifetime = self.inner.lifetime.child_token();
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                connect_lifetime.cancel();
-                Err(McpError::Cancelled)
-            }
-            _ = self.inner.lifetime.cancelled() => {
-                connect_lifetime.cancel();
-                Err(McpError::Cancelled)
-            }
-            result = connect_configured(
-                config,
-                self.inner.cwd.clone(),
-                connect_lifetime.clone(),
-                &self.inner.session_id,
-                self.inner.injected.get(server).cloned(),
-                self.interaction(),
-            ) => result,
+        let result = match self.wait_for_retirement(old, &cancel, deadline).await {
+            Err(err) => Err(err),
+            Ok(()) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    connect_lifetime.cancel();
+                    Err(McpError::Cancelled)
+                }
+                _ = self.inner.lifetime.cancelled() => {
+                    connect_lifetime.cancel();
+                    Err(McpError::Cancelled)
+                }
+                // Explicit reconnect keeps the configured per-server handshake budget.
+                result = connect_configured(
+                    config,
+                    self.inner.cwd.clone(),
+                    connect_lifetime.clone(),
+                    &self.inner.session_id,
+                    self.inner.injected.get(server).cloned(),
+                    self.interaction(),
+                ) => result,
+            },
         };
         let mut late = Vec::new();
         let outcome = {
@@ -630,28 +697,30 @@ impl McpRuntime {
             }
         };
         drop(attempt);
-        close_late(late).await;
+        close_clients(&late).await?;
         outcome
     }
 
     pub async fn shutdown(&self) -> Result<(), McpError> {
-        let clients = {
+        let tasks = {
             let mut state = self.inner.lock_state();
-            let mut clients = Vec::new();
+            let mut tasks = Vec::new();
+            let mut removed = false;
             for slot in state.servers.values_mut() {
-                if let Some(client) = slot.client.take() {
-                    clients.push(client);
-                }
+                tasks.extend(slot.retire());
+                removed |= !slot.registrations.is_empty();
                 slot.registrations.clear();
                 if slot.status != McpServerStatus::Disabled {
                     slot.status = McpServerStatus::Stopped;
                 }
             }
-            clients
+            if removed {
+                state.generation = state.generation.saturating_add(1);
+            }
+            tasks
         };
         self.inner.lifetime.cancel();
-        close_late(clients).await;
-        Ok(())
+        finish_retirement(tasks).await
     }
 }
 
@@ -687,19 +756,25 @@ impl Inner {
     fn begin_connect<'a>(
         &self,
         names: impl IntoIterator<Item = &'a str>,
-    ) -> (ConnectionAttempt<'_>, Vec<Arc<McpClient>>) {
+    ) -> (ConnectionAttempt<'_>, Vec<Retirement>) {
         let mut state = self.lock_state();
         state.next_attempt = state.next_attempt.wrapping_add(1);
         let id = state.next_attempt;
         let mut old = Vec::new();
+        let mut removed = false;
         for name in names {
             if let Some(slot) = state.servers.get_mut(name) {
                 slot.attempt = id;
                 slot.status = McpServerStatus::Connecting;
                 slot.last_error = None;
+                removed |= !slot.registrations.is_empty();
                 slot.registrations.clear();
-                old.extend(slot.client.take());
+                old.extend(slot.retire());
             }
+        }
+        // Removal is itself a catalog change, even if this future is dropped.
+        if removed {
+            state.generation = state.generation.saturating_add(1);
         }
         (ConnectionAttempt { inner: self, id }, old)
     }
@@ -770,6 +845,7 @@ fn set_ready(
     slot.manual_changes = 0;
     slot.role = role;
     slot.status = McpServerStatus::Ready;
+    slot.retiring = None;
     slot.client = Some(client);
     slot.registrations = registrations;
     slot.last_error = ready_last_error(&diagnostics);
@@ -933,8 +1009,17 @@ async fn connect_configured(
     }
 }
 
-async fn close_late(clients: Vec<Arc<McpClient>>) {
-    for client in clients {
-        let _ = client.shutdown().await;
-    }
+async fn close_clients(clients: &[Arc<McpClient>]) -> Result<(), McpError> {
+    // Wait for every client even if one fails.
+    join_all(clients.iter().map(|client| client.shutdown()))
+        .await
+        .into_iter()
+        .collect()
+}
+
+async fn finish_retirement(tasks: Vec<Retirement>) -> Result<(), McpError> {
+    join_all(tasks)
+        .await
+        .into_iter()
+        .try_for_each(|result| result.map_err(|(message, _)| McpError::Transport(message)))
 }

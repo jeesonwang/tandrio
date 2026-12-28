@@ -727,6 +727,44 @@ model_discovery = false
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_sigterm_at_raw_mode_entry_restores_the_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    write_pty_config(home.path(), cwd.path(), "http://127.0.0.1:1", 8192, 1024);
+    let pty = PtySession::spawn(home.path(), cwd.path());
+    let state = pty.state.clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: the PTY is open and tcgetattr initializes attrs on success.
+        let flags = unsafe {
+            assert_eq!(
+                libc::tcgetattr(pty.master_write.as_raw_fd(), attrs.as_mut_ptr()),
+                0
+            );
+            attrs.assume_init().c_lflag
+        };
+        if flags & libc::ICANON == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "terminal never entered raw mode");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    // SAFETY: the process is our own unreaped child.
+    assert_eq!(
+        unsafe { libc::kill(pty.child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let status = pty.wait_exit(Duration::from_secs(8)).await;
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+    let captured = state.lock().unwrap();
+    assert!(
+        String::from_utf8_lossy(&captured.raw_tail).contains("\x1b[?1049l"),
+        "terminal did not leave the alternate screen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pty_eof_stops_blocking_worktree_git_before_runtime_drop() {
     use std::os::unix::fs::PermissionsExt;
     let home = TempDir::new().unwrap();

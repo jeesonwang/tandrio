@@ -30,7 +30,7 @@ impl Drop for Process {
     }
 }
 
-fn exercise(default_limits: bool) {
+fn exercise(default_limits: bool, params: serde_json::Value) {
     let state = tempfile::tempdir().unwrap();
     let config = state.path().join(".tandrio");
     std::fs::create_dir_all(&config).unwrap();
@@ -73,8 +73,10 @@ fn exercise(default_limits: bool) {
         stderr.read_to_string(&mut text).unwrap();
         text
     }));
-    process.input.as_mut().unwrap().write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stdio-cleanup-cli","version":"0"},"capabilities":{}}}
-"#).unwrap();
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params,
+    });
+    writeln!(process.input.as_mut().unwrap(), "{initialize}").unwrap();
     process.input.as_mut().unwrap().flush().unwrap();
     let (actual_stdout, line) = received
         .recv_timeout(Duration::from_secs(15))
@@ -95,19 +97,15 @@ fn exercise(default_limits: bool) {
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"unknown-after-output-close\"}\n")
         .unwrap();
     process.input.as_mut().unwrap().flush().unwrap();
-    let hard = if default_limits {
-        Duration::from_secs(30)
-    } else {
-        Duration::from_millis(200)
-    };
-    let deadline = began + hard + Duration::from_secs(3);
+    // Waiting for the default 30s cleanup timer would leak the polling worker.
+    let deadline = began + Duration::from_secs(3);
     let status = loop {
         if let Some(status) = process.child.as_mut().unwrap().try_wait().unwrap() {
             break status;
         }
         assert!(
             Instant::now() < deadline,
-            "actual CLI exceeded its original total hard cleanup bound"
+            "actual CLI did not stop idle stdin after stdout EPIPE"
         );
         std::thread::sleep(Duration::from_millis(2));
     };
@@ -117,32 +115,42 @@ fn exercise(default_limits: bool) {
     drop(process.input.take());
     let stderr = process.stderr.take().unwrap().join().unwrap();
     eprintln!("actual_stdio_cleanup default={default_limits} elapsed_ms={} status={status}\nstdout={line}stderr={stderr}", elapsed.as_millis());
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "unconfirmed actual stdin must never become CLI success: {stderr}"
+    assert_eq!(status.code(), Some(1), "EPIPE must surface: {stderr}");
+    assert!(
+        stderr.contains("live_owned_resources=0 stdio_unconfirmed=-,-,-"),
+        "{stderr}"
     );
     assert!(
-        elapsed >= hard,
-        "hard deadline cannot be reset or skipped while actual stdin is blocked: {elapsed:?}"
+        stderr.contains("pending_input=false pending_output=false"),
+        "{stderr}"
     );
     assert!(
-        stderr.contains("stdio_unconfirmed=stdio:stdin"),
-        "report the actual unconfirmed direction: {stderr}"
-    );
-    assert!(
-        stderr.contains("soft_deadline_exceeded=true"),
-        "the real soft deadline must remain visible: {stderr}"
+        stderr.contains("thread_joined=true thread_failed=false io_failed=true"),
+        "{stderr}"
     );
     assert!(!stderr.contains("stdio-cleanup-fixture-canary"));
 }
 
-#[test]
-fn cli_reports_actual_input_unconfirmed_after_output_epipe() {
-    exercise(false);
+fn v2_params() -> serde_json::Value {
+    serde_json::json!({
+        "protocolVersion": 2, "info": {"name":"stdio-cleanup-cli","version":"0"}, "capabilities": {}
+    })
 }
 
 #[test]
-fn cli_default_five_thirty_deadlines_bound_actual_blocked_input() {
-    exercise(true);
+fn cli_short_deadline_retires_input_after_output_epipe() {
+    exercise(false, v2_params());
+}
+
+#[test]
+fn cli_default_deadline_retires_input_after_output_epipe() {
+    exercise(true, v2_params());
+}
+
+#[test]
+fn cli_v1_retires_input_after_output_epipe() {
+    exercise(
+        true,
+        serde_json::json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    );
 }
