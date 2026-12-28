@@ -1573,7 +1573,10 @@ async fn seed_compact_history(handle: &shell::SessionHandle) {
         .await
         .unwrap();
     handle
-        .push_item(ConversationItem::assistant("old-answer", Vec::new()))
+        .push_item(ConversationItem::assistant(
+            "old-answer ".repeat(50),
+            Vec::new(),
+        ))
         .await
         .unwrap();
     handle

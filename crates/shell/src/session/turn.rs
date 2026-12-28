@@ -2205,6 +2205,9 @@ async fn process_conversation_turn(
                     continue;
                 }
                 Ok(CompactOutcome::NothingToCompact) => {
+                    if deferred.is_some() {
+                        deferred_failure = Some("The context window is full and there is no eligible history to compact. Rewind the session or switch to a model with a larger context window.".into());
+                    }
                     if hard && has_compaction_continuation {
                         ctx.compact.suppress_sticky_for(window);
                     }
@@ -3609,7 +3612,6 @@ pub(crate) async fn drain_sample(
     let mut pending_text: Option<HeldText> = None;
     let mut opened_text = false;
     let mut opened_thought = false;
-    let mut stream_started = false;
     let drain_cancel = loop {
         tokio::select! {
             _ = cancel.cancelled() => break drain_cancel,
@@ -3660,12 +3662,11 @@ pub(crate) async fn drain_sample(
                     let mut terminal_rows = false;
                     let mut clean_stop = false;
                     if let SamplingEvent::Completed { response, .. } = &event {
-                        // [DONE] and message_stop may end a stream without a
-                        // provider reason. The sampler never completes a bare
-                        // EOF or fault. Use that evidence for delivery only;
-                        // keep the raw reason for tracing and TURN_STOP.
+                        // Completed is the sampler's success boundary, including
+                        // completion-only responses. Bare EOF and faults are
+                        // errors. Keep the raw reason for tracing and TURN_STOP.
                         clean_stop = response.stop_reason == Some(StopReason::Stop)
-                            || (stream_started && response.stop_reason.is_none()
+                            || (response.stop_reason.is_none()
                                 && response.items.iter().any(|item| {
                                     matches!(item, ConversationItem::Assistant(a) if !a.content.trim().is_empty())
                                 }));
@@ -3778,10 +3779,7 @@ pub(crate) async fn drain_sample(
                                 d.push(call.clone());
                             }
                         }
-                        SamplingEvent::StreamStarted { .. } => stream_started = true,
-                        SamplingEvent::RetryAttemptStarted { .. } => stream_started = false,
                         SamplingEvent::Retrying { .. } => {
-                            stream_started = false;
                             if let Some(sample) = &mut partial {
                                 *sample = PartialSample::default();
                             }
@@ -5551,7 +5549,7 @@ mod tests {
             unreachable!()
         };
         let (sampler, _) = scripted_handle(vec![
-            completed_with_usage("warmup", None),
+            completed_with_usage(&sampler::scripted::summary_body(640), None),
             ScriptedResponse::Gated {
                 started: started.clone(),
                 release: release.clone(),
@@ -5690,7 +5688,7 @@ mod tests {
             Some(10_000)
         );
 
-        seed_user_turns(&chat, 5, "a").await;
+        seed_user_turns(&chat, 5, &"a".repeat(120)).await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
             focus: None,
@@ -7534,7 +7532,7 @@ mod tests {
         let (seed_tx, seed_rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
             prompt_id: "seed-1".into(),
-            text: "seed turn".into(),
+            text: "seed turn ".repeat(60),
             image_spans: Vec::new(),
             route: FollowUpRoute::Queue,
             respond_to: seed_tx,
@@ -7809,7 +7807,7 @@ mod tests {
         let (p1_tx, p1_rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
             prompt_id: "p1".into(),
-            text: "prompt one".into(),
+            text: "prompt one ".repeat(60),
             image_spans: Vec::new(),
             route: FollowUpRoute::Queue,
             respond_to: p1_tx,
@@ -8367,7 +8365,7 @@ mod tests {
             .await
             .unwrap();
         ctx.chat
-            .push_item(ConversationItem::assistant("finished", vec![]))
+            .push_item(ConversationItem::assistant("finished ".repeat(60), vec![]))
             .await
             .unwrap();
         ctx.chat

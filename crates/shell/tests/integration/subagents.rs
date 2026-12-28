@@ -513,7 +513,7 @@ async fn submit_during_compact_stays_queued() {
         .unwrap();
     handle
         .push_item(ConversationItem::assistant(
-            "earlier answer",
+            "earlier answer ".repeat(40),
             Vec::<ToolCall>::new(),
         ))
         .await

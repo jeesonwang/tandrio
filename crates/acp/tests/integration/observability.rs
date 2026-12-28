@@ -33,6 +33,11 @@ fn completed(text: impl Into<String>) -> ScriptedResponse {
     }])
 }
 
+// Leave enough real history to exercise the manual compaction lifecycle.
+fn compaction_seed() -> ScriptedResponse {
+    completed(sampler::scripted::summary_body(640))
+}
+
 fn updates(rig: &AcpTestRig) -> Vec<Value> {
     rig.trace()
         .frames
@@ -183,7 +188,10 @@ async fn v2_manual_and_replay() {
         ProtocolFlavor::V2,
         json!({}),
         vec![
-            completed(format!("seed assistant {SENTINEL_HIDDEN}")),
+            completed(format!(
+                "seed assistant {SENTINEL_HIDDEN} {}",
+                sampler::scripted::summary_body(640)
+            )),
             completed(summary_text(SAFE_SUMMARY)),
             completed("after compact"),
             completed(summary_text("SAFE_SUMMARY_SECOND")),
@@ -271,7 +279,7 @@ async fn v1_capability_matrix() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps,
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -344,7 +352,7 @@ async fn v1_capability_matrix() {
     let mut blind = start(
         ProtocolFlavor::V1,
         json!({}),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = blind.open_session().await;
@@ -536,11 +544,45 @@ async fn terminal_only_answer_has_one_live_display_and_one_durable_identity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_plain_session_skips_manual_compaction_and_keeps_the_next_answer() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let mut rig = start(
+            version,
+            caps_on(),
+            vec![completed("你好"), completed("第二次回答")],
+        )
+        .await;
+        let id = rig.open_session().await;
+        for text in ["问好", "/compact", "再问一次"] {
+            let result = prompt_turn(&mut rig, &id, text).await;
+            assert!(result.get("result").is_some(), "{result}");
+        }
+        let _ = rig.collect().await;
+        let live = updates(&rig);
+        assert!(kind(&live, "compaction_update").is_empty());
+        let cell = rig.gateway().lifecycle().session(&id).unwrap();
+        let items = cell.handle().items().await.unwrap();
+        assert!(chat::retained_compaction_summary(&items).is_none());
+        for expected in ["你好", "第二次回答"] {
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|item| matches!(
+                        item, protocol::ConversationItem::Assistant(a) if a.content == expected
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fallback_summary_is_replayed_but_not_resubmitted() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().to_path_buf();
     let (sampler, probe) = scripted_handle(vec![
-        completed("seed"),
+        compaction_seed(),
         completed(summary_text(SAFE_SUMMARY)),
         completed("continue after compact"),
         completed(summary_text("SECOND_RETAINED")),
@@ -606,7 +648,7 @@ async fn cancelled_compaction_is_a_terminal() {
         ProtocolFlavor::V2,
         json!({}),
         vec![
-            completed("seed"),
+            compaction_seed(),
             ScriptedResponse::Gated {
                 started: Arc::clone(&started),
                 release,
@@ -652,7 +694,7 @@ async fn failed_compaction_is_a_terminal() {
         ProtocolFlavor::V2,
         json!({}),
         vec![
-            completed("seed"),
+            compaction_seed(),
             completed("too short"),
             completed("too short"),
             completed("too short"),
@@ -869,7 +911,7 @@ async fn budget_summary_send_is_not_a_clean_compact() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(marker))],
+        vec![compaction_seed(), completed(summary_text(marker))],
     )
     .await;
     let id = rig.open_session().await;
@@ -910,7 +952,7 @@ async fn closed_summary_send_is_not_content_budget() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -939,7 +981,7 @@ async fn identity_failure_does_not_report_compacted() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -979,7 +1021,7 @@ async fn failed_terminal_send_is_not_dropped() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), overflow(), overflow(), overflow()],
+        vec![compaction_seed(), overflow(), overflow(), overflow()],
     )
     .await;
     let id = rig.open_session().await;
@@ -1008,7 +1050,7 @@ async fn cancelled_terminal_send_is_not_dropped() {
         ProtocolFlavor::V1,
         caps_on(),
         vec![
-            completed("seed"),
+            compaction_seed(),
             ScriptedResponse::Gated {
                 started: Arc::clone(&started),
                 release,
@@ -1045,7 +1087,7 @@ async fn compaction_replay_shares_one_epoch() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -1140,7 +1182,7 @@ async fn journal_and_fallback_failure_fails_the_turn() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -1157,7 +1199,7 @@ async fn journal_and_fallback_failure_fails_the_turn() {
     let mut blind = start(
         ProtocolFlavor::V1,
         json!({}),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = blind.open_session().await;
@@ -1183,7 +1225,7 @@ async fn replacement_terminal_close() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), completed(summary_text(SAFE_SUMMARY))],
+        vec![compaction_seed(), completed(summary_text(SAFE_SUMMARY))],
     )
     .await;
     let id = rig.open_session().await;
@@ -1226,7 +1268,7 @@ async fn failed_terminal_close() {
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
-        vec![completed("seed"), overflow(), overflow(), overflow()],
+        vec![compaction_seed(), overflow(), overflow(), overflow()],
     )
     .await;
     let id = rig.open_session().await;

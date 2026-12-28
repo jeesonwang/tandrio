@@ -1773,7 +1773,7 @@ async fn remote_environment_context_does_not_read_host_git_or_resolve_host_symli
             .unwrap();
         handle
             .push_item(protocol::ConversationItem::assistant(
-                format!("answer {i}"),
+                format!("answer {i} ").repeat(20),
                 vec![],
             ))
             .await

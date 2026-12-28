@@ -276,6 +276,9 @@ async fn reliable_text_deltas_preserve_every_chunk() {
     for (chunks, expected) in [
         (vec!["你好", "你好"], "你好你好"),
         (vec!["你", "好"], "你好"),
+        // A completion-only provider may omit both StreamStarted and a stop reason.
+        (vec![], "你好"),
+        (vec!["你"], "你好"),
     ] {
         let budget = request_budget();
         let mut response_events: Vec<_> = chunks
@@ -669,7 +672,9 @@ async fn reliable_events_preserve_identity_and_stop() {
             _ => None,
         })
         .collect();
-    assert_eq!(collected_text, "你好你好");
+    // The two live deltas and all four completion-only replies arrive once,
+    // in order, even though those replies omit the provider stop reason.
+    assert_eq!(collected_text, "你好你好done-adone-brecoveredprobe-done");
 
     let mut tool_ids = Vec::new();
     for event in &seen {
@@ -1274,7 +1279,7 @@ async fn compaction_omits_refused_text_and_rewind_drops_stale_exclusion() {
     let (handle, probe, _cwd) = spawn_reliable(budget.clone(), scripts).await;
     let mut events = handle.subscribe().unwrap();
     let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
-    let kept = send_prompt(&handle, "p-kept", "kept-user-turn");
+    let kept = send_prompt(&handle, "p-kept", &"kept-user-turn ".repeat(40));
     timeout(Duration::from_secs(5), kept)
         .await
         .unwrap()

@@ -65,7 +65,11 @@ const MAX_RUNTIME_TASKS: usize = 20;
 const MAX_RUNTIME_AGENTS: usize = 20;
 const MAX_RUNTIME_FILES: usize = 32;
 pub const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
-const MAX_SUMMARY_ATTEMPTS: usize = 3;
+// Per fitted input: first submission, two quality corrections, one shorter
+// output and two transport retries. Refitting is separately bounded by the
+// stage transitions and strictly decreasing input caps.
+const MAX_TRANSPORT_RETRIES: usize = 2;
+const MAX_SUMMARY_ATTEMPTS: usize = 1 + 2 + 1 + MAX_TRANSPORT_RETRIES;
 // Limit the retained copy only. The original prompt remains in rewind history.
 const MAX_ANCHOR_TOKENS: u64 = 20_000;
 
@@ -481,6 +485,34 @@ async fn wait_for_compaction_output(
     }
 }
 
+// Avoid asking for more summary text than the whole conversation contains.
+// Rich history (prior summaries, tools, images, notices) needs normal fitting.
+fn short_plain_history(items: &[ConversationItem]) -> bool {
+    let mut remaining = MIN_SUMMARY_SEED_CHARS;
+    for item in items {
+        let text = match item {
+            ConversationItem::System(_)
+            | ConversationItem::Route(_)
+            | ConversationItem::SessionMeta(_) => continue,
+            ConversationItem::User(u)
+                if u.images.is_empty() && u.skill_invocation.is_none() && !u.interjection =>
+            {
+                if item.is_environment_context() {
+                    continue;
+                }
+                &u.content
+            }
+            ConversationItem::Assistant(a) if a.tool_calls.is_empty() => &a.content,
+            _ => return false,
+        };
+        remaining -= text.chars().take(remaining).count();
+        if remaining == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn compact_chat_inner(
     ctx: &TurnCtx,
@@ -505,14 +537,6 @@ async fn compact_chat_inner(
         });
     }
     let started_at = Instant::now();
-    trace.stage = "identity";
-    if consume_identity_fault() {
-        return Ok(CompactOutcome::Failed {
-            message: "compaction identity failed".into(),
-            kind: CompactFailKind::Transient,
-            bound_window: None,
-        });
-    }
     let effective_extension_context = if ctx.inherited_fork_surface.is_some() {
         ""
     } else {
@@ -538,7 +562,27 @@ async fn compact_chat_inner(
     )
     .await?;
     trace.before_tokens = Some(before_tokens);
+    if matches!(trace.trigger, CompactReason::Manual)
+        && focus.is_none_or(|s| s.trim().is_empty())
+        && !ctx.sampler.known_context_window().is_some_and(|window| {
+            should_auto_compact(
+                before_tokens,
+                window,
+                ctx.sampler.auto_compact_threshold_percent(),
+            )
+        })
+        && short_plain_history(&items)
+    {
+        return Ok(CompactOutcome::NothingToCompact);
+    }
     trace.stage = "identity";
+    if consume_identity_fault() {
+        return Ok(CompactOutcome::Failed {
+            message: "compaction identity failed".into(),
+            kind: CompactFailKind::Transient,
+            bound_window: None,
+        });
+    }
     let super::events::DisplayAllocation {
         id,
         source,
@@ -1946,6 +1990,7 @@ async fn compact_full_replace(
             // when the inputs to stage fitting and cache stamping are unchanged.
             let mut cached = None;
             let mut attempt = 0;
+            let mut transport_retries = 0;
             loop {
                 attempt += 1;
                 use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
@@ -2459,6 +2504,14 @@ async fn compact_full_replace(
                                 bound_window: stage_bound_window,
                             });
                         }
+                        if transport_retries >= MAX_TRANSPORT_RETRIES {
+                            return Ok(CompactOutcome::Failed {
+                                message,
+                                kind: CompactFailKind::Transient,
+                                bound_window: stage_bound_window,
+                            });
+                        }
+                        transport_retries += 1;
                         attempts.reason = Some("transport");
                         (CompactFailKind::Transient, message)
                     }
@@ -5360,7 +5413,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             test_wiring(),
         );
-        seed_user_turns(&chat, 1, "a1").await;
+        seed_user_turns(&chat, 1, &sampler::scripted::summary_body(640)).await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
             focus: None,
@@ -5398,7 +5451,7 @@ mod tests {
             Arc::new(std::sync::Mutex::new(String::new())),
             tools::TaskStatus::Running,
         );
-        seed_user_turns(&chat, 1, "a1").await;
+        seed_user_turns(&chat, 1, &sampler::scripted::summary_body(640)).await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
             focus: None,
@@ -5433,7 +5486,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             test_wiring(),
         );
-        seed_user_turns(&chat, 1, "a1").await;
+        seed_user_turns(&chat, 1, &sampler::scripted::summary_body(640)).await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
             focus: None,
@@ -5468,7 +5521,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             test_wiring(),
         );
-        seed_user_turns(&injected, 1, "a1").await;
+        seed_user_turns(&injected, 1, &sampler::scripted::summary_body(640)).await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
             focus: None,
@@ -5645,7 +5698,7 @@ mod tests {
             chat.push_auto_title_if_unset("Existing".into(), 0, 0)
                 .await
                 .unwrap();
-            seed_user_turns(&chat, 1, "work").await;
+            seed_user_turns(&chat, 1, &sampler::scripted::summary_body(640)).await;
             let mut next = endpoint;
             next.base_url = b.uri();
             next.model = "second".into();
@@ -5711,7 +5764,7 @@ mod tests {
                 .push_auto_title_if_unset("Existing".into(), 0, 0)
                 .await
                 .unwrap();
-            seed_user_turns(&other, 1, "work").await;
+            seed_user_turns(&other, 1, &sampler::scripted::summary_body(640)).await;
             assert!(cache_sample(&fresh, compact).await);
             let received = b.received_requests().await.unwrap();
             assert_eq!(received.len(), 1);
@@ -5757,7 +5810,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             test_wiring(),
         );
-        seed_user_turns(&chat, 1, "first").await;
+        seed_user_turns(&chat, 1, &sampler::scripted::summary_body(640)).await;
         assert!(cache_sample(&handle, true).await);
         assert!(chat
             .cache_lineage()
@@ -5844,7 +5897,7 @@ mod tests {
             "degenerate summaries must fail closed: {result:?}"
         );
         let requests = probe.captured_requests();
-        assert_eq!(requests.len(), MAX_SUMMARY_ATTEMPTS);
+        assert_eq!(requests.len(), 3, "initial plus two quality corrections");
         let history_len = requests[0].items.len() - 1;
         for request in &requests {
             assert_eq!(
@@ -6022,7 +6075,7 @@ mod tests {
         let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
             .await
             .unwrap();
-        let scripts = (0..MAX_SUMMARY_ATTEMPTS)
+        let scripts = (0..=MAX_TRANSPORT_RETRIES)
             .map(|_| {
                 ScriptedResponse::Events(vec![SamplingEvent::Error {
                     request_id: String::new(),
@@ -6043,7 +6096,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             test_wiring(),
         );
-        seed_user_turns(&chat, 2, "work").await;
+        seed_user_turns(&chat, 2, &sampler::scripted::summary_body(320)).await;
         let before = chat.items().await.unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
@@ -6056,7 +6109,7 @@ mod tests {
             .unwrap()
             .is_err());
         let requests = probe.captured_requests();
-        assert_eq!(requests.len(), MAX_SUMMARY_ATTEMPTS);
+        assert_eq!(requests.len(), 1 + MAX_TRANSPORT_RETRIES);
         assert!(requests
             .iter()
             .all(|r| std::ptr::eq(requests[0].items.as_ptr(), r.items.as_ptr())));
@@ -6086,7 +6139,7 @@ mod tests {
         );
         chat.push_user_message("u1".into()).await.unwrap();
         chat.push_assistant(AssistantItem {
-            content: "a1".into(),
+            content: sampler::scripted::summary_body(640),
             tool_calls: vec![],
             created_at: None,
             display: None,
@@ -6216,7 +6269,7 @@ mod tests {
         seed_user_turns(&chat, 2, "previous work").await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
-            focus: None,
+            focus: Some("retain prior work".into()),
             respond_to: tx,
         });
         assert_eq!(
@@ -6322,7 +6375,7 @@ mod tests {
         );
         chat.push_user_message("hello".into()).await.unwrap();
         chat.push_assistant(AssistantItem {
-            content: "a1".into(),
+            content: sampler::scripted::summary_body(640),
             tool_calls: vec![],
             created_at: None,
             display: None,
@@ -6436,7 +6489,7 @@ mod tests {
         );
         chat.push_user_message("hello".into()).await.unwrap();
         chat.push_assistant(AssistantItem {
-            content: "a1".into(),
+            content: sampler::scripted::summary_body(640),
             tool_calls: vec![],
             created_at: None,
             display: None,
@@ -6551,7 +6604,7 @@ mod tests {
         );
         chat.push_user_message("hello".into()).await.unwrap();
         chat.push_assistant(AssistantItem {
-            content: "a1".into(),
+            content: sampler::scripted::summary_body(640),
             tool_calls: vec![],
             created_at: None,
             display: None,
@@ -6674,7 +6727,7 @@ mod tests {
         .unwrap();
         chat.push_user_message("hello".into()).await.unwrap();
         chat.push_assistant(AssistantItem {
-            content: "a1".into(),
+            content: sampler::scripted::summary_body(640),
             tool_calls: vec![],
             created_at: None,
             display: None,
@@ -6793,7 +6846,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             test_wiring(),
         );
-        seed_user_turns(&chat, 2, "work").await;
+        seed_user_turns(&chat, 2, &sampler::scripted::summary_body(320)).await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
             focus: None,
@@ -6843,7 +6896,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             test_wiring(),
         );
-        seed_user_turns(&chat, 2, "work").await;
+        seed_user_turns(&chat, 2, &sampler::scripted::summary_body(320)).await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
             focus: None,
@@ -6852,7 +6905,11 @@ mod tests {
         let result = timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
         assert!(result.unwrap_err().contains("max_tokens"));
         let requests = probe.captured_requests();
-        assert_eq!(requests.len(), MAX_SUMMARY_ATTEMPTS);
+        assert_eq!(
+            requests.len(),
+            3,
+            "initial, shorter and its transport retry"
+        );
         assert!(matches!(
             requests[1].items.last(),
             Some(ConversationItem::User(u)) if u.content.contains(SHORTER_SUMMARY_INSTRUCTION)
@@ -6899,7 +6956,7 @@ mod tests {
             Arc::new(AtomicPermission::deny_by_default()),
             test_wiring(),
         );
-        seed_user_turns(&chat, 2, "work").await;
+        seed_user_turns(&chat, 2, &sampler::scripted::summary_body(320)).await;
         let before = chat.items().await.unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
@@ -7559,7 +7616,7 @@ mod tests {
                 .iter()
                 .map(|d| tools::normalize_path(d.join(AGENTS_MD_FILENAME))),
         );
-        seed_user_turns(&chat, 1, "work").await;
+        seed_user_turns(&chat, 1, &sampler::scripted::summary_body(640)).await;
 
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {

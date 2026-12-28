@@ -2158,10 +2158,12 @@ fn over_window_stop(phase: Option<AssistantPhase>, text: &str) -> ScriptedRespon
 
 #[tokio::test]
 async fn final_stop_over_window_waits_for_the_next_real_request() {
-    for (phase, implicit) in [
-        (None, false),
-        (Some(AssistantPhase::FinalAnswer), false),
-        (None, true),
+    for (phase, implicit, streamed) in [
+        (None, false, false),
+        (Some(AssistantPhase::FinalAnswer), false, false),
+        (None, true, true),
+        (None, true, false),
+        (Some(AssistantPhase::FinalAnswer), true, false),
     ] {
         let mut first = over_window_stop(phase, "Tulip-729, 37 seconds");
         if implicit {
@@ -2173,12 +2175,14 @@ async fn final_stop_over_window_waits_for_the_next_real_request() {
                 unreachable!()
             };
             response.stop_reason = None;
-            events.insert(
-                0,
-                SamplingEvent::StreamStarted {
-                    request_id: String::new(),
-                },
-            );
+            if streamed {
+                events.insert(
+                    0,
+                    SamplingEvent::StreamStarted {
+                        request_id: String::new(),
+                    },
+                );
+            }
         }
         let (handle, probe, chat) = spawn_session_with_chat_context(
             vec![
@@ -2499,6 +2503,97 @@ async fn deferred_summary_fits_only_a_confirmed_oversized_input() {
         assert!(!requests[2].tools.is_empty());
         h.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_compact_honors_deferred_pressure_even_with_short_plain_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("sample.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (h, probe) = deferred_session(
+        &chat,
+        "local",
+        false,
+        56_000,
+        vec![
+            over_window_stop(None, "finished"),
+            completed_compact_summary("under pressure"),
+        ],
+    );
+    assert_eq!(
+        prompt_and_wait(&h, "a", "one").await,
+        TurnOutcome::Completed {
+            final_text: "finished".into()
+        }
+    );
+    assert!(chat
+        .usage_snapshot()
+        .await
+        .unwrap()
+        .deferred_overflow
+        .is_some());
+    assert_eq!(compact_and_wait(&h).await, Ok(true));
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert!(chat
+        .usage_snapshot()
+        .await
+        .unwrap()
+        .deferred_overflow
+        .is_none());
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_overflow_without_eligible_history_does_not_recommend_compacting_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty.jsonl");
+    let empty = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let count = empty.items().await.unwrap().len() as u64;
+    empty.shutdown_history().await.unwrap();
+
+    // Exercise the defensive branch with a matching usage sidecar but no
+    // prior assistant row. A normal completion persists both atomically.
+    let source = ChatStateHandle::spawn(dir.path().join("source.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (h, _) = deferred_session(
+        &source,
+        "local",
+        false,
+        56_000,
+        vec![over_window_stop(None, "finished")],
+    );
+    assert!(matches!(
+        prompt_and_wait(&h, "a", "one").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let mut ledger = source.usage_snapshot().await.unwrap();
+    h.shutdown().await.unwrap();
+    ledger.usage_anchor_item_count = count;
+    chat::usage::write_meta_atomic(
+        &chat::usage::meta_path_for(&path),
+        &chat::usage::SessionMeta::new(1, count, ledger),
+    )
+    .unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let (h, probe) = deferred_session(&chat, "local", false, 56_000, vec![]);
+    let outcome = prompt_and_wait(&h, "b", "next").await;
+    assert!(
+        matches!(&outcome, TurnOutcome::Error { message }
+        if message.contains("no eligible history") && !message.contains("Compact the session")),
+        "{outcome:?}"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+    assert!(chat
+        .usage_snapshot()
+        .await
+        .unwrap()
+        .deferred_overflow
+        .is_some());
+    h.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3006,6 +3101,9 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
         completed_text("after compact"),
     ])
     .await;
+    chat.push_user_message("prior discussion ".repeat(40))
+        .await
+        .unwrap();
     seed_user_turns(&chat, 5).await;
     let mut ev = h.subscribe().unwrap();
 
@@ -3451,6 +3549,31 @@ async fn manual_compact_with_focus_succeeds_and_writes_continuation() {
 }
 
 #[tokio::test]
+async fn manual_compact_skips_short_plain_history_without_sampling_or_rewriting() {
+    let (h, probe, chat) =
+        spawn_session_with_chat(vec![completed_compact_summary("boundary")]).await;
+    chat.push_user_message("问".into()).await.unwrap();
+    chat.push_item(ConversationItem::assistant("答".repeat(498), vec![]))
+        .await
+        .unwrap();
+    let before = chat.items().await.unwrap();
+    let mut events = h.subscribe().unwrap();
+    assert_eq!(compact_and_wait(&h).await, Ok(false));
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(chat.items().await.unwrap(), before);
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(
+            event,
+            SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionCompleted { .. }
+        ));
+    }
+    chat.push_user_message("追".into()).await.unwrap();
+    assert_eq!(compact_and_wait(&h).await, Ok(true));
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn manual_compact_user_without_assistant_is_nothing_to_compact() {
     let (h, _, chat) = spawn_session_with_chat(vec![completed_text("unused")]).await;
     chat.push_user_message("u1".into()).await.unwrap();
@@ -3479,7 +3602,7 @@ async fn cancel_interrupts_manual_compact_and_actor_remains_usable() {
         completed_text("after cancel"),
     ])
     .await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"answer ".repeat(20)).await;
     let before = chat.items().await.unwrap();
 
     let (compact_tx, compact_rx) = oneshot::channel();
@@ -3528,7 +3651,7 @@ async fn delete_during_compact_cancels_queued_prompt() {
         events: vec![completed_event("unused")],
     }])
     .await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"answer ".repeat(20)).await;
     let mut ev = h.subscribe().unwrap();
 
     let (compact_tx, compact_rx) = oneshot::channel();
@@ -4537,7 +4660,7 @@ async fn keep_queued_manual_compact_cancel_true_drops_rows() {
         },
     ])
     .await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"answer ".repeat(20)).await;
     let mut ev = h.subscribe().unwrap();
     let (compact_tx, compact_rx) = oneshot::channel();
     h.send(SessionCommand::Compact {
@@ -11595,7 +11718,7 @@ async fn send_now_during_toolless_over_window_hard_compact_at_max_turns_returns_
         .unwrap();
     let (sampler, probe) = scripted_handle_with_limits(
         vec![
-            completed_text_with_usage("first-reply", 17_000),
+            completed_text_with_usage("<tool_call>", 17_000),
             ScriptedResponse::Gated {
                 started: compact_started.clone(),
                 release: compact_release.clone(),
@@ -11822,7 +11945,7 @@ async fn manual_compact_blocks_concurrent_turn_start_from_queue_edit_and_remove(
         completed_text("from-q1"),
     ])
     .await;
-    seed_user_turns(&chat, 3).await;
+    seed_user_turns_with(&chat, 3, &"answer ".repeat(30)).await;
     let mut ev = h.subscribe().unwrap();
 
     let (compact_tx, compact_rx) = oneshot::channel();
@@ -11905,7 +12028,7 @@ async fn manual_compact_send_now_promotes_and_starts_selected_after_compact() {
         completed_text("from-q1"),
     ])
     .await;
-    seed_user_turns(&chat, 3).await;
+    seed_user_turns_with(&chat, 3, &"answer ".repeat(30)).await;
     let mut ev = h.subscribe().unwrap();
 
     let (compact_tx, compact_rx) = oneshot::channel();
@@ -11981,7 +12104,7 @@ async fn manual_compact_cancel_keep_queue_does_not_auto_start_queued() {
         completed_text("should-not-run"),
     ])
     .await;
-    seed_user_turns(&chat, 3).await;
+    seed_user_turns_with(&chat, 3, &"answer ".repeat(30)).await;
     let mut ev = h.subscribe().unwrap();
 
     let (compact_tx, compact_rx) = oneshot::channel();
@@ -12440,7 +12563,28 @@ async fn run_unknown_256k_overflow_case(guarded: bool) {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 3);
     let summary_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
-    assert_eq!(summary_body["tool_choice"], "none");
+    assert!(summary_body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string()
+        .contains("<summary_request>"));
+    if guarded {
+        // The permit uses an endpoint-derived replay scope, distinct from
+        // this fixture's named context. Fitted sends neither tools nor choice.
+        assert!(summary_body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("summarizing conversations"));
+        assert!(summary_body.get("tools").is_none());
+        assert!(summary_body.get("tool_choice").is_none());
+    } else {
+        let main: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(!main["tools"].as_array().unwrap().is_empty());
+        assert_eq!(summary_body["tools"], main["tools"]);
+        assert_eq!(summary_body["tool_choice"], "none");
+    }
     h.send(SessionCommand::Shutdown);
 }
 
@@ -12455,7 +12599,7 @@ async fn unknown_manual_compact_cancel_keeps_history_unchanged() {
     let started = Arc::new(Notify::new());
     let (h, probe, chat) =
         spawn_session_with_chat_context(vec![gated_until_cancel(started.clone())], 0).await;
-    seed_user_turns(&chat, 5).await;
+    seed_user_turns_with(&chat, 5, &"answer ".repeat(20)).await;
     assert!(h
         .config_snapshot()
         .await
@@ -12494,10 +12638,11 @@ async fn unknown_manual_compact_cancel_keeps_history_unchanged() {
 }
 
 #[tokio::test]
-async fn unknown_overflow_ladder_caps_at_three_shrinking_inputs_and_next_prompt_recovers() {
-    let mut scripts = vec![overflow_response()];
-    scripts.extend(overflow_ladder(2));
-    scripts.push(overflow_response());
+async fn unknown_overflow_ladder_shrinks_tool_previews_then_recovers_on_next_prompt() {
+    // Verbatim, Fitted previews from 4096 down to 128 bytes, then Lossy.
+    const PREVIEWS: usize = 6;
+    const SUMMARIES: usize = 1 + PREVIEWS + 1;
+    let mut scripts = overflow_ladder(1 + SUMMARIES);
     scripts.extend([
         overflow_response(),
         completed_compact_summary("recovered"),
@@ -12532,21 +12677,39 @@ async fn unknown_overflow_ladder_caps_at_three_shrinking_inputs_and_next_prompt_
         "exhausted overflow ladder must return error, got {p1:?}"
     );
     let p1_compacts = compact_requests(&probe);
-    assert_eq!(
-        p1_compacts.len(),
-        3,
-        "expected Verbatim, Fitted, and Lossy submits on unknown overflow ladder"
-    );
+    assert_eq!(p1_compacts.len(), SUMMARIES);
+    assert_verbatim_compact_request(&p1_compacts[0]);
+    for request in &p1_compacts[1..] {
+        assert_degraded_compact_request(request);
+    }
     let sizes: Vec<u64> = p1_compacts
         .iter()
         .map(|req| sampler::estimate_request_token_budget(req).input_tokens())
         .collect();
     assert!(
-        sizes[0] > sizes[1] && sizes[1] > sizes[2],
+        sizes.windows(2).all(|pair| pair[0] > pair[1]),
         "consecutive unknown compact submits must strictly shrink: {sizes:?}"
     );
-    assert_ne!(p1_compacts[0].items, p1_compacts[1].items);
-    assert_ne!(p1_compacts[1].items, p1_compacts[2].items);
+    let evidence: Vec<_> = p1_compacts
+        .iter()
+        .map(|request| {
+            request
+                .items
+                .iter()
+                .map(|item| match item {
+                    ConversationItem::User(u) => u.content.matches("OLD").count(),
+                    ConversationItem::ToolResult(t) => t.content.matches("OLD").count(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+        })
+        .collect();
+    assert_eq!(evidence[0], 10_000);
+    assert_eq!(evidence[SUMMARIES - 1], 0);
+    assert!(
+        evidence.windows(2).all(|pair| pair[0] > pair[1]),
+        "{evidence:?}"
+    );
 
     let p2 = prompt_and_wait(&h, "p2", "again").await;
     assert_eq!(
@@ -12555,7 +12718,7 @@ async fn unknown_overflow_ladder_caps_at_three_shrinking_inputs_and_next_prompt_
             final_text: "ok p2".into(),
         }
     );
-    assert_eq!(summarizer_submit_count(&probe), 4);
+    assert_eq!(summarizer_submit_count(&probe), SUMMARIES + 1);
     h.send(SessionCommand::Shutdown);
 }
 

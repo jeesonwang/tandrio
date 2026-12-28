@@ -128,6 +128,35 @@ async fn run_with_reasoning(
     requests
 }
 
+#[test]
+fn short_plain_history_ignores_bootstrap_but_preserves_rich_inputs() {
+    let env = ConversationItem::user(format!(
+        "<environment_context>{}</environment_context>",
+        "x".repeat(800)
+    ));
+    let mut rows = vec![
+        ConversationItem::system("large system".repeat(100)),
+        env.clone(),
+        ConversationItem::user("hello"),
+        ConversationItem::assistant("hi", vec![]),
+    ];
+    assert!(short_plain_history(&rows));
+    let ConversationItem::User(mut image) = env else {
+        unreachable!()
+    };
+    image.images.push(protocol::ImageRef::path("photo.png"));
+    for item in [
+        ConversationItem::User(image),
+        ConversationItem::tool_result("id", "ok"),
+        ConversationItem::system_reminder("prior summary"),
+        ConversationItem::interjection_user("wait"),
+    ] {
+        rows.push(item);
+        assert!(!short_plain_history(&rows));
+        rows.pop();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn marker_only_fit_never_samples_or_replaces_history() {
     let r = run(Responses, 1000, vec![valid()], false).await;
@@ -1116,6 +1145,88 @@ async fn nonempty_and_partial_usage_do_not_discard_evidence() {
     }
 }
 
+fn split_wire_instruction(api: ApiBackend, req: &RequestPayload) -> (Vec<u8>, String) {
+    let mut body = match api {
+        Responses => protocol::responses::encode_responses(req),
+        ChatCompletions => protocol::chat_completions::encode_chat_completions(req),
+        Messages => protocol::messages::encode_messages(req),
+    }
+    .unwrap();
+    let field = if api == Responses {
+        "input"
+    } else {
+        "messages"
+    };
+    let last = body[field].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(last["role"], "user");
+    (serde_json::to_vec(&body).unwrap(), last.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_failures_leave_both_quality_corrections_and_freeze_transport_retries() {
+    for api in [Responses, ChatCompletions, Messages] {
+        let transient = || {
+            fail(SamplingError::Api {
+                status: 503,
+                message: "unavailable".into(),
+                error_code: None,
+                should_retry: None,
+            })
+        };
+        let mut limited = ConversationResponse::assistant("truncated", vec![]);
+        limited.stop_reason = Some(StopReason::MaxTokens);
+        let requests = run_with_policy(
+            api,
+            56_000,
+            vec![
+                reply(limited),
+                transient(),
+                short(),
+                transient(),
+                short(),
+                valid(),
+            ],
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(requests.len(), 6);
+        for (from, to) in [(1, 2), (3, 4)] {
+            assert!(std::ptr::eq(
+                requests[from].items.as_ptr(),
+                requests[to].items.as_ptr()
+            ));
+        }
+        let first = &requests[0];
+        let (prefix, _) = split_wire_instruction(api, first);
+        for (i, r) in requests.iter().enumerate() {
+            let instruction = match i {
+                0..=2 => INITIAL_SUMMARY_PROMPT,
+                3..=4 => QUALITY_RETRY_PROMPT,
+                _ => FINAL_RETRY_PROMPT,
+            };
+            let (wire, last) = split_wire_instruction(api, r);
+            assert!(
+                wire == prefix,
+                "changed {api:?} prefix at attempt {}",
+                i + 1
+            );
+            assert!(last.contains(instruction));
+            assert_eq!(last.contains(SHORTER_SUMMARY_INSTRUCTION), i > 0);
+            assert_eq!(r.prompt_cache_key, first.prompt_cache_key);
+        }
+        let exhausted = run_with_policy(
+            api,
+            56_000,
+            vec![transient(), short(), transient(), transient(), valid()],
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(exhausted.len(), 4);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_length_and_quality_retries_preserve_verbatim_input() {
     let mut limited = ConversationResponse::assistant("unfinished", vec![]);
@@ -1124,13 +1235,12 @@ async fn mixed_length_and_quality_retries_preserve_verbatim_input() {
     let r = run(
         Responses,
         56_000,
-        vec![reply(limited), filler, valid()],
+        vec![reply(limited), filler, short(), valid()],
         true,
     )
     .await;
-    assert_eq!(r.len(), 3);
+    assert_eq!(r.len(), 4);
     for request in &r[1..] {
-        assert_eq!(r[0].tools, request.tools);
         assert_eq!(r[0].prompt_cache_key, request.prompt_cache_key);
         assert!(source(request) == source(&r[0]));
         assert!(
@@ -1140,6 +1250,13 @@ async fn mixed_length_and_quality_retries_preserve_verbatim_input() {
     }
     assert!(matches!(r[2].items.last(), Some(ConversationItem::User(u))
         if u.content.contains(QUALITY_RETRY_PROMPT)));
+    assert!(matches!(r[3].items.last(), Some(ConversationItem::User(u))
+        if u.content.contains(FINAL_RETRY_PROMPT)));
+    assert!(r[..3].iter().all(|req| req.tools == r[0].tools));
+    assert!(
+        r[3].tools.is_empty(),
+        "the opt-in Responses policy still applies"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1379,23 +1496,11 @@ async fn compact_default_quality_rounds_change_only_final_wire_instruction() {
             QUALITY_RETRY_PROMPT,
             FINAL_RETRY_PROMPT,
         ]) {
-            let mut body = match api {
-                Responses => protocol::responses::encode_responses(req),
-                ChatCompletions => protocol::chat_completions::encode_chat_completions(req),
-                Messages => protocol::messages::encode_messages(req),
-            }
-            .unwrap();
-            let field = if api == Responses {
-                "input"
-            } else {
-                "messages"
-            };
-            let last = body[field].as_array_mut().unwrap().pop().unwrap();
-            assert_eq!(last["role"], "user");
-            assert!(last.to_string().contains(instruction));
-            assert!(last.to_string().contains(SUMMARY_EVIDENCE_RULE));
+            let (body, last) = split_wire_instruction(api, req);
+            assert!(last.contains(instruction));
+            assert!(last.contains(SUMMARY_EVIDENCE_RULE));
             for section in SUMMARY_SECTIONS.lines() {
-                assert!(last.to_string().contains(section));
+                assert!(last.contains(section));
             }
             assert!(!req.tools.is_empty());
             assert_eq!(req.prompt_cache_key, reqs[0].prompt_cache_key);

@@ -1724,7 +1724,9 @@ async fn v1_compact_cancel_returns_stop_reason_cancelled() {
         .unwrap()
         .to_string();
 
-    let first = rig.call("session/prompt", prompt(&session, "alpha")).await;
+    let first = rig
+        .call("session/prompt", prompt(&session, &"alpha ".repeat(100)))
+        .await;
     assert_eq!(first["result"]["stopReason"], "end_turn", "{first}");
     let second = rig.call("session/prompt", prompt(&session, "beta")).await;
     assert_eq!(second["result"]["stopReason"], "end_turn", "{second}");
