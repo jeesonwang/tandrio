@@ -1851,6 +1851,17 @@ async fn parked_review_wait(
         )
         .await
         .unwrap();
+    // The review first spawns its own child. Only the second sample asks to
+    // wait, and notify_one retains the park signal if it arrives early.
+    let review = h.child_probes.lock().unwrap()["default"][0].clone();
+    tokio::time::timeout(Duration::from_secs(10), review.wait_for_submits(2))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "review did not reach its wait request after {} submissions",
+                review.submits.load(Ordering::SeqCst)
+            )
+        });
     tokio::time::timeout(Duration::from_secs(5), parked.notified())
         .await
         .expect("review must park in wait_agent");

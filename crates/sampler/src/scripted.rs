@@ -49,24 +49,37 @@ pub enum ScriptedResponse {
 
 #[derive(Clone)]
 pub struct ScriptedProbe {
+    /// Published only after the request has been captured and counted as active.
     pub submits: Arc<AtomicU32>,
     pub subscriptions: Arc<AtomicU32>,
     pub active_requests: Arc<AtomicU32>,
-    request_finished: Arc<Notify>,
+    request_changed: Arc<Notify>,
     pub requests: Arc<Mutex<Vec<RequestPayload>>>,
     /// When set, `UpdateEndpoint` acks `sampler channel closed` and does not apply.
     pub reject_endpoint_updates: Arc<AtomicBool>,
 }
 
 impl ScriptedProbe {
+    /// Wait for an absolute count, including submissions made before this call.
+    pub async fn wait_for_submits(&self, count: u32) {
+        self.wait_for(|| self.submits.load(Ordering::SeqCst) >= count)
+            .await;
+    }
+
     /// Completes only after the actual run_script future and its request owner drop.
     pub async fn wait_until_idle(&self) {
+        self.wait_for(|| self.active_requests.load(Ordering::SeqCst) == 0)
+            .await;
+    }
+
+    async fn wait_for(&self, ready: impl Fn() -> bool) {
         loop {
-            let finished = self.request_finished.notified();
-            if self.active_requests.load(Ordering::SeqCst) == 0 {
+            // Subscribe before reading the counter so a concurrent change cannot be lost.
+            let changed = self.request_changed.notified();
+            if ready() {
                 return;
             }
-            finished.await;
+            changed.await;
         }
     }
 
@@ -132,7 +145,7 @@ fn scripted_handle_inner(
         submits: submits.clone(),
         subscriptions: subscriptions.clone(),
         active_requests: active_requests.clone(),
-        request_finished: Arc::new(Notify::new()),
+        request_changed: Arc::new(Notify::new()),
         requests: requests.clone(),
         reject_endpoint_updates: reject_endpoint_updates.clone(),
     };
@@ -216,7 +229,7 @@ async fn scripted_actor(
     let ScriptedProbe {
         submits,
         active_requests,
-        request_finished,
+        request_changed,
         requests,
         reject_endpoint_updates,
         ..
@@ -281,23 +294,26 @@ async fn scripted_actor(
                 permit: _,
                 attempt: _,
             } => {
-                submits.fetch_add(1, Ordering::SeqCst);
                 active_requests.fetch_add(1, Ordering::SeqCst);
-                requests
-                    .lock()
-                    .expect("scripted requests")
-                    .push(request.clone());
                 let cancel = CancellationToken::new();
                 if pending_cancels.remove(&request_id) {
                     cancel.cancel();
                 }
                 tokens.insert(request_id.clone(), cancel.clone());
+                // Publish the count under the capture lock. A reader observing
+                // the new count can now inspect the request or cancel it.
+                {
+                    let mut captured = requests.lock().expect("scripted requests");
+                    captured.push(request.clone());
+                    submits.fetch_add(1, Ordering::SeqCst);
+                }
+                request_changed.notify_waiters();
                 let script = scripts.pop_front();
                 let event_tx = event_tx.clone();
                 let cmd_tx = cmd_tx.clone();
                 let active_requests = active_requests.clone();
                 let finished_id = request_id.clone();
-                let request_finished = request_finished.clone();
+                let request_changed = request_changed.clone();
                 tokio::spawn(async move {
                     run_script(
                         script,
@@ -309,7 +325,7 @@ async fn scripted_actor(
                     )
                     .await;
                     active_requests.fetch_sub(1, Ordering::SeqCst);
-                    request_finished.notify_waiters();
+                    request_changed.notify_waiters();
                     let _ = cmd_tx.send(SamplerCommand::RequestFinished {
                         request_id: finished_id,
                     });
@@ -730,5 +746,44 @@ fn bind_request_id(event: SamplingEvent, request_id: &str) -> SamplingEvent {
             request_id: bind(id),
             error,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scripted_submit_is_not_visible_before_request_capture() {
+        let (handle, probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+        let request = protocol::ConversationRequest::new(
+            protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "scripted"),
+            vec![protocol::ConversationItem::user("hello")],
+            vec![],
+        );
+        // Hold capture open to expose the interval between admission and publication.
+        let count = {
+            let _capture = probe.requests.lock().unwrap();
+            handle.submit("first".into(), request);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while probe.active_requests.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "request never admitted");
+                std::thread::yield_now();
+            }
+            probe.submits.load(Ordering::SeqCst)
+        };
+        assert_eq!(count, 0, "submit was published before request capture");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            probe.wait_for_submits(1).await;
+            assert_eq!(probe.captured_requests().len(), 1);
+            assert_eq!(probe.active_requests.load(Ordering::SeqCst), 1);
+            handle.cancel("first");
+            probe.wait_until_idle().await;
+            // Completion must not consume the submission signal for late observers.
+            probe.wait_for_submits(1).await;
+        })
+        .await
+        .expect("missing submission or cancellation notification");
     }
 }
