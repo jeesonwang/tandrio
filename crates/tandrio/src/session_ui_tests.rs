@@ -21846,7 +21846,9 @@ mod resume_live_source_tests {
         let storage_dir = tempfile::tempdir().unwrap();
         let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
 
-        let (init_sampler, _) = scripted_handle(vec![completed_text("reply one")]);
+        // Keep the first reply above the short-history cutoff even after the prompt rewrite.
+        let (init_sampler, _) =
+            scripted_handle(vec![completed_text(&sampler::scripted::summary_body(640))]);
         let init_wiring = crate::interactive_session_wiring(
             test_wiring()
                 .with_storage(chat::SessionStorageLayout {
@@ -22112,7 +22114,8 @@ mod resume_live_source_tests {
             sampler::scripted::summary_body(520)
         );
         let (headless_sampler, _) = scripted_handle(vec![
-            completed_text("answer one"),
+            // The fork must inherit an actual compacted archive.
+            completed_text(&sampler::scripted::summary_body(640)),
             completed_text("answer two"),
             completed_text(&headless_summary),
         ]);
