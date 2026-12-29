@@ -14,6 +14,7 @@ fn is_error_notice(text: &str, kind: ToastKind) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum NoticeSource {
     User,
+    TodoExpansion,
     Setting(crate::settings_menu::SettingId),
     Background,
     TaskFailure {

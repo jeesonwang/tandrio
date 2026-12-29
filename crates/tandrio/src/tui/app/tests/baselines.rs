@@ -223,6 +223,61 @@ fn todo_expansion_under_layout_pressure_is_not_deferred() {
 }
 
 #[test]
+fn todo_expansion_can_retry_immediately_after_clearing_the_draft() {
+    let toggle = || key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    for folded in [false, true] {
+        let mut v = completed_reply_with_todos();
+        resize_view(&mut v, 55, 11);
+        if folded {
+            v.handle_crossterm(toggle());
+            v.draw().unwrap();
+            assert_eq!(v.geometry.todo_list_area.height, 3);
+            v.handle_crossterm(toggle());
+            v.draw().unwrap();
+        }
+        v.set_input("one\ntwo");
+        v.draw().unwrap();
+        v.handle_crossterm(toggle());
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Resize to expand todos"));
+        assert_eq!(v.todo_hidden, folded);
+        v.clear_input();
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Resize to expand todos"));
+        v.handle_crossterm(toggle());
+        v.draw().unwrap();
+        assert_eq!(v.geometry.todo_list_area.height, 3, "{}", v.test_backend());
+        assert!(!v.todo_hidden);
+        assert!(v.toast.is_none());
+    }
+}
+
+#[test]
+fn todo_retries_keep_the_original_hint_deadline_and_other_notices() {
+    let toggle = || key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let mut v = completed_reply_with_todos();
+    resize_view(&mut v, 55, 11);
+    v.set_input("one\ntwo");
+    v.draw().unwrap();
+    v.handle_crossterm(toggle());
+    v.draw().unwrap();
+    let deadline = v.toast.as_ref().unwrap().until;
+    v.handle_crossterm(toggle());
+    v.draw().unwrap();
+    assert_eq!(v.toast.as_ref().unwrap().until, deadline);
+    assert_eq!(v.input_text(), "one\ntwo");
+    v.clear_input();
+    for kind in [ToastKind::Info, ToastKind::Danger] {
+        v.show_toast("Keep this notice", Duration::from_secs(5), kind);
+        v.draw().unwrap();
+        v.handle_crossterm(toggle());
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Keep this notice"), "{}", v.test_backend());
+        assert!(v.todo_expanded_for_reply.is_none());
+    }
+}
+
+#[test]
 fn completed_reply_with_todos_across_the_rail_breakpoint() {
     let mut v = completed_reply_with_todos();
     for (width, height) in [(78, 24), (77, 24), (40, 12), (55, 14)] {

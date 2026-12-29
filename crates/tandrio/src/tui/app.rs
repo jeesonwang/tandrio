@@ -809,15 +809,25 @@ impl TuiView {
             && reply.is_some()
             && self.todo_expanded_for_reply != reply;
         if self.todo_hidden || auto_compact {
+            // The previous hint must not consume the last row needed to
+            // expand. Keep its original deadline if the list still won't fit.
+            let hint = self
+                .toast
+                .take_if(|toast| toast.source == notifications::NoticeSource::TodoExpansion);
             if !self.todos.is_empty()
                 && self.geometry.rail_area.is_empty()
                 && !self.stacked_todos_can_expand()
             {
-                self.show_toast(
-                    "Resize to expand todos",
-                    Duration::from_secs(2),
-                    ToastKind::Info,
-                );
+                if let Some(hint) = hint {
+                    self.toast = Some(hint);
+                } else if self.toast.is_none() {
+                    self.post_notice(
+                        "Resize to expand todos",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                        notifications::NoticeSource::TodoExpansion,
+                    );
+                }
                 return;
             }
             self.todo_hidden = false;
