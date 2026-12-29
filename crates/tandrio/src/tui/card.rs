@@ -117,6 +117,10 @@ pub(crate) struct PermissionChoice {
 }
 
 impl PermissionChoice {
+    pub(crate) fn requires_review(self) -> bool {
+        self.key != 'n'
+    }
+
     pub(crate) fn action(self) -> crate::ui::PermissionAction {
         match self.key {
             'y' => crate::ui::PermissionAction::AllowOnce,
@@ -268,6 +272,7 @@ impl PermissionCardState {
         &self,
         theme: ThemePreference,
         inner_width: usize,
+        review_blocked: bool,
     ) -> Vec<PermissionOptionRenderRow> {
         let colors = theme.colors();
         if self.guidance_active {
@@ -327,6 +332,7 @@ impl PermissionCardState {
             inner_width,
             (self.focus == PermissionFocus::Review).then_some(self.selected),
             self.hovered,
+            review_blocked,
         )
     }
 
@@ -335,7 +341,9 @@ impl PermissionCardState {
         theme: ThemePreference,
         inner_width: usize,
     ) -> Vec<usize> {
-        self.footer_rows(theme, inner_width)
+        // The blocked marker has the same width. Measuring owners must not
+        // depend on the review hint, which itself needs the measured layout.
+        self.footer_rows(theme, inner_width, false)
             .into_iter()
             .map(|row| row.option_index)
             .collect()
@@ -548,6 +556,7 @@ pub(crate) fn permission_option_rows(
     inner_width: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
+    review_blocked: bool,
 ) -> Vec<PermissionOptionRenderRow> {
     let colors = theme.colors();
     if inner_width == 0 {
@@ -555,8 +564,9 @@ pub(crate) fn permission_option_rows(
     }
     let mut rows = Vec::new();
     for (index, choice) in choices.iter().enumerate() {
-        let is_selected = selected == Some(index);
-        let is_hovered = hovered == Some(index);
+        let blocked = review_blocked && choice.requires_review();
+        let is_selected = !blocked && selected == Some(index);
+        let is_hovered = !blocked && hovered == Some(index);
         let row_bg = if is_selected {
             rgb(colors.slash_sel)
         } else if is_hovered {
@@ -564,11 +574,15 @@ pub(crate) fn permission_option_rows(
         } else {
             rgb(colors.permission_bg)
         };
-        let marker = if is_selected { "●" } else { "○" };
-        let mark = format!("({marker}) ");
+        let mark = if blocked {
+            "[-] "
+        } else if is_selected {
+            "(●) "
+        } else {
+            "(○) "
+        };
         let num = format!("{}. ", index + 1);
-        let prefix_cols =
-            UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark.as_str());
+        let prefix_cols = UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark);
         let cont_indent = if inner_width > prefix_cols + 3 {
             prefix_cols
         } else {
@@ -577,8 +591,17 @@ pub(crate) fn permission_option_rows(
         let first_budget = inner_width.saturating_sub(prefix_cols).max(1);
         let cont_budget = inner_width.saturating_sub(cont_indent).max(1);
         let segments = wrap_option_label(choice.label, first_budget, cont_budget);
-        let num_style = Style::default().fg(rgb(colors.accent_primary)).bg(row_bg);
-        let marker_style = if is_selected {
+        let muted = Style::default().fg(rgb(colors.muted)).bg(row_bg);
+        let num_style = if blocked && selected == Some(index) {
+            muted.add_modifier(Modifier::UNDERLINED)
+        } else if blocked {
+            muted
+        } else {
+            Style::default().fg(rgb(colors.accent_primary)).bg(row_bg)
+        };
+        let marker_style = if blocked {
+            muted
+        } else if is_selected {
             Style::default()
                 .fg(rgb(colors.fg))
                 .bg(row_bg)
@@ -587,7 +610,9 @@ pub(crate) fn permission_option_rows(
             Style::default().fg(rgb(colors.dim)).bg(row_bg)
         };
         let mut label_style = Style::default().fg(rgb(colors.fg)).bg(row_bg);
-        if is_selected {
+        if blocked {
+            label_style = muted;
+        } else if is_selected {
             label_style = label_style.add_modifier(Modifier::BOLD);
         }
         for (seg_idx, segment) in segments.into_iter().enumerate() {
@@ -611,7 +636,7 @@ pub(crate) fn permission_option_rows(
             };
             let line = if seg_idx == 0 {
                 Line::from(vec![
-                    Span::styled(mark.clone(), marker_style),
+                    Span::styled(mark, marker_style),
                     Span::styled(num.clone(), num_style),
                     Span::styled(format!("{segment}{pad}"), label_style),
                 ])
@@ -2595,6 +2620,7 @@ mod tests {
             40,
             Some(0),
             None,
+            false,
         );
         assert_eq!(rows[0].option_index, 0);
         assert!(rows[0].text.starts_with("(●) 1. Allow once"));
@@ -2634,6 +2660,7 @@ mod tests {
             40,
             Some(0),
             None,
+            false,
         );
         assert!(wide[0].text.contains("1. ") && wide[0].text.contains("Allow once"));
         assert!(wide[0].text.contains('●'));
@@ -2644,6 +2671,7 @@ mod tests {
             20,
             Some(1),
             None,
+            false,
         );
         let session_rows: Vec<_> = mid.iter().filter(|r| r.option_index == 1).collect();
         assert!(
@@ -2678,6 +2706,7 @@ mod tests {
             16,
             Some(0),
             None,
+            false,
         );
         for row in &tight {
             assert!(UnicodeWidthStr::width(row.text.trim_end()) <= 16);

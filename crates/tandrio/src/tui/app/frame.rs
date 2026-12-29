@@ -390,12 +390,17 @@ impl TuiView {
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
+        let permission_hint = self
+            .permission
+            .as_ref()
+            .and_then(|_| permission_overlay::review_hint(self));
         let card = self.prepare_card(
             &screen,
             screen.card.width.saturating_sub(2) as usize,
             slash_open,
             &slash_entries,
             mention_open,
+            permission_hint.is_some(),
         );
 
         let QueuePresentation {
@@ -450,10 +455,6 @@ impl TuiView {
             .permission
             .as_ref()
             .is_some_and(|state| state.guidance_active);
-        let permission_hint = self
-            .permission
-            .as_ref()
-            .and_then(|_| permission_overlay::review_hint(self));
         let editing_behind_permission = self
             .permission
             .as_ref()

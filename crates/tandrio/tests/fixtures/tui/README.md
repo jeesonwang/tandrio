@@ -24,6 +24,8 @@ it after review. At 40×12 and 55×14 a one-row scrollable list leaves the end
 of the completed reply visible. Ctrl+T still folds the list to a summary.
 The edit and command headers show `awaiting approval` during review. A refusal
 keeps the same card and shows `denied` separately from an execution failure.
+When the action is out of view, `[-]` marks choices blocked until review.
+Plain Deny remains available with `n` or `Esc`.
 
 ## Run from the repository root
 

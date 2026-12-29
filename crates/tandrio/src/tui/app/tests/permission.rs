@@ -2183,13 +2183,13 @@ fn layout_20x6_permission_slash_and_no_card() {
     );
     assert!(buffer_has(&perm, "Run"));
     assert!(
-        buffer_has(&perm, "Allow") || buffer_has(&perm, "(●) 1."),
+        buffer_has(&perm, "Allow") || buffer_has(&perm, "[-] 1."),
         "tiny permission actions\n{}",
         perm.test_backend()
     );
-    assert!(buffer_has(&perm, "(●) 1. Allow"));
+    assert!(buffer_has(&perm, "[-] 1. Allow"));
     assert!(buffer_has(&perm, "once"));
-    assert!(buffer_has(&perm, "(○) 2. Allow"));
+    assert!(buffer_has(&perm, "[-] 2. Allow"));
     assert!(buffer_has(&perm, "for"));
     assert!(!buffer_has(&perm, "Always"));
     assert_eq!(
@@ -3706,7 +3706,7 @@ async fn narrow_20x6_and_20x7_permission_cards_preserve_header_and_scroll() {
         v20x6.test_backend()
     );
     assert!(
-        buffer_has(&v20x6, "(●) 4. Deny"),
+        buffer_has(&v20x6, "[-] 4. Deny"),
         "20x6 must scroll selected wrapped option into view:\n{}",
         v20x6.test_backend()
     );

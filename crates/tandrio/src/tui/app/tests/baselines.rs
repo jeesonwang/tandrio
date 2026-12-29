@@ -506,6 +506,52 @@ fn displayed_numbers_shortcuts_and_mouse_agree_on_each_approval_action() {
 }
 
 #[test]
+fn approval_options_match_the_visible_review_context() {
+    let mut v = view(55, 14);
+    let card = approval("bash", false);
+    v.begin_turn();
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
+    assert!(card_has(&v, "[-] 1. Allow once"), "{}", v.test_backend());
+    assert!(card_has(&v, "(○) 2. Deny"));
+    assert!(card_has(&v, "[-] 3. Deny and tell"));
+    let y = find_row(&v, "Allow once").unwrap();
+    let x = v.geometry.card_layout.as_ref().unwrap().footer.x + 7;
+    v.handle_crossterm(mouse_move(x, y));
+    v.draw().unwrap();
+    let cell = cell_of_text(&v, y, "Allow once");
+    assert_eq!(cell.bg, rgb(v.theme.colors().permission_bg));
+    assert_eq!(cell.fg, rgb(v.theme.colors().muted));
+    for _ in 0..2 {
+        assert_eq!(v.handle_crossterm(mouse_down(x, y)), None);
+        assert_eq!(v.handle_crossterm(mouse_up(x, y)), None);
+    }
+    for _ in 0..8 {
+        if !card_has(&v, "PgDn review") {
+            break;
+        }
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::PageDown)), None);
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        v.draw().unwrap();
+    }
+    assert!(
+        card_has(&v, "printf approval-probe"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(card_has(&v, "(●) 1. Allow once"));
+    assert_eq!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::PermissionAction {
+            prompt_id: card.prompt_id,
+            action: PermissionAction::AllowOnce,
+        })
+    );
+}
+
+#[test]
 fn resize_preserves_draft_and_blocks_blind_approval_until_reviewed() {
     for tool in ["edit_file", "bash"] {
         for session in [false, true] {
@@ -521,6 +567,10 @@ fn resize_preserves_draft_and_blocks_blind_approval_until_reviewed() {
             v.draw().unwrap();
             resize_view(&mut v, 40, 12);
             assert!(buffer_has(&v, "Esc deny"), "{}", v.test_backend());
+            assert!(card_has(&v, "[-] 1. Allow once"), "{}", v.test_backend());
+            if session {
+                assert!(card_has(&v, "[-] 2. Allow for"), "{}", v.test_backend());
+            }
             for ch in ['1', 'y', 'a', 'c'] {
                 assert_eq!(v.handle_crossterm(key(ch)), None, "{}", v.test_backend());
             }

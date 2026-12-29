@@ -460,7 +460,11 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
         insert(layout.body, row, text, joiner);
     }
 
-    let footer_rows = state.footer_rows(view.theme, layout.footer.width as usize);
+    let footer_rows = state.footer_rows(
+        view.theme,
+        layout.footer.width as usize,
+        !context_visible(view),
+    );
     for (row, entry) in layout
         .visible_footer
         .clone()
@@ -509,7 +513,7 @@ pub(crate) fn submit_index(
         return None;
     }
     let choice = *state.choices().get(idx)?;
-    if choice.key != 'n' {
+    if choice.requires_review() {
         // Only the committed frame can attest to the option that the user saw.
         // A pending scroll, resize or focus change can already affect layout.
         let layout = view.geometry.card_layout.as_ref()?;
