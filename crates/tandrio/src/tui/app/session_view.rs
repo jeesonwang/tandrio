@@ -1510,7 +1510,7 @@ impl TuiView {
             }
             if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
                 state.edit_preview = true;
-                state.summary = tools::workspace_display_path(&self.cwd, &edit.path);
+                state.summary = tools::terminal_file_path(Some(&self.cwd), &edit.path);
             }
         } else {
             self.transcript.set_permission_ask(name, summary);

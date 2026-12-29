@@ -120,7 +120,7 @@ pub use paths::{
     canonicalize_nearest_existing, format_session_display_path,
     format_session_display_path_lexical, logical_workspace_path, normalize_path, resolve_path,
     resolve_session_path, scrub_home_dir_text, scrub_home_dir_text_lexical,
-    scrub_home_dir_text_with_mode, workspace_display_path,
+    scrub_home_dir_text_with_mode, terminal_file_path, workspace_display_path,
 };
 pub use permission::{
     grant_for, grant_for_registered_mode, grant_for_registered_mode_with_home, is_auto_allow,

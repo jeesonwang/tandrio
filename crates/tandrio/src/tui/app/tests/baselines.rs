@@ -462,6 +462,73 @@ fn edit_review_scrolls_one_line_from_the_followed_bottom() {
 }
 
 #[test]
+fn edit_review_distinguishes_a_literal_final_question_mark_from_the_prompt() {
+    let prefix = "r".repeat(46);
+    for suffix in ["", "?"] {
+        let path = format!("{prefix}{suffix}");
+        let mut card = approval("edit_file", true);
+        card.preview = Some(edit_permission_preview(&path));
+        card.summary = path.clone();
+        card.grant_label = Some(format!("edit_file {path}"));
+        let mut v = edit_review_with_lines(card);
+        resize_view(&mut v, 55, 14);
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        if !suffix.is_empty() {
+            assert!(card_has(&v, "[-] 1. Allow once"), "{}", v.test_backend());
+            assert_eq!(v.handle_crossterm(key('a')), None);
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+            assert_eq!(v.handle_crossterm(key('y')), None);
+            v.draw().unwrap();
+            assert!(card_has(&v, "u{3f}?"), "{}", v.test_backend());
+        } else {
+            assert!(card_has(&v, &format!("{prefix}?")));
+        }
+        assert!(card_has(&v, "(●) 1. Allow once"));
+    }
+}
+
+#[test]
+fn edit_review_keeps_invisible_filename_characters_out_of_terminal_control_flow() {
+    for (path, expected) in [
+        ("A\rB.txt", r"A\rB.txt"),
+        ("A\nB.txt", r"A\nB.txt"),
+        ("A\tB.txt", r"A\tB.txt"),
+        ("A\u{a0}B.txt", r"A\u{a0}B.txt"),
+        ("A\u{200b}B.txt", r"A\u{200b}B.txt"),
+        ("A\u{202e}B.txt", r"A\u{202e}B.txt"),
+        ("A\u{2066}B.txt", r"A\u{2066}B.txt"),
+        ("A\u{feff}B.txt", r"A\u{feff}B.txt"),
+        ("A B.txt", "A B.txt"),
+        ("AB.txt", "AB.txt"),
+        #[cfg(unix)]
+        (r"A\B.txt", r"A\\B.txt"),
+        #[cfg(unix)]
+        (r"A\u{200b}B.txt", r"A\\u{200b}B.txt"),
+        ("A/B.txt", "A/B.txt"),
+    ] {
+        let mut v = view(80, 30);
+        v.set_permission_preview("edit_file", &edit_permission_preview(path));
+        v.draw().unwrap();
+        assert!(
+            card_has(&v, &format!("Allow Edit to {expected}?")),
+            "{path:?}: {}",
+            v.test_backend()
+        );
+        assert!(
+            buffer_has(&v, &format!("Edit  {expected}")),
+            "{}",
+            v.test_backend()
+        );
+        let (_, lines) = permission_overlay::selectable_lines(&v).unwrap();
+        assert!(lines
+            .iter()
+            .flatten()
+            .any(|line| line.text == format!("Allow Edit to {expected}?")));
+    }
+}
+
+#[test]
 fn wrapped_edit_paths_keep_spaces_visible_before_approval() {
     let prefix = "x".repeat(47);
     let trailing = format!("{}␠", "x".repeat(46));

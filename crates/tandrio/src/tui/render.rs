@@ -1869,14 +1869,14 @@ fn read_header(
     if let Some(ToolDisplayData::Read(read)) = display {
         return format!(
             "{} {}",
-            read_display_path(&read.path, collapsed, cwd),
+            file_header_path(&read.path, collapsed, cwd),
             super::tool_renderers::read_range_text(read)
         );
     }
     let (path, suffix) = summary
         .rsplit_once(" (")
         .map_or((summary, ""), |(path, suffix)| (path, suffix));
-    let path = read_display_path(path, collapsed, cwd);
+    let path = file_header_path(path, collapsed, cwd);
     if suffix.is_empty() {
         path
     } else {
@@ -1884,15 +1884,16 @@ fn read_header(
     }
 }
 
-fn read_display_path(path: &str, collapsed: bool, cwd: Option<&Path>) -> String {
+fn file_header_path(path: &str, collapsed: bool, cwd: Option<&Path>) -> String {
     if collapsed {
-        path.rsplit(['/', '\\'])
+        let path = tools::terminal_file_path(None, path);
+        path.rsplit('/')
             .next()
             .filter(|name| !name.is_empty())
-            .unwrap_or(path)
+            .unwrap_or(&path)
             .to_string()
     } else {
-        cwd.map_or_else(|| path.to_string(), |cwd| workspace_display_path(cwd, path))
+        tools::terminal_file_path(cwd, path)
     }
 }
 
@@ -1940,18 +1941,7 @@ fn painted_edit_header(
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
-    let path = if collapsed {
-        edit.path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&edit.path)
-            .to_string()
-    } else {
-        cwd.map_or_else(
-            || edit.path.clone(),
-            |cwd| workspace_display_path(cwd, &edit.path),
-        )
-    };
+    let path = file_header_path(&edit.path, collapsed, cwd);
     let suffix = status_suffix_span(status);
     // Diffstat belongs on the collapsed one-liner. An expanded diff already
     // shows the change, and a create preview has no counts to report.
@@ -6494,6 +6484,21 @@ diff --git a/script.sql b/script.sql
             !copied.chars().any(|ch| ch.is_ascii_digit()),
             "read copy must omit the gutter: {copied:?}"
         );
+    }
+
+    #[test]
+    fn read_before_edit_keeps_the_filename_on_one_terminal_line() {
+        let display = ToolDisplayData::Read(ReadDisplay {
+            path: "docs/A\rB\tC.txt".into(),
+            start_line: 1,
+            total_lines: 1,
+            content: "old".into(),
+            truncated: false,
+        });
+        for collapsed in [true, false] {
+            let header = read_header("", Some(&display), collapsed, None);
+            assert!(header.contains(r"A\rB\tC.txt"), "{header:?}");
+        }
     }
 
     #[test]

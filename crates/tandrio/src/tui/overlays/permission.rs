@@ -1086,15 +1086,6 @@ fn edit_body(
     width: usize,
     rows: &mut Vec<(Line<'static>, SelectionJoiner)>,
 ) -> std::ops::Range<usize> {
-    // Workspace display paths use forward slashes. Escape the literal glyph
-    // so it cannot be confused with our row-edge space marker.
-    let escaped;
-    let path = if path.contains('␠') {
-        escaped = path.replace('␠', r"\u{2420}");
-        escaped.as_str()
-    } else {
-        path
-    };
     // Keep a basename that fits on one line together, even after a long directory.
     const PREFIX: &str = "Allow Edit to ";
     let mut question = format!("{PREFIX}{path}");
@@ -1128,7 +1119,7 @@ fn edit_body(
             Style::default().fg(rgb(theme.colors().fg)),
         ));
         // The break before the basename was added for display, not by the user.
-        let joiner = if row.joiner == SelectionJoiner::Newline && !path.contains('\n') {
+        let joiner = if row.joiner == SelectionJoiner::Newline {
             name_joiner
         } else {
             row.joiner
