@@ -502,7 +502,7 @@ impl TuiView {
             }
             Event::Key(key) if ctrl_char(&key, 't') => {
                 self.cancel_esc_arm();
-                self.todo_hidden = !self.todo_hidden;
+                self.toggle_todos();
                 None
             }
             Event::Key(key) if ctrl_char(&key, '.') => {

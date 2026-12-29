@@ -133,8 +133,7 @@ fn idle_commands_and_model_picker() {
     assert!(!v.modal_overlay_open());
 }
 
-#[test]
-fn completed_reply_with_todos_across_the_rail_breakpoint() {
+fn completed_reply_with_todos() -> TuiView {
     let mut v = view(120, 36);
     let start = Instant::now();
     v.echo_user("规划任务");
@@ -162,6 +161,26 @@ fn completed_reply_with_todos_across_the_rail_breakpoint() {
         Local::now(),
         start + Duration::from_secs(2),
     );
+    v
+}
+
+#[test]
+fn compact_todos_stay_in_place_across_focus_and_command_changes() {
+    let mut v = completed_reply_with_todos();
+    resize_view(&mut v, 55, 14);
+    let area = v.geometry.todo_list_area;
+    assert_eq!(area.height, 1);
+    for event in [key_code(KeyCode::Tab), key_code(KeyCode::Tab), key('/')] {
+        v.handle_crossterm(event);
+        v.draw().unwrap();
+        assert_eq!(v.geometry.todo_list_area, area, "{}", v.test_backend());
+    }
+    assert!(v.slash_card_open());
+}
+
+#[test]
+fn completed_reply_with_todos_across_the_rail_breakpoint() {
+    let mut v = completed_reply_with_todos();
     for (width, height) in [(78, 24), (77, 24), (40, 12), (55, 14)] {
         resize_view(&mut v, width, height);
         assert!(!buffer_has(&v, "Ctrl+C stop"));
@@ -181,16 +200,43 @@ fn completed_reply_with_todos_across_the_rail_breakpoint() {
     );
     v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
     v.draw().unwrap();
+    assert_eq!(v.geometry.todo_list_area.height, 5, "{}", v.test_backend());
+    for text in ["检查项目结构", "提取问候语函数", "补充单元测试"] {
+        assert!(find_visual_row(&v, text).is_some());
+    }
+    v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
     assert!(v.todo_hidden);
     baseline(&v, "todos-folded");
     assert!(buffer_has(&v, "cargo test"));
     v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    assert!(!v.todo_hidden);
+    assert_eq!(v.geometry.todo_list_area.height, 5);
     resize_view(&mut v, 77, 24);
     assert_eq!(v.geometry.todo_list_area.height, 5);
     assert!(find_visual_row(&v, "检查项目结构").is_some());
     resize_view(&mut v, 120, 36);
     assert!(buffer_has(&v, "fn greet"));
     assert!(buffer_has(&v, "cargo test"));
+
+    // An explicit expansion must not crowd the next completed response out.
+    resize_view(&mut v, 55, 14);
+    v.echo_user("Next step?");
+    v.begin_turn();
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "Check the result".into(),
+    });
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "next".into(),
+        report: None,
+        outcome: shell::TurnOutcome::Completed {
+            final_text: "Check the result".into(),
+        },
+    });
+    v.draw().unwrap();
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert!(buffer_has(&v, "Check the result"));
 }
 
 #[test]

@@ -1283,22 +1283,15 @@ impl TuiView {
     fn open_rail_or_full(&self, measure: FrameMeasure<'_>) -> FramePass {
         let mut pass = self.measure_panels(&measure);
         // A pinned prompt and gap, two reply lines, then Worked and its
-        // surrounding gaps. Keep the one-row list scrollable without changing
-        // the user's Ctrl+T preference or the layout of history being read.
+        // surrounding gaps. Focus and completion overlays must not change
+        // the list height underneath the reader.
         const REPLY_ROWS: u16 = 2 + 2 + 3;
-        if self.follow
-            && pass.screen.todo_list.height > 1
+        if pass.screen.todo_list.height > 1
             && pass.screen.transcript.height < REPLY_ROWS
             && self.permission.is_none()
-            && pass.request.slash_rows == 0
-            && matches!(
-                self.transcript.entries(),
-                [
-                    ..,
-                    TranscriptEntry::Assistant { .. },
-                    TranscriptEntry::Worked { .. }
-                ]
-            )
+            && self
+                .completed_reply_id()
+                .is_some_and(|id| self.todo_expanded_for_reply != Some(id))
         {
             pass.request.todo_list_rows = 1;
             pass.screen = self.allocate_status_and_queue(&pass.request);

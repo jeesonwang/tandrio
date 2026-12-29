@@ -21,7 +21,8 @@ support and disable line wrapping to inspect a frame.
 
 The restricted edit frame yields the sidebar to the pending diff and restores
 it after review. At 40×12 and 55×14 a one-row scrollable list leaves the end
-of the completed reply visible. Ctrl+T still folds the list to a summary.
+of the completed reply visible. Ctrl+T expands this list for the current reply.
+Pressing it again folds the list to a summary, even without resizing.
 The edit and command headers show `awaiting approval` during review. A refusal
 keeps the same card and shows `denied` separately from an execution failure.
 When the action is out of view, `[-]` marks choices blocked until review.
