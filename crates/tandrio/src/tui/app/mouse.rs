@@ -689,6 +689,20 @@ impl TuiView {
                         }
                     }
                 } else if self.slash_card_open() {
+                    let painted = self.painted_slash.as_ref()?;
+                    // The backend can resize before its Resize event is dispatched.
+                    let size = self.terminal.size().ok()?;
+                    if painted.terminal_size != (size.width, size.height)
+                        || painted.terminal_size != (self.width, self.height)
+                        || painted.query != self.input.buffer()
+                        || painted.subagent != self.active_subagent_view().is_some()
+                        || painted.entries != self.slash_entries()
+                        || painted.layout.selected != self.input.slash_index()
+                        || painted.layout.outer != layout.outer
+                        || self.current_slash_layout().as_ref() != Some(&painted.layout)
+                    {
+                        return None;
+                    }
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {

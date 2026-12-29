@@ -1,7 +1,6 @@
 use ratatui::text::Line;
 
 use super::super::card::{CardPresentation, ScreenLayout, SELECTED_MARKER};
-use super::super::slash::SlashEntryView;
 use super::*;
 
 // Confirmation shortcuts and mouse selection share the painted action row.
@@ -17,7 +16,7 @@ impl TuiView {
         &mut self,
         screen: &ScreenLayout,
         inner_w: usize,
-        slash_open: bool,
+        slash: Option<&SlashLayout>,
         slash_entries: &[SlashEntryView],
         mention_open: bool,
         review_blocked: bool,
@@ -413,44 +412,17 @@ impl TuiView {
             ));
             card_selected = (n > 0).then_some(self.overlays.modal_list.selected);
             search_query = Some(self.overlays.modal_list.query.clone());
-        } else if slash_open && screen.card.height > 0 {
-            let n = slash_entries.len();
-            let selected = self.input.slash_index();
-            let show_help = screen.mode != LayoutMode::SlashTiny;
-            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
-            let content_w = inner_w.saturating_sub(usize::from(n > vis));
+        } else if let Some(slash) = slash {
+            let (layout, lines) =
+                slash_menu::render(slash, slash_entries, self.input.buffer(), self.theme);
             card_title = "Commands".to_string();
-            card_body_lines = slash_entries
-                .iter()
-                .enumerate()
-                .map(|(i, entry)| {
-                    slash_row(
-                        self.theme,
-                        entry.command(),
-                        entry.help(),
-                        i == selected,
-                        content_w,
-                        show_help,
-                        self.input.buffer(),
-                    )
-                })
-                .collect();
-            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
-            let vis = probe.body.height as usize;
-            let scroll = if vis > 0 && selected >= vis {
-                selected.saturating_add(1).saturating_sub(vis)
-            } else {
-                0
-            };
-            card_scrollbar = scrollbar_thumb(scroll, n, vis);
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
-            card_selected = Some(selected);
+            card_body_lines = lines;
+            if slash.width < layout.body.width as usize {
+                let offset = slash.heights[..slash.viewport.top].iter().sum::<usize>()
+                    + slash.viewport.desc_scroll;
+                card_scrollbar = scrollbar_thumb(offset, slash.total, layout.body.height as usize);
+            }
+            card_layout = Some(layout);
         } else if mention_open && screen.card.height > 0 {
             let n = self.mention_hits.len();
             let selected = self.input.mention_index(n);

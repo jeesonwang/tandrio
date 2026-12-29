@@ -104,7 +104,7 @@ impl TuiView {
                     .input
                     .insert_image(protocol::ImageRef::path(path.display().to_string()));
             }
-            self.input.dismiss_slash();
+            self.dismiss_slash();
             self.input.dismiss_mention();
         } else {
             self.input.insert_str(text);
@@ -531,6 +531,7 @@ impl TuiView {
                 Some(InputEvent::Line("/help".into()))
             }
             Event::Resize(w, h) => {
+                self.painted_slash = None;
                 if let Some(picker) = self.overlays.permissions.as_mut() {
                     picker.input_since = None;
                 }
@@ -658,6 +659,17 @@ impl TuiView {
             }
             _ => None,
         };
+        // A dismissed or edited query can reopen before the next draw.
+        if !self.slash_viewport.entries.is_empty()
+            && (!self.slash_card_open()
+                || !self.slash_viewport.matches(
+                    self.input.buffer(),
+                    self.active_subagent_view().is_some(),
+                    &self.slash_entries(),
+                ))
+        {
+            self.reset_slash_viewport();
+        }
         if input.is_none() && self.subagent_open_request.is_some() {
             // The next draw installs the child. Restore the root stash and release
             // the actor's edit hold while this navigation can still emit an event.

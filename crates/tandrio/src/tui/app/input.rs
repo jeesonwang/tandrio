@@ -401,9 +401,14 @@ impl TuiView {
         self.handle_key(key)
     }
 
+    pub(super) fn dismiss_slash(&mut self) {
+        self.input.dismiss_slash();
+        self.reset_slash_viewport();
+    }
+
     pub(super) fn dismiss_completion(&mut self) -> bool {
         if self.slash_card_open() {
-            self.input.dismiss_slash();
+            self.dismiss_slash();
         } else if self.mention_card_open() {
             self.input.dismiss_mention();
             self.sync_mention_list();
@@ -437,7 +442,7 @@ impl TuiView {
                 None
             }
             KeyCode::Esc => {
-                self.input.dismiss_slash();
+                self.dismiss_slash();
                 None
             }
             KeyCode::Enter
@@ -521,7 +526,7 @@ impl TuiView {
 
     pub(super) fn dismiss_peer_modals(&mut self, keep: OverlayKind) {
         self.overlays.dismiss_peers(keep);
-        self.input.dismiss_slash();
+        self.dismiss_slash();
         self.input.dismiss_mention();
         self.sync_mention_list();
     }

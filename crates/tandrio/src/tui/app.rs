@@ -70,7 +70,7 @@ use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTar
 use super::card::{
     allocate_screen, layout_card, layout_card_with_max_body, layout_permission_card, mention_row,
     outer_hpad, outer_vpad, paint_overlay_scrollbar, permission_content_width, render_card,
-    render_permission_card, scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest,
+    render_permission_card, scrollbar_thumb, CardLayout, LayoutMode, LayoutRequest,
     PermissionCardState, PermissionFocus, MAX_BODY_ROWS, MAX_QUESTION_BODY_ROWS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
@@ -93,6 +93,8 @@ use super::overlays::{
     tasks as tasks_overlay, OverlayCtx, OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
+use super::slash::SlashEntryView;
+use super::slash_menu::{self, SlashLayout, SlashViewport};
 use super::text_selection::{Edge, TextHit, TextPoint, TextSelection};
 use super::todo_list::{
     clamp_todo_scroll, clamp_todo_scroll_in, render_todo_list_in, render_todo_summary,
@@ -355,6 +357,43 @@ pub enum ChangesTurnScope {
     None,
 }
 
+#[derive(Default)]
+struct SlashViewportState {
+    query: String,
+    subagent: bool,
+    entries: Vec<SlashEntryView>,
+    offsets: SlashViewport,
+}
+
+impl SlashViewportState {
+    fn matches(&self, query: &str, subagent: bool, entries: &[SlashEntryView]) -> bool {
+        self.query == query && self.subagent == subagent && self.entries == entries
+    }
+
+    fn update(
+        &mut self,
+        query: &str,
+        subagent: bool,
+        entries: &[SlashEntryView],
+        offsets: SlashViewport,
+    ) {
+        if !self.matches(query, subagent, entries) {
+            query.clone_into(&mut self.query);
+            self.subagent = subagent;
+            entries.clone_into(&mut self.entries);
+        }
+        self.offsets = offsets;
+    }
+}
+
+struct SlashSnapshot {
+    terminal_size: (u16, u16),
+    query: String,
+    subagent: bool,
+    entries: Vec<SlashEntryView>,
+    layout: SlashLayout,
+}
+
 pub struct TuiView {
     terminal: TuiTerminal,
     entered: bool,
@@ -414,6 +453,8 @@ pub struct TuiView {
     rail_layout_suppressed: bool,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
+    slash_viewport: SlashViewportState,
+    painted_slash: Option<SlashSnapshot>,
     mention_engine: MentionSearchEngine,
     mention_query_id: u64,
     mention_walk_scope: Option<(PathBuf, String, ComposerTarget)>,
@@ -522,6 +563,31 @@ pub struct TuiView {
 }
 
 impl TuiView {
+    fn reset_slash_viewport(&mut self) {
+        self.slash_viewport = SlashViewportState::default();
+        self.painted_slash = None;
+    }
+
+    fn slash_entries(&self) -> Vec<SlashEntryView> {
+        slash_matches_for_scope(
+            self.input.buffer(),
+            &self.skill_slash,
+            self.active_subagent_view().is_some(),
+        )
+    }
+
+    fn slash_offsets(&self, entries: &[SlashEntryView]) -> SlashViewport {
+        if self.slash_viewport.matches(
+            self.input.buffer(),
+            self.active_subagent_view().is_some(),
+            entries,
+        ) {
+            self.slash_viewport.offsets
+        } else {
+            SlashViewport::default()
+        }
+    }
+
     pub fn enter() -> io::Result<Self> {
         let keyboard_plan = keyboard_modes::resolve_keyboard_enhancement();
         enable_raw_mode()?;
@@ -626,6 +692,8 @@ impl TuiView {
             rail_layout_suppressed: false,
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
+            slash_viewport: SlashViewportState::default(),
+            painted_slash: None,
             mention_engine: MentionSearchEngine::new(),
             mention_query_id: 0,
             mention_walk_scope: None,
@@ -755,7 +823,7 @@ impl TuiView {
 
     fn begin_clipboard_image_paste(&mut self) {
         self.cancel_esc_arm();
-        self.input.dismiss_slash();
+        self.dismiss_slash();
         self.input.dismiss_mention();
         let store = match self.image_store.as_ref() {
             Some(store) => Arc::clone(store),

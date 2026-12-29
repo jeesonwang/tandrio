@@ -1523,27 +1523,7 @@ fn mention_no_files_shows_dim_row() {
 
 #[test]
 fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
-    let entries: Vec<SkillSlashEntry> = (0..9)
-        .map(|i| SkillSlashEntry {
-            command: format!("/zzzz{i:02}"),
-            help: "x".into(),
-            tab: format!("/zzzz{i:02}"),
-        })
-        .collect();
-    let mut v = TuiView::headless_for_test(80, 24);
-    v.set_skill_slash_entries(&entries);
-    type_chars(&mut v, "/zzzz");
-    v.draw().unwrap();
-    let body = v.geometry.card_layout.as_ref().expect("slash card").body;
-    assert!(
-        (body.height as usize) < entries.len(),
-        "need n > vis so the thumb has a gutter\n{}",
-        v.test_backend()
-    );
-    let marker_cmd = format!("› {}", entries[0].command);
-    let used = UnicodeWidthStr::width(marker_cmd.as_str());
-    let budget = (body.width as usize).saturating_sub(used.saturating_add(1));
-    let help = format!("{}中", "A".repeat(budget.saturating_sub(2)));
+    let help = format!("{}中", "A".repeat(60));
     let entries: Vec<SkillSlashEntry> = (0..9)
         .map(|i| SkillSlashEntry {
             command: format!("/zzzz{i:02}"),
@@ -1551,7 +1531,9 @@ fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
             tab: format!("/zzzz{i:02}"),
         })
         .collect();
+    let mut v = TuiView::headless_for_test(80, 24);
     v.set_skill_slash_entries(&entries);
+    type_chars(&mut v, "/zzzz");
     v.draw().unwrap();
     let gutter = card_body_gutter_cells(&v);
     assert!(
@@ -1571,6 +1553,7 @@ fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
         v.test_backend()
     );
     let body = v.geometry.card_layout.as_ref().expect("slash card").body;
+    assert!((body.height as usize) < entries.len());
     let buf = v.test_backend().buffer();
     let thumb_row = gutter
         .iter()
@@ -1586,6 +1569,7 @@ fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
     assert_eq!(track_cell.bg, rgb(BACKGROUND));
     let y = find_row(&v, "/zzzz00").expect("slash row");
     let buf = v.test_backend().buffer();
+    assert_eq!(buf[(body.right() - 3, y)].symbol(), "中");
     assert_ne!(
         buf[(body.right() - 2, y)].symbol(),
         "中",
@@ -2278,9 +2262,8 @@ fn slash_menu_prioritizes_session_commands_and_scrolls_on_short_screens() {
     v.handle_crossterm(key('/'));
     v.draw().unwrap();
     let card = v.geometry.card_layout.as_ref().expect("commands");
-    assert!((4..=5).contains(&card.body.height));
-    assert!(card.outer.height <= 7);
-    for command in ["/help", "/new", "/resume", "/model"] {
+    assert_eq!((card.body.height, card.outer.height), (8, 10));
+    for command in ["/help", "/new", "/resume", "/model", "/status"] {
         assert!(buffer_has(&v, command), "{command}\n{}", v.test_backend());
     }
 
