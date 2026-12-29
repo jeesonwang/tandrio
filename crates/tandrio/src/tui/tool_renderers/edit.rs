@@ -56,7 +56,7 @@ fn looks_like_unified_diff(text: &str) -> bool {
     text.starts_with("--- ") || text.contains("\n--- ")
 }
 
-fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
+pub(crate) fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = Vec::new();
     if display.hunks.is_empty() {
         if let Some(preview) = display.preview.as_deref() {

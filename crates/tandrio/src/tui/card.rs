@@ -196,6 +196,8 @@ pub(crate) struct PermissionCardState {
     pub(crate) details: Option<String>,
     pub(crate) expanded: bool,
     pub(crate) edit_preview: bool,
+    /// Diff carried by this prompt when the visible transcript does not own the edit.
+    pub(crate) inline_edit: Vec<super::tool_display::ToolLogicalLine>,
     /// End of the contiguous prefix actually painted at the current edit width.
     pub(crate) edit_seen_end: usize,
     pub(crate) body_scroll: usize,
@@ -228,6 +230,7 @@ impl PermissionCardState {
             details: None,
             expanded: false,
             edit_preview: false,
+            inline_edit: Vec::new(),
             edit_seen_end: 0,
             body_scroll: 0,
             selected: 0,

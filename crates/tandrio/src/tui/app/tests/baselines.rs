@@ -449,6 +449,18 @@ fn approval(tool: &str, session: bool) -> PermissionCardSnapshot {
     }
 }
 
+fn session_edit(path: &str) -> PermissionCardSnapshot {
+    let mut card = approval("edit_file", true);
+    card.preview = Some(edit_permission_preview(path));
+    card.summary = path.into();
+    // PermissionCardSnapshot carries the formatted session grant label.
+    card.grant_label = Some(format!(
+        "edit_file {}",
+        tools::terminal_file_path(None, path)
+    ));
+    card
+}
+
 pub(super) fn long_edit_review() -> TuiView {
     edit_review_with_lines(approval("edit_file", false))
 }
@@ -501,11 +513,7 @@ fn edit_review_distinguishes_a_literal_final_question_mark_from_the_prompt() {
     let prefix = "r".repeat(46);
     for suffix in ["", "?"] {
         let path = format!("{prefix}{suffix}");
-        let mut card = approval("edit_file", true);
-        card.preview = Some(edit_permission_preview(&path));
-        card.summary = path.clone();
-        card.grant_label = Some(format!("edit_file {path}"));
-        let mut v = edit_review_with_lines(card);
+        let mut v = edit_review_with_lines(session_edit(&path));
         resize_view(&mut v, 55, 14);
         v.handle_crossterm(key_code(KeyCode::PageDown));
         v.draw().unwrap();
@@ -587,11 +595,7 @@ fn wrapped_edit_paths_keep_spaces_visible_before_approval() {
             vec!["Allow Edit to 项目  资料/日报/", &prefix, "␠中文?"],
         ),
     ] {
-        let mut card = approval("edit_file", true);
-        card.preview = Some(edit_permission_preview(&path));
-        card.summary = path.clone();
-        card.grant_label = Some(format!("edit_file {path}"));
-        let mut v = edit_review_with_lines(card);
+        let mut v = edit_review_with_lines(session_edit(&path));
         resize_view(&mut v, 55, 14);
         for (index, row) in expected.iter().enumerate() {
             let (area, lines) = permission_overlay::selectable_lines(&v).unwrap();
@@ -622,10 +626,7 @@ fn wrapped_edit_paths_keep_spaces_visible_before_approval() {
 fn edit_review_requires_painted_filename_pages_after_reflow() {
     let name = format!("{}Z", "x".repeat(47));
     let path = format!("{}/{name}", "d".repeat(30));
-    let mut card = approval("edit_file", true);
-    card.preview = Some(edit_permission_preview(&path));
-    card.summary = path.clone();
-    card.grant_label = Some(format!("edit_file {path}"));
+    let card = session_edit(&path);
     for resize_event in [true, false] {
         let mut v = view(28, 17);
         v.echo_user("Review the edit");
@@ -673,11 +674,7 @@ fn edit_review_requires_painted_filename_pages_after_reflow() {
 fn edit_review_can_revisit_the_path_without_moving_the_diff() {
     let path = "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
     for mouse in [false, true] {
-        let mut card = approval("edit_file", true);
-        card.preview = Some(edit_permission_preview(path));
-        card.summary = path.into();
-        card.grant_label = Some(format!("edit_file {path}"));
-        let mut v = edit_review_with_lines(card);
+        let mut v = edit_review_with_lines(session_edit(path));
         resize_view(&mut v, 55, 14);
         let body = v.geometry.card_layout.as_ref().unwrap().body;
         let page = |up: bool| {
@@ -737,11 +734,7 @@ fn edit_review_can_revisit_the_path_without_moving_the_diff() {
 #[test]
 fn page_up_at_the_start_of_an_edit_path_pages_the_diff_without_approving() {
     let path = format!("reports/{}Z", "x".repeat(47));
-    let mut card = approval("edit_file", true);
-    card.preview = Some(edit_permission_preview(&path));
-    card.summary = path.clone();
-    card.grant_label = Some(format!("edit_file {path}"));
-    let mut v = edit_review_with_lines(card);
+    let mut v = edit_review_with_lines(session_edit(&path));
     resize_view(&mut v, 55, 14);
     let bottom = v.scroll;
     let page = |v: &mut TuiView, code| {
@@ -834,11 +827,107 @@ fn long_edit_path_must_reach_the_filename_before_approval() {
 }
 
 #[test]
-fn edit_approval_cannot_submit_when_the_card_covers_the_entire_diff() {
+fn delegated_edit_pages_keep_the_diff_and_target_bound_to_the_prompt() {
     let mut card = approval("edit_file", true);
-    card.preview = Some(edit_permission_preview("a"));
-    card.summary = "a".into();
-    card.grant_label = Some("edit_file a".into());
+    let preview = card.preview.as_mut().unwrap();
+    preview.source_agent_path = Some("/root/worker".into());
+    preview.source_session_id = Some("worker-session".into());
+    let mut v = view(55, 14);
+    v.echo_user("Review a delegated edit");
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        for needle in [
+            "Applies to: edit_file src/main.rs",
+            "session only",
+            "1 - old_value",
+            "1 + new_value",
+            "Allow Edit to src/main.rs?",
+        ] {
+            if card_has(&v, needle) && !seen.contains(&needle) {
+                seen.push(needle);
+            }
+        }
+        if card_has(&v, "(●) 1. Allow once") {
+            break;
+        }
+        assert_eq!(v.handle_crossterm(key('a')), None);
+        assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        v.draw().unwrap();
+    }
+    assert_eq!(
+        seen,
+        [
+            "Applies to: edit_file src/main.rs",
+            "session only",
+            "1 - old_value",
+            "1 + new_value",
+            "Allow Edit to src/main.rs?"
+        ]
+    );
+    assert_eq!(
+        v.handle_crossterm(key('a')),
+        Some(InputEvent::PermissionAction {
+            prompt_id: card.prompt_id,
+            action: PermissionAction::AllowSession,
+        })
+    );
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.draw().unwrap();
+    assert!(card_has(&v, "1 + new_value"));
+    assert_eq!(v.handle_crossterm(key('a')), None);
+    v.permission_resolved(false);
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "new_value"));
+}
+
+#[test]
+fn edit_review_does_not_hide_a_distinct_session_target_inside_a_longer_name() {
+    let path = "report final.txt";
+    let mut card = session_edit(path);
+    card.grant_label = Some("edit_file report".into());
+    let mut v = edit_review_with_lines(card);
+    resize_view(&mut v, 55, 14);
+    assert!(
+        card_has(&v, "Session approval: edit_file report"),
+        "{}",
+        v.test_backend()
+    );
+    assert_eq!(v.handle_crossterm(key('a')), None);
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.draw().unwrap();
+    assert!(card_has(&v, "Allow Edit to report final.txt?"));
+    assert!(card_has(&v, "(●) 1. Allow once"));
+}
+
+#[test]
+fn edit_session_scope_preserves_spaces_at_its_own_wrap_boundary() {
+    let mut card = session_edit("alias.txt");
+    let prefix = "Session approval: edit_file ";
+    let target = format!("{} Z", "x".repeat(47 - prefix.len()));
+    card.grant_label = Some(format!("edit_file {target}"));
+    let mut v = edit_review_with_lines(card);
+    resize_view(&mut v, 55, 14);
+    assert!(card_has(&v, prefix));
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.draw().unwrap();
+    assert!(card_has(&v, "␠Z"), "{}", v.test_backend());
+    let (area, lines) = permission_overlay::selectable_lines(&v).unwrap();
+    let y = v.geometry.card_layout.as_ref().unwrap().body.y;
+    assert_eq!(lines[usize::from(y - area.y)].as_ref().unwrap().text, " Z");
+    assert_eq!(v.handle_crossterm(key('a')), None);
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.draw().unwrap();
+    assert!(card_has(&v, "Allow Edit to alias.txt?"));
+    assert!(card_has(&v, "(●) 1. Allow once"));
+}
+
+#[test]
+fn edit_approval_cannot_submit_when_the_card_covers_the_entire_diff() {
+    let card = session_edit("a");
     let mut v = edit_review_with_lines(card.clone());
     for (w, h) in [(55, 13), (27, 8), (22, 14)] {
         resize_view(&mut v, w, h);

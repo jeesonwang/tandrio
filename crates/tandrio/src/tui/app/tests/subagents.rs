@@ -5561,6 +5561,37 @@ fn multi_turn_prefix_replays_unpersisted_agent_wake_after_persisted_first_turn()
 }
 
 #[test]
+fn delegated_edit_review_shows_its_own_diff_without_touching_parent_calls() {
+    let mut v = TuiView::headless_for_test(100, 30);
+    let mut preview = edit_permission_preview("child.rs");
+    preview.source_agent_path = Some(OPEN_AGENT.into());
+    preview.source_session_id = Some(OPEN_AGENT_SID.into());
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: preview.call_id.clone(),
+        name: "read_file".into(),
+        summary: "parent.rs".into(),
+        display: None,
+    });
+    v.set_permission_preview("edit_file", &preview);
+    v.draw().unwrap();
+    assert_eq!(
+        tool_summary(&v, &preview.call_id).as_deref(),
+        Some("parent.rs")
+    );
+    for needle in ["1 - old_value", "1 + new_value", "Allow Edit to child.rs?"] {
+        assert!(
+            buffer_has(&v, needle),
+            "missing {needle}: {}",
+            v.test_backend()
+        );
+    }
+    v.permission_resolved(false);
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "new_value"));
+    assert_eq!(tool_status(&v, &preview.call_id), Some(ToolStatus::Running));
+}
+
+#[test]
 fn edit_page_keys_use_the_visible_child_rows_without_skipping_lines() {
     let mut v = TuiView::headless_for_test(80, 24);
     push_parent_row(&mut v);

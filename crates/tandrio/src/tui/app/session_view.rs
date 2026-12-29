@@ -1474,8 +1474,8 @@ impl TuiView {
                 .or(preview.source_session_id.as_ref())
                 .or(preview.source_agent_id.as_ref())
                 .cloned();
-            // A child preview shares call ids with the parent transcript. Its tool
-            // row lives on the child mirror; completion never reaches this scrollback.
+            // Child calls can share IDs with parent calls. Never bind a child
+            // preview to a parent entry, even if the IDs match.
             if source_agent.is_none() {
                 self.transcript.set_permission_preview(name, preview);
             }
@@ -1511,6 +1511,11 @@ impl TuiView {
             if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
                 state.edit_preview = true;
                 state.summary = tools::terminal_file_path(Some(&self.cwd), &edit.path);
+                if source_agent.is_some() || self.active_subagent_view().is_some() {
+                    // Child mirrors receive the prepared call, not the diff from
+                    // preflight. Render the latter once for this prompt only.
+                    state.inline_edit = crate::tui::tool_renderers::edit_lines(edit);
+                }
             }
         } else {
             self.transcript.set_permission_ask(name, summary);

@@ -673,11 +673,11 @@ pub(crate) fn body_rows(
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut body = body_rows_with_joiners(theme, state, width);
-    if state.edit_preview && state.summary.contains(' ') {
+    if state.edit_preview {
         // A space at either edge is indistinguishable from padding. Mark it
         // only for painting so hit testing and copying retain the real path.
-        for (line, _) in &mut body.rows[body.action] {
-            if let Some(span) = line.spans.first_mut() {
+        for index in body.edit_scope.chain(body.action) {
+            if let Some(span) = body.rows[index].0.spans.first_mut() {
                 let text = span.content.as_ref();
                 if text.starts_with(' ') || text.ends_with(' ') {
                     let leading = text.len() - text.trim_start_matches(' ').len();
@@ -763,6 +763,17 @@ fn scope_rows(
         Some(agent) => format!("Applies to: {label} (subagent {agent} session only)"),
         None => format!("Session approval: {label}"),
     };
+    if state.edit_preview {
+        let preserve_spaces = label
+            .split_once(' ')
+            .is_some_and(|(_, path)| path.contains(' '));
+        return edit_text_rows(
+            text,
+            width,
+            preserve_spaces,
+            rgb(theme.colors().accent_primary),
+        );
+    }
     wrap_card_lines(&text, width)
         .into_iter()
         .map(|text| {
@@ -798,6 +809,10 @@ fn non_mcp_scope_clearly_shown(
     let Some((grant_tool, grant_target)) = label.split_once(' ') else {
         return false;
     };
+    if state.edit_preview {
+        // A space is part of a filename, not a token boundary.
+        return state.tool_name == grant_tool && state.summary == grant_target;
+    }
     let header = state.header_tool_line();
     let tool_matches = header == grant_tool
         || (grant_tool == "edit_file" && header.starts_with("Edit"))
@@ -836,6 +851,7 @@ fn summary_contains_exact_token(summary: &str, target: &str) -> bool {
 struct PermissionBody {
     rows: Vec<(Line<'static>, SelectionJoiner)>,
     action: std::ops::Range<usize>,
+    edit_scope: std::ops::Range<usize>,
 }
 
 pub(crate) fn body_metrics(
@@ -904,7 +920,10 @@ fn mcp_body_rows(
             "No argument value in the preview.",
             width,
         ));
-        return PermissionBody { rows, action: 0..0 };
+        return PermissionBody {
+            rows,
+            ..Default::default()
+        };
     };
     let label = if mcp.arguments_truncated {
         "Current arguments: Incomplete preview"
@@ -984,7 +1003,11 @@ fn mcp_body_rows(
     if needs_collapse {
         rows.extend(expand_hint(theme, width));
     }
-    PermissionBody { rows, action }
+    PermissionBody {
+        rows,
+        action,
+        ..Default::default()
+    }
 }
 
 // Reasons may contain a policy warning followed by a diagnostic on another
@@ -1056,6 +1079,35 @@ fn review_banner(reason: &str, expanded: bool) -> String {
     text
 }
 
+fn edit_text_rows(
+    text: String,
+    width: usize,
+    preserve_whitespace: bool,
+    color: Color,
+) -> Vec<(Line<'static>, SelectionJoiner)> {
+    wrap_spans_with_options(
+        &[MdSpan {
+            text,
+            style: Default::default(),
+            source_range: None,
+        }],
+        WrapOptions {
+            width,
+            hanging_indent: 0,
+            preserve_whitespace,
+        },
+    )
+    .into_iter()
+    .map(|row| {
+        let text: String = row.spans.into_iter().map(|span| span.text).collect();
+        (
+            Line::from(Span::styled(text, Style::default().fg(color))),
+            row.joiner,
+        )
+    })
+    .collect()
+}
+
 fn edit_body(
     theme: ThemePreference,
     path: &str,
@@ -1076,29 +1128,14 @@ fn edit_body(
         }
     }
     let start = rows.len();
-    let wrapped = wrap_spans_with_options(
-        &[MdSpan {
-            text: question,
-            style: Default::default(),
-            source_range: None,
-        }],
-        WrapOptions {
-            width,
-            hanging_indent: 0,
-            preserve_whitespace: path.contains(' '),
-        },
-    );
-    for row in wrapped {
-        let text: String = row.spans.into_iter().map(|span| span.text).collect();
-        let line = Line::from(Span::styled(
-            text,
-            Style::default().fg(rgb(theme.colors().fg)),
-        ));
+    for (line, joiner) in
+        edit_text_rows(question, width, path.contains(' '), rgb(theme.colors().fg))
+    {
         // The break before the basename was added for display, not by the user.
-        let joiner = if row.joiner == SelectionJoiner::Newline {
+        let joiner = if joiner == SelectionJoiner::Newline {
             name_joiner
         } else {
-            row.joiner
+            joiner
         };
         rows.push((line, joiner));
     }
@@ -1121,6 +1158,30 @@ fn edit_body(
         return 0..0;
     }
     start..end
+}
+
+fn tool_rows(
+    theme: ThemePreference,
+    logical: &crate::tui::tool_display::ToolLogicalLine,
+    width: usize,
+) -> impl Iterator<Item = (Line<'static>, SelectionJoiner)> {
+    crate::tui::render::wrap_logical_line(logical, width)
+        .into_iter()
+        .map(move |row| {
+            let spans = row.spans.into_iter().map(|span| {
+                Span::styled(
+                    span.text,
+                    compose_style_with_theme(
+                        theme,
+                        LineStyle::ToolOutput,
+                        &span.style,
+                        None,
+                        false,
+                    ),
+                )
+            });
+            (Line::from(spans.collect::<Vec<_>>()), row.joiner)
+        })
 }
 
 fn body_rows_with_joiners(
@@ -1151,54 +1212,44 @@ fn body_rows_with_joiners(
     }
     let detail_rows = if let Some(command) = &state.command {
         let logical = crate::tui::tool_renderers::command_line(command);
-        crate::tui::render::wrap_logical_line(&logical, width)
-            .into_iter()
-            .map(|row| {
-                (
-                    Line::from(
-                        row.spans
-                            .into_iter()
-                            .map(|span| {
-                                Span::styled(
-                                    span.text,
-                                    compose_style_with_theme(
-                                        theme,
-                                        LineStyle::ToolOutput,
-                                        &span.style,
-                                        None,
-                                        false,
-                                    ),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    row.joiner,
-                )
-            })
-            .collect::<Vec<_>>()
+        tool_rows(theme, &logical, width).collect::<Vec<_>>()
     } else if let Some(details) = &state.details {
         plain_rows(theme, details, width)
     } else {
+        let scope = state.grant_label.as_deref().filter(|label| {
+            state.can_allow_session
+                && (child_agent_scope(state).is_some()
+                    || state.expanded
+                    || !non_mcp_scope_clearly_shown(state, label, false, width))
+        });
+        let mut edit_scope = 0..0;
         let action = if state.edit_preview {
+            // PageDown switches to the transcript at the filename. Put the
+            // applicable session and any different grant target before it.
+            if let Some(label) = scope {
+                let start = prefix_rows.len();
+                prefix_rows.extend(scope_rows(theme, state, label, width));
+                edit_scope = start..prefix_rows.len();
+            }
+            // Keep the filename last so the existing painted-page check also
+            // covers an edit that isn't available in the current transcript.
+            for line in &state.inline_edit {
+                prefix_rows.extend(tool_rows(theme, line, width));
+            }
             edit_body(theme, &state.summary, width, &mut prefix_rows)
         } else {
             let start = prefix_rows.len();
             prefix_rows.extend(plain_rows(theme, &state.summary, width));
-            start..prefix_rows.len()
-        };
-        if state.can_allow_session {
-            if let Some(label) = state.grant_label.as_deref() {
-                if child_agent_scope(state).is_some()
-                    || state.expanded
-                    || !non_mcp_scope_clearly_shown(state, label, false, width)
-                {
-                    prefix_rows.extend(scope_rows(theme, state, label, width));
-                }
+            let action = start..prefix_rows.len();
+            if let Some(label) = scope {
+                prefix_rows.extend(scope_rows(theme, state, label, width));
             }
-        }
+            action
+        };
         return PermissionBody {
             rows: prefix_rows,
             action,
+            edit_scope,
         };
     };
     let description_rows =
@@ -1247,6 +1298,7 @@ fn body_rows_with_joiners(
     PermissionBody {
         rows: prefix_rows,
         action,
+        ..Default::default()
     }
 }
 
