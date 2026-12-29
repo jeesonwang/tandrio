@@ -1,6 +1,7 @@
 use super::*;
 use crate::tui::modal_list::ModalListState;
 use crate::tui::modal_window::ModalWindowState;
+use crate::tui::slash_menu::PageDirection;
 
 impl TuiView {
     pub(super) fn cancel_esc_arm(&mut self) {
@@ -419,22 +420,73 @@ impl TuiView {
         true
     }
 
+    fn slash_navigation_layout(&mut self, entries: &[SlashEntryView]) -> Option<SlashLayout> {
+        // The backend can resize before the queued Resize event reaches us.
+        let size = self.terminal.size().ok()?;
+        if size.width == 0 || size.height == 0 {
+            // Leave the size change for the empty frame to reset Ratatui's buffer.
+            self.painted_slash = None;
+            return None;
+        }
+        if (self.width, self.height) != (size.width, size.height) {
+            self.painted_slash = None;
+            self.width = size.width;
+            self.height = size.height;
+        }
+        self.current_slash_layout(entries)
+    }
+
+    fn page_slash(&mut self, direction: PageDirection) {
+        let entries = self.slash_entries();
+        let Some(layout) = self.slash_navigation_layout(&entries) else {
+            return;
+        };
+        let (selected, offsets) = layout.page_target(direction);
+        self.input.select_slash(selected);
+        self.update_slash_offsets(&entries, offsets);
+    }
+
+    pub(super) fn move_slash_by(&mut self, delta: i32) {
+        let entries = self.slash_entries();
+        let previous = self.input.slash_index();
+        self.input.move_slash(delta);
+        let offsets = match self.slash_navigation_layout(&entries) {
+            Some(layout) => layout.viewport,
+            None if previous == self.input.slash_index() => self.slash_offsets(&entries),
+            None => SlashViewport::default(),
+        };
+        self.update_slash_offsets(&entries, offsets);
+    }
+
+    pub(super) fn update_slash_offsets(
+        &mut self,
+        entries: &[SlashEntryView],
+        offsets: SlashViewport,
+    ) {
+        self.slash_viewport.update(
+            self.input.buffer(),
+            self.active_subagent_view().is_some(),
+            entries,
+            offsets,
+        );
+    }
+
     pub(super) fn handle_slash_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
             KeyCode::PageUp => {
-                self.input.move_slash(-self.overlay_page_step());
+                self.page_slash(PageDirection::Up);
                 None
             }
             KeyCode::PageDown => {
-                self.input.move_slash(self.overlay_page_step());
+                self.page_slash(PageDirection::Down);
                 None
             }
             KeyCode::Up => {
-                self.input.move_slash(-1);
+                self.move_slash_by(-1);
                 None
             }
             KeyCode::Down => {
-                self.input.move_slash(1);
+                self.move_slash_by(1);
                 None
             }
             KeyCode::Tab => {

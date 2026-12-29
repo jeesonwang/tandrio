@@ -660,13 +660,12 @@ impl TuiView {
             _ => None,
         };
         // A dismissed or edited query can reopen before the next draw.
+        // Explicit dismissals already reset the viewport. Layout and clicks
+        // validate the full candidate list, so pointer events need no rematch.
         if !self.slash_viewport.entries.is_empty()
-            && (!self.slash_card_open()
-                || !self.slash_viewport.matches(
-                    self.input.buffer(),
-                    self.active_subagent_view().is_some(),
-                    &self.slash_entries(),
-                ))
+            && (self.slash_viewport.query != self.input.buffer()
+                || self.slash_viewport.subagent != self.active_subagent_view().is_some()
+                || self.modal_overlay_open() && !self.slash_card_open())
         {
             self.reset_slash_viewport();
         }

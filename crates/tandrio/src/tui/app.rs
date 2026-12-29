@@ -387,6 +387,7 @@ impl SlashViewportState {
 }
 
 struct SlashSnapshot {
+    presented_at: Instant,
     terminal_size: (u16, u16),
     query: String,
     subagent: bool,

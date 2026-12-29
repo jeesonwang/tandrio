@@ -230,6 +230,43 @@ fn slash_layout_stale_click() {
     );
 }
 
+// Separate the two paint times even when the clock has coarse resolution.
+fn backdate_slash_frame(v: &mut TuiView) -> Instant {
+    let painted = v.painted_slash.as_mut().unwrap();
+    painted.presented_at -= Duration::from_secs(1);
+    painted.presented_at
+}
+
+#[test]
+fn slash_layout_rejects_queued_click_after_rows_change() {
+    let mut v = menu(40, 12, "/");
+    let hit = v.geometry.card_layout.as_ref().unwrap().row_hits[1].1;
+    assert_eq!(owners(&v), [(0, 3), (1, 1)]);
+    let click = mouse_down(hit.x, hit.y);
+    let captured_at = backdate_slash_frame(&mut v);
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.draw().unwrap();
+    assert_eq!(owners(&v), [(1, 2), (2, 2)]);
+    assert!(v.handle_crossterm_at(click, captured_at).is_none());
+    assert_eq!(v.input.selected_slash().unwrap().command(), "/new");
+    v.handle_crossterm(mouse_down(hit.x, hit.y));
+    assert_eq!(v.input.selected_slash().unwrap().command(), "/resume");
+}
+
+#[test]
+fn slash_layout_accepts_queued_click_after_selection_only_repaint() {
+    let mut v = menu(80, 24, "/");
+    let hits = v.geometry.card_layout.as_ref().unwrap().row_hits.clone();
+    let hit = hits[2].1;
+    let captured_at = backdate_slash_frame(&mut v);
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.draw().unwrap();
+    assert_eq!(v.geometry.card_layout.as_ref().unwrap().row_hits, hits);
+    assert_eq!(v.input.slash_index(), 1);
+    v.handle_crossterm_at(mouse_down(hit.x, hit.y), captured_at);
+    assert_eq!(v.input.selected_slash().unwrap().command(), "/resume");
+}
+
 #[test]
 fn slash_layout_tail() {
     let mut v = skills_menu(&[5, 2, 1]);
@@ -295,7 +332,7 @@ fn slash_layout_resize_and_rail() {
             assert_eq!(v.anchor, closed.anchor, "{case} {w}x{h}");
             assert!(owners(&v).iter().any(|(i, _)| *i == 1));
             assert_eq!(
-                v.current_slash_layout().as_ref(),
+                v.current_slash_layout(&v.slash_entries()).as_ref(),
                 v.painted_slash.as_ref().map(|p| &p.layout),
                 "{case} {w}x{h}"
             );
@@ -331,4 +368,207 @@ fn slash_layout_long_command_preserves_actions() {
             assert_eq!(event, Some(InputEvent::Line(command.clone())));
         }
     }
+}
+
+fn page_down(v: &mut TuiView) {
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+}
+
+fn page_up(v: &mut TuiView) {
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+}
+
+#[test]
+fn slash_paging_partial() {
+    let mut v = menu(40, 12, "/");
+    assert_eq!(owners(&v), [(0, 3), (1, 1)]);
+    page_down(&mut v);
+    assert_eq!(v.input.slash_index(), 1);
+    page_up(&mut v);
+    assert_eq!(v.input.slash_index(), 0);
+
+    let mut wide = menu(80, 24, "/");
+    page_down(&mut wide);
+    assert_eq!(wide.input.slash_index(), 8);
+}
+
+#[test]
+fn slash_paging_backend_resize_before_event() {
+    let mut v = menu(80, 24, "/");
+    v.test_backend_mut().resize(55, 14);
+    page_down(&mut v);
+    assert_eq!(v.input.slash_index(), 4);
+    assert_eq!(v.input.selected_slash().unwrap().command(), "/status");
+    assert!(v.painted_slash.is_none());
+}
+
+fn assert_slash_restored_after_empty_page(width: u16, height: u16) {
+    let mut v = menu(40, 12, "/");
+    let area = v.geometry.card_layout.as_ref().unwrap().outer;
+    let menu_lines = |view: &TuiView| {
+        (area.y..area.bottom())
+            .map(|y| buffer_row_in(view, area, y))
+            .collect::<Vec<_>>()
+    };
+    let original = menu_lines(&v);
+    v.test_backend_mut().resize(width, height);
+    page_down(&mut v);
+    assert!(v.painted_slash.is_none());
+    v.draw().unwrap();
+    v.test_backend_mut().resize(40, 12);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Commands"));
+    assert!(buffer_has(&v, "/help"));
+    assert_eq!(menu_lines(&v), original);
+}
+
+#[test]
+fn slash_paging_zero_width_restores_menu() {
+    assert_slash_restored_after_empty_page(0, 12);
+}
+
+#[test]
+fn slash_paging_zero_height_restores_menu() {
+    assert_slash_restored_after_empty_page(40, 0);
+}
+
+#[test]
+fn slash_paging_adjacent_tall_commands() {
+    let mut v = skills_menu(&[6, 6]);
+    for (key, index, offset) in [
+        (KeyCode::PageDown, 0, 2),
+        (KeyCode::PageDown, 1, 0),
+        (KeyCode::PageDown, 1, 2),
+        (KeyCode::PageUp, 1, 0),
+        (KeyCode::PageUp, 0, 0),
+    ] {
+        v.handle_crossterm(key_code(key));
+        v.draw().unwrap();
+        assert_eq!(owners(&v), [(index, 4)]);
+        assert_eq!(v.input.slash_index(), index);
+        assert_eq!(v.slash_viewport.offsets.desc_scroll, offset);
+        assert!(body_line(&v, 0)
+            .trim_end()
+            .ends_with(&(offset + 1).to_string()));
+    }
+}
+
+#[test]
+fn slash_paging_resize_before_paint() {
+    let mut v = menu(80, 24, "/");
+    v.test_backend_mut().resize(55, 14);
+    v.handle_crossterm(Event::Resize(55, 14));
+    page_down(&mut v);
+    assert_eq!(v.input.slash_index(), 4);
+    assert_eq!(v.input.selected_slash().unwrap().command(), "/status");
+    type_chars(&mut v, "pm");
+    page_down(&mut v);
+    assert_eq!(v.input.slash_index(), 0);
+    assert_eq!(v.input.selected_slash().unwrap().command(), "/permissions");
+    assert_eq!(v.slash_viewport.offsets, SlashViewport::default());
+}
+
+fn gutter(v: &TuiView) -> Vec<String> {
+    let card = v.geometry.card_layout.as_ref().unwrap();
+    let buf = v.test_backend().buffer();
+    (card.body.y..card.body.bottom())
+        .map(|y| buf[(card.body.right() - 1, y)].symbol().to_owned())
+        .collect()
+}
+
+#[test]
+fn slash_paging_tall() {
+    let mut v = skills_menu(&[6]);
+    let before_gutter = gutter(&v);
+    page_down(&mut v);
+    v.draw().unwrap();
+    assert_eq!(
+        (v.input.slash_index(), v.slash_viewport.offsets.desc_scroll),
+        (0, 2)
+    );
+    assert!(body_line(&v, 0).starts_with("› /zz"));
+    assert!(body_line(&v, 3).trim_end().ends_with('6'));
+    let after_gutter = gutter(&v);
+    assert_ne!(before_gutter, after_gutter);
+
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    page_down(&mut v);
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, body.x, body.y));
+    v.draw().unwrap();
+    assert_eq!(v.slash_viewport.offsets.desc_scroll, 2);
+    v.handle_crossterm(mouse_down(body.x, body.y + 2));
+    assert_eq!(v.slash_viewport.offsets.desc_scroll, 2);
+    page_up(&mut v);
+    page_up(&mut v);
+    assert_eq!(v.slash_viewport.offsets.desc_scroll, 0);
+}
+
+#[test]
+fn slash_paging_mixed() {
+    let mut v = skills_menu(&[2, 1, 2, 6, 1]);
+    v.handle_crossterm(key_code(KeyCode::Down));
+    let mut indices = Vec::new();
+    for _ in 0..4 {
+        page_down(&mut v);
+        indices.push(v.input.slash_index());
+        if indices.len() == 3 {
+            assert_eq!(v.slash_viewport.offsets.desc_scroll, 2);
+        }
+    }
+    assert_eq!(indices, [2, 3, 3, 4]);
+    page_up(&mut v);
+    assert_eq!(
+        (v.input.slash_index(), v.slash_viewport.offsets.desc_scroll),
+        (3, 0)
+    );
+    page_up(&mut v);
+    assert_eq!(v.input.slash_index(), 2);
+    page_up(&mut v);
+    assert_eq!(v.input.slash_index(), 0);
+}
+
+#[test]
+fn slash_paging_controls() {
+    let mut v = skills_menu(&[2, 1, 2, 6, 1]);
+    for _ in 0..3 {
+        v.handle_crossterm(key_code(KeyCode::Down));
+    }
+    page_down(&mut v);
+    assert_eq!(v.slash_viewport.offsets.desc_scroll, 2);
+    v.handle_crossterm(key_mod(KeyCode::Char('n'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.slash_index(), 4);
+    v.handle_crossterm(key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert_eq!(
+        (v.input.slash_index(), v.slash_viewport.offsets.desc_scroll),
+        (3, 0)
+    );
+
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    for (next, prev) in [
+        (key_code(KeyCode::Down), key_code(KeyCode::Up)),
+        (
+            mouse_scroll(MouseEventKind::ScrollDown, body.x, body.y),
+            mouse_scroll(MouseEventKind::ScrollUp, body.x, body.y),
+        ),
+    ] {
+        page_down(&mut v);
+        assert_eq!(v.slash_viewport.offsets.desc_scroll, 2);
+        v.handle_crossterm(next);
+        assert_eq!(v.input.slash_index(), 4);
+        v.handle_crossterm(prev);
+        assert_eq!(
+            (v.input.slash_index(), v.slash_viewport.offsets.desc_scroll),
+            (3, 0)
+        );
+    }
+    // A click from the old frame cannot select its first command.
+    v.handle_crossterm(mouse_down(body.x, body.y));
+    assert_eq!(v.input.slash_index(), 3);
+    v.handle_crossterm(key_code(KeyCode::Up));
+    v.draw().unwrap();
+    let hit = v.geometry.card_layout.as_ref().unwrap().row_hits[1].1;
+    v.handle_crossterm(mouse_down(hit.x, hit.y + 1));
+    assert_eq!(v.input.slash_index(), 3);
+    page_down(&mut v);
+    assert_eq!(v.slash_viewport.offsets.desc_scroll, 2);
 }

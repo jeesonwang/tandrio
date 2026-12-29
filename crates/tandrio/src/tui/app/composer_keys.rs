@@ -208,7 +208,7 @@ impl TuiView {
 
     pub(super) fn input_move_vertical(&mut self, delta: i32) {
         if self.slash_card_open() {
-            self.input.move_slash(delta);
+            self.move_slash_by(delta);
         } else if self.mention_card_open() {
             self.move_mention_selection(delta);
         } else {

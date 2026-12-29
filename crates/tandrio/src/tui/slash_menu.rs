@@ -37,6 +37,78 @@ pub(super) struct SlashLayout {
     pub rows: Vec<SlashRow>,
 }
 
+pub(super) enum PageDirection {
+    Up,
+    Down,
+}
+
+impl SlashLayout {
+    pub(super) fn page_target(&self, direction: PageDirection) -> (usize, SlashViewport) {
+        let mut viewport = self.viewport;
+        let selected = self.selected;
+        if self.page == 0 {
+            return (selected, viewport);
+        }
+
+        let last = self.heights.len() - 1;
+        let height = self.heights[selected];
+        let target = if height > self.page {
+            let end = height - self.page;
+            match direction {
+                PageDirection::Down if viewport.desc_scroll < end => {
+                    viewport.desc_scroll = (viewport.desc_scroll + self.page).min(end);
+                    return (selected, viewport);
+                }
+                PageDirection::Up if viewport.desc_scroll > 0 => {
+                    viewport.desc_scroll = viewport.desc_scroll.saturating_sub(self.page);
+                    return (selected, viewport);
+                }
+                PageDirection::Down => (selected + 1).min(last),
+                PageDirection::Up => selected.saturating_sub(1),
+            }
+        } else {
+            let mut remaining = self.page;
+            let mut top = viewport.top;
+            match direction {
+                PageDirection::Down => {
+                    // A partial command at the bottom starts the next page.
+                    while top < last && self.heights[top] <= remaining {
+                        remaining -= self.heights[top];
+                        top += 1;
+                    }
+                }
+                PageDirection::Up => {
+                    while top > 0 && self.heights[top - 1] <= remaining {
+                        remaining -= self.heights[top - 1];
+                        top -= 1;
+                    }
+                    // A taller predecessor gets a page of its own.
+                    if top == viewport.top {
+                        top = top.saturating_sub(1);
+                    }
+                }
+            }
+            top
+        };
+
+        if target == selected && height > self.page {
+            return (selected, viewport);
+        }
+        let start = SlashViewport {
+            top: target,
+            desc_scroll: 0,
+        };
+        (
+            target,
+            visible_window(&self.heights, self.page, target, start),
+        )
+    }
+
+    pub(super) fn viewport_for(&self, selected: usize) -> SlashViewport {
+        visible_window(&self.heights, self.page, selected, self.viewport)
+    }
+}
+
 fn wrap_help(help: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     for paragraph in help.split('\n') {
@@ -134,6 +206,12 @@ pub(super) fn layout(
     if total > page && width > 1 {
         width -= 1;
         (desc_col, lines, total) = measure(width);
+        // Reserving the gutter can hide help and make every command fit.
+        // Keep help collapsed when returning the unused column to the names.
+        if total <= page && desc_col == width {
+            width = body_width;
+            desc_col = body_width;
+        }
     }
     let heights: Vec<_> = lines.iter().map(Vec::len).collect();
     let viewport = visible_window(&heights, page, selected, previous);
@@ -322,6 +400,28 @@ mod tests {
         ] {
             assert!(layout(&entries, area, false, 0, SlashViewport::default()).is_none());
         }
+    }
+
+    fn check_collapsed_width(area: Rect, width: u16) {
+        let entries = [entry("/x", "one\ntwo")];
+        let l = layout(&entries, area, false, 0, SlashViewport::default()).unwrap();
+        let (card, lines) = render(&l, &entries, "/", ThemePreference::Oscura);
+        assert_eq!(l.total, 1);
+        assert!(l.rows[0].text.is_empty());
+        assert_eq!(card.body.width, width);
+        assert_eq!(card.row_hits, [(0, card.body)]);
+        assert_eq!(lines[0].width(), usize::from(width));
+        assert_eq!(lines[0].to_string().trim_end(), "› /x");
+    }
+
+    #[test]
+    fn slash_layout_reclaims_bordered_gutter_when_help_collapses() {
+        check_collapsed_width(Rect::new(0, 0, 11, 3), 9);
+    }
+
+    #[test]
+    fn slash_layout_reclaims_borderless_gutter_when_help_collapses() {
+        check_collapsed_width(Rect::new(0, 0, 24, 1), 24);
     }
 
     #[test]

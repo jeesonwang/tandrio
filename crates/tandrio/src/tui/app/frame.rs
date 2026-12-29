@@ -1184,8 +1184,28 @@ impl TuiView {
             let query = self.input.buffer();
             self.slash_viewport
                 .update(query, subagent_active, &slash_entries, layout.viewport);
+            // A queued click survives a selection-only repaint, but not a change
+            // to which command the painted rectangles identify.
+            let terminal_size = (self.width, self.height);
+            let presented_at = self
+                .painted_slash
+                .as_ref()
+                .filter(|old| {
+                    old.terminal_size == terminal_size
+                        && old.query == query
+                        && old.subagent == subagent_active
+                        && old.entries == slash_entries
+                        && self
+                            .geometry
+                            .card_layout
+                            .as_ref()
+                            .zip(card_layout.as_ref())
+                            .is_some_and(|(old, new)| old.row_hits == new.row_hits)
+                })
+                .map_or_else(Instant::now, |old| old.presented_at);
             SlashSnapshot {
-                terminal_size: (self.width, self.height),
+                presented_at,
+                terminal_size,
                 query: query.to_owned(),
                 subagent: subagent_active,
                 entries: slash_entries,
@@ -1374,11 +1394,10 @@ impl TuiView {
     }
 
     /// Measure live input without consuming hints or publishing speculative geometry.
-    pub(super) fn current_slash_layout(&self) -> Option<SlashLayout> {
-        if !self.slash_card_open() || self.width == 0 || self.height == 0 {
+    pub(super) fn current_slash_layout(&self, entries: &[SlashEntryView]) -> Option<SlashLayout> {
+        if entries.is_empty() || self.width == 0 || self.height == 0 {
             return None;
         }
-        let entries = self.slash_entries();
         let ghost = self.composer_ghost(true);
         let mut pass = self.open_rail_or_full(FrameMeasure {
             fixed_slash_rows: MAX_BODY_ROWS,
@@ -1386,7 +1405,7 @@ impl TuiView {
         });
         self.allocate_follow_cue(&mut pass);
         self.position_card(&mut pass.screen);
-        self.layout_slash(&pass.screen, &entries)
+        self.layout_slash(&pass.screen, entries)
     }
 
     fn input_measure<'a>(&self, ghost: &'a str) -> FrameMeasure<'a> {
