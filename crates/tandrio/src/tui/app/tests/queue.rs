@@ -1226,10 +1226,10 @@ fn edit_slash_enter_is_not_queue_edit() {
     v.set_input("");
     v.handle_crossterm(key('/'));
     assert!(v.slash_card_open(), "typing / must open Commands");
-    let event = v.handle_crossterm(key_enter());
-    assert!(
-        !matches!(event, Some(InputEvent::QueueEdit { .. })),
-        "slash Enter must not QueueEdit: {event:?}"
+    v.draw().unwrap();
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line("/help".into()))
     );
 }
 

@@ -48,7 +48,15 @@ impl TuiView {
         now: Instant,
         mut startup: Option<&mut crate::tui::startup_trust::TrustCard>,
     ) -> io::Result<()> {
-        let size = self.terminal.size()?;
+        let size = self.terminal.size();
+        #[cfg(test)]
+        let size = if std::mem::take(&mut self.fail_next_frame_size) {
+            Err(io::Error::other("injected terminal size failure"))
+        } else {
+            size
+        };
+        // A failed size query returns before draw_for_area can invalidate the frame.
+        let size = size.inspect_err(|_| self.painted_slash = None)?;
         let mut area = Rect::new(0, 0, size.width, size.height);
         let mut retried = false;
         while let FrameOutcome::Resized(actual) =
@@ -135,7 +143,7 @@ impl TuiView {
         let mention_open = self.mention_card_open();
         let subagent_active = self.active_subagent_view().is_some();
         let slash_entries = if slash_open {
-            slash_matches_for_scope(self.input.buffer(), &self.skill_slash, subagent_active)
+            self.slash_entries()
         } else {
             Vec::new()
         };
@@ -159,22 +167,18 @@ impl TuiView {
             rewind_rows,
             session_confirm_rows,
         } = self.overlays.layout();
-        let buffer = self.input.buffer();
-        let cursor = self.input.cursor().min(buffer.len());
-        let ghost = if self.input.has_pending_continuation() {
-            String::new()
-        } else if slash_open {
-            self.input
-                .selected_slash()
-                .map(|entry| slash_ghost(buffer, entry.command(), entry.ghost()))
-                .unwrap_or_default()
-        } else {
-            slash_argument_ghost_for_scope(buffer, cursor, subagent_active)
-        };
+        let ghost = self.composer_ghost(slash_open);
         let footer_width = self.content_cols();
-        let fixed_slash_rows = slash_entries
-            .len()
-            .min(completion_limit)
+        // Probe the maximum overlay only for Commands. The final column width
+        // determines how many rows its descriptions actually need.
+        let slash_rows = if self.question.is_some() {
+            slash_entries.len().min(completion_limit)
+        } else if slash_entries.is_empty() {
+            0
+        } else {
+            MAX_BODY_ROWS
+        };
+        let fixed_slash_rows = slash_rows
             .max(prompt_history_rows)
             .max(rewind_rows)
             .max(session_confirm_rows)
@@ -258,19 +262,10 @@ impl TuiView {
         if screen.rail.width > 0 {
             screen.transcript.width = screen.transcript.width.saturating_sub(1);
         }
-        // Measure the backdrop with its cue and queue intact so opening a
-        // picker never scrolls history. Only the visible rows below the
-        // picker should separate it from the composer.
-        if self.permission.is_none() && screen.card.height > 0 && screen.transcript.height > 0 {
-            if self.overlays.queue_yielded {
-                for band in [&mut screen.toast, &mut screen.status, &mut screen.todo_list] {
-                    band.y += screen.queue_list.height;
-                }
-                screen.queue_list = Rect::default();
-            }
-            // The toast band starts just after the hidden follow cue, even
-            // when no toast is present.
-            screen.card.y = screen.toast.y.saturating_sub(screen.card.height);
+        self.position_card(&mut screen);
+        let slash = self.layout_slash(&screen, &slash_entries);
+        if let Some(layout) = &slash {
+            screen.card = layout.outer;
         }
         // Use the last screen row only as a fallback if the popup has no usable border.
         let toast_area = if modal_toast {
@@ -403,7 +398,7 @@ impl TuiView {
         let card = self.prepare_card(
             &screen,
             screen.card.width.saturating_sub(2) as usize,
-            slash_open,
+            slash.as_ref(),
             &slash_entries,
             mention_open,
             permission_hint.is_some(),
@@ -1189,6 +1184,41 @@ impl TuiView {
         self.geometry.row_hits = queue_row_hits;
         let tasks_sync = tasks_sync_out.and_then(|slot| slot.lock().ok().and_then(|guard| *guard));
         let toast_visible = toast_area.height > 0;
+        self.painted_slash = slash.map(|layout| {
+            let query = self.input.buffer();
+            self.slash_viewport
+                .update(query, subagent_active, &slash_entries, layout.viewport);
+            // A queued click survives a selection-only repaint, but not a change
+            // to which command the painted rectangles identify.
+            let terminal_size = (self.width, self.height);
+            let presented_at = self
+                .painted_slash
+                .as_ref()
+                .filter(|old| {
+                    old.terminal_size == terminal_size
+                        && old.query == query
+                        && old.subagent == subagent_active
+                        && old.entries == slash_entries
+                        && self
+                            .geometry
+                            .card_layout
+                            .as_ref()
+                            .zip(card_layout.as_ref())
+                            .is_some_and(|(old, new)| old.row_hits == new.row_hits)
+                })
+                .map_or_else(Instant::now, |old| old.presented_at);
+            SlashSnapshot {
+                presented_at,
+                terminal_size,
+                query: query.to_owned(),
+                subagent: subagent_active,
+                entries: slash_entries,
+                layout,
+            }
+        });
+        if !slash_open {
+            self.reset_slash_viewport();
+        }
         self.commit_frame(FrameCommit {
             chrome,
             modal_list,
@@ -1315,6 +1345,71 @@ impl TuiView {
             pass.screen = self.allocate_status_and_queue(&pass.request);
         }
         cue_active
+    }
+
+    fn composer_ghost(&self, slash_open: bool) -> String {
+        let subagent_active = self.active_subagent_view().is_some();
+        let buffer = self.input.buffer();
+        let cursor = self.input.cursor().min(buffer.len());
+        if self.input.has_pending_continuation() {
+            String::new()
+        } else if slash_open {
+            self.input
+                .selected_slash()
+                .map(|entry| slash_ghost(buffer, entry.command(), entry.ghost()))
+                .unwrap_or_default()
+        } else {
+            slash_argument_ghost_for_scope(buffer, cursor, subagent_active)
+        }
+    }
+
+    fn position_card(&self, screen: &mut ScreenLayout) {
+        // Measure the backdrop with its cue and queue intact so opening a
+        // picker never scrolls history. Only the visible rows below the
+        // picker should separate it from the composer.
+        if self.permission.is_none() && screen.card.height > 0 && screen.transcript.height > 0 {
+            if self.overlays.queue_yielded {
+                for band in [&mut screen.toast, &mut screen.status, &mut screen.todo_list] {
+                    band.y += screen.queue_list.height;
+                }
+                screen.queue_list = Rect::default();
+            }
+            // The toast band starts just after the hidden follow cue, even
+            // when no toast is present.
+            screen.card.y = screen.toast.y.saturating_sub(screen.card.height);
+        }
+    }
+
+    fn layout_slash(
+        &self,
+        screen: &ScreenLayout,
+        entries: &[SlashEntryView],
+    ) -> Option<SlashLayout> {
+        if entries.is_empty() || self.question.is_some() {
+            return None;
+        }
+        slash_menu::layout(
+            entries,
+            screen.card,
+            screen.mode == LayoutMode::SlashTiny,
+            self.input.slash_index(),
+            self.slash_offsets(entries),
+        )
+    }
+
+    /// Measure live input without consuming hints or publishing speculative geometry.
+    pub(super) fn current_slash_layout(&self, entries: &[SlashEntryView]) -> Option<SlashLayout> {
+        if entries.is_empty() || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let ghost = self.composer_ghost(true);
+        let mut pass = self.open_rail_or_full(FrameMeasure {
+            fixed_slash_rows: MAX_BODY_ROWS,
+            ..self.input_measure(&ghost)
+        });
+        self.allocate_follow_cue(&mut pass);
+        self.position_card(&mut pass.screen);
+        self.layout_slash(&pass.screen, entries)
     }
 
     fn input_measure<'a>(&self, ghost: &'a str) -> FrameMeasure<'a> {

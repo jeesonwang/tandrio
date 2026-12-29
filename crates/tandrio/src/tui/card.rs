@@ -8,7 +8,6 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use super::search_highlight::{highlighted_spans, subsequence_indices};
 use super::wrap_display;
 use crate::config::ThemePreference;
 #[cfg(test)]
@@ -481,7 +480,7 @@ impl ScreenLayout {
     }
 }
 
-fn rgb(c: (u8, u8, u8)) -> Color {
+pub(super) fn rgb(c: (u8, u8, u8)) -> Color {
     Color::Rgb(c.0, c.1, c.2)
 }
 
@@ -859,59 +858,6 @@ pub(crate) fn wrap_card_lines(text: &str, inner_width: usize) -> Vec<String> {
         return Vec::new();
     }
     wrap_display(text, inner_width)
-}
-
-pub(crate) fn slash_row(
-    theme: ThemePreference,
-    command: &str,
-    help: &str,
-    selected: bool,
-    inner_width: usize,
-    show_help: bool,
-    query: &str,
-) -> Line<'static> {
-    let colors = theme.colors();
-    if inner_width == 0 {
-        return Line::default();
-    }
-    let marker = if selected { "› " } else { "  " };
-    let command_text = format!("{marker}{command}");
-    let command_shown = truncate_width(&command_text, inner_width);
-    let needle = query.strip_prefix('/').unwrap_or(query);
-    let indices: Vec<_> = if needle.is_empty() {
-        Vec::new()
-    } else {
-        subsequence_indices(command.strip_prefix('/').unwrap_or(command), needle)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|index| index + marker.chars().count() + usize::from(command.starts_with('/')))
-            .collect()
-    };
-    let mut spans = highlighted_spans(
-        theme,
-        &command_text,
-        &command_shown,
-        &indices,
-        Style::default().fg(rgb(colors.fg)),
-    );
-    if show_help && !help.is_empty() {
-        let used = UnicodeWidthStr::width(command_shown.as_str());
-        let budget = inner_width.saturating_sub(used.saturating_add(1));
-        if budget > 0 {
-            let help = super::modal_window::truncate_ellipsis(help, budget);
-            if !help.is_empty() {
-                spans.push(Span::styled(
-                    format!(" {help}"),
-                    Style::default().fg(rgb(if selected {
-                        colors.fg_secondary
-                    } else {
-                        colors.dim
-                    })),
-                ));
-            }
-        }
-    }
-    Line::from(spans)
 }
 
 pub(crate) fn mention_row(
@@ -2630,30 +2576,6 @@ mod tests {
         assert_eq!(state.body_scroll, 12);
         state.scroll_by(-8, 8, 20);
         assert_eq!(state.body_scroll, 4);
-    }
-
-    #[test]
-    fn slash_help_marks_truncation_without_splitting_graphemes() {
-        for (width, expected) in [
-            (4, "› /x"),
-            (6, "› /x …"),
-            (7, "› /x …"),
-            (8, "› /x 中…"),
-            (9, "› /x 中e\u{301}…"),
-            (10, "› /x 中e\u{301}文"),
-        ] {
-            let line = slash_row(
-                ThemePreference::Oscura,
-                "/x",
-                "中e\u{301}文",
-                true,
-                width,
-                true,
-                "/",
-            );
-            assert_eq!(line.to_string(), expected, "width {width}");
-            assert!(line.width() <= width);
-        }
     }
 
     #[test]

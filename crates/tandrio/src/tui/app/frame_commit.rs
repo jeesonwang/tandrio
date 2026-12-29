@@ -67,6 +67,7 @@ impl TuiView {
     }
 
     pub(super) fn invalidate_unpainted_frame(&mut self) {
+        self.painted_slash = None;
         if let Some(picker) = self.overlays.permissions.as_mut() {
             picker.note_frame(None);
         }
