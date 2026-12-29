@@ -75,6 +75,38 @@ fn todos(v: &mut TuiView) {
 }
 
 #[test]
+fn selected_command_and_user_timestamp_have_readable_contrast() {
+    let mut v = view(100, 28);
+    v.set_show_timestamps(ShowTimestamps::On);
+    v.echo_user("original prompt");
+    v.handle_crossterm(key('/'));
+    for theme in [
+        ThemePreference::Oscura,
+        ThemePreference::Terminal,
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
+        v.set_theme(theme);
+        v.draw().unwrap();
+        let colors = theme.colors();
+        for (row, text, bg) in [
+            ("/help", "Browse commands", colors.slash_sel),
+            ("original prompt", ":", colors.user_bg),
+        ] {
+            let cell = cell_of_text(&v, find_row(&v, row).unwrap(), text);
+            assert_eq!(cell.bg, rgb(bg));
+            let Color::Rgb(r, g, b) = cell.fg else {
+                panic!("missing {text} foreground in {theme:?}");
+            };
+            crate::tui::theme::assert_readable_contrast(theme, (r, g, b), bg);
+        }
+        let new = find_row(&v, "/new").unwrap();
+        assert_eq!(fg_of_text(&v, new, "Start a new"), rgb(colors.dim));
+    }
+}
+
+#[test]
 fn idle_commands_and_model_picker() {
     let mut v = view(80, 24);
     v.draw().unwrap();

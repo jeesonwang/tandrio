@@ -2675,7 +2675,7 @@ fn slash_card_click_selects_without_executing() {
 }
 
 #[test]
-fn slash_card_highlights_matching_characters_and_dims_help() {
+fn slash_card_highlights_matching_characters_and_uses_secondary_selected_help() {
     let mut v = TuiView::headless_for_test(80, 24);
     for c in "/res".chars() {
         assert!(v.handle_crossterm(key(c)).is_none());
@@ -2696,7 +2696,7 @@ fn slash_card_highlights_matching_characters_and_dims_help() {
         assert_eq!(cell.fg, rgb(if matched { ACCENT_PRIMARY } else { FG }));
         assert_eq!(cell.modifier.contains(Modifier::BOLD), matched);
     }
-    assert_eq!(buffer[(help_x, row)].fg, rgb(DIM));
+    assert_eq!(buffer[(help_x, row)].fg, rgb(v.theme.colors().fg_secondary));
     assert_eq!(
         buffer[(command_x, row)].bg,
         rgb(super::super::super::SLASH_SEL)

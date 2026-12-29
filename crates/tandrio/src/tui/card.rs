@@ -886,7 +886,11 @@ pub(crate) fn slash_row(
             if !help.is_empty() {
                 spans.push(Span::styled(
                     format!(" {help}"),
-                    Style::default().fg(rgb(colors.dim)),
+                    Style::default().fg(rgb(if selected {
+                        colors.fg_secondary
+                    } else {
+                        colors.dim
+                    })),
                 ));
             }
         }
