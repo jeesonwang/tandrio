@@ -33,6 +33,11 @@ jobs:
           print(f'Verified tag {tag} == version {version}')
           "
 
+  # Tag pushes do not run the main branch CI. Verify both platforms before publishing.
+  ci:
+    needs: verify-version
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build (${{ matrix.target }})
     needs: [verify-version]
@@ -116,7 +121,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, ci]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -129,6 +134,7 @@ jobs:
             scripts/install/install.sh
       - uses: actions/download-artifact@v4
         with:
+          pattern: tandrio-*
           path: dist
           merge-multiple: true
       - name: Generate SHA256 checksums

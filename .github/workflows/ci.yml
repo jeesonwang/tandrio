@@ -11,6 +11,7 @@ on:
   pull_request:
     paths-ignore: *docs_only
   workflow_dispatch:
+  workflow_call:
   schedule:
     - cron: "0 3 * * *"
 
@@ -18,8 +19,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  # Each push covers a distinct diff. Sharing a group can drop pending runs too.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: 0
@@ -106,12 +108,11 @@ jobs:
 
   test:
     needs: changes
-    name: Test (${{ matrix.os }} / ${{ matrix.shard.name }})
+    name: Test (${{ matrix.os }} / ${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
-        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
+        include: ${{ fromJSON(needs.changes.outputs.shards) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -121,7 +122,8 @@ jobs:
           toolchain: "1.88.0"
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ matrix.os }}-${{ matrix.shard.name }}
+          # The PR smoke target uses the App dependencies cached by main.
+          shared-key: ${{ matrix.os }}-${{ matrix.name == 'smoke' && 'app' || matrix.name }}
       - name: Install ripgrep and lld (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -132,20 +134,38 @@ jobs:
         run: command -v rg >/dev/null || brew install ripgrep
       - name: Fetch locked workspace dependencies
         run: cargo fetch --locked
-      - name: Run shard unit, integration, and doc tests
+      - name: Run selected Rust tests
         id: tests
         shell: bash
         env:
-          PACKAGES: ${{ matrix.shard.packages }}
+          PACKAGES: ${{ matrix.packages }}
+          SHARD: ${{ matrix.name }}
           TEST_THREADS: ${{ runner.os == 'Linux' && '4' || '2' }}
         run: |
           read -r -a packages <<< "$PACKAGES"
-          cargo test --locked --no-fail-fast --timings "${packages[@]}" -- --test-threads="$TEST_THREADS" 2>&1 |
+          filters=()
+          if [[ "$SHARD" == smoke ]]; then
+            filters=(acp_helper:: acp_login:: worktree_cli::)
+          fi
+          cargo test --locked --no-fail-fast --timings "${packages[@]}" -- --test-threads="$TEST_THREADS" "${filters[@]}" 2>&1 |
             tee "$RUNNER_TEMP/cargo-test.log"
+          for filter in "${filters[@]}"; do
+            if ! grep -Eq "^test ${filter}.* \.\.\. ok" "$RUNNER_TEMP/cargo-test.log"; then
+              echo "::error::No passing macOS smoke tests for $filter"
+              exit 1
+            fi
+          done
+      - name: Verify macOS CLI and helpers
+        if: matrix.name == 'smoke'
+        run: |
+          target/debug/tandrio --version
+          target/debug/tandrio --help >/dev/null
+          test -x target/debug/tandrio-acp-helper
+          test -x target/debug/tandrio-acp-workspace
       - name: Summarize completed test suites
         if: always() && steps.tests.outcome != 'skipped'
         env:
-          SHARD: ${{ matrix.shard.name }}
+          SHARD: ${{ matrix.name }}
           RESULT: ${{ steps.tests.outcome }}
         run: |
           echo "### $RUNNER_OS / $SHARD ($RESULT)" >> "$GITHUB_STEP_SUMMARY"
@@ -154,7 +174,7 @@ jobs:
         if: always() && steps.tests.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
-          name: cargo-timings-${{ matrix.os }}-${{ matrix.shard.name }}
+          name: cargo-timings-${{ matrix.os }}-${{ matrix.name }}
           path: target/cargo-timings/cargo-timing.html
           if-no-files-found: warn
           retention-days: 7
