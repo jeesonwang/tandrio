@@ -85,7 +85,7 @@ impl Scene {
                 }) {
                     break response.clone();
                 }
-                self.rig.collect().await;
+                self.rig.receive_frames().await;
                 self.ingest();
                 assert!(!self.rig.trace().closed, "EOF waiting for typed {id:?}");
             }
@@ -193,7 +193,7 @@ impl Scene {
                 {
                     break frame.clone();
                 }
-                self.rig.collect().await;
+                self.rig.receive_frames().await;
                 self.ingest();
                 assert!(!self.rig.trace().closed, "EOF before idle");
             }

@@ -1743,6 +1743,9 @@ impl PromptRig {
     pub async fn collect(&mut self) -> Vec<Value> {
         self.rig.collect().await
     }
+    pub async fn receive_frames(&mut self) {
+        self.rig.receive_frames().await;
+    }
     pub async fn close_client(&mut self) {
         self.rig.close_client().await;
     }

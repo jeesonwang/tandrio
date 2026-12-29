@@ -2233,17 +2233,20 @@ async fn drive_without_frames(rig: &mut AcpTestRig, script: &Script, done: impl 
 async fn drive_until(rig: &mut AcpTestRig, script: &Script, done: impl Fn() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        rig.collect().await;
         answer(rig, script).await;
         if done() {
             rig.collect().await;
             answer(rig, script).await;
             return;
         }
-        if tokio::time::Instant::now() > deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             panic!("terminal rpc stalled: {}", trace_text(rig));
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Task snapshots and held replies can change without a new frame.
+        let _ = rig
+            .receive_before(deadline.min(now + Duration::from_millis(200)))
+            .await;
     }
 }
 

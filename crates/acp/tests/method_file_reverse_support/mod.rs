@@ -427,7 +427,7 @@ impl Scene {
                 }) {
                     break response.clone();
                 }
-                self.rig.collect().await;
+                self.rig.receive_frames().await;
                 self.ingest();
                 self.service().await;
                 assert!(

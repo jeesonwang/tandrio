@@ -296,7 +296,7 @@ impl Capture {
                     break response;
                 }
                 assert!(!self.rig.trace().closed, "EOF before {method} {id:?}");
-                self.rig.collect().await;
+                self.rig.receive_frames().await;
                 self.ingest();
             }
         })

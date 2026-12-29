@@ -107,7 +107,7 @@ async fn received_exchange(rig: &mut AcpTestRig, id: &RpcId, method: &str, param
             }) {
                 break response.clone();
             }
-            rig.collect().await;
+            rig.receive_frames().await;
             assert!(
                 !rig.trace().closed,
                 "connection closed before auth response"
@@ -299,6 +299,9 @@ async fn close(mut rig: AcpTestRig) {
     .await
     .expect("auth test EOF");
     assert!(rig.observed_clean_eof());
+    actual_ledger(&rig)
+        .validate()
+        .expect("auth exchanges through EOF");
     rig.join_agent().await;
 }
 
@@ -322,7 +325,7 @@ async fn missing_initialize_is_not_an_advertisement(source: Arc<MemorySource>) {
                     break response.clone();
                 }
                 assert!(!rig.trace().closed, "closed before startup rejection");
-                rig.collect().await;
+                rig.receive_frames().await;
             }
         })
         .await

@@ -434,6 +434,7 @@ impl Peer {
         }
     }
 
+    /// Observe a quiet period, e.g. to detect unexpected or duplicate frames.
     pub async fn collect(&mut self) -> Vec<Value> {
         let start = self.trace.frames.len();
         let idle = Duration::from_millis(200);
@@ -442,6 +443,22 @@ impl Peer {
             Ok(true)
         ) {}
         self.trace.frames[start..].to_vec()
+    }
+
+    /// Wait for progress, then dispatch only the backlog already available.
+    /// The caller owns the overall deadline and must recheck its predicate.
+    /// There is no suspension point between dispatch and returning the batch.
+    pub async fn receive_batch(&mut self) -> bool {
+        if self.trace.closed || !self.receive_one().await {
+            return false;
+        }
+        // An active producer must not starve the caller or its deadline.
+        for _ in 0..self.incoming.len() {
+            if !self.receive_ready() {
+                break;
+            }
+        }
+        true
     }
 
     /// Dispatch one physical frame through the normal trace and response buffer.

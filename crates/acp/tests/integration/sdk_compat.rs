@@ -302,17 +302,33 @@ async fn sdk_batch_does_not_deadlock() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sdk_payload_is_not_logged_or_echoed() {
+    // The SDK emits traces from worker threads, so its global TRACE subscriber
+    // must live for the entire exchange, but only in this test's process.
+    if crate::run_isolated_child_if_parent(
+        "TANDRIO_ISOLATED_ACP_SDK_PRIVACY",
+        "sdk_compat::sdk_payload_is_not_logged_or_echoed",
+    )
+    .await
+    {
+        assert!(
+            !sdk_wire::canary_subscriber_active(),
+            "TRACE leaked into the parent"
+        );
+        return;
+    }
     let secret_canary = "nb-secret-canary-9f3c1a7e";
     let diagnostics_or_parse_error = SdkWireRig::malformed_secret(secret_canary).await;
     assert!(
         !diagnostics_or_parse_error.contains(secret_canary),
         "parse error or trace leaked the canary: {diagnostics_or_parse_error}"
     );
+    sdk_wire::assert_worker_trace_captured().await;
     let prompt_and_notification = SdkWireRig::logged_payload(secret_canary).await;
     assert!(
         !prompt_and_notification.contains(secret_canary),
         "prompt or notification leaked the canary: {prompt_and_notification}"
     );
+    sdk_wire::assert_worker_trace_captured().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

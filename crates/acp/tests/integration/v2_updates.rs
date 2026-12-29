@@ -162,11 +162,10 @@ async fn drive_until_idle(gateway: &mut AcpTestRig, idles_needed: usize) {
             return;
         }
         assert!(
-            Instant::now() < deadline,
+            gateway.receive_before(deadline).await,
             "idle was not reached: {}",
             serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
         );
-        gateway.collect().await;
     }
 }
 
@@ -286,6 +285,7 @@ async fn v2_acceptance_and_upserts() {
         .call("session/prompt", prompt(&session, "live echo"))
         .await;
     drive_until_idle(&mut gateway, 1).await;
+    gateway.collect().await; // Include late duplicates in the upsert checks.
     let trace = gateway.trace().clone();
     let updates = session_updates(&trace);
     let live_user = updates
@@ -520,6 +520,7 @@ async fn v2_acceptance_and_upserts() {
         .await;
     assert!(second["result"]["messageId"].is_string(), "{second}");
     drive_until_idle(&mut gateway, 3).await;
+    gateway.collect().await; // A second idle after the last turn is a failure.
     let queued_updates = session_updates(gateway.trace());
     let agent_text = |update: &Value, needle: &str| {
         matches!(
@@ -625,11 +626,10 @@ async fn v2_cancelled_todo_is_plan_status_cancelled() {
             return;
         }
         assert!(
-            Instant::now() < deadline,
+            gateway.receive_before(deadline).await,
             "cancelled plan entry was not sent: {}",
             serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
         );
-        gateway.collect().await;
     }
 }
 
@@ -692,11 +692,10 @@ async fn background_output_releases_content(start_next_turn: bool) {
             break;
         }
         assert!(
-            Instant::now() < deadline,
+            gateway.receive_before(deadline).await,
             "idle was not reached before background output: {}",
             serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
         );
-        gateway.collect().await;
     }
     if start_next_turn {
         let response = gateway
@@ -1833,6 +1832,7 @@ async fn v2_output_barrier_waits_for_writer(cancel: bool, fail: bool) {
     writer.blocked.store(false, Ordering::SeqCst);
     writer.waker.wake();
     drive_until_idle(&mut gateway, 1).await;
+    gateway.collect().await; // Include any output or sample after idle.
     let updates = session_updates(gateway.trace());
     let idle = updates
         .iter()
@@ -1990,8 +1990,10 @@ async fn v2_get_task_output_waits_for_background_output_to_be_written() {
         }) {
             break;
         }
-        assert!(Instant::now() < deadline, "get_task_output did not start");
-        gateway.collect().await;
+        assert!(
+            gateway.receive_before(deadline).await,
+            "get_task_output did not start"
+        );
     }
     assert!(
         tasks.snapshot(&task_id).unwrap().status.is_running(),
@@ -2026,6 +2028,7 @@ async fn v2_get_task_output_waits_for_background_output_to_be_written() {
     writer.blocked.store(false, Ordering::SeqCst);
     writer.waker.wake();
     drive_until_idle(&mut gateway, 1).await;
+    gateway.collect().await; // Detect duplicate background bytes after idle.
     assert_eq!(scripts.submits(), 3);
     let bytes = session_updates(gateway.trace())
         .iter()
