@@ -278,6 +278,41 @@ fn todo_retries_keep_the_original_hint_deadline_and_other_notices() {
 }
 
 #[test]
+fn todo_expansion_hint_expires_when_the_list_opens_or_disappears() {
+    for (width, height) in [(120, 36), (55, 24), (55, 11)] {
+        let mut v = completed_reply_with_todos();
+        resize_view(&mut v, 55, 11);
+        v.set_input("one\ntwo");
+        v.draw().unwrap();
+        v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Resize to expand todos"));
+        if height == 11 {
+            v.clear_todos();
+            v.draw().unwrap();
+            assert!(v.geometry.todo_list_area.is_empty());
+        } else {
+            resize_view(&mut v, width, height);
+            assert!(
+                v.geometry.todo_list_area.height >= 3,
+                "{}",
+                v.test_backend()
+            );
+        }
+        assert!(
+            !buffer_has(&v, "Resize to expand todos"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(v.toast.is_none());
+        assert_eq!(v.input_text(), "one\ntwo");
+        v.show_toast("Keep error", Duration::from_secs(5), ToastKind::Danger);
+        resize_view(&mut v, 80, 24);
+        assert!(buffer_has(&v, "Keep error"));
+    }
+}
+
+#[test]
 fn completed_reply_with_todos_across_the_rail_breakpoint() {
     let mut v = completed_reply_with_todos();
     for (width, height) in [(78, 24), (77, 24), (40, 12), (55, 14)] {

@@ -811,9 +811,7 @@ impl TuiView {
         if self.todo_hidden || auto_compact {
             // The previous hint must not consume the last row needed to
             // expand. Keep its original deadline if the list still won't fit.
-            let hint = self
-                .toast
-                .take_if(|toast| toast.source == notifications::NoticeSource::TodoExpansion);
+            let hint = self.take_todo_expansion_hint();
             if !self.todos.is_empty()
                 && self.geometry.rail_area.is_empty()
                 && !self.stacked_todos_can_expand()

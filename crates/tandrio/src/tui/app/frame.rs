@@ -171,7 +171,6 @@ impl TuiView {
         } else {
             slash_argument_ghost_for_scope(buffer, cursor, subagent_active)
         };
-        let modal_toast = self.modal_toast_reserved();
         let footer_width = self.content_cols();
         let fixed_slash_rows = slash_entries
             .len()
@@ -211,7 +210,22 @@ impl TuiView {
             card_footer_rows,
             ghost: &ghost,
         };
+        // A resize may already have opened the list, including in the rail.
+        // Don't let the hint itself keep the list compact at the breakpoint.
+        let hint = self.take_todo_expansion_hint();
         let mut pass = self.open_rail_or_full(measure);
+        if let Some(hint) = hint.filter(|_| {
+            !self.todos.is_empty()
+                && pass.screen.todo_list.height < 3
+                && !pass
+                    .rail_frame
+                    .as_ref()
+                    .is_some_and(|rail| rail.todo == RailTodoMode::Card)
+        }) {
+            self.toast = Some(hint);
+            pass = self.open_rail_or_full(measure);
+        }
+        let modal_toast = self.modal_toast_reserved();
         self.frame_stack_cols = Some(pass.column_width);
         self.rail_budget_height = pass.rail_budget_height;
         self.rail_layout_suppressed = pass.rail_layout_suppressed;
