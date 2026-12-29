@@ -1,5 +1,10 @@
 use std::path::Path;
 
+use icu_properties::props::{
+    CanonicalCombiningClass, Emoji, EmojiModifier, ExtendedPictographic, JoiningType, Script,
+    UnifiedIdeograph,
+};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, ToolDisplayData};
 
 use super::render_generic;
@@ -87,30 +92,71 @@ fn show_controls(text: &mut String) {
     *text = shown;
 }
 
-// Diff text can contain shaped words and emoji. Keep isolated formatting
-// characters visible, and leave the stricter path and label policy intact.
+// Non-whitespace neighbors alone do not establish a shaping context: an
+// invisible edit to an ordinary key or identifier must remain reviewable.
 fn attached_diff_modifier(text: &str, offset: usize, c: char) -> bool {
-    let selector = |ch| {
-        matches!(
-            ch,
-            '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
-        )
+    let before = &text[..offset];
+    let after = &text[offset + c.len_utf8()..];
+    let Some(left) = before.chars().next_back() else {
+        return false;
     };
-    let base = |ch: char| !ch.is_whitespace() && !tools::needs_terminal_escape(ch);
-    let mut before = text[..offset].chars().rev().peekable();
-    if selector(c) {
-        return before.next().is_some_and(base);
+    match c {
+        '\u{fe0e}' | '\u{fe0f}' => match left {
+            '#' | '*' | '0'..='9' => c == '\u{fe0f}' && after.starts_with('\u{20e3}'),
+            _ => CodePointSetData::new::<Emoji>().contains(left),
+        },
+        '\u{fe00}'..='\u{fe02}' | '\u{e0100}'..='\u{e01ef}' => {
+            CodePointSetData::new::<UnifiedIdeograph>().contains(left)
+        }
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => {
+            left.is_alphabetic() && CodePointMapData::<Script>::new().get(left) == Script::Mongolian
+        }
+        '\u{200c}' | '\u{200d}' => {
+            let Some(right) = after.chars().next() else {
+                return false;
+            };
+            if c == '\u{200d}' && emoji_join(before, right) {
+                return true;
+            }
+            if CodePointMapData::<CanonicalCombiningClass>::new().get(left)
+                == CanonicalCombiningClass::Virama
+            {
+                let script = CodePointMapData::<Script>::new();
+                return right.is_alphabetic() && script.get(left) == script.get(right);
+            }
+            cursive_join(before, after)
+        }
+        _ => false,
     }
-    if !matches!(c, '\u{200c}' | '\u{200d}') {
+}
+
+fn emoji_join(before: &str, right: char) -> bool {
+    let pictographic = CodePointSetData::new::<ExtendedPictographic>();
+    if !pictographic.contains(right) {
         return false;
     }
-    // An emoji variation selector can sit between the base and the joiner.
-    before.next_if(|&ch| selector(ch));
-    before.next().is_some_and(base)
-        && text[offset + c.len_utf8()..]
-            .chars()
-            .next()
-            .is_some_and(base)
+    let mut left = before.chars().rev().peekable();
+    left.next_if(|&ch| CodePointSetData::new::<EmojiModifier>().contains(ch));
+    left.next_if_eq(&'\u{fe0f}');
+    left.next().is_some_and(|ch| pictographic.contains(ch))
+}
+
+fn cursive_join(before: &str, after: &str) -> bool {
+    use JoiningType as J;
+    let joining = CodePointMapData::<J>::new();
+    // Diacritics are transparent to cursive joining, but terminal controls
+    // and other escaped characters interrupt the displayed word.
+    let neighbor = |ch| {
+        let kind = joining.get(ch);
+        (kind != J::Transparent || tools::needs_terminal_escape(ch)).then_some(kind)
+    };
+    matches!(
+        before.chars().rev().find_map(neighbor),
+        Some(J::LeftJoining | J::DualJoining | J::JoinCausing)
+    ) && matches!(
+        after.chars().find_map(neighbor),
+        Some(J::RightJoining | J::DualJoining | J::JoinCausing)
+    )
 }
 
 fn display_lines(display: &EditDisplay) -> Vec<ToolLogicalLine> {
@@ -424,6 +470,38 @@ mod tests {
 
     fn row_text(line: &ToolLogicalLine) -> String {
         line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    #[test]
+    fn edit_diff_reveals_invisible_changes_in_json_keys_and_values() {
+        let mut display = sample_update_display();
+        display.path = "settings.json".into();
+        display.hunks[0].lines[0].text = r#"{"userName":"admin","id":"A"}"#.into();
+        let changed = "{\"user\u{200c}Name\":\"ad\u{200d}min\",\"id\":\"A\u{fe0f}\"}";
+        display.hunks[0].lines[1].text = changed.into();
+        let lines = render_edit(&display);
+        assert_eq!(row_text(&lines[0]), r#"1 - {"userName":"admin","id":"A"}"#);
+        assert_eq!(
+            row_text(&lines[1]),
+            r#"1 + {"user⟨U+200C⟩Name":"ad⟨U+200D⟩min","id":"A⟨U+FE0F⟩"}"#
+        );
+        assert_eq!(display.hunks[0].lines[1].text, changed);
+    }
+
+    #[test]
+    fn edit_diff_distinguishes_shaping_from_unrelated_hidden_modifiers() {
+        let mut display = sample_update_display();
+        display.path = "unicode.txt".into();
+        let shaped = "👩🏽\u{200d}💻 1\u{fe0f}\u{20e3} بَ\u{200c}ب क्\u{200d}ष";
+        display.hunks[0].lines[0].text = shaped.into();
+        display.hunks[0].lines[1].text =
+            "x\u{e0100} 文\u{200d}字 👩\u{200c}💻 A\u{200d}💻 1\u{fe0f} X\u{180b}".into();
+        let lines = render_edit(&display);
+        assert_eq!(row_text(&lines[0]), format!("1 - {shaped}"));
+        assert_eq!(
+            row_text(&lines[1]),
+            "1 + x⟨U+E0100⟩ 文⟨U+200D⟩字 👩⟨U+200C⟩💻 A⟨U+200D⟩💻 1⟨U+FE0F⟩ X⟨U+180B⟩"
+        );
     }
 
     #[test]
