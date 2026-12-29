@@ -1,8 +1,8 @@
 # Tandrio TUI baselines
 
-These are **current behavior** snapshots from the Ratatui test backend at
-`03985ba5`. They capture the shipped layout, including known limitations.
-The proposed redesign is outside this baseline.
+These are **current behavior** snapshots from the Ratatui test backend.
+Commit `4a3c4de8` preserves the original frames from `03985ba5`. Each UI fix
+updates only the affected frames.
 
 Each file is one complete frame. The filename includes the terminal dimensions
 in columns × rows. The `01|` prefix is a one-based row number outside the
@@ -19,8 +19,9 @@ support and disable line wrapping to inspect a frame.
 | `edit-restricted`, `edit-session`, `edit-denied` | Pending edit with todos, wide diff, then rejection of that edit |
 | `provider-error` | Wrapped error and an editable draft after a failed turn |
 
-The compact todo frame currently hides the reply body. The restricted edit
-frame leaves no diff visible. The wide edit header currently says `running`
+The restricted edit frame yields the sidebar to the pending diff and restores
+it after review. The compact todo frame currently hides the reply body.
+The edit header currently says `running`
 during review and `failed` after rejection. Review these frames when addressing
 those issues. They record what changed without prescribing future behavior.
 

@@ -1,4 +1,4 @@
-use super::super::card::ScreenLayout;
+use super::super::card::{compact_edit_review, ScreenLayout, EDIT_PREVIEW_ROWS};
 use super::super::rail::activity::RailGroupKind;
 use super::super::rail::{
     plan_rail, RailBlock, RailChanges, RailControl, RailFrame, RailInput, RailTodoMode,
@@ -280,15 +280,6 @@ impl TuiView {
             screen.toast
         };
         let overlay_area = self.overlay_area_for(screen.rail);
-        // Keep the pending diff in the uncovered transcript viewport.
-        if self
-            .permission
-            .as_ref()
-            .is_some_and(|state| state.edit_preview)
-            && screen.card.y >= screen.transcript.y
-        {
-            screen.transcript.height = screen.card.y.saturating_sub(screen.transcript.y);
-        }
         let previous_queue_area = self.geometry.queue_list_area;
         self.geometry.queue_list_area = screen.queue_list;
         let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
@@ -318,7 +309,18 @@ impl TuiView {
         let page = screen.transcript.height;
         let total = self.scrollback.total_lines();
         let max_off = total.saturating_sub(page as usize);
-        let follow_off = self.scrollback.follow_offset(page as usize);
+        // A trailing inter-entry gap must not displace a changed line during review.
+        let follow_off = if self
+            .permission
+            .as_ref()
+            .is_some_and(|card| card.edit_preview)
+        {
+            self.scrollback
+                .last_content_end()
+                .saturating_sub(page as usize)
+        } else {
+            self.scrollback.follow_offset(page as usize)
+        };
         let offset = if follow {
             follow_off
         } else {
@@ -1289,11 +1291,42 @@ impl TuiView {
     }
 
     fn open_rail_or_full(&self, measure: FrameMeasure<'_>) -> FramePass {
+        let mut pass = self.measure_panels(&measure);
+        let Some(edit) = self.permission.as_ref().filter(|state| state.edit_preview) else {
+            return pass;
+        };
+        // Measure the uncovered viewport before restoring scroll anchors. The
+        // same pass is used for painting, hit testing and approval validation.
+        let preview_rows =
+            |screen: &ScreenLayout| screen.card.y.saturating_sub(screen.transcript.y);
+        if preview_rows(&pass.screen) < EDIT_PREVIEW_ROWS
+            && (pass.screen.rail.width > 0 || pass.screen.todo_list.height > 0)
+        {
+            pass = self.allocate_frame(&measure, measure.footer_width, 0, 0);
+            pass.rail_layout_suppressed = true;
+        }
+        pass.screen.transcript.height = preview_rows(&pass.screen);
+        if pass.screen.transcript.height < EDIT_PREVIEW_ROWS
+            && edit.focus == PermissionFocus::Review
+            && !edit.guidance_active
+            && self.input.is_empty()
+            && self.input.image_spans().is_empty()
+            && pass.request.queue_list_rows == 0
+            && pass.request.toast_rows == 0
+        {
+            if let Some(compact) = compact_edit_review(&pass.request) {
+                pass.screen = compact;
+            }
+        }
+        pass
+    }
+
+    fn measure_panels(&self, measure: &FrameMeasure<'_>) -> FramePass {
         let todo_rows = self.todo_list_row_budget();
         let Some(stack) = self.candidate_stack_width() else {
-            return self.allocate_frame(&measure, measure.footer_width, 0, todo_rows);
+            return self.allocate_frame(measure, measure.footer_width, 0, todo_rows);
         };
-        let mut trial = self.allocate_frame(&measure, stack, 30, 0);
+        let mut trial = self.allocate_frame(measure, stack, 30, 0);
         let planned = self.plan_rail_at(trial.screen.rail.height);
         trial.rail_budget_height = trial.screen.rail.height;
         if trial.screen.mode == LayoutMode::Normal && !planned.closed && trial.screen.rail.width > 0
@@ -1306,7 +1339,7 @@ impl TuiView {
         FramePass {
             rail_budget_height: trial.rail_budget_height,
             rail_layout_suppressed: trial.screen.mode != LayoutMode::Normal,
-            ..self.allocate_frame(&measure, measure.footer_width, 0, todo_rows)
+            ..self.allocate_frame(measure, measure.footer_width, 0, todo_rows)
         }
     }
 

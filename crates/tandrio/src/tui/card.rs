@@ -1785,6 +1785,28 @@ fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) 
     stack_screen(mode, req.width, req.height, parts, req.rail_cols)
 }
 
+// Room for a pinned question and gap, the tool heading and separator,
+// and the deleted and inserted lines of a one-line replacement.
+pub(super) const EDIT_PREVIEW_ROWS: u16 = 6;
+
+/// An empty composer can yield to the diff during review. Keep all options,
+/// a reviewable body row, and the action footer. Never borrow these for a diff.
+pub(super) fn compact_edit_review(req: &LayoutRequest) -> Option<ScreenLayout> {
+    let min_card = (PERMISSION_HEADER_ROWS + 2 + 1).saturating_add(req.permission_footer_lines);
+    let available = req.height.checked_sub(1)?;
+    let preview = available.checked_sub(min_card)?.min(EDIT_PREVIEW_ROWS);
+    if preview < 4 {
+        return None;
+    }
+    Some(stack_screen(
+        LayoutMode::PermissionTiny,
+        req.width,
+        req.height,
+        [0, preview, available - preview, 0, 0, 0, 0, 0, 0, 0, 1],
+        0,
+    ))
+}
+
 pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     let has_card = req.permission || req.slash_rows > 0;
     if !has_card {

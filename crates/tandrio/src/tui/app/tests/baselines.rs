@@ -221,6 +221,36 @@ fn approval(tool: &str, session: bool) -> PermissionCardSnapshot {
 }
 
 #[test]
+fn pending_edit_keeps_changed_lines_above_the_card_with_todos() {
+    for session in [false, true] {
+        let mut v = view(80, 24);
+        v.echo_user("Review this edit");
+        v.begin_turn();
+        todos(&mut v);
+        v.apply_event(&SessionEvent::TextDelta {
+            text: "Inspecting the file.".into(),
+        });
+        v.set_permission_card(Some(&approval("edit_file", session)));
+        for (width, height) in [(80, 24), (77, 24), (78, 24), (55, 14), (120, 36)] {
+            resize_view(&mut v, width, height);
+            let card = v.geometry.card_layout.as_ref().unwrap().outer;
+            for text in ["old_value", "new_value"] {
+                assert!(
+                    find_row(&v, text).is_some_and(|y| y < card.y),
+                    "{width}x{height}, session={session}\n{}",
+                    buffer_blob(&v)
+                );
+            }
+            assert!(card_has(&v, "Allow Edit to src/main.rs?") || card_has(&v, "PgDn review"));
+            assert!(card_has(&v, "Deny"));
+        }
+        v.permission_resolved(false);
+        resize_view(&mut v, 80, 24);
+        assert!(buffer_has(&v, "Todos 1/3"));
+    }
+}
+
+#[test]
 fn approval_frames_include_the_current_preview_and_outcome() {
     for (tool, session, width, height, scene) in [
         ("edit_file", false, 80, 24, "edit-restricted"),
