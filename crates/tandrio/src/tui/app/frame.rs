@@ -875,10 +875,20 @@ impl TuiView {
                             let w = hint_area.width as usize;
                             let text = if editing_behind_permission {
                                 "Tab review approval".to_string()
-                            } else if permission_guidance_active {
-                                format!("{hint} · Esc back")
                             } else {
-                                format!("{hint} · Esc deny")
+                                let verb = if permission_guidance_active {
+                                    "back"
+                                } else {
+                                    "deny"
+                                };
+                                let short = format!("{hint} · Esc");
+                                if short.width() + 1 + verb.len() <= w {
+                                    format!("{short} {verb}")
+                                } else if short.width() <= w {
+                                    short
+                                } else {
+                                    hint.to_owned()
+                                }
                             };
                             let hint = truncate_cols(&text, w);
                             let pad =
@@ -1332,6 +1342,11 @@ impl TuiView {
         let ghost =
             slash_argument_ghost_for_scope(buffer, cursor, self.active_subagent_view().is_some());
         let pass = self.open_rail_or_full(self.input_measure(&ghost));
+        // The path can fit even when the card covers every row of the diff.
+        // A child transcript also needs its header before any content fits.
+        if state.edit_preview && !self.has_diff_viewport(pass.screen.transcript.height) {
+            return None;
+        }
         let perm_inner = permission_content_width(pass.screen.card.width as usize);
         let footer_owners = state.footer_row_owners(self.theme, perm_inner);
         let layout_selected = if state.guidance_active {

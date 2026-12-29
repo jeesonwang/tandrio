@@ -494,12 +494,7 @@ impl TuiView {
     /// Returning false lets the event reach an activity list or the transcript.
     fn handle_overlay_wheel_at(&mut self, dir: i32, pos: Option<Position>) -> bool {
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
-            let delta = dir.saturating_mul(3);
-            if !self.subagent_view_stack.is_empty() {
-                self.scroll_subagent_view(delta);
-            } else {
-                self.scroll_by(delta);
-            }
+            self.scroll_edit_diff(dir.saturating_mul(3));
             return true;
         }
         if self.permission.is_some() {

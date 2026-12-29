@@ -217,6 +217,21 @@ impl TuiView {
         self.anchor = self.scrollback.anchor_at(self.scroll);
     }
 
+    pub(super) fn has_diff_viewport(&self, rows: u16) -> bool {
+        rows > u16::from(self.active_subagent_view().is_some())
+    }
+
+    pub(crate) fn scroll_edit_diff(&mut self, delta: i32) {
+        if !self.has_diff_viewport(self.page) {
+            return;
+        }
+        if self.active_subagent_view().is_some() {
+            self.scroll_subagent_view(delta);
+        } else {
+            self.scroll_by(delta);
+        }
+    }
+
     pub(crate) fn transcript_page_step(&mut self) -> i32 {
         // The child reserves its own one-line header. The parent's sticky
         // prompt can have a different height or be absent entirely.

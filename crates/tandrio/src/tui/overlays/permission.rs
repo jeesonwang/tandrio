@@ -59,11 +59,7 @@ fn emit_choice_event(view: &mut TuiView, choice: PermissionChoice) -> Option<Inp
 
 fn scroll_guidance_or_card_body(view: &mut TuiView, step: i32) {
     if view.permission.as_ref().is_some_and(|s| s.edit_preview) {
-        if !view.subagent_view_stack.is_empty() {
-            view.scroll_subagent_view(step);
-        } else {
-            view.scroll_by(step);
-        }
+        view.scroll_edit_diff(step);
     } else {
         scroll(view, step);
     }
@@ -212,40 +208,20 @@ pub(crate) fn handle_key(
         // filename is still below the viewport and approval remains blocked.
         KeyCode::PageUp if state.edit_preview && state.body_scroll == 0 => {
             let step = view.transcript_page_step();
-            if !view.subagent_view_stack.is_empty() {
-                view.scroll_subagent_view(-step);
-            } else {
-                view.scroll_by(-step);
-            }
+            view.scroll_edit_diff(-step);
             None
         }
         KeyCode::PageDown if state.edit_preview && context_visible(view) => {
             let step = view.transcript_page_step();
-            if !view.subagent_view_stack.is_empty() {
-                view.scroll_subagent_view(step);
-            } else {
-                view.scroll_by(step);
-            }
+            view.scroll_edit_diff(step);
             None
         }
-        KeyCode::Up | KeyCode::Char('k' | 'K')
-            if view.permission.as_ref().is_some_and(|s| s.edit_preview) =>
-        {
-            if !view.subagent_view_stack.is_empty() {
-                view.scroll_subagent_view(-1);
-            } else {
-                view.scroll_by(-1);
-            }
+        KeyCode::Up | KeyCode::Char('k' | 'K') if state.edit_preview => {
+            view.scroll_edit_diff(-1);
             None
         }
-        KeyCode::Down | KeyCode::Char('j' | 'J')
-            if view.permission.as_ref().is_some_and(|s| s.edit_preview) =>
-        {
-            if !view.subagent_view_stack.is_empty() {
-                view.scroll_subagent_view(1);
-            } else {
-                view.scroll_by(1);
-            }
+        KeyCode::Down | KeyCode::Char('j' | 'J') if state.edit_preview => {
+            view.scroll_edit_diff(1);
             None
         }
         KeyCode::PageUp => {

@@ -799,6 +799,72 @@ fn long_edit_path_must_reach_the_filename_before_approval() {
 }
 
 #[test]
+fn edit_approval_cannot_submit_when_the_card_covers_the_entire_diff() {
+    let mut card = approval("edit_file", true);
+    card.preview = Some(edit_permission_preview("a"));
+    card.summary = "a".into();
+    card.grant_label = Some("edit_file a".into());
+    let mut v = edit_review_with_lines(card.clone());
+    for (w, h) in [(55, 13), (27, 8), (22, 14)] {
+        resize_view(&mut v, w, h);
+        assert_eq!(v.geometry.transcript_area.height, 0, "{}", v.test_backend());
+        assert!(card_has(&v, "Allow Edit to a?"), "{}", v.test_backend());
+        let option = v.geometry.card_layout.as_ref().unwrap().footer;
+        for event in [
+            key_enter(),
+            key('1'),
+            key('y'),
+            key('a'),
+            key('c'),
+            mouse_down(option.x, option.y),
+            mouse_up(option.x, option.y),
+            mouse_down(option.x, option.y),
+            mouse_up(option.x, option.y),
+        ] {
+            assert_eq!(
+                v.handle_crossterm(event),
+                None,
+                "{w}x{h}: {}",
+                v.test_backend()
+            );
+        }
+        assert!(card_has(&v, "Resize"));
+        assert!(card_has(&v, "[-] 1. Allow"));
+        for event in [
+            key_code(KeyCode::PageUp),
+            key_code(KeyCode::Up),
+            mouse_scroll(MouseEventKind::ScrollUp, option.x, option.y),
+        ] {
+            assert_eq!(v.handle_crossterm(event), None);
+            assert!(v.follow, "cannot scroll the hidden diff at {w}x{h}");
+        }
+        if w == 22 {
+            assert!(card_has(&v, "Resize · Esc"));
+            assert!(!card_has(&v, "Esc d"));
+        }
+        let stale = Instant::now();
+        resize_view(&mut v, 55, 14);
+        assert!(buffer_has(&v, "added_line_24"), "{}", v.test_backend());
+        assert_eq!(v.handle_crossterm_at(key('y'), stale), None);
+        assert_eq!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::PermissionAction {
+                prompt_id: card.prompt_id,
+                action: PermissionAction::AllowOnce,
+            })
+        );
+    }
+    resize_view(&mut v, 55, 13);
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::PermissionAction {
+            prompt_id: card.prompt_id,
+            action: PermissionAction::Deny,
+        })
+    );
+}
+
+#[test]
 fn pending_edit_keeps_changed_lines_above_the_card_with_todos() {
     for session in [false, true] {
         let mut v = view(80, 24);
