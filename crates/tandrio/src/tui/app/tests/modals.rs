@@ -2241,6 +2241,42 @@ fn unreadable_permissions_picker_requires_resize_before_input() {
 }
 
 #[test]
+fn permissions_picker_rejects_enter_captured_before_the_target_row_was_visible() {
+    for repaint_before_enter in [false, true] {
+        let mut v = TuiView::headless_for_test(40, 8);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+            trust: shell::WorkspaceTrust::Trusted,
+            configured: shell::PermissionMode::Auto,
+        }));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "✓ auto"));
+        assert!(!buffer_has(&v, "always-approve"));
+
+        v.handle_crossterm(key_code(KeyCode::Down));
+        let queued = Instant::now();
+        if repaint_before_enter {
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "always-approve"));
+        }
+        assert_eq!(
+            v.handle_crossterm_at(key_enter(), queued),
+            None,
+            "repaint_before_enter={repaint_before_enter}"
+        );
+        assert!(v.overlays.permissions.is_some());
+
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "always-approve"));
+        let confirmed = Instant::now();
+        v.draw().unwrap();
+        assert_eq!(
+            v.handle_crossterm_at(key_enter(), confirmed),
+            Some(InputEvent::Line("/permissions always-approve".into()))
+        );
+    }
+}
+
+#[test]
 fn permissions_picker_can_reset_a_restricted_mode_to_default() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {

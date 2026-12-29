@@ -68,7 +68,7 @@ impl TuiView {
 
     pub(super) fn invalidate_unpainted_frame(&mut self) {
         if let Some(picker) = self.overlays.permissions.as_mut() {
-            picker.input_since = None;
+            picker.note_frame(None);
         }
         if let Some(question) = self.question.as_mut() {
             question.invalidate_presentation();

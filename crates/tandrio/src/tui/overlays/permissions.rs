@@ -1,10 +1,12 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use std::time::Instant;
+
+use crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::config::ThemePreference;
-use crate::tui::card::plain_selection_row_with_detail;
+use crate::tui::card::{plain_selection_row_with_detail, CardLayout};
 use crate::ui::InputEvent;
 
 // Mode marker, longest compact name, separator and restriction indicator.
@@ -41,7 +43,8 @@ pub struct PermissionsState {
     pub current: shell::PermissionMode,
     pub configured: shell::PermissionMode,
     pub selected: usize,
-    pub(crate) input_since: Option<std::time::Instant>,
+    input_since: Option<Instant>,
+    row_since: [Option<Instant>; PERMISSION_CHOICES.len()],
 }
 
 impl PermissionsState {
@@ -56,7 +59,36 @@ impl PermissionsState {
             configured,
             selected,
             input_since: None,
+            row_since: [None; PERMISSION_CHOICES.len()],
         }
+    }
+
+    pub(crate) fn note_frame(&mut self, layout: Option<&CardLayout>) {
+        let now = Instant::now();
+        let mut visible = [None; PERMISSION_CHOICES.len()];
+        if let Some(layout) = layout {
+            for &(index, area) in &layout.row_hits {
+                if !area.is_empty() && index < visible.len() {
+                    visible[index] = Some(self.row_since[index].unwrap_or(now));
+                }
+            }
+        }
+        self.input_since = visible
+            .iter()
+            .any(Option::is_some)
+            .then(|| self.input_since.unwrap_or(now));
+        self.row_since = visible;
+    }
+
+    pub(crate) fn accepts_input(&self, event: &Event, captured_at: Instant) -> bool {
+        // Navigation can be queued. Enter must postdate the start of this
+        // row's uninterrupted visibility, even if a redraw drained the queue.
+        let since = if matches!(event, Event::Key(key) if key.code == KeyCode::Enter) {
+            self.row_since.get(self.selected).copied().flatten()
+        } else {
+            self.input_since
+        };
+        since.is_some_and(|at| captured_at >= at)
     }
 }
 

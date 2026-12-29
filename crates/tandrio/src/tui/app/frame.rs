@@ -1151,11 +1151,7 @@ impl TuiView {
         }
         self.note_confirmation_frame(confirming && card_layout.is_some(), confirmation_visible);
         if let Some(picker) = self.overlays.permissions.as_mut() {
-            if picker_visible {
-                picker.input_since.get_or_insert_with(Instant::now);
-            } else {
-                picker.input_since = None;
-            }
+            picker.note_frame(card_layout.as_ref().filter(|_| picker_visible));
         }
         if let Some(question) = self.question.as_mut() {
             question.note_frame(question_visible);
