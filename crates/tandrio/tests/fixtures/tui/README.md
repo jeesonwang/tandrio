@@ -20,7 +20,8 @@ support and disable line wrapping to inspect a frame.
 | `provider-error` | Wrapped error and an editable draft after a failed turn |
 
 The restricted edit frame yields the sidebar to the pending diff and restores
-it after review. The compact todo frame currently hides the reply body.
+it after review. At 40×12 and 55×14 a one-row scrollable list leaves the end
+of the completed reply visible. Ctrl+T still folds the list to a summary.
 The edit and command headers show `awaiting approval` during review. A refusal
 keeps the same card and shows `denied` separately from an execution failure.
 

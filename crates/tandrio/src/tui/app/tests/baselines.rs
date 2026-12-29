@@ -130,15 +130,32 @@ fn completed_reply_with_todos_across_the_rail_breakpoint() {
         Local::now(),
         start + Duration::from_secs(2),
     );
-    for (width, height) in [(78, 24), (77, 24), (55, 14)] {
+    for (width, height) in [(78, 24), (77, 24), (40, 12), (55, 14)] {
         resize_view(&mut v, width, height);
         assert!(!buffer_has(&v, "Ctrl+C stop"));
+        assert!(buffer_has(&v, "cargo test"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Todos 1/3"), "{}", v.test_backend());
+        assert!(!v.todo_hidden);
         baseline(&v, "todos");
     }
+    assert!(find_visual_row(&v, "空输入使用默认值").is_some());
+    let area = v.geometry.todo_list_area;
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, area.x, area.y));
+    v.draw().unwrap();
+    assert!(
+        find_visual_row(&v, "补充单元测试").is_some(),
+        "{}",
+        v.test_backend()
+    );
     v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
     v.draw().unwrap();
+    assert!(v.todo_hidden);
     baseline(&v, "todos-folded");
     assert!(buffer_has(&v, "cargo test"));
+    v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    resize_view(&mut v, 77, 24);
+    assert_eq!(v.geometry.todo_list_area.height, 5);
+    assert!(find_visual_row(&v, "检查项目结构").is_some());
     resize_view(&mut v, 120, 36);
     assert!(buffer_has(&v, "fn greet"));
     assert!(buffer_has(&v, "cargo test"));
