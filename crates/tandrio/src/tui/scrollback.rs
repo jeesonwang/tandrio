@@ -2681,7 +2681,7 @@ mod tests {
                 })),
             },
         );
-        model.permission_resolved(false);
+        model.cancel_pending_permission();
         let mut cache = ScrollbackCache::new();
         sync_groups(&mut cache, &model, 80, true);
 
@@ -2792,7 +2792,7 @@ mod tests {
                 })),
             },
         );
-        model.permission_resolved(false);
+        model.cancel_pending_permission();
         let id = model.entries()[0].id();
         model.set_collapsed(id, true);
         let mut cache = ScrollbackCache::new();

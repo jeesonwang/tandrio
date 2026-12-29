@@ -1050,7 +1050,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
     assert!(v.transcript.entries().iter().any(|entry| matches!(
         entry,
         TranscriptEntry::Tool {
-            status: ToolStatus::Failed,
+            status: ToolStatus::Denied,
             collapsed: false,
             ..
         }

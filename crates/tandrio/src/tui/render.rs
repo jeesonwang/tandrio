@@ -977,6 +977,7 @@ fn status_suffix_span(status: ToolStatus) -> Option<MdSpan> {
         ToolStatus::AwaitingApproval => {
             Some(md_role(" awaiting approval", SpanRole::ToolAuxiliary))
         }
+        ToolStatus::Denied => Some(md_role(" denied", SpanRole::ToolAuxiliary)),
         ToolStatus::Running => Some(md_role(" running", SpanRole::ToolRunning)),
         ToolStatus::Failed => Some(md_role(" failed", SpanRole::ToolFailed)),
         ToolStatus::Ok => None,
@@ -2051,7 +2052,7 @@ fn painted_tool_status_header(
         format!("◆ {}  ", tool_label(name))
     };
     // Bash omits ordinary running/failed labels, but review needs an explicit state.
-    let suffix = if status == ToolStatus::AwaitingApproval {
+    let suffix = if matches!(status, ToolStatus::AwaitingApproval | ToolStatus::Denied) {
         status_suffix_span(status)
     } else {
         None
@@ -2289,6 +2290,7 @@ fn skill_header_parts(
     };
     let caption = match status {
         ToolStatus::AwaitingApproval => "awaiting approval".into(),
+        ToolStatus::Denied => skill_status_label(InvocationOutcome::Denied).into(),
         ToolStatus::Ok => String::new(),
         ToolStatus::Running => SKILL_STATUS_LOADING.to_string(),
         ToolStatus::Failed => skill_failed_caption(summary),

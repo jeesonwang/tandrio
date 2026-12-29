@@ -41,6 +41,7 @@ impl EntryId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
     AwaitingApproval,
+    Denied,
     Running,
     Ok,
     Failed,
@@ -861,39 +862,46 @@ impl TranscriptModel {
     }
 
     pub fn permission_resolved(&mut self, allowed: bool) {
-        let pending = self.pending_permission.take();
-        let entry = match pending {
-            Some(PendingPermission::Tool(id)) => self.entry_mut(id),
-            None if !allowed => self.last_running_mut(),
-            Some(PendingPermission::Subagent) | None => return,
+        self.finish_permission((!allowed).then_some(InvocationOutcome::Denied));
+    }
+
+    pub(super) fn cancel_pending_permission(&mut self) {
+        self.finish_permission(Some(InvocationOutcome::Cancelled));
+    }
+
+    fn finish_permission(&mut self, rejection: Option<InvocationOutcome>) {
+        // A late reply must not mark another, unrelated running call as denied.
+        let Some(PendingPermission::Tool(id)) = self.pending_permission.take() else {
+            return;
         };
-        if let Some(TranscriptEntry::Tool {
+        let Some(TranscriptEntry::Tool {
             name,
             summary,
             output,
-            status,
+            status: status @ ToolStatus::AwaitingApproval,
             display,
             ..
-        }) = entry
-        {
-            match *status {
-                ToolStatus::AwaitingApproval if allowed => *status = ToolStatus::Running,
-                ToolStatus::AwaitingApproval | ToolStatus::Running if !allowed => {
-                    *status = ToolStatus::Failed;
-                    if is_edit_tool(name, display) {
-                        record_failed_edit(summary, output, display, "");
-                    }
-                    if let Some(header) =
-                        tool_outcome_header(display.as_ref(), InvocationOutcome::Denied)
-                    {
-                        *summary = header;
-                    }
-                }
-                // A terminal event may have settled this call before the UI reply.
-                _ => return,
+        }) = self.entry_mut(id)
+        else {
+            return;
+        };
+        if let Some(outcome) = rejection {
+            *status = tool_status_from_outcome(outcome);
+            if is_edit_tool(name, display) {
+                let reason = if outcome == InvocationOutcome::Denied {
+                    "Changes not applied."
+                } else {
+                    "cancelled"
+                };
+                record_failed_edit(summary, output, display, reason);
             }
-            self.bump_revision();
+            if let Some(header) = tool_outcome_header(display.as_ref(), outcome) {
+                *summary = header;
+            }
+        } else {
+            *status = ToolStatus::Running;
         }
+        self.bump_revision();
     }
 
     pub fn sync_subagent_rows(&mut self, rows: &[tools::AgentSnapshot]) {
@@ -2097,18 +2105,6 @@ impl TranscriptModel {
         });
     }
 
-    fn last_running_mut(&mut self) -> Option<&mut TranscriptEntry> {
-        self.entries.iter_mut().rev().find(|e| {
-            matches!(
-                e,
-                TranscriptEntry::Tool {
-                    status: ToolStatus::Running,
-                    ..
-                }
-            )
-        })
-    }
-
     fn tool_index_by_call_id(&self, call_id: &str) -> Option<usize> {
         self.entries.iter().rposition(|entry| {
             matches!(
@@ -2248,8 +2244,7 @@ impl TranscriptModel {
         let id = self.alloc_id();
         let status = match outcome {
             None => ToolStatus::Running,
-            Some(InvocationOutcome::Succeeded) => ToolStatus::Ok,
-            Some(_) => ToolStatus::Failed,
+            Some(outcome) => tool_status_from_outcome(outcome),
         };
         let caption = match outcome {
             None => SKILL_STATUS_LOADING,
@@ -2540,7 +2535,12 @@ impl TranscriptModel {
             *output_truncated |= preview_truncated;
             *status = tool_status_from_outcome(outcome);
             if !succeeded && is_edit_tool(name, stored_display) {
-                record_failed_edit(summary, output, stored_display, final_summary);
+                let reason = if outcome == InvocationOutcome::Denied {
+                    "Changes not applied."
+                } else {
+                    final_summary
+                };
+                record_failed_edit(summary, output, stored_display, reason);
             }
             if summary.is_empty() && !final_summary.is_empty() {
                 *summary = final_summary.to_string();
@@ -3320,7 +3320,7 @@ const TODO_BRIDGE_ERROR: &str =
 
 fn todo_write_result_failed(result: &ToolResultItem) -> bool {
     if result.outcome.is_some() || result.ok.is_some() {
-        return tool_status_from_result(result) == ToolStatus::Failed;
+        return tool_status_from_result(result) != ToolStatus::Ok;
     }
     // Legacy results lack status. The task list itself can contain error text.
     let first = result
@@ -3383,10 +3383,10 @@ fn tool_outcome_header(
 }
 
 fn tool_status_from_outcome(outcome: InvocationOutcome) -> ToolStatus {
-    if outcome == InvocationOutcome::Succeeded {
-        ToolStatus::Ok
-    } else {
-        ToolStatus::Failed
+    match outcome {
+        InvocationOutcome::Succeeded => ToolStatus::Ok,
+        InvocationOutcome::Denied => ToolStatus::Denied,
+        _ => ToolStatus::Failed,
     }
 }
 
@@ -3400,6 +3400,16 @@ fn tool_status_from_result(result: &ToolResultItem) -> ToolStatus {
         } else {
             ToolStatus::Failed
         };
+    }
+    // Older journals have neither outcome nor ok. Only the complete rejection
+    // notice identifies a denial; ordinary "permission denied" can be an OS error.
+    if result
+        .content
+        .strip_prefix("User rejected the execution for tool `")
+        .and_then(|name| name.strip_suffix('`'))
+        .is_some_and(|name| !name.is_empty() && !name.contains(['`', '\n', '\r']))
+    {
+        return ToolStatus::Denied;
     }
     if tool_result_failed(&result.content) {
         ToolStatus::Failed
@@ -4733,7 +4743,7 @@ mod tests {
     }
 
     #[test]
-    fn permission_preview_then_deny_marks_failed_without_tool_started() {
+    fn permission_preview_then_deny_marks_denied_without_tool_started() {
         let mut t = TranscriptModel::default();
         t.set_permission_ask("edit_file", "--- a\n+++ b\n");
         t.permission_resolved(false);
@@ -4741,14 +4751,14 @@ mod tests {
             [TranscriptEntry::Tool {
                 name,
                 summary,
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 collapsed: false,
                 output,
                 ..
             }] => {
                 assert_eq!(name, "edit_file");
                 assert_eq!(summary, "--- a");
-                assert_eq!(output, "cancelled");
+                assert_eq!(output, "Changes not applied.");
             }
             other => panic!("{other:?}"),
         }
@@ -4758,7 +4768,7 @@ mod tests {
     fn permission_edit_preview_cancel_keeps_expansion_without_dropping_hunks() {
         let mut t = TranscriptModel::default();
         t.set_permission_preview("edit_file", &permission_edit_preview());
-        t.permission_resolved(false);
+        t.cancel_pending_permission();
         match &t.entries()[0] {
             TranscriptEntry::Tool {
                 name,
@@ -4819,11 +4829,12 @@ mod tests {
         assert!(
             matches!(&t.entries()[0], TranscriptEntry::Tool {display:Some(ToolDisplayData::Edit(edit)),..} if !edit.hunks.is_empty())
         );
+        // A duplicate reply after approval cannot reject an already running call.
         t.permission_resolved(false);
         assert!(matches!(
             &t.entries()[0],
             TranscriptEntry::Tool {
-                status: ToolStatus::Failed,
+                status: ToolStatus::Running,
                 ..
             }
         ));
@@ -4977,7 +4988,7 @@ mod tests {
         assert!(matches!(
             &t.entries()[0],
             TranscriptEntry::Tool {
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 ..
             }
         ));
@@ -5114,7 +5125,7 @@ mod tests {
     }
 
     #[test]
-    fn user_rejected_tool_result_replays_as_failed() {
+    fn legacy_user_rejection_replays_as_denied() {
         let items = vec![
             ConversationItem::assistant(
                 "checking",
@@ -5133,7 +5144,7 @@ mod tests {
                 .iter()
                 .find(|e| matches!(e, TranscriptEntry::Tool { .. })),
             Some(TranscriptEntry::Tool {
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 ..
             })
         ));
@@ -5423,7 +5434,7 @@ mod tests {
         match only_tool(&t) {
             TranscriptEntry::Tool {
                 call_id: None,
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 ..
             } => {}
             other => panic!("{other:?}"),
@@ -5441,7 +5452,7 @@ mod tests {
             TranscriptEntry::Tool {
                 id: card_id,
                 call_id: Some(call_id),
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 display: Some(ToolDisplayData::Edit(edit)),
                 ..
             } => {
@@ -5608,7 +5619,7 @@ mod tests {
         match only_tool(&t) {
             TranscriptEntry::Tool {
                 id: card_id,
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 output,
                 ..
             } => {
@@ -5634,7 +5645,7 @@ mod tests {
         assert!(matches!(
             only_tool(&t),
             TranscriptEntry::Tool {
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 ..
             }
         ));
@@ -5661,7 +5672,7 @@ mod tests {
     #[test]
     fn replay_prefers_outcome_and_falls_back_to_ok() {
         for (outcome, ok, expected) in [
-            (Some("denied"), Some(true), ToolStatus::Failed),
+            (Some("denied"), Some(true), ToolStatus::Denied),
             (Some("succeeded"), Some(false), ToolStatus::Ok),
             (None, Some(false), ToolStatus::Failed),
             (None, Some(true), ToolStatus::Ok),
@@ -6183,7 +6194,7 @@ mod tests {
             model.entry(id),
             Some(TranscriptEntry::Tool {
                 collapsed: false,
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 ..
             })
         ));
@@ -7246,7 +7257,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_permission_and_ctrl_c_update_the_same_call_id() {
+    fn mcp_permission_denial_updates_the_same_call_id() {
         let mut t = TranscriptModel::default();
         t.apply_event(
             &SessionEvent::ToolCallPrepared {
@@ -7279,7 +7290,7 @@ mod tests {
             TranscriptEntry::Tool {
                 id: card_id,
                 call_id: Some(call_id),
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 summary,
                 ..
             } => {
@@ -7995,7 +8006,7 @@ mod tests {
             }] => {
                 assert_eq!(a_id, "pA");
                 assert_eq!(b_id, "pB");
-                assert_eq!(*status_a, ToolStatus::Failed);
+                assert_eq!(*status_a, ToolStatus::Denied);
                 assert!(summary_a.contains("denied"), "{summary_a}");
                 assert_eq!(*status_b, ToolStatus::Running);
             }
@@ -8023,7 +8034,7 @@ mod tests {
         );
         match &only.entries()[1] {
             TranscriptEntry::Tool {
-                status: ToolStatus::Failed,
+                status: ToolStatus::Denied,
                 summary,
                 ..
             } => assert!(summary.contains("denied"), "{summary}"),
@@ -9077,7 +9088,7 @@ mod tests {
         ));
         assert!(matches!(
             &live.entries()[1],
-            TranscriptEntry::Tool { summary, output, status: ToolStatus::Failed, .. }
+            TranscriptEntry::Tool { summary, output, status: ToolStatus::Denied, .. }
                 if summary == "src/secret.env (permission denied)"
                     && output == "permission denied"
         ));
@@ -9225,7 +9236,7 @@ mod tests {
         ));
         assert!(matches!(
             &live.entries()[1],
-            TranscriptEntry::Tool { summary, status: ToolStatus::Failed, .. }
+            TranscriptEntry::Tool { summary, status: ToolStatus::Denied, .. }
                 if summary == r#""secret" in .env (permission denied)"#
         ));
         assert!(matches!(

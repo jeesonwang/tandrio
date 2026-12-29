@@ -288,6 +288,45 @@ fn pending_preview_is_not_a_running_tool_and_keeps_its_identity_on_approval() {
 }
 
 #[test]
+fn denied_tool_stays_distinct_from_execution_failure() {
+    for tool in ["edit_file", "bash"] {
+        let mut v = view(120, 36);
+        let card = approval(tool, true);
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        v.permission_resolved(false);
+        v.draw().unwrap();
+        assert!(buffer_has(&v, " denied"), "{}", buffer_blob(&v));
+        assert!(!buffer_has(&v, "failed"));
+        assert!(!buffer_has(&v, "cancelled"));
+        v.apply_event(&SessionEvent::tool_finished(
+            &card.preview.unwrap().call_id,
+            tool,
+            InvocationOutcome::Denied,
+            "permission denied",
+            "User rejected the execution",
+            false,
+            None,
+        ));
+        v.draw().unwrap();
+        assert!(buffer_row(&v, find_row(&v, "◆ ").unwrap()).contains(" denied"));
+        assert_eq!(v.transcript.entries().len(), 1);
+    }
+    let mut failed = view(80, 24);
+    failed.apply_event(&SessionEvent::tool_finished(
+        "other",
+        "edit_file",
+        InvocationOutcome::Failed,
+        "edit_file failed",
+        "permission denied by filesystem",
+        false,
+        None,
+    ));
+    failed.draw().unwrap();
+    assert!(buffer_has(&failed, " failed"));
+}
+
+#[test]
 fn approval_frames_include_the_current_preview_and_outcome() {
     for (tool, session, width, height, scene) in [
         ("edit_file", false, 80, 24, "edit-restricted"),

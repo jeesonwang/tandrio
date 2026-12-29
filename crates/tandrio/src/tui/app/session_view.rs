@@ -456,7 +456,7 @@ impl SessionView for TuiView {
             && !child_permission
         {
             permission_overlay::clear_state(self);
-            self.transcript.permission_resolved(false);
+            self.transcript.cancel_pending_permission();
         }
         self.turn_status.apply_event(event, now);
         if let SessionEvent::ToolFinished {

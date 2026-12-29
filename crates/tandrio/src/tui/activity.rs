@@ -170,7 +170,7 @@ fn is_activity_tool(entry: &TranscriptEntry) -> bool {
     matches!(
         entry,
         TranscriptEntry::Tool { name, status, .. }
-            if *status != super::ToolStatus::AwaitingApproval
+            if !matches!(status, super::ToolStatus::AwaitingApproval | super::ToolStatus::Denied)
                 && matches!(name.as_str(), "read_file" | "list_dir" | "grep")
     )
 }

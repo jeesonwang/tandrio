@@ -1,7 +1,7 @@
 01|
 02|  › Inspect the output                                                                  │ ╭─ ≡ Todos 1/3 done ──────╮
 03|                                                                                        │ │  ✔ 检查项目结构         │
-04|  ◆ Edit  src/main.rs failed                                                            │ │  ▶ 提取问候语函数       │
+04|  ◆ Edit  src/main.rs denied                                                            │ │  ▶ 提取问候语函数       │
 05|  │                                                                                     │ │  □ 补充单元测试         │
 06|  │ User rejected the execution for tool `edit_file`                                    │ ╰─────────────────────────╯
 07|  │ 1  old_value                                                                        │

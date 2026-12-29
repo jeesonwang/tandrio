@@ -116,6 +116,7 @@ pub(super) fn compose_header_style(
                 ToolStatus::Failed if selected || header.expanded => rgb(colors.accent_error),
                 ToolStatus::Failed => dim_accent(theme, colors.accent_error),
                 ToolStatus::AwaitingApproval => rgb(colors.writing),
+                ToolStatus::Denied => rgb(colors.muted),
                 ToolStatus::Running => rgb(colors.running),
             };
             return compose_status_style(theme, color, span);
