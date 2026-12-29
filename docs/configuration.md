@@ -391,11 +391,27 @@ The `small` grade uses the provider and model in `[small_model]`. The `default` 
 
 For a fresh context, a role pinned to a specific model takes precedence (falling back to the parent model with a visible notice and parent history if `fork_turns` was omitted and that model is unavailable). Otherwise Tandrio uses a model explicitly requested by the user, then the role's grade. For an unbound role the caller can supply a grade or omit it to inherit the parent model. A full-history fork (`fork_turns = "all"`) inherits the parent model and rejects an explicit `model` argument.
 
-To request a particular model, use a direct instruction such as `Use ollama/qwen3:8b for the reviewer` or `Use ollama/qwen3:8b for the subagent`. The host matches the current user message against the configured catalog. When several providers expose the same bare model ID, Tandrio prefers the parent session's provider; otherwise use `provider/model` (candidates are listed in the ambiguity error). The tool accepts only grades, even when the user names a model.
+To request a particular model, use a direct instruction such as `Use ollama/qwen3:8b for the reviewer` or `Use ollama/qwen3:8b for the subagent`. The host matches the current user message against the configured catalog. The tool accepts only grades, even when the user names a model.
+
+When several providers expose the same bare model ID, Tandrio prefers the parent session's provider if it offers that ID. If the name remains ambiguous, a selection fails with a list of candidates and a prohibition blocks all matching candidates for that role. Use `provider/model` to target just one provider. An exact provider prefix takes priority over a model ID containing a slash.
 
 Use a standalone instruction for each choice. Replace `reviewer` with the name of a custom role to target it. A single choice applies to that role for this turn. If you specify different models for the same role, Tandrio assigns them in the order of the corresponding spawn calls. Prefer separate role names when the tasks must be distinguished independently of call order.
 
-The host reads the current user's instructions and in-turn human messages. It skips fenced examples, quoted lines and recognized conditional or historical statements. A prohibition such as `Don't let the reviewer use ollama/qwen3:8b` cancels that role's matching choice. Restrictions on tools or edits leave model choices intact. Say `Cancel that` to clear all earlier selections. The parser recognizes a limited set of English and Chinese phrasings. An unrecognized sentence leaves existing choices in place. A recognized request for a missing or ambiguous model fails before launch. An exact provider prefix takes priority over a model ID containing a slash.
+The host reads the current user's instructions and in-turn human messages. It skips fenced examples (including code blocks in lists), quoted lines and recognized conditional or historical statements. Introduce an unquoted multiline example with a heading such as `Example:` and leave a blank line before the next instruction. Filenames such as `src/quote.rs` and `src/if.rs` do not change the meaning of nearby instructions. The parser recognizes a limited set of English and Chinese phrasings. An unrecognized sentence leaves existing choices in place. A recognized request for a missing model fails before launch.
+
+Use `Cancel that` to clear earlier model selections and return to role defaults. An explicit prohibition blocks a route even when it would be selected through inheritance or fallback. The host also checks the active parent model if a refreshed picker no longer lists it. A later explicit selection of the same model for the same role lifts that role's local prohibition. Restrictions on tools or edits leave model choices intact.
+
+| User instruction | Effect |
+| --- | --- |
+| `Don't let the reviewer use ollama/qwen3:8b` | Block this route for the reviewer. |
+| `Use ollama/qwen3:8b for the reviewer, which is strictly prohibited.` | The trailing prohibition applies to the preceding model instruction. |
+| `让 reviewer 使用 ollama/qwen3:8b，这是被禁止的。` | Block the same reviewer route. |
+| `禁止让子代理使用 ollama/qwen3:8b。` | Block this route for every child role. |
+| `不要让 explorer 使用 local/a 或 local/b。` | Block both routes for the explorer. A comma or `、` can also separate the names. |
+| `Don't let any subagent use local/a, local/b, or local/c.` | Block all three routes for all child roles. |
+| `按默认配置，不要让 explorer 使用 local/a。` | Clear previous selections and block this route for the explorer. |
+
+The host checks both new spawns and follow-ups sent by `queue` or `steer`, including to an unloaded agent. A blocked call returns an error before scheduling the task. Passive notes do not start work or change model restrictions. Delegated work carries applicable prohibitions into nested delegations. A child's task text cannot lift inherited restrictions. A new independent turn starts with its own instructions.
 
 In ACP, granting a provider access for auxiliary tasks alone does not enable the `small` subagent grade. The provider needs ordinary sampling authorization. The tool schema follows availability on subsequent turns, including after a model catalog refresh.
 

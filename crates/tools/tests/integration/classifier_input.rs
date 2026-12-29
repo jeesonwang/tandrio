@@ -77,7 +77,7 @@ impl AgentControl for NoopAgentControl {
         &self,
         _path_prefix: Option<&str>,
     ) -> Result<AgentListResult, SubagentError> {
-        Ok(AgentListResult { agents: Vec::new() })
+        Ok(AgentListResult::default())
     }
 
     async fn wait_agent(

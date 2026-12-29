@@ -1,6 +1,6 @@
 # Subagents
 
-A subagent works in its own conversation and shares the project directory with its parent. File edits are visible to both. Give each child a clear task and coordinate edits to shared files. Open `/agents` in an interactive session to inspect the agents.
+A subagent works in its own conversation and shares the project directory with its parent. File edits are visible to both. Give each child a clear task and coordinate edits to shared files. Open `/subagents` to inspect running and completed tasks. Select a child and press Enter to open its conversation. Use `/agents` to browse role definitions.
 
 ## Start a child
 
@@ -35,6 +35,8 @@ Call `send_agent_message` with `target`, `message` and `mode`. The response incl
 | `queue` | Give the child another task to process after the current one. |
 | `note` | Provide information without starting a turn. Only this mode can target `/root`. |
 
+Several queued messages can arrive together in the next turn. Check what the child completed before waiting for more results. A single turn can answer several messages.
+
 Tandrio saves pending child results and notes accepted for unloaded agents. When you resume the original session, the recipient can receive these messages on its next turn. A restored note does not start a turn. Cancelling a turn after a coordination tool has taken effect keeps the tool’s receipt in the conversation.
 
 Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input in the waiting agent’s own session can interrupt its wait with `timed_out = false`, so check the message before treating the work as complete. Only the owning session can use `get_task_output` for its background Bash tasks.
@@ -42,6 +44,10 @@ Use `wait_agent` when blocked on a message or a direct child's completion. Read 
 By default, omitting `timeout_ms` waits up to **30 seconds**. Tandrio raises values from 0 through 9,999 to **10 seconds**. It rejects negative values and values above **3,600,000 ms** (1 hour). A message or completion can end the wait earlier. See [subagent limits](configuration.md#subagent-limits) to change these defaults.
 
 Use `list_agents` to inspect resident agents. For finished turns it includes `last_turn_id` and, when available, the last 32 KiB of `last_message`. Check `truncated` before relying on the excerpt. Set `path_prefix` to inspect a subtree if the full listing exceeds 64 KiB.
+
+After resuming a session, an unloaded agent can be absent from `agents`. Query its exact path with `list_agents`, for example `{"path_prefix":"/root/review"}`. If the agent can be restored, the response includes `"resumable_path":"/root/review"` alongside the resident list. The query leaves the agent unloaded. Use the returned path with `send_agent_message` to continue work. The host checks the saved configuration, available capacity and current model restrictions when you send the task.
+
+In a single-turn `-p` run, have the parent wait for all required results. A single wait may return after only one child finishes. Exiting stops remaining work throughout the tree. If subagents still have unfinished work at shutdown, the CLI retains the parent answer on stdout, reports the problem on stderr and exits with code 1. Use an interactive session to keep working while children run.
 
 ## Services owned by a child
 

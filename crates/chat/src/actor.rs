@@ -2564,12 +2564,13 @@ async fn push_batch(
     let batch = HistoryItems::adopt_stamped(batch, items.budget())?;
     persist::validate_jsonl_items(&batch)?;
     let mut next = items.try_clone()?;
+    // The batch can close a legacy call and trigger the upgrade in the same write.
+    next.try_extend(&batch)?;
     let watermark = if batch.iter().any(persist::requires_v4) {
         prepare_legacy_upgrade(persistence, &mut next, history_epoch, None)?
     } else {
         None
     };
-    next.try_extend(&batch)?;
     let rewrite = persistence
         .rewrite_guarded_v4(&next, None, watermark.as_ref(), None, None, commit)
         .await;

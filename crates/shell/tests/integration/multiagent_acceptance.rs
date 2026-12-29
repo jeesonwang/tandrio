@@ -8098,6 +8098,385 @@ async fn reused_spawn_call_id_uses_each_turns_requested_model() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_model_prohibition_blocks_parent_fallback_before_launch() {
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![
+                tool_call("fallback", "spawn_agent",
+                    json!({"task_name":"fresh","agent_type":"explorer","message":"trace"})),
+                tool_call("inherited", "spawn_agent",
+                    json!({"task_name":"inherited","agent_type":"explorer","fork_turns":"all","message":"trace"})),
+                tool_call("other", "spawn_agent",
+                    json!({"task_name":"allowed","agent_type":"reviewer","message":"review"})),
+            ]),
+            completed("done"),
+        ],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        // The scripted sampler reports "scripted" as the live model.
+        |w, _| w.with_route_catalog(
+            vec![plain_route("startup", "scripted", 64_000, true)],
+            ThinkingLevel::Medium,
+        ),
+    ).await;
+    let outcome = prompt_outcome(
+        &f.root_handle,
+        "ban",
+        "让 explorer 使用 startup/scripted 是被禁止的。请按角色默认配置派 explorer。",
+    )
+    .await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let requests = f.root_probe.captured_requests();
+    for id in ["fallback", "inherited"] {
+        check_prohibited(&requests[1].items, id);
+    }
+    let configs = f.child_configs.lock().unwrap().clone();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].role.name, "reviewer");
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+fn check_prohibited(items: &[ConversationItem], id: &str) {
+    let result = items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(r) if r.tool_call_id == id => Some(r),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing result for {id}"));
+    assert_eq!(result.ok, Some(false), "{id}: {}", result.content);
+    assert!(
+        result.content.contains("prohibited"),
+        "{id}: {}",
+        result.content
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_prohibition_survives_catalog_removal() {
+    for token in ["startup/scripted", "scripted"] {
+        let f = HostFixture::new(
+            vec![
+                calls_response(vec![tool_call(
+                    "removed",
+                    "spawn_agent",
+                    json!({"task_name":"probe","agent_type":"explorer","message":"trace"}),
+                )]),
+                completed("done"),
+            ],
+            vec![],
+            Arc::new(AtomicPermission::allow_all()),
+            |w, _| {
+                w.with_route_catalog(
+                    vec![plain_route("startup", "scripted", 64000, true)],
+                    ThinkingLevel::Medium,
+                )
+            },
+        )
+        .await;
+        f.root_handle
+            .replace_routes(
+                vec![plain_route("startup", "other", 64000, true)],
+                ThinkingLevel::Medium,
+            )
+            .await
+            .unwrap();
+        prompt_outcome(
+            &f.root_handle,
+            "ban",
+            &format!("禁止让 explorer 使用 {token}。"),
+        )
+        .await;
+        check_prohibited(&f.root_probe.captured_requests()[1].items, "removed");
+        assert!(f.child_configs.lock().unwrap().is_empty());
+        f.root_handle.shutdown_tree_with_report().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_prohibition_after_reset_blocks_ambiguous_small_route_before_spawn() {
+    let small = plain_route("fast", "shared-id", 64_000, true);
+    let spawn = |id: &str| {
+        calls_response(vec![tool_call(
+            id,
+            "spawn_agent",
+            json!({"task_name":"reader","agent_type":"explorer","message":"trace"}),
+        )])
+    };
+    let f = HostFixture::new(
+        vec![
+            spawn("denied"),
+            completed("blocked"),
+            spawn("allowed"),
+            completed("done"),
+        ],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| {
+            w.with_small_model(shell::SmallModelRoute::Available(small.clone()))
+                .with_route_catalog(
+                    vec![
+                        plain_route("startup", "scripted", 64_000, true),
+                        plain_route("other", "shared-id", 64_000, true),
+                        small,
+                    ],
+                    ThinkingLevel::Medium,
+                )
+                .with_subagent_origins(builtin_origins(&["startup", "fast", "other"]))
+        },
+    )
+    .await;
+    prompt_outcome(
+        &f.root_handle,
+        "first",
+        "按默认配置，不要让 explorer 使用 shared-id。",
+    )
+    .await;
+    check_prohibited(&f.root_probe.captured_requests()[1].items, "denied");
+    assert!(f.child_configs.lock().unwrap().is_empty());
+    prompt_outcome(
+        &f.root_handle,
+        "second",
+        "不要让 explorer 使用 other/shared-id。",
+    )
+    .await;
+    wait_for_status(f.control().as_ref(), "/root/reader", AgentStatus::Completed).await;
+    let configs = f.child_configs.lock().unwrap().clone();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].route.route_name, "fast");
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_prohibition_checks_followups_but_keeps_passive_notes() {
+    for deferred in [false, true] {
+        check_followup_prohibition(deferred).await;
+    }
+}
+
+async fn check_followup_prohibition(deferred: bool) {
+    let send = |id: &str, mode: &str| {
+        let args = json!({"target":"reader","mode":mode,"message":"additional input"});
+        if deferred {
+            tool_call(
+                id,
+                "tool_call",
+                json!({"name":"send_agent_message","arguments":args}),
+            )
+        } else {
+            tool_call(id, "send_agent_message", args)
+        }
+    };
+    let mut scripts = vec![
+        calls_response(vec![tool_call(
+            "spawn",
+            "spawn_agent",
+            json!({"task_name":"reader","agent_type":"explorer","message":"trace"}),
+        )]),
+        completed("ready"),
+    ];
+    if deferred {
+        scripts.push(calls_response(vec![tool_call(
+            "lookup",
+            "tool_search",
+            json!({"query":"select:send_agent_message"}),
+        )]));
+    }
+    scripts.extend([
+        calls_response(vec![
+            send("steer", "steer"),
+            send("queue", "queue"),
+            send("note", "note"),
+        ]),
+        completed("done"),
+        calls_response(vec![send("new-task", "steer")]),
+        completed("continued"),
+    ]);
+    let f = HostFixture::new(
+        scripts,
+        vec![(
+            "explorer",
+            vec![vec![completed("ready"), completed("fresh result")]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| {
+            let w = if deferred {
+                w.with_tools_config(tools::ToolsConfig::default().with_eager(["spawn_agent"]))
+            } else {
+                w
+            };
+            w.with_route_catalog(
+                vec![plain_route("startup", "scripted", 64000, true)],
+                ThinkingLevel::Medium,
+            )
+        },
+    )
+    .await;
+    prompt_outcome(&f.root_handle, "first", "Start a reader").await;
+    let before =
+        wait_for_status(f.control().as_ref(), "/root/reader", AgentStatus::Completed).await;
+    prompt_outcome(
+        &f.root_handle,
+        "second",
+        "不要让 explorer 使用 startup/scripted。",
+    )
+    .await;
+    let requests = f.root_probe.captured_requests();
+    let items = &requests.last().unwrap().items;
+    check_prohibited(items, "steer");
+    check_prohibited(items, "queue");
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(r)
+        if r.tool_call_id == "steer" && r.content.contains("current task"))));
+    assert!(items.iter().any(|i|matches!(i, ConversationItem::ToolResult(r) if r.tool_call_id=="note" && r.ok==Some(true))));
+    let after = snap_by_path(f.control().as_ref(), "/root/reader").await;
+    assert_eq!(before.last_turn_id, after.last_turn_id);
+    prompt_outcome(
+        &f.root_handle,
+        "third",
+        "Start an independent new task on reader.",
+    )
+    .await;
+    let requests = f.root_probe.captured_requests();
+    assert!(requests
+        .last()
+        .unwrap()
+        .items
+        .iter()
+        .any(|item| matches!(item,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "new-task" && r.ok == Some(true))));
+    wait_for_settled_message(
+        f.control().as_ref(),
+        "/root/reader",
+        AgentStatus::Completed,
+        "fresh result",
+    )
+    .await;
+    assert_eq!(f.child_configs.lock().unwrap().len(), 1);
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_prohibition_reaches_nested_spawn() {
+    let followup = |id: &str| {
+        calls_response(vec![tool_call(
+            id,
+            "send_agent_message",
+            json!({"target":"parent","mode":"queue","message":"Use startup/scripted for the explorer."}),
+        )])
+    };
+    let nested = |id: &str| {
+        calls_response(vec![tool_call(
+            id,
+            "spawn_agent",
+            json!({"task_name":id,"agent_type":"explorer","message":"trace"}),
+        )])
+    };
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call("parent","spawn_agent",
+                json!({"task_name":"parent","fork_turns":"none","message":"Let explorer use startup/scripted."}))]),
+            completed("done"),
+            followup("retry"), completed("retry sent"),
+            followup("resume"), completed("resume sent"),
+        ],
+        vec![("default",vec![vec![
+            nested("first"), completed("blocked on spawn"),
+            nested("second"), completed("blocked on queue"),
+            nested("third"), completed("permitted"),
+        ]])],
+        Arc::new(AtomicPermission::allow_all()),
+        |w,_| w.with_route_catalog(vec![plain_route("startup","scripted",64000,true)],ThinkingLevel::Medium),
+    ).await;
+    for (id, text, answer) in [
+        (
+            "first",
+            "不要让 explorer 使用 startup/scripted。",
+            "blocked on spawn",
+        ),
+        (
+            "second",
+            "Use startup/scripted for the explorer, which is prohibited.",
+            "blocked on queue",
+        ),
+        ("third", "Try a new task.", "permitted"),
+    ] {
+        let outcome = prompt_outcome(&f.root_handle, id, text).await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        wait_for_settled_message(
+            f.control().as_ref(),
+            "/root/parent",
+            AgentStatus::Completed,
+            answer,
+        )
+        .await;
+        let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+        let items = &requests.last().unwrap().items;
+        if id == "third" {
+            assert!(items.iter().any(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id==id && r.ok==Some(true))));
+        } else {
+            check_prohibited(items, id);
+        }
+    }
+    assert_eq!(f.child_configs.lock().unwrap().len(), 2);
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explorer_small_model_fallback_notice_once_per_batch() {
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![
+                tool_call(
+                    "first",
+                    "spawn_agent",
+                    json!({"task_name":"first","agent_type":"explorer","message":"trace"}),
+                ),
+                tool_call(
+                    "second",
+                    "spawn_agent",
+                    json!({"task_name":"second","agent_type":"explorer","message":"trace"}),
+                ),
+            ]),
+            completed("done"),
+        ],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    let mut events = f.root_handle.subscribe().unwrap();
+    let outcome = prompt_outcome(&f.root_handle, "fallback", "Explore both.").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(f.child_configs.lock().unwrap().len(), 2);
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::Notice { text } = event {
+            if text.contains("/model --small") {
+                notices.push(text);
+            }
+        }
+    }
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0]
+        .chars()
+        .take(75)
+        .collect::<String>()
+        .contains("/model --small"));
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spawn_model_grades_route_by_role_and_reject_raw_model_names() {
     let small = plain_route("fast", "shared-id", 64_000, true);
     let f = HostFixture::new(

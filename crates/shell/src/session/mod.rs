@@ -888,6 +888,8 @@ pub struct CapturedRequestContext {
 /// evict sibling entries within the same batch.
 #[derive(Debug, Default)]
 pub struct ForkSurfaceSlot {
+    // Set only by host-delivered tasks, never reconstructed from the transcript.
+    pub(crate) inherited_prohibitions: crate::subagents::model::ModelProhibitions,
     next_batch_id: u64,
     active_batches: std::collections::HashSet<u64>,
     order: std::collections::VecDeque<(Option<String>, String)>,

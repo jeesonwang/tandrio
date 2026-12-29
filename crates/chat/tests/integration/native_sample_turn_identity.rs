@@ -178,6 +178,93 @@ async fn cancel_upgrade_meta_failure_rolls_back_before_retry() {
     assert_eq!(bundle.items.last(), Some(&cancelled()));
 }
 
+fn child_result() -> protocol::AgentMessageDraft {
+    protocol::AgentMessageDraft {
+        message_id: "result".into(),
+        sender_session_id: "child".into(),
+        sender_path: "/root/worker".into(),
+        recipient_session_id: "legacy".into(),
+        recipient_path: "/root".into(),
+        kind: protocol::AgentMessageKind::TurnResult,
+        turn_id: Some("turn".into()),
+        status: Some(protocol::AgentTurnStatus::Completed),
+        body: "done".into(),
+        background_tasks: None,
+        truncated: false,
+    }
+}
+
+#[tokio::test]
+async fn batch_agent_message_preserves_reviewed_tools_across_upgrade_and_reload() {
+    let (_dir, chat) = legacy_chat().await;
+    read_result(&chat, "first", "contents").await;
+    chat.push_items_batch(vec![
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "lookup".into(),
+                name: "tool_search".into(),
+                arguments: r#"{"query":"select:wait_agent"}"#.into(),
+            }],
+        ),
+        ConversationItem::tool_result("lookup", "reviewed"),
+        ConversationItem::AgentMessage(child_result().into_item(1)),
+        ConversationItem::system_reminder("after"),
+    ])
+    .await
+    .unwrap();
+    let check = async |chat: &ChatStateHandle| {
+        let bundle = chat.working_replay_bundle(false).await.unwrap().0;
+        assert!(bundle.is_v4);
+        assert_eq!(bundle.observed_calls(), [(1, 0, 2), (3, 0, 4)]);
+        let request = chat
+            .build_request(
+                vec![],
+                ProviderScope::new(ApiBackend::ChatCompletions, "test", "model"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(request.observed_tool_search_rows.as_slice(), &[4]);
+    };
+    check(&chat).await;
+    check(&reopen(chat).await).await;
+}
+
+#[tokio::test]
+async fn agent_message_preserves_reviewed_tools_across_upgrade_and_reload() {
+    let (_dir, chat) = legacy_chat().await;
+    chat.push_user_message("delegate".into()).await.unwrap();
+    chat.push_item(ConversationItem::assistant(
+        "",
+        vec![protocol::ToolCall {
+            id: "lookup".into(),
+            name: "tool_search".into(),
+            arguments: r#"{"query":"select:wait_agent"}"#.into(),
+        }],
+    ))
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::tool_result("lookup", "reviewed"))
+        .await
+        .unwrap();
+    chat.append_agent_message(child_result()).await.unwrap();
+    let check = async |chat: &ChatStateHandle| {
+        let bundle = chat.working_replay_bundle(false).await.unwrap().0;
+        assert!(bundle.is_v4);
+        assert_eq!(bundle.observed_calls(), [(2, 0, 3)]);
+        let request = chat
+            .build_request(
+                vec![],
+                ProviderScope::new(ApiBackend::ChatCompletions, "test", "model"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(request.observed_tool_search_rows.as_slice(), &[3]);
+    };
+    check(&chat).await;
+    check(&reopen(chat).await).await;
+}
+
 #[tokio::test]
 async fn cancelling_preserves_legacy_tool_observations_across_reload() {
     for partial in [false, true] {

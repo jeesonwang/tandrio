@@ -254,7 +254,8 @@ list.
 | `/changes` | `↑/↓` or `j/k` scroll, `Home/End` jump, `→` show paths, `←` or `Esc` return |
 | `/status` and detail lists | `↑/↓` or `j/k` select, `Enter` copy, `→` open details, `←` or `Esc` return |
 | `/context` | `↑/↓` select a source or prompt, `Enter` expands or collapses details, `Page Up/Page Down` scroll, `Esc` closes |
-| `/subagents` | `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` open the selected child, `Esc` close |
+| `/agents` | Browse role definitions, `Enter` show role details, `Esc` clear the search or close |
+| `/subagents` | Inspect running and completed tasks, `↑/↓` or `j/k` select, `PageUp/PageDown` page, `Enter` open the selected child, `Esc` close |
 
 Confirmation cards use `y` to confirm and `n` or `Esc` to cancel unless the
 footer shows a different choice. Cards with a choice list also accept `↑`/`↓`
@@ -314,6 +315,8 @@ Headless `-p` runs one turn. If the prompt is rejected before sampling starts, T
 The TUI and ACP display the host’s task report separately from the agent’s reply. Check the owner and task ID before following up. If Tandrio cannot verify the origin of a restored task, it warns you and excludes that task from verification. Inspect it in `/tasks` before relying on its results.
 
 ## Subagent transcript view
+
+Open `/subagents` and select a child to follow its work. In a headless `-p` run, unfinished subagent work at shutdown produces a warning on stderr and exit code 1. The parent answer may already be on stdout. See [collecting results](subagents.md#send-follow-ups-and-collect-results).
 
 When a child session is open, `Tab` moves between the child composer and its
 transcript. While the composer has focus, `↑`, `↓`, `Home`, and `End` keep

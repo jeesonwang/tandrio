@@ -317,7 +317,23 @@ for line in sys.stdin:
     if method == "session/new":
         result = {"sessionId": "offline"}
     if method == "session/prompt":
-        send(method="session/update", params={"update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}})
+        def state(session, value, reason=None):
+            update = {"sessionUpdate": "state_update", "state": value}
+            if reason:
+                update["stopReason"] = reason
+            send(method="session/update", params={"sessionId": session, "update": update})
+        if mode == "child_first":
+            state("offline", "idle", "end_turn")  # stale initial idle
+        state("offline", "running")
+        if mode == "child_first":
+            state("child", "idle", "end_turn")
+            send(id=msg["id"], result=result)
+            time.sleep(0.25)
+            state("offline", "idle", "end_turn")
+            continue
+        if mode == "cancelled_turn":
+            state("offline", "idle", "cancelled")
+        state("offline", "idle", "end_turn")
     if method == "session/resume":
         resumed = True
     if resumed and mode == "early_error":
@@ -512,16 +528,34 @@ if mode in {"slow", "cancel_finish"} and resumed:
                     await asyncio.wait_for(task, 3)
         self.assertIsNotNone(self.clients[0].process.returncode)
 
-    async def test_one_idle_notification_counts_once(self):
+    async def test_turn_notifications_count_once(self):
         report = await self.report("normal")
         self.assertFalse(report.prompt_reexecuted_after_resume)
-        self.assertEqual(report.notification_count, 1)
+        self.assertEqual(report.notification_count, 2)
+
+    async def test_child_idle_does_not_finish_parent_prompt(self):
+        observed = []
+        finish = ProcessClient.finish
+
+        async def record_finish(client):
+            observed.append(client.notification_count)
+            return await finish(client)
+
+        with patch.object(ProcessClient, "finish", record_finish):
+            report = await self.report("child_first")
+        self.assertEqual(observed, [4, 0])
+        self.assertEqual(report.notification_count, 4)
+
+    async def test_later_idle_cannot_replace_parent_cancellation(self):
+        report = await self.report("cancelled_turn")
+        self.assertEqual(report.status, "agent_fail")
+        self.assertEqual(report.request_count, 4)
 
     async def test_resume_failure_preserves_observations(self):
         report = await self.report("fail")
         self.assertEqual(report.status, "agent_fail")
         self.assertEqual(report.request_count, 6)
-        self.assertEqual(report.notification_count, 1)
+        self.assertEqual(report.notification_count, 2)
         self.assertEqual(report.rpc_error, -32000)
 
     async def test_enforced_exit_zero_is_a_failure(self):

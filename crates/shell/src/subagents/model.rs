@@ -1,4 +1,7 @@
 //! Resolve model grades and explicit user requests before approval or child creation.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+
 use super::model_directives::Choice;
 use agent::AgentRole;
 use tools::{ForkTurns, SubagentError};
@@ -11,6 +14,8 @@ use crate::{RouteSnapshot, SmallModelRoute};
 pub(crate) struct SpawnModels {
     small: Option<String>,
     requested: Option<Choice>,
+    pub(super) prohibited: ModelProhibitions,
+    pub(super) small_fallback_notice: Arc<OnceLock<()>>,
 }
 
 pub(crate) struct SpawnSelection<'a> {
@@ -28,10 +33,71 @@ pub(super) fn fixed_role_model(role: &AgentRole) -> Option<&str> {
 }
 
 pub(super) fn route_token(route: &RouteSnapshot) -> String {
-    if route.route_name.is_empty() {
-        route.model_id.clone()
+    qualified_model(&route.route_name, &route.model_id)
+}
+
+pub(super) fn qualified_model(provider: &str, model: &str) -> String {
+    if provider.is_empty() {
+        model.to_owned()
     } else {
-        format!("{}/{}", route.route_name, route.model_id)
+        format!("{provider}/{model}")
+    }
+}
+
+/// Only host-resolved prohibitions travel with delegated work. Positive
+/// selections, raw user text and credentials stay in the issuing session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelProhibitions(Arc<BTreeMap<String, BTreeSet<String>>>);
+
+impl ModelProhibitions {
+    pub(super) fn insert(&mut self, role: &str, model: &str) {
+        Arc::make_mut(&mut self.0)
+            .entry(role.to_owned())
+            .or_default()
+            .insert(model.to_owned());
+    }
+
+    pub(super) fn remove(&mut self, role: &str, model: &str) {
+        let roles = Arc::make_mut(&mut self.0);
+        if let Some(blocked) = roles.get_mut(role) {
+            blocked.remove(model);
+            if blocked.is_empty() {
+                roles.remove(role);
+            }
+        }
+    }
+
+    pub(crate) fn extend(&mut self, other: &Self) {
+        if self.0.is_empty() {
+            *self = other.clone();
+        } else if !Arc::ptr_eq(&self.0, &other.0) {
+            for (role, models) in other.0.iter() {
+                Arc::make_mut(&mut self.0)
+                    .entry(role.clone())
+                    .or_default()
+                    .extend(models.iter().cloned());
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn check(&self, role: &str, provider: &str, id: &str) -> Result<(), SubagentError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let model = qualified_model(provider, id);
+        if ["", role]
+            .into_iter()
+            .any(|key| self.0.get(key).is_some_and(|set| set.contains(&model)))
+        {
+            return Err(SubagentError::InvalidArguments(format!(
+                "The user prohibited model '{model}' for '{role}' on the current task. Choose a permitted route or report the conflict. The host rechecks restrictions for each new independent user task."
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -82,7 +148,7 @@ impl SpawnModels {
                 SmallModelRoute::Available(route) => Some(route_token(route)),
                 _ => None,
             },
-            requested: None,
+            ..Self::default()
         }
     }
 
@@ -107,11 +173,26 @@ impl SpawnModels {
         self.small.is_some()
     }
 
-    pub(crate) fn with_request(&self, requested: Option<Choice>) -> Self {
+    pub(crate) fn with_request(
+        &self,
+        requested: Option<Choice>,
+        prohibited: &ModelProhibitions,
+    ) -> Self {
         Self {
-            small: self.small.clone(),
             requested,
+            prohibited: prohibited.clone(),
+            ..self.clone()
         }
+    }
+
+    /// Check the actual provider and model after resolving pins, grades and inheritance.
+    pub(super) fn check_route(
+        &self,
+        role: &str,
+        route: &RouteSnapshot,
+    ) -> Result<(), SubagentError> {
+        self.prohibited
+            .check(role, &route.route_name, &route.model_id)
     }
 
     pub(crate) fn select<'a>(

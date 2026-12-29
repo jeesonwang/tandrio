@@ -116,6 +116,7 @@ pub(crate) fn prepare_session(
     )
     .with_role_catalog(Arc::clone(&turn_ctx.role_catalog))
     .with_workspace_trust_source(turn_ctx.workspace_trust_source.clone());
+    handle.request_surfaces = Arc::downgrade(&turn_ctx.request_surfaces);
     #[cfg(any(test, feature = "test-support"))]
     {
         handle = handle

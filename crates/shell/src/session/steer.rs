@@ -254,7 +254,7 @@ pub(super) async fn inject_steer_lease(
             user_authored_text,
         };
         if ctx.bridge.agent_control().is_some() {
-            directives.apply_user(&user, &ctx.routes, Some(ctx.route_name.as_str()));
+            directives.apply_turn_user(&user, ctx);
         }
         let batch = vec![
             ConversationItem::system_reminder(steer_reminder(ctx.steer_note)),

@@ -155,9 +155,12 @@ fn render_tools_section(
         (PromptAudience::Subagent, _) => bullets.push(
             "- Never ask the user directly. Return decisions, missing authorization and blockers to the parent agent.".to_string(),
         ),
-        (_, InteractionMode::Headless) => bullets.push(
-            "- Non-interactive headless run: no user reply can follow this turn. Never ask questions or wait for user confirmation. Make safe assumptions and report blockers, including missing authorization.".to_string(),
-        ),
+        (_, InteractionMode::Headless) => {
+            bullets.push("- Non-interactive headless run: no user reply can follow this turn. Never ask questions or wait for user confirmation. Make safe assumptions and report blockers, including missing authorization.".to_string());
+            if active_tools.contains("spawn_agent") || deferred_tools.contains("spawn_agent") {
+                bullets.push("- Ending this turn stops unfinished subagents and causes a nonzero exit. Collect all required results before answering. If the user prohibits waiting, explain that background delegation requires an interactive session.".to_string());
+            }
+        }
         (_, InteractionMode::Interactive | InteractionMode::Acp) => {
             if interaction_mode == InteractionMode::Acp {
                 bullets.push("- ACP host mode: the host client relays approvals, file operations, and user interactions.".to_string());
