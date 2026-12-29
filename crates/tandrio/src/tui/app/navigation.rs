@@ -218,6 +218,11 @@ impl TuiView {
     }
 
     pub(crate) fn transcript_page_step(&mut self) -> i32 {
+        // The child reserves its own one-line header. The parent's sticky
+        // prompt can have a different height or be absent entirely.
+        if self.active_subagent_view().is_some() {
+            return self.subagent_body_rows() as i32;
+        }
         self.sync_scrollback();
         let page = self.page.max(1) as usize;
         let scroll = if self.follow {
