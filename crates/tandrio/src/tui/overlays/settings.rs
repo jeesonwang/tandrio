@@ -461,6 +461,7 @@ pub(crate) struct SettingPicker {
     selected: Option<usize>,
     /// Mouse coordinates are valid only for the choices the user actually saw.
     pub(crate) rows_presented_at: Option<std::time::Instant>,
+    permission_rows: super::permissions::PermissionRows,
     choices: Vec<SettingChoice>,
     labels: Vec<String>,
     matches: Vec<usize>,
@@ -490,6 +491,7 @@ impl SettingPicker {
             id,
             selected: current.or((!choices.is_empty()).then_some(0)),
             rows_presented_at: None,
+            permission_rows: Default::default(),
             choices,
             labels,
             matches,
@@ -497,6 +499,27 @@ impl SettingPicker {
             input: String::new(),
             detail: None,
         }
+    }
+
+    pub(crate) fn note_permission_frame(&mut self, hits: &[(usize, Rect, Option<String>)]) {
+        if self.id == SettingId::Permission {
+            self.permission_rows.note_frame(
+                hits.iter()
+                    .filter_map(|(index, area, _)| (!area.is_empty()).then_some(*index)),
+            );
+        }
+    }
+
+    pub(crate) fn stale_permission_confirmation(
+        &self,
+        key: KeyCode,
+        captured_at: std::time::Instant,
+    ) -> bool {
+        self.id == SettingId::Permission
+            && matches!(key, KeyCode::Enter | KeyCode::Char(' '))
+            && !self
+                .selected
+                .is_some_and(|index| self.permission_rows.accepts(index, captured_at))
     }
 
     fn refresh(&mut self, old: &SettingsSnapshot, new: &SettingsSnapshot) {

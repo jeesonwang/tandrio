@@ -2241,6 +2241,83 @@ fn unreadable_permissions_picker_requires_resize_before_input() {
 }
 
 #[test]
+fn settings_permission_picker_rejects_confirmation_queued_on_the_parent() {
+    use crate::settings_menu::SettingChoice;
+    let mut v = TuiView::headless_for_test(64, 20);
+    let mut snapshot = sample_snapshot();
+    snapshot.workspace_trust = shell::WorkspaceTrust::Trusted;
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }));
+    v.draw().unwrap();
+    let queued = Instant::now();
+    v.handle_crossterm_at(key_enter(), queued);
+    v.draw().unwrap();
+    v.handle_crossterm_at(key_code(KeyCode::End), queued);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "always-approve"));
+    for event in [key(' '), key_enter()] {
+        assert_eq!(v.handle_crossterm_at(event, queued), None);
+    }
+    assert_eq!(
+        v.handle_crossterm(key(' ')),
+        Some(InputEvent::SelectSetting(SettingChoice::Permission(
+            shell::PermissionMode::Bypass
+        )))
+    );
+}
+
+#[test]
+fn settings_permission_picker_requires_a_continuously_visible_target() {
+    use crate::settings_menu::SettingChoice;
+    for confirm in [key_enter(), key(' ')] {
+        let mut v = TuiView::headless_for_test(40, 6);
+        let mut snapshot = sample_snapshot();
+        snapshot.workspace_trust = shell::WorkspaceTrust::Trusted;
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }));
+        v.handle_crossterm(key_enter());
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "auto"));
+        assert!(!buffer_has(&v, "always-approve"));
+
+        for _ in 0..2 {
+            v.handle_crossterm(key_code(KeyCode::End));
+            let queued = Instant::now();
+            assert_eq!(v.handle_crossterm_at(confirm.clone(), queued), None);
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "always-approve"));
+            assert_eq!(v.handle_crossterm_at(confirm.clone(), queued), None);
+            let fresh = Instant::now();
+            v.draw().unwrap();
+            assert_eq!(
+                v.handle_crossterm_at(confirm.clone(), fresh),
+                Some(InputEvent::SelectSetting(SettingChoice::Permission(
+                    shell::PermissionMode::Bypass
+                )))
+            );
+            v.handle_crossterm(key_code(KeyCode::Home));
+            v.draw().unwrap();
+            assert!(!buffer_has(&v, "always-approve"));
+        }
+
+        let queued = Instant::now();
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.draw().unwrap();
+        assert_eq!(
+            v.handle_crossterm_at(confirm.clone(), queued),
+            Some(InputEvent::SelectSetting(SettingChoice::Permission(
+                shell::PermissionMode::Auto
+            )))
+        );
+        v.handle_crossterm(Event::Resize(40, 6));
+        assert_eq!(v.handle_crossterm(confirm.clone()), None);
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm_at(confirm, queued), None);
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.overlays.modal_list.setting_picker.is_none());
+    }
+}
+
+#[test]
 fn permissions_picker_rejects_enter_captured_before_the_target_row_was_visible() {
     for repaint_before_enter in [false, true] {
         let mut v = TuiView::headless_for_test(40, 8);

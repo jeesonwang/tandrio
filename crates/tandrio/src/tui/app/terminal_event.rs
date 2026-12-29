@@ -536,6 +536,9 @@ impl TuiView {
                 if let Some(picker) = self.overlays.permissions.as_mut() {
                     picker.note_frame(None);
                 }
+                if let Some(picker) = self.overlays.modal_list.setting_picker.as_mut() {
+                    picker.note_permission_frame(&[]);
+                }
                 self.invalidate_rail_frame();
                 self.geometry.queue_selection = None;
                 self.note_confirmation_frame(false, false);

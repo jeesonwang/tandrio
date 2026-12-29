@@ -43,8 +43,38 @@ pub struct PermissionsState {
     pub current: shell::PermissionMode,
     pub configured: shell::PermissionMode,
     pub selected: usize,
+    rows: PermissionRows,
+}
+
+/// Both permission pickers use the same choice indices. A queued confirmation
+/// is valid only while its target has remained visible since capture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PermissionRows {
     input_since: Option<Instant>,
     row_since: [Option<Instant>; PERMISSION_CHOICES.len()],
+}
+
+impl PermissionRows {
+    pub(super) fn note_frame(&mut self, indices: impl Iterator<Item = usize>) {
+        let now = Instant::now();
+        let mut visible = [None; PERMISSION_CHOICES.len()];
+        for index in indices {
+            if index < visible.len() {
+                visible[index] = Some(self.row_since[index].unwrap_or(now));
+            }
+        }
+        self.input_since = visible
+            .iter()
+            .any(Option::is_some)
+            .then(|| self.input_since.unwrap_or(now));
+        self.row_since = visible;
+    }
+
+    pub(super) fn accepts(&self, index: usize, captured_at: Instant) -> bool {
+        self.row_since
+            .get(index)
+            .is_some_and(|at| at.is_some_and(|t| captured_at >= t))
+    }
 }
 
 impl PermissionsState {
@@ -58,37 +88,25 @@ impl PermissionsState {
             current: configured.effective_for_trust(trust),
             configured,
             selected,
-            input_since: None,
-            row_since: [None; PERMISSION_CHOICES.len()],
+            rows: PermissionRows::default(),
         }
     }
 
     pub(crate) fn note_frame(&mut self, layout: Option<&CardLayout>) {
-        let now = Instant::now();
-        let mut visible = [None; PERMISSION_CHOICES.len()];
-        if let Some(layout) = layout {
-            for &(index, area) in &layout.row_hits {
-                if !area.is_empty() && index < visible.len() {
-                    visible[index] = Some(self.row_since[index].unwrap_or(now));
-                }
-            }
-        }
-        self.input_since = visible
-            .iter()
-            .any(Option::is_some)
-            .then(|| self.input_since.unwrap_or(now));
-        self.row_since = visible;
+        self.rows.note_frame(
+            layout
+                .into_iter()
+                .flat_map(|layout| &layout.row_hits)
+                .filter_map(|&(index, area)| (!area.is_empty()).then_some(index)),
+        );
     }
 
     pub(crate) fn accepts_input(&self, event: &Event, captured_at: Instant) -> bool {
-        // Navigation can be queued. Enter must postdate the start of this
-        // row's uninterrupted visibility, even if a redraw drained the queue.
-        let since = if matches!(event, Event::Key(key) if key.code == KeyCode::Enter) {
-            self.row_since.get(self.selected).copied().flatten()
+        if matches!(event, Event::Key(key) if key.code == KeyCode::Enter) {
+            self.rows.accepts(self.selected, captured_at)
         } else {
-            self.input_since
-        };
-        since.is_some_and(|at| captured_at >= at)
+            self.rows.input_since.is_some_and(|at| captured_at >= at)
+        }
     }
 }
 
