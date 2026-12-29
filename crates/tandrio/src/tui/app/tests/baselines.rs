@@ -179,6 +179,50 @@ fn compact_todos_stay_in_place_across_focus_and_command_changes() {
 }
 
 #[test]
+fn todo_expansion_under_layout_pressure_is_not_deferred() {
+    let toggle = || key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    for (folded, queued) in [(false, false), (true, false), (false, true)] {
+        let mut v = completed_reply_with_todos();
+        resize_view(&mut v, 55, 14);
+        if folded {
+            v.handle_crossterm(toggle());
+            v.draw().unwrap();
+            v.handle_crossterm(toggle());
+            v.draw().unwrap();
+            assert!(v.todo_hidden);
+        }
+        let draft = if queued {
+            seed_two_queued(&mut v);
+            "one\ntwo\nthree\nfour"
+        } else {
+            "one\ntwo\nthree\nfour\nfive"
+        };
+        v.set_input(draft);
+        v.draw().unwrap();
+        assert_eq!(v.geometry.todo_list_area.height, 1, "{}", v.test_backend());
+        v.handle_crossterm(toggle());
+        v.draw().unwrap();
+        assert!(
+            buffer_has(&v, "Resize to expand todos"),
+            "{}",
+            v.test_backend()
+        );
+        assert_eq!(v.input_text(), draft);
+        assert_eq!(v.todo_hidden, folded);
+        assert!(v.todo_expanded_for_reply.is_none());
+        v.clear_input();
+        v.set_queue(&PromptQueueView::default());
+        v.tick(Instant::now() + Duration::from_secs(4));
+        v.draw().unwrap();
+        assert_eq!(v.geometry.todo_list_area.height, 1, "{}", v.test_backend());
+        assert!(buffer_has(&v, "cargo test"));
+        v.handle_crossterm(toggle());
+        v.draw().unwrap();
+        assert_eq!(v.geometry.todo_list_area.height, 5);
+    }
+}
+
+#[test]
 fn completed_reply_with_todos_across_the_rail_breakpoint() {
     let mut v = completed_reply_with_todos();
     for (width, height) in [(78, 24), (77, 24), (40, 12), (55, 14)] {

@@ -226,17 +226,7 @@ impl TuiView {
         }
         // Only the accepted width may decide the cue. A candidate uses neither
         // the old wrapped line count nor the previous frame's cue allocation.
-        let cue_active = self.subagent_view_stack.is_empty()
-            && !self.follow
-            && (self.new_output
-                || self.scrollback.last_content_end()
-                    > self
-                        .scroll
-                        .saturating_add(pass.screen.transcript.height as usize));
-        pass.request.cue = cue_active && self.permission.is_none();
-        if pass.request.cue {
-            pass.screen = self.allocate_status_and_queue(&pass.request);
-        }
+        let cue_active = self.allocate_follow_cue(&mut pass);
         let FramePass {
             mut screen,
             toast_wrap,
@@ -1263,6 +1253,47 @@ impl TuiView {
         RunningPaintKey::Planned(self.plan_rail_with(height, running))
     }
 
+    fn allocate_follow_cue(&self, pass: &mut FramePass) -> bool {
+        let cue_active = self.subagent_view_stack.is_empty()
+            && !self.follow
+            && (self.new_output
+                || self.scrollback.last_content_end()
+                    > self
+                        .scroll
+                        .saturating_add(pass.screen.transcript.height as usize));
+        pass.request.cue = cue_active && self.permission.is_none();
+        if pass.request.cue {
+            pass.screen = self.allocate_status_and_queue(&pass.request);
+        }
+        cue_active
+    }
+
+    fn input_measure<'a>(&self, ghost: &'a str) -> FrameMeasure<'a> {
+        FrameMeasure {
+            expand_toast: false,
+            now: Instant::now(),
+            footer_width: self.content_cols(),
+            fixed_slash_rows: 0,
+            card_header_rows: 0,
+            card_footer_rows: 0,
+            ghost,
+        }
+    }
+
+    /// Bypass only the completed-reply preference. The composer, queue and
+    /// jump cue can still force a one-row list even after Ctrl+T.
+    pub(super) fn stacked_todos_can_expand(&self) -> bool {
+        let measure = self.input_measure("");
+        let mut trial = self.allocate_frame(
+            &measure,
+            measure.footer_width,
+            0,
+            todo_list_rows(&self.todos),
+        );
+        self.allocate_follow_cue(&mut trial);
+        trial.screen.todo_list.height >= 3
+    }
+
     /// Use the same final frame allocation for permission input and painting,
     /// including a resize received before the next frame is drawn.
     pub(crate) fn permission_layout(&self) -> Option<(CardLayout, std::ops::Range<usize>)> {
@@ -1271,15 +1302,7 @@ impl TuiView {
         let cursor = self.input.cursor().min(buffer.len());
         let ghost =
             slash_argument_ghost_for_scope(buffer, cursor, self.active_subagent_view().is_some());
-        let pass = self.open_rail_or_full(FrameMeasure {
-            expand_toast: false,
-            now: Instant::now(),
-            footer_width: self.content_cols(),
-            fixed_slash_rows: 0,
-            card_header_rows: 0,
-            card_footer_rows: 0,
-            ghost: &ghost,
-        });
+        let pass = self.open_rail_or_full(self.input_measure(&ghost));
         let perm_inner = permission_content_width(pass.screen.card.width as usize);
         let footer_owners = state.footer_row_owners(self.theme, perm_inner);
         let layout_selected = if state.guidance_active {

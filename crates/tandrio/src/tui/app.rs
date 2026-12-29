@@ -809,6 +809,17 @@ impl TuiView {
             && reply.is_some()
             && self.todo_expanded_for_reply != reply;
         if self.todo_hidden || auto_compact {
+            if !self.todos.is_empty()
+                && self.geometry.rail_area.is_empty()
+                && !self.stacked_todos_can_expand()
+            {
+                self.show_toast(
+                    "Resize to expand todos",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+                return;
+            }
             self.todo_hidden = false;
             self.todo_expanded_for_reply = reply;
         } else {
