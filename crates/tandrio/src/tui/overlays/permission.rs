@@ -19,7 +19,8 @@ use crate::tui::text_selection::{
     drag_hit, drag_range, selected_cell_range, selected_text, Edge, SelectableLine,
     SelectionJoiner, TextHit, TextSelection,
 };
-use crate::tui::LineStyle;
+use crate::tui::wrap::{wrap_spans_with_options, WrapOptions};
+use crate::tui::{LineStyle, MdSpan};
 use crate::ui::{InputEvent, PermissionAction, SessionView};
 
 #[derive(Clone, Debug)]
@@ -432,7 +433,11 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
             return;
         }
         lines[index] = Some(SelectableLine {
-            text: text.trim_end().to_string(),
+            text: if state.edit_preview && rect == layout.body {
+                text
+            } else {
+                text.trim_end().to_string()
+            },
             display_start: rect.x.saturating_sub(area.x) as usize,
             joiner,
         });
@@ -706,11 +711,24 @@ pub(crate) fn body_rows(
     state: &PermissionCardState,
     width: usize,
 ) -> Vec<Line<'static>> {
-    body_rows_with_joiners(theme, state, width)
-        .rows
-        .into_iter()
-        .map(|(line, _)| line)
-        .collect()
+    let mut body = body_rows_with_joiners(theme, state, width);
+    if state.edit_preview && state.summary.contains(' ') {
+        // A space at either edge is indistinguishable from padding. Mark it
+        // only for painting so hit testing and copying retain the real path.
+        for (line, _) in &mut body.rows[body.action] {
+            if let Some(span) = line.spans.first_mut() {
+                let text = span.content.as_ref();
+                if text.starts_with(' ') || text.ends_with(' ') {
+                    let leading = text.len() - text.trim_start_matches(' ').len();
+                    let inner = text.trim_matches(' ');
+                    let trailing = text.len() - leading - inner.len();
+                    span.content =
+                        format!("{}{}{}", "␠".repeat(leading), inner, "␠".repeat(trailing)).into();
+                }
+            }
+        }
+    }
+    body.rows.into_iter().map(|(line, _)| line).collect()
 }
 
 fn page(view: &TuiView) -> usize {
@@ -1083,14 +1101,55 @@ fn edit_body(
     width: usize,
     rows: &mut Vec<(Line<'static>, SelectionJoiner)>,
 ) -> std::ops::Range<usize> {
+    // Workspace display paths use forward slashes. Escape the literal glyph
+    // so it cannot be confused with our row-edge space marker.
+    let escaped;
+    let path = if path.contains('␠') {
+        escaped = path.replace('␠', r"\u{2420}");
+        escaped.as_str()
+    } else {
+        path
+    };
     // Keep a basename that fits on one line together, even after a long directory.
-    let mut question = format!("Allow Edit to {path}");
+    const PREFIX: &str = "Allow Edit to ";
+    let mut question = format!("{PREFIX}{path}");
+    let mut name_joiner = SelectionJoiner::Space;
     if question.width() > width {
         let name_start = question.len() - path.rsplit('/').next().unwrap_or_default().len();
-        question.insert(name_start, '\n');
+        if name_start == PREFIX.len() {
+            question.replace_range(name_start - 1..name_start, "\n");
+        } else {
+            question.insert(name_start, '\n');
+            name_joiner = SelectionJoiner::Empty;
+        }
     }
     let start = rows.len();
-    rows.extend(plain_rows(theme, &question, width));
+    let wrapped = wrap_spans_with_options(
+        &[MdSpan {
+            text: question,
+            style: Default::default(),
+            source_range: None,
+        }],
+        WrapOptions {
+            width,
+            hanging_indent: 0,
+            preserve_whitespace: path.contains(' '),
+        },
+    );
+    for row in wrapped {
+        let text: String = row.spans.into_iter().map(|span| span.text).collect();
+        let line = Line::from(Span::styled(
+            text,
+            Style::default().fg(rgb(theme.colors().fg)),
+        ));
+        // The break before the basename was added for display, not by the user.
+        let joiner = if row.joiner == SelectionJoiner::Newline && !path.contains('\n') {
+            name_joiner
+        } else {
+            row.joiner
+        };
+        rows.push((line, joiner));
+    }
     let end = rows.len();
     if let Some((line, _)) = rows.last_mut() {
         // A wrapped question mark must never become the review target.

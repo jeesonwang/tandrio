@@ -407,6 +407,61 @@ fn edit_review_scrolls_one_line_from_the_followed_bottom() {
 }
 
 #[test]
+fn wrapped_edit_paths_keep_spaces_visible_before_approval() {
+    let prefix = "x".repeat(47);
+    let trailing = format!("{}␠", "x".repeat(46));
+    for (path, expected) in [
+        (format!("{prefix}Z"), vec!["Allow Edit to", &prefix, "Z?"]),
+        (format!("{prefix} Z"), vec!["Allow Edit to", &prefix, "␠Z?"]),
+        (
+            format!("{prefix}␠Z"),
+            vec!["Allow Edit to", &prefix, r"\u{2420}Z?"],
+        ),
+        (
+            format!("{prefix}  Z"),
+            vec!["Allow Edit to", &prefix, "␠␠Z?"],
+        ),
+        (
+            format!("{} Z", "x".repeat(46)),
+            vec!["Allow Edit to", &trailing, "Z?"],
+        ),
+        (
+            format!("项目  资料/日报/{prefix} 中文"),
+            vec!["Allow Edit to 项目  资料/日报/", &prefix, "␠中文?"],
+        ),
+    ] {
+        let mut card = approval("edit_file", true);
+        card.preview = Some(edit_permission_preview(&path));
+        card.summary = path.clone();
+        card.grant_label = Some(format!("edit_file {path}"));
+        let mut v = edit_review_with_lines(card);
+        resize_view(&mut v, 55, 14);
+        for (index, row) in expected.iter().enumerate() {
+            let (area, lines) = permission_overlay::selectable_lines(&v).unwrap();
+            let y = v.geometry.card_layout.as_ref().unwrap().body.y;
+            assert!(
+                visual_buffer_row(&v, y).contains(row),
+                "{path}: {}",
+                v.test_backend()
+            );
+            let line = lines[usize::from(y - area.y)].as_ref().unwrap();
+            assert_eq!(line.text, row.replace('␠', " "));
+            if index == 2 || (index == 1 && path.contains('/')) {
+                assert_eq!(line.joiner, SelectionJoiner::Empty);
+            }
+            assert_no_horizontal_overflow(&v);
+            if index + 1 < expected.len() {
+                assert_eq!(v.handle_crossterm(key('y')), None);
+                v.handle_crossterm(key_code(KeyCode::PageDown));
+                assert_eq!(v.handle_crossterm(key('a')), None);
+                v.draw().unwrap();
+            }
+        }
+        assert!(card_has(&v, "(●) 1. Allow once"));
+    }
+}
+
+#[test]
 fn edit_review_requires_painted_filename_pages_after_reflow() {
     let name = format!("{}Z", "x".repeat(47));
     let path = format!("{}/{name}", "d".repeat(30));
