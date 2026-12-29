@@ -1,4 +1,5 @@
 use super::*;
+use crate::session_ui::TerminalEvents;
 use crate::tui::slash::slash_matches_for_scope;
 
 fn menu(width: u16, height: u16, query: &str) -> TuiView {
@@ -35,6 +36,7 @@ fn slash_contract_choose_complete_cancel() {
     let mut v = menu(40, 12, "/");
     v.handle_crossterm(key_code(KeyCode::Down));
     assert_eq!(v.input.slash_index(), 1);
+    v.draw().unwrap();
     assert!(matches!(v.handle_crossterm(key_enter()), Some(InputEvent::Line(s)) if s == "/new"));
 
     let mut completed = menu(40, 12, "/pm");
@@ -45,6 +47,105 @@ fn slash_contract_choose_complete_cancel() {
     dismissed.handle_crossterm(key_code(KeyCode::Esc));
     assert_eq!(dismissed.input.buffer(), "/pm");
     assert!(!dismissed.slash_card_open());
+}
+
+#[test]
+fn slash_enter_requires_the_current_selection_to_be_painted() {
+    let mut v = menu(40, 12, "/");
+    for _ in 0..3 {
+        v.handle_crossterm(key_code(KeyCode::Down));
+    }
+    assert!(!buffer_has(&v, "/model"));
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.input.buffer(), "/");
+    assert_eq!(v.input.slash_index(), 3);
+    assert!(v.dirty);
+
+    v.draw_if_dirty();
+    assert!(buffer_has(&v, "› /model"));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line("/model".into()))
+    );
+}
+
+#[test]
+fn slash_enter_recovers_after_a_failed_draw_without_replaying_enter() {
+    let mut v = menu(40, 12, "/");
+    match &mut v.terminal {
+        TuiTerminal::Test(_, fail) => *fail = true,
+        _ => unreachable!(),
+    }
+    assert_eq!(v.handle_terminal(key_code(KeyCode::Down)), None);
+    assert!(v.painted_slash.is_none());
+    assert!(buffer_has(&v, "› /help"));
+
+    // The first Enter requests a fresh frame but must not submit anything.
+    assert_eq!(v.handle_terminal(key_enter()), None);
+    assert_eq!(v.input.buffer(), "/");
+    assert!(buffer_has(&v, "› /new"));
+    assert_eq!(
+        v.handle_terminal(key_enter()),
+        Some(InputEvent::Line("/new".into()))
+    );
+}
+
+#[test]
+fn slash_enter_requires_a_fresh_frame_after_size_query_failure() {
+    let mut v = menu(40, 12, "/");
+    v.fail_next_frame_size = true;
+    assert!(v.draw().is_err());
+    assert_eq!(v.handle_terminal(key_enter()), None);
+    assert_eq!(v.input.buffer(), "/");
+    assert_eq!(
+        v.handle_terminal(key_enter()),
+        Some(InputEvent::Line("/help".into()))
+    );
+}
+
+#[test]
+fn slash_enter_rejects_replaced_candidates_and_backend_resize() {
+    let mut v = skills_menu(&[1]);
+    let mut entries = v.skill_slash.clone();
+    entries[0].command = "/zz99".into();
+    entries[0].tab = "/zz99 ".into();
+    v.set_skill_slash_entries(&entries);
+    assert_eq!(v.handle_terminal(key_enter()), None);
+    assert_eq!(v.input.buffer(), "/zz");
+    assert!(buffer_has(&v, "› /zz99"));
+
+    v.test_backend_mut().resize(55, 14);
+    assert_eq!(v.handle_terminal(key_enter()), None);
+    assert_eq!(
+        v.handle_terminal(key_enter()),
+        Some(InputEvent::Line("/zz99".into()))
+    );
+}
+
+#[test]
+fn slash_enter_accepts_queued_keys_and_pinned_command_names() {
+    let mut v = menu(40, 12, "/");
+    let captured = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(
+            v.handle_terminal_at(key_code(KeyCode::Down), captured),
+            None
+        );
+    }
+    assert!(buffer_has(&v, "› /model"));
+    assert_eq!(
+        v.handle_terminal_at(key_enter(), captured),
+        Some(InputEvent::Line("/model".into()))
+    );
+
+    let mut v = skills_menu(&[6]);
+    v.handle_terminal(key_code(KeyCode::PageDown));
+    assert_eq!(v.slash_viewport.offsets.desc_scroll, 2);
+    assert!(body_line(&v, 0).starts_with("› /zz00"));
+    assert_eq!(
+        v.handle_terminal(key_enter()),
+        Some(InputEvent::Line("/zz00".into()))
+    );
 }
 
 #[test]

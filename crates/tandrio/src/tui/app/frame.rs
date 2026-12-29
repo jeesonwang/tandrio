@@ -48,7 +48,15 @@ impl TuiView {
         now: Instant,
         mut startup: Option<&mut crate::tui::startup_trust::TrustCard>,
     ) -> io::Result<()> {
-        let size = self.terminal.size()?;
+        let size = self.terminal.size();
+        #[cfg(test)]
+        let size = if std::mem::take(&mut self.fail_next_frame_size) {
+            Err(io::Error::other("injected terminal size failure"))
+        } else {
+            size
+        };
+        // A failed size query returns before draw_for_area can invalidate the frame.
+        let size = size.inspect_err(|_| self.painted_slash = None)?;
         let mut area = Rect::new(0, 0, size.width, size.height);
         let mut retried = false;
         while let FrameOutcome::Resized(actual) =

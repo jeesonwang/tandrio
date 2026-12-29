@@ -513,7 +513,16 @@ impl TuiView {
                 );
                 None
             }
-            KeyCode::Enter => self.composer_submit_event(),
+            KeyCode::Enter => {
+                // Queued keys may predate a successful redraw. Check what is
+                // visible at dispatch, without applying the mouse timestamp.
+                let entries = self.slash_entries();
+                if self.painted_slash_selection(&entries).is_none() {
+                    self.dirty = true;
+                    return None;
+                }
+                self.composer_submit_event()
+            }
             _ => self.handle_key(key),
         }
     }

@@ -23842,6 +23842,7 @@ mod resume_live_source_tests {
 
         // Without images: main composer `/changes` routes to TUI `/changes` rather than the skill.
         view.inner.input.insert_str("/changes");
+        view.inner.draw().expect("paint /changes before Enter");
         let plain_event = view
             .inner
             .handle_crossterm(enter_key())

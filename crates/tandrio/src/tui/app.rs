@@ -560,6 +560,8 @@ pub struct TuiView {
     #[cfg(test)]
     draw_count: usize,
     #[cfg(test)]
+    fail_next_frame_size: bool,
+    #[cfg(test)]
     waiting_for_execution_calls: Vec<String>,
 }
 
@@ -575,6 +577,30 @@ impl TuiView {
             &self.skill_slash,
             self.active_subagent_view().is_some(),
         )
+    }
+
+    // Keyboard and mouse actions must refer to the selection on the last
+    // successful frame. The backend can resize before Resize is dispatched.
+    fn painted_slash_selection(&self, entries: &[SlashEntryView]) -> Option<&SlashSnapshot> {
+        let painted = self.painted_slash.as_ref()?;
+        let card = self.geometry.card_layout.as_ref()?;
+        let size = self.terminal.size().ok()?;
+        if painted.terminal_size != (size.width, size.height)
+            || painted.terminal_size != (self.width, self.height)
+            || painted.query != self.input.buffer()
+            || painted.subagent != self.active_subagent_view().is_some()
+            || painted.entries != entries
+            || painted.layout.outer != card.outer
+            || painted.layout.selected != self.input.slash_index()
+        {
+            return None;
+        }
+        // Each nonempty hit rectangle starts with the command name, including
+        // the pinned name on a later page of an oversized description.
+        card.row_hits
+            .iter()
+            .any(|(idx, rect)| *idx == painted.layout.selected && !rect.is_empty())
+            .then_some(painted)
     }
 
     fn slash_offsets(&self, entries: &[SlashEntryView]) -> SlashViewport {
@@ -789,6 +815,8 @@ impl TuiView {
             exit_warnings: Vec::new(),
             #[cfg(test)]
             draw_count: 0,
+            #[cfg(test)]
+            fail_next_frame_size: false,
             #[cfg(test)]
             waiting_for_execution_calls: Vec::new(),
         }
