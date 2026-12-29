@@ -326,7 +326,7 @@ impl TuiView {
     fn selection_scroll(&self) -> usize {
         let height = usize::from(self.geometry.transcript_area.height);
         if self.follow {
-            self.scrollback.follow_offset(height)
+            self.transcript_follow_offset(height)
         } else {
             self.scroll
                 .min(self.scrollback.total_lines().saturating_sub(height))

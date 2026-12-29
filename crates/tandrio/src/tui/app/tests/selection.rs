@@ -40,6 +40,40 @@ async fn drag_copy(
 }
 
 #[tokio::test]
+async fn edit_review_drag_highlights_and_copies_the_painted_line() {
+    for (scroll_up, text) in [
+        (false, "added_line_22"),
+        (false, "added_line_24"),
+        (true, "added_line_20"),
+    ] {
+        // Each copy notification takes a row from the next preview.
+        let mut v = super::baselines::long_edit_review();
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        if scroll_up {
+            v.handle_crossterm(key_code(KeyCode::Up));
+            v.draw().unwrap();
+            assert!(!v.follow);
+        }
+        let (x, y) = locate(&v, text);
+        let end = x + text.width() as u16 - 1;
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_drag(end, y));
+        v.draw().unwrap();
+        let selection = v.transcript_selection().expect("selected preview text");
+        assert_eq!(v.scrollback.selected_text(selection).as_deref(), Some(text));
+        for column in x..=end {
+            assert!(v.test_backend().buffer()[(column, y)]
+                .modifier
+                .contains(Modifier::REVERSED));
+        }
+        v.handle_crossterm(mouse_up(end, y));
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [text]);
+    }
+}
+
+#[tokio::test]
 async fn margins_are_boundaries_when_crossing_lines() {
     let (mut v, c) = view_with("```bash\ngit stash list\ngit status\n```", 80);
     let (x, y) = locate(&v, "git stash list");

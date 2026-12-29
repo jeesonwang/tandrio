@@ -269,7 +269,7 @@ fn approval(tool: &str, session: bool) -> PermissionCardSnapshot {
     }
 }
 
-fn long_edit_review() -> TuiView {
+pub(super) fn long_edit_review() -> TuiView {
     let mut v = view(80, 24);
     v.echo_user("Review the replacement");
     v.begin_turn();
