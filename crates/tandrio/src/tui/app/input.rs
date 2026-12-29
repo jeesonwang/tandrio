@@ -141,6 +141,16 @@ impl TuiView {
             }
             return None;
         }
+        if self.overlays.settings.is_some()
+            && self
+                .overlays
+                .modal_list
+                .setting_picker
+                .as_ref()
+                .is_some_and(|picker| picker.stale_permission_confirmation(key.code, captured_at))
+        {
+            return None;
+        }
         if self.overlays.modal_chrome.error_scroll.is_none()
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         {

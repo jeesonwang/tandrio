@@ -1,10 +1,12 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use std::time::Instant;
+
+use crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::config::ThemePreference;
-use crate::tui::card::plain_selection_row_with_detail;
+use crate::tui::card::{plain_selection_row_with_detail, CardLayout};
 use crate::ui::InputEvent;
 
 // Mode marker, longest compact name, separator and restriction indicator.
@@ -41,7 +43,38 @@ pub struct PermissionsState {
     pub current: shell::PermissionMode,
     pub configured: shell::PermissionMode,
     pub selected: usize,
-    pub(crate) input_since: Option<std::time::Instant>,
+    rows: PermissionRows,
+}
+
+/// Both permission pickers use the same choice indices. A queued confirmation
+/// is valid only while its target has remained visible since capture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PermissionRows {
+    input_since: Option<Instant>,
+    row_since: [Option<Instant>; PERMISSION_CHOICES.len()],
+}
+
+impl PermissionRows {
+    pub(super) fn note_frame(&mut self, indices: impl Iterator<Item = usize>) {
+        let now = Instant::now();
+        let mut visible = [None; PERMISSION_CHOICES.len()];
+        for index in indices {
+            if index < visible.len() {
+                visible[index] = Some(self.row_since[index].unwrap_or(now));
+            }
+        }
+        self.input_since = visible
+            .iter()
+            .any(Option::is_some)
+            .then(|| self.input_since.unwrap_or(now));
+        self.row_since = visible;
+    }
+
+    pub(super) fn accepts(&self, index: usize, captured_at: Instant) -> bool {
+        self.row_since
+            .get(index)
+            .is_some_and(|at| at.is_some_and(|t| captured_at >= t))
+    }
 }
 
 impl PermissionsState {
@@ -55,7 +88,24 @@ impl PermissionsState {
             current: configured.effective_for_trust(trust),
             configured,
             selected,
-            input_since: None,
+            rows: PermissionRows::default(),
+        }
+    }
+
+    pub(crate) fn note_frame(&mut self, layout: Option<&CardLayout>) {
+        self.rows.note_frame(
+            layout
+                .into_iter()
+                .flat_map(|layout| &layout.row_hits)
+                .filter_map(|&(index, area)| (!area.is_empty()).then_some(index)),
+        );
+    }
+
+    pub(crate) fn accepts_input(&self, event: &Event, captured_at: Instant) -> bool {
+        if matches!(event, Event::Key(key) if key.code == KeyCode::Enter) {
+            self.rows.accepts(self.selected, captured_at)
+        } else {
+            self.rows.input_since.is_some_and(|at| captured_at >= at)
         }
     }
 }

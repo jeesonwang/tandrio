@@ -1,6 +1,12 @@
 use std::path::Path;
 
+use icu_properties::props::{
+    CanonicalCombiningClass, Emoji, EmojiModifier, ExtendedPictographic, JoiningType, Script,
+    UnifiedIdeograph,
+};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, ToolDisplayData};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
@@ -59,30 +65,112 @@ fn looks_like_unified_diff(text: &str) -> bool {
 pub(crate) fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = display_lines(display);
     // Work on styled output, never the source text used for the edit.
-    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
-        show_controls(&mut span.text);
+    for line in &mut lines {
+        show_controls(&mut line.spans);
     }
     lines
 }
 
-fn show_controls(text: &mut String) {
+fn show_controls(spans: &mut Vec<MdSpan>) {
     use std::fmt::Write;
 
     // Reserve control pictures and the opening delimiter, so a change from
     // a real tab to the literal character '␉' remains visible in the diff.
     let special = |c| matches!(c, '␀'..='␟' | '⟨') || tools::needs_terminal_escape(c);
-    if !text.contains(special) {
+    if !spans.iter().any(|span| span.text.contains(special)) {
         return;
     }
-    let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\0'..='\u{1f}' => shown.push(char::from_u32(0x2400 + c as u32).unwrap_or('�')),
-            _ if special(c) => write!(shown, "⟨U+{:04X}⟩", c as u32).expect("write to String"),
-            _ => shown.push(c),
+    // Syntax tokens can split a single glyph. Consult the whole original
+    // line for shaping, and keep each grapheme in its first byte's style
+    // so later per-span wrapping cannot split it again.
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let mut graphemes = text.grapheme_indices(true).peekable();
+    let mut end = 0;
+    for span in spans.iter_mut() {
+        end += span.text.len();
+        span.text.clear();
+        while let Some((start, cluster)) = graphemes.next_if(|&(offset, _)| offset < end) {
+            for (i, c) in cluster.char_indices() {
+                match c {
+                    '\0'..='\u{1f}' => span
+                        .text
+                        .push(char::from_u32(0x2400 + c as u32).unwrap_or('�')),
+                    _ if special(c) && !attached_diff_modifier(&text, start + i, c) => {
+                        write!(span.text, "⟨U+{:04X}⟩", c as u32).expect("write to String")
+                    }
+                    _ => span.text.push(c),
+                }
+            }
         }
     }
-    *text = shown;
+    spans.retain(|span| !span.text.is_empty());
+}
+
+// Non-whitespace neighbors alone do not establish a shaping context: an
+// invisible edit to an ordinary key or identifier must remain reviewable.
+fn attached_diff_modifier(text: &str, offset: usize, c: char) -> bool {
+    let before = &text[..offset];
+    let after = &text[offset + c.len_utf8()..];
+    let Some(left) = before.chars().next_back() else {
+        return false;
+    };
+    match c {
+        '\u{fe0e}' | '\u{fe0f}' => match left {
+            '#' | '*' | '0'..='9' => c == '\u{fe0f}' && after.starts_with('\u{20e3}'),
+            _ => CodePointSetData::new::<Emoji>().contains(left),
+        },
+        '\u{fe00}'..='\u{fe02}' | '\u{e0100}'..='\u{e01ef}' => {
+            CodePointSetData::new::<UnifiedIdeograph>().contains(left)
+        }
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => {
+            left.is_alphabetic() && CodePointMapData::<Script>::new().get(left) == Script::Mongolian
+        }
+        '\u{200c}' | '\u{200d}' => {
+            let Some(right) = after.chars().next() else {
+                return false;
+            };
+            if c == '\u{200d}' && emoji_join(before, right) {
+                return true;
+            }
+            if CodePointMapData::<CanonicalCombiningClass>::new().get(left)
+                == CanonicalCombiningClass::Virama
+            {
+                let script = CodePointMapData::<Script>::new();
+                return right.is_alphabetic() && script.get(left) == script.get(right);
+            }
+            cursive_join(before, after)
+        }
+        _ => false,
+    }
+}
+
+fn emoji_join(before: &str, right: char) -> bool {
+    let pictographic = CodePointSetData::new::<ExtendedPictographic>();
+    if !pictographic.contains(right) {
+        return false;
+    }
+    let mut left = before.chars().rev().peekable();
+    left.next_if(|&ch| CodePointSetData::new::<EmojiModifier>().contains(ch));
+    left.next_if_eq(&'\u{fe0f}');
+    left.next().is_some_and(|ch| pictographic.contains(ch))
+}
+
+fn cursive_join(before: &str, after: &str) -> bool {
+    use JoiningType as J;
+    let joining = CodePointMapData::<J>::new();
+    // Diacritics are transparent to cursive joining, but terminal controls
+    // and other escaped characters interrupt the displayed word.
+    let neighbor = |ch| {
+        let kind = joining.get(ch);
+        (kind != J::Transparent || tools::needs_terminal_escape(ch)).then_some(kind)
+    };
+    matches!(
+        before.chars().rev().find_map(neighbor),
+        Some(J::LeftJoining | J::DualJoining | J::JoinCausing)
+    ) && matches!(
+        after.chars().find_map(neighbor),
+        Some(J::RightJoining | J::DualJoining | J::JoinCausing)
+    )
 }
 
 fn display_lines(display: &EditDisplay) -> Vec<ToolLogicalLine> {
@@ -396,6 +484,74 @@ mod tests {
 
     fn row_text(line: &ToolLogicalLine) -> String {
         line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    #[test]
+    fn edit_diff_keeps_keycaps_whole_across_markdown_highlight_boundaries() {
+        let mut display = sample_update_display();
+        display.path = "README.md".into();
+        let keys = "1\u{fe0f}\u{20e3} *\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3}";
+        display.hunks[0].lines[1].text = format!("{keys} end\u{202e}");
+        let lines = render_edit(&display);
+        assert_eq!(row_text(&lines[1]), format!("1 + {keys} end⟨U+202E⟩"));
+        // Wrapping operates per span, so matching the concatenated text is
+        // insufficient if the highlighter separated '*' from its selector.
+        for key in keys.split_whitespace() {
+            assert!(lines[1].spans.iter().any(|span| span.text.contains(key)));
+        }
+        let style = |needle: &str| {
+            lines[1]
+                .spans
+                .iter()
+                .find(|s| s.text.contains(needle))
+                .unwrap()
+                .style
+        };
+        assert_ne!(style("*"), style("end"));
+    }
+
+    #[test]
+    fn edit_diff_reveals_invisible_changes_in_json_keys_and_values() {
+        let mut display = sample_update_display();
+        display.path = "settings.json".into();
+        display.hunks[0].lines[0].text = r#"{"userName":"admin","id":"A"}"#.into();
+        let changed = "{\"user\u{200c}Name\":\"ad\u{200d}min\",\"id\":\"A\u{fe0f}\"}";
+        display.hunks[0].lines[1].text = changed.into();
+        let lines = render_edit(&display);
+        assert_eq!(row_text(&lines[0]), r#"1 - {"userName":"admin","id":"A"}"#);
+        assert_eq!(
+            row_text(&lines[1]),
+            r#"1 + {"user⟨U+200C⟩Name":"ad⟨U+200D⟩min","id":"A⟨U+FE0F⟩"}"#
+        );
+        assert_eq!(display.hunks[0].lines[1].text, changed);
+    }
+
+    #[test]
+    fn edit_diff_distinguishes_shaping_from_unrelated_hidden_modifiers() {
+        let mut display = sample_update_display();
+        display.path = "unicode.txt".into();
+        let shaped = "👩🏽\u{200d}💻 1\u{fe0f}\u{20e3} بَ\u{200c}ب क्\u{200d}ष";
+        display.hunks[0].lines[0].text = shaped.into();
+        display.hunks[0].lines[1].text =
+            "x\u{e0100} 文\u{200d}字 👩\u{200c}💻 A\u{200d}💻 1\u{fe0f} X\u{180b}".into();
+        let lines = render_edit(&display);
+        assert_eq!(row_text(&lines[0]), format!("1 - {shaped}"));
+        assert_eq!(
+            row_text(&lines[1]),
+            "1 + x⟨U+E0100⟩ 文⟨U+200D⟩字 👩⟨U+200C⟩💻 A⟨U+200D⟩💻 1⟨U+FE0F⟩ X⟨U+180B⟩"
+        );
+    }
+
+    #[test]
+    fn edit_diff_keeps_joined_glyphs_but_marks_isolated_formatting_characters() {
+        let mut display = sample_update_display();
+        display.path = "unicode.txt".into();
+        let joined = "❤\u{fe0f}\u{200d}🔥 葛\u{e0100} ب\u{200d}ب";
+        display.hunks[0].lines[0].text = joined.into();
+        display.hunks[0].lines[1].text = "\u{200d} \u{200c} \u{fe0f}".into();
+        let lines = render_edit(&display);
+        assert_eq!(row_text(&lines[0]), format!("1 - {joined}"));
+        assert_eq!(row_text(&lines[1]), "1 + ⟨U+200D⟩ ⟨U+200C⟩ ⟨U+FE0F⟩");
     }
 
     #[test]

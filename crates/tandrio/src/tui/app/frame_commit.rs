@@ -68,7 +68,7 @@ impl TuiView {
 
     pub(super) fn invalidate_unpainted_frame(&mut self) {
         if let Some(picker) = self.overlays.permissions.as_mut() {
-            picker.input_since = None;
+            picker.note_frame(None);
         }
         if let Some(question) = self.question.as_mut() {
             question.invalidate_presentation();
@@ -84,6 +84,7 @@ impl TuiView {
         self.overlays.modal_list.settings_parent_presented_at = None;
         if let Some(picker) = self.overlays.modal_list.setting_picker.as_mut() {
             picker.rows_presented_at = None;
+            picker.note_permission_frame(&[]);
         }
         self.dirty = true;
     }
@@ -137,10 +138,13 @@ impl TuiView {
                 && self.overlays.rewind.is_none()
                 && chrome.popup_area.is_some();
             let list = &mut self.overlays.modal_list;
-            if visible && chrome.picker_viewport.is_some_and(|area| !area.is_empty()) {
+            let picker_visible =
+                visible && chrome.picker_viewport.is_some_and(|area| !area.is_empty());
+            if picker_visible {
                 list.note_picker_painted();
             }
             let presented_at = if let Some(picker) = list.setting_picker.as_mut() {
+                picker.note_permission_frame(if picker_visible { &modal_row_hits } else { &[] });
                 &mut picker.rows_presented_at
             } else {
                 &mut list.settings_parent_presented_at
