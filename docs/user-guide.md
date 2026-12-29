@@ -316,7 +316,7 @@ The TUI and ACP display the host’s task report separately from the agent’s r
 
 ## Subagent transcript view
 
-Open `/subagents` and select a child to follow its work. In a headless `-p` run, unfinished subagent work at shutdown produces a warning on stderr and exit code 1. The parent answer may already be on stdout. See [collecting results](subagents.md#send-follow-ups-and-collect-results).
+Open `/subagents` and select a child to follow its work. In a headless `-p` run, unfinished subagent work detected just before session cleanup produces a warning on stderr and exit code 1. The parent answer may already be on stdout. See [collecting results](subagents.md#send-follow-ups-and-collect-results).
 
 When a child session is open, `Tab` moves between the child composer and its
 transcript. While the composer has focus, `↑`, `↓`, `Home`, and `End` keep

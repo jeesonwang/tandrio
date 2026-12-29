@@ -47,7 +47,7 @@ Use `list_agents` to inspect resident agents. For finished turns it includes `la
 
 After resuming a session, an unloaded agent can be absent from `agents`. Query its exact path with `list_agents`, for example `{"path_prefix":"/root/review"}`. If the agent can be restored, the response includes `"resumable_path":"/root/review"` alongside the resident list. The query leaves the agent unloaded. Use the returned path with `send_agent_message` to continue work. The host checks the saved configuration, available capacity and current model restrictions when you send the task.
 
-In a single-turn `-p` run, have the parent wait for all required results. A single wait may return after only one child finishes. Exiting stops remaining work throughout the tree. If subagents still have unfinished work at shutdown, the CLI retains the parent answer on stdout, reports the problem on stderr and exits with code 1. Use an interactive session to keep working while children run.
+In a single-turn `-p` run, have the parent wait for all required results. A single wait can return when a child sends a `note` while still working, or when just one of several children finishes. Exiting stops remaining work throughout the tree. After a successful parent turn, the CLI checks for unfinished work just before it starts retiring the session. If any work is pending at that check, the CLI keeps the parent answer on stdout, warns on stderr and exits with code 1, even if the last child finishes during cleanup. Use an interactive session to keep working while children run.
 
 ## Services owned by a child
 

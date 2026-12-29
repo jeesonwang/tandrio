@@ -623,6 +623,14 @@ class _PromptTurn:
         self.finished = asyncio.Event()
         self.stop_reason = None
 
+    async def wait_for_end(self, timeout=20):
+        try:
+            await asyncio.wait_for(self.finished.wait(), timeout)
+        except asyncio.TimeoutError:
+            raise WireError("prompt did not end") from None
+        if self.stop_reason != "end_turn":
+            raise WireError("prompt did not end")
+
     def observe(self, params):
         if self.session_id is None or self.finished.is_set():
             return
@@ -766,9 +774,7 @@ async def _agent_turn(
                 ):
                     raise WireError("prompt did not end")
             else:
-                await asyncio.wait_for(turn.finished.wait(), timeout=20)
-                if turn.stop_reason != "end_turn":
-                    raise WireError("prompt did not end")
+                await turn.wait_for_end()
             reexecuted = False
         code = await client.finish()
         return {

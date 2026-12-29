@@ -11,7 +11,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from acp_interop import ProcessClient, ScenarioReport, WireError, _full, run_scenario
+from acp_interop import (
+    ProcessClient,
+    ScenarioReport,
+    WireError,
+    _PromptTurn,
+    _full,
+    run_scenario,
+)
 
 # Deliberately independent wire peer: it knows no agent event encoder.
 PEER = r"""
@@ -532,6 +539,26 @@ if mode in {"slow", "cancel_finish"} and resumed:
         report = await self.report("normal")
         self.assertFalse(report.prompt_reexecuted_after_resume)
         self.assertEqual(report.notification_count, 2)
+
+    async def test_missing_parent_idle_is_a_wire_error(self):
+        turn = _PromptTurn()
+        turn.session_id = "root"
+        turn.observe(
+            {
+                "sessionId": "root",
+                "update": {"sessionUpdate": "state_update", "state": "running"},
+            }
+        )
+        with self.assertRaisesRegex(WireError, "^prompt did not end$"):
+            await turn.wait_for_end(timeout=0)
+
+    async def test_prompt_wait_propagates_cancellation(self):
+        turn = _PromptTurn()
+        task = asyncio.create_task(turn.wait_for_end())
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
 
     async def test_child_idle_does_not_finish_parent_prompt(self):
         observed = []

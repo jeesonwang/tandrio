@@ -251,14 +251,15 @@ pub async fn run_headless_with_event_observer_exit(
         }
     };
 
-    // Retirement stops active turns and drops queued follow-ups. A clean
-    // shutdown only confirms resource cleanup, not completion of that work.
+    // Snapshot unfinished work before retirement stops turns and drops queued
+    // follow-ups. A child finishing between this check and retire() does not
+    // change the exit code. Successful cleanup alone cannot prove completion.
     let pending_exit = if pending_exit == HeadlessExit::Code(0)
         && handle
             .agent_control()
             .is_some_and(|control| control.has_open_agents())
     {
-        let _ = writeln!(stderr, "Stopping unfinished subagent work at headless exit. Wait for all required results or use an interactive session.");
+        let _ = writeln!(stderr, "There was unfinished subagent work when headless shutdown began. Wait for all required results or use an interactive session.");
         HeadlessExit::Code(1)
     } else {
         pending_exit

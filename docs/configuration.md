@@ -399,7 +399,7 @@ Use a standalone instruction for each choice. Replace `reviewer` with the name o
 
 The host reads the current user's instructions and in-turn human messages. It skips fenced examples (including code blocks in lists), quoted lines and recognized conditional or historical statements. Introduce an unquoted multiline example with a heading such as `Example:` and leave a blank line before the next instruction. Filenames such as `src/quote.rs` and `src/if.rs` do not change the meaning of nearby instructions. The parser recognizes a limited set of English and Chinese phrasings. An unrecognized sentence leaves existing choices in place. A recognized request for a missing model fails before launch.
 
-Use `Cancel that` to clear earlier model selections and return to role defaults. An explicit prohibition blocks a route even when it would be selected through inheritance or fallback. The host also checks the active parent model if a refreshed picker no longer lists it. A later explicit selection of the same model for the same role lifts that role's local prohibition. Restrictions on tools or edits leave model choices intact.
+Use `Cancel that` or `取消指定` to clear earlier model selections and return to role defaults. Explicit prohibitions still apply, even when the cancellation appears in the same message. An explicit prohibition blocks a route even when it would be selected through inheritance or fallback. The host also checks the active parent model if a refreshed picker no longer lists it. A later explicit selection of the same model for the same role lifts that role's local prohibition. Restrictions on tools or edits leave model choices intact.
 
 | User instruction | Effect |
 | --- | --- |
@@ -410,8 +410,10 @@ Use `Cancel that` to clear earlier model selections and return to role defaults.
 | `不要让 explorer 使用 local/a 或 local/b。` | Block both routes for the explorer. A comma or `、` can also separate the names. |
 | `Don't let any subagent use local/a, local/b, or local/c.` | Block all three routes for all child roles. |
 | `按默认配置，不要让 explorer 使用 local/a。` | Clear previous selections and block this route for the explorer. |
+| `不要让 explorer 使用 local/a。取消指定。` | Keep the explorer prohibition in force. |
+| `禁止让子代理使用 local/a。让 explorer 使用 local/a。` | The role selection cannot override the ban for all child roles. |
 
-The host checks both new spawns and follow-ups sent by `queue` or `steer`, including to an unloaded agent. A blocked call returns an error before scheduling the task. Passive notes do not start work or change model restrictions. Delegated work carries applicable prohibitions into nested delegations. A child's task text cannot lift inherited restrictions. A new independent turn starts with its own instructions.
+The host checks both new spawns and follow-ups sent by `queue` or `steer`, including to an unloaded agent. A blocked call returns an error before scheduling the task. A `note` supplies context only. It cannot impose or lift a model restriction on a running task or its later delegations. Delegated work carries applicable prohibitions into nested delegations. A child's task text cannot lift inherited restrictions. A new independent turn starts with its own instructions.
 
 In ACP, granting a provider access for auxiliary tasks alone does not enable the `small` subagent grade. The provider needs ordinary sampling authorization. The tool schema follows availability on subsequent turns, including after a model catalog refresh.
 

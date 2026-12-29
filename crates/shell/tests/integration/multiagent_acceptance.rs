@@ -8139,14 +8139,18 @@ async fn user_model_prohibition_blocks_parent_fallback_before_launch() {
     f.root_handle.shutdown_tree_with_report().await.unwrap();
 }
 
-fn check_prohibited(items: &[ConversationItem], id: &str) {
-    let result = items
+fn tool_result_by_id<'a>(items: &'a [ConversationItem], id: &str) -> &'a protocol::ToolResultItem {
+    items
         .iter()
         .find_map(|item| match item {
             ConversationItem::ToolResult(r) if r.tool_call_id == id => Some(r),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("missing result for {id}"));
+        .unwrap_or_else(|| panic!("missing result for {id}"))
+}
+
+fn check_prohibited(items: &[ConversationItem], id: &str) {
+    let result = tool_result_by_id(items, id);
     assert_eq!(result.ok, Some(false), "{id}: {}", result.content);
     assert!(
         result.content.contains("prohibited"),
@@ -8357,6 +8361,60 @@ async fn check_followup_prohibition(deferred: bool) {
     )
     .await;
     assert_eq!(f.child_configs.lock().unwrap().len(), 1);
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_prohibition_on_root_route_preserves_note_only_delivery() {
+    let send = |mode: &str| {
+        tool_call(
+            mode,
+            "send_agent_message",
+            json!({"target":"/root","mode":mode,"message":"progress"}),
+        )
+    };
+    let small = plain_route("fast", "lite", 64_000, true);
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call("spawn", "spawn_agent",
+                json!({"task_name":"reader","fork_turns":"none","model":"small","message":"report progress"}))]),
+            completed("done"),
+        ],
+        vec![("default", vec![vec![
+            calls_response(vec![send("note"), send("steer"), send("queue")]),
+            completed("reported"),
+        ]])],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w.with_small_model(shell::SmallModelRoute::Available(small.clone()))
+            .with_route_catalog(vec![plain_route("startup","scripted",64_000,true),small], ThinkingLevel::Medium)
+            .with_subagent_origins(builtin_origins(&["startup","fast"])),
+    ).await;
+    let outcome =
+        prompt_outcome(&f.root_handle, "ban", "禁止让子代理使用 startup/scripted。").await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    wait_for_settled_message(
+        f.control().as_ref(),
+        "/root/reader",
+        AgentStatus::Completed,
+        "reported",
+    )
+    .await;
+    let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+    let items = &requests.last().unwrap().items;
+    for mode in ["note", "steer", "queue"] {
+        let result = tool_result_by_id(items, mode);
+        assert_eq!(result.ok, Some(mode == "note"), "{}", result.content);
+        if mode != "note" {
+            assert!(
+                result.content.contains("only mode='note'"),
+                "{}",
+                result.content
+            );
+        }
+    }
     f.root_handle.shutdown_tree_with_report().await.unwrap();
 }
 

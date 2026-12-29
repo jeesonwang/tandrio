@@ -15012,6 +15012,27 @@ fn model_directive_examples_do_not_swallow_filename_neighbors() {
 }
 
 #[test]
+fn model_directive_bans_survive_reset_and_narrower_selections() {
+    let routes = [test_route("lite")];
+    let parse = |text: &str| parse_model_directives(text, &routes, None);
+    let mut reset = parse("让 reviewer 使用 test/lite。不要让 explorer 使用 test/lite。取消指定。");
+    assert_eq!(reset.take_for_role("reviewer"), None);
+    assert!(reset.prohibited.check("explorer", "test", "lite").is_err());
+
+    let general = parse("禁止让子代理使用 test/lite。让 explorer 使用 test/lite。");
+    for role in ["explorer", "reviewer"] {
+        assert!(general.prohibited.check(role, "test", "lite").is_err());
+    }
+
+    let mut local = parse("不要让 explorer 使用 test/lite。让 explorer 使用 test/lite。");
+    assert!(local.prohibited.check("explorer", "test", "lite").is_ok());
+    assert_eq!(
+        local.take_for_role("explorer"),
+        Some(Ok("test/lite".into()))
+    );
+}
+
+#[test]
 fn model_directive_prohibitions_cover_lists_markup_and_suffixes() {
     let routes = [test_route("model-2"), test_route("other/v1")];
     let parse = |text: &str| parse_model_directives(text, &routes, None);

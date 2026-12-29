@@ -278,7 +278,10 @@ async fn subagent_headless_shutdown_reports_unfinished_child() {
     assert_eq!(code, 1);
     let stdout = String::from_utf8(stdout_buf.lock().expect("stdout").clone()).unwrap();
     let stderr = stderr_text();
-    assert!(stderr.contains("unfinished subagent"), "{stderr}");
+    assert!(
+        stderr.contains("unfinished subagent work when headless shutdown began"),
+        "{stderr}"
+    );
     assert_eq!(stdout, "PARENT-FINAL\n");
     assert!(!stdout.contains(&spawned.task_name), "{stdout}");
     assert!(stderr.contains(&spawned.task_name), "{stderr}");
