@@ -2109,6 +2109,65 @@ fn permission_pickers_explain_workspace_limits_before_a_mode_is_chosen() {
 }
 
 #[test]
+fn narrow_permission_pickers_keep_restricted_modes_distinct_and_selectable() {
+    use crate::settings_menu::SettingChoice;
+    use shell::{PermissionMode, WorkspaceTrust};
+    for width in [18, 20, 24] {
+        for settings in [false, true] {
+            for (index, (needle, mode)) in [
+                ("edits", PermissionMode::AcceptEdits),
+                ("auto", PermissionMode::Auto),
+                ("always", PermissionMode::Bypass),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut v = TuiView::headless_for_test(width, 16);
+                if settings {
+                    let mut snapshot = sample_snapshot();
+                    snapshot.workspace_trust = WorkspaceTrust::Untrusted;
+                    v.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }));
+                    v.draw().unwrap();
+                    if width < 20 {
+                        // The settings modal cannot open a picker at this width.
+                        assert!(buffer_has(&v, "Resize"));
+                        assert_eq!(v.handle_crossterm(key_enter()), None);
+                        assert!(v.overlays.modal_list.setting_picker.is_none());
+                        break;
+                    }
+                    v.handle_crossterm(key_enter());
+                } else {
+                    v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+                        trust: WorkspaceTrust::Untrusted,
+                        configured: PermissionMode::Default,
+                    }));
+                }
+                v.draw().unwrap();
+                for _ in 0..=index {
+                    v.handle_crossterm(key_code(KeyCode::Down));
+                }
+                v.draw().unwrap();
+                assert_no_horizontal_overflow(&v);
+                let y = find_row(&v, "✓ default").expect("effective default") + index as u16 + 1;
+                let line = visual_buffer_row(&v, y);
+                assert!(
+                    line.contains('›') && line.contains(needle),
+                    "{}",
+                    v.test_backend()
+                );
+                assert!(line.contains("Limited") || line.contains("lim"), "{line}");
+                let expected = if settings {
+                    InputEvent::SelectSetting(SettingChoice::Permission(mode))
+                } else {
+                    InputEvent::Line(format!("/permissions {}", mode.as_slash_str()))
+                };
+                assert_eq!(v.handle_crossterm(key_enter()), Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
 fn permissions_picker_can_reset_a_restricted_mode_to_default() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {

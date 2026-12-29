@@ -154,12 +154,29 @@ pub(crate) fn row(
     };
     let limited = mode.effective_for_trust(state.trust) != *mode;
     if limited && available < "Limited".len() {
+        // All three restricted tokens start with 'a'. Keep the distinguishing
+        // part visible before spending the remaining columns on the warning.
+        let room = content_w.saturating_sub(prefix.width());
+        let name = if token.len() + " lim".len() <= room {
+            *token
+        } else {
+            match mode {
+                shell::PermissionMode::AcceptEdits => "edits",
+                shell::PermissionMode::Bypass => "always",
+                _ => *token,
+            }
+        };
+        let remaining = room.saturating_sub(name.len() + 1);
+        let warning = ["Limited", "lim", "!"]
+            .into_iter()
+            .find(|warning| warning.len() <= remaining)
+            .unwrap_or_default();
         return plain_selection_row_with_detail(
             theme,
-            &format!("{prefix}Limited: {token}"),
-            "",
+            &format!("{prefix}{name}"),
+            warning,
             content_w,
-            false,
+            true,
         );
     }
     let detail = if limited {
