@@ -4997,7 +4997,7 @@ impl tools::AgentControl for MockReloadTranscriptReader {
         &self,
         _: Option<&str>,
     ) -> Result<tools::AgentListResult, tools::SubagentError> {
-        Ok(tools::AgentListResult { agents: Vec::new() })
+        Ok(tools::AgentListResult::default())
     }
     async fn wait_agent(
         &self,
@@ -7864,7 +7864,7 @@ impl tools::AgentControl for MockAgentCwdReader {
         &self,
         _: Option<&str>,
     ) -> Result<tools::AgentListResult, tools::SubagentError> {
-        Ok(tools::AgentListResult { agents: Vec::new() })
+        Ok(tools::AgentListResult::default())
     }
     async fn wait_agent(
         &self,

@@ -1070,6 +1070,12 @@ async fn concurrent_reload_double_check_dead_actor_cleanup_and_note_resumable_va
         AgentStatus::Errored,
         Some(ReloadConfigError::SourceMissing),
     );
+    let unavailable = h
+        .manager
+        .list_agents(&h.root_id, Some("build"))
+        .await
+        .unwrap();
+    assert!(unavailable.resumable_path.is_none());
     let note_unresumable = h
         .manager
         .send_agent_message(
@@ -14778,6 +14784,315 @@ async fn abandoned_teardown_guard_surfaces_in_cleanup_report() {
     );
 }
 
+fn parse_model_directives(
+    text: &str,
+    routes: &[RouteSnapshot],
+    active: Option<(&str, &str)>,
+) -> crate::subagents::ModelDirectives {
+    let ConversationItem::User(user) = ConversationItem::indexed_user(text, 1) else {
+        unreachable!()
+    };
+    let mut directives = crate::subagents::ModelDirectives::default();
+    directives.apply_user(&user, routes, active);
+    directives
+}
+
+fn assert_explorer_prohibited(text: &str) {
+    let mut d = parse_model_directives(text, &[test_route("lite")], None);
+    assert_eq!(d.take_for_role("explorer"), None, "{text}");
+    assert!(
+        d.prohibited.check("explorer", "test", "lite").is_err(),
+        "{text}"
+    );
+    assert!(
+        d.prohibited.check("reviewer", "test", "lite").is_ok(),
+        "{text}"
+    );
+}
+
+#[test]
+fn model_directive_illustrations_cannot_reauthorize_a_route() {
+    for heading in [
+        "以下是一个错误示例：",
+        "The following is an example:",
+        "Documentation example:",
+        "Can you translate the following into Chinese?",
+    ] {
+        let body = format!("不要让 explorer 使用 test/lite。\n{heading}\nUse test/lite for the explorer.\n\nCheck files.");
+        assert_explorer_prohibited(&body);
+    }
+    assert_explorer_prohibited("不要让 explorer 使用 test/lite。\nHere is a counterexample: `review, Use test/lite for the explorer, then stop`.");
+}
+
+#[test]
+fn model_directive_ambiguous_bans_cover_each_candidate_only() {
+    let mut a = test_route("lite");
+    a.route_name = "fast".into();
+    let mut b = a.clone();
+    b.route_name = "second".into();
+    let routes = [test_route("main"), a, b];
+    let parse = |text, provider| parse_model_directives(text, &routes, Some((provider, "main")));
+    let ban = "禁止让 explorer 使用 lite。";
+    let d = parse(ban, "test");
+    for provider in ["fast", "second"] {
+        assert!(d.prohibited.check("explorer", provider, "lite").is_err());
+        assert!(d.prohibited.check("reviewer", provider, "lite").is_ok());
+    }
+    assert!(d.prohibited.check("explorer", "test", "main").is_ok());
+    for d in [
+        parse(ban, "fast"),
+        parse("禁止让 explorer 使用 fast/lite。", "test"),
+    ] {
+        assert!(d.prohibited.check("explorer", "fast", "lite").is_err());
+        assert!(d.prohibited.check("explorer", "second", "lite").is_ok());
+    }
+    assert!(matches!(
+        parse("Use lite for the explorer.", "test").take_for_role("explorer"),
+        Some(Err(_))
+    ));
+    let d = parse(
+        "禁止让 explorer 使用 lite。让 explorer 使用 fast/lite。",
+        "test",
+    );
+    assert!(d.prohibited.check("explorer", "fast", "lite").is_ok());
+    assert!(d.prohibited.check("explorer", "second", "lite").is_err());
+}
+
+#[test]
+fn model_directive_reset_preserves_following_clauses() {
+    for text in [
+        "按默认配置，不要让 explorer 使用 test/lite。",
+        "Use the default model, do not let the explorer use test/lite.",
+        "让 explorer 使用 test/lite。不，取消这个指定，禁止让 explorer 使用 lite。",
+        "Cancel that, don't let the explorer use lite.",
+    ] {
+        assert_explorer_prohibited(text);
+    }
+    let mut d = parse_model_directives(
+        "取消之前的指定，让 explorer 使用 test/lite。",
+        &[test_route("lite")],
+        None,
+    );
+    assert_eq!(d.take_for_role("explorer"), Some(Ok("test/lite".into())));
+}
+
+#[test]
+fn model_directive_list_fences_exclude_only_the_example() {
+    for marker in ["- ```text", "* ```", "+ ```rust", "1. ```text", "2) ```"] {
+        assert_explorer_prohibited(&format!(
+            "不要让 explorer 使用 test/lite。\n{marker}\n  Use test/lite for the explorer.\n  ```"
+        ));
+        assert_explorer_prohibited(&format!(
+            "{marker}\n  print('hello')\n  ```\n\n不要让 explorer 使用 test/lite。"
+        ));
+    }
+    assert_explorer_prohibited("- ~~~text\n  ~~~\n- 禁止让 explorer 使用 lite。");
+    assert_explorer_prohibited(
+        "Example:\n- ```text\n  Use lite for the explorer.\n  ```\n禁止让 explorer 使用 lite。",
+    );
+    assert_explorer_prohibited(
+        "````\n```\nUse test/lite for the explorer.\n````\n不要让 explorer 使用 lite。",
+    );
+}
+
+#[test]
+fn model_directive_modified_ban_never_selects_the_model() {
+    for text in [
+        "Use test/lite for the explorer, which is strictly prohibited.",
+        "Use test/lite for the explorer, which is expressly prohibited by our policy.",
+        "Using test/lite for the explorer is strictly forbidden.",
+        "The explorer using lite is strictly prohibited.",
+    ] {
+        assert_explorer_prohibited(text);
+    }
+    let mut d = parse_model_directives(
+        "Use test/lite for the explorer, which is not prohibited.",
+        &[test_route("lite")],
+        None,
+    );
+    assert!(d.prohibited.is_empty());
+    assert_eq!(d.take_for_role("explorer"), Some(Ok("test/lite".into())));
+}
+
+#[test]
+fn model_directive_final_conjunction_preserves_role_scope() {
+    let routes = [
+        test_route("first"),
+        test_route("second"),
+        test_route("lite"),
+    ];
+    for join in ["or", "and", "OR"] {
+        let text = format!("Don't let the explorer use first, second, {join} `test/lite`, use lite for the reviewer.");
+        let mut d = parse_model_directives(&text, &routes, None);
+        for id in ["first", "second", "lite"] {
+            assert!(
+                d.prohibited.check("explorer", "test", id).is_err(),
+                "{text}: {id}"
+            );
+        }
+        assert_eq!(d.take_for_role("reviewer"), Some(Ok("test/lite".into())));
+    }
+    let d = parse_model_directives(
+        "Never let the explorer use first, check the diff, or lite.",
+        &routes,
+        None,
+    );
+    assert!(d.prohibited.check("explorer", "test", "lite").is_ok());
+}
+
+#[test]
+fn model_directive_prose_markers_ignore_path_components() {
+    for path in [
+        "src/if.rs",
+        "src/earlier.rs",
+        "src/when.rs",
+        "src/unless/readme",
+        "earlier.rs",
+        r"src\if.rs",
+        "`src/if.rs`",
+    ] {
+        assert_explorer_prohibited(&format!("Check {path}, don't let the explorer use lite."));
+        assert_explorer_prohibited(&format!("Check {path}:\nDon't let the explorer use lite."));
+    }
+    assert_explorer_prohibited(
+        "Do not let the explorer use lite, even if the main model isn't available.",
+    );
+    for text in [
+        "If approved, use lite for the explorer.",
+        "Earlier, use lite for the explorer.",
+        "Check src/if.rs, use lite for the explorer only if approved.",
+    ] {
+        let mut d = parse_model_directives(text, &[test_route("lite")], None);
+        assert_eq!(d.take_for_role("explorer"), None, "{text}");
+    }
+}
+
+#[test]
+fn model_directive_examples_do_not_swallow_filename_neighbors() {
+    let routes = [test_route("model-2")];
+    let parse = |text: &str| parse_model_directives(text, &routes, None);
+    for path in [
+        "src/quote.rs",
+        "src/translate.rs",
+        "src/example.rs",
+        "example/test.py",
+    ] {
+        let text = format!("让 explorer 使用 test/model-2。请检查 {path}。");
+        assert_eq!(
+            parse(&text).take_for_role("explorer"),
+            Some(Ok("test/model-2".into())),
+            "{text}"
+        );
+        for text in [
+            format!("请检查 {path}。不要让 explorer 使用 test/model-2。"),
+            format!("Don't let the explorer use test/model-2. Review {path}."),
+            format!("Use model-2 for the explorer.\nReview {path}.\nDon't let the explorer use model-2."),
+            "请检查翻译成英文的错误日志。不要让 explorer 使用 model-2。".to_owned(),
+        ] {
+            let mut d = parse(&text);
+            assert_eq!(d.take_for_role("explorer"), None, "{text}");
+            assert!(d.prohibited.check("explorer", "test", "model-2").is_err(), "{text}");
+        }
+    }
+    for text in [
+        "Example:\nUse model-2 for the explorer.",
+        "Here is an example:\nUse model-2 for the explorer.",
+        "下面是一段示例：\n让 explorer 使用 model-2。",
+        "Please translate the following:\nUse model-2 for the explorer.",
+        "引用原文：\n让 explorer 使用 model-2。",
+        "请把这句文档示例翻译成英文，另派 reviewer 审核代码。\n让 explorer 使用 model-2。",
+        "示例：让 explorer 使用 model-2。\n\n按角色默认配置派 explorer。",
+        "```\nUse model-2 for the explorer.\n```",
+        "> Use model-2 for the explorer.",
+        "`Use model-2 for the explorer.`",
+        "Use model-2 for the explorer only if approved.",
+    ] {
+        assert_eq!(parse(text).take_for_role("explorer"), None, "{text}");
+    }
+}
+
+#[test]
+fn model_directive_bans_survive_reset_and_narrower_selections() {
+    let routes = [test_route("lite")];
+    let parse = |text: &str| parse_model_directives(text, &routes, None);
+    let mut reset = parse("让 reviewer 使用 test/lite。不要让 explorer 使用 test/lite。取消指定。");
+    assert_eq!(reset.take_for_role("reviewer"), None);
+    assert!(reset.prohibited.check("explorer", "test", "lite").is_err());
+
+    let general = parse("禁止让子代理使用 test/lite。让 explorer 使用 test/lite。");
+    for role in ["explorer", "reviewer"] {
+        assert!(general.prohibited.check(role, "test", "lite").is_err());
+    }
+
+    let mut local = parse("不要让 explorer 使用 test/lite。让 explorer 使用 test/lite。");
+    assert!(local.prohibited.check("explorer", "test", "lite").is_ok());
+    assert_eq!(
+        local.take_for_role("explorer"),
+        Some(Ok("test/lite".into()))
+    );
+}
+
+#[test]
+fn model_directive_prohibitions_cover_lists_markup_and_suffixes() {
+    let routes = [test_route("model-2"), test_route("other/v1")];
+    let parse = |text: &str| parse_model_directives(text, &routes, None);
+    for text in [
+        "不要让 explorer 使用 test/other/v1 或 test/model-2。",
+        "禁止让 explorer 使用 other/v1，model-2。",
+        "Don't let the explorer use test/other/v1 or test/model-2.",
+        "Never let the explorer use other/v1, model-2.",
+        "不要让 explorer 使用 `other/v1`、`model-2`。",
+    ] {
+        let d = parse(text);
+        for id in ["other/v1", "model-2"] {
+            assert!(
+                d.prohibited.check("explorer", "test", id).is_err(),
+                "{text} {id}"
+            );
+            assert!(d.prohibited.check("reviewer", "test", id).is_ok(), "{text}");
+        }
+    }
+    for text in [
+        "让 explorer 使用 model-2，这是不允许的。",
+        "Use model-2 for the explorer, which is prohibited by our policy.",
+        "Don't let the `explorer` use model-2.",
+        "不要让 `explorer` 使用 test/model-2。",
+        "- 不要让 explorer 使用 model-2。",
+        "Don’t let the explorer use model-2.",
+        "Do not let the explorer use model-2 to check the file.",
+    ] {
+        let mut d = parse(text);
+        assert_eq!(d.take_for_role("explorer"), None, "{text}");
+        assert!(
+            d.prohibited.check("explorer", "test", "model-2").is_err(),
+            "{text}"
+        );
+        assert!(
+            d.prohibited.check("reviewer", "test", "model-2").is_ok(),
+            "{text}"
+        );
+    }
+    for text in [
+        "禁止让所有子代理使用 model-2。",
+        "Don't let any subagent use test/model-2.",
+    ] {
+        let d = parse(text);
+        for role in ["explorer", "reviewer"] {
+            assert!(
+                d.prohibited.check(role, "test", "model-2").is_err(),
+                "{text}"
+            );
+        }
+    }
+    let mut d =
+        parse("禁止让 explorer 使用 other/v1，model-2，允许检查代码。让 reviewer 使用 model-2。");
+    assert_eq!(d.take_for_role("reviewer"), Some(Ok("test/model-2".into())));
+    assert!(d.prohibited.check("explorer", "test", "model-2").is_err());
+    let d = parse("不要让 explorer 使用 other/v1，禁止让 reviewer 使用 model-2。");
+    assert!(d.prohibited.check("explorer", "test", "model-2").is_ok());
+    assert!(d.prohibited.check("reviewer", "test", "model-2").is_err());
+}
+
 #[test]
 fn spawn_model_bindings_only_use_directives_from_this_user_turn() {
     use crate::subagents::model::SpawnModels;
@@ -14793,9 +15108,31 @@ fn spawn_model_bindings_only_use_directives_from_this_user_turn() {
             unreachable!()
         };
         directives.apply_user(&user, &routes, None);
-        SpawnModels::configured(small).with_request(directives.take_for_role(role))
+        SpawnModels::configured(small)
+            .with_request(directives.take_for_role(role), &directives.prohibited)
     };
     let select = |text: &str| bind(text, "reviewer", &SmallModelRoute::Unconfigured);
+    for text in [
+        "让 reviewer 使用 model-2，这是被禁止的。",
+        "Use model-2 for the reviewer, which is prohibited.",
+        "让 reviewer 使用 model-2，是被禁止的。",
+    ] {
+        let models = select(text);
+        assert!(
+            models.check_route("reviewer", &routes[0]).is_err(),
+            "{text}"
+        );
+        assert!(models.check_route("explorer", &routes[0]).is_ok(), "{text}");
+    }
+    let two_roles = select("让 explorer 使用 other/v1、让 reviewer 使用 model-2。");
+    assert_eq!(
+        two_roles.select(reviewer, None, None).unwrap().model,
+        Some("test/model-2")
+    );
+    let two_models = select("禁止让 reviewer 使用 model-2、other/v1。");
+    for route in &routes {
+        assert!(two_models.check_route("reviewer", route).is_err());
+    }
     for text in [
         "请让 reviewer 使用 test/model-2 执行审查。",
         "请让 reviewer 使用 test/model-2 审查是否有问题？",
@@ -14829,6 +15166,9 @@ fn spawn_model_bindings_only_use_directives_from_this_user_turn() {
         "之前的做法是，子代理用 model-2。这次请派 reviewer，保持默认配置。",
         "让子代理使用 model-2。不，取消这个指定，按默认设置派 reviewer。",
         "让子代理使用 model-2。不要让子代理使用 model-2。",
+        "让 reviewer 使用 model-2。让 reviewer 使用 model-2 是被禁止的。",
+        "让 reviewer 使用 model-2，这是被禁止的。",
+        "Use model-2 for the reviewer, which is prohibited.",
         "Use model-2 for the subagent.\nCancel that.",
         "如果本地模型不可用，让子代理使用 model-2。当前本地模型可用。",
         "Use model-2 for the subagent only if I approve it.",
@@ -15005,6 +15345,24 @@ fn model_cancellation_only_removes_the_named_role_and_route_across_steers() {
         directives.take_for_role("explorer"),
         Some(Ok("test/model-2".into()))
     );
+
+    // The same default model may be legitimate for one role and prohibited for another.
+    let models = crate::subagents::model::SpawnModels::default();
+    let captured = models.with_request(None, &directives.prohibited);
+    assert!(captured.check_route("reviewer", &routes[0]).is_err());
+    assert!(captured.check_route("explorer", &routes[0]).is_ok());
+    apply(&mut directives, "Use test/model-2 for the reviewer.");
+    let later = models.with_request(directives.take_for_role("reviewer"), &directives.prohibited);
+    assert!(later.check_route("reviewer", &routes[0]).is_ok());
+    assert!(later.check_route("reviewer", &routes[1]).is_err());
+    assert!(captured.check_route("reviewer", &routes[0]).is_err());
+
+    let mut next_turn = crate::subagents::ModelDirectives::default();
+    apply(&mut next_turn, "禁止让子代理使用 test/model-2。");
+    let all = models.with_request(None, &next_turn.prohibited);
+    assert!(all.check_route("explorer", &routes[0]).is_err());
+    assert!(all.check_route("reviewer", &routes[0]).is_err());
+    assert!(all.check_route("reviewer", &routes[1]).is_ok());
 }
 
 #[test]
@@ -17589,6 +17947,14 @@ async fn list_agents_returns_turn_id_and_last_assistant_message_only_when_latest
         after_evict.agents.is_empty(),
         "evicted agent must not be listed"
     );
+    assert_eq!(after_evict.resumable_path.as_deref(), Some("/root/long40"));
+    let absolute = root_ctrl.list_agents(Some("/root/long40")).await.unwrap();
+    assert_eq!(absolute, after_evict);
+    for prefix in [None, Some("missing")] {
+        let listed = root_ctrl.list_agents(prefix).await.unwrap();
+        assert!(listed.resumable_path.is_none());
+    }
+    assert!(!f.manager.snapshot(&long40_sid).unwrap().resident);
     let (reload_pin, _) = tokio::time::timeout(
         Duration::from_secs(5),
         f.manager
@@ -17606,6 +17972,7 @@ async fn list_agents_returns_turn_id_and_last_assistant_message_only_when_latest
     .expect("list_agents after_reload timed out")
     .unwrap();
     assert_eq!(after_reload.agents.len(), 1);
+    assert!(after_reload.resumable_path.is_none());
     assert_eq!(after_reload.agents[0].agent_status, AgentStatus::Completed);
     assert_eq!(after_reload.agents[0].truncated, Some(true));
     assert_eq!(
@@ -21623,7 +21990,7 @@ async fn bg_contract_mail_identity_terminal_race_and_reboot() {
         saved,
         "the recovered journal must persist the original reservation"
     );
-    assert_eq!(store.pending_mail().unwrap(), [first.clone()]);
+    assert_eq!(store.pending_mail().unwrap(), std::slice::from_ref(&first));
     assert_eq!(
         store.mail_high_water().unwrap()[root],
         first.identity.inbox_seq
@@ -21663,7 +22030,7 @@ async fn bg_contract_mail_identity_terminal_race_and_reboot() {
             1
         );
     }
-    assert_eq!(store.pending_mail().unwrap(), [first.clone()]);
+    assert_eq!(store.pending_mail().unwrap(), std::slice::from_ref(&first));
     let persisted = store.read_record(&sid).unwrap();
     assert_eq!(
         persisted.last_turn_background_report,

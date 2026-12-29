@@ -191,7 +191,7 @@ async fn wait_snapshot(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subagent_headless_shutdown() {
+async fn subagent_headless_shutdown_reports_unfinished_child() {
     let dir = tempfile::tempdir().expect("dir");
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -275,9 +275,13 @@ async fn subagent_headless_shutdown() {
         .await
         .expect("join")
         .expect("task");
-    assert_eq!(code, 0);
+    assert_eq!(code, 1);
     let stdout = String::from_utf8(stdout_buf.lock().expect("stdout").clone()).unwrap();
     let stderr = stderr_text();
+    assert!(
+        stderr.contains("unfinished subagent work when headless shutdown began"),
+        "{stderr}"
+    );
     assert_eq!(stdout, "PARENT-FINAL\n");
     assert!(!stdout.contains(&spawned.task_name), "{stdout}");
     assert!(stderr.contains(&spawned.task_name), "{stderr}");

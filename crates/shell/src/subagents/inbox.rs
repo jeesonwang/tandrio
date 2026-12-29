@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
+use super::model::ModelProhibitions;
 use super::store::PendingResultMail;
 use protocol::{AgentMessageDraft, AgentMessageKind};
 use tokio::sync::Notify;
@@ -31,6 +32,7 @@ pub struct AgentEnvelope {
     pub timing: DeliveryTiming,
     pub draft: AgentMessageDraft,
     pub(super) mail_id: Option<uuid::Uuid>,
+    pub(super) prohibited: ModelProhibitions,
 }
 
 impl AgentEnvelope {
@@ -83,17 +85,23 @@ impl NodeInbox {
     }
 
     pub fn enqueue(&mut self, draft: AgentMessageDraft, timing: DeliveryTiming) -> u64 {
-        self.enqueue_with_receipt(draft, timing, None)
+        self.enqueue_followup(draft, timing, ModelProhibitions::default())
     }
 
-    pub(super) fn enqueue_with_receipt(
+    pub(super) fn enqueue_followup(
         &mut self,
         draft: AgentMessageDraft,
         timing: DeliveryTiming,
-        mail_id: Option<uuid::Uuid>,
+        prohibited: ModelProhibitions,
     ) -> u64 {
         let seq = self.reserve_seq();
-        self.enqueue_reserved(seq, draft, timing, mail_id);
+        self.insert(AgentEnvelope {
+            seq,
+            draft,
+            timing,
+            mail_id: None,
+            prohibited,
+        });
         seq
     }
 
@@ -114,21 +122,24 @@ impl NodeInbox {
         timing: DeliveryTiming,
         mail_id: Option<uuid::Uuid>,
     ) {
+        self.insert(AgentEnvelope {
+            seq,
+            draft,
+            timing,
+            mail_id,
+            prohibited: Default::default(),
+        });
+    }
+
+    fn insert(&mut self, envelope: AgentEnvelope) {
+        let seq = envelope.seq;
         self.restore_high_water(seq);
         let pos = self.pending.partition_point(|env| env.seq < seq);
         if self.pending.get(pos).is_some_and(|e| e.seq == seq) {
             return;
         }
         self.revision = self.revision.wrapping_add(1);
-        self.pending.insert(
-            pos,
-            AgentEnvelope {
-                seq,
-                draft,
-                timing,
-                mail_id,
-            },
-        );
+        self.pending.insert(pos, envelope);
     }
 
     pub(super) fn accept_mail(&mut self, mail: PendingResultMail, recovered: bool) {
@@ -163,6 +174,7 @@ impl NodeInbox {
                     draft: mail.original.clone(),
                     timing: DeliveryTiming::Note,
                     mail_id: Some(mail.identity.uuid),
+                    prohibited: Default::default(),
                 });
             }
         }

@@ -159,6 +159,9 @@ fn delegation_defaults_preserve_user_and_tool_precedence() {
         "Do not peek at their intermediate work, predict their results, or relaunch the same task",
         "Check status or redirect as needed",
         "Wait only when your next step is blocked on a result or the user asks you to wait",
+        "Set `agent_type` to the requested role",
+        "keep `agent_type` and omit `model` and `fork_turns`",
+        "Never switch roles to bypass a model restriction",
         "most specific listed role",
         "omit `agent_type` to use the default role",
         "Reuse the same agent",
@@ -313,6 +316,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             Self {
                 calls: Mutex::new(Vec::new()),
                 list: Mutex::new(AgentListResult {
+                    resumable_path: None,
                     agents: vec![AgentListRow {
                         agent_name: "/root/build".into(),
                         agent_status: AgentStatus::Completed,
@@ -522,6 +526,9 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         .iter()
         .find(|s| s.name == "send_agent_message")
         .expect("send_agent_message");
+    assert!(send_spec.description.contains("share one turn"));
+    let list_spec = defs.iter().find(|s| s.name == "list_agents").unwrap();
+    assert!(list_spec.description.contains("resumable_path"));
     assert!(required_names(&send_spec.parameters).contains(&"mode".to_string()));
     assert!(properties(&send_spec.parameters)["mode"]
         .get("default")
@@ -732,6 +739,22 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         list_res,
         json!({"agents": [{"agent_name": "/root/build", "agent_status": "completed"}]})
     );
+    *fake.list.lock().unwrap() = AgentListResult {
+        agents: Vec::new(),
+        resumable_path: Some("/root/build".into()),
+    };
+    let unloaded = bridge
+        .call(
+            ctx(),
+            "list_agents",
+            json!({"path_prefix":"build"}),
+            "c-list-unloaded",
+        )
+        .await;
+    assert_eq!(
+        parse_success(&unloaded),
+        json!({"agents": [], "resumable_path": "/root/build"})
+    );
 
     // list_agents with non-path IDs (UUID or agent-123) returns not_found, while malformed paths return invalid_arguments.
     let list_calls_before = fake.calls().len();
@@ -861,7 +884,10 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             truncated: None,
         })
         .collect();
-    *fake.list.lock().unwrap() = AgentListResult { agents: huge_rows };
+    *fake.list.lock().unwrap() = AgentListResult {
+        agents: huge_rows,
+        resumable_path: None,
+    };
     let too_large = bridge
         .call(ctx(), "list_agents", json!({}), "c-list-big")
         .await;

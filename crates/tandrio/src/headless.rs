@@ -251,6 +251,19 @@ pub async fn run_headless_with_event_observer_exit(
         }
     };
 
+    // Snapshot unfinished work before retirement stops turns and drops queued
+    // follow-ups. A child finishing between this check and retire() does not
+    // change the exit code. Successful cleanup alone cannot prove completion.
+    let pending_exit = if pending_exit == HeadlessExit::Code(0)
+        && handle
+            .agent_control()
+            .is_some_and(|control| control.has_open_agents())
+    {
+        let _ = writeln!(stderr, "There was unfinished subagent work when headless shutdown began. Wait for all required results or use an interactive session.");
+        HeadlessExit::Code(1)
+    } else {
+        pending_exit
+    };
     let tree_result = handle.retire().await;
 
     // Drain any buffered events (including child transitions emitted during shutdown)
@@ -381,8 +394,28 @@ fn write_headless_event(
     last_subagent_status: &mut HashMap<String, AgentStatus>,
 ) -> io::Result<()> {
     match event {
+        SessionEvent::ToolStarted { name, .. } if name == "wait_agent" => {
+            writeln!(stderr, "wait_agent waiting")?;
+        }
         SessionEvent::ToolStarted { name, summary, .. } => {
             writeln!(stderr, "{name}: {summary}")?;
+        }
+        SessionEvent::ToolFinished {
+            name,
+            ok: true,
+            preview,
+            ..
+        } if name == "wait_agent" => {
+            // Never copy child messages or raw tool output to the progress stream.
+            let progress = match serde_json::from_str::<tools::AgentWaitResult>(preview) {
+                Ok(wait) if wait.timed_out => "timed out",
+                Ok(wait) if wait.message.contains("Wait interrupted by new input.") => {
+                    "interrupted"
+                }
+                Ok(_) => "activity",
+                Err(_) => "finished",
+            };
+            writeln!(stderr, "wait_agent {progress}")?;
         }
         SessionEvent::ToolFinished {
             name, ok, preview, ..
@@ -649,6 +682,35 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("- [pending] b: new\n"));
         assert!(!text.contains("old"));
+    }
+
+    #[test]
+    fn wait_agent_progress_distinguishes_timeout_from_activity_without_disclosing_messages() {
+        let mut output = Vec::new();
+        for timed_out in [true, false] {
+            let preview = serde_json::json!({"timed_out":timed_out,"message":"private text"});
+            write_headless_event(
+                &mut output,
+                &SessionEvent::ToolFinished {
+                    call_id: "wait".into(),
+                    name: "wait_agent".into(),
+                    ok: true,
+                    outcome: protocol::InvocationOutcome::Succeeded,
+                    summary: String::new(),
+                    preview: preview.to_string(),
+                    preview_truncated: false,
+                    display: None,
+                },
+                &mut 0,
+                &mut false,
+                &mut HashMap::new(),
+            )
+            .unwrap();
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("wait_agent timed out"), "{text}");
+        assert!(text.contains("wait_agent activity"), "{text}");
+        assert!(!text.contains("private"));
     }
 
     #[test]

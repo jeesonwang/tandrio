@@ -1032,28 +1032,38 @@ fn peek_tool_call_target(
     ))
 }
 
-pub(super) fn spawn_agent_role(
+pub(super) enum DelegationCall {
+    Spawn(String),
+    Send,
+}
+
+pub(super) fn delegation_call(
     call: &ToolCall,
     tools: &tools::ToolSnapshot,
     reviewed: &tools::ReviewedDeclarations,
-) -> Option<String> {
-    let args = if call.name == "spawn_agent" {
+) -> Option<DelegationCall> {
+    let args = if call.name == "send_agent_message" {
+        return Some(DelegationCall::Send);
+    } else if call.name == "spawn_agent" {
         parse_tool_arguments(&call.arguments).ok()?
     } else {
         let (target, _, args) = peek_tool_call_target(call, tools, reviewed)?;
+        if target == "send_agent_message" {
+            return Some(DelegationCall::Send);
+        }
         if target != "spawn_agent" {
             return None;
         }
         args
     };
-    Some(
+    Some(DelegationCall::Spawn(
         args.get("agent_type")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .unwrap_or("default")
             .to_owned(),
-    )
+    ))
 }
 
 impl Slot {

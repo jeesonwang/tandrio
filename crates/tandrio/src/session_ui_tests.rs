@@ -18165,7 +18165,7 @@ impl tools::AgentControl for MockSubagentControl {
         &self,
         _: Option<&str>,
     ) -> Result<tools::AgentListResult, tools::SubagentError> {
-        Ok(tools::AgentListResult { agents: Vec::new() })
+        Ok(tools::AgentListResult::default())
     }
     async fn wait_agent(
         &self,

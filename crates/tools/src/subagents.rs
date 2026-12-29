@@ -483,9 +483,12 @@ pub struct AgentListRow {
     pub truncated: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentListResult {
     pub agents: Vec<AgentListRow>,
+    /// Exact path requested by the caller, if unloaded and eligible for a follow-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumable_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1142,7 +1145,8 @@ impl Tool for SendAgentMessageTool {
     fn description(&self) -> &'static str {
         "Message an agent by path.\n\
          Use 'queue' for the next task, 'steer' to redirect work or start a turn, \
-         or 'note' to inform without waking. Only 'note' can target '/root'. Returns accepted and message_id."
+         or 'note' to inform without waking. Only 'note' can target '/root'. Returns accepted and message_id. \
+         Queued messages can share one turn. Check the result for all requested work."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -1250,7 +1254,8 @@ impl Tool for ListAgentsTool {
     }
 
     fn description(&self) -> &'static str {
-        "List resident agents.\n\
+        "List resident agents. An absent row can be unloaded. For a known path, use path_prefix to check it. \
+         A resumable_path can receive send_agent_message directly, subject to current permissions and model restrictions.\n\
          Avoid polling. Use path_prefix after a truncated notice or to fit the 64 KiB limit. \
          Finished turns include last_turn_id and, when available, last_message (last 32 KiB) with truncated."
     }
@@ -1431,6 +1436,7 @@ mod tests {
         async fn list_agents(&self, _: Option<&str>) -> Result<AgentListResult, SubagentError> {
             Ok(AgentListResult {
                 agents: self.rows.clone(),
+                resumable_path: None,
             })
         }
 

@@ -858,7 +858,7 @@ struct AcceptedSpawnContext {
     waiting_counter: Arc<AtomicUsize>,
     canonical_path: String,
     role_model_fallback: Option<fork::RoleModelFallback>,
-    small_grade_fallback_role: Option<String>,
+    small_fallback_notice: Option<Arc<std::sync::OnceLock<()>>>,
 }
 
 /// RAII guard for uncommitted child spawns; dropping without `disarm()` either finishes
@@ -2715,6 +2715,17 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             if let Some(id) = env.mail_id {
                 retire_mail(&shared, &session_id, id);
             }
+            if !env.prohibited.is_empty() {
+                let surfaces = session_ref
+                    .request_surfaces
+                    .upgrade()
+                    .ok_or("recipient session unavailable")?;
+                surfaces
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .inherited_prohibitions
+                    .extend(&env.prohibited);
+            }
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
                 // Only durable delivery replaces the previous task. A stop
@@ -4352,9 +4363,9 @@ impl AgentTreeManager {
         let selection = models.select(&role, fork_turns, model)?;
         let mut effective_fork_turns = selection.fork_turns;
         let normalized_model = selection.model;
-        let small_grade_fallback_role = selection
+        let small_fallback_notice = selection
             .small_grade_unconfigured
-            .then(|| role.name.clone());
+            .then(|| Arc::clone(&models.small_fallback_notice));
         if let Some(captured) = captured_ctx.as_ref() {
             fork_snap.child_config.thinking_level = captured.surface.effective_thinking_level;
         }
@@ -4370,6 +4381,7 @@ impl AgentTreeManager {
             reasoning_effort,
             self.shared.default_thinking_level,
         )?;
+        models.check_route(&role.name, &resolved.route)?;
         if let Some(fb) = resolved.role_model_fallback.as_mut() {
             if fb.fell_back_to_parent
                 && !selection.caller_model_requested
@@ -4707,7 +4719,11 @@ impl AgentTreeManager {
             background_tasks: None,
             truncated: false,
         };
-        let inbox_seq = node.inbox.enqueue(initial_draft, DeliveryTiming::Queue);
+        let inbox_seq = node.inbox.enqueue_followup(
+            initial_draft,
+            DeliveryTiming::Queue,
+            models.prohibited.clone(),
+        );
         node.activity_log.push(
             Some(inbox_seq),
             Some(initial_msg_id.clone()),
@@ -4817,7 +4833,7 @@ impl AgentTreeManager {
             waiting_counter,
             canonical_path,
             role_model_fallback,
-            small_grade_fallback_role,
+            small_fallback_notice,
         };
         pending.set_accept_pending(accept_rx, ctx.clone());
 
@@ -4979,7 +4995,35 @@ impl AgentTreeManager {
             OpAdmission::Owner(guard) => guard,
         };
 
-        type ResolvedSendTarget = (String, String, String, bool, Arc<tokio::sync::Mutex<()>>);
+        // A note neither starts work nor changes the recipient's model policy.
+        // Use the caller's captured tool batch, without taking a history snapshot.
+        let prohibited = if mode == AgentMessageMode::Note {
+            Default::default()
+        } else {
+            let surfaces = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(caller_session_id)
+                .and_then(|live| live.session_ref.request_surfaces.upgrade());
+            surfaces
+                .and_then(|slot| {
+                    slot.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(caller_turn_id, caller_call_id)
+                })
+                .map(|captured| captured.spawn_models.prohibited.clone())
+                .unwrap_or_default()
+        };
+        type ResolvedSendTarget = (
+            String,
+            String,
+            String,
+            String,
+            bool,
+            Arc<tokio::sync::Mutex<()>>,
+        );
         let target_res: Result<ResolvedSendTarget, SubagentError> = (|| {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let sender_path = validate_committed_open_caller(&state, caller_session_id)?;
@@ -4996,17 +5040,31 @@ impl AgentTreeManager {
             }
             if !is_root {
                 validate_non_root_send_eligible(&state, target_node)?;
+                // Do not evict another child to restore a prohibited route.
+                if !prohibited.is_empty() && !state.runtimes_by_session.contains_key(&target_sid) {
+                    let route = &target_node
+                        .creation_config
+                        .as_ref()
+                        .ok_or(SubagentError::NotFound)?
+                        .route;
+                    prohibited.check(
+                        &target_node.role_name,
+                        &route.provider_id,
+                        &route.model_id,
+                    )?;
+                }
             }
             Ok((
                 target_sid,
                 sender_path,
                 target_node.canonical_path.clone(),
+                target_node.role_name.clone(),
                 is_root,
                 Arc::clone(&target_node.reload_lock),
             ))
         })();
 
-        let (target_sid, sender_path, recipient_path, is_target_root, reload_lock) =
+        let (target_sid, sender_path, recipient_path, target_role, is_target_root, reload_lock) =
             match target_res {
                 Ok(v) => v,
                 Err(err) => {
@@ -5086,9 +5144,16 @@ impl AgentTreeManager {
             handles
                 .get(&target_sid)
                 .filter(|live| live.runtime_gen == runtime_gen)
-                .map(|live| live.session_ref.clone())
+                .map(|live| {
+                    (
+                        live.session_ref.clone(),
+                        live.handle
+                            .as_ref()
+                            .and_then(SessionHandle::live_route_slot),
+                    )
+                })
         };
-        let Some(target_ref) = target_handle_ref else {
+        let Some((target_ref, live_route)) = target_handle_ref else {
             drop(pin);
             let err = SubagentError::Runtime("session actor closed".into());
             op_guard.rollback(err.clone());
@@ -5102,6 +5167,18 @@ impl AgentTreeManager {
             return Err(err);
         }
 
+        // Validate the pinned runtime as well as any cold configuration. This
+        // covers a route change since the original spawn or a concurrent load.
+        if !prohibited.is_empty() {
+            let checked = live_route.ok_or(SubagentError::NotFound).and_then(|route| {
+                let route = route.lock().unwrap_or_else(|p| p.into_inner());
+                prohibited.check(&target_role, &route.route_name, &route.model_id)
+            });
+            if let Err(err) = checked {
+                op_guard.rollback(err.clone());
+                return Err(err);
+            }
+        }
         // Begin provisional taint before mutating inbox / starting turn.
         let taint_guard = match self
             .shared
@@ -5157,7 +5234,9 @@ impl AgentTreeManager {
                     .nodes_by_session
                     .get_mut(&target_sid)
                     .ok_or(SubagentError::NotFound)?;
-                let seq = node.inbox.enqueue(draft, DeliveryTiming::from(mode));
+                let seq =
+                    node.inbox
+                        .enqueue_followup(draft, DeliveryTiming::from(mode), prohibited);
                 node.activity_log.push(
                     Some(seq),
                     Some(message_id.clone()),
@@ -5182,7 +5261,9 @@ impl AgentTreeManager {
                         .ok_or(SubagentError::NotFound)?;
                     let prev_status = node.status;
                     let prev_task_line = node.task_line.clone();
-                    let seq = node.inbox.enqueue(draft, DeliveryTiming::from(mode));
+                    let seq =
+                        node.inbox
+                            .enqueue_followup(draft, DeliveryTiming::from(mode), prohibited);
                     node.inbox.preview_task(seq);
                     node.in_flight_delivery_count += 1;
                     node.in_flight_message_ids.insert(message_id.clone());
@@ -7733,12 +7814,26 @@ impl AgentTreeManager {
         caller_session_id: &str,
         path_prefix: Option<&str>,
     ) -> Result<AgentListResult, SubagentError> {
-        let agents = {
+        let result = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             ensure_open(&state)?;
-            state.list_resident_agents(caller_session_id, path_prefix)?
+            let agents = state.list_resident_agents(caller_session_id, path_prefix)?;
+            // Preserve the resident-only listing. An exact lookup can also tell
+            // the caller that a known path can be reused without loading it.
+            let resumable_path = path_prefix.and_then(|path| {
+                let sid = state.resolve_target(caller_session_id, path).ok()?;
+                let node = state.nodes_by_session.get(&sid)?;
+                if node.is_root() || state.runtimes_by_session.contains_key(&sid) {
+                    return None;
+                }
+                validate_non_root_send_eligible(&state, node).ok()?;
+                Some(node.canonical_path.clone())
+            });
+            AgentListResult {
+                agents,
+                resumable_path,
+            }
         };
-        let result = AgentListResult { agents };
         let encoded =
             serde_json::to_vec(&result).map_err(|err| SubagentError::Runtime(err.to_string()))?;
         if encoded.len() > LIST_AGENTS_MAX_RESPONSE_BYTES {
@@ -10754,13 +10849,16 @@ async fn commit_accepted_spawn_parts(
             let _ = events.send(SessionEvent::Notice { text: notice });
         }
     }
-    if let Some(role_name) = &ctx.small_grade_fallback_role {
-        let notice = format!(
-            "Role '{role_name}' uses @small, which requires a small model. Using parent model; configure one with /model --small <model>."
-        );
-        if let Some(events) = shared.root_ref.event_sender() {
-            let _ = events.send(SessionEvent::Notice { text: notice });
-        }
+    if let Some(notice) = &ctx.small_fallback_notice {
+        // Concurrent siblings share a turn. Only committed spawns may emit the notice.
+        notice.get_or_init(|| {
+            if let Some(events) = shared.root_ref.event_sender() {
+                let _ = events.send(SessionEvent::Notice {
+                    text: "Using parent model for @small. Configure with /model --small <model>."
+                        .into(),
+                });
+            }
+        });
     }
 
     let child_permission = shared

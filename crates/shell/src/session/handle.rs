@@ -757,6 +757,7 @@ impl Drop for ResidentHold {
 }
 
 pub struct SessionHandle {
+    pub(super) request_surfaces: Weak<Mutex<super::ForkSurfaceSlot>>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     event_rx: Mutex<Option<SessionEventReceiver>>,
     session_id: String,
@@ -804,6 +805,7 @@ pub struct SessionHandle {
 /// Cloneable control handle to a live session (without taking ownership of `event_rx`).
 #[derive(Clone)]
 pub(crate) struct SessionRef {
+    pub(crate) request_surfaces: Weak<Mutex<super::ForkSurfaceSlot>>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     session_id: String,
     session_path: PathBuf,
@@ -1236,6 +1238,7 @@ impl SessionHandle {
             session_path,
             permission,
             policy: SessionPolicy::default(),
+            request_surfaces: Weak::new(),
             extensions: ExtensionOps::disabled(),
             bridge: None,
             chat: None,
@@ -2263,6 +2266,7 @@ impl SessionHandle {
 
     pub(crate) fn session_ref(&self) -> SessionRef {
         SessionRef {
+            request_surfaces: self.request_surfaces.clone(),
             cmd_tx: self.cmd_tx.clone(),
             session_id: self.session_id.clone(),
             session_path: self.session_path.clone(),

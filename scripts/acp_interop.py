@@ -614,24 +614,51 @@ def _config(port):
     )
 
 
-async def _drain(client, idle):
+class _PromptTurn:
+    """Observe one v2 prompt. Child sessions and replay share the same transport."""
+
+    def __init__(self):
+        self.session_id = None
+        self.running = False
+        self.finished = asyncio.Event()
+        self.stop_reason = None
+
+    async def wait_for_end(self, timeout=20):
+        try:
+            await asyncio.wait_for(self.finished.wait(), timeout)
+        except asyncio.TimeoutError:
+            raise WireError("prompt did not end") from None
+        if self.stop_reason != "end_turn":
+            raise WireError("prompt did not end")
+
+    def observe(self, params):
+        if self.session_id is None or self.finished.is_set():
+            return
+        if not isinstance(params, dict) or params.get("sessionId") != self.session_id:
+            return
+        update = params.get("update")
+        if not isinstance(update, dict) or update.get("sessionUpdate") != "state_update":
+            return
+        if update.get("state") == "running":
+            self.running = True
+        elif self.running and update.get("state") == "idle":
+            # Capture the first terminal state even on cancellation or error.
+            self.stop_reason = update.get("stopReason")
+            self.finished.set()
+
+
+async def _drain(client, turn):
     while True:
         try:
-            _, params = await client.next_notification(timeout=0.2)
+            method, params = await client.next_notification(timeout=0.2)
         except TimeoutError:
             if client.closed or client.failure is not None:
                 return
             continue
         except (WireError, asyncio.CancelledError):
             return
-        update = params.get("update") if isinstance(params, dict) else None
-        if (
-            isinstance(update, dict)
-            and update.get("sessionUpdate") == "state_update"
-            and update.get("state") == "idle"
-        ):
-            if update.get("stopReason") == "end_turn":
-                idle.set()
+        if method == "session/update":
+            turn.observe(params)
 
 
 async def _on_request(method, params, state):
@@ -662,7 +689,7 @@ async def _on_request(method, params, state):
 async def _agent_turn(
     binary, workspace, state_dir, protocol, session, chat, counts, resume
 ):
-    idle = asyncio.Event()
+    turn = _PromptTurn()
 
     async def callback(method, params):
         return await _on_request(method, params, counts)
@@ -675,7 +702,7 @@ async def _agent_turn(
         capture_stderr=True,
         queue_limit=1024,
     )
-    drainer = asyncio.create_task(_drain(client, idle))
+    drainer = asyncio.create_task(_drain(client, turn))
     requests = 0
     reexecuted = False
     cancellation = None
@@ -730,6 +757,7 @@ async def _agent_turn(
             session = opened.get("sessionId") if isinstance(opened, dict) else None
             if not isinstance(session, str) or not session:
                 raise WireError("session was not opened")
+            turn.session_id = session
             prompt = await client.request(
                 "session/prompt",
                 {
@@ -746,11 +774,7 @@ async def _agent_turn(
                 ):
                     raise WireError("prompt did not end")
             else:
-                deadline = asyncio.get_running_loop().time() + 20
-                while not idle.is_set():
-                    if asyncio.get_running_loop().time() >= deadline:
-                        raise WireError("prompt did not end")
-                    await asyncio.sleep(0.05)
+                await turn.wait_for_end()
             reexecuted = False
         code = await client.finish()
         return {

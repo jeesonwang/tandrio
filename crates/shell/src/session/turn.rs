@@ -1787,6 +1787,8 @@ async fn process_conversation_turn(
     // Human interjections are bound when their lease is persisted. Do not scan
     // inherited history or treat parent-agent messages as human instructions.
     let mut directives = ModelDirectives::default();
+    let can_delegate =
+        exec.tools.contains("spawn_agent") || exec.tools.contains("send_agent_message");
     ctx.compact.begin_prompt();
     let attached = if !input.is_background_wake {
         let attached = match &input.mention_input {
@@ -1804,8 +1806,8 @@ async fn process_conversation_turn(
                 interjection: false,
                 user_authored_text: input.user_authored_text,
             };
-            if exec.tools.contains("spawn_agent") {
-                directives.apply_user(&user, &ctx.routes, Some(ctx.route_name.as_str()));
+            if can_delegate {
+                directives.apply_turn_user(&user, &ctx);
             }
             if let Err(error) = ctx.chat.push_item(ConversationItem::User(user)).await {
                 ctx.rewind
@@ -1820,7 +1822,7 @@ async fn process_conversation_turn(
                 return persistence_outcome(&ctx.events, error);
             }
             *needs_abort_marker = true;
-        } else if exec.tools.contains("spawn_agent") {
+        } else if can_delegate {
             let items = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return TurnOutcome::Cancelled,
@@ -1834,7 +1836,7 @@ async fn process_conversation_turn(
                     |i| matches!(i, ConversationItem::User(u) if u.prompt_index == prompt_index),
                 )
             }) {
-                directives.apply_user(user, &ctx.routes, Some(ctx.route_name.as_str()));
+                directives.apply_turn_user(user, &ctx);
             }
         }
         emit_attach_skip_notices(&ctx.events, &attached.skips);
@@ -3217,10 +3219,13 @@ async fn process_conversation_turn(
             Vec::new();
         if stop_reason != Some(StopReason::MaxTokens) {
             if let Ok(mut slot) = ctx.request_surfaces.lock() {
+                use super::tool_calls::DelegationCall;
                 let reviewed = ctx.bridge.reviewed_declarations();
+                let mut prohibited = directives.prohibited.clone();
+                prohibited.extend(&slot.inherited_prohibitions);
                 for (index, call) in tool_calls.iter().enumerate() {
-                    let Some(role) =
-                        super::tool_calls::spawn_agent_role(call, &exec.tools, reviewed)
+                    let Some(delegation) =
+                        super::tool_calls::delegation_call(call, &exec.tools, reviewed)
                     else {
                         continue;
                     };
@@ -3239,7 +3244,11 @@ async fn process_conversation_turn(
                     } else {
                         &call.id
                     };
-                    let (requested, ordered) = directives.take_for_role_tracked(&role);
+                    let (requested, ordered) = match delegation {
+                        DelegationCall::Spawn(role) => directives.take_for_role_tracked(&role),
+                        DelegationCall::Send if prohibited.is_empty() => continue,
+                        DelegationCall::Send => (None, None),
+                    };
                     if let Some(taken) = ordered {
                         consumed_ordered.push((execution_call_id.to_owned(), taken));
                     }
@@ -3249,7 +3258,9 @@ async fn process_conversation_turn(
                         execution_call_id,
                         super::CapturedRequestContext {
                             cache_policy: binding.fork_policy(),
-                            spawn_models: Arc::new(exec.spawn_models.with_request(requested)),
+                            spawn_models: Arc::new(
+                                exec.spawn_models.with_request(requested, &prohibited),
+                            ),
                             surface: Arc::clone(&step_surface),
                             role_catalog: Arc::clone(&step_role_catalog),
                             parent_history_len,
@@ -4296,6 +4307,12 @@ struct CurrentTurnIdGuard {
 
 impl CurrentTurnIdGuard {
     fn enter(ctx: &TurnCtx, turn_id: String, is_user_turn: bool) -> Self {
+        // AgentWake drains its task after entering this guard. A later turn on
+        // the same resident must not inherit a previous caller's prohibitions.
+        ctx.request_surfaces
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .inherited_prohibitions = Default::default();
         if let Ok(mut guard) = ctx.current_turn_id.lock() {
             *guard = Some(turn_id.clone());
         }
