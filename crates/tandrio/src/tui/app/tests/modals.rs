@@ -240,7 +240,7 @@ fn wheel_outside_confirmation_and_permissions_cannot_move_selection() {
         Some(InputEvent::DeleteCancel)
     );
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
-        current: shell::PermissionMode::Default,
+        trust: shell::WorkspaceTrust::Trusted,
         configured: shell::PermissionMode::Default,
     }));
     v.draw().unwrap();
@@ -692,7 +692,7 @@ fn settings_preserve_custom_threshold_and_explain_restricted_permission() {
     let mut v = TuiView::headless_for_test(84, 24);
     let mut snapshot = sample_snapshot();
     snapshot.threshold = 83;
-    snapshot.permission_limited = true;
+    snapshot.workspace_trust = shell::WorkspaceTrust::Untrusted;
     snapshot.permission_auto = true;
     v.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }));
     v.handle_crossterm(key_enter());
@@ -2071,10 +2071,48 @@ fn effort_card_enter_on_other_emits_level() {
 }
 
 #[test]
+fn permission_pickers_explain_workspace_limits_before_a_mode_is_chosen() {
+    use shell::WorkspaceTrust::{Trusted, Unknown, Untrusted};
+    for trust in [Trusted, Untrusted, Unknown] {
+        for width in [40, 80] {
+            for settings in [false, true] {
+                let mut v = TuiView::headless_for_test(width, 24);
+                if settings {
+                    let mut snapshot = sample_snapshot();
+                    snapshot.workspace_trust = trust;
+                    v.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }));
+                    v.handle_crossterm(key_enter());
+                } else {
+                    v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+                        trust,
+                        configured: shell::PermissionMode::Default,
+                    }));
+                }
+                v.draw().unwrap();
+                assert!(buffer_has(&v, "✓ default"), "{}", v.test_backend());
+                let rendered = buffer_blob(&v);
+                assert_eq!(
+                    rendered.matches("Limited").count(),
+                    if trust == Trusted { 0 } else { 3 },
+                    "{rendered}"
+                );
+                if width == 80 {
+                    assert_eq!(
+                        rendered.contains("Skip all permission prompts"),
+                        trust == Trusted,
+                        "{rendered}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn permissions_picker_can_reset_a_restricted_mode_to_default() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
-        current: shell::PermissionMode::Default,
+        trust: shell::WorkspaceTrust::Untrusted,
         configured: shell::PermissionMode::AcceptEdits,
     }));
     v.draw().unwrap();
@@ -2091,7 +2129,7 @@ fn permissions_picker_can_reset_a_restricted_mode_to_default() {
 fn permissions_card_enter_on_current_closes_without_command() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
-        current: shell::PermissionMode::Auto,
+        trust: shell::WorkspaceTrust::Trusted,
         configured: shell::PermissionMode::Auto,
     }));
     let _ = v.draw();
@@ -2110,7 +2148,7 @@ fn permissions_card_enter_on_current_closes_without_command() {
 fn permissions_card_mouse_click_and_enter_behavior() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
-        current: shell::PermissionMode::Default,
+        trust: shell::WorkspaceTrust::Trusted,
         configured: shell::PermissionMode::Default,
     }));
     let _ = v.draw();

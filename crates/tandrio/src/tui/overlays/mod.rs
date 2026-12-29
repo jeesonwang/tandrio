@@ -336,11 +336,8 @@ impl OverlayHost {
                 });
                 OverlayAck::Hosted
             }
-            OverlayOpen::Permissions {
-                current,
-                configured,
-            } => {
-                self.permissions = Some(PermissionsState::new(current, configured));
+            OverlayOpen::Permissions { trust, configured } => {
+                self.permissions = Some(PermissionsState::new(trust, configured));
                 OverlayAck::Hosted
             }
             OverlayOpen::Fork { kind, title, dirty } => {

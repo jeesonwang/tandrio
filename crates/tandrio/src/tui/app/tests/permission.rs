@@ -2412,7 +2412,7 @@ fn input_border_paints_permission_mode_colors() {
 fn shift_tab_cycles_while_permissions_picker_is_open() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
-        current: shell::PermissionMode::Default,
+        trust: shell::WorkspaceTrust::Trusted,
         configured: shell::PermissionMode::Default,
     }));
     assert!(matches!(

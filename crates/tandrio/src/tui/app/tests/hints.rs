@@ -395,7 +395,7 @@ fn mode_pickers_advertise_navigation_select_and_close() {
     assert!(v.overlays.effort.is_none());
 
     v.overlays.permissions = Some(PermissionsState::new(
-        shell::PermissionMode::Auto,
+        shell::WorkspaceTrust::Trusted,
         shell::PermissionMode::Auto,
     ));
     assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");

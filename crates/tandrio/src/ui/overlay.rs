@@ -234,7 +234,7 @@ pub enum OverlayOpen {
         levels: Vec<String>,
     },
     Permissions {
-        current: shell::PermissionMode,
+        trust: shell::WorkspaceTrust,
         configured: shell::PermissionMode,
     },
     Fork {

@@ -33,6 +33,7 @@ pub const PERMISSION_CHOICES: [(shell::PermissionMode, &str, &str); 4] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionsState {
+    trust: shell::WorkspaceTrust,
     /// Effective mode, including workspace trust restrictions.
     pub current: shell::PermissionMode,
     pub configured: shell::PermissionMode,
@@ -40,13 +41,14 @@ pub struct PermissionsState {
 }
 
 impl PermissionsState {
-    pub fn new(current: shell::PermissionMode, configured: shell::PermissionMode) -> Self {
+    pub fn new(trust: shell::WorkspaceTrust, configured: shell::PermissionMode) -> Self {
         let selected = PERMISSION_CHOICES
             .iter()
             .position(|(mode, _, _)| *mode == configured)
             .unwrap_or(0);
         Self {
-            current,
+            trust,
+            current: configured.effective_for_trust(trust),
             configured,
             selected,
         }
@@ -150,11 +152,11 @@ pub(crate) fn row(
         shell::PermissionMode::Auto => "AI review",
         shell::PermissionMode::Bypass => "Skip prompts",
     };
-    let limited = state.configured != state.current && *mode == state.configured;
+    let limited = mode.effective_for_trust(state.trust) != *mode;
     if limited && available < "Limited".len() {
         return plain_selection_row_with_detail(
             theme,
-            &format!("· Limited: {token}"),
+            &format!("{prefix}Limited: {token}"),
             "",
             content_w,
             false,
@@ -193,7 +195,7 @@ mod tests {
     #[test]
     fn permissions_render_uses_display_width_for_non_ascii_prefixes() {
         let limited = PermissionsState::new(
-            shell::PermissionMode::Default,
+            shell::WorkspaceTrust::Untrusted,
             shell::PermissionMode::AcceptEdits,
         );
         // "· accept-edits   " has display width 17 (+ 1 separating space = 18);
@@ -206,7 +208,7 @@ mod tests {
         );
 
         let default = PermissionsState::new(
-            shell::PermissionMode::Default,
+            shell::WorkspaceTrust::Trusted,
             shell::PermissionMode::Default,
         );
         // "✓ default        " has display width 17 (+ 1 separating space = 18);

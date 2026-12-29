@@ -162,16 +162,10 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
-                OverlayOpen::Permissions {
-                    current,
-                    configured,
-                } => {
+                open @ OverlayOpen::Permissions { .. } => {
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Permissions);
-                    let ack = self.overlays.open(OverlayOpen::Permissions {
-                        current,
-                        configured,
-                    });
+                    let ack = self.overlays.open(open);
                     self.focus = Focus::Input;
                     self.dirty = true;
                     ack

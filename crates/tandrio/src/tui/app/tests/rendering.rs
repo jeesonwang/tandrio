@@ -215,7 +215,7 @@ fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
             levels: vec!["low".into(), "medium".into(), "high".into()],
         },
         OverlayOpen::Permissions {
-            current: shell::PermissionMode::Auto,
+            trust: shell::WorkspaceTrust::Trusted,
             configured: shell::PermissionMode::Auto,
         },
         OverlayOpen::Copy {
