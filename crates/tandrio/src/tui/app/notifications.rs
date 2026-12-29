@@ -14,6 +14,7 @@ fn is_error_notice(text: &str, kind: ToastKind) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum NoticeSource {
     User,
+    TodoExpansion,
     Setting(crate::settings_menu::SettingId),
     Background,
     TaskFailure {
@@ -162,6 +163,11 @@ impl Toast {
 }
 
 impl TuiView {
+    pub(super) fn take_todo_expansion_hint(&mut self) -> Option<Toast> {
+        self.toast
+            .take_if(|toast| toast.source == NoticeSource::TodoExpansion)
+    }
+
     pub(super) fn discard_stale_task_toast(&mut self) {
         if let Some(NoticeSource::TaskFailure {
             origin: TaskOrigin::Subagent { session_id, path },

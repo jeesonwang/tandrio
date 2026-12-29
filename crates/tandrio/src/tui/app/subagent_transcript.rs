@@ -1990,7 +1990,7 @@ impl TuiView {
         self.subagent_mirrors.remove(&view.agent_path);
     }
 
-    fn subagent_body_rows(&self) -> usize {
+    pub(super) fn subagent_body_rows(&self) -> usize {
         self.page.max(1).saturating_sub(1).max(1) as usize
     }
 

@@ -1,0 +1,12 @@
+01|
+02|
+03|  ╭ Commands ────────────────────────╮
+04|  │› /help Browse commands and keyb…█│
+05|  │  /new Start a new session        │
+06|  │  /resume Resume a previous sess… │
+07|  ╰──────────────────────────────────╯
+08|  ╭──────────────────────────────────╮
+09|  │› /help                           │
+10|  ╰──────────────────────── default ─╯
+11|  Qwen3-Coder-30B-A3B-Ins… · 7K / 131K
+12|  ↑/↓ · Tab · Enter · Esc

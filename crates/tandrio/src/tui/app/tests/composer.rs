@@ -614,7 +614,7 @@ fn edit_header_preserves_count_colors_in_terminal_paint() {
 }
 
 #[test]
-fn cancelled_edit_auto_collapses_and_toggle_hides_structured_diff() {
+fn denied_edit_toggle_hides_and_restores_structured_diff() {
     let mut v = TuiView::headless_for_test(100, 24);
     v.set_header(None, Path::new("/workspace"));
     v.set_permission_preview("edit_file", &edit_permission_preview("docs/CHANGELOG.md"));
@@ -626,14 +626,14 @@ fn cancelled_edit_auto_collapses_and_toggle_hides_structured_diff() {
 
     v.permission_resolved(false);
     v.draw().unwrap();
-    let cancelled = buffer_text(&v);
+    let denied = buffer_text(&v);
     assert!(
-        cancelled.contains("CHANGELOG.md") && cancelled.contains("failed"),
-        "cancelled edit keeps the filename + failed:\n{cancelled}"
+        denied.contains("CHANGELOG.md") && denied.contains("denied"),
+        "denied edit keeps the filename + denied:\n{denied}"
     );
     assert!(
-        cancelled.contains("new_value") && cancelled.contains("old_value"),
-        "denied Edit must keep the unused preview:\n{cancelled}"
+        denied.contains("new_value") && denied.contains("old_value"),
+        "denied Edit must keep the unused preview:\n{denied}"
     );
 
     v.handle_crossterm(key_code(KeyCode::Tab));
@@ -641,7 +641,7 @@ fn cancelled_edit_auto_collapses_and_toggle_hides_structured_diff() {
     v.draw().unwrap();
     let collapsed = buffer_text(&v);
     assert!(
-        !collapsed.contains("new_value") && collapsed.contains("failed"),
+        !collapsed.contains("new_value") && collapsed.contains("denied"),
         "keyboard collapse must hide the body:\n{collapsed}"
     );
 
@@ -653,8 +653,8 @@ fn cancelled_edit_auto_collapses_and_toggle_hides_structured_diff() {
         "keyboard expand shows the relative path:\n{expanded}"
     );
     assert!(
-        expanded.contains("cancelled") && expanded.contains("new_value"),
-        "keyboard expand shows the cancel reason and structured diff:\n{expanded}"
+        expanded.contains("Changes not applied.") && expanded.contains("new_value"),
+        "keyboard expand shows the denial reason and structured diff:\n{expanded}"
     );
     assert!(
         !expanded.contains("+++ "),
@@ -665,7 +665,7 @@ fn cancelled_edit_auto_collapses_and_toggle_hides_structured_diff() {
     v.draw().unwrap();
     let folded = buffer_text(&v);
     assert!(
-        !folded.contains("new_value") && folded.contains("failed"),
+        !folded.contains("new_value") && folded.contains("denied"),
         "keyboard collapse must hide the body again:\n{folded}"
     );
 
@@ -2675,7 +2675,7 @@ fn slash_card_click_selects_without_executing() {
 }
 
 #[test]
-fn slash_card_highlights_matching_characters_and_dims_help() {
+fn slash_card_highlights_matching_characters_and_uses_secondary_selected_help() {
     let mut v = TuiView::headless_for_test(80, 24);
     for c in "/res".chars() {
         assert!(v.handle_crossterm(key(c)).is_none());
@@ -2696,7 +2696,7 @@ fn slash_card_highlights_matching_characters_and_dims_help() {
         assert_eq!(cell.fg, rgb(if matched { ACCENT_PRIMARY } else { FG }));
         assert_eq!(cell.modifier.contains(Modifier::BOLD), matched);
     }
-    assert_eq!(buffer[(help_x, row)].fg, rgb(DIM));
+    assert_eq!(buffer[(help_x, row)].fg, rgb(v.theme.colors().fg_secondary));
     assert_eq!(
         buffer[(command_x, row)].bg,
         rgb(super::super::super::SLASH_SEL)

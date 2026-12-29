@@ -76,7 +76,7 @@ fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
         permission_bypass: rt.permission.bypass(),
         permission_accept_edits: rt.permission.accept_edits(),
         permission_auto: rt.permission.auto_approve(),
-        permission_limited: rt.permission_limited(),
+        workspace_trust: rt.root_workspace_trust(),
         follow_up: rt.follow_up,
         startup_model: rt.startup_model.clone(),
         startup_choices: rt.startup_choices.clone(),
@@ -1093,12 +1093,12 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Permissions { mode }) => match mode {
                 None => {
-                    let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
+                    let (eff, trust) = self.refresh_and_sync_effective_permission(view).await;
                     let current = shell::PermissionMode::from_flags(eff.0, eff.1, eff.2);
                     let configured = self.configured_permission();
                     if matches!(
                         view.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
-                            current,
+                            trust,
                             configured
                         })),
                         OverlayAck::Unhosted
@@ -1111,7 +1111,7 @@ impl SessionRuntime {
                             } else {
                                 "  "
                             };
-                            let detail = if configured != current && choice_mode == configured {
+                            let detail = if choice_mode.effective_for_trust(trust) != choice_mode {
                                 "Limited by workspace trust"
                             } else {
                                 detail

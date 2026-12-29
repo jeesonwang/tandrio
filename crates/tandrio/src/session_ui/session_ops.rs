@@ -1401,6 +1401,10 @@ pub(crate) fn permission_grant_label(
     match grant {
         tools::PermissionGrant::Path { tool, path } => {
             let norm_cwd = tools::normalize_path(cwd.to_path_buf());
+            if tool == "edit_file" {
+                let display = tools::terminal_file_path(Some(&norm_cwd), path);
+                return Some(format!("{tool} {display}"));
+            }
             let display = tools::workspace_display_path(&norm_cwd, path);
             let display = tools::sanitize_display_text(&display);
             Some(format!("{tool} {display}"))
@@ -1705,6 +1709,23 @@ mod tests {
 
     use super::format_tree_cleanup_warnings;
     use crate::permission_ui::InteractivePermission;
+
+    #[test]
+    fn edit_grant_labels_preserve_the_same_path_as_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let grant = tools::PermissionGrant::Path {
+            tool: "edit_file".into(),
+            path: cwd
+                .join("report\u{200b}\r?.txt")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        assert_eq!(
+            super::permission_grant_label(Some(&grant), &cwd).as_deref(),
+            Some(r"edit_file report\u{200b}\r\u{3f}.txt")
+        );
+    }
 
     #[test]
     fn format_tree_cleanup_warnings_keeps_timeout_alongside_unconfirmed_paths() {

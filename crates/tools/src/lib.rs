@@ -120,7 +120,7 @@ pub use paths::{
     canonicalize_nearest_existing, format_session_display_path,
     format_session_display_path_lexical, logical_workspace_path, normalize_path, resolve_path,
     resolve_session_path, scrub_home_dir_text, scrub_home_dir_text_lexical,
-    scrub_home_dir_text_with_mode, workspace_display_path,
+    scrub_home_dir_text_with_mode, terminal_file_path, workspace_display_path,
 };
 pub use permission::{
     grant_for, grant_for_registered_mode, grant_for_registered_mode_with_home, is_auto_allow,
@@ -130,9 +130,9 @@ pub use permission::{
 };
 pub use presentation::{
     bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
-    mcp_header_summary, mcp_status_label, redact_display_text, sanitize_display_text,
-    sanitize_restored_display, sanitize_skill_display, skill_header_summary, skill_status_label,
-    started_display, started_display_for, started_display_for_with_home,
+    mcp_header_summary, mcp_status_label, needs_terminal_escape, redact_display_text,
+    sanitize_display_text, sanitize_restored_display, sanitize_skill_display, skill_header_summary,
+    skill_status_label, started_display, started_display_for, started_display_for_with_home,
     started_display_for_with_home_and_mode, started_display_with_home,
     started_display_with_home_and_mode, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
     ExecuteDisplay, ListDisplay, ListRow, McpDisplay, McpResultPreview, ReadDisplay, SearchDisplay,

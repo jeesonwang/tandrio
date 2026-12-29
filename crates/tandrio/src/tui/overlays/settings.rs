@@ -86,7 +86,7 @@ fn value_text(snapshot: &SettingsSnapshot, id: SettingId) -> String {
                 snapshot.permission_accept_edits,
                 snapshot.permission_auto,
             );
-            if snapshot.permission_limited {
+            if snapshot.permission_limited() {
                 format!("{mode} · limited")
             } else {
                 mode.to_string()
@@ -224,7 +224,7 @@ fn description_lines(text: &str, inner_w: usize) -> Vec<String> {
 
 fn setting_details(snapshot: &SettingsSnapshot, id: SettingId, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    if id == SettingId::Permission && snapshot.permission_limited {
+    if id == SettingId::Permission && snapshot.permission_limited() {
         let requested = permission_label(
             snapshot.permission_bypass,
             snapshot.permission_accept_edits,
@@ -336,7 +336,7 @@ fn paint_settings_row(
                 );
             };
             let mut value = value_text(snapshot, id);
-            if id == SettingId::Permission && snapshot.permission_limited {
+            if id == SettingId::Permission && snapshot.permission_limited() {
                 let available = width.saturating_sub(5) / 2;
                 if available < "limited".len() {
                     return paint_modal_leaf(
@@ -966,17 +966,10 @@ fn render_picker(
         return;
     }
     let permissions = if picker.id == SettingId::Permission {
-        let requested = shell::PermissionMode::from_flags(
-            snapshot.permission_bypass,
-            snapshot.permission_accept_edits,
-            snapshot.permission_auto,
-        );
-        let active = if snapshot.permission_limited {
-            shell::PermissionMode::Default
-        } else {
-            requested
-        };
-        Some(super::permissions::PermissionsState::new(active, requested))
+        Some(super::permissions::PermissionsState::new(
+            snapshot.workspace_trust,
+            snapshot.permission_mode(),
+        ))
     } else {
         None
     };
@@ -1188,7 +1181,7 @@ pub(crate) fn sample_snapshot() -> SettingsSnapshot {
         permission_bypass: false,
         permission_accept_edits: false,
         permission_auto: false,
-        permission_limited: false,
+        workspace_trust: shell::WorkspaceTrust::Trusted,
         follow_up: crate::config::FollowUpBehavior::Queue,
         startup_model: "gpt-5".into(),
         startup_choices: vec!["gpt-5".into(), "gpt-5-mini".into()],

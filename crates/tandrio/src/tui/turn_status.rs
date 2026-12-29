@@ -755,12 +755,14 @@ fn running_tool_label(name: &str, summary: &str) -> String {
     if let Some(action) = subagent_action(name, summary) {
         return format!("{action}…");
     }
-    summary
-        .lines()
-        .next()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map_or_else(|| format!("Running {name}…"), str::to_owned)
+    let first = summary.lines().next().unwrap_or_default().trim();
+    if first.is_empty() {
+        format!("Running {name}…")
+    } else if matches!(name, "read_file" | "edit_file") {
+        tools::terminal_file_path(None, first)
+    } else {
+        first.to_owned()
+    }
 }
 
 fn writing_tool_label(name: Option<&str>) -> String {
@@ -1349,6 +1351,18 @@ mod tests {
         );
         assert_eq!(running_tool_label("todo_write", "todos"), "Updating todos…");
         assert_eq!(running_tool_label("ask_user", "ask_user"), "Asking user…");
+    }
+
+    #[test]
+    fn running_file_label_does_not_move_the_terminal_cursor() {
+        for tool in ["read_file", "edit_file"] {
+            assert_eq!(running_tool_label(tool, "A\rB\tC.txt"), r"A\rB\tC.txt");
+            assert_eq!(
+                running_tool_label(tool, "file.txt\nextra detail"),
+                "file.txt"
+            );
+            assert_eq!(running_tool_label(tool, "   "), format!("Running {tool}…"));
+        }
     }
 
     #[test]

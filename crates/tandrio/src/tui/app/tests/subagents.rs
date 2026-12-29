@@ -5561,6 +5561,86 @@ fn multi_turn_prefix_replays_unpersisted_agent_wake_after_persisted_first_turn()
 }
 
 #[test]
+fn delegated_edit_review_shows_its_own_diff_without_touching_parent_calls() {
+    let mut v = TuiView::headless_for_test(100, 30);
+    let mut preview = edit_permission_preview("child.rs");
+    preview.source_agent_path = Some(OPEN_AGENT.into());
+    preview.source_session_id = Some(OPEN_AGENT_SID.into());
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: preview.call_id.clone(),
+        name: "read_file".into(),
+        summary: "parent.rs".into(),
+        display: None,
+    });
+    v.set_permission_preview("edit_file", &preview);
+    v.draw().unwrap();
+    assert_eq!(
+        tool_summary(&v, &preview.call_id).as_deref(),
+        Some("parent.rs")
+    );
+    for needle in ["1 - old_value", "1 + new_value", "Allow Edit to child.rs?"] {
+        assert!(
+            buffer_has(&v, needle),
+            "missing {needle}: {}",
+            v.test_backend()
+        );
+    }
+    v.permission_resolved(false);
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "new_value"));
+    assert_eq!(tool_status(&v, &preview.call_id), Some(ToolStatus::Running));
+}
+
+#[test]
+fn edit_page_keys_use_the_visible_child_rows_without_skipping_lines() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    v.draw().unwrap();
+    v.subagent_open_request = Some(OPEN_AGENT.into());
+    v.draw().unwrap();
+    let mut preview = edit_permission_preview("src/main.rs");
+    preview.source_agent_path = Some(OPEN_AGENT.into());
+    preview.source_session_id = Some(OPEN_AGENT_SID.into());
+    v.set_permission_preview("edit_file", &preview);
+    v.draw().unwrap();
+    v.scroll_subagent_view(-15);
+    v.draw().unwrap();
+    let parent = (v.scroll, v.follow);
+    let visible = |v: &TuiView| {
+        (0..v.height)
+            .filter_map(|y| {
+                let row = visual_buffer_row(v, y);
+                let (_, n) = row.split_once("filler-")?;
+                n.split_whitespace().next()?.parse::<usize>().ok()
+            })
+            .collect::<Vec<_>>()
+    };
+    for guiding in [false, true] {
+        permission_overlay::set_guidance_active(&mut v, guiding);
+        v.draw().unwrap();
+        let after = visible(&v);
+        assert!(after.len() > 1, "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+        let before = visible(&v);
+        assert_eq!(
+            before.last().unwrap() + 1,
+            after[0],
+            "{before:?} -> {after:?}"
+        );
+        assert_eq!((v.scroll, v.follow), parent);
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert_eq!(visible(&v), after);
+        assert_eq!((v.scroll, v.follow), parent);
+    }
+}
+
+#[test]
 fn edit_preview_wheel_and_key_scroll_inside_subagent_view_do_not_scroll_parent() {
     let mut v = TuiView::headless_for_test(100, 24);
     for i in 0..50 {

@@ -1050,7 +1050,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
     assert!(v.transcript.entries().iter().any(|entry| matches!(
         entry,
         TranscriptEntry::Tool {
-            status: ToolStatus::Failed,
+            status: ToolStatus::Denied,
             collapsed: false,
             ..
         }
@@ -2183,13 +2183,13 @@ fn layout_20x6_permission_slash_and_no_card() {
     );
     assert!(buffer_has(&perm, "Run"));
     assert!(
-        buffer_has(&perm, "Allow") || buffer_has(&perm, "(●) 1."),
+        buffer_has(&perm, "Allow") || buffer_has(&perm, "[-] 1."),
         "tiny permission actions\n{}",
         perm.test_backend()
     );
-    assert!(buffer_has(&perm, "(●) 1. Allow"));
+    assert!(buffer_has(&perm, "[-] 1. Allow"));
     assert!(buffer_has(&perm, "once"));
-    assert!(buffer_has(&perm, "(○) 2. Allow"));
+    assert!(buffer_has(&perm, "[-] 2. Allow"));
     assert!(buffer_has(&perm, "for"));
     assert!(!buffer_has(&perm, "Always"));
     assert_eq!(
@@ -2412,9 +2412,11 @@ fn input_border_paints_permission_mode_colors() {
 fn shift_tab_cycles_while_permissions_picker_is_open() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
-        current: shell::PermissionMode::Default,
+        trust: shell::WorkspaceTrust::Trusted,
         configured: shell::PermissionMode::Default,
     }));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::BackTab)), None);
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::BackTab)),
         Some(InputEvent::CyclePermission)
@@ -3706,7 +3708,7 @@ async fn narrow_20x6_and_20x7_permission_cards_preserve_header_and_scroll() {
         v20x6.test_backend()
     );
     assert!(
-        buffer_has(&v20x6, "(●) 4. Deny"),
+        buffer_has(&v20x6, "[-] 4. Deny"),
         "20x6 must scroll selected wrapped option into view:\n{}",
         v20x6.test_backend()
     );

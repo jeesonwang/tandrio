@@ -50,6 +50,16 @@ pub fn format_session_display_path_lexical(
     format_session_display_path_inner(cwd, session_home, path, false)
 }
 
+// Session labels must retain literal Unix backslashes. Only Windows uses
+// them as separators. Policy matching has its own path normalization.
+fn native_path_text(path: &Path) -> String {
+    if cfg!(windows) {
+        path_to_unix(path)
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 fn format_session_display_path_inner(
     cwd: &Path,
     session_home: Option<&Path>,
@@ -72,7 +82,7 @@ fn format_session_display_path_inner(
             return if rel.as_os_str().is_empty() {
                 ".".to_string()
             } else {
-                path_to_unix(&rel)
+                native_path_text(&rel)
             };
         }
     }
@@ -82,12 +92,12 @@ fn format_session_display_path_inner(
                 return if rel.as_os_str().is_empty() {
                     "$HOME".to_string()
                 } else {
-                    format!("$HOME/{}", path_to_unix(&rel))
+                    format!("$HOME/{}", native_path_text(&rel))
                 };
             }
         }
     }
-    path_to_unix(&norm)
+    native_path_text(&norm)
 }
 
 pub fn scrub_home_dir_text(text: &str, session_home: Option<&Path>) -> String {
@@ -335,6 +345,30 @@ fn strip_relative_to_root(
 }
 
 pub fn workspace_display_path(cwd: &Path, raw: &str) -> String {
+    workspace_path_text(cwd, raw, path_to_unix)
+}
+
+/// Format a file target for a single line of a terminal.
+/// Reserve the approval question mark and the wrapped-space marker. Escape
+/// literal backslashes as well so escape sequences cannot alias filenames.
+pub fn terminal_file_path(cwd: Option<&Path>, raw: &str) -> String {
+    let path = match cwd {
+        Some(cwd) => workspace_path_text(cwd, raw, native_path_text),
+        None => native_path_text(Path::new(raw)),
+    };
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '\\' | '\r' | '\n' | '\t' => out.extend(c.escape_debug()),
+            '?' | '␠' => out.extend(c.escape_unicode()),
+            _ if crate::presentation::needs_terminal_escape(c) => out.extend(c.escape_unicode()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn workspace_path_text(cwd: &Path, raw: &str, display: fn(&Path) -> String) -> String {
     if raw.is_empty() {
         return String::new();
     }
@@ -342,8 +376,8 @@ pub fn workspace_display_path(cwd: &Path, raw: &str) -> String {
     let resolved = normalize_lexically(&resolve_path(&cwd, raw));
     match resolved.strip_prefix(&cwd) {
         Ok(relative) if relative.as_os_str().is_empty() => ".".to_string(),
-        Ok(relative) => path_to_unix(relative),
-        Err(_) => path_to_unix(&resolved),
+        Ok(relative) => display(relative),
+        Err(_) => display(&resolved),
     }
 }
 
@@ -552,6 +586,35 @@ pub(crate) fn native_entry_identity(path: &Path) -> String {
             identity
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn edit_labels_distinguish_literal_escapes_and_invisible_unicode() {
+    let targets = [
+        "A/B",
+        r"A\B",
+        "A B",
+        "A␠B",
+        "AB",
+        "A\u{200b}B",
+        r"A\u{200b}B",
+        "A\u{fe0f}B",
+        "A\u{e0001}B",
+        "A\u{115f}B",
+        "A\u{2800}B",
+        "A\u{ad}B",
+    ];
+    let labels: std::collections::HashSet<_> = targets
+        .iter()
+        .map(|path| terminal_file_path(Some(Path::new("/repo")), path))
+        .collect();
+    assert_eq!(labels.len(), targets.len());
+    assert!(labels.iter().all(|label| label.is_ascii()), "{labels:?}");
+    assert_eq!(
+        terminal_file_path(None, "文档/O'Brien.txt"),
+        "文档/O'Brien.txt"
+    );
 }
 
 #[cfg(all(test, unix))]

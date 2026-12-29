@@ -494,7 +494,7 @@ async fn model_load_skill_then_mcp_deny_matches_replay() {
         assert!(ids
             .iter()
             .any(|line| line.contains("tool:c-echo:docs__echo")
-                && line.contains(&format!("{:?}", ToolStatus::Failed))));
+                && line.contains(&format!("{:?}", ToolStatus::Denied))));
         let text = rendered(&guard, 40);
         assert!(text.contains("MCP · docs"), "{text}");
         assert!(

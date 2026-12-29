@@ -1,4 +1,4 @@
-use super::super::card::ScreenLayout;
+use super::super::card::{compact_edit_review, ScreenLayout, EDIT_PREVIEW_ROWS};
 use super::super::rail::activity::RailGroupKind;
 use super::super::rail::{
     plan_rail, RailBlock, RailChanges, RailControl, RailFrame, RailInput, RailTodoMode,
@@ -171,7 +171,6 @@ impl TuiView {
         } else {
             slash_argument_ghost_for_scope(buffer, cursor, subagent_active)
         };
-        let modal_toast = self.modal_toast_reserved();
         let footer_width = self.content_cols();
         let fixed_slash_rows = slash_entries
             .len()
@@ -211,7 +210,22 @@ impl TuiView {
             card_footer_rows,
             ghost: &ghost,
         };
+        // A resize may already have opened the list, including in the rail.
+        // Don't let the hint itself keep the list compact at the breakpoint.
+        let hint = self.take_todo_expansion_hint();
         let mut pass = self.open_rail_or_full(measure);
+        if let Some(hint) = hint.filter(|_| {
+            !self.todos.is_empty()
+                && pass.screen.todo_list.height < 3
+                && !pass
+                    .rail_frame
+                    .as_ref()
+                    .is_some_and(|rail| rail.todo == RailTodoMode::Card)
+        }) {
+            self.toast = Some(hint);
+            pass = self.open_rail_or_full(measure);
+        }
+        let modal_toast = self.modal_toast_reserved();
         self.frame_stack_cols = Some(pass.column_width);
         self.rail_budget_height = pass.rail_budget_height;
         self.rail_layout_suppressed = pass.rail_layout_suppressed;
@@ -226,17 +240,7 @@ impl TuiView {
         }
         // Only the accepted width may decide the cue. A candidate uses neither
         // the old wrapped line count nor the previous frame's cue allocation.
-        let cue_active = self.subagent_view_stack.is_empty()
-            && !self.follow
-            && (self.new_output
-                || self.scrollback.last_content_end()
-                    > self
-                        .scroll
-                        .saturating_add(pass.screen.transcript.height as usize));
-        pass.request.cue = cue_active && self.permission.is_none();
-        if pass.request.cue {
-            pass.screen = self.allocate_status_and_queue(&pass.request);
-        }
+        let cue_active = self.allocate_follow_cue(&mut pass);
         let FramePass {
             mut screen,
             toast_wrap,
@@ -280,15 +284,6 @@ impl TuiView {
             screen.toast
         };
         let overlay_area = self.overlay_area_for(screen.rail);
-        // Keep the pending diff in the uncovered transcript viewport.
-        if self
-            .permission
-            .as_ref()
-            .is_some_and(|state| state.edit_preview)
-            && screen.card.y >= screen.transcript.y
-        {
-            screen.transcript.height = screen.card.y.saturating_sub(screen.transcript.y);
-        }
         let previous_queue_area = self.geometry.queue_list_area;
         self.geometry.queue_list_area = screen.queue_list;
         let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
@@ -318,7 +313,7 @@ impl TuiView {
         let page = screen.transcript.height;
         let total = self.scrollback.total_lines();
         let max_off = total.saturating_sub(page as usize);
-        let follow_off = self.scrollback.follow_offset(page as usize);
+        let follow_off = self.transcript_follow_offset(page as usize);
         let offset = if follow {
             follow_off
         } else {
@@ -388,12 +383,30 @@ impl TuiView {
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
+        // A resize can also arrive through the backend without a Resize event.
+        // Row indices from the old wrapping cannot attest to the new path.
+        if self
+            .geometry
+            .card_layout
+            .as_ref()
+            .is_some_and(|last| last.outer.width != screen.card.width)
+        {
+            if let Some(state) = self.permission.as_mut().filter(|s| s.edit_preview) {
+                state.reset_body_scroll();
+                self.invalidate_permission_review();
+            }
+        }
+        let permission_hint = self
+            .permission
+            .as_ref()
+            .and_then(|_| permission_overlay::review_hint(self));
         let card = self.prepare_card(
             &screen,
             screen.card.width.saturating_sub(2) as usize,
             slash_open,
             &slash_entries,
             mention_open,
+            permission_hint.is_some(),
         );
 
         let QueuePresentation {
@@ -414,8 +427,30 @@ impl TuiView {
                     .iter()
                     .any(|(index, area)| *index == 0 && !area.is_empty())
             });
+        let picker_open = self.overlays.permissions.is_some() && !hide_modals && startup.is_none();
+        let picker_visible = picker_open
+            && card
+                .layout
+                .as_ref()
+                .is_some_and(|layout| !layout.row_hits.is_empty());
         let action_line = if startup.is_some() || screen.footer.height == 0 {
             None
+        } else if picker_open && !picker_visible {
+            let hint = if card
+                .layout
+                .as_ref()
+                .is_none_or(|layout| layout.body.is_empty() || layout.body.width < 6)
+            {
+                "Resize"
+            } else if footer_width >= "Esc close".len() {
+                "Esc close"
+            } else {
+                "Esc"
+            };
+            Some(Line::styled(
+                hint,
+                Style::default().fg(rgb(theme.colors().muted)),
+            ))
         } else if confirming && !confirmation_visible {
             Some(Line::styled(
                 "Resize · Esc cancel",
@@ -448,10 +483,6 @@ impl TuiView {
             .permission
             .as_ref()
             .is_some_and(|state| state.guidance_active);
-        let permission_hint = self
-            .permission
-            .as_ref()
-            .and_then(|_| permission_overlay::review_hint(self));
         let editing_behind_permission = self
             .permission
             .as_ref()
@@ -858,10 +889,20 @@ impl TuiView {
                             let w = hint_area.width as usize;
                             let text = if editing_behind_permission {
                                 "Tab review approval".to_string()
-                            } else if permission_guidance_active {
-                                format!("{hint} · Esc back")
                             } else {
-                                format!("{hint} · Esc deny")
+                                let verb = if permission_guidance_active {
+                                    "back"
+                                } else {
+                                    "deny"
+                                };
+                                let short = format!("{hint} · Esc");
+                                if short.width() + 1 + verb.len() <= w {
+                                    format!("{short} {verb}")
+                                } else if short.width() <= w {
+                                    short
+                                } else {
+                                    hint.to_owned()
+                                }
                             };
                             let hint = truncate_cols(&text, w);
                             let pad =
@@ -1109,6 +1150,13 @@ impl TuiView {
             };
         }
         self.note_confirmation_frame(confirming && card_layout.is_some(), confirmation_visible);
+        if let Some(picker) = self.overlays.permissions.as_mut() {
+            if picker_visible {
+                picker.input_since.get_or_insert_with(Instant::now);
+            } else {
+                picker.input_since = None;
+            }
+        }
         if let Some(question) = self.question.as_mut() {
             question.note_frame(question_visible);
         }
@@ -1116,6 +1164,13 @@ impl TuiView {
             self.invalidate_permission_review();
         }
         if let Some(state) = self.permission.as_mut() {
+            if state.edit_preview && permission_choices_visible {
+                if let Some(layout) = &card_layout {
+                    if layout.visible_body.start <= state.edit_seen_end {
+                        state.edit_seen_end = state.edit_seen_end.max(layout.visible_body.end);
+                    }
+                }
+            }
             if permission_hint.is_none() && permission_choices_visible {
                 state.review_presented_at.get_or_insert_with(Instant::now);
             } else {
@@ -1251,6 +1306,47 @@ impl TuiView {
         RunningPaintKey::Planned(self.plan_rail_with(height, running))
     }
 
+    fn allocate_follow_cue(&self, pass: &mut FramePass) -> bool {
+        let cue_active = self.subagent_view_stack.is_empty()
+            && !self.follow
+            && (self.new_output
+                || self.scrollback.last_content_end()
+                    > self
+                        .scroll
+                        .saturating_add(pass.screen.transcript.height as usize));
+        pass.request.cue = cue_active && self.permission.is_none();
+        if pass.request.cue {
+            pass.screen = self.allocate_status_and_queue(&pass.request);
+        }
+        cue_active
+    }
+
+    fn input_measure<'a>(&self, ghost: &'a str) -> FrameMeasure<'a> {
+        FrameMeasure {
+            expand_toast: false,
+            now: Instant::now(),
+            footer_width: self.content_cols(),
+            fixed_slash_rows: 0,
+            card_header_rows: 0,
+            card_footer_rows: 0,
+            ghost,
+        }
+    }
+
+    /// Bypass only the completed-reply preference. The composer, queue and
+    /// jump cue can still force a one-row list even after Ctrl+T.
+    pub(super) fn stacked_todos_can_expand(&self) -> bool {
+        let measure = self.input_measure("");
+        let mut trial = self.allocate_frame(
+            &measure,
+            measure.footer_width,
+            0,
+            todo_list_rows(&self.todos),
+        );
+        self.allocate_follow_cue(&mut trial);
+        trial.screen.todo_list.height >= 3
+    }
+
     /// Use the same final frame allocation for permission input and painting,
     /// including a resize received before the next frame is drawn.
     pub(crate) fn permission_layout(&self) -> Option<(CardLayout, std::ops::Range<usize>)> {
@@ -1259,15 +1355,12 @@ impl TuiView {
         let cursor = self.input.cursor().min(buffer.len());
         let ghost =
             slash_argument_ghost_for_scope(buffer, cursor, self.active_subagent_view().is_some());
-        let pass = self.open_rail_or_full(FrameMeasure {
-            expand_toast: false,
-            now: Instant::now(),
-            footer_width: self.content_cols(),
-            fixed_slash_rows: 0,
-            card_header_rows: 0,
-            card_footer_rows: 0,
-            ghost: &ghost,
-        });
+        let pass = self.open_rail_or_full(self.input_measure(&ghost));
+        // The path can fit even when the card covers every row of the diff.
+        // A child transcript also needs its header before any content fits.
+        if state.edit_preview && !self.has_diff_viewport(pass.screen.transcript.height) {
+            return None;
+        }
         let perm_inner = permission_content_width(pass.screen.card.width as usize);
         let footer_owners = state.footer_row_owners(self.theme, perm_inner);
         let layout_selected = if state.guidance_active {
@@ -1289,11 +1382,56 @@ impl TuiView {
     }
 
     fn open_rail_or_full(&self, measure: FrameMeasure<'_>) -> FramePass {
+        let mut pass = self.measure_panels(&measure);
+        // A pinned prompt and gap, two reply lines, then Worked and its
+        // surrounding gaps. Focus and completion overlays must not change
+        // the list height underneath the reader.
+        const REPLY_ROWS: u16 = 2 + 2 + 3;
+        if pass.screen.todo_list.height > 1
+            && pass.screen.transcript.height < REPLY_ROWS
+            && self.permission.is_none()
+            && self
+                .completed_reply_id()
+                .is_some_and(|id| self.todo_expanded_for_reply != Some(id))
+        {
+            pass.request.todo_list_rows = 1;
+            pass.screen = self.allocate_status_and_queue(&pass.request);
+        }
+        let Some(edit) = self.permission.as_ref().filter(|state| state.edit_preview) else {
+            return pass;
+        };
+        // Measure the uncovered viewport before restoring scroll anchors. The
+        // same pass is used for painting, hit testing and approval validation.
+        let preview_rows =
+            |screen: &ScreenLayout| screen.card.y.saturating_sub(screen.transcript.y);
+        if preview_rows(&pass.screen) < EDIT_PREVIEW_ROWS
+            && (pass.screen.rail.width > 0 || pass.screen.todo_list.height > 0)
+        {
+            pass = self.allocate_frame(&measure, measure.footer_width, 0, 0);
+            pass.rail_layout_suppressed = true;
+        }
+        pass.screen.transcript.height = preview_rows(&pass.screen);
+        if pass.screen.transcript.height < EDIT_PREVIEW_ROWS
+            && edit.focus == PermissionFocus::Review
+            && !edit.guidance_active
+            && self.input.is_empty()
+            && self.input.image_spans().is_empty()
+            && pass.request.queue_list_rows == 0
+            && pass.request.toast_rows == 0
+        {
+            if let Some(compact) = compact_edit_review(&pass.request) {
+                pass.screen = compact;
+            }
+        }
+        pass
+    }
+
+    fn measure_panels(&self, measure: &FrameMeasure<'_>) -> FramePass {
         let todo_rows = self.todo_list_row_budget();
         let Some(stack) = self.candidate_stack_width() else {
-            return self.allocate_frame(&measure, measure.footer_width, 0, todo_rows);
+            return self.allocate_frame(measure, measure.footer_width, 0, todo_rows);
         };
-        let mut trial = self.allocate_frame(&measure, stack, 30, 0);
+        let mut trial = self.allocate_frame(measure, stack, 30, 0);
         let planned = self.plan_rail_at(trial.screen.rail.height);
         trial.rail_budget_height = trial.screen.rail.height;
         if trial.screen.mode == LayoutMode::Normal && !planned.closed && trial.screen.rail.width > 0
@@ -1306,7 +1444,7 @@ impl TuiView {
         FramePass {
             rail_budget_height: trial.rail_budget_height,
             rail_layout_suppressed: trial.screen.mode != LayoutMode::Normal,
-            ..self.allocate_frame(&measure, measure.footer_width, 0, todo_rows)
+            ..self.allocate_frame(measure, measure.footer_width, 0, todo_rows)
         }
     }
 

@@ -1477,6 +1477,7 @@ fn footer_hides_compatibility_limit() {
 }
 
 mod activity;
+mod baselines;
 mod composer;
 mod hints;
 mod modals;

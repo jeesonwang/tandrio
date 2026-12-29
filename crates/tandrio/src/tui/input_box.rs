@@ -105,11 +105,21 @@ fn next_char(text: &str, cursor: usize) -> Option<char> {
     text[cursor..].chars().next()
 }
 
+pub(super) enum PromptRecall {
+    Text,
+    TextWithoutImages,
+    ImagesOnly,
+    Unavailable,
+}
+
 #[derive(Default)]
 pub struct InputBox {
     buffer: String,
     cursor: usize,
     history: VecDeque<String>,
+    // History strips image chips. Keep only the submitted label text and
+    // whether it added a history row, never the attached images.
+    last_image_submission: Option<(String, bool)>,
     hist_idx: Option<usize>,
     slash_idx: usize,
     pending_cont: Option<PendingCont>,
@@ -905,9 +915,11 @@ impl InputBox {
         let (text, spans) = self.join_pending(line, spans);
         let command_text = command_text_for(&text, &spans);
         let recorded = protocol::text_without_image_spans(&text, &spans);
-        if !recorded.trim().is_empty() {
+        let recalled = !recorded.trim().is_empty();
+        if recalled {
             self.remember(recorded);
         }
+        self.last_image_submission = (!spans.is_empty()).then(|| (text.clone(), recalled));
         self.image_counter = 0;
         Some(crate::ui::Submission {
             text,
@@ -1228,10 +1240,29 @@ impl InputBox {
         self.clamp_slash_idx();
     }
 
+    pub(super) fn prompt_recall(&self, prompt: &str) -> PromptRecall {
+        if self.hist_idx.is_some() {
+            return PromptRecall::Unavailable;
+        }
+        if let Some((submitted, recalled)) = &self.last_image_submission {
+            if submitted == prompt {
+                return if *recalled {
+                    PromptRecall::TextWithoutImages
+                } else {
+                    PromptRecall::ImagesOnly
+                };
+            }
+        } else if self.history.back().is_some_and(|last| last == prompt) {
+            return PromptRecall::Text;
+        }
+        PromptRecall::Unavailable
+    }
+
     pub fn remember(&mut self, prompt: String) {
         if prompt.is_empty() {
             return;
         }
+        self.last_image_submission = None;
         self.history.push_back(prompt);
         while self.history.len() > HISTORY_CAP {
             self.history.pop_front();

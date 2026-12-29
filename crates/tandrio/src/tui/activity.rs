@@ -169,8 +169,9 @@ impl ActivityState {
 fn is_activity_tool(entry: &TranscriptEntry) -> bool {
     matches!(
         entry,
-        TranscriptEntry::Tool { name, .. }
-            if matches!(name.as_str(), "read_file" | "list_dir" | "grep")
+        TranscriptEntry::Tool { name, status, .. }
+            if !matches!(status, super::ToolStatus::AwaitingApproval | super::ToolStatus::Denied)
+                && matches!(name.as_str(), "read_file" | "list_dir" | "grep")
     )
 }
 

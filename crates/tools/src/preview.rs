@@ -724,6 +724,46 @@ mod permission_preview_tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn edit_preview_preserves_literal_backslashes_in_unix_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("A")).unwrap();
+        for name in [r"A\B.txt", "A/B.txt"] {
+            std::fs::write(dir.path().join(name), "old\n").unwrap();
+            let preview = permission_preview(
+                &context(dir.path()),
+                "edit-1",
+                "edit_file",
+                &serde_json::json!({"file_path":name,"old_string":"old","new_string":"new"}),
+            )
+            .await;
+            let Some(ToolDisplayData::Edit(display)) = preview.display else {
+                panic!("missing edit preview")
+            };
+            assert_eq!(display.path, name);
+            for tool in ["read_file", "edit_file"] {
+                let started = crate::presentation::started_display_with_home_and_mode(
+                    dir.path(),
+                    None,
+                    true,
+                    tool,
+                    &serde_json::json!({"file_path":name}),
+                );
+                let started_path = match started {
+                    Some(ToolDisplayData::Read(read)) => read.path,
+                    Some(ToolDisplayData::Edit(edit)) => edit.path,
+                    _ => panic!("missing {tool} display"),
+                };
+                assert_eq!(started_path, display.path, "{tool}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                "old\n"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn permission_preview_has_numbered_diff_without_writing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");

@@ -1,0 +1,14 @@
+01|  ╭─────────────────────────────────────────────────╮
+02|  │ PgDn review · Esc deny                          │
+03|  │ Run                                             │
+04|  │ Untrusted workspace. Approval applies only to   │
+05|  │ [-] 1. Allow once                               │
+06|  │ (○) 2. Deny                                     │
+07|  │ [-] 3. Deny and tell it what to do differently  │
+08|  ╰─────────────────────────────────────────────────╯
+09|  ◆ Waiting for approval…                    <1s  ⇣7K
+10|  ╭─────────────────────────────────────────────────╮
+11|  │›                                                │
+12|  ╰─────────────────────────────────────── default ─╯
+13|  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /wo…drio
+14|  n/Esc deny

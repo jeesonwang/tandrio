@@ -6,6 +6,20 @@ pub(super) fn entry_member_collapsed(transcript: &TranscriptModel, id: EntryId) 
 }
 
 impl TuiView {
+    /// Edit review ends on the last changed line, before the trailing gap.
+    /// Leaving follow mode must start on the same row that was painted.
+    pub(super) fn transcript_follow_offset(&self, page: usize) -> usize {
+        if self
+            .permission
+            .as_ref()
+            .is_some_and(|card| card.edit_preview)
+        {
+            self.scrollback.last_content_end().saturating_sub(page)
+        } else {
+            self.scrollback.follow_offset(page)
+        }
+    }
+
     pub(super) fn toggle_selected_collapsed(&mut self) {
         if !self.subagent_view_stack.is_empty() {
             self.activate_selected_in_subagent_view();
@@ -103,7 +117,7 @@ impl TuiView {
     ) {
         let page = self.page.max(1) as usize;
         let visible = if self.follow {
-            self.scrollback.follow_offset(page)
+            self.transcript_follow_offset(page)
         } else {
             self.scroll
         };
@@ -142,7 +156,7 @@ impl TuiView {
         }
         let page = self.page.max(1) as usize;
         let start = if self.follow {
-            self.scrollback.follow_offset(page)
+            self.transcript_follow_offset(page)
         } else {
             self.scroll
         };
@@ -189,7 +203,7 @@ impl TuiView {
         self.sync_scrollback();
         let page = self.page.max(1) as usize;
         let visible = if self.follow {
-            self.scrollback.follow_offset(page)
+            self.transcript_follow_offset(page)
         } else {
             self.scroll
         };
@@ -203,11 +217,31 @@ impl TuiView {
         self.anchor = self.scrollback.anchor_at(self.scroll);
     }
 
+    pub(super) fn has_diff_viewport(&self, rows: u16) -> bool {
+        rows > u16::from(self.active_subagent_view().is_some())
+    }
+
+    pub(crate) fn scroll_edit_diff(&mut self, delta: i32) {
+        if !self.has_diff_viewport(self.page) {
+            return;
+        }
+        if self.active_subagent_view().is_some() {
+            self.scroll_subagent_view(delta);
+        } else {
+            self.scroll_by(delta);
+        }
+    }
+
     pub(crate) fn transcript_page_step(&mut self) -> i32 {
+        // The child reserves its own one-line header. The parent's sticky
+        // prompt can have a different height or be absent entirely.
+        if self.active_subagent_view().is_some() {
+            return self.subagent_body_rows() as i32;
+        }
         self.sync_scrollback();
         let page = self.page.max(1) as usize;
         let scroll = if self.follow {
-            self.scrollback.follow_offset(page)
+            self.transcript_follow_offset(page)
         } else {
             self.scroll
         };
@@ -222,7 +256,7 @@ impl TuiView {
         };
         let page = self.page.max(1) as usize;
         let visible = if self.follow {
-            self.scrollback.follow_offset(page)
+            self.transcript_follow_offset(page)
         } else {
             self.scroll
         };
@@ -275,7 +309,7 @@ impl TuiView {
         }
         let page = usize::from(self.page);
         let offset = if self.follow {
-            self.scrollback.follow_offset(page)
+            self.transcript_follow_offset(page)
         } else {
             self.scroll
         };
@@ -359,7 +393,7 @@ impl TuiView {
 
     pub(crate) fn scroll_by(&mut self, delta: i32) {
         self.sync_scrollback();
-        let max = self.last_total.saturating_sub(self.page.max(1) as usize);
+        let max = self.transcript_follow_offset(self.page.max(1) as usize);
         if delta < 0 {
             if self.follow {
                 self.seen_revision = self.transcript.content_revision();

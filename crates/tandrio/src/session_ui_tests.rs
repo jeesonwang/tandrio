@@ -5027,6 +5027,15 @@ async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands(
 
 #[tokio::test]
 async fn permissions_command_respects_untrusted_workspace_effective_mode() {
+    for configured in [
+        shell::PermissionMode::Default,
+        shell::PermissionMode::Bypass,
+    ] {
+        check_untrusted_permissions(configured).await;
+    }
+}
+
+async fn check_untrusted_permissions(configured: shell::PermissionMode) {
     struct FixedUntrustedSource;
     #[async_trait::async_trait]
     impl shell::WorkspaceTrustSource for FixedUntrustedSource {
@@ -5039,12 +5048,12 @@ async fn permissions_command_respects_untrusted_workspace_effective_mode() {
     let cwd = tmp.path().canonicalize().unwrap();
     let (sampler, _probe) = scripted_handle(vec![]);
     let (permission, asks_rx) = InteractivePermission::pair();
-    permission.set_bypass(true);
+    permission.set_bypass(configured == shell::PermissionMode::Bypass);
     let wiring = test_wiring()
         .with_storage(chat::SessionStorageLayout {
             root: cwd.join("sessions"),
         })
-        .with_permission_mode(shell::PermissionMode::Bypass)
+        .with_permission_mode(configured)
         .with_restore_persisted_permission_mode(false)
         .with_workspace_trust_source(Arc::new(FixedUntrustedSource))
         .with_sampler_override(sampler);
@@ -5109,6 +5118,16 @@ async fn permissions_command_respects_untrusted_workspace_effective_mode() {
         assert!(
             rendered.contains("✓ default") && !rendered.contains("✓ always-approve"),
             "untrusted workspace card must mark default, not always-approve:\n{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("Limited by workspace trust").count(),
+            3,
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Skip all permission prompts"));
+        assert_eq!(
+            rendered.contains("· always-approve"),
+            configured == shell::PermissionMode::Bypass
         );
     }
 

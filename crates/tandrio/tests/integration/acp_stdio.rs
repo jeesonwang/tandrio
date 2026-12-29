@@ -169,6 +169,22 @@ async fn stdio_binary_and_cli_conflicts() {
     assert_eq!(requests_during_initialize, 0);
 }
 
+#[test]
+fn retry_only_the_pending_setup_write_on_session_close() {
+    let pending =
+        json!({"error":{"code":-32603,"message":"response write unconfirmed; retry close"}});
+    assert!(Agent::retryable("session/close", &pending));
+    assert!(!Agent::retryable("session/new", &pending));
+    assert!(!Agent::retryable("session/prompt", &pending));
+    assert!(!Agent::retryable(
+        "session/close",
+        &json!({"error":{
+            "code":-32603,"message":"session shutdown not confirmed; retry close"
+        }})
+    ));
+    assert!(!Agent::retryable("session/close", &json!({"result":{}})));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_session_startup_needs_no_extra_input_to_finish() {
     let bin = Path::new(env!("CARGO_BIN_EXE_tandrio"));
@@ -990,21 +1006,33 @@ impl Agent {
         }));
     }
 
+    fn retryable(method: &str, reply: &Value) -> bool {
+        // The client can read session/new before the writer records its flush.
+        // Only retry the explicit receipt race, never a shutdown failure.
+        let error = &reply["error"];
+        matches!(
+            (method, error["code"].as_i64(), error["message"].as_str()),
+            (
+                "session/close",
+                Some(-32603),
+                Some("response write unconfirmed; retry close")
+            ) | (
+                "session/prompt",
+                Some(-32600),
+                Some(
+                    "session already has an active prompt"
+                        | "session lifecycle operation in progress"
+                )
+            )
+        )
+    }
+
     async fn call(&mut self, method: &str, params: Value) -> Value {
         let mut attempts = 0usize;
         loop {
             let id = self.begin_call(method, params.clone());
             let reply = self.wait_id(&id, Duration::from_secs(20)).await;
-            let busy = method == "session/prompt"
-                && reply["error"]["code"] == -32600
-                && matches!(
-                    reply["error"]["message"].as_str(),
-                    Some(
-                        "session already has an active prompt"
-                            | "session lifecycle operation in progress"
-                    )
-                );
-            if !busy || attempts >= 20 {
+            if !Self::retryable(method, &reply) || attempts >= 20 {
                 return reply;
             }
             attempts += 1;

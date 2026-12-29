@@ -453,6 +453,8 @@ pub struct TuiView {
     todo_scroll_manual: bool,
     todo_generation: u64,
     todo_hidden: bool,
+    /// A manual expansion overrides short-screen compaction for this reply only.
+    todo_expanded_for_reply: Option<EntryId>,
     /// Rail summary, including a height concession, eats the wheel without scrolling.
     rail_todo_summary: bool,
     /// Left-stack columns used to wrap the transcript. `None` before the first frame.
@@ -663,6 +665,7 @@ impl TuiView {
             todo_scroll_manual: false,
             todo_generation: 0,
             todo_hidden: false,
+            todo_expanded_for_reply: None,
             rail_todo_summary: false,
             frame_stack_cols: None,
             scrollback: ScrollbackCache::new(),
@@ -786,7 +789,51 @@ impl TuiView {
         self.todo_scroll = 0;
         self.todo_scroll_manual = false;
         self.todo_generation = 0;
+        self.todo_expanded_for_reply = None;
         self.dirty = true;
+    }
+
+    fn completed_reply_id(&self) -> Option<EntryId> {
+        match self.transcript.entries() {
+            [.., TranscriptEntry::Assistant { id, .. }, TranscriptEntry::Worked { .. }] => {
+                Some(*id)
+            }
+            _ => None,
+        }
+    }
+
+    fn toggle_todos(&mut self) {
+        let reply = self.completed_reply_id();
+        let auto_compact = self.geometry.rail_area.is_empty()
+            && self.geometry.todo_list_area.height == 1
+            && reply.is_some()
+            && self.todo_expanded_for_reply != reply;
+        if self.todo_hidden || auto_compact {
+            // The previous hint must not consume the last row needed to
+            // expand. Keep its original deadline if the list still won't fit.
+            let hint = self.take_todo_expansion_hint();
+            if !self.todos.is_empty()
+                && self.geometry.rail_area.is_empty()
+                && !self.stacked_todos_can_expand()
+            {
+                if let Some(hint) = hint {
+                    self.toast = Some(hint);
+                } else if self.toast.is_none() {
+                    self.post_notice(
+                        "Resize to expand todos",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                        notifications::NoticeSource::TodoExpansion,
+                    );
+                }
+                return;
+            }
+            self.todo_hidden = false;
+            self.todo_expanded_for_reply = reply;
+        } else {
+            self.todo_hidden = true;
+            self.todo_expanded_for_reply = None;
+        }
     }
 
     fn todo_list_row_budget(&self) -> u16 {

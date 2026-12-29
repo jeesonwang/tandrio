@@ -103,13 +103,17 @@ impl TuiView {
                     }
                     return None;
                 }
-                let over_card = self
-                    .geometry
-                    .card_layout
-                    .as_ref()
-                    .is_some_and(|card| card.outer.contains(position));
-                if over_card && self.handle_overlay_wheel(dir) {
-                    return None;
+                if let Some(card) = self.geometry.card_layout.as_ref() {
+                    if card.body.contains(position)
+                        && self.permission.as_ref().is_some_and(|s| s.edit_preview)
+                    {
+                        // A one-row path viewport must not skip components.
+                        permission_overlay::scroll(self, dir);
+                        return None;
+                    }
+                    if card.outer.contains(position) && self.handle_overlay_wheel(dir) {
+                        return None;
+                    }
                 }
                 if !self.scroll_queue_at(mouse.column, mouse.row, dir)
                     && !self.scroll_todos_at(mouse.column, mouse.row, dir)
@@ -490,12 +494,7 @@ impl TuiView {
     /// Returning false lets the event reach an activity list or the transcript.
     fn handle_overlay_wheel_at(&mut self, dir: i32, pos: Option<Position>) -> bool {
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
-            let delta = dir.saturating_mul(3);
-            if !self.subagent_view_stack.is_empty() {
-                self.scroll_subagent_view(delta);
-            } else {
-                self.scroll_by(delta);
-            }
+            self.scroll_edit_diff(dir.saturating_mul(3));
             return true;
         }
         if self.permission.is_some() {

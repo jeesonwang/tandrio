@@ -60,10 +60,10 @@ impl ThemePreference {
             Self::NeonPink => neon_pink::USER_ROW,
             _ => UserRowColors {
                 text: colors.fg,
-                secondary: if self == Self::Paper {
-                    colors.fg_secondary
-                } else {
+                secondary: if self == Self::KittyPink {
                     colors.dim
+                } else {
+                    colors.fg_secondary
                 },
                 accent: colors.accent_primary,
                 dim_marker: matches!(self, Self::Oscura | Self::Terminal),

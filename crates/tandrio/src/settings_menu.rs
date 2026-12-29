@@ -19,7 +19,7 @@ pub struct SettingsSnapshot {
     pub permission_bypass: bool,
     pub permission_accept_edits: bool,
     pub permission_auto: bool,
-    pub permission_limited: bool,
+    pub workspace_trust: shell::WorkspaceTrust,
     pub follow_up: FollowUpBehavior,
     pub startup_model: StartupWrite,
     pub startup_choices: Vec<StartupWrite>,
@@ -29,6 +29,21 @@ pub struct SettingsSnapshot {
     pub theme: ThemePreference,
     pub worktree_mode: WorktreePreference,
     pub worktree_clone_deps: bool,
+}
+
+impl SettingsSnapshot {
+    pub(crate) fn permission_mode(&self) -> shell::PermissionMode {
+        shell::PermissionMode::from_flags(
+            self.permission_bypass,
+            self.permission_accept_edits,
+            self.permission_auto,
+        )
+    }
+
+    pub(crate) fn permission_limited(&self) -> bool {
+        let requested = self.permission_mode();
+        requested != requested.effective_for_trust(self.workspace_trust)
+    }
 }
 
 pub fn rows() -> &'static [(&'static str, SettingId)] {
@@ -132,11 +147,7 @@ impl SettingChoice {
     pub fn current(id: SettingId, snapshot: &SettingsSnapshot) -> Option<Self> {
         use SettingId as Id;
         Some(match id {
-            Id::Permission => Self::Permission(shell::PermissionMode::from_flags(
-                snapshot.permission_bypass,
-                snapshot.permission_accept_edits,
-                snapshot.permission_auto,
-            )),
+            Id::Permission => Self::Permission(snapshot.permission_mode()),
             Id::FollowUp => Self::FollowUp(snapshot.follow_up),
             Id::StartupModel => Self::StartupModel(snapshot.startup_model.clone()),
             Id::Threshold => Self::Threshold(snapshot.threshold),
@@ -333,7 +344,7 @@ mod tests {
             permission_bypass: false,
             permission_accept_edits: false,
             permission_auto: false,
-            permission_limited: false,
+            workspace_trust: shell::WorkspaceTrust::Trusted,
             follow_up: FollowUpBehavior::Queue,
             startup_model: "gpt-5".into(),
             startup_choices: vec!["gpt-5".into(), "gpt-5-mini".into()],

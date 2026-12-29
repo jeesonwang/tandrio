@@ -1,0 +1,36 @@
+01|
+02|  › Inspect the output                                                                  │ ╭─ ≡ Todos 1/3 done ──────╮
+03|                                                                                        │ │  ✔ 检查项目结构         │
+04|  ◆ Edit  src/main.rs awaiting approval                                                 │ │  ▶ 提取问候语函数       │
+05|  │                                                                                     │ │  □ 补充单元测试         │
+06|  │ 1 - old_value                                                                       │ ╰─────────────────────────╯
+07|  │ 1 + new_value                                                                       │
+08|                                                                                        │
+09|                                                                                        │
+10|                                                                                        │
+11|                                                                                        │
+12|                                                                                        │
+13|                                                                                        │
+14|                                                                                        │
+15|                                                                                        │
+16|                                                                                        │
+17|                                                                                        │
+18|                                                                                        │
+19|                                                                                        │
+20|  ╭────────────────────────────────────────────────────────────────────────────────────╮│
+21|  │ Permission required                                                                ││
+22|  │ Edit                                                                               ││
+23|  │ Allow Edit to src/main.rs?                                                         ││
+24|  │ Waiting for approval — changes have not been applied.                              ││
+25|  │                                                                                    ││
+26|  │ (●) 1. Allow once                                                                  ││
+27|  │ (○) 2. Allow for this session                                                      ││
+28|  │ (○) 3. Deny                                                                        ││
+29|  │ (○) 4. Deny and tell it what to do differently                                     ││
+30|  ╰────────────────────────────────────────────────────────────────────────────────────╯│
+31|  ◆ Waiting for approval…                                                       <1s  ⇣7K│
+32|  ╭────────────────────────────────────────────────────────────────────────────────────╮│
+33|  │›                                                                                   ││
+34|  ╰────────────────────────────────────────────────────────────────────────── default ─╯│
+35|  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /work/projects/tandrio
+36|  y allow once · a allow for session · n/Esc deny · c deny & guide

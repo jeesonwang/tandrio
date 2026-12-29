@@ -2043,10 +2043,21 @@ mod tests {
         engine.drain_for_test(Duration::from_secs(2));
 
         let updates = engine.poll_updates();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].hits.len(), MAX_MENTION_CANDIDATES);
-        assert!(updates[0].hits.iter().any(|h| h.path == "item_31.rs"));
-        assert!(!updates[0].hits.iter().any(|h| h.path == "item_27.rs"));
+        // The walk can populate the cache before git_dirty finishes. In that
+        // case the worker publishes a preview before the single final result.
+        let (finished, previews) = updates.split_last().expect("missing final update");
+        assert!(previews.len() <= 1);
+        for preview in previews {
+            assert_eq!(preview.phase, MentionSearchPhase::Searching);
+            assert!(preview.cache_preview);
+        }
+        assert_eq!(finished.phase, MentionSearchPhase::Finished);
+        assert!(!finished.cache_preview);
+        for update in &updates {
+            assert_eq!(update.hits.len(), MAX_MENTION_CANDIDATES);
+            assert!(update.hits.iter().any(|h| h.path == "item_31.rs"));
+            assert!(!update.hits.iter().any(|h| h.path == "item_27.rs"));
+        }
     }
 
     #[test]

@@ -1340,7 +1340,7 @@ fn narrow_rich_markdown_does_not_overflow_and_keeps_action_rows() {
         tiny.test_backend()
     );
     assert!(
-        buffer_has(&tiny, "Allow once") || buffer_has(&tiny, "Once") || buffer_has(&tiny, "(●) 1."),
+        buffer_has(&tiny, "[-] 1. Allow") && buffer_has(&tiny, "once"),
         "20x6 permission keeps action rows\n{}",
         tiny.test_backend()
     );

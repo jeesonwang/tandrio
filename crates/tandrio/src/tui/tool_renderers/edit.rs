@@ -6,7 +6,6 @@ use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
 use crate::tui::text_selection::SelectionJoiner;
 
-const CONTENT_GAP: &str = "  ";
 use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
 use crate::tui::{MdSpan, SpanRole, SpanStyle, TerminalColor};
 
@@ -57,7 +56,36 @@ fn looks_like_unified_diff(text: &str) -> bool {
     text.starts_with("--- ") || text.contains("\n--- ")
 }
 
-fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
+pub(crate) fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
+    let mut lines = display_lines(display);
+    // Work on styled output, never the source text used for the edit.
+    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+        show_controls(&mut span.text);
+    }
+    lines
+}
+
+fn show_controls(text: &mut String) {
+    use std::fmt::Write;
+
+    // Reserve control pictures and the opening delimiter, so a change from
+    // a real tab to the literal character '␉' remains visible in the diff.
+    let special = |c| matches!(c, '␀'..='␟' | '⟨') || tools::needs_terminal_escape(c);
+    if !text.contains(special) {
+        return;
+    }
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\0'..='\u{1f}' => shown.push(char::from_u32(0x2400 + c as u32).unwrap_or('�')),
+            _ if special(c) => write!(shown, "⟨U+{:04X}⟩", c as u32).expect("write to String"),
+            _ => shown.push(c),
+        }
+    }
+    *text = shown;
+}
+
+fn display_lines(display: &EditDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = Vec::new();
     if display.hunks.is_empty() {
         if let Some(preview) = display.preview.as_deref() {
@@ -147,18 +175,20 @@ fn preview_lines(preview: &str) -> Vec<ToolLogicalLine> {
 }
 
 fn diff_line(line: &DiffLine, mut content: Vec<MdSpan>, width: usize) -> ToolLogicalLine {
-    let hanging = width + CONTENT_GAP.len();
     let number = match line.kind {
         DiffLineKind::Delete => line.old_line,
         DiffLineKind::Insert | DiffLineKind::Context => line.new_line.or(line.old_line),
         DiffLineKind::Hunk => None,
     };
-    let gutter_role = match line.kind {
-        DiffLineKind::Delete => SpanRole::ToolDiffDelete,
-        DiffLineKind::Insert => SpanRole::ToolDiffInsert,
-        DiffLineKind::Context | DiffLineKind::Hunk => SpanRole::ToolAuxiliary,
+    let (gutter_role, marker) = match line.kind {
+        DiffLineKind::Delete => (SpanRole::ToolDiffDelete, " - "),
+        DiffLineKind::Insert => (SpanRole::ToolDiffInsert, " + "),
+        DiffLineKind::Context | DiffLineKind::Hunk => (SpanRole::ToolAuxiliary, "   "),
     };
-    let mut spans = vec![gutter_span(number, width, gutter_role), plain(CONTENT_GAP)];
+    let mut spans = vec![
+        gutter_span(number, width, gutter_role),
+        styled(marker, gutter_role),
+    ];
     for span in &mut content {
         span.source_range = None;
     }
@@ -171,7 +201,7 @@ fn diff_line(line: &DiffLine, mut content: Vec<MdSpan>, width: usize) -> ToolLog
         };
         content.push(plain(text));
     }
-    // Background carries the diff. Syntax foreground stays so a markdown
+    // The gutter and background carry the diff. Syntax foreground stays so a markdown
     // list marker or a keyword does not get repainted as the whole line.
     overlay_diff(&mut content, line.kind);
     spans.extend(content);
@@ -179,7 +209,7 @@ fn diff_line(line: &DiffLine, mut content: Vec<MdSpan>, width: usize) -> ToolLog
         spans,
         joiner: SelectionJoiner::Newline,
         auxiliary: false,
-        hanging_indent: hanging,
+        hanging_indent: width + marker.len(),
     }
 }
 
@@ -369,11 +399,31 @@ mod tests {
     }
 
     #[test]
-    fn edit_hunk_uses_one_line_number_and_no_sign() {
+    fn edit_diff_control_characters_cannot_erase_or_reorder_a_review_row() {
+        let mut display = sample_update_display();
+        let raw = "head\rtail\tend\u{1b}\u{202e}\u{200b}";
+        display.hunks[0].lines[0].text = raw.to_owned();
+        display.hunks[0].lines[1].text = "head␍tail␉end␛⟨U+202E⟩⟨U+200B⟩".into();
+        let lines = render_edit(&display);
+        let old = row_text(&lines[0]);
+        let new = row_text(&lines[1]);
+        assert_eq!(old, "1 - head␍tail␉end␛⟨U+202E⟩⟨U+200B⟩");
+        assert_ne!(
+            &old[4..],
+            &new[4..],
+            "literal symbols must remain distinguishable"
+        );
+        assert_eq!(display.hunks[0].lines[0].text, raw);
+        assert!(new.starts_with("1 + head"));
+        assert!(!new.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn edit_hunk_marks_changes_and_aligns_wrapped_content() {
         let lines = render_edit(&sample_update_display());
         let text = lines.iter().map(row_text).collect::<Vec<_>>().join("\n");
-        assert_eq!(text, "1  old\n1  new");
-        assert!(lines.iter().all(|line| line.hanging_indent == 3));
+        assert_eq!(text, "1 - old\n1 + new");
+        assert!(lines.iter().all(|line| line.hanging_indent == 4));
         let delete = &lines[0];
         let insert = &lines[1];
         assert!(delete.spans.iter().any(|span| {
@@ -409,7 +459,7 @@ mod tests {
         let text = lines.iter().map(row_text).collect::<Vec<_>>().join("\n");
         assert!(!text.contains("@@"), "{text}");
         assert!(text.contains("… 38 unchanged lines"), "{text}");
-        assert!(text.contains("40  later"), "{text}");
+        assert!(text.contains("40   later"), "{text}");
     }
 
     #[test]
@@ -480,7 +530,15 @@ mod tests {
                 .iter()
                 .find(|line| line.spans.iter().any(|span| span.style.role == role))
                 .unwrap();
-            assert_eq!(row_text(row), "1  - **item** — description");
+            let marker = if role == SpanRole::ToolDiffInsert {
+                "+"
+            } else {
+                "-"
+            };
+            assert_eq!(
+                row_text(row),
+                format!("1 {marker} - **item** — description")
+            );
             let body: Vec<_> = row
                 .spans
                 .iter()

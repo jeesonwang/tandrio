@@ -75,7 +75,7 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
         (
             OverlayKind::Permissions,
             OverlayOpen::Permissions {
-                current: shell::PermissionMode::Auto,
+                trust: shell::WorkspaceTrust::Trusted,
                 configured: shell::PermissionMode::Auto,
             },
         ),

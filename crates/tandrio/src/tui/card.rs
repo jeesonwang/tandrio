@@ -117,6 +117,10 @@ pub(crate) struct PermissionChoice {
 }
 
 impl PermissionChoice {
+    pub(crate) fn requires_review(self) -> bool {
+        self.key != 'n'
+    }
+
     pub(crate) fn action(self) -> crate::ui::PermissionAction {
         match self.key {
             'y' => crate::ui::PermissionAction::AllowOnce,
@@ -192,6 +196,10 @@ pub(crate) struct PermissionCardState {
     pub(crate) details: Option<String>,
     pub(crate) expanded: bool,
     pub(crate) edit_preview: bool,
+    /// Diff carried by this prompt when the visible transcript does not own the edit.
+    pub(crate) inline_edit: Vec<super::tool_display::ToolLogicalLine>,
+    /// End of the contiguous prefix actually painted at the current edit width.
+    pub(crate) edit_seen_end: usize,
     pub(crate) body_scroll: usize,
     pub(crate) selected: usize,
     pub(crate) hovered: Option<usize>,
@@ -222,6 +230,8 @@ impl PermissionCardState {
             details: None,
             expanded: false,
             edit_preview: false,
+            inline_edit: Vec::new(),
+            edit_seen_end: 0,
             body_scroll: 0,
             selected: 0,
             hovered: None,
@@ -268,6 +278,7 @@ impl PermissionCardState {
         &self,
         theme: ThemePreference,
         inner_width: usize,
+        review_blocked: bool,
     ) -> Vec<PermissionOptionRenderRow> {
         let colors = theme.colors();
         if self.guidance_active {
@@ -327,6 +338,7 @@ impl PermissionCardState {
             inner_width,
             (self.focus == PermissionFocus::Review).then_some(self.selected),
             self.hovered,
+            review_blocked,
         )
     }
 
@@ -335,7 +347,9 @@ impl PermissionCardState {
         theme: ThemePreference,
         inner_width: usize,
     ) -> Vec<usize> {
-        self.footer_rows(theme, inner_width)
+        // The blocked marker has the same width. Measuring owners must not
+        // depend on the review hint, which itself needs the measured layout.
+        self.footer_rows(theme, inner_width, false)
             .into_iter()
             .map(|row| row.option_index)
             .collect()
@@ -353,6 +367,11 @@ impl PermissionCardState {
         }
     }
 
+    pub(crate) fn reset_body_scroll(&mut self) {
+        self.body_scroll = 0;
+        self.edit_seen_end = 0;
+    }
+
     pub(crate) fn scroll_by(&mut self, delta: i32, visible: usize, body_len: usize) {
         let max = body_len.saturating_sub(visible);
         if delta < 0 {
@@ -363,6 +382,11 @@ impl PermissionCardState {
             self.body_scroll = self.body_scroll.saturating_add(delta as usize).min(max);
         }
         self.body_scroll = self.body_scroll.min(max);
+        if self.edit_preview {
+            // Several inputs can arrive before a redraw. Never jump past a
+            // page the terminal hasn't presented yet.
+            self.body_scroll = self.body_scroll.min(self.edit_seen_end);
+        }
     }
 }
 
@@ -548,6 +572,7 @@ pub(crate) fn permission_option_rows(
     inner_width: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
+    review_blocked: bool,
 ) -> Vec<PermissionOptionRenderRow> {
     let colors = theme.colors();
     if inner_width == 0 {
@@ -555,8 +580,9 @@ pub(crate) fn permission_option_rows(
     }
     let mut rows = Vec::new();
     for (index, choice) in choices.iter().enumerate() {
-        let is_selected = selected == Some(index);
-        let is_hovered = hovered == Some(index);
+        let blocked = review_blocked && choice.requires_review();
+        let is_selected = !blocked && selected == Some(index);
+        let is_hovered = !blocked && hovered == Some(index);
         let row_bg = if is_selected {
             rgb(colors.slash_sel)
         } else if is_hovered {
@@ -564,11 +590,15 @@ pub(crate) fn permission_option_rows(
         } else {
             rgb(colors.permission_bg)
         };
-        let marker = if is_selected { "●" } else { "○" };
-        let mark = format!("({marker}) ");
+        let mark = if blocked {
+            "[-] "
+        } else if is_selected {
+            "(●) "
+        } else {
+            "(○) "
+        };
         let num = format!("{}. ", index + 1);
-        let prefix_cols =
-            UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark.as_str());
+        let prefix_cols = UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark);
         let cont_indent = if inner_width > prefix_cols + 3 {
             prefix_cols
         } else {
@@ -577,8 +607,17 @@ pub(crate) fn permission_option_rows(
         let first_budget = inner_width.saturating_sub(prefix_cols).max(1);
         let cont_budget = inner_width.saturating_sub(cont_indent).max(1);
         let segments = wrap_option_label(choice.label, first_budget, cont_budget);
-        let num_style = Style::default().fg(rgb(colors.accent_primary)).bg(row_bg);
-        let marker_style = if is_selected {
+        let muted = Style::default().fg(rgb(colors.muted)).bg(row_bg);
+        let num_style = if blocked && selected == Some(index) {
+            muted.add_modifier(Modifier::UNDERLINED)
+        } else if blocked {
+            muted
+        } else {
+            Style::default().fg(rgb(colors.accent_primary)).bg(row_bg)
+        };
+        let marker_style = if blocked {
+            muted
+        } else if is_selected {
             Style::default()
                 .fg(rgb(colors.fg))
                 .bg(row_bg)
@@ -587,7 +626,9 @@ pub(crate) fn permission_option_rows(
             Style::default().fg(rgb(colors.dim)).bg(row_bg)
         };
         let mut label_style = Style::default().fg(rgb(colors.fg)).bg(row_bg);
-        if is_selected {
+        if blocked {
+            label_style = muted;
+        } else if is_selected {
             label_style = label_style.add_modifier(Modifier::BOLD);
         }
         for (seg_idx, segment) in segments.into_iter().enumerate() {
@@ -611,7 +652,7 @@ pub(crate) fn permission_option_rows(
             };
             let line = if seg_idx == 0 {
                 Line::from(vec![
-                    Span::styled(mark.clone(), marker_style),
+                    Span::styled(mark, marker_style),
                     Span::styled(num.clone(), num_style),
                     Span::styled(format!("{segment}{pad}"), label_style),
                 ])
@@ -857,11 +898,15 @@ pub(crate) fn slash_row(
         let used = UnicodeWidthStr::width(command_shown.as_str());
         let budget = inner_width.saturating_sub(used.saturating_add(1));
         if budget > 0 {
-            let help = truncate_width(help, budget);
+            let help = super::modal_window::truncate_ellipsis(help, budget);
             if !help.is_empty() {
                 spans.push(Span::styled(
                     format!(" {help}"),
-                    Style::default().fg(rgb(colors.dim)),
+                    Style::default().fg(rgb(if selected {
+                        colors.fg_secondary
+                    } else {
+                        colors.dim
+                    })),
                 ));
             }
         }
@@ -1785,6 +1830,28 @@ fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) 
     stack_screen(mode, req.width, req.height, parts, req.rail_cols)
 }
 
+// Room for a pinned question and gap, the tool heading and separator,
+// and the deleted and inserted lines of a one-line replacement.
+pub(super) const EDIT_PREVIEW_ROWS: u16 = 6;
+
+/// An empty composer can yield to the diff during review. Keep all options,
+/// a reviewable body row, and the action footer. Never borrow these for a diff.
+pub(super) fn compact_edit_review(req: &LayoutRequest) -> Option<ScreenLayout> {
+    let min_card = (PERMISSION_HEADER_ROWS + 2 + 1).saturating_add(req.permission_footer_lines);
+    let available = req.height.checked_sub(1)?;
+    let preview = available.checked_sub(min_card)?.min(EDIT_PREVIEW_ROWS);
+    if preview < 4 {
+        return None;
+    }
+    Some(stack_screen(
+        LayoutMode::PermissionTiny,
+        req.width,
+        req.height,
+        [0, preview, available - preview, 0, 0, 0, 0, 0, 0, 0, 1],
+        0,
+    ))
+}
+
 pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     let has_card = req.permission || req.slash_rows > 0;
     if !has_card {
@@ -2566,6 +2633,30 @@ mod tests {
     }
 
     #[test]
+    fn slash_help_marks_truncation_without_splitting_graphemes() {
+        for (width, expected) in [
+            (4, "› /x"),
+            (6, "› /x …"),
+            (7, "› /x …"),
+            (8, "› /x 中…"),
+            (9, "› /x 中e\u{301}…"),
+            (10, "› /x 中e\u{301}文"),
+        ] {
+            let line = slash_row(
+                ThemePreference::Oscura,
+                "/x",
+                "中e\u{301}文",
+                true,
+                width,
+                true,
+                "/",
+            );
+            assert_eq!(line.to_string(), expected, "width {width}");
+            assert!(line.width() <= width);
+        }
+    }
+
+    #[test]
     fn permission_option_lines_put_selection_marker_before_number() {
         let rows = permission_option_rows(
             ThemePreference::Oscura,
@@ -2573,6 +2664,7 @@ mod tests {
             40,
             Some(0),
             None,
+            false,
         );
         assert_eq!(rows[0].option_index, 0);
         assert!(rows[0].text.starts_with("(●) 1. Allow once"));
@@ -2612,6 +2704,7 @@ mod tests {
             40,
             Some(0),
             None,
+            false,
         );
         assert!(wide[0].text.contains("1. ") && wide[0].text.contains("Allow once"));
         assert!(wide[0].text.contains('●'));
@@ -2622,6 +2715,7 @@ mod tests {
             20,
             Some(1),
             None,
+            false,
         );
         let session_rows: Vec<_> = mid.iter().filter(|r| r.option_index == 1).collect();
         assert!(
@@ -2656,6 +2750,7 @@ mod tests {
             16,
             Some(0),
             None,
+            false,
         );
         for row in &tight {
             assert!(UnicodeWidthStr::width(row.text.trim_end()) <= 16);

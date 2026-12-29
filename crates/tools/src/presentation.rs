@@ -102,6 +102,19 @@ pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
+/// Characters that can move the cursor, change text direction or disappear
+/// in a single-line approval label or diff. Ordinary spaces are kept intact.
+pub fn needs_terminal_escape(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_control();
+    }
+    static INVISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Default_Ignorable_Code_Point}\p{Cf}\u{2800}]")
+            .expect("valid Unicode terminal character properties")
+    });
+    c.is_whitespace() || c.is_control() || INVISIBLE.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
 pub fn sanitize_display_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();

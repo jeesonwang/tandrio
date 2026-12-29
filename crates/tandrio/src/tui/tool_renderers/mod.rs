@@ -1,4 +1,5 @@
 mod edit;
+pub(crate) use edit::render_display as edit_lines;
 mod execute;
 pub(crate) use execute::command_line;
 mod list;

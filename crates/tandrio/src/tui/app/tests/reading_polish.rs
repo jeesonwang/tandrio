@@ -793,7 +793,7 @@ fn workspace_paths_and_permission_limit_are_visible() {
     v.draw().unwrap();
     assert!(buffer_has(&v, "/custom/tandrio/skills"));
     let mut snapshot = sample_snapshot();
-    snapshot.permission_limited = true;
+    snapshot.workspace_trust = shell::WorkspaceTrust::Untrusted;
     snapshot.permission_bypass = true;
     for w in [24, 32, 46, 80] {
         let mut v = TuiView::headless_for_test(w, 16);
@@ -1000,7 +1000,7 @@ fn compact_permission_and_status_cards_preserve_explanations() {
     for width in [45, 52] {
         let mut view = TuiView::headless_for_test(width, 14);
         view.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
-            current: shell::PermissionMode::Default,
+            trust: shell::WorkspaceTrust::Trusted,
             configured: shell::PermissionMode::Default,
         }));
         view.draw().unwrap();

@@ -927,13 +927,12 @@ impl SessionRuntime {
         )
     }
 
-    pub(super) fn permission_limited(&self) -> bool {
-        let configured = self.configured_permission();
+    pub(super) fn root_workspace_trust(&self) -> WorkspaceTrust {
         self.effective_permission
             .sessions
             .get(&self.effective_permission.root_session_id)
             .filter(|entry| entry.workspace == self.effective_permission.root_workspace)
-            .is_some_and(|entry| configured != configured.effective_for_trust(entry.trust))
+            .map_or(WorkspaceTrust::Unknown, |entry| entry.trust)
     }
 
     fn record_root_permission_state(

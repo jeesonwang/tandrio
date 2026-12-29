@@ -40,6 +40,73 @@ async fn drag_copy(
 }
 
 #[tokio::test]
+async fn copying_wrapped_edit_paths_preserves_spaces_and_directory_separators() {
+    for n in [46, 47] {
+        let mut v = TuiView::headless_for_test(55, 32);
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        let path = format!("docs/reports/{}  Z", "x".repeat(n));
+        v.set_permission_preview("edit_file", &edit_permission_preview(&path));
+        v.draw().unwrap();
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        let body = layout.body;
+        let y = (body.y..body.bottom())
+            .find(|&row| visual_buffer_row(&v, row).contains("docs/reports/"))
+            .unwrap();
+        let x = body.x + "Allow Edit to ".len() as u16;
+        let end = (body.x + n as u16 + 2 - body.width, y + 2);
+        assert_eq!(v.test_backend().buffer()[end].symbol(), "Z");
+        assert!(card_has(&v, "␠"));
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_drag(end.0, end.1));
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm(mouse_up(end.0, end.1)), None);
+        assert!(clipboard.texts().is_empty());
+        assert_eq!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            None
+        );
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [path]);
+        assert!(v.permission.is_some());
+    }
+}
+
+#[tokio::test]
+async fn edit_review_drag_highlights_and_copies_the_painted_line() {
+    for (scroll_up, text) in [
+        (false, "added_line_22"),
+        (false, "added_line_24"),
+        (true, "added_line_20"),
+    ] {
+        // Each copy notification takes a row from the next preview.
+        let mut v = super::baselines::long_edit_review();
+        let clipboard = MemoryClipboard::new();
+        v.set_clipboard(clipboard.clone());
+        if scroll_up {
+            v.handle_crossterm(key_code(KeyCode::Up));
+            v.draw().unwrap();
+            assert!(!v.follow);
+        }
+        let (x, y) = locate(&v, text);
+        let end = x + text.width() as u16 - 1;
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_drag(end, y));
+        v.draw().unwrap();
+        let selection = v.transcript_selection().expect("selected preview text");
+        assert_eq!(v.scrollback.selected_text(selection).as_deref(), Some(text));
+        for column in x..=end {
+            assert!(v.test_backend().buffer()[(column, y)]
+                .modifier
+                .contains(Modifier::REVERSED));
+        }
+        v.handle_crossterm(mouse_up(end, y));
+        wait_clipboard(&mut v, &clipboard, 1).await;
+        assert_eq!(clipboard.texts(), [text]);
+    }
+}
+
+#[tokio::test]
 async fn margins_are_boundaries_when_crossing_lines() {
     let (mut v, c) = view_with("```bash\ngit stash list\ngit status\n```", 80);
     let (x, y) = locate(&v, "git stash list");

@@ -1,0 +1,24 @@
+01|
+02|  › Inspect the output
+03|
+04|  ◆ Run  Check output awaiting approval
+05|  │ $ printf approval-probe
+06|
+07|
+08|  ╭──────────────────────────────────────────────────────────────────────────╮
+09|  │ Permission required                                                      │
+10|  │ Run                                                                      │
+11|  │ Check output                                                             │
+12|  │ $ printf approval-probe                                                  │
+13|  │                                                                          │
+14|  │ (●) 1. Allow once                                                        │
+15|  │ (○) 2. Allow for this session                                            │
+16|  │ (○) 3. Deny                                                              │
+17|  │ (○) 4. Deny and tell it what to do differently                           │
+18|  ╰──────────────────────────────────────────────────────────────────────────╯
+19|  ◆ Waiting for approval…                                             <1s  ⇣7K
+20|  ╭──────────────────────────────────────────────────────────────────────────╮
+21|  │›                                                                         │
+22|  ╰──────────────────────────────────────────────────────────────── default ─╯
+23|  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /work/projects/tandrio
+24|  y allow once · a allow for session · n/Esc deny · c deny & guide
