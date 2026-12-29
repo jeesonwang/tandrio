@@ -6,7 +6,6 @@ use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
 use crate::tui::text_selection::SelectionJoiner;
 
-const CONTENT_GAP: &str = "  ";
 use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
 use crate::tui::{MdSpan, SpanRole, SpanStyle, TerminalColor};
 
@@ -147,18 +146,20 @@ fn preview_lines(preview: &str) -> Vec<ToolLogicalLine> {
 }
 
 fn diff_line(line: &DiffLine, mut content: Vec<MdSpan>, width: usize) -> ToolLogicalLine {
-    let hanging = width + CONTENT_GAP.len();
     let number = match line.kind {
         DiffLineKind::Delete => line.old_line,
         DiffLineKind::Insert | DiffLineKind::Context => line.new_line.or(line.old_line),
         DiffLineKind::Hunk => None,
     };
-    let gutter_role = match line.kind {
-        DiffLineKind::Delete => SpanRole::ToolDiffDelete,
-        DiffLineKind::Insert => SpanRole::ToolDiffInsert,
-        DiffLineKind::Context | DiffLineKind::Hunk => SpanRole::ToolAuxiliary,
+    let (gutter_role, marker) = match line.kind {
+        DiffLineKind::Delete => (SpanRole::ToolDiffDelete, " - "),
+        DiffLineKind::Insert => (SpanRole::ToolDiffInsert, " + "),
+        DiffLineKind::Context | DiffLineKind::Hunk => (SpanRole::ToolAuxiliary, "   "),
     };
-    let mut spans = vec![gutter_span(number, width, gutter_role), plain(CONTENT_GAP)];
+    let mut spans = vec![
+        gutter_span(number, width, gutter_role),
+        styled(marker, gutter_role),
+    ];
     for span in &mut content {
         span.source_range = None;
     }
@@ -171,7 +172,7 @@ fn diff_line(line: &DiffLine, mut content: Vec<MdSpan>, width: usize) -> ToolLog
         };
         content.push(plain(text));
     }
-    // Background carries the diff. Syntax foreground stays so a markdown
+    // The gutter and background carry the diff. Syntax foreground stays so a markdown
     // list marker or a keyword does not get repainted as the whole line.
     overlay_diff(&mut content, line.kind);
     spans.extend(content);
@@ -179,7 +180,7 @@ fn diff_line(line: &DiffLine, mut content: Vec<MdSpan>, width: usize) -> ToolLog
         spans,
         joiner: SelectionJoiner::Newline,
         auxiliary: false,
-        hanging_indent: hanging,
+        hanging_indent: width + marker.len(),
     }
 }
 
@@ -369,11 +370,11 @@ mod tests {
     }
 
     #[test]
-    fn edit_hunk_uses_one_line_number_and_no_sign() {
+    fn edit_hunk_marks_changes_and_aligns_wrapped_content() {
         let lines = render_edit(&sample_update_display());
         let text = lines.iter().map(row_text).collect::<Vec<_>>().join("\n");
-        assert_eq!(text, "1  old\n1  new");
-        assert!(lines.iter().all(|line| line.hanging_indent == 3));
+        assert_eq!(text, "1 - old\n1 + new");
+        assert!(lines.iter().all(|line| line.hanging_indent == 4));
         let delete = &lines[0];
         let insert = &lines[1];
         assert!(delete.spans.iter().any(|span| {
@@ -409,7 +410,7 @@ mod tests {
         let text = lines.iter().map(row_text).collect::<Vec<_>>().join("\n");
         assert!(!text.contains("@@"), "{text}");
         assert!(text.contains("… 38 unchanged lines"), "{text}");
-        assert!(text.contains("40  later"), "{text}");
+        assert!(text.contains("40   later"), "{text}");
     }
 
     #[test]
@@ -480,7 +481,15 @@ mod tests {
                 .iter()
                 .find(|line| line.spans.iter().any(|span| span.style.role == role))
                 .unwrap();
-            assert_eq!(row_text(row), "1  - **item** — description");
+            let marker = if role == SpanRole::ToolDiffInsert {
+                "+"
+            } else {
+                "-"
+            };
+            assert_eq!(
+                row_text(row),
+                format!("1 {marker} - **item** — description")
+            );
             let body: Vec<_> = row
                 .spans
                 .iter()

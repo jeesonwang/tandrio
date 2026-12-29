@@ -4,8 +4,8 @@
 04|  ◆ Edit  src/main.rs denied                                                            │ │  ▶ 提取问候语函数       │
 05|  │                                                                                     │ │  □ 补充单元测试         │
 06|  │ User rejected the execution for tool `edit_file`                                    │ ╰─────────────────────────╯
-07|  │ 1  old_value                                                                        │
-08|  │ 1  new_value                                                                        │
+07|  │ 1 - old_value                                                                       │
+08|  │ 1 + new_value                                                                       │
 09|                                                                                        │
 10|  permission denied. Review the requested action and your permission rules before       │
 11|  retrying.                                                                             │
