@@ -314,6 +314,66 @@ fn edit_review_scrolls_one_line_from_the_followed_bottom() {
 }
 
 #[test]
+fn long_edit_path_must_reach_the_filename_before_approval() {
+    let path = "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
+    for session in [true, false] {
+        let mut card = approval("edit_file", session);
+        let mut preview = edit_permission_preview(path);
+        let original = card.preview.take().unwrap();
+        preview.requirement = original.requirement;
+        preview.classifier_reason = original.classifier_reason;
+        card.summary = preview.summary.clone();
+        card.preview = Some(preview);
+        card.grant_label = session.then(|| format!("edit_file {path}"));
+
+        let mut v = view(55, 14);
+        v.echo_user("Review this edit");
+        v.begin_turn();
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        assert!(!card_has(&v, "actual-target-file.txt"));
+        let mut saw_directory = false;
+        for _ in 0..12 {
+            if card_has(&v, "actual-target-file.txt") {
+                break;
+            }
+            saw_directory |= card_has(&v, "reports/");
+            assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
+            assert!(card_has(&v, "[-] 1. Allow once"));
+            for event in [key_enter(), key('1'), key('y'), key('a'), key('c')] {
+                assert_eq!(v.handle_crossterm(event), None);
+            }
+            let area = v.geometry.card_layout.as_ref().unwrap().footer;
+            for _ in 0..2 {
+                assert_eq!(v.handle_crossterm(mouse_down(area.x, area.y)), None);
+                assert_eq!(v.handle_crossterm(mouse_up(area.x, area.y)), None);
+            }
+            assert_eq!(v.handle_crossterm(key_code(KeyCode::PageDown)), None);
+            assert_eq!(v.handle_crossterm(key('y')), None, "unpainted page");
+            v.draw().unwrap();
+        }
+        assert!(
+            saw_directory && card_has(&v, "actual-target-file.txt"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(card_has(&v, "(●) 1. Allow once"));
+        let (shortcut, action) = if session {
+            ('a', PermissionAction::AllowSession)
+        } else {
+            ('y', PermissionAction::AllowOnce)
+        };
+        assert_eq!(
+            v.handle_crossterm(key(shortcut)),
+            Some(InputEvent::PermissionAction {
+                prompt_id: card.prompt_id,
+                action,
+            })
+        );
+    }
+}
+
+#[test]
 fn pending_edit_keeps_changed_lines_above_the_card_with_todos() {
     for session in [false, true] {
         let mut v = view(80, 24);

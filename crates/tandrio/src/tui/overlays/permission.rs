@@ -649,7 +649,7 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
         .as_ref()
         .map(|layout| layout.body.width as usize)
         .unwrap_or(fallback_inner);
-    if !state.expanded && state.classifier_reason.is_none() {
+    if !state.edit_preview && !state.expanded && state.classifier_reason.is_none() {
         let collapsed_len = body_rows(view.theme, state, inner).len();
         state.expanded = true;
         let expanded_len = body_rows(view.theme, state, inner).len();
@@ -1064,6 +1064,42 @@ fn review_banner(reason: &str, expanded: bool) -> String {
     text
 }
 
+fn edit_body(
+    theme: ThemePreference,
+    path: &str,
+    width: usize,
+    rows: &mut Vec<(Line<'static>, SelectionJoiner)>,
+) -> std::ops::Range<usize> {
+    // Keep a basename that fits on one line together, even after a long directory.
+    let mut question = format!("Allow Edit to {path}");
+    if question.width() > width {
+        let name_start = question.len() - path.rsplit('/').next().unwrap_or_default().len();
+        question.insert(name_start, '\n');
+    }
+    rows.extend(plain_rows(theme, &question, width));
+    let end = rows.len();
+    if let Some((line, _)) = rows.last_mut() {
+        // A wrapped question mark must never become the review target.
+        if line.width() < width {
+            line.push_span(Span::styled(
+                "?",
+                Style::default().fg(rgb(theme.colors().fg)),
+            ));
+        }
+    }
+    rows.extend(plain_rows(
+        theme,
+        "Waiting for approval — changes have not been applied.",
+        width,
+    ));
+    if path.trim().is_empty() {
+        return 0..0;
+    }
+    // Require the row containing the end of the path. The review prompt,
+    // intermediate directories and waiting notice cannot authorize an edit.
+    end.saturating_sub(1)..end
+}
+
 fn body_rows_with_joiners(
     theme: ThemePreference,
     state: &PermissionCardState,
@@ -1120,9 +1156,13 @@ fn body_rows_with_joiners(
     } else if let Some(details) = &state.details {
         plain_rows(theme, details, width)
     } else {
-        let start = prefix_rows.len();
-        prefix_rows.extend(plain_rows(theme, &state.summary, width));
-        let action = start..prefix_rows.len();
+        let action = if state.edit_preview {
+            edit_body(theme, &state.summary, width, &mut prefix_rows)
+        } else {
+            let start = prefix_rows.len();
+            prefix_rows.extend(plain_rows(theme, &state.summary, width));
+            start..prefix_rows.len()
+        };
         if state.can_allow_session {
             if let Some(label) = state.grant_label.as_deref() {
                 if child_agent_scope(state).is_some()

@@ -1510,10 +1510,7 @@ impl TuiView {
             }
             if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
                 state.edit_preview = true;
-                state.summary = format!(
-                    "Allow Edit to {}?\nWaiting for approval — changes have not been applied.",
-                    tools::workspace_display_path(&self.cwd, &edit.path)
-                );
+                state.summary = tools::workspace_display_path(&self.cwd, &edit.path);
             }
         } else {
             self.transcript.set_permission_ask(name, summary);
