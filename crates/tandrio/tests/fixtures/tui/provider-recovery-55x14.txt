@@ -10,5 +10,5 @@
 10|  ╭─────────────────────────────────────────────────╮
 11|  │›                                                │
 12|  ╰─────────────────────────────────────── default ─╯
-13|  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /wo…drio
+13|  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio
 14|  ↑ edit · /model · /status
