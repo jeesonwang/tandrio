@@ -298,7 +298,7 @@ pub fn run_child() {
             );
             return;
         }
-        if scenario.writes() && !matches!(scenario, Scenario::WriterError) {
+        if scenario.writes() {
             fill_stdout_pipe();
         }
         let control = gateway.control();
@@ -334,7 +334,7 @@ pub fn run_child() {
             }
         };
         save_snapshot(&directory, &snapshot("input-live", serve.is_finished()));
-        if scenario.writes() && !matches!(scenario, Scenario::WriterError) {
+        if scenario.writes() {
             until(
                 || {
                     live_blocks(baseline_blocks) == 2
@@ -688,18 +688,17 @@ pub fn run_case(scenario: Scenario) -> Observation {
     } else {
         vec![receive_snapshot(&mut process, "input-live", deadline)]
     };
-    if matches!(scenario, Scenario::WriterError) {
-        drop(process.raw_output.take()); // Close the actual pipe reader: real EPIPE.
-    }
     if scenario.writes() {
         process.input.as_mut().unwrap().write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stdio-budget-probe","version":"0"},"capabilities":{}}}
 "#).unwrap();
         process.input.as_mut().unwrap().flush().unwrap();
-        if !matches!(scenario, Scenario::WriterError) {
-            snapshots.push(receive_snapshot(&mut process, "output-live", deadline));
-        }
+        snapshots.push(receive_snapshot(&mut process, "output-live", deadline));
     }
     if matches!(scenario, Scenario::WriterError) {
+        // A concurrent fork can briefly retain a copy of the reader. Keep the
+        // pipe full until the response is pending so it cannot slip through
+        // before the last reader closes. Leave stdin open through retirement.
+        drop(process.raw_output.take());
         snapshots.push(receive_snapshot(
             &mut process,
             "after-output-error",
