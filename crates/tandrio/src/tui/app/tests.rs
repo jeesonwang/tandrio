@@ -1489,5 +1489,6 @@ mod rail;
 mod rendering;
 mod search;
 mod session;
+mod slash_menu;
 mod subagents;
 mod ux;
