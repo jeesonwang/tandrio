@@ -17,7 +17,7 @@ support and disable line wrapping to inspect a frame.
 | `todos`, `todos-folded` | The same reply at 78 and 77 columns, then 55×14 before and after Ctrl+T |
 | `command-restricted`, `command-session` | Review paging, three versus four options and available shortcuts |
 | `edit-restricted`, `edit-session`, `edit-denied` | Pending edit with todos, wide diff, then rejection of that edit |
-| `provider-error` | Wrapped error and an editable draft after a failed turn |
+| `provider-error`, `provider-recovery` | Wrapped error with a draft, then recovery shortcuts when the failed prompt can be recalled |
 
 The restricted edit frame yields the sidebar to the pending diff and restores
 it after review. At 40×12 and 55×14 a one-row scrollable list leaves the end
@@ -41,7 +41,8 @@ path, model and token budget. They disable user timestamps and control the time
 used to render elapsed durations. Separate assertions cover colors, cursor
 position, focus, keyboard and mouse actions. The [PTY test](../../integration/model_switch_pty.rs)
 checks both workspace trust states with temporary homes and workspaces. It
-denies the test command in both cases.
+denies the test command in both cases. A separate PTY check returns HTTP 400
+and verifies that recalling the prompt for editing sends no second request.
 
 ## Review an intentional change
 

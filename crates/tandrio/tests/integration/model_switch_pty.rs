@@ -936,6 +936,42 @@ async fn pty_and_print_deliver_the_terminal_answer_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_failed_request_offers_edit_without_resending() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": {"message": "private provider detail"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
+    let mut pty = PtySession::spawn(home.path(), cwd.path());
+    let timeout = Duration::from_secs(10);
+    pty.wait_for_screen(timeout, "ready", |_, footer| footer.contains("? help"))
+        .await;
+    pty.send_line("inspect local setup");
+    pty.wait_for_screen(timeout, "request recovery", |text, footer| {
+        text.contains("HTTP 400")
+            && footer.contains("↑ edit")
+            && footer.contains("/model")
+            && footer.contains("/status")
+    })
+    .await;
+    assert!(!pty.screen_text().contains("private provider detail"));
+    pty.send_bytes(b"\x1b[A");
+    pty.wait_for_screen(timeout, "editable prompt", |text, footer| {
+        text.matches("inspect local setup").count() == 2 && footer.contains("Enter send")
+    })
+    .await;
+    pty.send_bytes(b"\x15"); // Clear the recalled draft without submitting it.
+    pty.exit_output().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pty_approval_numbers_follow_workspace_trust_and_return_to_the_composer() {
     // The terminal reader drains pending input under the previous prompt ID
     // after a card appears or disappears. Probe focus with harmless keys and

@@ -227,6 +227,13 @@ pub(super) enum MirroredEntry {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PromptState {
+    Idle,
+    Sent(EntryId),
+    Failed(EntryId),
+}
+
 #[derive(Debug)]
 pub struct TranscriptModel {
     entries: Vec<TranscriptEntry>,
@@ -235,6 +242,7 @@ pub struct TranscriptModel {
     content_revision: u64,
     render_revision: u64,
     turn_started: Option<Instant>,
+    prompt_state: PromptState,
     live_tool_start: EntryId,
     replay_tools_in_active_turn: HashMap<String, EntryId>,
     pending_thought_started: Option<Instant>,
@@ -257,6 +265,7 @@ impl Default for TranscriptModel {
             content_revision: 0,
             render_revision: next_render_revision(),
             turn_started: None,
+            prompt_state: PromptState::Idle,
             live_tool_start: EntryId(0),
             replay_tools_in_active_turn: HashMap::new(),
             pending_thought_started: None,
@@ -410,6 +419,7 @@ impl TranscriptModel {
     pub fn echo_user(&mut self, text: &str, now: DateTime<Local>) {
         self.finish_assistant();
         let id = self.alloc_id();
+        self.prompt_state = PromptState::Sent(id);
         self.push_entry(TranscriptEntry::User {
             id,
             text: text.to_string(),
@@ -426,6 +436,7 @@ impl TranscriptModel {
         original_input: &str,
         now: DateTime<Local>,
     ) {
+        self.prompt_state = PromptState::Idle;
         if self.user_skill_index(prompt_id).is_some() {
             if let Some(TranscriptEntry::User { text, .. }) = self.user_skill_mut(prompt_id) {
                 *text = original_input.to_string();
@@ -704,8 +715,8 @@ impl TranscriptModel {
             | SessionEvent::Stopped { .. }
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
-            | SessionEvent::BackgroundWakeStarted { .. }
             | SessionEvent::EffectivePermissionModeChanged { .. } => {}
+            SessionEvent::BackgroundWakeStarted { .. } => self.prompt_state = PromptState::Idle,
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,
@@ -722,11 +733,19 @@ impl TranscriptModel {
                 );
             }
             SessionEvent::Error { message } => {
+                if self.turn_started.is_some() {
+                    self.mark_prompt_failed();
+                }
                 self.system(message, SystemKind::Error);
             }
             SessionEvent::TurnEnded {
                 outcome, report, ..
             } => {
+                if matches!(outcome, TurnOutcome::Error { .. }) {
+                    self.mark_prompt_failed();
+                } else {
+                    self.prompt_state = PromptState::Idle;
+                }
                 self.finish_thought(tick);
                 self.finish_assistant();
                 self.settle_unfinished_tools(match outcome {
@@ -1239,6 +1258,7 @@ impl TranscriptModel {
         self.pending_permission = None;
         self.unseen_agent_replies.clear();
         self.turn_started = None;
+        self.prompt_state = PromptState::Idle;
         self.pending_thought_started = None;
         self.thought_started = None;
         self.running_prompt_id = None;
@@ -1900,7 +1920,29 @@ impl TranscriptModel {
     }
 
     pub fn begin_turn(&mut self, at: Instant) {
+        // Direct submissions echo before begin_turn, queued prompts after it.
+        if matches!(self.prompt_state, PromptState::Failed(_)) {
+            self.prompt_state = PromptState::Idle;
+        }
         self.turn_started = Some(at);
+    }
+
+    fn mark_prompt_failed(&mut self) {
+        if let PromptState::Sent(id) = self.prompt_state {
+            self.prompt_state = PromptState::Failed(id);
+        }
+    }
+
+    pub(super) fn failed_prompt(&self) -> Option<&str> {
+        let PromptState::Failed(id) = self.prompt_state else {
+            return None;
+        };
+        self.entries.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::User {
+                id: user_id, text, ..
+            } if *user_id == id => Some(text.as_str()),
+            _ => None,
+        })
     }
 
     fn alloc_id(&mut self) -> EntryId {

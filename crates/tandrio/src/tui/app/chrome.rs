@@ -218,6 +218,37 @@ impl TuiView {
         }
     }
 
+    fn failed_prompt_hints(&self) -> Option<ActionHints> {
+        use crate::tui::input_box::PromptRecall;
+
+        let prompt = self.transcript.failed_prompt()?;
+        if !self.input.is_empty()
+            || self.replace_pending
+            || self.editing_queue.is_some()
+            || self.queue_review_available()
+            || self.transcript.running_prompt_id().is_some()
+            || self.turn_status.animation_active()
+        {
+            return None;
+        }
+        Some(match self.input.prompt_recall(prompt) {
+            PromptRecall::Text => ActionHints::new(
+                "↑ edit last prompt · /model switch · /status details",
+                "↑ edit · /model · /status",
+            ),
+            PromptRecall::TextWithoutImages => ActionHints::new(
+                "↑ edit text · reattach images · /model · /status",
+                "↑ edit text · reattach images",
+            ),
+            PromptRecall::ImagesOnly => {
+                ActionHints::new("reattach images · /model · /status", "reattach images")
+            }
+            PromptRecall::Unavailable => {
+                ActionHints::new("/model switch · /status details", "/model · /status")
+            }
+        })
+    }
+
     fn composer_action_hints(&self, unread: usize) -> ActionHints {
         match self.root_history_notice() {
             Some(crate::ui::HistoryNotice::Refreshing) => {
@@ -256,6 +287,11 @@ impl TuiView {
             full.push("Esc back");
             compact.push("Esc back");
             return ActionHints::parts(full, compact);
+        }
+        if unread == 0 {
+            if let Some(hints) = self.failed_prompt_hints() {
+                return hints;
+            }
         }
         let mut full = Vec::new();
         let mut compact = Vec::new();

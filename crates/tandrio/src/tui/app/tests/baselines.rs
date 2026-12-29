@@ -464,6 +464,91 @@ fn scrolling_back_during_streaming_keeps_the_reading_position_and_draft() {
 }
 
 #[test]
+fn failed_prompt_hints_only_offer_recall_for_the_matching_history_entry() {
+    let mut v = view(55, 14);
+    v.set_input("检查配置");
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line("检查配置".into()))
+    );
+    v.echo_user("检查配置");
+    v.begin_turn();
+    let error = "Provider 'default' rejected the request (HTTP 400).";
+    v.apply_event(&SessionEvent::Error {
+        message: error.into(),
+    });
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "↑ edit"), "{}", v.test_backend());
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "turn".into(),
+        report: None,
+        outcome: shell::TurnOutcome::Error {
+            message: error.into(),
+        },
+    });
+    for (width, height) in [(40, 12), (55, 14), (80, 24)] {
+        resize_view(&mut v, width, height);
+        let footer = buffer_row(&v, footer_row(&v));
+        for hint in ["↑ edit", "/model", "/status"] {
+            assert!(footer.contains(hint), "{footer}");
+        }
+        if width == 55 {
+            baseline(&v, "provider-recovery");
+        }
+    }
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Up)), None);
+    assert_eq!(v.input_text(), "检查配置");
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Enter send"));
+    v.clear_input();
+    seed_two_queued(&mut v);
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "↑ edit"));
+    v.set_queue(&Default::default());
+    v.echo_user("a different prompt");
+    v.begin_turn();
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "↑ edit"));
+    v.apply_event(&SessionEvent::Error {
+        message: error.into(),
+    });
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "↑ edit"));
+    assert!(buffer_has(&v, "/model"));
+    v.replace_items(&[]);
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "/model"));
+}
+
+#[test]
+fn failed_image_prompt_hints_warn_that_history_only_restores_text() {
+    for text in ["", "describe"] {
+        let mut v = view(55, 14);
+        v.input.remember("older unrelated prompt".into());
+        v.set_input(text);
+        v.input
+            .insert_image(protocol::ImageRef::path("/tmp/example.png"));
+        let Some(InputEvent::ComposerSubmit(submission)) = v.handle_crossterm(key_enter()) else {
+            panic!("expected image submission");
+        };
+        v.echo_user(&submission.text);
+        v.begin_turn();
+        v.apply_event(&SessionEvent::Error {
+            message: "Request rejected".into(),
+        });
+        v.draw().unwrap();
+        let footer = buffer_row(&v, footer_row(&v));
+        assert!(footer.contains("reattach images"), "{footer}");
+        assert_eq!(footer.contains("↑ edit"), !text.is_empty(), "{footer}");
+        if !text.is_empty() {
+            assert_eq!(v.handle_crossterm(key_code(KeyCode::Up)), None);
+            assert_eq!(v.input_text().trim(), text);
+            assert!(v.input.image_spans().is_empty());
+        }
+    }
+}
+
+#[test]
 fn provider_error_replaces_the_busy_indicator_and_leaves_the_prompt_editable() {
     let mut v = view(55, 14);
     v.echo_user("检查配置");
