@@ -1,0 +1,460 @@
+//! Characterization of the current screen, including known layout limitations.
+//! See tests/fixtures/tui/README.md before changing an expected frame.
+
+use super::rail::{resize_view, running_agent};
+use super::*;
+use crate::ui::{PermissionAction, PermissionCardSnapshot};
+use std::fmt::Write;
+use tools::{PermissionPreview, TodoItem, TodoStatus, ToolDisplayData};
+
+const SIZES: [(u16, u16); 6] = [(40, 12), (55, 14), (77, 24), (78, 24), (80, 24), (120, 36)];
+
+fn view(width: u16, height: u16) -> TuiView {
+    let mut v = TuiView::headless_for_test(width, height);
+    v.set_show_timestamps(ShowTimestamps::Off);
+    v.set_model("Qwen3-Coder-30B-A3B-Instruct");
+    v.set_context_window(Some(131_072));
+    v.used_tokens = Some(7_000);
+    // No home-directory expansion, filesystem scans or Git background worker.
+    v.cwd_disp = "/work/projects/tandrio".into();
+    v
+}
+
+fn baseline(v: &TuiView, scene: &str) {
+    assert_eq!(
+        *v.test_backend().buffer().area(),
+        Rect::new(0, 0, v.width, v.height)
+    );
+    let name = format!("{scene}-{}x{}.txt", v.width, v.height);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tui")
+        .join(&name);
+    assert_no_horizontal_overflow(v);
+    let mut actual = String::new();
+    for y in 0..v.height {
+        // Keep blank rows and leading spaces. Skip continuation cells of wide glyphs.
+        writeln!(
+            actual,
+            "{:02}|{}",
+            y + 1,
+            visual_buffer_row(v, y).trim_end()
+        )
+        .unwrap();
+    }
+    if std::env::var("UPDATE_TUI_BASELINES").as_deref() == Ok("1") {
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let expected = expected.replace("\r\n", "\n");
+    if actual != expected {
+        panic!("{name}\n--- expected ---\n{expected}--- actual ---\n{actual}");
+    }
+}
+
+fn todos(v: &mut TuiView) {
+    let items = [
+        ("检查项目结构", TodoStatus::Completed),
+        ("提取问候语函数", TodoStatus::InProgress),
+        ("补充单元测试", TodoStatus::Pending),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (content, status))| TodoItem {
+        id: i.to_string(),
+        content: content.into(),
+        status,
+    })
+    .collect();
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items,
+        prompt_text: String::new(),
+        generation: 1,
+    });
+}
+
+#[test]
+fn idle_commands_and_model_picker() {
+    let mut v = view(80, 24);
+    v.draw().unwrap();
+    baseline(&v, "idle");
+    v.handle_crossterm(key('/'));
+    resize_view(&mut v, 40, 12);
+    baseline(&v, "commands");
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert_eq!(v.input_text(), "/");
+    v.clear_input();
+    let model = sample_model_overlay();
+    v.set_model(&model.current);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: model.current,
+        small: None,
+        entries: model.entries,
+    }));
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::Down));
+    resize_view(&mut v, 55, 14);
+    baseline(&v, "model");
+    assert_eq!(v.overlays.model.as_ref().unwrap().selected, 1);
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(!v.modal_overlay_open());
+}
+
+#[test]
+fn completed_reply_with_todos_across_the_rail_breakpoint() {
+    let mut v = view(120, 36);
+    let start = Instant::now();
+    v.echo_user("规划任务");
+    todos(&mut v);
+    let reply = concat!(
+        "入口位于 src/main.rs。提取问候语函数便于测试。\n\n",
+        "```rust\nfn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n```\n\n",
+        "- 空输入使用默认值。\n- 运行 cargo test。",
+    );
+    // Supply the two instants explicitly so the Worked row never depends on CPU load.
+    v.transcript.begin_turn(start);
+    v.transcript.apply_event(
+        &SessionEvent::TextDelta { text: reply.into() },
+        Local::now(),
+        start,
+    );
+    v.transcript.apply_event(
+        &SessionEvent::TurnEnded {
+            prompt_id: "turn".into(),
+            report: None,
+            outcome: shell::TurnOutcome::Completed {
+                final_text: reply.into(),
+            },
+        },
+        Local::now(),
+        start + Duration::from_secs(2),
+    );
+    for (width, height) in [(78, 24), (77, 24), (55, 14)] {
+        resize_view(&mut v, width, height);
+        assert!(!buffer_has(&v, "Ctrl+C stop"));
+        baseline(&v, "todos");
+    }
+    v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    baseline(&v, "todos-folded");
+    assert!(buffer_has(&v, "cargo test"));
+    resize_view(&mut v, 120, 36);
+    assert!(buffer_has(&v, "fn greet"));
+    assert!(buffer_has(&v, "cargo test"));
+}
+
+#[test]
+fn streaming_queue_and_agent_keep_the_draft_across_resizes() {
+    let mut v = view(80, 24);
+    let start = Instant::now();
+    v.echo_user("Review the patch");
+    v.begin_turn();
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "Checking ".into(),
+    });
+    v.set_subagents(&[running_agent("Inspect tests")]);
+    seed_two_queued(&mut v);
+    let draft = "read src/main.rs\n补充测试";
+    v.handle_crossterm(Event::Paste(draft.into()));
+    v.draw_frame(start).unwrap();
+    baseline(&v, "streaming");
+    for (width, height) in SIZES {
+        resize_view(&mut v, width, height);
+        assert_eq!(v.input_text(), draft);
+        assert_no_horizontal_overflow(&v);
+        let inner = v.geometry.input_area.inner(Margin::new(1, 1));
+        let y = find_visual_row(&v, "补充测试").expect("last draft line");
+        // Two columns for the prompt gutter, then four double-width glyphs.
+        v.test_backend_mut()
+            .assert_cursor_position(Position::new(inner.x + 10, y));
+    }
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "the diff.".into(),
+    });
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Checking the diff."));
+    assert!(buffer_has(&v, "Inspect tests"));
+    assert!(buffer_has(&v, "Ctrl+C stop"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+        Some(InputEvent::QueueSubmit)
+    );
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::CtrlC { .. })
+    ));
+}
+
+fn approval(tool: &str, session: bool) -> PermissionCardSnapshot {
+    let (mut preview, scope) = match tool {
+        "edit_file" => (
+            edit_permission_preview("src/main.rs"),
+            "edit_file src/main.rs",
+        ),
+        "bash" => {
+            let command = "printf approval-probe";
+            let mut preview = PermissionPreview::new("command", "Check output");
+            preview.display = Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: command.into(),
+                task_id: None,
+                terminal_id: None,
+            }));
+            (preview, command)
+        }
+        _ => unreachable!(),
+    };
+    if !session {
+        preview.requirement = tools::PermissionRequirement::CallOnly;
+        preview.classifier_reason =
+            Some("workspace is not trusted; once-only confirmation required".into());
+    }
+    PermissionCardSnapshot {
+        prompt_id: uuid::Uuid::from_u128(7),
+        name: tool.into(),
+        summary: preview.summary.clone(),
+        preview: Some(preview),
+        can_allow_session: session,
+        can_guide: true,
+        grant_label: session.then(|| scope.to_owned()),
+    }
+}
+
+#[test]
+fn approval_frames_include_the_current_preview_and_outcome() {
+    for (tool, session, width, height, scene) in [
+        ("edit_file", false, 80, 24, "edit-restricted"),
+        ("edit_file", true, 120, 36, "edit-session"),
+        ("bash", false, 55, 14, "command-restricted"),
+        ("bash", true, 80, 24, "command-session"),
+    ] {
+        let mut v = view(width, height);
+        let start = Instant::now();
+        v.echo_user("Inspect the output");
+        v.begin_turn();
+        if tool == "edit_file" {
+            todos(&mut v);
+        }
+        let card = approval(tool, session);
+        v.set_permission_card(Some(&card));
+        v.draw_frame(start).unwrap();
+        baseline(&v, scene);
+        if tool == "edit_file" && session {
+            v.permission_resolved(false);
+            v.apply_event(&SessionEvent::ToolFinished {
+                call_id: card.preview.unwrap().call_id,
+                name: tool.into(),
+                ok: false,
+                outcome: InvocationOutcome::Denied,
+                summary: "permission denied".into(),
+                preview: "User rejected the execution for tool `edit_file`".into(),
+                preview_truncated: false,
+                display: None,
+            });
+            v.apply_event(&SessionEvent::TurnEnded {
+                report: None,
+                prompt_id: "turn".into(),
+                outcome: shell::TurnOutcome::PermissionDenied,
+            });
+            v.draw().unwrap();
+            assert_eq!(buffer_blob(&v).matches("◆ Edit").count(), 1);
+            baseline(&v, "edit-denied");
+        }
+    }
+}
+
+#[test]
+fn scrolling_back_during_streaming_keeps_the_reading_position_and_draft() {
+    let mut v = view(80, 24);
+    v.echo_user("Inspect output");
+    v.begin_turn();
+    v.apply_event(&SessionEvent::TextDelta {
+        text: (0..150).map(|i| format!("result-{i:03}\n")).collect(),
+    });
+    v.set_input("follow up");
+    v.draw().unwrap();
+    for _ in 0..3 {
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+    }
+    let first_result = |v: &TuiView| {
+        (0..v.height)
+            .map(|y| visual_buffer_row(v, y))
+            .find_map(|row| {
+                row.split_whitespace()
+                    .find(|s| s.starts_with("result-"))
+                    .map(str::to_owned)
+            })
+    };
+    let before = first_result(&v).expect("scrolled output");
+    todos(&mut v);
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "latest output".into(),
+    });
+    for width in [78, 77, 80, 120] {
+        resize_view(&mut v, width, 24);
+        assert_eq!(
+            first_result(&v).as_deref(),
+            Some(before.as_str()),
+            "{}",
+            v.test_backend()
+        );
+        assert!(!buffer_has(&v, "latest output"));
+        assert!(buffer_has(&v, NEW_MESSAGES_CUE));
+    }
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "latest output"));
+    assert_eq!(v.input_text(), "follow up");
+}
+
+#[test]
+fn provider_error_replaces_the_busy_indicator_and_leaves_the_prompt_editable() {
+    let mut v = view(55, 14);
+    v.echo_user("检查配置");
+    v.begin_turn();
+    v.set_input("try another model");
+    v.apply_event(&SessionEvent::Error {
+        message: concat!(
+            "Provider 'default' rejected the request (HTTP 400). ",
+            "Check api, the model ID and request limits in config.toml, then retry.",
+        )
+        .into(),
+    });
+    v.draw().unwrap();
+    baseline(&v, "provider-error");
+    assert!(buffer_has(&v, "HTTP 400"));
+    assert!(!buffer_has(&v, "Ctrl+C stop"));
+    v.handle_crossterm(key('!'));
+    assert_eq!(v.input_text(), "try another model!");
+}
+
+#[test]
+fn displayed_numbers_shortcuts_and_mouse_agree_on_each_approval_action() {
+    use PermissionAction::{AllowOnce, AllowSession, Deny, EditGuidance};
+
+    for tool in ["bash", "edit_file"] {
+        for session in [false, true] {
+            let card = approval(tool, session);
+            let mut v = view(80, 24);
+            v.set_permission_card(Some(&card));
+            v.draw().unwrap();
+            let event = |action| {
+                Some(InputEvent::PermissionAction {
+                    prompt_id: card.prompt_id,
+                    action,
+                })
+            };
+            assert_eq!(v.handle_crossterm(key_enter()), event(AllowOnce));
+            if !session {
+                assert!(!buffer_has(&v, "Allow for this session"));
+                assert_eq!(v.handle_crossterm(key('a')), None);
+                assert_eq!(v.handle_crossterm(key('4')), None);
+            }
+            let mut actions = vec![('y', "Allow once", AllowOnce)];
+            if session {
+                actions.push(('a', "Allow for this session", AllowSession));
+            }
+            actions.extend([('n', "Deny", Deny), ('c', "Deny and tell", EditGuidance)]);
+            for (idx, (shortcut, label, action)) in actions.into_iter().enumerate() {
+                let number = idx + 1;
+                let needle = format!("{number}. {label}");
+                let y = find_row(&v, &needle)
+                    .unwrap_or_else(|| panic!("missing {needle} in {}", v.test_backend()));
+                let digit = char::from_digit(number as u32, 10).unwrap();
+                for ch in [shortcut, digit] {
+                    assert_eq!(
+                        v.handle_crossterm(key(ch)),
+                        event(action.clone()),
+                        "{tool} {session} {ch}"
+                    );
+                }
+                // Click the painted text, independently of the internal hit map.
+                let line = visual_buffer_row(&v, y);
+                let x = UnicodeWidthStr::width(line.split_once(&needle).unwrap().0) as u16;
+                let now = Instant::now();
+                assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
+                assert_eq!(v.handle_crossterm_at(mouse_up(x, y), now), None);
+                assert_eq!(v.handle_crossterm_at(mouse_down(x, y), now), None);
+                assert_eq!(v.handle_crossterm_at(mouse_up(x, y), now), event(action));
+            }
+        }
+    }
+}
+
+#[test]
+fn resize_preserves_draft_and_blocks_blind_approval_until_reviewed() {
+    for tool in ["edit_file", "bash"] {
+        for session in [false, true] {
+            let mut v = view(120, 36);
+            todos(&mut v);
+            v.set_input("一行\nsecond ");
+            let card = approval(tool, session);
+            v.set_permission_card(Some(&card));
+            v.draw().unwrap();
+            type_chars(&mut v, "ya2");
+            assert_eq!(v.input_text(), "一行\nsecond ya2");
+            v.handle_crossterm(key_code(KeyCode::Tab));
+            v.draw().unwrap();
+            resize_view(&mut v, 40, 12);
+            assert!(buffer_has(&v, "Esc deny"), "{}", v.test_backend());
+            for ch in ['1', 'y', 'a', 'c'] {
+                assert_eq!(v.handle_crossterm(key(ch)), None, "{}", v.test_backend());
+            }
+            assert_eq!(v.handle_crossterm(key_enter()), None);
+            resize_view(&mut v, 120, 36);
+            assert!(buffer_has(
+                &v,
+                if tool == "bash" {
+                    "printf approval-probe"
+                } else {
+                    "new_value"
+                }
+            ));
+            assert_eq!(
+                v.handle_crossterm(key_code(KeyCode::Esc)),
+                Some(InputEvent::PermissionAction {
+                    prompt_id: card.prompt_id,
+                    action: PermissionAction::Deny,
+                })
+            );
+            v.permission_resolved(false);
+            v.draw().unwrap();
+            assert_eq!(v.input_text(), "一行\nsecond ya2");
+            assert!(v.composer_has_focus());
+        }
+    }
+}
+
+#[test]
+fn theme_changes_repaint_the_live_diff_and_selected_approval() {
+    let mut v = view(120, 36);
+    v.set_permission_card(Some(&approval("edit_file", true)));
+    for theme in [
+        ThemePreference::Oscura,
+        ThemePreference::Terminal,
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
+        v.set_theme(theme);
+        v.draw().unwrap();
+        let colors = palette(theme);
+        for (text, bg) in [
+            ("old_value", colors.diff_delete_bg),
+            ("new_value", colors.diff_insert_bg),
+            ("Allow once", colors.slash_sel),
+            ("Allow for this session", colors.permission_bg),
+        ] {
+            let y = find_row(&v, text).expect("visible approval and diff");
+            let cell = cell_of_text(&v, y, text);
+            assert_eq!(cell.bg, rgb(bg), "{theme:?} {text}");
+            if text.starts_with("Allow") {
+                let Color::Rgb(r, g, b) = cell.fg else {
+                    panic!("missing approval foreground: {theme:?} {cell:?}");
+                };
+                crate::tui::theme::assert_readable_contrast(theme, (r, g, b), bg);
+            }
+        }
+    }
+}

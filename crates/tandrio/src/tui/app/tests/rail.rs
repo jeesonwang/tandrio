@@ -57,7 +57,7 @@ fn mouse_scroll(column: u16, row: u16, down: bool) -> Event {
     })
 }
 
-fn running_agent(task: &str) -> AgentSnapshot {
+pub(super) fn running_agent(task: &str) -> AgentSnapshot {
     AgentSnapshot {
         root_session_id: "root-1".to_string(),
         session_id: "agent-1".to_string(),
@@ -645,7 +645,7 @@ fn set_todos(v: &mut TuiView, generation: u64, items: Vec<TodoItem>) {
     });
 }
 
-fn resize_view(v: &mut TuiView, width: u16, height: u16) {
+pub(super) fn resize_view(v: &mut TuiView, width: u16, height: u16) {
     v.test_backend_mut().resize(width, height);
     assert!(v.handle_crossterm(Event::Resize(width, height)).is_none());
     v.draw().expect("resize draw");

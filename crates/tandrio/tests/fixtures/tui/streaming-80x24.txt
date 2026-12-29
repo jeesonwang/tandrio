@@ -1,0 +1,24 @@
+01|
+02|  › Review the patch                            │ Subagents 1               ▾
+03|                                                │ ⠋ Inspect tests
+04|  Checking                                      │ See all
+05|                                                │
+06|                                                │
+07|                                                │
+08|                                                │
+09|                                                │
+10|                                                │
+11|                                                │
+12|                                                │
+13|                                                │
+14|  ⠋ Responding… · 1 subagent            <1s  ⇣7K│
+15|  ≡ Queued 2                                    │
+16|    ↳ alpha                                     │
+17|    ↳ beta                                      │
+18|                                                │
+19|  ╭────────────────────────────────────────────╮│
+20|  │› read src/main.rs                          ││
+21|  │  补充测试                                  ││
+22|  ╰────────────────────────────────── default ─╯│
+23|  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /work/projects/tandrio
+24|  Enter steer · Ctrl+Q queue

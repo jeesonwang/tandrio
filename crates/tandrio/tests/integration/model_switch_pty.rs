@@ -936,6 +936,105 @@ async fn pty_and_print_deliver_the_terminal_answer_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_approval_numbers_follow_workspace_trust_and_return_to_the_composer() {
+    // The terminal reader drains pending input under the previous prompt ID
+    // after a card appears or disappears. Probe focus with harmless keys and
+    // wait for visible feedback before sending a decision or exit command.
+    async fn probe_focus(pty: &mut PtySession, keys: &[u8], marker: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pty.screen_text().contains(marker) {
+            assert!(
+                Instant::now() < deadline,
+                "missing {marker}: {}",
+                pty.screen_text()
+            );
+            pty.send_bytes(keys);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let server = MockServer::start().await;
+    let call = serde_json::json!({
+        "id": "chatcmpl-probe",
+        "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0, "id": "call-probe", "type": "function",
+            "function": {"name": "bash", "arguments": r#"{"command":"printf approval-probe"}"#}
+        }]}, "finish_reason": null}]
+    });
+    let done = serde_json::json!({
+        "id": "chatcmpl-probe",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("data: {call}\n\ndata: {done}\n\ndata: [DONE]\n\n")),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let timeout = Duration::from_secs(10);
+    for (trusted, deny) in [(false, "2"), (true, "3")] {
+        let home = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
+        if trusted {
+            let config = home.path().join(".tandrio/config.toml");
+            let contents = fs::read_to_string(&config).unwrap();
+            fs::write(
+                config,
+                contents.replace("restricted_roots", "trusted_roots"),
+            )
+            .unwrap();
+        }
+        let mut pty = PtySession::spawn_configured(home.path(), cwd.path(), &[], None, |cmd| {
+            // A developer's provider and permission overrides must not affect this probe.
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("TANDRIO_") {
+                    cmd.env_remove(key);
+                }
+            }
+        });
+        pty.wait_for_screen(timeout, "ready", |_, footer| footer.contains("? help"))
+            .await;
+        pty.send_line("check the terminal");
+        pty.wait_for_screen(timeout, "approval and shortcuts", |text, footer| {
+            text.contains("printf approval-probe") && footer.contains("c deny & guide")
+        })
+        .await;
+        let screen = pty.screen_text();
+        assert!(screen.contains("1. Allow once"), "{screen}");
+        assert_eq!(
+            screen.contains("2. Allow for this session"),
+            trusted,
+            "{screen}"
+        );
+        assert_eq!(screen.contains("a allow for session"), trusted, "{screen}");
+        assert!(screen.contains(&format!("{deny}. Deny ")), "{screen}");
+        let guide = if trusted {
+            "4. Deny and"
+        } else {
+            "3. Deny and"
+        };
+        assert!(screen.contains(guide), "{screen}");
+        probe_focus(&mut pty, b"\x1b[B", &format!("(●) {guide}")).await;
+        pty.send_bytes(deny.as_bytes());
+        pty.wait_for_screen(timeout, "denied and ready", |text, footer| {
+            text.contains("User rejected")
+                && !text.contains("Allow once")
+                && footer.contains("? help")
+        })
+        .await;
+        probe_focus(&mut pty, b"x", "Enter send").await;
+        pty.send_bytes(b"\x15"); // Ctrl+U clears the probe draft.
+        pty.exit_output().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pty_interactive_model_switch_compacts_cancels_and_completes() {
     let server = MockServer::start().await;
     let responder_state = Arc::new(ChatResponderState::default());
