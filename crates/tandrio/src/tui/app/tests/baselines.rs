@@ -830,6 +830,27 @@ fn long_edit_path_must_reach_the_filename_before_approval() {
 }
 
 #[test]
+fn edit_preview_keeps_markdown_keycaps_intact_on_narrow_screens() {
+    let keys = "1\u{fe0f}\u{20e3} *\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3}";
+    for path in ["README.txt", "README.md"] {
+        let mut card = session_edit(path);
+        let Some(ToolDisplayData::Edit(edit)) = card.preview.as_mut().unwrap().display.as_mut()
+        else {
+            unreachable!()
+        };
+        edit.hunks[0].lines[1].text = keys.into();
+        let mut v = view(36, 30);
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        assert!(
+            find_visual_row(&v, &format!("1 + {keys}")).is_some(),
+            "{path}\n{}",
+            v.test_backend()
+        );
+    }
+}
+
+#[test]
 fn root_and_delegated_edit_previews_keep_unicode_sequences_in_diff_text() {
     let text = "👩\u{200d}💻 ❤\u{fe0f} می\u{200c}روم ب\u{200c}ب";
     for delegated in [false, true] {

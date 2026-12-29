@@ -6,6 +6,7 @@ use icu_properties::props::{
 };
 use icu_properties::{CodePointMapData, CodePointSetData};
 use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, ToolDisplayData};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
@@ -64,32 +65,45 @@ fn looks_like_unified_diff(text: &str) -> bool {
 pub(crate) fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = display_lines(display);
     // Work on styled output, never the source text used for the edit.
-    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
-        show_controls(&mut span.text);
+    for line in &mut lines {
+        show_controls(&mut line.spans);
     }
     lines
 }
 
-fn show_controls(text: &mut String) {
+fn show_controls(spans: &mut Vec<MdSpan>) {
     use std::fmt::Write;
 
     // Reserve control pictures and the opening delimiter, so a change from
     // a real tab to the literal character '␉' remains visible in the diff.
     let special = |c| matches!(c, '␀'..='␟' | '⟨') || tools::needs_terminal_escape(c);
-    if !text.contains(special) {
+    if !spans.iter().any(|span| span.text.contains(special)) {
         return;
     }
-    let mut shown = String::with_capacity(text.len());
-    for (offset, c) in text.char_indices() {
-        match c {
-            '\0'..='\u{1f}' => shown.push(char::from_u32(0x2400 + c as u32).unwrap_or('�')),
-            _ if special(c) && !attached_diff_modifier(text, offset, c) => {
-                write!(shown, "⟨U+{:04X}⟩", c as u32).expect("write to String")
+    // Syntax tokens can split a single glyph. Consult the whole original
+    // line for shaping, and keep each grapheme in its first byte's style
+    // so later per-span wrapping cannot split it again.
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let mut graphemes = text.grapheme_indices(true).peekable();
+    let mut end = 0;
+    for span in spans.iter_mut() {
+        end += span.text.len();
+        span.text.clear();
+        while let Some((start, cluster)) = graphemes.next_if(|&(offset, _)| offset < end) {
+            for (i, c) in cluster.char_indices() {
+                match c {
+                    '\0'..='\u{1f}' => span
+                        .text
+                        .push(char::from_u32(0x2400 + c as u32).unwrap_or('�')),
+                    _ if special(c) && !attached_diff_modifier(&text, start + i, c) => {
+                        write!(span.text, "⟨U+{:04X}⟩", c as u32).expect("write to String")
+                    }
+                    _ => span.text.push(c),
+                }
             }
-            _ => shown.push(c),
         }
     }
-    *text = shown;
+    spans.retain(|span| !span.text.is_empty());
 }
 
 // Non-whitespace neighbors alone do not establish a shaping context: an
@@ -470,6 +484,30 @@ mod tests {
 
     fn row_text(line: &ToolLogicalLine) -> String {
         line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    #[test]
+    fn edit_diff_keeps_keycaps_whole_across_markdown_highlight_boundaries() {
+        let mut display = sample_update_display();
+        display.path = "README.md".into();
+        let keys = "1\u{fe0f}\u{20e3} *\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3}";
+        display.hunks[0].lines[1].text = format!("{keys} end\u{202e}");
+        let lines = render_edit(&display);
+        assert_eq!(row_text(&lines[1]), format!("1 + {keys} end⟨U+202E⟩"));
+        // Wrapping operates per span, so matching the concatenated text is
+        // insufficient if the highlighter separated '*' from its selector.
+        for key in keys.split_whitespace() {
+            assert!(lines[1].spans.iter().any(|span| span.text.contains(key)));
+        }
+        let style = |needle: &str| {
+            lines[1]
+                .spans
+                .iter()
+                .find(|s| s.text.contains(needle))
+                .unwrap()
+                .style
+        };
+        assert_ne!(style("*"), style("end"));
     }
 
     #[test]
