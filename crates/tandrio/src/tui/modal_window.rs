@@ -1073,7 +1073,7 @@ pub fn modal_search_stack(content: Rect, extra_top: u16) -> Option<(Rect, Rect, 
     ))
 }
 
-fn truncate_ellipsis(text: &str, max: usize) -> String {
+pub(super) fn truncate_ellipsis(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }

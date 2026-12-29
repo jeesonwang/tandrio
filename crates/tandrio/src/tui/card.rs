@@ -882,7 +882,7 @@ pub(crate) fn slash_row(
         let used = UnicodeWidthStr::width(command_shown.as_str());
         let budget = inner_width.saturating_sub(used.saturating_add(1));
         if budget > 0 {
-            let help = truncate_width(help, budget);
+            let help = super::modal_window::truncate_ellipsis(help, budget);
             if !help.is_empty() {
                 spans.push(Span::styled(
                     format!(" {help}"),
@@ -2614,6 +2614,30 @@ mod tests {
         assert_eq!(state.body_scroll, 12);
         state.scroll_by(-8, 8, 20);
         assert_eq!(state.body_scroll, 4);
+    }
+
+    #[test]
+    fn slash_help_marks_truncation_without_splitting_graphemes() {
+        for (width, expected) in [
+            (4, "› /x"),
+            (6, "› /x …"),
+            (7, "› /x …"),
+            (8, "› /x 中…"),
+            (9, "› /x 中e\u{301}…"),
+            (10, "› /x 中e\u{301}文"),
+        ] {
+            let line = slash_row(
+                ThemePreference::Oscura,
+                "/x",
+                "中e\u{301}文",
+                true,
+                width,
+                true,
+                "/",
+            );
+            assert_eq!(line.to_string(), expected, "width {width}");
+            assert!(line.width() <= width);
+        }
     }
 
     #[test]
