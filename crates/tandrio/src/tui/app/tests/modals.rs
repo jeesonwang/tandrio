@@ -2112,7 +2112,7 @@ fn permission_pickers_explain_workspace_limits_before_a_mode_is_chosen() {
 fn narrow_permission_pickers_keep_restricted_modes_distinct_and_selectable() {
     use crate::settings_menu::SettingChoice;
     use shell::{PermissionMode, WorkspaceTrust};
-    for width in [18, 20, 24] {
+    for width in [16, 17, 18, 20, 24] {
         for settings in [false, true] {
             for (index, (needle, mode)) in [
                 ("edits", PermissionMode::AcceptEdits),
@@ -2130,7 +2130,10 @@ fn narrow_permission_pickers_keep_restricted_modes_distinct_and_selectable() {
                     v.draw().unwrap();
                     if width < 20 {
                         // The settings modal cannot open a picker at this width.
-                        assert!(buffer_has(&v, "Resize"));
+                        assert!(buffer_has(&v, "Esc close"));
+                        if width >= 18 {
+                            assert!(buffer_has(&v, "Resize"));
+                        }
                         assert_eq!(v.handle_crossterm(key_enter()), None);
                         assert!(v.overlays.modal_list.setting_picker.is_none());
                         break;
@@ -2155,7 +2158,12 @@ fn narrow_permission_pickers_keep_restricted_modes_distinct_and_selectable() {
                     "{}",
                     v.test_backend()
                 );
-                assert!(line.contains("Limited") || line.contains("lim"), "{line}");
+                assert!(
+                    line.contains("Limited")
+                        || line.contains("lim")
+                        || (width < 18 && line.contains('!')),
+                    "{line}"
+                );
                 let expected = if settings {
                     InputEvent::SelectSetting(SettingChoice::Permission(mode))
                 } else {
@@ -2165,6 +2173,71 @@ fn narrow_permission_pickers_keep_restricted_modes_distinct_and_selectable() {
             }
         }
     }
+}
+
+#[test]
+fn unreadable_permissions_picker_requires_resize_before_input() {
+    for (width, height) in [(9, 16), (14, 16), (15, 16), (16, 9)] {
+        let mut v = TuiView::headless_for_test(40, 16);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+            trust: shell::WorkspaceTrust::Untrusted,
+            configured: shell::PermissionMode::Default,
+        }));
+        let opening = Instant::now();
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        assert!(v.overlays.permissions.is_some());
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm_at(key_enter(), opening), None);
+        assert!(v.overlays.permissions.is_some());
+        for _ in 0..3 {
+            v.handle_crossterm(key_code(KeyCode::Down));
+        }
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "always-approve"));
+        v.test_backend_mut().resize(width, height);
+        v.handle_crossterm(Event::Resize(width, height));
+        assert_eq!(v.handle_crossterm(key_enter()), None, "before repaint");
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Resize"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "Resiz│"));
+        if width >= 14 {
+            assert!(buffer_has(&v, "Esc close"));
+        }
+        assert!(!buffer_has(&v, "Enter"));
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        let body = layout.body;
+        assert!(layout.row_hits.is_empty());
+        for event in [
+            key_code(KeyCode::Up),
+            key_enter(),
+            key_code(KeyCode::BackTab),
+            mouse_down(body.x, body.y),
+            mouse_up(body.x, body.y),
+            mouse_scroll(MouseEventKind::ScrollUp, body.x, body.y),
+        ] {
+            assert_eq!(v.handle_crossterm(event), None);
+        }
+        assert_eq!(v.overlays.permissions.as_ref().unwrap().selected, 3);
+        let stale = Instant::now();
+        v.test_backend_mut().resize(40, 16);
+        v.handle_crossterm(Event::Resize(40, 16));
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm_at(key_enter(), stale), None);
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line("/permissions always-approve".into()))
+        );
+    }
+    let mut v = TuiView::headless_for_test(9, 16);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+        trust: shell::WorkspaceTrust::Unknown,
+        configured: shell::PermissionMode::Default,
+    }));
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert!(v.overlays.permissions.is_none());
 }
 
 #[test]

@@ -7,6 +7,9 @@ use crate::config::ThemePreference;
 use crate::tui::card::plain_selection_row_with_detail;
 use crate::ui::InputEvent;
 
+// Mode marker, longest compact name, separator and restriction indicator.
+pub(crate) const MIN_ROW_WIDTH: usize = "  always !".len();
+
 /// Canonical `/permissions` modes, slash tokens, and card descriptions in display order.
 pub const PERMISSION_CHOICES: [(shell::PermissionMode, &str, &str); 4] = [
     (
@@ -38,6 +41,7 @@ pub struct PermissionsState {
     pub current: shell::PermissionMode,
     pub configured: shell::PermissionMode,
     pub selected: usize,
+    pub(crate) input_since: Option<std::time::Instant>,
 }
 
 impl PermissionsState {
@@ -51,6 +55,7 @@ impl PermissionsState {
             current: configured.effective_for_trust(trust),
             configured,
             selected,
+            input_since: None,
         }
     }
 }

@@ -2415,6 +2415,8 @@ fn shift_tab_cycles_while_permissions_picker_is_open() {
         trust: shell::WorkspaceTrust::Trusted,
         configured: shell::PermissionMode::Default,
     }));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::BackTab)), None);
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::BackTab)),
         Some(InputEvent::CyclePermission)

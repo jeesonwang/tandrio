@@ -413,8 +413,30 @@ impl TuiView {
                     .iter()
                     .any(|(index, area)| *index == 0 && !area.is_empty())
             });
+        let picker_open = self.overlays.permissions.is_some() && !hide_modals && startup.is_none();
+        let picker_visible = picker_open
+            && card
+                .layout
+                .as_ref()
+                .is_some_and(|layout| !layout.row_hits.is_empty());
         let action_line = if startup.is_some() || screen.footer.height == 0 {
             None
+        } else if picker_open && !picker_visible {
+            let hint = if card
+                .layout
+                .as_ref()
+                .is_none_or(|layout| layout.body.is_empty() || layout.body.width < 6)
+            {
+                "Resize"
+            } else if footer_width >= "Esc close".len() {
+                "Esc close"
+            } else {
+                "Esc"
+            };
+            Some(Line::styled(
+                hint,
+                Style::default().fg(rgb(theme.colors().muted)),
+            ))
         } else if confirming && !confirmation_visible {
             Some(Line::styled(
                 "Resize · Esc cancel",
@@ -1104,6 +1126,13 @@ impl TuiView {
             };
         }
         self.note_confirmation_frame(confirming && card_layout.is_some(), confirmation_visible);
+        if let Some(picker) = self.overlays.permissions.as_mut() {
+            if picker_visible {
+                picker.input_since.get_or_insert_with(Instant::now);
+            } else {
+                picker.input_since = None;
+            }
+        }
         if let Some(question) = self.question.as_mut() {
             question.note_frame(question_visible);
         }

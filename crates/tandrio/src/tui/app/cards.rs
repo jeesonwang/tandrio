@@ -25,7 +25,7 @@ impl TuiView {
         let colors = self.theme.colors();
         // Keep selection visible without color and separate it from the active
         // setting. Confirmation cards and completions have their own markers.
-        let cursor_gutter = self.overlays.copy.is_some()
+        let mut cursor_gutter = self.overlays.copy.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.permissions.is_some()
             || (self.overlays.fork.is_some() && screen.card.height >= 3)
@@ -336,24 +336,25 @@ impl TuiView {
             let n = permissions_overlay::PERMISSION_CHOICES.len();
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
-            card_title = "Permissions".to_string();
-            card_body_lines = permissions_overlay::render(self.theme, overlay, content_w);
-            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
-            let vis = probe.body.height as usize;
-            let scroll = if vis > 0 && selected >= vis {
-                selected.saturating_add(1).saturating_sub(vis)
+            if content_w < permissions_overlay::MIN_ROW_WIDTH || vis == 0 {
+                cursor_gutter = false;
+                let mut layout = layout_card(screen.card, 0, 1, 0, 0);
+                let hint = if layout.body.width >= 6 {
+                    "Resize"
+                } else {
+                    "Esc"
+                };
+                card_body_lines = vec![Line::from(hint)];
+                layout.row_hits.clear();
+                card_layout = Some(layout);
             } else {
-                0
-            };
-            card_scrollbar = scrollbar_thumb(scroll, n, vis);
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
-            card_selected = Some(selected);
+                card_title = "Permissions".to_string();
+                card_body_lines = permissions_overlay::render(self.theme, overlay, content_w);
+                let scroll = (selected + 1).saturating_sub(vis);
+                card_scrollbar = scrollbar_thumb(scroll, n, vis);
+                card_layout = Some(layout_card(screen.card, 0, n, 0, scroll));
+                card_selected = Some(selected);
+            }
         } else if let Some(overlay) = self
             .overlays
             .fork

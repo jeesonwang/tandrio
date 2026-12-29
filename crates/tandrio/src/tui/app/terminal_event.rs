@@ -240,11 +240,17 @@ impl TuiView {
             }
         }
         if self.permission.is_none()
-            && self
+            && (self
                 .overlays
                 .skills
                 .as_ref()
                 .is_some_and(|skills| skills.input_since.is_none_or(|since| captured_at < since))
+                || (self.question.is_none()
+                    && self.overlays.session_confirm.is_none()
+                    && self.overlays.rewind.is_none()
+                    && self.overlays.permissions.as_ref().is_some_and(|picker| {
+                        picker.input_since.is_none_or(|since| captured_at < since)
+                    })))
         {
             match &event {
                 Event::Key(key) if key.code != KeyCode::Esc && !ctrl_char(key, 'c') => return None,
@@ -525,6 +531,9 @@ impl TuiView {
                 Some(InputEvent::Line("/help".into()))
             }
             Event::Resize(w, h) => {
+                if let Some(picker) = self.overlays.permissions.as_mut() {
+                    picker.input_since = None;
+                }
                 self.invalidate_rail_frame();
                 self.geometry.queue_selection = None;
                 self.note_confirmation_frame(false, false);

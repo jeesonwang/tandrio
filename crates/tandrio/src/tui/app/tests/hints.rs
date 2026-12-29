@@ -402,6 +402,7 @@ fn mode_pickers_advertise_navigation_select_and_close() {
     v.overlays.permissions.as_mut().unwrap().selected = 0;
     assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
     v.overlays.permissions.as_mut().unwrap().selected = 2;
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.permissions.is_none());
 
