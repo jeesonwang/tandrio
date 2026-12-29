@@ -539,6 +539,9 @@ fn edit_review_keeps_invisible_filename_characters_out_of_terminal_control_flow(
         ("A\tB.txt", r"A\tB.txt"),
         ("A\u{a0}B.txt", r"A\u{a0}B.txt"),
         ("A\u{200b}B.txt", r"A\u{200b}B.txt"),
+        ("A\u{200c}B.txt", r"A\u{200c}B.txt"),
+        ("A\u{200d}B.txt", r"A\u{200d}B.txt"),
+        ("A\u{fe0f}B.txt", r"A\u{fe0f}B.txt"),
         ("A\u{202e}B.txt", r"A\u{202e}B.txt"),
         ("A\u{2066}B.txt", r"A\u{2066}B.txt"),
         ("A\u{feff}B.txt", r"A\u{feff}B.txt"),
@@ -822,6 +825,30 @@ fn long_edit_path_must_reach_the_filename_before_approval() {
                 prompt_id: card.prompt_id,
                 action,
             })
+        );
+    }
+}
+
+#[test]
+fn root_and_delegated_edit_previews_keep_unicode_sequences_in_diff_text() {
+    let text = "👩\u{200d}💻 ❤\u{fe0f} می\u{200c}روم ب\u{200c}ب";
+    for delegated in [false, true] {
+        let mut card = session_edit("unicode.txt");
+        let preview = card.preview.as_mut().unwrap();
+        if delegated {
+            preview.source_agent_path = Some("/root/worker".into());
+        }
+        let Some(ToolDisplayData::Edit(edit)) = preview.display.as_mut() else {
+            unreachable!()
+        };
+        edit.hunks[0].lines[1].text = format!("{text}\u{202e}end");
+        let mut v = view(100, 36);
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        assert!(
+            find_visual_row(&v, &format!("1 + {text}⟨U+202E⟩end")).is_some(),
+            "delegated={delegated}\n{}",
+            v.test_backend()
         );
     }
 }

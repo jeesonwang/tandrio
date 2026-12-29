@@ -75,14 +75,42 @@ fn show_controls(text: &mut String) {
         return;
     }
     let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
+    for (offset, c) in text.char_indices() {
         match c {
             '\0'..='\u{1f}' => shown.push(char::from_u32(0x2400 + c as u32).unwrap_or('�')),
-            _ if special(c) => write!(shown, "⟨U+{:04X}⟩", c as u32).expect("write to String"),
+            _ if special(c) && !attached_diff_modifier(text, offset, c) => {
+                write!(shown, "⟨U+{:04X}⟩", c as u32).expect("write to String")
+            }
             _ => shown.push(c),
         }
     }
     *text = shown;
+}
+
+// Diff text can contain shaped words and emoji. Keep isolated formatting
+// characters visible, and leave the stricter path and label policy intact.
+fn attached_diff_modifier(text: &str, offset: usize, c: char) -> bool {
+    let selector = |ch| {
+        matches!(
+            ch,
+            '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+        )
+    };
+    let base = |ch: char| !ch.is_whitespace() && !tools::needs_terminal_escape(ch);
+    let mut before = text[..offset].chars().rev().peekable();
+    if selector(c) {
+        return before.next().is_some_and(base);
+    }
+    if !matches!(c, '\u{200c}' | '\u{200d}') {
+        return false;
+    }
+    // An emoji variation selector can sit between the base and the joiner.
+    before.next_if(|&ch| selector(ch));
+    before.next().is_some_and(base)
+        && text[offset + c.len_utf8()..]
+            .chars()
+            .next()
+            .is_some_and(base)
 }
 
 fn display_lines(display: &EditDisplay) -> Vec<ToolLogicalLine> {
@@ -396,6 +424,18 @@ mod tests {
 
     fn row_text(line: &ToolLogicalLine) -> String {
         line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    #[test]
+    fn edit_diff_keeps_joined_glyphs_but_marks_isolated_formatting_characters() {
+        let mut display = sample_update_display();
+        display.path = "unicode.txt".into();
+        let joined = "❤\u{fe0f}\u{200d}🔥 葛\u{e0100} ب\u{200d}ب";
+        display.hunks[0].lines[0].text = joined.into();
+        display.hunks[0].lines[1].text = "\u{200d} \u{200c} \u{fe0f}".into();
+        let lines = render_edit(&display);
+        assert_eq!(row_text(&lines[0]), format!("1 - {joined}"));
+        assert_eq!(row_text(&lines[1]), "1 + ⟨U+200D⟩ ⟨U+200C⟩ ⟨U+FE0F⟩");
     }
 
     #[test]
