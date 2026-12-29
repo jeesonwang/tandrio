@@ -208,24 +208,9 @@ pub(crate) fn handle_key(
         return None;
     }
     match key.code {
-        // The filename page can already be actionable while earlier path
-        // components are above it. PageUp must still reach those rows.
-        KeyCode::PageUp | KeyCode::PageDown
-            if (key.code == KeyCode::PageUp && state.edit_preview && state.body_scroll > 0)
-                || !context_visible(view) =>
-        {
-            let step = page(view) as i32;
-            scroll(
-                view,
-                if key.code == KeyCode::PageDown {
-                    step
-                } else {
-                    -step
-                },
-            );
-            None
-        }
-        KeyCode::PageUp if view.permission.as_ref().is_some_and(|s| s.edit_preview) => {
+        // Revisit the path first. At its top, page the diff even if the
+        // filename is still below the viewport and approval remains blocked.
+        KeyCode::PageUp if state.edit_preview && state.body_scroll == 0 => {
             let step = view.transcript_page_step();
             if !view.subagent_view_stack.is_empty() {
                 view.scroll_subagent_view(-step);
@@ -234,7 +219,7 @@ pub(crate) fn handle_key(
             }
             None
         }
-        KeyCode::PageDown if view.permission.as_ref().is_some_and(|s| s.edit_preview) => {
+        KeyCode::PageDown if state.edit_preview && context_visible(view) => {
             let step = view.transcript_page_step();
             if !view.subagent_view_stack.is_empty() {
                 view.scroll_subagent_view(step);

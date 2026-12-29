@@ -578,6 +578,45 @@ fn edit_review_can_revisit_the_path_without_moving_the_diff() {
 }
 
 #[test]
+fn page_up_at_the_start_of_an_edit_path_pages_the_diff_without_approving() {
+    let path = format!("reports/{}Z", "x".repeat(47));
+    let mut card = approval("edit_file", true);
+    card.preview = Some(edit_permission_preview(&path));
+    card.summary = path.clone();
+    card.grant_label = Some(format!("edit_file {path}"));
+    let mut v = edit_review_with_lines(card);
+    resize_view(&mut v, 55, 14);
+    let bottom = v.scroll;
+    let page = |v: &mut TuiView, code| {
+        assert_eq!(v.handle_crossterm(key_code(code)), None);
+        v.draw().unwrap();
+    };
+    for _ in 0..2 {
+        page(&mut v, KeyCode::PageDown);
+    }
+    assert!(card_has(&v, "Z?") && card_has(&v, "(●) 1. Allow once"));
+    for _ in 0..2 {
+        page(&mut v, KeyCode::PageUp);
+        assert_eq!(v.scroll, bottom);
+    }
+    assert!(card_has(&v, "Allow Edit to reports/"));
+    let step = v.transcript_page_step() as usize;
+    assert!(step > 1);
+    page(&mut v, KeyCode::PageUp);
+    assert_eq!(v.scroll, bottom - step);
+    assert!(card_has(&v, "Allow Edit to reports/"));
+    assert!(card_has(&v, "[-] 1. Allow once"));
+    assert_eq!(v.handle_crossterm(key('a')), None);
+    page(&mut v, KeyCode::PageDown);
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    page(&mut v, KeyCode::PageDown);
+    assert!(card_has(&v, "Z?") && card_has(&v, "(●) 1. Allow once"));
+    assert_eq!(v.scroll, bottom - step);
+    page(&mut v, KeyCode::PageDown);
+    assert_eq!(v.scroll, bottom);
+}
+
+#[test]
 fn long_edit_path_must_reach_the_filename_before_approval() {
     let path = "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
     for session in [true, false] {
