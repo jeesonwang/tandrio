@@ -207,7 +207,12 @@ pub(crate) fn handle_key(
         return None;
     }
     match key.code {
-        KeyCode::PageUp | KeyCode::PageDown if !context_visible(view) => {
+        // The filename page can already be actionable while earlier path
+        // components are above it. PageUp must still reach those rows.
+        KeyCode::PageUp | KeyCode::PageDown
+            if (key.code == KeyCode::PageUp && state.edit_preview && state.body_scroll > 0)
+                || !context_visible(view) =>
+        {
             let step = page(view) as i32;
             scroll(
                 view,

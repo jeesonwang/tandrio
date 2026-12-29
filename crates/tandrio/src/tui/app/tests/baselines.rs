@@ -316,10 +316,13 @@ fn approval(tool: &str, session: bool) -> PermissionCardSnapshot {
 }
 
 pub(super) fn long_edit_review() -> TuiView {
+    edit_review_with_lines(approval("edit_file", false))
+}
+
+fn edit_review_with_lines(mut card: PermissionCardSnapshot) -> TuiView {
     let mut v = view(80, 24);
     v.echo_user("Review the replacement");
     v.begin_turn();
-    let mut card = approval("edit_file", false);
     let Some(ToolDisplayData::Edit(edit)) = card.preview.as_mut().unwrap().display.as_mut() else {
         unreachable!();
     };
@@ -407,6 +410,71 @@ fn edit_review_requires_painted_filename_pages_after_reflow() {
                 action: PermissionAction::AllowSession,
             })
         );
+    }
+}
+
+#[test]
+fn edit_review_can_revisit_the_path_without_moving_the_diff() {
+    let path = "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
+    for mouse in [false, true] {
+        let mut card = approval("edit_file", true);
+        card.preview = Some(edit_permission_preview(path));
+        card.summary = path.into();
+        card.grant_label = Some(format!("edit_file {path}"));
+        let mut v = edit_review_with_lines(card);
+        resize_view(&mut v, 55, 14);
+        let body = v.geometry.card_layout.as_ref().unwrap().body;
+        let page = |up: bool| {
+            if mouse {
+                mouse_scroll(
+                    if up {
+                        MouseEventKind::ScrollUp
+                    } else {
+                        MouseEventKind::ScrollDown
+                    },
+                    body.x,
+                    body.y,
+                )
+            } else {
+                key_code(if up {
+                    KeyCode::PageUp
+                } else {
+                    KeyCode::PageDown
+                })
+            }
+        };
+        let bottom = v.scroll;
+        for _ in 0..8 {
+            if card_has(&v, "actual-target-file.txt") {
+                break;
+            }
+            v.handle_crossterm(page(false));
+            v.draw().unwrap();
+        }
+        assert!(
+            card_has(&v, "(●) 1. Allow once"),
+            "mouse={mouse}: {}",
+            v.test_backend()
+        );
+        assert_eq!(v.scroll, bottom);
+        v.handle_crossterm(page(true));
+        v.draw().unwrap();
+        assert!(
+            card_has(&v, "the-problem/"),
+            "mouse={mouse}: {}",
+            v.test_backend()
+        );
+        assert_eq!(v.scroll, bottom);
+        assert_eq!(v.handle_crossterm(key('a')), None);
+        v.handle_crossterm(page(false));
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        v.draw().unwrap();
+        assert!(card_has(&v, "actual-target-file.txt"));
+        assert!(card_has(&v, "(●) 1. Allow once"));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.draw().unwrap();
+        assert_eq!(v.scroll, bottom - 1);
+        assert!(card_has(&v, "actual-target-file.txt"));
     }
 }
 

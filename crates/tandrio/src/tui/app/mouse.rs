@@ -103,13 +103,17 @@ impl TuiView {
                     }
                     return None;
                 }
-                let over_card = self
-                    .geometry
-                    .card_layout
-                    .as_ref()
-                    .is_some_and(|card| card.outer.contains(position));
-                if over_card && self.handle_overlay_wheel(dir) {
-                    return None;
+                if let Some(card) = self.geometry.card_layout.as_ref() {
+                    if card.body.contains(position)
+                        && self.permission.as_ref().is_some_and(|s| s.edit_preview)
+                    {
+                        // A one-row path viewport must not skip components.
+                        permission_overlay::scroll(self, dir);
+                        return None;
+                    }
+                    if card.outer.contains(position) && self.handle_overlay_wheel(dir) {
+                        return None;
+                    }
                 }
                 if !self.scroll_queue_at(mouse.column, mouse.row, dir)
                     && !self.scroll_todos_at(mouse.column, mouse.row, dir)
