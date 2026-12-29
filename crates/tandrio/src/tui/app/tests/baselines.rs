@@ -269,6 +269,50 @@ fn approval(tool: &str, session: bool) -> PermissionCardSnapshot {
     }
 }
 
+fn long_edit_review() -> TuiView {
+    let mut v = view(80, 24);
+    v.echo_user("Review the replacement");
+    v.begin_turn();
+    let mut card = approval("edit_file", false);
+    let Some(ToolDisplayData::Edit(edit)) = card.preview.as_mut().unwrap().display.as_mut() else {
+        unreachable!();
+    };
+    edit.additions = 24;
+    edit.hunks[0]
+        .lines
+        .extend((2..=24).map(|i| tools::DiffLine {
+            old_line: None,
+            new_line: Some(i),
+            kind: tools::DiffLineKind::Insert,
+            text: format!("added_line_{i:02}"),
+        }));
+    v.set_permission_card(Some(&card));
+    v.draw().unwrap();
+    v
+}
+
+#[test]
+fn edit_review_scrolls_one_line_from_the_followed_bottom() {
+    let mut v = long_edit_review();
+    let bottom = v.scroll;
+    assert!(v.follow && buffer_has(&v, "added_line_24"));
+    for (event, back) in [
+        (key_code(KeyCode::Up), 1),
+        (key('k'), 2),
+        (key('j'), 1),
+        (key_code(KeyCode::Down), 0),
+        (key('k'), 1),
+    ] {
+        assert_eq!(v.handle_crossterm(event), None);
+        v.draw().unwrap();
+        assert_eq!(v.scroll, bottom - back, "{}", v.test_backend());
+        assert_eq!(v.follow, back == 0);
+        let last = v.geometry.transcript_area.bottom() - 1;
+        assert!(buffer_row(&v, last).contains(&format!("added_line_{}", 24 - back)));
+        assert_eq!(v.permission.as_ref().unwrap().selected, 0);
+    }
+}
+
 #[test]
 fn pending_edit_keeps_changed_lines_above_the_card_with_todos() {
     for session in [false, true] {

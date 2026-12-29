@@ -309,18 +309,7 @@ impl TuiView {
         let page = screen.transcript.height;
         let total = self.scrollback.total_lines();
         let max_off = total.saturating_sub(page as usize);
-        // A trailing inter-entry gap must not displace a changed line during review.
-        let follow_off = if self
-            .permission
-            .as_ref()
-            .is_some_and(|card| card.edit_preview)
-        {
-            self.scrollback
-                .last_content_end()
-                .saturating_sub(page as usize)
-        } else {
-            self.scrollback.follow_offset(page as usize)
-        };
+        let follow_off = self.transcript_follow_offset(page as usize);
         let offset = if follow {
             follow_off
         } else {
