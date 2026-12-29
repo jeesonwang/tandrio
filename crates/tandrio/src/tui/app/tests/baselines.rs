@@ -251,6 +251,43 @@ fn pending_edit_keeps_changed_lines_above_the_card_with_todos() {
 }
 
 #[test]
+fn pending_preview_is_not_a_running_tool_and_keeps_its_identity_on_approval() {
+    for tool in ["edit_file", "bash"] {
+        let mut v = view(120, 36);
+        let card = approval(tool, true);
+        let preview = card.preview.as_ref().unwrap();
+        v.apply_event(&SessionEvent::ToolCallPrepared {
+            call_id: preview.call_id.clone(),
+            name: tool.into(),
+            summary: preview.summary.clone(),
+            display: preview.display.clone(),
+        });
+        let id = v.transcript.entries()[0].id();
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        let header = find_row(&v, "◆ ").unwrap();
+        assert!(
+            buffer_row(&v, header).contains("awaiting approval"),
+            "{}",
+            buffer_blob(&v)
+        );
+        assert!(!buffer_has(&v, " running"));
+        v.permission_resolved(true);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: preview.call_id.clone(),
+            name: tool.into(),
+            summary: preview.summary.clone(),
+            display: None,
+        });
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "awaiting approval"));
+        assert!(matches!(v.transcript.entries(), [TranscriptEntry::Tool {
+            id: same, status: ToolStatus::Running, ..
+        }] if *same == id));
+    }
+}
+
+#[test]
 fn approval_frames_include_the_current_preview_and_outcome() {
     for (tool, session, width, height, scene) in [
         ("edit_file", false, 80, 24, "edit-restricted"),

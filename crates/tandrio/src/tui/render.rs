@@ -783,7 +783,7 @@ fn painted_collapsed_tool_header(
     if let Some(edit) = edit_header_display(name, display) {
         return painted_edit_header(name, edit, status, true, width, cwd);
     }
-    if let Some(header) = mcp_header_text(summary, display) {
+    if let Some(header) = mcp_header_text(summary, display, status) {
         return painted_mcp_header(&header, status, width);
     }
     if let Some((skill_name, caption)) = skill_header_parts(summary, display, status) {
@@ -812,7 +812,7 @@ fn painted_member_tool_header(
     if let Some(edit) = edit_header_display(name, display) {
         return painted_edit_header(name, edit, status, collapsed, width, cwd);
     }
-    if let Some(header) = mcp_header_text(summary, display) {
+    if let Some(header) = mcp_header_text(summary, display, status) {
         return painted_mcp_header(&header, status, width);
     }
     if let Some((skill_name, caption)) = skill_header_parts(summary, display, status) {
@@ -974,6 +974,9 @@ fn indicator_span() -> MdSpan {
 
 fn status_suffix_span(status: ToolStatus) -> Option<MdSpan> {
     match status {
+        ToolStatus::AwaitingApproval => {
+            Some(md_role(" awaiting approval", SpanRole::ToolAuxiliary))
+        }
         ToolStatus::Running => Some(md_role(" running", SpanRole::ToolRunning)),
         ToolStatus::Failed => Some(md_role(" failed", SpanRole::ToolFailed)),
         ToolStatus::Ok => None,
@@ -1948,11 +1951,7 @@ fn painted_edit_header(
             |cwd| workspace_display_path(cwd, &edit.path),
         )
     };
-    let suffix = match status {
-        ToolStatus::Ok => "",
-        ToolStatus::Running => " running",
-        ToolStatus::Failed => " failed",
-    };
+    let suffix = status_suffix_span(status);
     // Diffstat belongs on the collapsed one-liner. An expanded diff already
     // shows the change, and a create preview has no counts to report.
     let counts = collapsed
@@ -1963,7 +1962,7 @@ fn painted_edit_header(
     let deleted = format!("-{}", edit.deletions);
     let prefix_cols = display_cols(&format!("◆ {}  ", tool_label(name)));
     let reserved = prefix_cols
-        + display_cols(suffix)
+        + suffix.as_ref().map_or(0, |span| display_cols(&span.text))
         + if counts {
             // Two spaces, the slash between +N and -M.
             3 + added.len() + deleted.len()
@@ -1989,9 +1988,7 @@ fn painted_edit_header(
         trailing.push(md_plain("/"));
         trailing.push(md_role(deleted, SpanRole::ToolDiffDelete));
     }
-    if let Some(status_span) = status_suffix_span(status) {
-        trailing.push(status_span);
-    }
+    trailing.extend(suffix);
     if !collapsed {
         return wrap_header_keeping_trailing(leading, trailing, width, status);
     }
@@ -2053,7 +2050,14 @@ fn painted_tool_status_header(
     } else {
         format!("◆ {}  ", tool_label(name))
     };
-    let reserved = display_cols(&prefix);
+    // Bash omits ordinary running/failed labels, but review needs an explicit state.
+    let suffix = if status == ToolStatus::AwaitingApproval {
+        status_suffix_span(status)
+    } else {
+        None
+    };
+    let reserved =
+        display_cols(&prefix) + suffix.as_ref().map_or(0, |span| display_cols(&span.text));
     let body = if collapsed {
         truncate_middle(header, width.saturating_sub(reserved))
     } else {
@@ -2065,9 +2069,10 @@ fn painted_tool_status_header(
         leading.push(md_plain(body));
     }
     if collapsed {
+        leading.extend(suffix);
         painted_single_header(leading, status, width)
     } else {
-        wrap_header_keeping_trailing(leading, Vec::new(), width, status)
+        wrap_header_keeping_trailing(leading, suffix.into_iter().collect(), width, status)
     }
 }
 
@@ -2211,7 +2216,7 @@ fn painted_tool(
     let body_frame = tool_frame(status, BODY_RAIL_INDENT);
     let mut lines = if let Some(edit) = edit_header_display(name, display) {
         painted_edit_header(name, edit, status, false, width, cwd)
-    } else if let Some(mcp_header) = mcp_header_text(summary, display) {
+    } else if let Some(mcp_header) = mcp_header_text(summary, display, status) {
         painted_mcp_header(&mcp_header, status, width)
     } else if let Some((name, caption)) = skill_header_parts(summary, display, status) {
         painted_skill_header(&name, &caption, status, width)
@@ -2252,10 +2257,21 @@ fn clips_tool_output(name: &str, display: Option<&ToolDisplayData>) -> bool {
     !matches!(name, "list_dir" | "read_file" | "grep")
 }
 
-fn mcp_header_text(summary: &str, display: Option<&ToolDisplayData>) -> Option<String> {
+fn mcp_header_text(
+    summary: &str,
+    display: Option<&ToolDisplayData>,
+    status: ToolStatus,
+) -> Option<String> {
     let ToolDisplayData::Mcp(mcp) = display? else {
         return None;
     };
+    if status == ToolStatus::AwaitingApproval {
+        return Some(tools::mcp_header_summary(
+            &mcp.server,
+            &mcp.tool,
+            "awaiting approval",
+        ));
+    }
     if !summary.is_empty() {
         return Some(summary.to_string());
     }
@@ -2272,6 +2288,7 @@ fn skill_header_parts(
         _ => return None,
     };
     let caption = match status {
+        ToolStatus::AwaitingApproval => "awaiting approval".into(),
         ToolStatus::Ok => String::new(),
         ToolStatus::Running => SKILL_STATUS_LOADING.to_string(),
         ToolStatus::Failed => skill_failed_caption(summary),

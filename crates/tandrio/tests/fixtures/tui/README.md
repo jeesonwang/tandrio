@@ -21,9 +21,8 @@ support and disable line wrapping to inspect a frame.
 
 The restricted edit frame yields the sidebar to the pending diff and restores
 it after review. The compact todo frame currently hides the reply body.
-The edit header currently says `running`
-during review and `failed` after rejection. Review these frames when addressing
-those issues. They record what changed without prescribing future behavior.
+The edit and command headers show `awaiting approval` during review. The edit
+header currently says `failed` after rejection.
 
 ## Run from the repository root
 

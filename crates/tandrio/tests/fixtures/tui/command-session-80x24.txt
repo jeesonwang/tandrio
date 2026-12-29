@@ -1,7 +1,7 @@
 01|
 02|  › Inspect the output
 03|
-04|  ◆ Run  Check output
+04|  ◆ Run  Check output awaiting approval
 05|  │ $ printf approval-probe
 06|
 07|

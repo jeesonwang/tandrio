@@ -40,6 +40,7 @@ impl EntryId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
+    AwaitingApproval,
     Running,
     Ok,
     Failed,
@@ -799,15 +800,14 @@ impl TranscriptModel {
             if let Some(prompt_id) = self.running_prompt_id.clone() {
                 let skill_id = user_skill_call_id(&prompt_id);
                 if let Some(index) = self.tool_index_by_call_id(&skill_id) {
-                    if matches!(
-                        self.entries.get(index),
-                        Some(TranscriptEntry::Tool {
-                            status: ToolStatus::Running,
-                            ..
-                        })
-                    ) {
-                        self.pending_permission =
-                            Some(PendingPermission::Tool(self.entries[index].id()));
+                    if let TranscriptEntry::Tool {
+                        id,
+                        status: status @ ToolStatus::Running,
+                        ..
+                    } = &mut self.entries[index]
+                    {
+                        *status = ToolStatus::AwaitingApproval;
+                        self.pending_permission = Some(PendingPermission::Tool(*id));
                         self.bump_revision();
                     }
                 }
@@ -823,9 +823,13 @@ impl TranscriptModel {
                     name: stored_name,
                     summary: stored_summary,
                     display: stored_display,
+                    status,
                     ..
                 }) = self.entries.get_mut(index)
                 {
+                    if *status == ToolStatus::Running {
+                        *status = ToolStatus::AwaitingApproval;
+                    }
                     *stored_call_id = Some(call_id.to_string());
                     *stored_name = name.to_string();
                     *stored_summary = summary.to_string();
@@ -851,21 +855,17 @@ impl TranscriptModel {
             output_base_offset: 0,
             output_truncated: false,
             collapsed: default_collapsed(name, &display, self.run_edit_cards),
-            status: ToolStatus::Running,
+            status: ToolStatus::AwaitingApproval,
             display,
         });
     }
 
     pub fn permission_resolved(&mut self, allowed: bool) {
         let pending = self.pending_permission.take();
-        if allowed {
-            return;
-        }
-        let mut failed = false;
         let entry = match pending {
             Some(PendingPermission::Tool(id)) => self.entry_mut(id),
-            Some(PendingPermission::Subagent) => return,
-            None => self.last_running_mut(),
+            None if !allowed => self.last_running_mut(),
+            Some(PendingPermission::Subagent) | None => return,
         };
         if let Some(TranscriptEntry::Tool {
             name,
@@ -876,19 +876,22 @@ impl TranscriptModel {
             ..
         }) = entry
         {
-            if *status != ToolStatus::Running {
-                return;
+            match *status {
+                ToolStatus::AwaitingApproval if allowed => *status = ToolStatus::Running,
+                ToolStatus::AwaitingApproval | ToolStatus::Running if !allowed => {
+                    *status = ToolStatus::Failed;
+                    if is_edit_tool(name, display) {
+                        record_failed_edit(summary, output, display, "");
+                    }
+                    if let Some(header) =
+                        tool_outcome_header(display.as_ref(), InvocationOutcome::Denied)
+                    {
+                        *summary = header;
+                    }
+                }
+                // A terminal event may have settled this call before the UI reply.
+                _ => return,
             }
-            *status = ToolStatus::Failed;
-            if is_edit_tool(name, display) {
-                record_failed_edit(summary, output, display, "");
-            }
-            if let Some(header) = tool_outcome_header(display.as_ref(), InvocationOutcome::Denied) {
-                *summary = header;
-            }
-            failed = true;
-        }
-        if failed {
             self.bump_revision();
         }
     }
@@ -2288,7 +2291,7 @@ impl TranscriptModel {
                         TranscriptEntry::Tool {
                             call_id: None,
                             name: tool_name,
-                            status: ToolStatus::Running,
+                            status: ToolStatus::Running | ToolStatus::AwaitingApproval,
                             ..
                         } if tool_name == name
                     )
@@ -2404,7 +2407,7 @@ impl TranscriptModel {
         for entry in &mut self.entries {
             if let TranscriptEntry::Tool {
                 id,
-                status: status @ ToolStatus::Running,
+                status: status @ (ToolStatus::Running | ToolStatus::AwaitingApproval),
                 summary,
                 display,
                 ..
@@ -5385,7 +5388,7 @@ mod tests {
                 call_id: Some(call_id),
                 name,
                 summary,
-                status: ToolStatus::Running,
+                status: ToolStatus::AwaitingApproval,
                 display: Some(ToolDisplayData::Execute(display)),
                 ..
             } => {
@@ -5408,7 +5411,7 @@ mod tests {
                 call_id: None,
                 name,
                 summary,
-                status: ToolStatus::Running,
+                status: ToolStatus::AwaitingApproval,
                 ..
             } => {
                 assert_eq!(name, "bash");
@@ -7952,7 +7955,7 @@ mod tests {
                 assert_eq!(b_id, "pB");
                 assert_eq!(a_text, "/skill alpha");
                 assert_eq!(call_a, "skill:pA");
-                assert_eq!(*status_a, ToolStatus::Running);
+                assert_eq!(*status_a, ToolStatus::AwaitingApproval);
                 assert_eq!(*status_b, ToolStatus::Running);
             }
             other => panic!("{other:?}"),

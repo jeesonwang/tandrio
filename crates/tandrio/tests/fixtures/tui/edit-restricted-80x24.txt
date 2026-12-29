@@ -1,7 +1,7 @@
 01|
 02|  › Inspect the output
 03|
-04|  ◆ Edit  src/main.rs running
+04|  ◆ Edit  src/main.rs awaiting approval
 05|  │
 06|  │ 1  old_value
 07|  │ 1  new_value
