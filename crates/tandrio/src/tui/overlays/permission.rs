@@ -277,7 +277,7 @@ pub(crate) fn handle_key(
             view.invalidate_permission_review();
             let state = view.permission.as_mut()?;
             state.expanded = key.code == KeyCode::Right;
-            state.body_scroll = 0;
+            state.reset_body_scroll();
             view.permission_text_selection = None;
             None
         }
@@ -318,10 +318,18 @@ pub(crate) fn review_hint(view: &TuiView) -> Option<&'static str> {
         || action.is_empty()
     {
         Some("Resize")
-    } else if layout.visible_body.end <= action.start {
-        Some("PgDn review")
     } else if layout.visible_body.start >= action.end {
         Some("PgUp review")
+    } else if let Some(edit) = view.permission.as_ref().filter(|s| s.edit_preview) {
+        // Only the contiguous prefix from committed frames plus this visible
+        // page can establish that the entire filename has been presented.
+        if layout.visible_body.start > edit.edit_seen_end {
+            Some("PgUp review")
+        } else {
+            (layout.visible_body.end < action.end).then_some("PgDn review")
+        }
+    } else if layout.visible_body.end <= action.start {
+        Some("PgDn review")
     } else {
         None
     }
@@ -1076,6 +1084,7 @@ fn edit_body(
         let name_start = question.len() - path.rsplit('/').next().unwrap_or_default().len();
         question.insert(name_start, '\n');
     }
+    let start = rows.len();
     rows.extend(plain_rows(theme, &question, width));
     let end = rows.len();
     if let Some((line, _)) = rows.last_mut() {
@@ -1095,9 +1104,7 @@ fn edit_body(
     if path.trim().is_empty() {
         return 0..0;
     }
-    // Require the row containing the end of the path. The review prompt,
-    // intermediate directories and waiting notice cannot authorize an edit.
-    end.saturating_sub(1)..end
+    start..end
 }
 
 fn body_rows_with_joiners(

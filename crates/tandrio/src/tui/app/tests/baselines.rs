@@ -360,6 +360,57 @@ fn edit_review_scrolls_one_line_from_the_followed_bottom() {
 }
 
 #[test]
+fn edit_review_requires_painted_filename_pages_after_reflow() {
+    let name = format!("{}Z", "x".repeat(47));
+    let path = format!("{}/{name}", "d".repeat(30));
+    let mut card = approval("edit_file", true);
+    card.preview = Some(edit_permission_preview(&path));
+    card.summary = path.clone();
+    card.grant_label = Some(format!("edit_file {path}"));
+    for resize_event in [true, false] {
+        let mut v = view(28, 17);
+        v.echo_user("Review the edit");
+        v.begin_turn();
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        for _ in 0..2 {
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+            v.draw().unwrap();
+        }
+        assert!(card_has(&v, "dddd/"), "{}", v.test_backend());
+        if resize_event {
+            resize_view(&mut v, 55, 14);
+        } else {
+            v.test_backend_mut().resize(55, 14);
+            v.draw().unwrap();
+        }
+        assert!(card_has(&v, "PgDn review"), "{}", v.test_backend());
+        assert!(card_has(&v, "[-] 1. Allow once"));
+        for event in [key_enter(), key('1'), key('y'), key('a'), key('c')] {
+            assert_eq!(v.handle_crossterm(event), None);
+        }
+        // Batched paging must not skip an unpainted filename fragment.
+        for _ in 0..3 {
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+        }
+        v.draw().unwrap();
+        assert!(card_has(&v, &"x".repeat(47)), "{}", v.test_backend());
+        assert_eq!(v.handle_crossterm(key('a')), None);
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        assert_eq!(v.handle_crossterm(key('a')), None);
+        v.draw().unwrap();
+        assert!(card_has(&v, "Z?"));
+        assert_eq!(
+            v.handle_crossterm(key('a')),
+            Some(InputEvent::PermissionAction {
+                prompt_id: card.prompt_id,
+                action: PermissionAction::AllowSession,
+            })
+        );
+    }
+}
+
+#[test]
 fn long_edit_path_must_reach_the_filename_before_approval() {
     let path = "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
     for session in [true, false] {

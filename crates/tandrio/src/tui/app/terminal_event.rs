@@ -407,7 +407,7 @@ impl TuiView {
                 self.invalidate_permission_review();
                 if let Some(state) = self.permission.as_mut() {
                     state.expanded = !state.expanded;
-                    state.body_scroll = 0;
+                    state.reset_body_scroll();
                     self.permission_text_selection = None;
                 }
                 None

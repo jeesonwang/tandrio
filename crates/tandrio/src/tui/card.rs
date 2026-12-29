@@ -196,6 +196,8 @@ pub(crate) struct PermissionCardState {
     pub(crate) details: Option<String>,
     pub(crate) expanded: bool,
     pub(crate) edit_preview: bool,
+    /// End of the contiguous prefix actually painted at the current edit width.
+    pub(crate) edit_seen_end: usize,
     pub(crate) body_scroll: usize,
     pub(crate) selected: usize,
     pub(crate) hovered: Option<usize>,
@@ -226,6 +228,7 @@ impl PermissionCardState {
             details: None,
             expanded: false,
             edit_preview: false,
+            edit_seen_end: 0,
             body_scroll: 0,
             selected: 0,
             hovered: None,
@@ -361,6 +364,11 @@ impl PermissionCardState {
         }
     }
 
+    pub(crate) fn reset_body_scroll(&mut self) {
+        self.body_scroll = 0;
+        self.edit_seen_end = 0;
+    }
+
     pub(crate) fn scroll_by(&mut self, delta: i32, visible: usize, body_len: usize) {
         let max = body_len.saturating_sub(visible);
         if delta < 0 {
@@ -371,6 +379,11 @@ impl PermissionCardState {
             self.body_scroll = self.body_scroll.saturating_add(delta as usize).min(max);
         }
         self.body_scroll = self.body_scroll.min(max);
+        if self.edit_preview {
+            // Several inputs can arrive before a redraw. Never jump past a
+            // page the terminal hasn't presented yet.
+            self.body_scroll = self.body_scroll.min(self.edit_seen_end);
+        }
     }
 }
 

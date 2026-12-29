@@ -379,6 +379,19 @@ impl TuiView {
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
+        // A resize can also arrive through the backend without a Resize event.
+        // Row indices from the old wrapping cannot attest to the new path.
+        if self
+            .geometry
+            .card_layout
+            .as_ref()
+            .is_some_and(|last| last.outer.width != screen.card.width)
+        {
+            if let Some(state) = self.permission.as_mut().filter(|s| s.edit_preview) {
+                state.reset_body_scroll();
+                self.invalidate_permission_review();
+            }
+        }
         let permission_hint = self
             .permission
             .as_ref()
@@ -1108,6 +1121,13 @@ impl TuiView {
             self.invalidate_permission_review();
         }
         if let Some(state) = self.permission.as_mut() {
+            if state.edit_preview && permission_choices_visible {
+                if let Some(layout) = &card_layout {
+                    if layout.visible_body.start <= state.edit_seen_end {
+                        state.edit_seen_end = state.edit_seen_end.max(layout.visible_body.end);
+                    }
+                }
+            }
             if permission_hint.is_none() && permission_choices_visible {
                 state.review_presented_at.get_or_insert_with(Instant::now);
             } else {
