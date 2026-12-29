@@ -356,24 +356,12 @@ pub fn terminal_file_path(cwd: Option<&Path>, raw: &str) -> String {
         Some(cwd) => workspace_path_text(cwd, raw, native_path_text),
         None => native_path_text(Path::new(raw)),
     };
-    // Format controls, default-ignorables and the blank braille cell can
-    // otherwise leave two different approval targets visually identical.
-    static INVISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"[\p{Default_Ignorable_Code_Point}\p{Cf}\u{2800}]")
-            .expect("valid Unicode file path properties")
-    });
     let mut out = String::with_capacity(path.len());
     for c in path.chars() {
         match c {
             '\\' | '\r' | '\n' | '\t' => out.extend(c.escape_debug()),
             '?' | '␠' => out.extend(c.escape_unicode()),
-            ' '..='~' => out.push(c),
-            _ if c.is_whitespace()
-                || c.is_control()
-                || INVISIBLE.is_match(c.encode_utf8(&mut [0; 4])) =>
-            {
-                out.extend(c.escape_unicode())
-            }
+            _ if crate::presentation::needs_terminal_escape(c) => out.extend(c.escape_unicode()),
             _ => out.push(c),
         }
     }

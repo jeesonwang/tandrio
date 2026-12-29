@@ -57,6 +57,35 @@ fn looks_like_unified_diff(text: &str) -> bool {
 }
 
 pub(crate) fn render_display(display: &EditDisplay) -> Vec<ToolLogicalLine> {
+    let mut lines = display_lines(display);
+    // Work on styled output, never the source text used for the edit.
+    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+        show_controls(&mut span.text);
+    }
+    lines
+}
+
+fn show_controls(text: &mut String) {
+    use std::fmt::Write;
+
+    // Reserve control pictures and the opening delimiter, so a change from
+    // a real tab to the literal character '␉' remains visible in the diff.
+    let special = |c| matches!(c, '␀'..='␟' | '⟨') || tools::needs_terminal_escape(c);
+    if !text.contains(special) {
+        return;
+    }
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\0'..='\u{1f}' => shown.push(char::from_u32(0x2400 + c as u32).unwrap_or('�')),
+            _ if special(c) => write!(shown, "⟨U+{:04X}⟩", c as u32).expect("write to String"),
+            _ => shown.push(c),
+        }
+    }
+    *text = shown;
+}
+
+fn display_lines(display: &EditDisplay) -> Vec<ToolLogicalLine> {
     let mut lines = Vec::new();
     if display.hunks.is_empty() {
         if let Some(preview) = display.preview.as_deref() {
@@ -367,6 +396,26 @@ mod tests {
 
     fn row_text(line: &ToolLogicalLine) -> String {
         line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    #[test]
+    fn edit_diff_control_characters_cannot_erase_or_reorder_a_review_row() {
+        let mut display = sample_update_display();
+        let raw = "head\rtail\tend\u{1b}\u{202e}\u{200b}";
+        display.hunks[0].lines[0].text = raw.to_owned();
+        display.hunks[0].lines[1].text = "head␍tail␉end␛⟨U+202E⟩⟨U+200B⟩".into();
+        let lines = render_edit(&display);
+        let old = row_text(&lines[0]);
+        let new = row_text(&lines[1]);
+        assert_eq!(old, "1 - head␍tail␉end␛⟨U+202E⟩⟨U+200B⟩");
+        assert_ne!(
+            &old[4..],
+            &new[4..],
+            "literal symbols must remain distinguishable"
+        );
+        assert_eq!(display.hunks[0].lines[0].text, raw);
+        assert!(new.starts_with("1 + head"));
+        assert!(!new.chars().any(char::is_control));
     }
 
     #[test]

@@ -827,6 +827,28 @@ fn long_edit_path_must_reach_the_filename_before_approval() {
 }
 
 #[test]
+fn root_and_delegated_edit_previews_preserve_lines_with_control_characters() {
+    for delegated in [false, true] {
+        let mut card = session_edit("report.rs");
+        let preview = card.preview.as_mut().unwrap();
+        if delegated {
+            preview.source_agent_path = Some("/root/worker".into());
+        }
+        let Some(ToolDisplayData::Edit(edit)) = preview.display.as_mut() else {
+            unreachable!()
+        };
+        edit.hunks[0].lines[1].text = "head\rtail\tend".into();
+        let mut v = view(100, 36);
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "1 + head␍tail␉end"), "{}", v.test_backend());
+        assert!(card_has(&v, "Allow Edit to report.rs?"));
+        assert!(!buffer_has(&v, "\r"));
+        assert!(!buffer_has(&v, "\t"));
+    }
+}
+
+#[test]
 fn delegated_edit_pages_keep_the_diff_and_target_bound_to_the_prompt() {
     let mut card = approval("edit_file", true);
     let preview = card.preview.as_mut().unwrap();
