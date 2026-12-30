@@ -634,6 +634,7 @@ mod permission_preview_tests {
             terminal_observer: None,
             call_id: None,
             turn_id: None,
+            task_origin: None,
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,

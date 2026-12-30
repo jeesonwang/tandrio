@@ -3552,7 +3552,15 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 tasks.clone(),
             )
             .with_backend(backend.clone());
-            let context = ctx(dir.path()).with_call_id("call");
+            let mut context = ctx(dir.path())
+                .with_call_id("call")
+                .with_turn_id(Some("launch".into()));
+            context.task_origin = Some(tools::TaskOriginRef {
+                origin_session_id: "owner".into(),
+                origin_agent_path: "/root/worker".into(),
+                started_turn_id: "launch".into(),
+                generation: 3,
+            });
             if let (Some(ms), Some(true)) = (block, detach) {
                 // A NUL cannot be passed to exec, even for a valid background request.
                 let invalid = json!({"command":"true\0", "block_until_ms":ms, "detach":true});
@@ -3600,6 +3608,8 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                     .unwrap()
                     .pop()
                     .unwrap();
+                assert_eq!(running.provenance, context.task_origin);
+                assert_eq!(recovered.provenance, running.provenance);
                 assert_eq!(recovered.id, id);
                 assert_eq!(recovered.origin, started.origin);
                 assert_eq!(recovered.tool_call_id, started.tool_call_id);

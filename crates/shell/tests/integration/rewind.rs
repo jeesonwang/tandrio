@@ -797,6 +797,7 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
         coord.on_task_completed(tools::TaskCompleteEvent {
             id: id_a.clone(),
             snapshot: tools::TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: id_a.clone(),
@@ -1076,6 +1077,7 @@ async fn rewind_succeeds_even_when_reset_pushes_undelivered_to_or_above_256_bloc
         coord.on_task_completed(tools::TaskCompleteEvent {
             id: "b-task-a".into(),
             snapshot: tools::TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: "b-task-a".into(),

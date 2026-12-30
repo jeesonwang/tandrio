@@ -4447,3 +4447,34 @@ async fn bg_contract_interactive_mixed_wakes_preserve_order_and_batch_limits() {
         s.handle.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bg_p0_origin_roundtrip() {
+    let (message, record) = crate::multiagent_acceptance::interrupted_child_task().await;
+    let mut json = serde_json::to_value(&record).unwrap();
+    let origin = json
+        .as_object_mut()
+        .unwrap()
+        .remove("provenance")
+        .expect("missing launch provenance");
+    assert_eq!(origin["origin_session_id"], message.sender_session_id);
+    assert_eq!(origin["origin_session_id"], json["owner_session_id"]);
+    assert_eq!(origin["origin_agent_path"], "/root/worker");
+    assert_eq!(origin["started_turn_id"], message.turn_id.unwrap());
+    assert_eq!(origin["generation"], 1);
+    let report = message
+        .background_tasks
+        .unwrap()
+        .for_owner("/another-owner")
+        .unwrap();
+    assert_eq!(report.owner_agent_path, "/another-owner");
+    let mut entry = serde_json::to_value(&report.unresolved[0]).unwrap();
+    assert_eq!(entry["origin_session_id"], origin["origin_session_id"]);
+    assert_eq!(entry["origin_agent_path"], origin["origin_agent_path"]);
+    entry.as_object_mut().unwrap().remove("origin_session_id");
+    entry.as_object_mut().unwrap().remove("origin_agent_path");
+    let old_entry: protocol::BackgroundTaskReportEntry = serde_json::from_value(entry).unwrap();
+    assert!(old_entry.origin_session_id.is_none() && old_entry.origin_agent_path.is_none());
+    let legacy: tools::TaskRecordSnapshot = serde_json::from_value(json).unwrap();
+    assert!(serde_json::to_value(legacy).unwrap()["provenance"].is_null());
+}

@@ -338,6 +338,7 @@ mod tests {
 
     fn task(id: &str, phase: TaskPhase) -> TaskRecordSnapshot {
         TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: id.into(),

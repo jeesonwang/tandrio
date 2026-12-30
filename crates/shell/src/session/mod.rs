@@ -639,6 +639,8 @@ pub struct TurnCtx {
     pub tasks_coordinator: Arc<Mutex<SessionTaskCoordinator>>,
     /// Optional agent inbox drainer for safe-point draining & atomic turn chaining.
     pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    /// Immutable launch identity on the worker-owned turn context.
+    pub turn_key: Option<TurnKey>,
     /// Active turn id (`AgentWake.turn_id` or user `prompt_id`), independent of `change_turn`.
     pub current_turn_id: Arc<Mutex<Option<String>>>,
     /// Shared live root policy for monotonic runtime policy tightening across child sessions.

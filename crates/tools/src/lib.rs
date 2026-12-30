@@ -203,10 +203,10 @@ pub use task_logs::{
 pub use tasks::{
     BackgroundTask, CapacityError, DeliveryProof, DeliveryProofKind, KillOutcome, LogAvailability,
     ObservationBatch, ObservationProof, RunningTaskSnapshot, ShutdownCleanupReport, StopOrigin,
-    SubmissionAnchor, TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent, TaskOrigin, TaskPhase,
-    TaskProgress, TaskRecordSnapshot, TaskRegistration, TaskRegistry, TaskReservation,
-    TaskSnapshot, TaskStartEvent, TaskStatus, TaskSupervisor, TerminationReason, WaitBatch,
-    WaitItem, WaitReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS,
+    SubmissionAnchor, TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent, TaskOrigin,
+    TaskOriginRef, TaskPhase, TaskProgress, TaskRecordSnapshot, TaskRegistration, TaskRegistry,
+    TaskReservation, TaskSnapshot, TaskStartEvent, TaskStatus, TaskSupervisor, TerminationReason,
+    WaitBatch, WaitItem, WaitReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS,
     MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
 };
 pub use tool::{

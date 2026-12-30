@@ -5027,6 +5027,7 @@ mod tests {
     #[test]
     fn runtime_reminder_lists_tasks_and_files() {
         let tasks = vec![TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: "b-1".into(),
@@ -5073,6 +5074,7 @@ mod tests {
         let mut tasks = Vec::new();
         for i in 1..=25 {
             tasks.push(TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: format!("b-delivered-{i}"),
@@ -5099,6 +5101,7 @@ mod tests {
         // 2 running tasks
         for i in 1..=2 {
             tasks.push(TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: format!("b-running-{i}"),
@@ -5125,6 +5128,7 @@ mod tests {
         // 2 undelivered tasks
         for i in 1..=2 {
             tasks.push(TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: format!("b-undelivered-{i}"),
@@ -5150,6 +5154,7 @@ mod tests {
         }
         // 1 pruned branch task
         tasks.push(TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: "b-discarded-1".into(),
@@ -7800,6 +7805,7 @@ mod tests {
             background_task_auto_wake: true,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,

@@ -1417,12 +1417,23 @@ fn announce_terminal(
 }
 
 impl BashTool {
+    fn reserve_task(
+        &self,
+        ctx: &ToolContext,
+    ) -> Result<crate::TaskReservation, crate::tasks::CapacityError> {
+        let reservation = self.tasks.reserve_capacity()?;
+        Ok(match &ctx.task_origin {
+            Some(origin) => reservation.with_origin(origin.clone()),
+            None => reservation,
+        })
+    }
+
     fn retain_task(
         &self,
         handle: Arc<dyn CommandHandle>,
         output: Arc<Mutex<String>>,
         command: &str,
-        call_id: Option<&str>,
+        ctx: &ToolContext,
         status: TaskStatus,
     ) -> String {
         self.tasks.retain_external_task_for_call(
@@ -1430,7 +1441,8 @@ impl BashTool {
             handle,
             output,
             status,
-            call_id.map(str::to_owned),
+            ctx.call_id.clone(),
+            ctx.task_origin.clone(),
         )
     }
 
@@ -1439,7 +1451,7 @@ impl BashTool {
         handle: Arc<dyn CommandHandle>,
         output: Option<Arc<Mutex<String>>>,
         command: &str,
-        call_id: Option<&str>,
+        ctx: &ToolContext,
         summary: String,
         error: crate::BackendError,
     ) -> ToolRunResult {
@@ -1451,7 +1463,7 @@ impl BashTool {
             }
             text.push_str("command completion unconfirmed");
         }
-        let id = self.retain_task(handle, output, command, call_id, TaskStatus::Unconfirmed);
+        let id = self.retain_task(handle, output, command, ctx, TaskStatus::Unconfirmed);
         let mut result = backend_failure(summary, "wait for", error);
         result
             .prompt_text
@@ -1671,7 +1683,7 @@ impl BashTool {
                 handle,
                 Arc::new(Mutex::new(command_model_text(&output))),
                 opts.command,
-                opts.call_id,
+                opts.ctx,
                 TaskStatus::CleanupUnconfirmed {
                     code: exit.code,
                     signal: exit.signal,
@@ -1857,7 +1869,7 @@ impl BashTool {
             None
         };
         let reservation = if immediate_bg || has_wait {
-            match self.tasks.reserve_capacity() {
+            match self.reserve_task(ctx) {
                 Ok(res) => Some(res),
                 Err(err) => {
                     return ToolRunResult::new(
@@ -2002,7 +2014,7 @@ impl BashTool {
                             exit,
                             summary,
                             ForegroundFinish {
-                                call_id: ctx.call_id.as_deref(),
+                                ctx,
                                 command: &args.command,
                                 timeout_ms,
                                 read_only_bash: ctx.read_only_bash,
@@ -2015,7 +2027,7 @@ impl BashTool {
                         spawned,
                         live.clone(),
                         &args.command,
-                        ctx.call_id.as_deref(),
+                        ctx,
                         summary,
                         err,
                     ),
@@ -2028,7 +2040,7 @@ impl BashTool {
                         spawned,
                         live.clone(),
                         &args.command,
-                        ctx.call_id.as_deref(),
+                        ctx,
                         summary,
                         err,
                     );
@@ -2040,7 +2052,7 @@ impl BashTool {
                     exit,
                     summary,
                     ForegroundFinish {
-                        call_id: ctx.call_id.as_deref(),
+                        ctx,
                         command: &args.command,
                         timeout_ms,
                         read_only_bash: ctx.read_only_bash,
@@ -2087,7 +2099,7 @@ impl BashTool {
 }
 
 struct ForegroundFinish<'a> {
-    call_id: Option<&'a str>,
+    ctx: &'a ToolContext,
     command: &'a str,
     timeout_ms: Option<u64>,
     read_only_bash: bool,
@@ -2456,7 +2468,7 @@ impl Tool for BashTool {
         }
 
         let reservation = if immediate_bg || has_wait {
-            match self.tasks.reserve_capacity() {
+            match self.reserve_task(ctx) {
                 Ok(res) => Some(res),
                 Err(err) => {
                     return ToolRunResult::new(

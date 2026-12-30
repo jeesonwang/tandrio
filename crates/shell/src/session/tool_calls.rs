@@ -6991,7 +6991,6 @@ async fn execute_prepared_attempt(
         &retry.reads,
     )
     .with_call_id(call_id.clone())
-    .with_turn_id(current_turn_id)
     .with_output_pump_slot(Some(pump_slot.clone()))
     .with_tool_snapshot(tools.clone())
     .with_change_call(tools::FileChangeCall {
@@ -6999,6 +6998,7 @@ async fn execute_prepared_attempt(
         turn_id: change_turn_id,
         call_id: call_id.clone(),
     });
+    tool_ctx.turn_id = tool_ctx.turn_id.or(current_turn_id);
     tool_ctx.approved_shell_state = shell_state;
     tool_ctx.approved_shell_environment = shell_environment;
     tool_ctx.shell_dispatch_check = shell_dispatch_check;
@@ -7850,6 +7850,15 @@ pub(crate) fn guarded_context(
                 ctx.cwd.clone(),
             )),
         );
+    if let (Some(key), Some(correlation)) = (&ctx.turn_key, &ctx.event_correlation) {
+        context.turn_id = Some(key.prompt_id.clone());
+        context.task_origin = Some(tools::TaskOriginRef {
+            origin_session_id: ctx.executor_session_id.clone(),
+            origin_agent_path: correlation.agent_path.clone(),
+            started_turn_id: key.prompt_id.clone(),
+            generation: key.generation,
+        });
+    }
     if let Some(workspace) = &ctx.workspace {
         context = context.with_workspace(workspace.clone());
     }
@@ -10152,6 +10161,7 @@ pub(super) mod tests {
             background_task_auto_wake: true,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,

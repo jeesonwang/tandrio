@@ -1405,6 +1405,7 @@ impl SessionRuntimeAssembler {
             background_task_auto_wake: spec.background_task_auto_wake,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: spec.inbox_drainer,
+            turn_key: None,
             current_turn_id,
             live_root_policy: correlation.live_root_policy,
             caller_taint: correlation.caller_taint,

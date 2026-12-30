@@ -12346,6 +12346,7 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     rt.handle = handle;
 
     let active_task = tools::TaskRecordSnapshot {
+        provenance: None,
         origin: tools::TaskOrigin::Background,
         detached: false,
         id: "task-active-1".into(),
@@ -12578,6 +12579,7 @@ async fn tasks_overlay_inspects_and_kills_background_task() {
             match cmd {
                 SessionCommand::ListTasks { respond_to } => {
                     let _ = respond_to.send(Ok(vec![tools::TaskRecordSnapshot {
+                        provenance: None,
                         origin: tools::TaskOrigin::Background,
                         detached: false,
                         id: "task-ui-1".into(),
@@ -17637,6 +17639,7 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
         .any(|s| s.state == crate::ui::RailTaskLoadState::Loading && s.records.is_none()));
     first
         .send(Ok(vec![tools::TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: "done".into(),

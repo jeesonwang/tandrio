@@ -9048,6 +9048,7 @@ async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
     std::fs::create_dir_all(&outside_tasks_dir).unwrap();
     let fake_meta = tools::task_logs::PersistedTasksMeta {
         tasks: vec![tools::TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: "evil-task".to_string(),

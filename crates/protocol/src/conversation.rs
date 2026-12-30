@@ -117,6 +117,10 @@ pub enum BackgroundReportTermination {
 /// One task from a host snapshot. Use background_command_summary for commands.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundTaskReportEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_agent_path: Option<String>,
     pub task_id: String,
     pub status: BackgroundReportStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,7 +206,7 @@ impl BackgroundTaskReport {
         lines
     }
 
-    /// Bind the tree path and prefer blocking evidence and finished services
+    /// Bind the reporting owner while preserving each task's creation identity. Prefer blocking evidence and finished services
     /// over stale running entries if a snapshot repeats an ID.
     pub fn for_owner(mut self, path: &str) -> Option<Self> {
         let mut seen = std::collections::HashSet::new();

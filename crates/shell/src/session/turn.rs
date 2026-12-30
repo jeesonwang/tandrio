@@ -1680,6 +1680,8 @@ async fn process_conversation_turn(
     target: TurnKey,
     sampling: Option<SamplingPermit>,
 ) -> TurnOutcome {
+    let mut ctx = ctx;
+    ctx.turn_key = Some(target.clone());
     if let Err(outcome) = super::file_read_history::ensure_file_reads_restored(&ctx, &cancel).await
     {
         return outcome;
@@ -6422,6 +6424,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
+            turn_key: None,
             current_turn_id: Arc::clone(&current_turn_id),
             live_root_policy: None,
             caller_taint: None,
@@ -6677,6 +6680,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(actor_drainer.clone()),
+            turn_key: None,
             current_turn_id: Arc::new(Mutex::new(None)),
             live_root_policy: None,
             caller_taint: None,
@@ -6842,6 +6846,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(budget_drainer.clone()),
+            turn_key: None,
             current_turn_id: Arc::new(Mutex::new(None)),
             live_root_policy: None,
             caller_taint: None,
@@ -6991,6 +6996,7 @@ mod tests {
             background_task_auto_wake,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
+            turn_key: None,
             current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
             live_root_policy: Some(Arc::clone(&live_policy)),
             caller_taint: None,
@@ -7325,6 +7331,7 @@ mod tests {
                 background_task_auto_wake: false,
                 tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
                 inbox_drainer: Some(drainer.clone()),
+                turn_key: None,
                 current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
                 live_root_policy: None,
                 caller_taint: None,
@@ -7524,6 +7531,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
+            turn_key: None,
             current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -7800,6 +7808,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
+            turn_key: None,
             current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -7949,6 +7958,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
+            turn_key: None,
             current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -8187,6 +8197,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
+            turn_key: None,
             current_turn_id: Arc::clone(&current_turn_id),
             live_root_policy: None,
             caller_taint: None,
@@ -8321,6 +8332,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id,
             live_root_policy: None,
             caller_taint: None,

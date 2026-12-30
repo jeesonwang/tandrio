@@ -1659,6 +1659,7 @@ pub(crate) mod tests {
 
     pub(crate) fn dummy_snapshot(id: &str, termination: TerminationReason) -> TaskRecordSnapshot {
         TaskRecordSnapshot {
+            provenance: None,
             origin: tools::TaskOrigin::Background,
             detached: false,
             id: id.to_string(),

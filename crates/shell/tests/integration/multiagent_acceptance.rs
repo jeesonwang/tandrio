@@ -11976,6 +11976,11 @@ async fn bg_contract_parent_receipt_sampling() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bg_contract_invalidated_report_child_interrupt() {
+    interrupted_child_task().await;
+}
+
+pub(super) async fn interrupted_child_task(
+) -> (protocol::AgentMessageItem, tools::TaskRecordSnapshot) {
     let started = Arc::new(Notify::new());
     let f = HostFixture::new(
         vec![],
@@ -12061,7 +12066,16 @@ async fn bg_contract_invalidated_report_child_interrupt() {
             .len(),
         1
     );
+    let child = f.observed(&matching[0].sender_session_id);
+    let message = matching[0].clone();
+    let id = &message.background_tasks.as_ref().unwrap().unresolved[0].task_id;
+    assert!(f.root_handle.tasks().unwrap().record_snapshot(id).is_none());
+    let live = child.tasks.unwrap().record_snapshot(id).unwrap();
     f.root_handle.shutdown().await.unwrap();
+    let records = tools::TaskLogStore::recover_persisted_tasks(&child.session_path).unwrap();
+    let record = records.into_iter().find(|r| r.id == *id).unwrap();
+    assert_eq!(live.provenance, record.provenance);
+    (message, record)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -12632,6 +12646,10 @@ async fn bg_contract_e2e_full_fork_isolates_running_parent_task() {
     let task = tasks.record_snapshot(&id).unwrap();
     assert!(!task.detached);
     assert_eq!(task.owner_session_id, Some(f.root_handle.session_id()));
+    let origin = task.provenance.as_ref().unwrap();
+    assert_eq!(origin.origin_session_id, f.root_handle.session_id());
+    assert_eq!(origin.origin_agent_path, "/root");
+    assert_eq!(origin.started_turn_id, "start");
     f.set_dynamic_task_id(id.clone());
 
     assert!(matches!(

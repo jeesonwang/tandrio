@@ -215,7 +215,17 @@ pub struct ObservationBatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOriginRef {
+    pub origin_session_id: String,
+    pub origin_agent_path: String,
+    pub started_turn_id: String,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecordSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<TaskOriginRef>,
     #[serde(default)]
     pub origin: TaskOrigin,
     #[serde(default)]
@@ -583,6 +593,7 @@ pub struct RunningTaskSnapshot {
 }
 
 pub struct BackgroundTask {
+    pub provenance: Option<TaskOriginRef>,
     activity: OutputActivity,
     pub registration: TaskRegistration,
     pub command: String,
@@ -642,6 +653,7 @@ impl BackgroundTask {
             | TaskStatus::OutputFailed { .. } => None,
         };
         Self {
+            provenance: None,
             activity: OutputActivity::new(),
             registration: TaskRegistration::background(false),
             command,
@@ -677,12 +689,18 @@ impl BackgroundTask {
 }
 
 pub struct TaskReservation {
+    provenance: Option<TaskOriginRef>,
     registry: TaskRegistry,
     active_reserved: bool,
     undelivered_reserved: bool,
 }
 
 impl TaskReservation {
+    pub fn with_origin(mut self, origin: TaskOriginRef) -> Self {
+        self.provenance = Some(origin);
+        self
+    }
+
     pub fn release_foreground_completed(mut self) {
         self.release_internal();
     }
@@ -1035,6 +1053,7 @@ impl TaskRegistry {
         inner.active_count += 1;
         inner.undelivered_count += 1;
         Ok(TaskReservation {
+            provenance: None,
             registry: self.clone(),
             active_reserved: true,
             undelivered_reserved: true,
@@ -1091,6 +1110,7 @@ impl TaskRegistry {
             .clone();
 
         let task = BackgroundTask {
+            provenance: reservation.provenance.take(),
             activity: OutputActivity::new(),
             registration,
             command: command.clone(),
@@ -1457,6 +1477,7 @@ impl TaskRegistry {
 
         let pgid = handle.local_process_group().unwrap_or_default();
         let task = BackgroundTask {
+            provenance: reservation.provenance.take(),
             activity: OutputActivity::for_handle(handle.as_ref()),
             registration,
             command: command.clone(),
@@ -1535,7 +1556,7 @@ impl TaskRegistry {
         output: Arc<Mutex<String>>,
         status: TaskStatus,
     ) -> String {
-        self.retain_external_task_for_call(command, handle, output, status, None)
+        self.retain_external_task_for_call(command, handle, output, status, None, None)
     }
 
     pub(crate) fn retain_external_task_for_call(
@@ -1545,6 +1566,7 @@ impl TaskRegistry {
         output: Arc<Mutex<String>>,
         status: TaskStatus,
         tool_call_id: Option<String>,
+        provenance: Option<TaskOriginRef>,
     ) -> String {
         let (terminal_tx, terminal_rx) = watch::channel(None);
         let started_at_ms = std::time::SystemTime::now()
@@ -1562,6 +1584,7 @@ impl TaskRegistry {
             TaskStatus::Unconfirmed | TaskStatus::CleanupUnconfirmed { .. }
         );
         self.insert(BackgroundTask {
+            provenance,
             activity: OutputActivity::new(),
             registration: TaskRegistration {
                 origin: TaskOrigin::CleanupOnly,
@@ -1720,6 +1743,7 @@ impl TaskRegistry {
             output.clone()
         };
         Some(TaskRecordSnapshot {
+            provenance: task.provenance.clone(),
             origin: task.registration.origin,
             detached: task.registration.detached,
             id: id.to_string(),
@@ -2839,6 +2863,7 @@ mod tests {
     fn completed_task(seq: u64) -> BackgroundTask {
         let (terminal_tx, terminal_rx) = watch::channel(None);
         BackgroundTask {
+            provenance: None,
             activity: OutputActivity::new(),
             registration: TaskRegistration::background(false),
             command: format!("command-{seq}"),

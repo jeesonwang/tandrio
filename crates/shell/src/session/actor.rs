@@ -14291,6 +14291,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -14370,6 +14371,7 @@ mod tests {
         task_sink.emit_completed(tools::TaskCompleteEvent {
             id: "bg-delayed-1".into(),
             snapshot: tools::TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: false,
                 id: "bg-delayed-1".into(),
@@ -14421,6 +14423,7 @@ mod tests {
         task_sink.emit_completed(tools::TaskCompleteEvent {
             id: "bg-late-complete".into(),
             snapshot: tools::TaskRecordSnapshot {
+                provenance: None,
                 origin: tools::TaskOrigin::Background,
                 detached: true,
                 id: "bg-late-complete".into(),
@@ -14580,6 +14583,7 @@ mod tests {
             background_task_auto_wake: false,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -14719,6 +14723,7 @@ mod tests {
             background_task_auto_wake: true,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,
@@ -14765,6 +14770,7 @@ mod tests {
             .on_task_completed(tools::TaskCompleteEvent {
                 id: "t-late".into(),
                 snapshot: tools::TaskRecordSnapshot {
+                    provenance: None,
                     origin: tools::TaskOrigin::Background,
                     detached: false,
                     id: "t-late".into(),
@@ -14918,6 +14924,7 @@ mod tests {
             background_task_auto_wake: true,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
+            turn_key: None,
             current_turn_id: TurnCtx::idle_current_turn_id(),
             live_root_policy: None,
             caller_taint: None,

@@ -162,6 +162,8 @@ fn report_entry(t: &TaskRecordSnapshot) -> BackgroundTaskReportEntry {
     };
     BackgroundTaskReportEntry {
         task_id: t.id.clone(),
+        origin_session_id: t.provenance.as_ref().map(|p| p.origin_session_id.clone()),
+        origin_agent_path: t.provenance.as_ref().map(|p| p.origin_agent_path.clone()),
         status,
         phase: Some(match t.phase {
             TaskPhase::Starting => P::Starting,
