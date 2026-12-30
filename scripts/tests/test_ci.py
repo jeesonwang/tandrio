@@ -125,6 +125,39 @@ class MatrixTests(unittest.TestCase):
             with self.subTest(paths=paths), patch.object(ci_matrix, "changed_paths", return_value=paths):
                 self.assert_jobs(self.run_matrix("push", {"before": "abc", "after": "def"}), expected)
 
+    def test_push_and_pr_ignore_only_known_docs_and_root_agents(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+        triggers = workflow.read_text().split("\n  workflow_dispatch:", 1)[0]
+        push, pr = triggers.split("\n  pull_request:\n")
+        # Keep the exact allowlist: Markdown in crates can be a build input.
+        patterns = push.split("    paths-ignore: &docs_only\n", 1)[1].splitlines()
+        self.assertCountEqual(patterns, [
+            '      - "docs/**"', '      - "README.md"', '      - "README.zh-CN.md"',
+            '      - "AGENTS.md"',
+        ])
+        self.assertEqual(pr.strip(), "paths-ignore: *docs_only")
+
+    def test_root_agents_does_not_change_mixed_push_or_pr_selection(self):
+        base = self.commit({"README.md": "base"})
+        head = self.commit({"AGENTS.md": "guidelines", "crates/acp/src/lib.rs": "fn run() {}"})
+        self.assert_jobs(self.run_matrix("push", {"before": base, "after": head}), ["acp", "app"])
+        self.assert_jobs(self.pr(base, head), ["acp", "app"], ["smoke"])
+
+        native = self.commit({"AGENTS.md": None, "crates/acp/src/io.rs": "#[cfg(unix)]\nfn io() {}"})
+        self.assert_jobs(self.pr(head, native), ["acp", "app"])
+
+    def test_nested_agents_and_unknown_paths_keep_their_coverage(self):
+        # An app change makes an accidentally ignored second path observable.
+        for path, expected in [
+            ("crates/shell/AGENTS.md", ["shell", "acp", "app"]),
+            ("crates/agent/templates/prompt.md", ["shell", "acp", "app"]),
+            ("other/AGENTS.md", list(ci_matrix.SHARDS)),
+            ("AGENTS.md.bak", list(ci_matrix.SHARDS)),
+        ]:
+            paths = ["AGENTS.md", "crates/tandrio/src/main.rs", path]
+            with self.subTest(path=path), patch.object(ci_matrix, "changed_paths", return_value=paths):
+                self.assert_jobs(self.run_matrix("push", {"before": "abc", "after": "def"}), expected)
+
     def test_app_only_dependency_and_source_change(self):
         app = next(pkg for pkg in self.metadata["packages"] if pkg["name"] == "tandrio")
         app["dependencies"].append({"name": "icu_properties"})
