@@ -484,10 +484,10 @@ pub trait TaskSupervisor: Send + Sync {
 }
 
 const QUIET_INTERVAL: Duration = Duration::from_secs(120);
-const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 
-struct OutputActivity {
+pub(crate) struct OutputActivity {
     started: Instant,
     last_output: Instant,
     next_alert: Instant,
@@ -506,7 +506,14 @@ struct OutputActivity {
 
 impl OutputActivity {
     fn new() -> Self {
-        let now = Instant::now();
+        Self::at(Instant::now())
+    }
+
+    pub(crate) fn started(&self) -> Instant {
+        self.started
+    }
+
+    pub(crate) fn at(now: Instant) -> Self {
         Self {
             started: now,
             last_output: now,
@@ -523,8 +530,8 @@ impl OutputActivity {
         }
     }
 
-    fn for_handle(handle: &dyn CommandHandle) -> Self {
-        let mut activity = Self::new();
+    pub(crate) fn for_handle(handle: &dyn CommandHandle, started: Instant) -> Self {
+        let mut activity = Self::at(started);
         match handle.output_monitoring() {
             OutputMonitoring::Stream => {}
             OutputMonitoring::Snapshot => {
@@ -536,6 +543,32 @@ impl OutputActivity {
         activity
     }
 
+    pub(crate) fn next_stall_at(&self) -> Option<Instant> {
+        self.known.then_some(self.next_alert)
+    }
+
+    pub(crate) fn append(&mut self, len: usize) {
+        if len > 0 && self.sampling.is_none() && self.known {
+            self.progress(self.bytes.saturating_add(len as u64));
+        }
+    }
+
+    pub(crate) fn raise_if_due(&mut self, now: Instant) -> Option<std::sync::Weak<()>> {
+        if now < self.next_stall_at()? {
+            return None;
+        }
+        self.stalls = self.stalls.saturating_add(1);
+        self.next_alert = now + QUIET_INTERVAL;
+        Some(Arc::downgrade(self.alert.insert(Arc::new(()))))
+    }
+
+    pub(crate) async fn sample(handle: &dyn CommandHandle) -> Option<crate::CommandOutput> {
+        tokio::time::timeout(SNAPSHOT_TIMEOUT, handle.output(None))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
     fn progress(&mut self, bytes: u64) {
         self.last_output = Instant::now();
         self.next_alert = self.last_output + QUIET_INTERVAL;
@@ -545,10 +578,10 @@ impl OutputActivity {
         self.alert = None;
     }
 
-    fn update_sample(&mut self, sample: Option<crate::CommandOutput>) {
+    pub(crate) fn update_sample(&mut self, sample: Option<crate::CommandOutput>) {
         let Some(sample) = sample.filter(|s| !s.truncated && s.view == crate::OutputView::Snapshot)
         else {
-            if self.known {
+            if self.known || self.version == 0 {
                 self.version = self.version.saturating_add(1);
             }
             self.known = false;
@@ -558,7 +591,7 @@ impl OutputActivity {
         };
         let bytes = sample.stdout_total.saturating_add(sample.stderr_total) as u64;
         let changed = self.sample.as_ref().map_or(bytes > 0, |old| old != &sample);
-        if changed {
+        if changed || (!self.known && (self.version > 0 || self.sample.is_some())) {
             self.progress(bytes);
         }
         self.known = true;
@@ -689,6 +722,7 @@ impl BackgroundTask {
 }
 
 pub struct TaskReservation {
+    pub(crate) activity: Option<OutputActivity>,
     provenance: Option<TaskOriginRef>,
     registry: TaskRegistry,
     active_reserved: bool,
@@ -904,10 +938,7 @@ impl TaskRegistry {
             return;
         };
         let _guard = gate.lock().await;
-        let sample = tokio::time::timeout(SNAPSHOT_TIMEOUT, handle.output(None))
-            .await
-            .ok()
-            .and_then(Result::ok);
+        let sample = OutputActivity::sample(handle.as_ref()).await;
         let Some(inner) = registry.upgrade() else {
             return;
         };
@@ -974,15 +1005,9 @@ impl TaskRegistry {
                         return;
                     }
                     let activity = &mut task.activity;
-                    let now = Instant::now();
+                    let validity = activity.raise_if_due(Instant::now());
                     next = activity.next_alert;
-                    if !activity.known || now < next {
-                        continue;
-                    }
-                    let validity = Arc::downgrade(activity.alert.insert(Arc::new(())));
-                    activity.stalls = activity.stalls.saturating_add(1);
-                    next = now + QUIET_INTERVAL;
-                    activity.next_alert = next;
+                    let Some(validity) = validity else { continue };
                     let progress = activity.snapshot();
                     (inner.supervisor.clone(), progress, validity)
                 };
@@ -994,12 +1019,36 @@ impl TaskRegistry {
         });
     }
 
+    // A foreground wait can end on a stall. Claim it only if still valid
+    // after registration, before returning the Bash response.
+    pub(crate) fn take_handoff_stall(&self, id: &str) -> Option<TaskProgress> {
+        let mut inner = self.inner.lock().expect("task registry");
+        let task = inner.tasks.get_mut(id)?;
+        if task.registration.detached
+            || *task.phase.lock().expect("phase") != TaskPhase::Running
+            || *task.status.lock().expect("status") != TaskStatus::Running
+            || task.stop_intent.lock().expect("stop intent").is_some()
+        {
+            return None;
+        }
+        let a = &mut task.activity;
+        // Never infer silence here. A pending snapshot may have been
+        // cancelled by the block timer and must be sampled again first.
+        a.alert.as_ref()?;
+        if a.observed_stall == a.stalls {
+            return None;
+        }
+        a.observed_stall = a.stalls;
+        a.observed_version = a.version;
+        Some(a.snapshot())
+    }
+
     pub fn append_log_chunk(&self, id: &str, chunk: &[u8]) {
         let store = {
             let mut inner = self.inner.lock().expect("task registry");
             if let Some(task) = inner.tasks.get_mut(id).filter(|_| !chunk.is_empty()) {
                 let activity = &mut task.activity;
-                activity.progress(activity.bytes.saturating_add(chunk.len() as u64));
+                activity.append(chunk.len());
             }
             inner.log_store.clone()
         };
@@ -1053,6 +1102,7 @@ impl TaskRegistry {
         inner.active_count += 1;
         inner.undelivered_count += 1;
         Ok(TaskReservation {
+            activity: None,
             provenance: None,
             registry: self.clone(),
             active_reserved: true,
@@ -1111,7 +1161,10 @@ impl TaskRegistry {
 
         let task = BackgroundTask {
             provenance: reservation.provenance.take(),
-            activity: OutputActivity::new(),
+            activity: reservation
+                .activity
+                .take()
+                .unwrap_or_else(OutputActivity::new),
             registration,
             command: command.clone(),
             handle: None,
@@ -1478,7 +1531,10 @@ impl TaskRegistry {
         let pgid = handle.local_process_group().unwrap_or_default();
         let task = BackgroundTask {
             provenance: reservation.provenance.take(),
-            activity: OutputActivity::for_handle(handle.as_ref()),
+            activity: reservation
+                .activity
+                .take()
+                .unwrap_or_else(|| OutputActivity::for_handle(handle.as_ref(), Instant::now())),
             registration,
             command: command.clone(),
             handle: Some(handle),
@@ -2822,6 +2878,23 @@ fn prune_completed_locked(inner: &mut RegistryInner) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_clock_snapshot_recovery() {
+        let mut activity = OutputActivity::new();
+        let mut sample = crate::CommandOutput::empty(crate::OutputView::Snapshot);
+        activity.update_sample(Some(sample.clone()));
+        tokio::time::advance(Duration::from_secs(120)).await;
+        activity.alert = Some(Arc::new(()));
+        sample.truncated = true;
+        activity.update_sample(Some(sample.clone()));
+        assert!(!activity.known && activity.alert.is_none());
+        tokio::time::advance(Duration::from_secs(150)).await;
+        sample.truncated = false;
+        activity.update_sample(Some(sample));
+        assert_eq!(activity.snapshot().idle_ms, 0);
+        assert_eq!(activity.next_alert, Instant::now() + QUIET_INTERVAL);
+    }
+
     use super::*;
     use crate::process_group::{
         reap_leader, terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard,

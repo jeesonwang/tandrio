@@ -427,7 +427,7 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
     assert!(!unwrapped.truncated);
     assert_eq!(
         serde_json::from_str::<Value>(&unwrapped.text).unwrap(),
-        json!({"command": "OPENAI_API_KEY=[REDACTED] ls"})
+        json!({"command": "OPENAI_API_KEY=[REDACTED] ls", "block_until_ms": 30000})
     );
     assert_eq!(
         snapshot.project_tool_call_classifier_input(&json!({
@@ -435,7 +435,8 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
             "arguments": {"command": "x".repeat(MAX_STRING_CHARS + 12)}
         })),
         ClassifierProjection {
-            text: json!({"command": "x".repeat(MAX_STRING_CHARS + 12)}).to_string(),
+            text: json!({"command": "x".repeat(MAX_STRING_CHARS + 12), "block_until_ms": 30000})
+                .to_string(),
             truncated: false,
         }
     );

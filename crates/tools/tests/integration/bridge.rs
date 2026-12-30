@@ -379,3 +379,24 @@ async fn bg_contract_detach_matrix_preflight_and_deferred() {
     assert!(bridge.tasks.record_snapshots()[0].detached);
     bridge.kill_all_background().await;
 }
+
+#[test]
+fn bg_p0_clock_preflight_default_matches_approval() {
+    use tools::implementations::bash::BashArgs;
+    let args = serde_json::json!({"command":"true"});
+    let allowed = BashArgs::parse_for_role(&args, true).unwrap();
+    assert_eq!(allowed.block_until_ms, Some(30_000));
+    assert_eq!(
+        BashArgs::parse_for_role(&args, false)
+            .unwrap()
+            .block_until_ms,
+        None
+    );
+    let snapshot = ToolBridge::mvp().snapshot();
+    let bash = snapshot.get("bash").unwrap().tool.definition();
+    assert_eq!(
+        bash.parameters["properties"]["block_until_ms"]["default"],
+        30_000
+    );
+    assert!(bash.description.contains("10 hours"));
+}

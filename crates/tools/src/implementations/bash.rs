@@ -26,7 +26,8 @@ use crate::process_group::{
 };
 use crate::shell_state::{private_state_file, ShellState, READONLY_STARTUP_ENV_KEYS};
 use crate::tasks::{
-    TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, STOP_POST_KILL_DRAIN,
+    OutputActivity, TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN,
+    SNAPSHOT_INTERVAL, STOP_POST_KILL_DRAIN,
 };
 use crate::tool::{
     ClassifierProjection, ShellDispatchCheck, Tool, ToolContext, ToolControl, ToolOutputDelta,
@@ -59,7 +60,7 @@ pub struct BashArgs {
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Optional timeout in milliseconds (max 300000). Foreground defaults to 120000 (2 min). Commands started with block_until_ms default to a 10 hour limit when timeout is omitted; any positive timeout governs total runtime across foreground, background, and pipe drain."
+        description = "Optional positive timeout in milliseconds (max 300000) shortens the default 10 hour total limit across foreground, background and pipe drain."
     )]
     pub timeout: Option<u64>,
     #[schemars(
@@ -72,7 +73,7 @@ pub struct BashArgs {
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command."
+        description = "Wait up to this many milliseconds (default 30000) before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
     /// Allow a long-lived service to survive turn end. Requires block_until_ms.
@@ -81,6 +82,17 @@ pub struct BashArgs {
 }
 
 impl BashArgs {
+    /// Foreground-only roles never reserve a background task.
+    pub fn effective_block_ms(&self, can_background: bool) -> Option<u64> {
+        can_background.then_some(self.block_until_ms.unwrap_or(30_000))
+    }
+
+    fn normalized(mut self, can_background: bool) -> Result<Self, &'static str> {
+        self.validate(can_background)?;
+        self.block_until_ms = self.effective_block_ms(can_background);
+        Ok(self)
+    }
+
     fn validate(&self, can_background_bash: bool) -> Result<(), &'static str> {
         if self.detach && self.block_until_ms.is_none() {
             return Err("detach=true requires block_until_ms");
@@ -100,8 +112,7 @@ impl BashArgs {
             let clean = crate::sanitize_display_text(&err.to_string());
             clean[..crate::floor_char_boundary(&clean, 512)].to_owned()
         })?;
-        args.validate(can_background_bash)?;
-        Ok(args)
+        args.normalized(can_background_bash).map_err(str::to_owned)
     }
 }
 
@@ -190,15 +201,6 @@ impl BashTool {
     pub fn with_background_max_runtime(mut self, timeout: Duration) -> Self {
         self.background_max_runtime = timeout;
         self
-    }
-
-    fn timeout_message(&self, timeout_ms: Option<u64>) -> String {
-        let millis = timeout_ms.unwrap_or_else(|| {
-            self.background_max_runtime
-                .as_millis()
-                .min(u64::MAX as u128) as u64
-        });
-        format!("timeout after {millis}ms")
     }
 
     pub fn with_pipe_drain_timeout(mut self, timeout: Duration) -> Self {
@@ -389,6 +391,7 @@ enum LogSink {
 }
 
 struct ForegroundOutputSink {
+    activity: Option<OutputActivity>,
     total_bytes: u64,
     completed_lines: usize,
     last_line_bytes: usize,
@@ -402,6 +405,7 @@ struct ForegroundOutputSink {
 impl ForegroundOutputSink {
     fn new_attached(tasks: Arc<TaskRegistry>, id: String) -> Self {
         Self {
+            activity: None,
             total_bytes: 0,
             completed_lines: 0,
             last_line_bytes: 0,
@@ -426,6 +430,7 @@ impl ForegroundOutputSink {
             (None, usize::MAX)
         };
         Self {
+            activity: None,
             total_bytes: 0,
             completed_lines: 0,
             last_line_bytes: 0,
@@ -442,7 +447,26 @@ impl ForegroundOutputSink {
         }
     }
 
+    // Some backends can call the stream sink before returning the handle.
+    // Keep those byte timestamps rather than replaying them at registration.
+    fn start_external(&mut self, handle: &dyn CommandHandle) -> tokio::time::Instant {
+        let started = self
+            .activity
+            .as_ref()
+            .map_or_else(tokio::time::Instant::now, OutputActivity::started);
+        if self.activity.is_none() || handle.output_monitoring() != crate::OutputMonitoring::Stream
+        {
+            self.activity = Some(OutputActivity::for_handle(handle, started));
+        }
+        started
+    }
+
     fn push(&mut self, chunk: &[u8]) {
+        if !chunk.is_empty() && !matches!(self.sink, LogSink::Attached(..)) {
+            self.activity
+                .get_or_insert_with(|| OutputActivity::at(tokio::time::Instant::now()))
+                .append(chunk.len());
+        }
         self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
         for &b in chunk {
             if b == b'\n' {
@@ -506,7 +530,9 @@ impl ForegroundOutputSink {
         match prev {
             LogSink::Buffer { bytes, dropped, .. } => {
                 if !bytes.is_empty() {
-                    tasks.append_log_chunk(bg_id, &bytes);
+                    if let Some(store) = tasks.log_store() {
+                        store.append_chunk(bg_id, &bytes);
+                    }
                 }
                 if dropped > 0 {
                     tasks.mark_log_truncated(bg_id, dropped);
@@ -780,7 +806,56 @@ fn render_truncated_foreground_prompt(
     assembled
 }
 
+// Keep exit, cancellation and the total deadline armed while sampling.
+async fn foreground_stall(
+    sink: &Mutex<ForegroundOutputSink>,
+    handle: Option<&dyn CommandHandle>,
+    detached: bool,
+) {
+    if detached {
+        return std::future::pending().await;
+    }
+    let snapshot = handle.filter(|h| h.output_monitoring() == crate::OutputMonitoring::Snapshot);
+    loop {
+        let next = sink
+            .lock()
+            .unwrap()
+            .activity
+            .as_ref()
+            .and_then(OutputActivity::next_stall_at);
+        let wake = match (next, snapshot) {
+            (Some(at), None) => at,
+            (at, Some(_)) => {
+                let poll = tokio::time::Instant::now() + SNAPSHOT_INTERVAL;
+                at.map_or(poll, |at| at.min(poll))
+            }
+            (None, None) => return std::future::pending().await,
+        };
+        tokio::time::sleep_until(wake).await;
+        if let Some(handle) = snapshot {
+            let sample = OutputActivity::sample(handle).await;
+            sink.lock()
+                .unwrap()
+                .activity
+                .as_mut()
+                .expect("foreground")
+                .update_sample(sample);
+        }
+        if sink
+            .lock()
+            .unwrap()
+            .activity
+            .as_mut()
+            .and_then(|a| a.raise_if_due(tokio::time::Instant::now()))
+            .is_some()
+        {
+            return;
+        }
+    }
+}
+
 fn background_prompt(
+    tasks: &TaskRegistry,
     output: &str,
     id: &str,
     output_file: Option<&std::path::Path>,
@@ -804,8 +879,14 @@ fn background_prompt(
              On suspected_stall, diagnose before waiting again. Stop a confirmed hung task with kill_task."
         )
     };
+    let alert = tasks.take_handoff_stall(id).map_or_else(String::new, |p| {
+        format!(
+            "wait_reason: suspected_stall\nidle_ms: {}\nstall_count: {}\n",
+            p.idle_ms, p.stall_count
+        )
+    });
     let suffix = format!(
-        "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n{} {guidance}\n\
+        "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n{alert}{} {guidance}\n\
          {example} Tool success does not imply a successful command exit.\n",
         policy.auto_wake,
         policy.wake_guidance()
@@ -1265,6 +1346,7 @@ fn spawn_external_waiter(
                 (handle.wait_completion().await, true, false)
             }
             WaiterOutcome::TimedOut => {
+                tasks.transition_to_draining(&id, TerminationReason::TimedOut);
                 handle.request_kill();
                 (handle.wait_completion().await, false, true)
             }
@@ -1282,7 +1364,9 @@ fn spawn_external_waiter(
                     text.clone()
                 };
                 if !streamed && !final_text.is_empty() {
-                    tasks.append_log_chunk(&id, final_text.as_bytes());
+                    if let Some(store) = tasks.log_store() {
+                        store.append_chunk(&id, final_text.as_bytes());
+                    }
                 }
                 if let Some(store) = tasks.log_store() {
                     store.mark_incomplete(&id, "completion_unconfirmed");
@@ -1298,6 +1382,22 @@ fn spawn_external_waiter(
                 return;
             }
         };
+        let reason = if stopped {
+            tasks
+                .stop_reason(&id)
+                .unwrap_or(TerminationReason::UserStopped)
+        } else if timed_out || completion.exit.timed_out {
+            TerminationReason::TimedOut
+        } else if completion.exit.cancelled {
+            TerminationReason::ModelStopped
+        } else if let Some(sig) = completion.exit.signal {
+            TerminationReason::Signaled(sig)
+        } else if let Some(code) = completion.exit.code {
+            TerminationReason::Exited(code)
+        } else {
+            TerminationReason::Unknown
+        };
+        tasks.transition_to_draining(&id, reason.clone());
         let (mut text, out_truncated, snapshot_failed) = match handle.output(None).await {
             Ok(out) => (command_model_text(&out), out.truncated, false),
             Err(_) => (String::new(), false, true),
@@ -1320,7 +1420,9 @@ fn spawn_external_waiter(
                 text.clone()
             };
             if !streamed && !final_text.is_empty() {
-                tasks.append_log_chunk(&id, final_text.as_bytes());
+                if let Some(store) = tasks.log_store() {
+                    store.append_chunk(&id, final_text.as_bytes());
+                }
             }
             if let Some(store) = tasks.log_store() {
                 if !streamed && out_truncated {
@@ -1349,7 +1451,9 @@ fn spawn_external_waiter(
             return;
         }
         if !streamed && !text.is_empty() {
-            tasks.append_log_chunk(&id, text.as_bytes());
+            if let Some(store) = tasks.log_store() {
+                store.append_chunk(&id, text.as_bytes());
+            }
         }
         if let Some(store) = tasks.log_store() {
             if !streamed {
@@ -1370,21 +1474,6 @@ fn spawn_external_waiter(
                 store.mark_incomplete(&id, "writer_flush_unconfirmed");
             }
         }
-        let reason = if stopped {
-            tasks
-                .stop_reason(&id)
-                .unwrap_or(TerminationReason::UserStopped)
-        } else if timed_out || completion.exit.timed_out {
-            TerminationReason::TimedOut
-        } else if completion.exit.cancelled {
-            TerminationReason::ModelStopped
-        } else if let Some(sig) = completion.exit.signal {
-            TerminationReason::Signaled(sig)
-        } else if let Some(code) = completion.exit.code {
-            TerminationReason::Exited(code)
-        } else {
-            TerminationReason::Unknown
-        };
         let status_override = completion.output_failed.then(|| {
             crate::tasks::finished_status(
                 completion.exit.code,
@@ -1512,27 +1601,26 @@ impl BashTool {
         handle: Arc<dyn CommandHandle>,
         output: Arc<Mutex<String>>,
         fg_sink: Arc<Mutex<ForegroundOutputSink>>,
-        timeout_ms: Option<u64>,
+        deadline_at: Option<tokio::time::Instant>,
     ) -> ToolRunResult {
         let terminal_id = handle.terminal_label();
-        let effective_timeout_ms = timeout_ms.or_else(|| {
-            u64::try_from(self.background_max_runtime.as_millis())
-                .ok()
-                .filter(|&ms| ms > 0)
-        });
-        let deadline_at =
-            effective_timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
-        let id = self.tasks.register_external_reserved(
-            reservation,
-            args.command.clone(),
-            Arc::clone(&handle),
-            output.clone(),
-            args.description.clone(),
-            ctx.call_id.clone(),
-            Some(ctx.cwd.to_string_lossy().to_string()),
-            crate::TaskRegistration::background(args.detach),
-        );
-        fg_sink.lock().unwrap().attach_background(&self.tasks, &id);
+        let id = {
+            let mut sink = fg_sink.lock().unwrap();
+            let mut reservation = reservation;
+            reservation.activity = sink.activity.take();
+            let id = self.tasks.register_external_reserved(
+                reservation,
+                args.command.clone(),
+                Arc::clone(&handle),
+                output.clone(),
+                args.description.clone(),
+                ctx.call_id.clone(),
+                Some(ctx.cwd.to_string_lossy().to_string()),
+                crate::TaskRegistration::background(args.detach),
+            );
+            sink.attach_background(&self.tasks, &id);
+            id
+        };
         let pump_handle = ctx
             .output_pump_slot
             .as_ref()
@@ -1557,6 +1645,7 @@ impl BashTool {
         ToolRunResult::new(
             true,
             background_prompt(
+                &self.tasks,
                 &existing,
                 &id,
                 output_file.as_deref(),
@@ -1862,26 +1951,12 @@ impl BashTool {
         args: &BashArgs,
         summary: String,
         immediate_bg: bool,
-        has_wait: bool,
-        timeout_ms: Option<u64>,
+        reservation: Option<crate::TaskReservation>,
+        timeout_ms: u64,
     ) -> ToolRunResult {
         let block_ms = args.block_until_ms.filter(|&ms| ms > 0);
         let live = if immediate_bg || block_ms.is_some() {
             Some(Arc::new(Mutex::new(String::new())))
-        } else {
-            None
-        };
-        let reservation = if immediate_bg || has_wait {
-            match self.reserve_task(ctx) {
-                Ok(res) => Some(res),
-                Err(err) => {
-                    return ToolRunResult::new(
-                        false,
-                        format!("failed to reserve background task capacity: {err}"),
-                        summary,
-                    );
-                }
-            }
         } else {
             None
         };
@@ -1910,9 +1985,7 @@ impl BashTool {
                 command,
                 ctx.cwd.clone(),
                 env,
-                timeout_ms
-                    .map(Duration::from_millis)
-                    .unwrap_or(Duration::MAX),
+                Duration::from_millis(timeout_ms),
                 ctx.execution_owner.clone(),
                 ctx.sandbox,
             );
@@ -1954,6 +2027,7 @@ impl BashTool {
                     return err.into_result(summary);
                 }
             };
+            let started = fg_sink.lock().unwrap().start_external(spawned.as_ref());
             if let Err(err) = announce_terminal(ctx, &spawned) {
                 spawned.request_kill();
                 let _ = spawned.kill().await;
@@ -1964,21 +2038,30 @@ impl BashTool {
                 return backend_spawn_failed(summary, *err);
             }
             if let Some(block_ms) = block_ms {
-                let deadline_at =
-                    timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
-                let step = tokio::select! {
-                    biased;
-                    exit = spawned.wait_completion() => BlockStep::Exited(exit),
-                    _ = ctx.cancel.cancelled() => BlockStep::Cancelled,
-                    _ = async {
-                        if let Some(at) = deadline_at {
-                            tokio::time::sleep_until(at).await;
-                        } else {
-                            std::future::pending::<()>().await;
+                let deadline_at = started + Duration::from_millis(timeout_ms);
+                let step = {
+                    let completion = spawned.wait_completion();
+                    tokio::pin!(completion);
+                    let candidate = tokio::select! {
+                        biased;
+                        exit = &mut completion => BlockStep::Exited(exit),
+                        _ = ctx.cancel.cancelled() => BlockStep::Cancelled,
+                        _ = tokio::time::sleep_until(deadline_at) => BlockStep::Deadline,
+                        _ = foreground_stall(&fg_sink, Some(spawned.as_ref()), args.detach) => BlockStep::Background,
+                        _ = tokio::time::sleep_until(started + Duration::from_millis(block_ms)) => BlockStep::Background,
+                    };
+                    if matches!(candidate, BlockStep::Background) {
+                        // A snapshot RPC can finish in the same poll as exit.
+                        tokio::select! {
+                            biased;
+                            exit = &mut completion => BlockStep::Exited(exit),
+                            _ = ctx.cancel.cancelled() => BlockStep::Cancelled,
+                            _ = std::future::ready(()) => if deadline_at <= tokio::time::Instant::now() {
+                                BlockStep::Deadline
+                            } else { candidate },
                         }
-                    } => BlockStep::Deadline,
-                    _ = tokio::time::sleep(Duration::from_millis(block_ms)) => {
-                        BlockStep::Background
+                    } else {
+                        candidate
                     }
                 };
                 let exit_result = match step {
@@ -1989,7 +2072,10 @@ impl BashTool {
                     }
                     BlockStep::Deadline => {
                         spawned.request_kill();
-                        spawned.wait_completion().await
+                        spawned.wait_completion().await.map(|mut result| {
+                            result.exit.timed_out = true;
+                            result
+                        })
                     }
                     BlockStep::Background => {
                         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
@@ -2002,7 +2088,7 @@ impl BashTool {
                                 spawned,
                                 output,
                                 fg_sink,
-                                timeout_ms,
+                                Some(deadline_at),
                             )
                             .await;
                     }
@@ -2019,7 +2105,7 @@ impl BashTool {
                             ForegroundFinish {
                                 ctx,
                                 command: &args.command,
-                                timeout_ms,
+                                timeout_ms: Some(timeout_ms),
                                 read_only_bash: ctx.read_only_bash,
                                 fg_sink: Some(fg_sink),
                             },
@@ -2057,7 +2143,7 @@ impl BashTool {
                     ForegroundFinish {
                         ctx,
                         command: &args.command,
-                        timeout_ms,
+                        timeout_ms: Some(timeout_ms),
                         read_only_bash: ctx.read_only_bash,
                         fg_sink: Some(fg_sink),
                     },
@@ -2077,6 +2163,7 @@ impl BashTool {
                 return err.into_result(summary);
             }
         };
+        let started = fg_sink.lock().unwrap().start_external(handle.as_ref());
         if let Err(err) = announce_terminal(ctx, &handle) {
             handle.request_kill();
             let _ = handle.kill().await;
@@ -2095,7 +2182,7 @@ impl BashTool {
             handle,
             output,
             fg_sink,
-            timeout_ms,
+            Some(started + Duration::from_millis(timeout_ms)),
         )
         .await
     }
@@ -2338,10 +2425,10 @@ impl Tool for BashTool {
                  Usage notes:\n\
                  - {scope_hint}\n\
                  - {runs_line} (use non-interactive flags like -y / --no-pager; never launch interactive TUIs or prompts such as `git rebase -i`).\n\
-                 - Timeout: optional ms up to 300000. Foreground defaults to 120000ms; commands using block_until_ms default to 10 hours total when timeout is omitted (explicit positive timeout caps total runtime end-to-end).\n\
+                 - Timeout: optional ms up to 300000. The default total limit is 10 hours. A positive timeout shortens it across foreground, background and output drain.\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
                  - Model-visible foreground output is truncated to 16KB (16384 bytes); when truncated and log storage is available, output is saved (up to 64MB) to a log file whose path is shown in the truncation notice (if available, use read_file with offset/limit).\n\
-                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. For long or unpredictable commands set block_until_ms to 30000 (30 seconds). {guidance} If available, check status with get_task_output and inspect the reported output_file with read_file.\n\
+                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. The default wait is 30000 ms (30 seconds). A suspected stall can return the task ID sooner. {guidance} If available, check status with get_task_output and inspect the reported output_file with read_file.\n\
                  - Concurrency: AST-verified read-only commands without unsafe startup env overrides (such as BASH_ENV/ENV) may run concurrently without mutating persisted shell state; background tasks release the execution lock."
             )
             .into()
@@ -2387,7 +2474,9 @@ impl Tool for BashTool {
                 );
             }
         }
-        if !self.can_background_bash {
+        if self.can_background_bash {
+            schema["properties"]["block_until_ms"]["default"] = serde_json::json!(30_000);
+        } else {
             if let Some(props) = schema
                 .get_mut("properties")
                 .and_then(serde_json::Value::as_object_mut)
@@ -2434,7 +2523,7 @@ impl Tool for BashTool {
         if args.detach {
             obj.insert("detach".into(), serde_json::Value::Bool(true));
         }
-        if let Some(block_until_ms) = args.block_until_ms {
+        if let Some(block_until_ms) = args.effective_block_ms(self.can_background_bash) {
             obj.insert("block_until_ms".into(), serde_json::json!(block_until_ms));
         }
         ClassifierProjection {
@@ -2445,31 +2534,26 @@ impl Tool for BashTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let summary = summary(&args);
-        if let Err(message) = args.validate(self.can_background_bash) {
-            return ToolRunResult::new(false, message, summary);
-        }
+        let args = match args.normalized(self.can_background_bash) {
+            Ok(args) => args,
+            Err(message) => return ToolRunResult::new(false, message, summary),
+        };
         let immediate_bg = args.block_until_ms == Some(0);
         let has_wait = args.block_until_ms.is_some_and(|ms| ms > 0);
-        let timeout_ms = match args.timeout {
-            Some(t) if t > 0 => Some(t.min(300_000)),
-            _ if !immediate_bg && !has_wait => Some(120_000),
-            _ => None,
+        let timeout_ms = if self.can_background_bash {
+            let cap = self
+                .background_max_runtime
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            args.timeout
+                .filter(|&ms| ms > 0)
+                .map_or(cap, |ms| ms.min(300_000).min(cap))
+        } else {
+            clamp_timeout(args.timeout)
         };
         if ctx.cancel.is_cancelled() {
             return ShellLaunchError::Cancelled.into_result(summary);
         }
-        if !self.backend.is_native()
-            || (ctx.approved_shell_environment.is_some()
-                && self.backend.native_shell_environment_backend().is_none())
-            || ctx.output_observer.is_some()
-            || ctx.terminal_observer.is_some()
-            || ctx.sandbox == crate::SandboxRequirement::Required
-        {
-            return self
-                .run_external(ctx, &args, summary, immediate_bg, has_wait, timeout_ms)
-                .await;
-        }
-
         let reservation = if immediate_bg || has_wait {
             match self.reserve_task(ctx) {
                 Ok(res) => Some(res),
@@ -2485,6 +2569,18 @@ impl Tool for BashTool {
             None
         };
 
+        if !self.backend.is_native()
+            || (ctx.approved_shell_environment.is_some()
+                && self.backend.native_shell_environment_backend().is_none())
+            || ctx.output_observer.is_some()
+            || ctx.terminal_observer.is_some()
+            || ctx.sandbox == crate::SandboxRequirement::Required
+        {
+            return self
+                .run_external(ctx, &args, summary, immediate_bg, reservation, timeout_ms)
+                .await;
+        }
+
         if immediate_bg {
             let reservation = reservation.unwrap();
             let (guard, rx_stdout, rx_stderr) = match self.spawn_native(ctx, &args.command, None) {
@@ -2497,17 +2593,14 @@ impl Tool for BashTool {
 
             let pgid = guard.pgid();
             let spawned_at = tokio::time::Instant::now();
-            let deadline_at = Some(
-                spawned_at
-                    + timeout_ms
-                        .map(Duration::from_millis)
-                        .unwrap_or(self.background_max_runtime),
-            );
+            let deadline_at = Some(spawned_at + Duration::from_millis(timeout_ms));
             let output = Arc::new(Mutex::new(String::new()));
             let pump_handle = ctx
                 .output_pump_slot
                 .as_ref()
                 .and_then(|slot| slot.lock().ok()?.take());
+            let mut reservation = reservation;
+            reservation.activity = Some(OutputActivity::at(spawned_at));
             let id = self.tasks.register_reserved_full(
                 reservation,
                 args.command.clone(),
@@ -2560,6 +2653,7 @@ impl Tool for BashTool {
             return ToolRunResult::new(
                 true,
                 background_prompt(
+                    &self.tasks,
                     &existing,
                     &id,
                     output_file.as_deref(),
@@ -2600,6 +2694,7 @@ impl Tool for BashTool {
                 }
             };
 
+        let spawned_at = tokio::time::Instant::now();
         let pgid = guard.pgid();
         let call_id = ctx
             .call_id
@@ -2607,18 +2702,13 @@ impl Tool for BashTool {
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let foreground_guard = self.registry.register_foreground(call_id, pgid);
 
-        let spawned_at = tokio::time::Instant::now();
-        let deadline_at = Some(
-            spawned_at
-                + timeout_ms
-                    .map(Duration::from_millis)
-                    .unwrap_or(self.background_max_runtime),
-        );
+        let deadline_at = Some(spawned_at + Duration::from_millis(timeout_ms));
         let output = Arc::new(Mutex::new(String::new()));
         let log_sink = Arc::new(Mutex::new(ForegroundOutputSink::new_foreground(
             self.tasks.log_store(),
-            !has_wait,
+            true,
         )));
+        log_sink.lock().unwrap().activity = Some(OutputActivity::at(spawned_at));
         let (stdout_task, stderr_task) = take_pipes(
             rx_stdout,
             rx_stderr,
@@ -2645,7 +2735,19 @@ impl Tool for BashTool {
                 _ = self.tasks.native_shutdown_requested() => WaitHandoff::Cancelled,
                 _ = &mut deadline_sleep => WaitHandoff::TimedOut,
                 res = wait_leader_unreaped(&mut guard, None) => WaitHandoff::Leader(res),
-                _ = tokio::time::sleep(block_dur) => WaitHandoff::Background,
+                _ = foreground_stall(&log_sink, None, args.detach) => WaitHandoff::Background,
+                _ = tokio::time::sleep_until(spawned_at + block_dur) => WaitHandoff::Background,
+            };
+            let wait = if matches!(wait, WaitHandoff::Background) {
+                if let Some(exit) = crate::process_group::poll_leader_unreaped(&mut guard) {
+                    WaitHandoff::Leader(exit)
+                } else if deadline_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
+                    WaitHandoff::TimedOut
+                } else {
+                    wait
+                }
+            } else {
+                wait
             };
             drop(foreground_guard);
 
@@ -2727,7 +2829,7 @@ impl Tool for BashTool {
                             .finalize_foreground_prompt(
                                 &log_sink,
                                 combined,
-                                &with_notes(self.timeout_message(timeout_ms)),
+                                &with_notes(format!("timeout after {timeout_ms}ms")),
                                 false,
                             )
                             .await;
@@ -2798,7 +2900,7 @@ impl Tool for BashTool {
                         stdout_task,
                         stderr_task,
                         &output,
-                        self.timeout_message(timeout_ms),
+                        format!("timeout after {timeout_ms}ms"),
                     )
                     .await;
                     drop(state_file);
@@ -2832,19 +2934,23 @@ impl Tool for BashTool {
                         .output_pump_slot
                         .as_ref()
                         .and_then(|slot| slot.lock().ok()?.take());
-                    let id = self.tasks.register_reserved_full(
-                        reservation,
-                        args.command.clone(),
-                        pgid,
-                        output.clone(),
-                        args.description.clone(),
-                        ctx.call_id.clone(),
-                        Some(ctx.cwd.to_string_lossy().to_string()),
-                        crate::TaskRegistration::background(args.detach),
-                    );
-                    {
-                        log_sink.lock().unwrap().attach_background(&self.tasks, &id);
-                    }
+                    let id = {
+                        let mut sink = log_sink.lock().unwrap();
+                        let mut reservation = reservation;
+                        reservation.activity = sink.activity.take();
+                        let id = self.tasks.register_reserved_full(
+                            reservation,
+                            args.command.clone(),
+                            pgid,
+                            output.clone(),
+                            args.description.clone(),
+                            ctx.call_id.clone(),
+                            Some(ctx.cwd.to_string_lossy().to_string()),
+                            crate::TaskRegistration::background(args.detach),
+                        );
+                        sink.attach_background(&self.tasks, &id);
+                        id
+                    };
                     let existing = output.lock().expect("task output").clone();
                     let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
 
@@ -2876,6 +2982,7 @@ impl Tool for BashTool {
                     return ToolRunResult::new(
                         true,
                         background_prompt(
+                            &self.tasks,
                             &existing,
                             &id,
                             output_file.as_deref(),
@@ -2976,7 +3083,7 @@ impl Tool for BashTool {
                         .finalize_foreground_prompt(
                             &log_sink,
                             combined,
-                            &with_notes(self.timeout_message(timeout_ms)),
+                            &with_notes(format!("timeout after {timeout_ms}ms")),
                             false,
                         )
                         .await;
@@ -3046,7 +3153,7 @@ impl Tool for BashTool {
                     stdout_task,
                     stderr_task,
                     &output,
-                    self.timeout_message(timeout_ms),
+                    format!("timeout after {timeout_ms}ms"),
                 )
                 .await;
                 drop(state_file);
@@ -3079,4 +3186,50 @@ enum BlockStep {
     Cancelled,
     Deadline,
     Background,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_clock_spill_and_buffer_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::TaskLogStore::new_persistent(dir.path().join("logs.jsonl"), Default::default())
+                .unwrap(),
+        );
+        let tasks = Arc::new(TaskRegistry::new().with_log_store(store.clone()));
+        for len in [4, MAX_DISPLAY_BYTES + 1] {
+            let mut reservation = tasks.reserve_capacity().unwrap();
+            let mut sink = ForegroundOutputSink::new_foreground(Some(store.clone()), true);
+            let start = tokio::time::Instant::now();
+            sink.activity = Some(OutputActivity::at(start));
+            tokio::time::advance(Duration::from_secs(10)).await;
+            let bytes = vec![b'x'; len];
+            sink.push(&bytes);
+            assert_eq!(sink.is_spilled(), len > MAX_DISPLAY_BYTES);
+            tokio::time::advance(Duration::from_secs(20)).await;
+            reservation.activity = sink.activity.take();
+            let id =
+                tasks.register_reserved(reservation, "fixture".into(), 1, Default::default(), None);
+            sink.attach_background(&tasks, &id);
+            let wait = tasks
+                .wait_all_with_reason(std::slice::from_ref(&id), 150000, &CancellationToken::new())
+                .await;
+            let p = wait.items[0].progress.unwrap();
+            assert_eq!(wait.items[0].reason, crate::WaitReason::SuspectedStall);
+            assert_eq!(
+                (p.elapsed_ms, p.idle_ms, p.output_bytes, p.progress_version),
+                (130000, 120000, len as u64, 1)
+            );
+            tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+            store.flush().await.unwrap();
+            assert_eq!(
+                std::fs::read(store.log_path_for(&id).unwrap()).unwrap(),
+                bytes
+            );
+        }
+        store.quiesce_for_delete().await;
+    }
 }

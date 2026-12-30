@@ -2184,11 +2184,21 @@ async fn promotion_buffer_loss_is_reported_and_keeps_a_contiguous_prefix() {
         .unwrap(),
     );
     let tool = fg_tool();
-    tool.tasks.set_log_store(store.clone());
-    let started = tool.run(&ctx(dir.path()), BashArgs {
+    // A persistent store present at spawn now spills directly. Attach it
+    // after the first bytes to exercise the bounded fallback buffer.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let context = ctx(dir.path()).with_output(Some(tx));
+    let args = BashArgs {
         command: "python3 -c 'import sys,time; sys.stdout.write(\"a\"*5000000); sys.stdout.flush(); time.sleep(1); print(\"AFTER\")'".into(),
         timeout: Some(5000), description: None, detach: false, block_until_ms: Some(500),
-    }).await;
+    };
+    let (started, ()) = tokio::join!(tool.run(&context, args), async {
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tool.tasks.set_log_store(store.clone());
+    });
     let id = task_id(&started.prompt_text);
     let snap = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -3836,4 +3846,149 @@ async fn bg_contract_wait_evidence_mixed() {
     assert_eq!(late_get.exit_code, Some(7));
     assert_eq!(late_get.reason, WaitReason::Completed);
     assert!(expired.terminal.is_none() && expired.visible_proof.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_native_handoff() {
+    for (block, at, early) in [
+        (None, 30, false),
+        (None, 30, true),
+        (Some(0), 0, false),
+        (Some(200000), 120, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = fg_tool();
+        tool.state = Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().into(),
+        )));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let context = ctx(dir.path()).with_output(Some(tx));
+        let mut args: BashArgs =
+            serde_json::from_value(serde_json::json!({"command":"sleep 300"})).unwrap();
+        args.block_until_ms = block;
+        if early {
+            args.command = "while [ ! -f go ]; do sleep 0.01; done; echo early; sleep 300".into();
+        }
+        let start = tokio::time::Instant::now();
+        let run = tool.run(&context, args);
+        tokio::pin!(run);
+        if early {
+            tokio::select! { biased; _=&mut run=>panic!("early exit"), _=tokio::time::sleep(Duration::from_secs(10))=>{} }
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            let limit = Instant::now() + Duration::from_secs(3);
+            while rx.try_recv().is_err() {
+                assert!(Instant::now() < limit);
+                tokio::task::yield_now().await;
+            }
+        }
+        let result = tokio::time::timeout_at(start + Duration::from_secs(at + 1), &mut run).await;
+        let elapsed = start.elapsed().as_secs();
+        let mut first = None;
+        if result.is_ok() && at < 120 {
+            first = Some(
+                tool.tasks
+                    .wait_all_with_reason(&tool.tasks.known_ids(), 150000, &context.cancel)
+                    .await,
+            );
+        }
+        let alert_time = start.elapsed().as_secs();
+        tokio::time::resume();
+        if result.is_err() {
+            context.cancel.cancel();
+            let _ = run.await;
+        }
+        tool.tasks.kill_all().await;
+        let result = result.expect("missing handoff");
+        assert_eq!(elapsed, at);
+        assert_eq!(tool.tasks.known_ids(), [task_id(&result.prompt_text)]);
+        if let Some(batch) = first {
+            assert_eq!(batch.items[0].reason, tools::WaitReason::SuspectedStall);
+            assert_eq!(alert_time, if early { 130 } else { 120 });
+        } else {
+            let idle = result
+                .prompt_text
+                .lines()
+                .find_map(|line| line.strip_prefix("idle_ms: "))
+                .unwrap_or_else(|| panic!("{}", result.prompt_text))
+                .parse::<u64>()
+                .unwrap();
+            // Resuming the OS clock for cleanup can leave a fractional timer tick.
+            assert!((120000..=120001).contains(&idle), "{}", result.prompt_text);
+        }
+        tokio::time::pause();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_native_heartbeat_and_compile() {
+    for heartbeat in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = fg_tool();
+        tool.state = Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().into(),
+        )));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let context = ctx(dir.path()).with_output(Some(tx));
+        let cmd = if heartbeat {
+            "for i in 1 2 3 4 5 6; do while [ ! -f beat$i ]; do sleep 0.01; done; echo same >&2; done"
+        } else {
+            "while [ ! -f release ]; do sleep 0.01; done"
+        };
+        let start = tokio::time::Instant::now();
+        let result = tool
+            .run(
+                &context,
+                serde_json::from_value(serde_json::json!({"command":cmd})).unwrap(),
+            )
+            .await;
+        let ids = tool.tasks.known_ids();
+        assert_eq!(start.elapsed().as_secs(), 30, "{}", result.prompt_text);
+        assert_eq!(ids.len(), 1);
+        if heartbeat {
+            for i in 1..=6 {
+                tokio::time::sleep_until(start + Duration::from_secs(60 * i)).await;
+                std::fs::write(dir.path().join(format!("beat{i}")), "").unwrap();
+                let limit = Instant::now() + Duration::from_secs(3);
+                while rx.try_recv().is_err() {
+                    assert!(Instant::now() < limit);
+                    tokio::task::yield_now().await;
+                }
+                let poll = tool
+                    .tasks
+                    .wait_all_with_reason(&ids, 0, &context.cancel)
+                    .await;
+                if let Some(p) = poll.items[0].progress {
+                    assert_eq!((p.stall_count, p.output_bytes), (0, 5 * i));
+                }
+            }
+        } else {
+            let alert = tool
+                .tasks
+                .wait_all_with_reason(&ids, 150000, &context.cancel)
+                .await;
+            assert_eq!(alert.items[0].reason, tools::WaitReason::SuspectedStall);
+            assert_eq!(start.elapsed().as_secs(), 120);
+        }
+        let wait = tool
+            .tasks
+            .wait_all_with_reason(&ids, 60000, &context.cancel);
+        tokio::pin!(wait);
+        if !heartbeat {
+            tokio::select! { biased; _=&mut wait=>panic!("repeated alert"), _=tokio::time::sleep(Duration::from_secs(45))=>{} }
+            std::fs::write(dir.path().join("release"), "").unwrap();
+        }
+        // Let the OS reap and drain without auto-advancing the paused clock.
+        let elapsed = start.elapsed().as_secs();
+        tokio::time::resume();
+        let done = wait.await;
+        assert_eq!(elapsed, if heartbeat { 360 } else { 165 });
+        assert_eq!(done.items[0].reason, tools::WaitReason::Completed);
+        assert_eq!(
+            done.items[0].snapshot.as_ref().unwrap().status,
+            tools::TaskStatus::Exited(0)
+        );
+        tokio::time::pause();
+    }
 }

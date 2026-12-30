@@ -224,6 +224,16 @@ fn legacy_digest(name: &str) -> Option<&'static str> {
     })
 }
 
+// Exact native declarations with detach before the 30-second default.
+fn prior_full_bash(digest: &str) -> bool {
+    matches!(
+        digest,
+        "da7b7bc25a570d17b142159481ccbd1ae79b15fed13b1b0e96f2bb11bac52b74"
+            | "9d6ed71ae012838815aaee36f9b61775f6668ad20423d1974c37046506a7a49f"
+            | "7aedd895c2b307dc58162413f8f92bd1a12b453284a392f88ba31cf757452acc"
+    )
+}
+
 fn legacy_origin(spec: &protocol::ToolSpec) -> OriginClass {
     if tools::is_valid_mcp_qualified_tool_name(&spec.name) {
         return OriginClass::Mcp;
@@ -232,9 +242,12 @@ fn legacy_origin(spec: &protocol::ToolSpec) -> OriginClass {
         // Complete native declarations only: pre-detach, then the conditional
         // schema with wake on, wake off, or the migrated pre-detach description.
         tools::matches_legacy_bash(spec)
+            || prior_full_bash(&declaration_digest(spec))
             || matches!(
                 declaration_digest(spec).as_str(),
-                "714b7f707a2698334e28fc310263c247c7e59b85cc316f6eda2f362dd57f97e8"
+                "72a93bbbcbd3b165e24fb89a5f430d3ed94da9c07d8db8b8870888efce6b9265"
+                    | "6cc77dd3e4ba7ff09318fdbd19101b70048ca03235f6c014a7a47455bb4ff8af"
+                    | "714b7f707a2698334e28fc310263c247c7e59b85cc316f6eda2f362dd57f97e8"
                     | "2a09d94c595bffbb83c28b3ae32dbb375524d5527095a3e3e3e2a12d67eacca0"
                     | "a6fd5599e663f1cb30a030c201085a4233cdc162c83162b1222fbdd351ad58a9"
             )
@@ -257,22 +270,17 @@ fn matches_prior_bash_digest(spec: &protocol::ToolSpec, expected: &str) -> bool 
         finish_policy: tools::FinishPolicy::ChildBlock,
     };
     let mut parent = spec.clone();
-    if Some(expected) == legacy_digest("bash") {
-        let Some(props) = parent.parameters["properties"].as_object_mut() else {
-            return false;
-        };
-        if props.remove("detach").is_none() {
-            return false;
-        }
-        parent.description = parent.description.replacen(
-            &format!(
-                "For long or unpredictable commands set block_until_ms to 30000 (30 seconds). {} ",
-                child.guidance()
-            ),
-            "",
-            1,
-        );
-        return tools::matches_legacy_bash(&parent) && declaration_digest(&parent) == expected;
+    if Some(expected) == legacy_digest("bash")
+        || prior_full_bash(expected)
+        || matches!(
+            expected,
+            "714b7f707a2698334e28fc310263c247c7e59b85cc316f6eda2f362dd57f97e8"
+                | "2a09d94c595bffbb83c28b3ae32dbb375524d5527095a3e3e3e2a12d67eacca0"
+        )
+    {
+        // Pair pinned native history only with the complete current native child.
+        return declaration_digest(spec)
+            == "3c6e4b40f87282e35946edb9a4601b8c5ccad510d98a9bb2849b8bf9912a31b7";
     }
 
     let awake = tools::BackgroundTaskPolicy {
@@ -1058,6 +1066,53 @@ mod tests {
                 .unwrap();
             entry.digest = definition_fingerprint("unverified");
             assert!(changed.verified_deferred_tasks(&child).is_none());
+        }
+    }
+
+    #[test]
+    fn bg_p0_clock_prior_full_bash_declarations() {
+        let child = tools::ToolBridge::mvp()
+            .with_background_policy(tools::BackgroundTaskPolicy {
+                can_background_bash: true,
+                auto_wake: false,
+                finish_policy: tools::FinishPolicy::ChildBlock,
+            })
+            .snapshot();
+        let current = child.get("bash").unwrap().tool.definition();
+        for (wake, digest) in [
+            (
+                true,
+                "da7b7bc25a570d17b142159481ccbd1ae79b15fed13b1b0e96f2bb11bac52b74",
+            ),
+            (
+                false,
+                "9d6ed71ae012838815aaee36f9b61775f6668ad20423d1974c37046506a7a49f",
+            ),
+        ] {
+            let mut old: protocol::ToolSpec =
+                serde_json::from_str(include_str!("../../../tools/src/bash-2e2d3051.json"))
+                    .unwrap();
+            old.parameters["properties"]["detach"] =
+                current.parameters["properties"]["detach"].clone();
+            let policy = tools::BackgroundTaskPolicy {
+                can_background_bash: true,
+                auto_wake: wake,
+                finish_policy: if wake {
+                    tools::FinishPolicy::InteractiveRoot
+                } else {
+                    tools::FinishPolicy::ChildBlock
+                },
+            };
+            old.description = old.description.replace("If available, check", &format!("For long or unpredictable commands set block_until_ms to 30000 (30 seconds). {} If available, check",policy.guidance()));
+            assert_eq!(declaration_digest(&old), digest);
+            assert_eq!(legacy_origin(&old), OriginClass::Builtin);
+            assert!(matches_prior_bash_digest(&current, digest));
+            old.description.push('!');
+            assert_eq!(legacy_origin(&old), OriginClass::Unknown);
+            assert!(!matches_prior_bash_digest(
+                &current,
+                &declaration_digest(&old)
+            ));
         }
     }
 

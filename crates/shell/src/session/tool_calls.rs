@@ -692,6 +692,7 @@ fn review_action_key(
     name: &str,
     args: &serde_json::Value,
     shell: Option<&ShellApprovalEvidence>,
+    can_background: bool,
 ) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(name.as_bytes());
@@ -706,7 +707,7 @@ fn review_action_key(
             digest.update(command.command.as_bytes());
             digest.update([
                 0,
-                u8::from(command.block_until_ms.is_some()),
+                u8::from(command.effective_block_ms(can_background).is_some()),
                 u8::from(command.detach),
             ]);
             return digest.finalize().into();
@@ -5546,6 +5547,7 @@ async fn preflight_one_with_trust(
                     &effective_name,
                     args,
                     shell_approval.as_ref().map(|s| &s.evidence),
+                    ctx.bridge.can_background_bash(),
                 );
                 let history = &ctx.pending_approval_guidance;
                 let fallback = recovery
@@ -7051,10 +7053,7 @@ async fn execute_prepared_attempt(
             // A detached command's output outlives this turn. Its failure
             // needs task-specific attribution, not the current turn's flag.
             stop_on_unfit: matches!(prepared.origin, ToolOrigin::Builtin)
-                && prepared
-                    .args
-                    .get("block_until_ms")
-                    .is_none_or(serde_json::Value::is_null),
+                && !ctx.bridge.can_background_bash(),
         };
         let tool_ctx = tool_ctx.with_output_observer(Arc::new(output));
         let bytes = std::mem::size_of::<TerminalEventObserver>()
@@ -9905,7 +9904,7 @@ pub(super) mod tests {
             .ok()
             .unwrap();
         assert_eq!(first.fingerprint, rebuilt.fingerprint);
-        let key = super::review_action_key("bash", &args, Some(&first));
+        let key = super::review_action_key("bash", &args, Some(&first), true);
         args["detach"] = serde_json::json!(false);
         let ordinary =
             super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
@@ -9915,7 +9914,7 @@ pub(super) mod tests {
         assert_ne!(first.fingerprint, ordinary.fingerprint);
         assert_ne!(
             key,
-            super::review_action_key("bash", &args, Some(&ordinary))
+            super::review_action_key("bash", &args, Some(&ordinary), true)
         );
         args["detach"] = serde_json::json!(true);
         args.as_object_mut().unwrap().remove("block_until_ms");

@@ -270,9 +270,11 @@ Use `/tasks` to inspect output or stop a running task. The agent chooses how lon
 
 | `block_until_ms` | Behavior | Default total time limit |
 | --- | --- | --- |
-| Omitted | Stay in the foreground. `detach: true` is invalid. | 120000 ms (2 minutes) |
+| Omitted | Wait up to 30 seconds, then move to the background if still running. `detach: true` requires an explicit wait. | 10 hours |
 | `0` | Start in the background immediately. | 10 hours |
 | Positive | Wait that many milliseconds, then move to the background only if still running. | 10 hours |
+
+Foreground-only roles keep the 120-second default and reject explicit `block_until_ms`. When background execution is available, a new stall alert can return a task ID before the requested wait ends. Silence is measured from command start or the last new output, including foreground time.
 
 A positive Bash `timeout` (up to 300000 ms) covers the entire command, including foreground time and output draining. Moving to the background does not restart the clock.
 
@@ -281,7 +283,7 @@ A positive Bash `timeout` (up to 300000 ms) covers the entire command, including
 For tests or builds, leave `detach` at its default of `false`. For example, these Bash arguments give a test run 30 seconds in the foreground. Choose an interval that suits the command.
 
 ```json
-{"command":"cargo test","block_until_ms":30000}
+{"command":"cargo test"}
 ```
 
 If Bash returns a `task_id`, use it in `get_task_output`. Replace the example ID with the returned value.

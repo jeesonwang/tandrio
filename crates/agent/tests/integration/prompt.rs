@@ -1078,7 +1078,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
     assert!(!bash_only_bundle.system_prompt.contains("foreground only"));
     assert!(bash_only_bundle
         .system_prompt
-        .contains("set `block_until_ms` by default"));
+        .contains("waits up to 30 seconds by default"));
     assert!(bash_only_bundle.system_prompt.contains("`30000`"));
     assert!(bash_only_bundle
         .system_prompt
