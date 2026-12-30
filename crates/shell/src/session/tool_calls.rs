@@ -719,7 +719,6 @@ fn review_action_key(
             digest.update([
                 0,
                 u8::from(command.effective_block_ms(can_background).is_some()),
-                u8::from(command.detach),
             ]);
             return digest.finalize().into();
         }
@@ -10016,7 +10015,7 @@ pub(super) mod tests {
         .await;
         let cancel = CancellationToken::new();
         let tool_ctx = tools::ToolContext::new(ctx.cwd.clone(), cancel.clone());
-        let mut args = serde_json::json!({"command":"true", "block_until_ms":0, "detach":true});
+        let mut args = serde_json::json!({"command":"true", "block_until_ms":0});
         let first = super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
             .await
             .ok()
@@ -10027,7 +10026,16 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(first.fingerprint, rebuilt.fingerprint);
         let key = super::review_action_key("bash", &args, Some(&first), true);
-        args["detach"] = serde_json::json!(false);
+        for value in [false, true] {
+            args["detach"] = serde_json::json!(value);
+            assert!(
+                super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
+                    .await
+                    .is_err()
+            );
+        }
+        args.as_object_mut().unwrap().remove("detach");
+        args["command"] = serde_json::json!("false");
         let ordinary =
             super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel)
                 .await

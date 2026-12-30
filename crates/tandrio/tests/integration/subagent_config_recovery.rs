@@ -2377,7 +2377,7 @@ fork_turns = "all"
         for text in [&system, &bash.description] {
             assert!(
                 text.contains("Completion will not wake this session")
-                    && text.contains("detach=true")
+                    && !text.contains("detach")
                     && text.contains("30000"),
                 "{text}"
             );
@@ -2776,7 +2776,7 @@ fork_turns = "all"
             );
             if case_name.ends_with("_all_full") {
                 let bash = reqs[0].tools.iter().find(|s| s.name == "bash").unwrap();
-                assert_eq!(bash.parameters["properties"]["detach"]["type"], "boolean");
+                assert!(bash.parameters["properties"].get("detach").is_none());
                 let contracts = reqs[0].items.iter().filter(|item| {
                     matches!(item, ConversationItem::SystemReminder(r)
                         if r.content.contains("Completion will not wake this session")
@@ -2788,7 +2788,7 @@ fork_turns = "all"
             if case_name == "live_all_full" && legacy_fork {
                 assert!(reqs[0].items.iter().any(|item| {
                     matches!(item, ConversationItem::SystemReminder(r)
-                        if r.content.contains("detach=true") && r.content.contains("Parent task IDs"))
+                        if r.content.contains("Only interactive roots") && r.content.contains("Parent task IDs"))
                 }));
                 let legacy: serde_json::Value =
                     serde_json::from_slice(include_bytes!("../fixtures/fork-2e2d3051.json"))
@@ -2809,22 +2809,28 @@ fork_turns = "all"
                         .map(|s| s["name"].as_str().unwrap())
                         .collect::<Vec<_>>()
                 );
-                let mut bash = reqs[0]
+                let bash = reqs[0]
                     .tools
                     .iter()
                     .find(|s| s.name == "bash")
                     .unwrap()
                     .clone();
-                bash.parameters["properties"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("detach");
                 for key in ["if", "then"] {
                     assert!(bash.parameters.get(key).is_none(), "{key}");
                 }
                 assert_eq!(
-                    serde_json::to_value(bash).unwrap(),
-                    *tools.iter().find(|s| s["name"] == "bash").unwrap()
+                    bash,
+                    tools::ToolBridge::mvp()
+                        .with_background_policy(tools::BackgroundTaskPolicy {
+                            can_background_bash: true,
+                            auto_wake: false,
+                            finish_policy: tools::FinishPolicy::ChildBlock
+                        })
+                        .snapshot()
+                        .get("bash")
+                        .unwrap()
+                        .tool
+                        .definition()
                 );
                 continue;
             }

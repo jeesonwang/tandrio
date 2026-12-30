@@ -270,7 +270,7 @@ Use `/tasks` to inspect output or stop a running task. The agent chooses how lon
 
 | `block_until_ms` | Behavior | Default total time limit |
 | --- | --- | --- |
-| Omitted | Wait up to 30 seconds, then move to the background if still running. `detach: true` requires an explicit wait. | 10 hours |
+| Omitted | Wait up to 30 seconds, then move to the background if still running. | 10 hours |
 | `0` | Start in the background immediately. | 10 hours |
 | Positive | Wait that many milliseconds, then move to the background only if still running. | 10 hours |
 
@@ -282,7 +282,7 @@ Bash uses the confirmed process start when the backend provides one. For a remot
 
 ### Verify a test run
 
-For tests or builds, leave `detach` at its default of `false`. For example, these Bash arguments give a test run 30 seconds in the foreground. Choose an interval that suits the command.
+For example, these Bash arguments give a test run 30 seconds in the foreground. Choose an interval that suits the command.
 
 ```json
 {"command":"cargo test"}
@@ -296,7 +296,7 @@ If Bash returns a `task_id`, use it in `get_task_output`. Replace the example ID
 
 This example waits up to 60 seconds for all listed tasks (up to 20 IDs). Omitting `timeout` or setting it to `0` gives a snapshot. Choose a wait based on how long the work normally takes. Check each final status and exit code before reporting success. A successful query can show `exit: 7`, which means the command failed. For more output, use `read_file` on the returned `output_file` when available. Wait before reading generated files or writing to the same build directory. Background work can continue changing the workspace even after `/rewind`, which rolls back conversation history without stopping processes or restoring files.
 
-For ordinary background commands, 120 seconds without new output triggers a `suspected_stall` alert. This can end a blocking query early. Other running tasks in the same query show `peer_stalled`. New output restarts the quiet interval. The alert count stays with the command across turns. Detached services are exempt. A query that expires after new output since the previous blocking observation reports `deadline_with_output`. Concurrent waiters each receive the alert. A non-blocking snapshot does not consume it.
+For ordinary background commands, 120 seconds without new output triggers a `suspected_stall` alert. This can end a blocking query early. Other running tasks in the same query show `peer_stalled`. New output restarts the quiet interval. The alert count stays with the command across turns. A query that expires after new output since the previous blocking observation reports `deadline_with_output`. Concurrent waiters each receive the alert. A non-blocking snapshot does not consume it.
 
 For snapshot-only ACP terminals, Tandrio checks progress every 30 seconds and samples again before a conditional stop. An unavailable, incomplete or timed-out snapshot yields `progress_unknown`. Treat that as insufficient evidence of a hang.
 
@@ -306,21 +306,23 @@ A wait can expire or be cancelled just before Tandrio reads an exit status. If t
 
 ### Keep a development server running
 
-For a dev server intended to run across turns, the agent can call Bash with these arguments.
+Start a development server in the interactive root session with these Bash arguments.
 
 ```json
-{"command":"npm run dev","block_until_ms":0,"detach":true}
+{"command":"npm run dev","block_until_ms":0}
 ```
 
-`detach` also works with a positive `block_until_ms`. It exempts the service from the end-of-turn check only if the command moves to the background. Use `get_task_output({"task_ids":["b-42"],"timeout":0})` with the returned ID to inspect the startup log. Check readiness separately, for example by requesting the service’s health endpoint. Keep the task ID and stop the service with `kill_task` when finished. See [Services owned by a child](subagents.md#services-owned-by-a-child).
+Bash rejects both boolean values of the retired `detach` argument before launch. Use `get_task_output({"task_ids":["b-42"],"timeout":0})` with the returned ID to inspect the startup log. Check readiness separately, for example by requesting the service’s health endpoint. Keep the task ID and stop the service with `kill_task` when finished. See [Background tasks and services](subagents.md#background-tasks-and-services).
 
 ### When a turn ends
 
-Interactive and ACP root sessions follow the same wake-up setting. By default, a completed background command can wake an eligible idle root session. One wake can report both ordinary and detached tasks, up to 16 entries or 16 KiB. With [automatic wake-up](configuration.md#background-tasks) disabled, including in child sessions and headless runs, the model must receive ordinary tasks’ final results before finishing. Tandrio can remind it up to 3 times in that turn. If verification remains incomplete or the model fails to provide a fresh report after a rejected answer, Tandrio reports an error. An earlier streamed answer may be superseded.
+Interactive and ACP roots can end a turn with unresolved tasks even when [automatic wake-up](configuration.md#background-tasks) is disabled. Report a ready service as still running. By default, completion can wake an eligible idle root. Check late results before claiming success.
+
+Children and headless roots must review final results before finishing. Each premature answer triggers one reminder listing all outstanding tasks in the same turn. Waiting and querying never trigger these reminders. The usual turn and repeated-call limits still apply. An earlier streamed answer may be superseded.
 
 If Tandrio restarts and can no longer manage a command, the next request can receive an interruption warning. The original process may still be running. Check its effects before retrying. Once the model receives the warning, the task no longer blocks later turns. Its result remains unverified.
 
-Headless `-p` runs one turn. If the prompt is rejected before sampling starts, Tandrio reports the error on `stderr` and exits with code 1. A normal answer goes to `stdout`. Slow progress output on `stderr` preserves an already queued completion for the same prompt. A verification error leaves the proposed answer off `stdout`, prints the reason and task list to `stderr` and exits with code 1. Detached services appear on `stderr` when still running or finished with an unread result. On exit Tandrio attempts to stop tasks across the entire agent tree, including detached services. Unconfirmed cleanup also changes a successful exit to code 1.
+Headless `-p` runs one turn. If the prompt is rejected before sampling starts, Tandrio reports the error on `stderr` and exits with code 1. A normal answer goes to `stdout`. Slow progress output on `stderr` preserves an already queued completion for the same prompt. A verification error leaves the proposed answer off `stdout`, prints the reason and task list to `stderr` and exits with code 1. Legacy detached services appear on `stderr` when still running or finished with an unread result. On exit Tandrio attempts to stop tasks across the entire agent tree, including detached services. Unconfirmed cleanup also changes a successful exit to code 1.
 
 The TUI and ACP display the host’s task report separately from the agent’s reply. Check the owner and task ID before following up. If Tandrio cannot verify the origin of a restored task, it warns you and excludes that task from verification. Inspect it in `/tasks` before relying on its results.
 

@@ -3474,6 +3474,8 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     let rec_started = Arc::new(Notify::new());
     let rec_release = Arc::new(Notify::new());
 
+    let legacy = Arc::new(Notify::new());
+    let release_legacy = Arc::new(Notify::new());
     let h = TreeHarness::new_with_actor_batches(
         4,
         WaitBounds::default(),
@@ -3502,12 +3504,16 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
                                 vec![ToolCall {
                                     id: "tc-rec-bg".to_string(),
                                     name: "bash".to_string(),
-                                    arguments: r#"{"command":"echo recovery-bg-ready && sleep 30","detach":true,"block_until_ms":0}"#.to_string(),
+                                    arguments: r#"{"command":"echo recovery-bg-ready && sleep 30","block_until_ms":0}"#.to_string(),
                                 }],
                             ),
                         ]),
                     }]),
-                    completed_text_response("recovery-started-bg"),
+                    ScriptedResponse::AtRequestStart {
+                        started: legacy.clone(),
+                        release: release_legacy.clone(),
+                        response: Box::new(completed_text_response("recovery-started-bg")),
+                    },
                     ScriptedResponse::Gated {
                         started: Arc::clone(&rec_started),
                         release: Arc::clone(&rec_release),
@@ -3586,6 +3592,19 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         )
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), legacy.notified())
+        .await
+        .unwrap();
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/build/recovery")
+        .unwrap();
+    h.child_handles.lock().unwrap()[&sid]
+        .bridge()
+        .unwrap()
+        .tasks
+        .restore_legacy_services_for_test(1);
+    release_legacy.notify_one();
     wait_for_status(
         &h.manager,
         &h.root_id,
@@ -4261,6 +4280,8 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
 
     let alpha_started = Arc::new(Notify::new());
     let alpha_release = Arc::new(Notify::new());
+    let legacy = Arc::new(Notify::new());
+    let release_legacy = Arc::new(Notify::new());
     let h = TreeHarness::new_with_actor_batches(
         4,
         WaitBounds {
@@ -4282,12 +4303,16 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
                                 vec![ToolCall {
                                     id: "tc-build-bg".to_string(),
                                     name: "bash".to_string(),
-                                    arguments: r#"{"command":"echo build-bg && sleep 30","detach":true,"block_until_ms":0}"#.to_string(),
+                                    arguments: r#"{"command":"echo build-bg && sleep 30","block_until_ms":0}"#.to_string(),
                                 }],
                             ),
                         ]),
                     }]),
-                    completed_text_response("build-bg-started"),
+                    ScriptedResponse::AtRequestStart {
+                        started: legacy.clone(),
+                        release: release_legacy.clone(),
+                        response: Box::new(completed_text_response("build-bg-started")),
+                    },
                     ScriptedResponse::Events(vec![SamplingEvent::Completed {
                         request_id: String::new(),
                         response: ConversationResponse::with_items(vec![
@@ -4369,6 +4394,16 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
         )
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), legacy.notified())
+        .await
+        .unwrap();
+    let sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    h.child_handles.lock().unwrap()[&sid]
+        .bridge()
+        .unwrap()
+        .tasks
+        .restore_legacy_services_for_test(1);
+    release_legacy.notify_one();
     wait_for_status(
         &h.manager,
         &h.root_id,
@@ -7304,6 +7339,8 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
 
     let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> = Arc::new(Mutex::new(HashMap::new()));
     let refs_obs = Arc::clone(&child_refs);
+    let launched = Arc::new(Notify::new());
+    let review = Arc::new(Notify::new());
     let child_batches: Arc<
         Mutex<std::collections::HashMap<String, VecDeque<Vec<ScriptedResponse>>>>,
     > = Arc::new(Mutex::new(std::collections::HashMap::from([
@@ -7314,14 +7351,17 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
                     "c-bg-bash",
                     "bash",
                     serde_json::json!({
-                        // This turn reports launch only. The host below waits
-                        // for terminal output and checks the inherited cap.
+                        // The worker must observe the exit before completing.
                         "command": "printf '%01024d' 0",
                         "block_until_ms": 0,
-                        "detach": true
                     }),
                 )]),
-                completed_text_response("worker-bg-launched"),
+                ScriptedResponse::AtRequestStart {
+                    started: launched.clone(),
+                    release: review.clone(),
+                    response: Box::new(completed_text_response("worker-bg-launched")),
+                },
+                completed_text_response("worker-bg-reviewed"),
             ]]),
         ),
         (
@@ -7388,29 +7428,12 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
         .cleanup_coordinator()
         .manager()
         .expect("SubagentBoot auto-loaded and bound");
-    wait_for_status(
-        &manager,
-        &root_handle.session_id(),
-        "/root/worker",
-        AgentStatus::Completed,
-    )
-    .await;
-    wait_for_status(
-        &manager,
-        &root_handle.session_id(),
-        "/root/victim",
-        AgentStatus::Completed,
-    )
-    .await;
-
+    tokio::time::timeout(Duration::from_secs(5), launched.notified())
+        .await
+        .unwrap();
     let worker_sid = manager
         .resolve_target(&root_handle.session_id(), "/root/worker")
         .unwrap();
-    let worker_ref = child_refs.lock().unwrap()[&worker_sid].clone();
-    let child_snap = worker_ref.snapshot_for_fork().await.unwrap().child_config;
-    assert_eq!(child_snap.max_turns, 100);
-    assert_eq!(child_snap.reload_spec.max_turns, 100);
-
     // Wait for child's background bash task to finish so log size cap (256 bytes) is observable.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let task_snap = loop {
@@ -7429,7 +7452,28 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     };
-    assert!(task_snap.detached);
+    assert!(!task_snap.detached);
+    review.notify_one();
+    wait_for_status(
+        &manager,
+        &root_handle.session_id(),
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    wait_for_status(
+        &manager,
+        &root_handle.session_id(),
+        "/root/victim",
+        AgentStatus::Completed,
+    )
+    .await;
+
+    let worker_ref = child_refs.lock().unwrap()[&worker_sid].clone();
+    let child_snap = worker_ref.snapshot_for_fork().await.unwrap().child_config;
+    assert_eq!(child_snap.max_turns, 100);
+    assert_eq!(child_snap.reload_spec.max_turns, 100);
+
     let page = root_handle
         .read_tree_task_log_page(Some(&worker_sid), &task_snap.id, 0, 1024)
         .await

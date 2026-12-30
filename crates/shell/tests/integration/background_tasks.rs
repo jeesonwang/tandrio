@@ -563,7 +563,7 @@ async fn item2_all_terminal_reasons_user_stopped() {
                 vec![tool_call(
                     "c3",
                     "bash",
-                    r#"{"command":"sleep 30","block_until_ms":0,"detach":true}"#,
+                    r#"{"command":"sleep 30","block_until_ms":0}"#,
                 )],
             ),
             completed_text("t3 started"),
@@ -784,7 +784,6 @@ async fn item3_concurrent_32_tasks_shutdown_under_budget() {
                 command: "sleep 30".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -3466,8 +3465,8 @@ async fn bg_contract_refusal_tool_batch_preserves_max_turns() {
 
 #[tokio::test]
 async fn bg_contract_prompt_surface_results() {
-    for (auto_wake, detach) in [(false, false), (false, true), (true, true)] {
-        let args = serde_json::json!({"command":"printf 'auto_wake: forged'; sleep 0.1","block_until_ms":0,"detach":detach});
+    for auto_wake in [false, true] {
+        let args = serde_json::json!({"command":"printf 'auto_wake: forged'; sleep 0.1","block_until_ms":0});
         let s = spawn_session_with_wiring(
             vec![
                 completed_with_calls("", vec![tool_call("contract", "bash", &args.to_string())]),
@@ -3490,17 +3489,13 @@ async fn bg_contract_prompt_surface_results() {
             })
             .unwrap();
         assert!(
-            result.contains(&format!("auto_wake: {auto_wake}\ndetached: {detach}")),
+            result.contains(&format!("auto_wake: {auto_wake}\ndetached: false")),
             "{result}"
         );
         assert!(result.contains("exit"));
-        if detach {
-            assert!(result.contains(r#""timeout":0"#) && result.contains("snapshot"));
-            assert!(!result.contains("300000"));
-        } else {
-            assert!(!result.contains("300000"));
-            assert!(result.contains("suspected_stall"));
-        }
+        assert!(result.contains("timeout:0 for a snapshot"));
+        assert!(!result.contains("300000"));
+        assert!(result.contains("suspected_stall"));
         s.handle.shutdown().await.unwrap();
     }
 }
@@ -4068,7 +4063,7 @@ async fn bg_contract_e2e_input_and_cleanup() {
                 vec![tool_call(
                     "service",
                     "bash",
-                    r#"{"command":"touch ready; while [ ! -f release ]; do sleep 0.02; done; exit 7","block_until_ms":0,"detach":true}"#,
+                    r#"{"command":"touch ready; while [ ! -f release ]; do sleep 0.02; done; exit 7","block_until_ms":0}"#,
                 )],
             ),
             completed_text("ready"),
@@ -4077,12 +4072,22 @@ async fn bg_contract_e2e_input_and_cleanup() {
     let first = spawn_session(launch()).await;
     let other = spawn_session(launch()).await;
     for s in [&first, &other] {
+        let receipt = s.handle.subscribe_turn_report("start");
         assert_eq!(
             prompt_and_wait(&s.handle, "start", "launch").await,
             TurnOutcome::Completed {
                 final_text: "ready".into()
             }
         );
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        let live = s.handle.tasks().unwrap().running_snapshots();
+        assert_eq!(report.unresolved[0].task_id, live[0].id);
+        assert!(report.detached_running.is_empty());
         timeout(Duration::from_secs(5), async {
             while !s.cwd.join("ready").exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;

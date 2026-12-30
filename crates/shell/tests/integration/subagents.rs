@@ -3684,7 +3684,6 @@ async fn host_cancel_drops_followups_preserves_background_bash_and_accepts_a_hum
                         arguments: serde_json::json!({
                             "command": "exec sleep 30",
                             "block_until_ms": 0,
-                            "detach": true,
                         })
                         .to_string(),
                     }],
@@ -3724,6 +3723,11 @@ async fn host_cancel_drops_followups_preserves_background_bash_and_accepts_a_hum
         .await
         .expect("worker did not return from background launch");
     let child = manager.resolve_target(&root, target).unwrap();
+    fixture
+        .handle
+        .tasks()
+        .unwrap()
+        .restore_child_service_for_test(target);
     let interrupted_turn = manager.snapshot(&child).unwrap().active_turn_id.unwrap();
     let tasks = manager.list_tree_tasks().await.unwrap();
     let task = tasks

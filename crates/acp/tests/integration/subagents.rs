@@ -7161,13 +7161,17 @@ async fn child_background_output_keeps_its_original_turn_after_idle_and_reuse() 
             let first_release = Arc::new(tokio::sync::Notify::new());
             let next = Arc::new(tokio::sync::Notify::new());
             let next_release = Arc::new(tokio::sync::Notify::new());
+            let launched = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let parked = launched.clone();
+            let restored = resume.clone();
             let bash = sampler::SamplingEvent::Completed {
                 request_id: String::new(),
                 response: protocol::ConversationResponse::assistant("", vec![protocol::ToolCall {
                     id: "child-background".into(), name: "bash".into(),
                     arguments: json!({
                         "command":"while [ ! -f acp-release-child-bg ]; do sleep 0.02; done; printf 'CHILD-BG-%s\\n' 'WITNESS' > acp-child-bg-bytes.tmp; mv acp-child-bg-bytes.tmp acp-child-bg-bytes; cat acp-child-bg-bytes",
-                        "block_until_ms":0, "detach":true, "timeout":30_000,
+                        "block_until_ms":0, "timeout":30_000,
                     }).to_string(),
                 }]),
             };
@@ -7184,7 +7188,11 @@ async fn child_background_output_keeps_its_original_turn_after_idle_and_reuse() 
                         release: first_release.clone(),
                         events: vec![bash],
                     },
-                    sampler::ScriptedResponse::Events(vec![done()]),
+                    sampler::ScriptedResponse::AtRequestStart {
+                        started: parked.clone(),
+                        release: restored.clone(),
+                        response: Box::new(sampler::ScriptedResponse::Events(vec![done()])),
+                    },
                     sampler::ScriptedResponse::Gated {
                         started: next.clone(),
                         release: next_release.clone(),
@@ -7222,6 +7230,18 @@ async fn child_background_output_keeps_its_original_turn_after_idle_and_reuse() 
                 json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
             )
             .await;
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! { _=launched.notified()=>break, _=rig.collect()=>{} }
+                }
+            })
+            .await
+            .unwrap();
+            handle
+                .tasks()
+                .unwrap()
+                .restore_child_service_for_test(&child.canonical_path);
+            resume.notify_one();
             timeout(Duration::from_secs(20), async {
                 loop {
                     if children.snapshots().await.unwrap().iter().any(|row| {
@@ -8282,6 +8302,10 @@ async fn agent_events_preserves_turn_id_for_late_background_output_and_replay() 
         let turn2_started = Arc::new(tokio::sync::Notify::new());
         let turn2_release = Arc::new(tokio::sync::Notify::new());
 
+        let launched = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let parked = launched.clone();
+        let restored = resume.clone();
         let rs = root_started.clone();
         let rr = root_release.clone();
         let t1s = turn1_started.clone();
@@ -8327,7 +8351,6 @@ async fn agent_events_preserves_turn_id_for_late_background_output_and_replay() 
                                     arguments: json!({
                                         "command": "while [ ! -f acp-release-turn1-bg ]; do sleep 0.02; done; printf 'TURN1_BG_WITNESS\\n'",
                                         "block_until_ms": 0,
-                                        "detach": true,
                                         "timeout": 30_000,
                                     })
                                     .to_string(),
@@ -8335,10 +8358,10 @@ async fn agent_events_preserves_turn_id_for_late_background_output_and_replay() 
                             ),
                         }],
                     },
-                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    sampler::ScriptedResponse::AtRequestStart{started:parked.clone(),release:restored.clone(),response:Box::new(sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
                         request_id: String::new(),
                         response: protocol::ConversationResponse::assistant("turn1 done", vec![]),
-                    }]),
+                    }]))},
                     // Turn 2: gated before issuing a foreground bash tool call
                     sampler::ScriptedResponse::Gated {
                         started: t2s.clone(),
@@ -8419,6 +8442,17 @@ async fn agent_events_preserves_turn_id_for_late_background_output_and_replay() 
         )
         .await;
 
+        timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! { _=launched.notified()=>break, _=rig.collect()=>{} }
+            }
+        })
+        .await
+        .unwrap();
+        h.tasks()
+            .unwrap()
+            .restore_child_service_for_test(&child.canonical_path);
+        resume.notify_one();
         timeout(Duration::from_secs(15), async {
             loop {
                 if control.snapshots().await.unwrap().iter().any(|s| {

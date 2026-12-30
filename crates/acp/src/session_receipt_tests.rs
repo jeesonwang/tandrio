@@ -9058,7 +9058,6 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                         command: "true".into(),
                         timeout: Some(15_000),
                         description: None,
-                        detach: false,
                         block_until_ms: None,
                     },
                 )

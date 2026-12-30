@@ -269,7 +269,6 @@ async fn terminal_cancel_and_background_ownership() {
                     command: "printf hello-from-term".into(),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(0),
                 },
             )
@@ -337,7 +336,6 @@ async fn terminal_cancel_and_background_ownership() {
                     command: "sleep 30".into(),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(0),
                 },
             )
@@ -414,7 +412,6 @@ async fn bg_contract_client_terminal_probes_before_alert_and_stop() {
                 command: "test".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1037,7 +1034,6 @@ async fn terminal_rpc_wait_error_is_redacted_from_bash_result() {
                 command: "true".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3027,7 +3023,6 @@ async fn stale_bash_state_during_terminal_prepare_prevents_start_and_cleans_job(
                 command: "printf never".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )

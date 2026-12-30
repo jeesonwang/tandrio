@@ -76,9 +76,6 @@ pub struct BashArgs {
         description = "Wait up to this many milliseconds (default 30000) before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
-    /// Allow a long-lived service to survive turn end. Requires block_until_ms.
-    #[serde(default)]
-    pub detach: bool,
 }
 
 impl BashArgs {
@@ -94,9 +91,6 @@ impl BashArgs {
     }
 
     fn validate(&self, can_background_bash: bool) -> Result<(), &'static str> {
-        if self.detach && self.block_until_ms.is_none() {
-            return Err("detach=true requires block_until_ms");
-        }
         if !can_background_bash && self.block_until_ms.is_some() {
             return Err("background bash is disabled for this role");
         }
@@ -839,14 +833,7 @@ impl Handoff {
 }
 
 // Keep exit, cancellation and the total deadline armed while sampling.
-async fn foreground_stall(
-    sink: &Mutex<ForegroundOutputSink>,
-    handle: Option<&dyn CommandHandle>,
-    detached: bool,
-) {
-    if detached {
-        return std::future::pending().await;
-    }
+async fn foreground_stall(sink: &Mutex<ForegroundOutputSink>, handle: Option<&dyn CommandHandle>) {
     let snapshot = handle.filter(|h| h.output_monitoring() == crate::OutputMonitoring::Snapshot);
     loop {
         let next = sink
@@ -886,34 +873,24 @@ async fn foreground_stall(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Keep the three handoff paths on one renderer.
 fn background_prompt(
     tasks: &TaskRegistry,
     output: &str,
     id: &str,
     output_file: Option<&std::path::Path>,
     policy: crate::BackgroundTaskPolicy,
-    detached: bool,
     deferred: bool,
     summary: String,
 ) -> ToolRunResult {
-    let guidance = if detached {
-        "This service may run across turns under this session's management. Readiness and survival beyond this session are not guaranteed."
-    } else if !policy.finish_policy.blocks() {
+    let guidance = if !policy.finish_policy.blocks() {
         "Check terminal status before claiming success."
     } else {
         "Before reporting in this turn, wait with get_task_output and check terminal status and exit code."
     };
-    let example = if detached {
-        format!(
-            r#"get_task_output({{"task_ids":["{id}"],"timeout":0}}) checks a snapshot without waiting."#
-        )
-    } else {
-        format!(
+    let example = format!(
             "Use get_task_output for {id} with a positive timeout suited to expected duration or timeout:0 for a snapshot. \
              On suspected_stall, diagnose before waiting again. For a confirmed hang, call kill_task with only task_id and verify the final status."
-        )
-    };
+        );
     let pending = deferred
         .then(|| tasks.stall(id))
         .flatten()
@@ -936,7 +913,7 @@ fn background_prompt(
     };
     let id_line = format!("task_id: {id}\n");
     let launch = format!(
-        "{id_line}auto_wake: {}\ndetached: {detached}\n",
+        "{id_line}auto_wake: {}\ndetached: false\n",
         policy.auto_wake
     );
     let suffix = format!(
@@ -1724,7 +1701,7 @@ impl BashTool {
             args.description.clone(),
             ctx.call_id.clone(),
             Some(ctx.cwd.to_string_lossy().to_string()),
-            crate::TaskRegistration::background(args.detach),
+            crate::TaskRegistration::background(false),
         );
         sink.attach_background(&self.tasks, &id);
         id
@@ -1770,7 +1747,6 @@ impl BashTool {
             &id,
             output_file.as_deref(),
             self.background_policy(),
-            args.detach,
             ctx.sampling_request_id.is_some(),
             summary,
         )
@@ -2179,7 +2155,7 @@ impl BashTool {
                             exit = &mut completion => break BlockStep::Exited(exit),
                             _ = ctx.cancel.cancelled() => break BlockStep::Cancelled,
                             _ = tokio::time::sleep_until(deadline_at) => break BlockStep::Deadline,
-                            _ = foreground_stall(&fg_sink, Some(spawned.as_ref()), args.detach) => Handoff::Stall,
+                            _ = foreground_stall(&fg_sink, Some(spawned.as_ref())) => Handoff::Stall,
                             _ = tokio::time::sleep_until(block_at) => Handoff::Limit,
                         };
                         // Poll completion first, then confirm an alert against the
@@ -2652,7 +2628,6 @@ impl Tool for BashTool {
                 .and_then(serde_json::Value::as_object_mut)
             {
                 props.remove("block_until_ms");
-                props.remove("detach");
                 if let Some(timeout) = props
                     .get_mut("timeout")
                     .and_then(serde_json::Value::as_object_mut)
@@ -2671,7 +2646,7 @@ impl Tool for BashTool {
                 .get_mut("required")
                 .and_then(serde_json::Value::as_array_mut)
             {
-                required.retain(|item| !matches!(item.as_str(), Some("block_until_ms" | "detach")));
+                required.retain(|item| !matches!(item.as_str(), Some("block_until_ms")));
             }
         }
         schema
@@ -2689,9 +2664,6 @@ impl Tool for BashTool {
         obj.insert("command".into(), serde_json::Value::String(command.text));
         if let Some(timeout) = args.timeout {
             obj.insert("timeout".into(), serde_json::json!(timeout));
-        }
-        if args.detach {
-            obj.insert("detach".into(), serde_json::Value::Bool(true));
         }
         if let Some(block_until_ms) = args.effective_block_ms(self.can_background_bash) {
             obj.insert("block_until_ms".into(), serde_json::json!(block_until_ms));
@@ -2784,7 +2756,7 @@ impl Tool for BashTool {
                 args.description.clone(),
                 ctx.call_id.clone(),
                 Some(ctx.cwd.to_string_lossy().to_string()),
-                crate::TaskRegistration::background(args.detach),
+                crate::TaskRegistration::background(false),
             );
             let log_sink = Arc::new(Mutex::new(ForegroundOutputSink::new_attached(
                 self.tasks.clone(),
@@ -2831,7 +2803,6 @@ impl Tool for BashTool {
                 &id,
                 output_file.as_deref(),
                 self.background_policy(),
-                args.detach,
                 ctx.sampling_request_id.is_some(),
                 summary,
             )
@@ -2909,7 +2880,7 @@ impl Tool for BashTool {
                     _ = self.tasks.native_shutdown_requested() => break WaitHandoff::Cancelled,
                     _ = &mut deadline_sleep => break WaitHandoff::TimedOut,
                     res = wait_leader_unreaped(&mut guard, None) => break WaitHandoff::Leader(res),
-                    _ = foreground_stall(&log_sink, None, args.detach) => Handoff::Stall,
+                    _ = foreground_stall(&log_sink, None) => Handoff::Stall,
                     _ = tokio::time::sleep_until(block_at) => Handoff::Limit,
                 };
                 if let Some(exit) = crate::process_group::poll_leader_unreaped(&mut guard) {
@@ -2933,7 +2904,7 @@ impl Tool for BashTool {
                     args.description.clone(),
                     ctx.call_id.clone(),
                     Some(ctx.cwd.to_string_lossy().to_string()),
-                    crate::TaskRegistration::background(args.detach),
+                    crate::TaskRegistration::background(false),
                 );
                 sink.attach_background(&self.tasks, &id);
                 break WaitHandoff::Background(id);
@@ -3156,7 +3127,6 @@ impl Tool for BashTool {
                         &id,
                         output_file.as_deref(),
                         self.background_policy(),
-                        args.detach,
                         ctx.sampling_request_id.is_some(),
                         summary,
                     )
@@ -3381,7 +3351,6 @@ mod tests {
                 &id,
                 log,
                 Default::default(),
-                false,
                 true,
                 String::new(),
             );
@@ -3432,7 +3401,6 @@ mod tests {
                 &id,
                 Some(std::path::Path::new("/full/log")),
                 Default::default(),
-                false,
                 true,
                 String::new(),
             );
@@ -3470,7 +3438,6 @@ mod tests {
                 &id,
                 None,
                 Default::default(),
-                false,
                 true,
                 String::new(),
             );
@@ -3511,7 +3478,6 @@ mod tests {
             &id,
             None,
             Default::default(),
-            false,
             true,
             String::new(),
         );
@@ -3536,7 +3502,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         sink.activity = Some(OutputActivity::at(start));
         let sink = Mutex::new(sink);
-        foreground_stall(&sink, None, false).await;
+        foreground_stall(&sink, None).await;
         let mut guard = sink.lock().unwrap();
         assert_eq!(
             guard.activity.as_ref().unwrap().next_stall_at(),

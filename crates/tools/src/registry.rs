@@ -227,42 +227,137 @@ pub struct ToolSnapshot {
     surface_cache: Arc<OnceLock<ToolSurfacePlan>>,
 }
 
-/// Exact standard native Bash declaration before detach was introduced.
-/// The historical registry reserved unqualified names for host tools.
+/// Match the entire historical declaration, including its provider schema and guidance.
 pub fn matches_legacy_bash(spec: &ToolSpec) -> bool {
-    static LEGACY: OnceLock<ToolSpec> = OnceLock::new();
-    let legacy = LEGACY.get_or_init(|| {
-        serde_json::from_str(include_str!("bash-2e2d3051.json")).expect("pinned Bash declaration")
-    });
-    spec == legacy && is_host_tool_name(&spec.name) && !is_valid_mcp_qualified_tool_name(&spec.name)
+    spec.name == "bash" && {
+        let digest = bash_digest(spec);
+        BASH_DECLARATIONS
+            .iter()
+            .any(|family| family.prior.contains(&digest.as_str()))
+    }
 }
 
+fn bash_digest(spec: &ToolSpec) -> String {
+    use sha2::{Digest, Sha256};
+    let mut value = serde_json::to_value(spec).expect("serializable tool declaration");
+    value.sort_all_objects();
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+// Canonical full-declaration digests. Keep backend families separate so a
+// deferred catalog cannot authorize a different shell. Within each family,
+// the current entries cover the waking root, child and quiet root.
+struct BashDeclarations {
+    prior: &'static [&'static str],
+    current: &'static [&'static str],
+}
+
+const BASH_DECLARATIONS: &[BashDeclarations] = &[
+    // Native /bin/bash
+    BashDeclarations {
+        prior: &[
+            // Pre-detach and previously migrated declarations
+            "6a0406797807aabb58c230df1d45e61159a1b8fd24cce2e606206b8a42849b97",
+            "72a93bbbcbd3b165e24fb89a5f430d3ed94da9c07d8db8b8870888efce6b9265",
+            "6cc77dd3e4ba7ff09318fdbd19101b70048ca03235f6c014a7a47455bb4ff8af",
+            "a6fd5599e663f1cb30a030c201085a4233cdc162c83162b1222fbdd351ad58a9",
+            "8601af2b16277a9e43aec4fbc003802789fa007eba6514d45ed74034ba51fbba",
+            // Conditional schema
+            "714b7f707a2698334e28fc310263c247c7e59b85cc316f6eda2f362dd57f97e8",
+            "2a09d94c595bffbb83c28b3ae32dbb375524d5527095a3e3e3e2a12d67eacca0",
+            // 4620d303
+            "da7b7bc25a570d17b142159481ccbd1ae79b15fed13b1b0e96f2bb11bac52b74",
+            "9d6ed71ae012838815aaee36f9b61775f6668ad20423d1974c37046506a7a49f",
+            "7aedd895c2b307dc58162413f8f92bd1a12b453284a392f88ba31cf757452acc",
+            // 30-second default before retirement
+            "a68a36c3f5523a39060f20e43190d57c1c9e52d2a3c917304a97495238f73fab",
+            "3c6e4b40f87282e35946edb9a4601b8c5ccad510d98a9bb2849b8bf9912a31b7",
+            "7bf33d40ad68da3d04a79fc98c6dece186f6274e42e7dd3de1892fc8c35e6574",
+        ],
+        current: &[
+            "74cfb2435ad5a2fae8884e562bc0cfc6859fcbcf60ae91daa585b1614b765d6e",
+            "062c3bc94d6ee2beccc8abcb50d267e2c2d999ea01656ab05cd9b465f72651df",
+            "4e777d0a6bb6f99608a52a71b84123431ec4d1fc0e8b04630d697de633864e88",
+        ],
+    },
+    // POSIX /bin/sh
+    BashDeclarations {
+        prior: &[
+            // Conditional schema
+            "6f0a80c1dd6a148fd291739ce77d37e44bf9bcff2beaa7e40fee23ef7f76c3e7",
+            "0a35eb9a9eaf619d0a58816b1b8646a274c9cb10cb47b73247a5fe9f291a09a9",
+            // 4620d303
+            "94496a018dab0d7caf799db56226e3ee01bcb3f67d505701e3f9fe4188b9b26e",
+            "ba16049771c28bc94c0e45a01865ea6802164a197004a3f225f78ff932a26211",
+            "f765e510e8cd1a78f03228df9aceb0c55691b82ac834acd7e330aaf976bb02df",
+            // 30-second default before retirement
+            "c2ceec4b5d368590293c0fb15e14773e19093c0b6c52164730d5c40a32973001",
+            "0ef7f59b45a47cae882b1c662098d9edd6e9ca25ffbaf454129cf9e8ae52f2bf",
+            "ad189af50aca78e09c4de2767f36c0b274d992122bcf8bc1dd017eaf52051dfe",
+        ],
+        current: &[
+            "a1422b18aa68ad650583c25eddff98339378bbb43486b401d16801f2b69f4c3d",
+            "f161d67b5ac3782a5d68b03b18c001a7d0bd0588b8f03c5801066d72b1c9723d",
+            "c10e902500e9c1b5cb221889b711274e5c1ef8a3d28019103caf28917bf71888",
+        ],
+    },
+    // Unspecified host shell
+    BashDeclarations {
+        prior: &[
+            // Conditional schema
+            "17f3ee0f16420b0d9d30d997334e539256d9508ce45694f2805379acdf5c5c54",
+            "cbe3fb2b384fa80bb762f9758666ea6d2e0f41d7ee0240390e4cd1c7dd05f7df",
+            // 4620d303
+            "b3ffe560993204c317c18ca5b562ed66eb740c81dc53246041002acee7c54386",
+            "db85cda2bb0b7e3068ddc9093a1674e90e9c47ea9fed5cf67de15b8737b3df0d",
+            "73bfcee4f3625ae1c83bf53ead33c7425684db6e21d10b697fe8e5e1094f87cd",
+            // 30-second default before retirement
+            "2d2e9cd5447a4238b932cf36074de26509416c8f6d0c58a85247c348c56a8009",
+            "deb9226b87bbe79381b49f96c2859abaf0fff67b9938690352a900feb87ad1cb",
+            "e494f18f74c7de5280dc1b737805e5a1696f231085b4bd40be720f8303e5d35c",
+        ],
+        current: &[
+            "547f18fcdd0fada690ae89686fdcdfc6a4e73e4d825cd8e26ea6f45c716f6bb9",
+            "47d0d95af99433d2efb4435235c1152182995d6c5c10317925237da33cfe444d",
+            "909d748d78bcff8585eb01debc2c273855e61c784cf680edc33ee3f11d39281d",
+        ],
+    },
+];
+
 impl ToolSnapshot {
-    /// Caller has checked declaration provenance and the saved execution ceiling.
+    /// A prior host declaration can only be upgraded within its backend family.
+    pub fn compatible_bash_declarations(prior: &str, current: &str) -> bool {
+        BASH_DECLARATIONS
+            .iter()
+            .any(|family| family.prior.contains(&prior) && family.current.contains(&current))
+    }
+
+    /// Recognize an exact current declaration in an origin-less saved fork.
+    pub fn current_bash_declaration(digest: &str) -> bool {
+        BASH_DECLARATIONS
+            .iter()
+            .any(|family| family.current.contains(&digest))
+    }
+
+    /// Caller checks provenance. Never widen the child's execution scope.
     pub fn migrate_verified_bash(&self, spec: &mut ToolSpec) {
-        let props = &spec.parameters["properties"];
-        if spec.name != "bash" || props.get("block_until_ms").is_none() {
+        if !matches_legacy_bash(spec) {
             return;
         }
-        let Some(entry) = self.get("bash").filter(|e| e.origin == ToolOrigin::Builtin) else {
+        let Some(entry) = self
+            .tools
+            .get("bash")
+            .filter(|e| e.origin == ToolOrigin::Builtin)
+        else {
             return;
         };
         let current = entry.tool.definition();
-        let Some(detach) = current.parameters["properties"].get("detach") else {
-            return;
-        };
-        if props.get("detach").is_none() {
-            spec.parameters["properties"]["detach"] = detach.clone();
-        } else if props.get("detach") == Some(detach)
-            && spec.parameters["if"]
-                == serde_json::json!({"required":["detach"],"properties":{"detach":{"const":true}}})
-            && spec.parameters["then"] == serde_json::json!({"required":["block_until_ms"]})
+        if current.parameters["properties"]
+            .get("block_until_ms")
+            .is_none()
+            || Self::current_bash_declaration(&bash_digest(&current))
         {
-            // The previous host expressed the preflight rule in the provider schema.
-            if let Some(schema) = spec.parameters.as_object_mut() {
-                schema.remove("if");
-                schema.remove("then");
-            }
+            *spec = current;
         }
     }
 
@@ -345,8 +440,8 @@ impl ToolSnapshot {
                 "list_dir" => props.get("target_directory").is_some(),
                 "write_file" => props.get("path").is_some(),
                 "ask_user" => props.get("question").is_some() || props.get("schema").is_some(),
-                // Task management declarations require exact digest and
-                // origin checks on the fork surface before migration.
+                // The fork surface handles these only after verifying provenance.
+                "bash" | "kill_task" | "get_task_output" => continue,
                 "grep" => ["-B", "-A", "-C"]
                     .iter()
                     .any(|key| props.get(*key).is_some()),
@@ -419,10 +514,11 @@ impl ToolSnapshot {
     pub(crate) fn matches_inherited_tasks(&self, name: &str) -> bool {
         !matches!(name, "bash" | "get_task_output" | "kill_task")
             || self.inherited_task_specs.iter().all(|spec| {
-                self.tools.get(&spec.name).is_some_and(|registered| {
-                    registered.origin == ToolOrigin::Builtin
-                        && registered.tool.definition() == *spec
-                })
+                self.scope.allows(&spec.name)
+                    && self.tools.get(&spec.name).is_some_and(|registered| {
+                        registered.origin == ToolOrigin::Builtin
+                            && registered.tool.definition() == *spec
+                    })
             })
     }
 

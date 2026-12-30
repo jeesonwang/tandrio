@@ -203,7 +203,7 @@ impl BackgroundTaskPolicy {
         } else {
             " Before reporting in this turn, wait for ordinary tasks and check terminal status and exit code. Unresolved tasks block normal completion."
         };
-        format!("{wake}{check} Use detach=true with block_until_ms only for services intended to run across turns. Never detach verification work.")
+        format!("{wake}{check} Only interactive roots should start long-lived services. Subagents must run work with a definite end.")
     }
 }
 

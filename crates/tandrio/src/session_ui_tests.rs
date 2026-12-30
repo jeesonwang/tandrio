@@ -12795,16 +12795,22 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
         .join("11111111-1111-4111-8111-111111111111.jsonl");
     seed_session_file(&session_path);
     let (parent_sampler, _parent_probe) = scripted_handle(vec![completed_text("ok")]);
+    let launched = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
     let child_plan = vec![
         completed_with_calls(
             "",
             vec![tool_call(
                 "call-child-bg",
                 "bash",
-                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","detach":true,"block_until_ms":0}"#,
+                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","block_until_ms":0}"#,
             )],
         ),
-        completed_text("child bg started"),
+        ScriptedResponse::AtRequestStart {
+            started: launched.clone(),
+            release: resume.clone(),
+            response: Box::new(completed_text("child bg started")),
+        },
     ];
     let plans = Arc::new(Mutex::new(std::collections::VecDeque::from([child_plan])));
     let wiring = test_wiring()
@@ -12869,6 +12875,14 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
         .expect("owner_session_id");
     let task_id = child_task.id.clone();
 
+    timeout(Duration::from_secs(5), launched.notified())
+        .await
+        .unwrap();
+    handle
+        .tasks()
+        .unwrap()
+        .restore_child_service_for_test("/root/build");
+    resume.notify_one();
     // Attach after the child has replied. Its background process is still live.
     let agents = timeout(Duration::from_secs(5), async {
         loop {

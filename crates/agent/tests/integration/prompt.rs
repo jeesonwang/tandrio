@@ -2387,7 +2387,8 @@ fn bg_contract_prompt_surface() {
     assert!(bash
         .description
         .contains("may wake an eligible idle session"));
-    assert!(bash.description.contains("detach=true"));
+    assert!(!bash.description.contains("detach"));
+    assert!(bash.description.contains("Only interactive roots"));
     assert!(bash.description.contains("30000"));
     let fg = ToolBridge::mvp().with_can_background_bash(false);
     let spec = fg

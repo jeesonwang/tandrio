@@ -1064,7 +1064,6 @@ mod tests {
         let bash = serde_json::json!({
             "command": "sleep 30",
             "block_until_ms": 0,
-            "detach": true,
         })
         .to_string();
         vec![

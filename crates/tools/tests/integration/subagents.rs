@@ -1096,12 +1096,8 @@ fn bg_contract_detach_matrix_role_schema() {
             assert!(bash.parameters.get(key).is_none(), "{key}");
         }
         let props = properties(&bash.parameters);
-        for key in ["block_until_ms", "detach"] {
-            assert_eq!(props.contains_key(key), allowed);
-        }
-        if allowed {
-            assert_eq!(props["detach"]["type"], "boolean");
-            assert!(!required_names(&bash.parameters).contains(&"detach".to_string()));
-        }
+        assert_eq!(props.contains_key("block_until_ms"), allowed);
+        assert!(!props.contains_key("detach"));
+        assert!(!required_names(&bash.parameters).contains(&"detach".to_string()));
     }
 }

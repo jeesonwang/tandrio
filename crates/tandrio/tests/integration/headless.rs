@@ -1459,7 +1459,7 @@ async fn headless_log_file_writes_redacted_traces_with_debug_level() {
     assert!(request["messages"]
         .to_string()
         .contains("Completion will not wake this session"));
-    assert!(request["tools"].to_string().contains("detach=true"));
+    assert!(!request["tools"].to_string().contains("detach"));
     assert!(!stderr.contains("tandrio::prompt_cache"), "{stderr}");
 
     #[cfg(unix)]
@@ -1570,12 +1570,12 @@ async fn bg_contract_headless_detached_running_and_finished() {
                 tool_call(
                     "a",
                     "bash",
-                    r#"{"command":"echo $$ > leader; touch ready; exec sleep 60","block_until_ms":0,"detach":true}"#,
+                    r#"{"command":"echo $$ > leader; touch ready; exec sleep 60","block_until_ms":0}"#,
                 ),
                 tool_call(
                     "b",
                     "bash",
-                    r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; exit 7","block_until_ms":0,"detach":true}"#,
+                    r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; exit 7","block_until_ms":0}"#,
                 ),
             ],
         ),
@@ -1598,6 +1598,7 @@ async fn bg_contract_headless_detached_running_and_finished() {
     let tasks = handle.tasks().unwrap();
     let finish = async {
         started.notified().await;
+        tasks.restore_legacy_services_for_test(2);
         while !cwd.join("ready").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

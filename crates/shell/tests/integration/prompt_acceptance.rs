@@ -1061,7 +1061,7 @@ async fn check_prompt_requests() {
             "tool_search",
             "tool_call",
             "get_task_output",
-            "detach=true",
+            "Only interactive roots",
         ] {
             assert!(extract.system.contains(hint), "{hint}");
         }

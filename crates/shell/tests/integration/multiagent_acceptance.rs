@@ -1963,7 +1963,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                 tool_call(
                     "p-bg-1",
                     "bash",
-                    json!({"command": parent_bg_cmd, "block_until_ms": 0, "detach": true}),
+                    json!({"command": parent_bg_cmd, "block_until_ms": 0}),
                 ),
             ]),
             completed("PARENT_HISTORY_MARKER_TURN1"),
@@ -4593,6 +4593,8 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
         bg_go.display()
     );
 
+    let legacy1 = Arc::new(Notify::new());
+    let legacy1_release = Arc::new(Notify::new());
     let gf2 = GatedTreeFixture::new(
         2,
         WaitBounds::default(),
@@ -4609,9 +4611,9 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
                 calls_response(vec![tool_call(
                     "d-bg",
                     "bash",
-                    json!({"command": bg_cmd, "block_until_ms": 0, "detach": true}),
+                    json!({"command": bg_cmd, "block_until_ms": 0}),
                 )]),
-                completed("d-bg-started"),
+                gated_text(legacy1.clone(), legacy1_release.clone(), "d-bg-started"),
             ],
             // 5: /root/e_tier1 (idle w/o bash, newer than d_tier2!)
             vec![completed("e-tier1-done")],
@@ -4727,6 +4729,14 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
     )
     .await
     .unwrap();
+    timeout(Duration::from_secs(5), legacy1.notified())
+        .await
+        .unwrap();
+    gf2.observed(&snap_by_path(c2.as_ref(), "/root/d_tier2").await.session_id)
+        .tasks
+        .unwrap()
+        .restore_legacy_services_for_test(1);
+    legacy1_release.notify_one();
     wait_for_status(c2.as_ref(), "/root/d_tier2", AgentStatus::Completed).await;
     c2.spawn_agent(
         "e_tier1",
@@ -4925,6 +4935,8 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s9_07_long_lived_subagent_real_bash_ownership() {
+    let legacy1 = Arc::new(Notify::new());
+    let legacy1_release = Arc::new(Notify::new());
     let working = Arc::new(Notify::new());
     let flag_dir = tempfile::tempdir().unwrap();
     let go_flag = flag_dir.path().join("child_bg_go.flag");
@@ -4946,9 +4958,13 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
                     calls_response(vec![tool_call(
                         "w-start-bg",
                         "bash",
-                        json!({"command": bg_cmd, "block_until_ms": 0, "detach": true}),
+                        json!({"command": bg_cmd, "block_until_ms": 0}),
                     )]),
-                    completed("worker-bg-launched"),
+                    gated_text(
+                        legacy1.clone(),
+                        legacy1_release.clone(),
+                        "worker-bg-launched",
+                    ),
                     gated_text(working.clone(), Arc::new(Notify::new()), "discarded turn"),
                     completed("worker-read-real-output"),
                 ],
@@ -4991,6 +5007,14 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     )
     .await
     .unwrap();
+    timeout(Duration::from_secs(5), legacy1.notified())
+        .await
+        .unwrap();
+    f.observed(&snap_by_path(ctrl.as_ref(), WORKER).await.session_id)
+        .tasks
+        .unwrap()
+        .restore_legacy_services_for_test(1);
+    legacy1_release.notify_one();
     wait_for_status(ctrl.as_ref(), "/root/worker", AgentStatus::Completed).await;
     wait_until("real bash started", || started_flag.exists()).await;
 
@@ -5237,6 +5261,8 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
+    let legacy1 = Arc::new(Notify::new());
+    let legacy1_release = Arc::new(Notify::new());
     let cancel = CancellationToken::new();
     let flag_dir = tempfile::tempdir().unwrap();
     let fg_started = flag_dir.path().join("fg_started.flag");
@@ -5267,7 +5293,7 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
                 calls_response(vec![tool_call(
                     "iw-bg",
                     "bash",
-                    json!({"command": bg_keep_cmd, "block_until_ms": 0, "detach": true}),
+                    json!({"command": bg_keep_cmd, "block_until_ms": 0}),
                 )]),
                 calls_response(vec![tool_call("iw-fg", "bash", json!({"command": fg_cmd}))]),
                 calls_response(vec![tool_call(
@@ -5282,9 +5308,9 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
                 calls_response(vec![tool_call(
                     "sk-bg",
                     "bash",
-                    json!({"command": sib_cmd, "block_until_ms": 0, "detach": true}),
+                    json!({"command": sib_cmd, "block_until_ms": 0}),
                 )]),
-                completed("sib-bg-ready"),
+                gated_text(legacy1.clone(), legacy1_release.clone(), "sib-bg-ready"),
             ],
             // /root/newcomer: forces LRU Tier-2 eviction of int_w (or victim)!
             vec![completed("newcomer-done")],
@@ -5336,6 +5362,14 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     .await
     .unwrap();
     wait_until("sib bash started", || sib_started.exists()).await;
+    timeout(Duration::from_secs(5), legacy1.notified())
+        .await
+        .unwrap();
+    f1.observed(&snap_by_path(c1.as_ref(), "/root/sib_keep").await.session_id)
+        .tasks
+        .unwrap()
+        .restore_legacy_services_for_test(1);
+    legacy1_release.notify_one();
     wait_for_status(c1.as_ref(), "/root/sib_keep", AgentStatus::Completed).await;
     let sk_sid = snap_by_path(c1.as_ref(), "/root/sib_keep").await.session_id;
     let sk_tasks = f1.observed(&sk_sid).tasks.clone().unwrap();
@@ -12440,15 +12474,12 @@ async fn bg_contract_terminal_revokes_unread_stall_without_consuming_completion(
 
 const WORKER: &str = "/root/worker";
 
-fn barrier_bash(dir: &Path, name: &str, code: u8, detached: bool) -> ScriptedResponse {
+fn barrier_bash(dir: &Path, name: &str, code: u8) -> ScriptedResponse {
     let command = format!(
         r#"sh -c 'touch "$1.ready"; while [ ! -f "$1.release" ]; do sleep 0.02; done; exit {code}' sh '{}/{name}'"#,
         dir.display()
     );
-    let mut args = json!({"command":command, "block_until_ms":0});
-    if detached {
-        args["detach"] = json!(true);
-    }
+    let args = json!({"command":command, "block_until_ms":0});
     calls_response(vec![tool_call(name, "bash", args)])
 }
 
@@ -12518,14 +12549,16 @@ async fn worker_result_on(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bg_contract_e2e_service_exit_boundary() {
+    let legacy1 = Arc::new(Notify::new());
+    let legacy1_release = Arc::new(Notify::new());
     let dir = tempfile::tempdir().unwrap();
     let f = GatedTreeFixture::new(
         2,
         WaitBounds::default(),
         vec![],
         vec![vec![
-            barrier_bash(dir.path(), "verify", 7, true),
-            completed("已启动"),
+            barrier_bash(dir.path(), "verify", 7),
+            gated_text(legacy1.clone(), legacy1_release.clone(), "已启动"),
             completed("read exit"),
         ]],
         Arc::new(AtomicPermission::allow_all()),
@@ -12537,6 +12570,11 @@ async fn bg_contract_e2e_service_exit_boundary() {
     let snap = snap_by_path(ctrl.as_ref(), WORKER).await;
     let tasks = f.observed(&snap.session_id).tasks.unwrap();
     let id = tasks.running_snapshots()[0].id.clone();
+    timeout(Duration::from_secs(5), legacy1.notified())
+        .await
+        .unwrap();
+    tasks.restore_legacy_services_for_test(1);
+    legacy1_release.notify_one();
     assert!(tasks.record_snapshot(&id).unwrap().detached);
     let first = worker_result_on(&f.root_handle, ctrl.as_ref(), "已启动").await;
     let report = first.background_tasks.as_ref().unwrap();
@@ -12646,7 +12684,7 @@ async fn bg_contract_e2e_full_fork_isolates_running_parent_task() {
     let check_access = Arc::new(Notify::new());
     let f = HostFixture::new(
         vec![
-            barrier_bash(dir.path(), "verify", 7, false),
+            barrier_bash(dir.path(), "verify", 7),
             completed("verification started"),
             calls_response(vec![tool_call(
                 "fork",
@@ -12778,7 +12816,7 @@ async fn bg_contract_e2e_verification_gate() {
         let (wait, started, tx) = deferred_call();
         let answer = format!("verification exit {code}");
         let f = background_worker(vec![
-            barrier_bash(dir.path(), "verify", code, false),
+            barrier_bash(dir.path(), "verify", code),
             completed("已修复"),
             wait,
             completed(&answer),
@@ -12828,17 +12866,29 @@ async fn bg_contract_e2e_verification_gate() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bg_contract_e2e_owned_service() {
+    let legacy2 = Arc::new(Notify::new());
+    let legacy2_release = Arc::new(Notify::new());
+    let legacy1 = Arc::new(Notify::new());
+    let legacy1_release = Arc::new(Notify::new());
     let dir = tempfile::tempdir().unwrap();
     let (kill, started, tx) = deferred_call();
     let f = background_worker(vec![
-        barrier_bash(dir.path(), "verify", 7, true),
-        completed("已启动"),
-        barrier_bash(dir.path(), "second", 0, true),
-        completed("both"),
+        barrier_bash(dir.path(), "verify", 7),
+        gated_text(legacy1.clone(), legacy1_release.clone(), "已启动"),
+        barrier_bash(dir.path(), "second", 0),
+        gated_text(legacy2.clone(), legacy2_release.clone(), "both"),
         kill,
         completed("stopped"),
     ])
     .await;
+    timeout(Duration::from_secs(5), legacy1.notified())
+        .await
+        .unwrap();
+    f.observed(&snap_by_path(f.control().as_ref(), WORKER).await.session_id)
+        .tasks
+        .unwrap()
+        .restore_legacy_services_for_test(1);
+    legacy1_release.notify_one();
     let first = worker_result(&f, "已启动").await;
     let ctrl = f.control();
     let cancel = CancellationToken::new();
@@ -12852,6 +12902,14 @@ async fn bg_contract_e2e_owned_service() {
     )
     .await
     .unwrap();
+    timeout(Duration::from_secs(5), legacy2.notified())
+        .await
+        .unwrap();
+    f.observed(&first.sender_session_id)
+        .tasks
+        .unwrap()
+        .restore_legacy_services_for_test(2);
+    legacy2_release.notify_one();
     let both = worker_result(&f, "both").await;
     wait_until("services ready", || {
         ["verify", "second"]
@@ -13192,7 +13250,7 @@ async fn bg_contract_e2e_mail_restart() {
         vec![(
             "default",
             vec![vec![
-                barrier_bash(dir.path(), "verify", 7, true),
+                barrier_bash(dir.path(), "verify", 7),
                 gated_text(child.clone(), finish.clone(), "已启动"),
             ]],
         )],
@@ -13207,6 +13265,10 @@ async fn bg_contract_e2e_mail_restart() {
     })
     .await
     .unwrap();
+    f.observed(&snap_by_path(f.control().as_ref(), WORKER).await.session_id)
+        .tasks
+        .unwrap()
+        .restore_legacy_services_for_test(1);
     finish.notify_one();
     let snap = wait_for_settled_message(
         f.control().as_ref(),
@@ -13431,7 +13493,7 @@ async fn bg_contract_e2e_input_finalize() {
         let second = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let f = background_worker(vec![
-            barrier_bash(dir.path(), "verify", code, true),
+            barrier_bash(dir.path(), "verify", code),
             gated_text(started.clone(), finish.clone(), "已启动"),
             gated_text(second.clone(), release.clone(), "read exit"),
         ])
@@ -13443,6 +13505,7 @@ async fn bg_contract_e2e_input_finalize() {
         let ctrl = f.control();
         let first = snap_by_path(ctrl.as_ref(), WORKER).await;
         let tasks = f.observed(&first.session_id).tasks.unwrap();
+        tasks.restore_legacy_services_for_test(1);
         let id = tasks.running_snapshots()[0].id.clone();
         let queued = ctrl
             .send_agent_message(
@@ -13509,7 +13572,7 @@ async fn bg_contract_e2e_input_finalize() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bg_contract_e2e_report_isolation() {
     let dir = tempfile::tempdir().unwrap();
-    let mut script = vec![barrier_bash(dir.path(), "verify", 7, false)];
+    let mut script = vec![barrier_bash(dir.path(), "verify", 7)];
     script.extend(["已修复", "", "已修复", ""].map(completed));
     script.push(refuse_with_running_task());
     let f = background_worker(script).await;
@@ -13598,7 +13661,6 @@ async fn bg_contract_e2e_service_exit_boundary_before_tool_return() {
                 command: "touch ready; while [ ! -f release ]; do sleep 0.02; done; exit 7".into(),
                 timeout: None,
                 description: None,
-                detach: true,
                 block_until_ms: Some(0),
             },
         );
@@ -13619,6 +13681,7 @@ async fn bg_contract_e2e_service_exit_boundary_before_tool_return() {
         )
         .await
         .unwrap();
+        tasks.restore_legacy_services_for_test(1);
         let id = tasks.running_snapshots()[0].id.clone();
         wait_until("ready", || f.cwd.join("ready").exists()).await;
         if stop {
@@ -13658,7 +13721,7 @@ async fn bg_p0_block_note_then_unobserved_exit() {
     let dir = tempfile::tempdir().unwrap();
     let (answer, started, tx) = deferred_call();
     let f = background_worker(vec![
-        barrier_bash(dir.path(), "verify", 7, false),
+        barrier_bash(dir.path(), "verify", 7),
         calls_response(vec![tool_call(
             "progress",
             "send_agent_message",

@@ -138,7 +138,6 @@ async fn native_foreground_and_background_state() {
                 command: format!("touch '{}'", marker.display()),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -165,7 +164,6 @@ async fn native_foreground_and_background_state() {
                 ),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -191,7 +189,6 @@ async fn native_foreground_and_background_state() {
                 command: "sleep 30".into(),
                 timeout: Some(200),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -245,7 +242,6 @@ async fn native_foreground_and_background_state() {
                 command: "cd / && export DEMO='background-must-not-stick'; sleep 30".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -324,7 +320,6 @@ async fn native_foreground_and_background_state() {
                 command: "cd / && export DEMO='moved'; sleep 30".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(150),
             },
         )
@@ -342,7 +337,6 @@ async fn native_foreground_and_background_state() {
                     command: format!("true # {index}"),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(0),
                 },
             )
@@ -683,7 +677,6 @@ async fn check_backend_error_secret(fail_spawn: bool) {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -761,7 +754,6 @@ async fn foreground_wait_error_keeps_unconfirmed_command_owned() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -801,7 +793,6 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -938,7 +929,6 @@ async fn foreground_cleanup_failure_keeps_the_confirmed_exit_owner() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -990,7 +980,6 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                detach: true,
                 block_until_ms: Some(0),
             },
         )
@@ -1011,7 +1000,7 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
     .await
     .unwrap();
     let running = tasks.record_snapshot(&id).unwrap();
-    assert!(running.detached && running.origin == tools::TaskOrigin::Background);
+    assert!(!running.detached && running.origin == tools::TaskOrigin::Background);
     let kill_tool = KillTaskTool {
         tasks: tasks.clone(),
     };
@@ -1135,7 +1124,6 @@ async fn kill_during_confirmed_exit_cleanup_does_not_signal_or_duplicate_release
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1201,7 +1189,6 @@ async fn concurrent_cleanup_retries_share_the_in_flight_release() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1275,7 +1262,6 @@ async fn cancelled_cleanup_retry_remains_unconfirmed_and_retryable() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1499,7 +1485,6 @@ async fn background_task_reports_output_delivery_failure_after_shell_exit() {
                 command: format!("echo $$ > '{}'; printf 'ONE\\n'", pid_path.display()),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -1568,7 +1553,6 @@ async fn foreground_output_rejection_preserves_confirmed_shell_state() {
         ),
         timeout: Some(5_000),
         description: None,
-        detach: false,
         block_until_ms: None,
     };
     let run = tokio::spawn(async move { tool.run(&context, args).await });
@@ -2073,7 +2057,6 @@ async fn external_delayed_background_promotes_spilled_log_before_appending() {
                 command: format!("printf '%0{PREFIX_LEN}d' 1; while [ ! -f release ]; do sleep 0.02; done; echo POST_DONE"),
                 timeout: Some(10_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(10),
             },
         )
@@ -2184,7 +2167,6 @@ async fn external_background_bash_writes_task_log_store_for_paginated_output() {
                 command: "echo external".into(),
                 description: None,
                 timeout: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2316,7 +2298,6 @@ async fn read_only_bash_sets_capture_shell_state_false_on_external_backend() {
                 command: "pwd".into(),
                 description: None,
                 timeout: Some(5_000),
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2332,7 +2313,6 @@ async fn read_only_bash_sets_capture_shell_state_false_on_external_backend() {
                 command: "pwd".into(),
                 description: None,
                 timeout: Some(5_000),
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2367,7 +2347,6 @@ async fn background_receipt_requires_durable_registration() {
                 BashArgs {
                     command: "sleep 8".into(),
                     description: Some("durability probe".into()),
-                    detach: true,
                     timeout: None,
                     block_until_ms: Some(0),
                 },
@@ -2396,7 +2375,7 @@ async fn background_receipt_requires_durable_registration() {
             assert_eq!(recovered.len(), 1);
             assert_eq!(recovered[0].id, id);
             assert!(recovered[0].needs_model_delivery);
-            assert!(recovered[0].detached);
+            assert!(!recovered[0].detached);
             assert_eq!(recovered[0].origin, tools::TaskOrigin::Background);
         }
         store.quiesce_for_delete().await;
@@ -2477,9 +2456,8 @@ async fn bg_contract_detach_matrix_invalid_and_spawn_failure() {
     );
     let capacity = || (tasks.has_active_tasks(), tasks.undelivered_count());
     let capacity_before = capacity();
-    let mut args: BashArgs =
-        serde_json::from_value(json!({"command":"true","detach":true})).unwrap();
-    assert!(!tool.run(&ctx(dir.path()), args.clone()).await.ok);
+    assert!(serde_json::from_value::<BashArgs>(json!({"command":"true","detach":true})).is_err());
+    let mut args: BashArgs = serde_json::from_value(json!({"command":"true"})).unwrap();
     args.block_until_ms = Some(0);
     tool.can_background_bash = false;
     assert!(!tool.run(&ctx(dir.path()), args.clone()).await.ok);

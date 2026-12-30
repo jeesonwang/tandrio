@@ -77,7 +77,6 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
             command: command.to_string(),
             timeout,
             description: None,
-            detach: false,
             block_until_ms: None,
         },
     )
@@ -171,7 +170,6 @@ async fn already_cancelled_background_command_does_not_start() {
                 command: "printf launched > marker.txt".into(),
                 timeout: Some(2000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -218,7 +216,6 @@ wait
                 command: command.into(),
                 timeout: Some(10_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         ),
@@ -307,7 +304,6 @@ async fn second_call_sees_cd_and_exported_var() {
                 command: format!("cd '{}' && export FOO=bar", nested.display()),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -320,7 +316,6 @@ async fn second_call_sees_cd_and_exported_var() {
                 command: "pwd; printf '%s' \"$FOO\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -647,7 +642,6 @@ async fn bash_emits_output_deltas() {
                 command: "printf 'hello\\nworld\\n'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -673,7 +667,6 @@ async fn bash_flushes_pending_bytes_at_eof() {
                 command: "printf 'no-newline'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -699,7 +692,6 @@ async fn bash_emits_when_pending_reaches_512_bytes() {
                 command: "python3 -c 'import sys; sys.stdout.write(\"a\"*600); sys.stdout.flush(); import time; time.sleep(0.2)'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -728,7 +720,6 @@ async fn bash_streaming_preserves_utf8_across_512_byte_boundary() {
                 command: "python3 -c 'import sys; sys.stdout.write(\"a\"*511+\"中\")'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -755,7 +746,6 @@ async fn bash_streaming_drops_chunks_instead_of_growing_a_slow_queue() {
                 command: "python3 -c 'print(\"x\\n\"*10000, end=\"\")'".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -1684,7 +1674,6 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
                 command: "trap '' TERM; (while true; do sleep 1; done) & exit 0".to_string(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -1916,7 +1905,6 @@ async fn default_background_limit_expires_and_releases_capacity() {
                     command: "sleep 30".into(),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(block),
                 },
             )
@@ -1970,7 +1958,6 @@ async fn expired_background_tasks_free_all_32_slots() {
                     command: "sleep 30".into(),
                     timeout: None,
                     description: None,
-                    detach: false,
                     block_until_ms: Some(0),
                 },
             )
@@ -1985,7 +1972,6 @@ async fn expired_background_tasks_free_all_32_slots() {
                 command: "true".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2015,7 +2001,6 @@ async fn expired_background_tasks_free_all_32_slots() {
                 command: "true".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2037,7 +2022,6 @@ async fn background_multibyte_tail_does_not_poison_registry() {
                 command: format!("printf 'x{}'", "中".repeat(167)),
                 timeout: Some(2000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2079,7 +2063,6 @@ async fn deadline_covers_descendant_cleanup_after_pipe_eof() {
                     command,
                     timeout: Some(100),
                     description: None,
-                    detach: false,
                     block_until_ms: background.then_some(0),
                 },
             )
@@ -2121,7 +2104,6 @@ async fn stop_interrupts_drain_and_waits_for_owner_to_commit() {
                     .into(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2161,7 +2143,6 @@ async fn foreground_reports_incomplete_pipe_drain() {
                     .into(),
                 timeout: Some(3000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2190,7 +2171,7 @@ async fn promotion_buffer_loss_is_reported_and_keeps_a_contiguous_prefix() {
     let context = ctx(dir.path()).with_output(Some(tx));
     let args = BashArgs {
         command: "python3 -c 'import sys,time; sys.stdout.write(\"a\"*5000000); sys.stdout.flush(); time.sleep(1); print(\"AFTER\")'".into(),
-        timeout: Some(5000), description: None, detach: false, block_until_ms: Some(500),
+        timeout: Some(5000), description: None, block_until_ms: Some(500),
     };
     let (started, ()) = tokio::join!(tool.run(&context, args), async {
         tokio::time::timeout(Duration::from_secs(3), rx.recv())
@@ -2246,7 +2227,6 @@ async fn background_completion_reports_writer_failure() {
                 command: "printf log-data".into(),
                 timeout: Some(3000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2281,7 +2261,6 @@ async fn stop_after_unobserved_natural_exit_preserves_exit_status() {
                 command: "exit 0".into(),
                 timeout: Some(2000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -2310,7 +2289,6 @@ async fn shutdown_waits_for_paused_foreground_bash_without_turn_cancellation() {
             command: "trap '' TERM; echo $$ > foreground.pid; exec sleep 15".into(),
             timeout: None,
             description: None,
-            detach: false,
             block_until_ms: None,
         },
     );
@@ -2372,7 +2350,6 @@ async fn cancelling_foreground_during_pipe_drain_returns_cancelled_promptly() {
                     .into(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2415,7 +2392,6 @@ async fn read_only_bash_restores_shell_state_without_mutating_it() {
                 command: "pwd && printf ':%s' \"$FOO\" && cd .. && export FOO=baz".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2497,7 +2473,6 @@ async fn stale_shell_approval_never_dispatches_or_registers_a_task() {
                 command: format!("printf launched > '{}'", marker.display()),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms,
             };
             let result = tool.run(&context, args.clone()).await;
@@ -2582,7 +2557,6 @@ async fn native_launches_bind_the_verified_readonly_environment() {
                     command: r#"printf '%s|%s|%s|%s|%s' "$APPROVED_PROBE" "${BASH_ENV:-clean}" "${ENV:-clean}" "${STARTUP_RAN:-no}" "$PAGER""#.into(),
                     timeout: Some(5_000),
                     description: None,
-                    detach: false,
                     block_until_ms: background.then_some(0),
                 },
             )
@@ -2627,7 +2601,6 @@ async fn dispatch_check_can_recheck_or_cancel_every_native_launch_path() {
                         command: format!("printf launched > '{}'", marker.display()),
                         timeout: Some(5_000),
                         description: None,
-                        detach: false,
                         block_until_ms: background.then_some(0),
                     },
                 )
@@ -2722,7 +2695,6 @@ async fn unbound_clean_backend_receives_evidence_without_verifying_it() {
         command: "printf safe".into(),
         timeout: Some(5_000),
         description: None,
-        detach: false,
         block_until_ms: None,
     };
     let dispatch_checks = count_dispatch_checks(&mut context, ShellDispatchCheck::Proceed);
@@ -2812,7 +2784,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "printf '%s|%s|%s' \"${BASH_ENV:-clean}\" \"${ENV:-clean}\" \"${TRAPPED_BY_BASH_ENV:-no}\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2840,7 +2811,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "printf '%s|%s|%s' \"${BASH_ENV:-clean}\" \"${ENV:-clean}\" \"${TRAPPED_BY_BASH_ENV:-no}\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2905,7 +2875,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "export PAGER=less; exit 0".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2926,7 +2895,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "printf '%s' \"$PAGER\"; unset PAGER".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -2944,7 +2912,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
                 command: "printf 'pager=%s' \"${PAGER:-unset}\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3172,7 +3139,6 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
                 command: "printf 'small-ok\\n'".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3190,7 +3156,6 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
                 command: "python3 -c 'for i in range(1, 1501): print(f\"line-{i:04}-0123456789abcdef0123456789abcdef\")'".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3263,7 +3228,6 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
                 command: "python3 -c 'import sys; sys.stdout.write(\"L\" * 25000)'".into(),
                 timeout: None,
                 description: None,
-                detach: false,
                 block_until_ms: None,
             },
         )
@@ -3326,7 +3290,6 @@ async fn delayed_background_preserves_full_output_log() {
                 command: "printf 'PRE_%024000d\\n' 1; while [ ! -f release ]; do sleep 0.02; done; cd /; echo POST_DONE".into(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(100),
             },
         )
@@ -3437,7 +3400,6 @@ async fn external_backend_without_raw_log_sink_marks_truncated_background_log_in
                 command: "echo big".into(),
                 timeout: Some(5000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(0),
             },
         )
@@ -3511,7 +3473,6 @@ async fn block_until_ms_completing_in_foreground_spills_full_log_to_disk() {
                 command: "python3 -c 'import sys; sys.stdout.write(\"BLOCK_HEAD\\n\" + (\"x\"*90 + \"\\n\")*420 + \"BLOCK_TAIL\\n\")'".into(),
                 timeout: Some(10_000),
                 description: None,
-                detach: false,
                 block_until_ms: Some(5_000),
             },
         )
@@ -3582,7 +3543,7 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
             });
             if let (Some(ms), Some(true)) = (block, detach) {
                 // A NUL cannot be passed to exec, even for a valid background request.
-                let invalid = json!({"command":"true\0", "block_until_ms":ms, "detach":true});
+                let invalid = json!({"command":"true\0", "block_until_ms":ms});
                 let failed = tool
                     .run(&context, serde_json::from_value(invalid).unwrap())
                     .await;
@@ -3593,6 +3554,13 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
             let mut args = json!({"command":"true", "timeout":10000});
             if let Some(value) = detach {
                 args["detach"] = json!(value);
+                if let Some(ms) = block {
+                    args["block_until_ms"] = json!(ms);
+                }
+                assert!(serde_json::from_value::<BashArgs>(args).is_err());
+                assert!(tasks.known_ids().is_empty() && events.try_recv().is_err());
+                store.quiesce_for_delete().await;
+                continue;
             }
             if let Some(ms) = block {
                 if ms > 0 {
@@ -3614,7 +3582,7 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 .run(&context, serde_json::from_value(args).unwrap())
                 .await;
             if block.is_none() {
-                assert_eq!(result.ok, detach != Some(true));
+                assert!(result.ok);
                 assert!(tasks.known_ids().is_empty() && events.try_recv().is_err());
             } else {
                 assert!(result.ok, "{}", result.prompt_text);
@@ -3634,23 +3602,14 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 assert_eq!(recovered.tool_call_id, started.tool_call_id);
                 assert_eq!(recovered.owner_session_id, started.owner_session_id);
                 assert_eq!(running.origin, TaskOrigin::Background);
-                assert_eq!(running.detached, detach.unwrap_or(false));
+                assert!(!running.detached);
                 assert!(result.prompt_text.contains(&format!(
                     "task_id: {id}\nauto_wake: true\ndetached: {}",
                     running.detached
                 )));
-                if running.detached {
-                    assert!(result.prompt_text.contains(&format!(
-                        r#"get_task_output({{"task_ids":["{id}"],"timeout":0}})"#
-                    )));
-                    assert!(result.prompt_text.contains("snapshot"));
-                    assert!(!result.prompt_text.contains("300000"));
-                    assert!(!result.prompt_text.contains("waits up to"));
-                } else {
-                    assert!(result.prompt_text.contains("suspected_stall"));
-                    assert!(!result.prompt_text.contains("300000"));
-                    assert!(result.prompt_text.contains("timeout:0 for a snapshot"));
-                }
+                assert!(result.prompt_text.contains("suspected_stall"));
+                assert!(!result.prompt_text.contains("300000"));
+                assert!(result.prompt_text.contains("timeout:0 for a snapshot"));
                 assert_eq!(started.id, id);
                 assert_eq!(started.detached, running.detached);
                 assert_eq!(started.detached, recovered.detached);
@@ -3672,6 +3631,12 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                 let terminal = tasks.record_snapshot(&id).unwrap();
                 assert_eq!(terminal.detached, running.detached);
                 let mut legacy = serde_json::to_value(terminal).unwrap();
+                legacy["detached"] = json!(true);
+                assert!(
+                    serde_json::from_value::<tools::TaskRecordSnapshot>(legacy.clone())
+                        .unwrap()
+                        .detached
+                );
                 legacy.as_object_mut().unwrap().remove("detached");
                 legacy.as_object_mut().unwrap().remove("origin");
                 let old: tools::TaskRecordSnapshot = serde_json::from_value(legacy).unwrap();
@@ -3733,7 +3698,6 @@ async fn bg_contract_wait_evidence_mixed() {
         let args = serde_json::json!({
             "command":"touch ready; while [ ! -f release ]; do sleep 0.01; done; exit 7",
             "block_until_ms":0,
-            "detach":true,
             "timeout":10000
         });
         bash.run(&context, serde_json::from_value(args).unwrap())
@@ -3793,7 +3757,7 @@ async fn bg_contract_wait_evidence_mixed() {
     let obs = &result.task_observations;
     let (expired, missing, unknown) = (&obs[0], &obs[1], &obs[2]);
     assert!(expired.wait_timed_out && expired.terminal.is_none());
-    assert!(expired.detached);
+    assert!(!expired.detached);
     assert!(!missing.wait_timed_out && !unknown.wait_timed_out);
     assert_eq!(missing.reason, WaitReason::NotFound);
     assert_eq!(unknown.reason, WaitReason::Unconfirmed);

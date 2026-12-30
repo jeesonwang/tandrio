@@ -971,6 +971,29 @@ impl TaskRegistry {
         self.inner.lock().expect("task registry").supervisor = Some(supervisor);
     }
 
+    /// Simulate the registry state of an earlier host while the scripted
+    /// sampler is parked. No launch argument can opt into this state.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn restore_legacy_services_for_test(&self, expected: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        assert_eq!(inner.tasks.len(), expected);
+        for task in inner.tasks.values_mut() {
+            assert_eq!(task.registration.origin, TaskOrigin::Background);
+            task.registration.detached = true;
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn restore_child_service_for_test(&self, path: &str) {
+        let supervisor = self.inner.lock().unwrap().supervisor.clone().unwrap();
+        supervisor
+            .child_tasks(path)
+            .unwrap()
+            .restore_legacy_services_for_test(1);
+    }
+
     // Bare IDs stay local. Resolve the explicit owner *outside* the registry lock.
     pub(crate) fn child_task<'a>(&self, address: &'a str) -> Option<(Arc<Self>, &'a str)> {
         let (path, id) = address.rsplit_once(':')?;

@@ -49,13 +49,15 @@ After resuming a session, an unloaded agent can be absent from `agents`. Query i
 
 In a single-turn `-p` run, have the parent wait for all required results. A single wait can return when a child sends a `note` while still working, or when just one of several children finishes. Exiting stops remaining work throughout the tree. After a successful parent turn, the CLI checks for unfinished work just before it starts retiring the session. If any work is pending at that check, the CLI keeps the parent answer on stdout, warns on stderr and exits with code 1, even if the last child finishes during cleanup. Use an interactive session to keep working while children run.
 
-## Services owned by a child
+## Background tasks and services
 
 Children always run with automatic wake-up disabled. For ordinary [background commands](user-guide.md#background-commands), the child must receive the final status before finishing. A completed turn can still report failed tests. Read the result and check the exit code.
 
 A history fork may show earlier task reports. The original session keeps responsibility for unread results and running processes. A child that inherits the transcript can summarize those reports without taking over the tasks. When an older fork is reopened, Tandrio uses the saved fork identities or the verified child boundary to distinguish inherited reports from new results. Replaying an inherited report cannot acknowledge the original delivery.
 
-A child can start a long-lived service with `block_until_ms` and `detach: true`. The direct parent receives a host-generated `background_tasks` report when applicable, even if the child omits the service from its reply. Check `owner_agent_path` and the task IDs. At turn end, `detached_running` lists live services, `detached_finished` lists services with unread final results and `unresolved` lists outstanding verification work. A later service exit does not trigger another child completion for `wait_agent`.
+Assign children work with a definite end, such as tests or builds. Start long-lived services in the interactive root session. Children must wait for their commands, diagnose suspected hangs and verify terminal results before reporting. The parent waits for reports and summarizes them.
+
+Saved `background_tasks` reports may include `detached_running` and `detached_finished` for earlier services. Check `owner_agent_path` and task IDs. Reading a report does not restart or stop a service. New Bash calls reject `detach` even when set to false.
 
 A bare task ID belongs to the current session. A direct parent with the corresponding tools can inspect a resident child’s task with the absolute owner path and ID. For example, to check the latest output of `b-42` from `/root/worker`, call `get_task_output` with one qualified ID and no blocking wait.
 
