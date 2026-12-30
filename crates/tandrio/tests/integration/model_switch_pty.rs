@@ -728,6 +728,138 @@ model_discovery = false
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_model_picker_preserves_literal_ids_when_setting_small() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let dir = home.path().join(".tandrio");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, format!(r#"
+api = "chat_completions"
+base_url = "http://127.0.0.1:1/v1"
+auth = "none"
+model_discovery = false
+model = "big-model"
+context_window = 100000
+max_completion_tokens = 1024
+models = [{{id="big-model"}}, {{id="none"}}, {{id="default/foo"}}, {{id="test model"}}, {{id="foo"}}]
+[small_model]
+provider = "default"
+model = "foo"
+[workspace]
+restricted_roots = [{:?}]
+"#, cwd.path())).unwrap();
+    let mut pty = PtySession::spawn(home.path(), cwd.path());
+    let timeout = Duration::from_secs(10);
+    pty.wait_for_screen(timeout, "ready", |_, f| f.contains("big-model"))
+        .await;
+    pty.send_line("/model");
+    pty.wait_for_screen(timeout, "picker", |s, _| s.contains("Space set small"))
+        .await;
+    for id in ["none", "default/foo", "test model"] {
+        pty.send_bytes(b"\x1b[B");
+        pty.wait_for_screen(timeout, "selected id", |s, _| {
+            s.lines().any(|row| row.contains('›') && row.contains(id))
+                && s.contains("Space set small")
+        })
+        .await;
+        pty.send_bytes(b" ");
+        pty.wait_for_screen(timeout, "picker refresh", |s, _| {
+            s.contains("Space clear small")
+                || s.contains("small model cleared")
+                || s.contains("invalid usage")
+        })
+        .await;
+        let config = fs::read_to_string(&path)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
+        assert_eq!(
+            config
+                .get("small_model")
+                .and_then(|t| t.get("model"))
+                .and_then(|v| v.as_str()),
+            Some(id)
+        );
+    }
+    pty.send_bytes(b" ");
+    pty.wait_for_screen(timeout, "clear small", |s, _| {
+        s.contains("Space set small") && !s.contains("[small]")
+    })
+    .await;
+    assert!(!fs::read_to_string(path).unwrap().contains("[small_model]"));
+    pty.send_bytes(b"\r");
+    pty.wait_for_screen(timeout, "literal main model", |s, footer| {
+        !s.contains("Space set small") && footer.contains("test model")
+    })
+    .await;
+    pty.exit_output().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_model_picker_rejects_missing_provider_instead_of_retargeting() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let dir = home.path().join(".tandrio");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let kept = format!(
+        r#"
+provider = "a"
+model = "big-model"
+[workspace]
+restricted_roots = [{:?}]
+[small_model]
+provider = "a"
+model = "backup"
+[[providers]]
+id = "a"
+api = "chat_completions"
+base_url = "http://127.0.0.1:1/v1"
+auth = "none"
+model_discovery = false
+models = [{{id="big-model"}}, {{id="b/foo"}}, {{id="backup"}}]
+"#,
+        cwd.path()
+    );
+    let removed = r#"
+[[providers]]
+id = "b"
+api = "chat_completions"
+base_url = "http://127.0.0.1:1/v1"
+auth = "none"
+model_discovery = false
+models = [{id="foo"}]
+"#;
+    fs::write(&path, format!("{kept}{removed}")).unwrap();
+    let mut pty = PtySession::spawn(home.path(), cwd.path());
+    let timeout = Duration::from_secs(10);
+    pty.wait_for_screen(timeout, "ready", |_, f| f.contains("big-model"))
+        .await;
+    pty.send_line("/model");
+    pty.wait_for_screen(timeout, "picker", |s, _| s.contains("Space set small"))
+        .await;
+    pty.send_bytes(b"\x1b[B\x1b[B\x1b[B");
+    pty.wait_for_screen(timeout, "b/foo on provider b", |s, _| {
+        s.lines()
+            .any(|r| r.contains('›') && r.contains("foo") && r.contains("[b]"))
+    })
+    .await;
+    fs::write(&path, &kept).unwrap();
+    pty.send_bytes(b" ");
+    pty.wait_for_screen(timeout, "refresh", |s, _| {
+        s.contains("unknown model") || s.contains("small model:")
+    })
+    .await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), kept);
+    assert!(pty.screen_text().contains("unknown model"));
+    pty.send_bytes(b"\x1b");
+    pty.wait_for_screen(timeout, "closed", |s, _| !s.contains("Type to search"))
+        .await;
+    pty.exit_output().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pty_sigterm_at_raw_mode_entry_restores_the_terminal() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();

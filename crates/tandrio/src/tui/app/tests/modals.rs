@@ -2031,7 +2031,7 @@ fn model_overlay_paints_id_provider_bracket_and_model_name() {
     let _ = v.draw();
     assert!(matches!(
         v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line(ref line)) if line == "/model xisoft/instruct_model"
+        Some(InputEvent::PickModel(ref id)) if id == "xisoft/instruct_model"
     ));
 }
 
@@ -2444,7 +2444,7 @@ fn model_overlay_enter_on_other_emits_model_id() {
     );
     assert!(matches!(
         v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line(ref line)) if line == "/model gpt-5-mini"
+        Some(InputEvent::PickModel(ref id)) if id == "default/gpt-5-mini"
     ));
     assert!(
         v.overlays.model.is_some(),
@@ -2744,7 +2744,7 @@ fn model_picker_search_filters_without_changing_submission_identity() {
     v.handle_crossterm(key_code(KeyCode::Esc));
     assert_eq!(
         v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line("/model edge/model-17".into()))
+        Some(InputEvent::PickModel("edge/model-17".into()))
     );
 }
 
@@ -2767,7 +2767,7 @@ fn model_overlay_small_model_badge_toggle_clear_and_refresh() {
 
     assert_eq!(
         v.handle_crossterm(key(' ')),
-        Some(InputEvent::Line("/model --small gpt-5".into()))
+        Some(InputEvent::PickSmallModel(Some("default/gpt-5".into())))
     );
     assert!(
         v.overlays.model.is_some(),
@@ -2776,7 +2776,7 @@ fn model_overlay_small_model_badge_toggle_clear_and_refresh() {
 
     assert_eq!(
         v.handle_crossterm(ctrl_x()),
-        Some(InputEvent::Line("/model --small none".into()))
+        Some(InputEvent::PickSmallModel(None))
     );
     assert!(v.overlays.model.is_some());
 
@@ -2790,7 +2790,7 @@ fn model_overlay_small_model_badge_toggle_clear_and_refresh() {
     );
     assert_eq!(
         v.handle_crossterm(key(' ')),
-        Some(InputEvent::Line("/model --small none".into()))
+        Some(InputEvent::PickSmallModel(None))
     );
 
     v.handle_crossterm(key_code(KeyCode::Right));
@@ -2874,7 +2874,9 @@ fn model_hint_refresh_tracks_token() {
     };
     assert_eq!(
         v.handle_crossterm(key(' ')),
-        Some(InputEvent::Line("/model --small gpt-5-mini".into()))
+        Some(InputEvent::PickSmallModel(Some(
+            "default/gpt-5-mini".into()
+        )))
     );
     v.draw().unwrap();
     assert!(v.overlays.model.is_some() && buffer_has(&v, "Space set small"));
@@ -2890,7 +2892,7 @@ fn model_hint_refresh_tracks_token() {
     assert!(buffer_has(&v, "[small]") && buffer_has(&v, "Space clear small"));
     assert_eq!(
         v.handle_crossterm(key(' ')),
-        Some(InputEvent::Line("/model --small none".into()))
+        Some(InputEvent::PickSmallModel(None))
     );
     v.draw().unwrap();
     assert!(v.overlays.model.is_some() && buffer_has(&v, "Space clear small"));
@@ -2936,11 +2938,11 @@ fn model_hint_same_id_different_tokens() {
     assert!(current.contains("✓ m") && current.contains("[small]"));
     assert_eq!(
         v.handle_crossterm(key(' ')),
-        Some(InputEvent::Line("/model --small b/m".into()))
+        Some(InputEvent::PickSmallModel(Some("b/m".into())))
     );
     assert_eq!(
         v.handle_crossterm(ctrl_x()),
-        Some(InputEvent::Line("/model --small none".into()))
+        Some(InputEvent::PickSmallModel(None))
     );
     assert!(v.overlays.model.is_some());
 }

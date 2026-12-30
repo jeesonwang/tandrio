@@ -955,7 +955,7 @@ pub(crate) async fn handle_model_command(
     let mut request_sequence = 0;
     if let Some(mut pending) = start_model_switch(
         handle,
-        id,
+        id.map(ModelTarget::Command),
         &None,
         queue,
         compact_rx,
@@ -1158,10 +1158,39 @@ impl SessionRuntime {
     }
 }
 
+pub(crate) enum ModelTarget {
+    Command(String),
+    Picker(String),
+}
+
+impl ModelTarget {
+    fn resolve(
+        self,
+        catalog: &ProviderCatalog,
+        preferred: Option<&str>,
+    ) -> Result<ResolvedModel, ModelTokenError> {
+        match self {
+            Self::Command(token) => {
+                resolve_model_token_preferring_provider(catalog, preferred, &token)
+            }
+            Self::Picker(token) => {
+                // A removed provider must not turn a qualified selection into a bare ID.
+                let known_provider = token.split_once('/').is_some_and(|(provider, _)| {
+                    catalog.providers.iter().any(|p| p.route_name == provider)
+                });
+                if !known_provider {
+                    return Err(ModelTokenError::Unknown { token });
+                }
+                resolve_model_token(catalog, &token)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_model_switch(
     handle: &SessionHandle,
-    id: Option<String>,
+    id: Option<ModelTarget>,
     route_receipt: &Option<RouteReceipt>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
@@ -1211,7 +1240,7 @@ pub(crate) async fn start_model_switch(
         }
         return None;
     };
-    let resolved = match resolve_model_token(catalog, &id) {
+    let resolved = match id.resolve(catalog, None) {
         Ok(resolved) => resolved,
         Err(ModelTokenError::Unknown { token }) if token_is_current_session(&token, status) => {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
@@ -1264,7 +1293,7 @@ pub(crate) async fn start_model_switch(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_small_model_command(
     handle: &SessionHandle,
-    target: Option<String>,
+    target: Option<ModelTarget>,
     route_receipt: &Option<RouteReceipt>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
@@ -1333,27 +1362,26 @@ pub(crate) async fn handle_small_model_command(
     } else {
         status.route_name.as_str()
     };
-    let resolved =
-        match resolve_model_token_preferring_provider(catalog, Some(parent_provider), &token) {
-            Ok(resolved) => resolved,
-            Err(ModelTokenError::Unknown { token }) => {
-                model_notice(
-                    view,
-                    &format!("unknown model: {token}. Use /model to select a configured model."),
-                );
-                return;
-            }
-            Err(ModelTokenError::Ambiguous { token, choices }) => {
-                model_notice(
-                    view,
-                    &format!(
-                        "ambiguous model: {token} ({}). Specify one of these provider/model pairs.",
-                        choices.join(", ")
-                    ),
-                );
-                return;
-            }
-        };
+    let resolved = match token.resolve(catalog, Some(parent_provider)) {
+        Ok(resolved) => resolved,
+        Err(ModelTokenError::Unknown { token }) => {
+            model_notice(
+                view,
+                &format!("unknown model: {token}. Use /model to select a configured model."),
+            );
+            return;
+        }
+        Err(ModelTokenError::Ambiguous { token, choices }) => {
+            model_notice(
+                view,
+                &format!(
+                    "ambiguous model: {token} ({}). Specify one of these provider/model pairs.",
+                    choices.join(", ")
+                ),
+            );
+            return;
+        }
+    };
     let snapshot = memory
         .routes()
         .into_iter()

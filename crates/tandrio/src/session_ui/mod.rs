@@ -4186,7 +4186,7 @@ models = [{ id = "main-model" }, { id = "shared" }]
         // 1. Ambiguous bare token prefers parent provider `b`.
         handle_small_model_command(
             &handle,
-            Some("shared".into()),
+            Some(super::overlay_build::ModelTarget::Command("shared".into())),
             &None,
             &queue,
             &None,
@@ -4233,7 +4233,7 @@ models = [{ id = "main-model" }, { id = "shared" }]
         status.route_name = "other".into();
         handle_small_model_command(
             &handle,
-            Some("shared".into()),
+            Some(super::overlay_build::ModelTarget::Command("shared".into())),
             &None,
             &queue,
             &None,

@@ -617,7 +617,7 @@ fn space_rules_match_toggleable_and_read_only_searchable_overlays() {
     model.draw().unwrap();
     assert!(matches!(
         model.handle_crossterm(key(' ')),
-        Some(InputEvent::Line(ref line)) if line == "/model --small gpt-5"
+        Some(InputEvent::PickSmallModel(Some(ref id))) if id == "default/gpt-5"
     ));
     model.handle_crossterm(key('g'));
     model.handle_crossterm(key(' '));

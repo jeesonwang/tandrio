@@ -98,7 +98,7 @@ pub(crate) fn handle_key(
         && state.small.is_some()
         && !state.entries.is_empty()
     {
-        return (Some(InputEvent::Line("/model --small none".into())), false);
+        return (Some(InputEvent::PickSmallModel(None)), false);
     }
     if overlay_blocks_modified_char(&key) {
         return (None, false);
@@ -376,22 +376,26 @@ pub(crate) fn draw(
     );
 }
 
-pub(crate) fn submit(state: &ModelState) -> Option<InputEvent> {
-    let token = state.entries.get(state.selected)?.token.clone();
-    if token == state.current {
-        None
+// The implicit catalog uses bare IDs for display and matching. Keep the
+// provider explicit for resolution, even if an ID itself starts with "default/".
+fn selection_token(entry: &ModelPickerEntry) -> String {
+    if entry.token == entry.model_id {
+        format!("default/{}", entry.model_id)
     } else {
-        Some(InputEvent::Line(format!("/model {token}")))
+        entry.token.clone()
     }
 }
 
+pub(crate) fn submit(state: &ModelState) -> Option<InputEvent> {
+    let entry = state.entries.get(state.selected)?;
+    (entry.token != state.current).then(|| InputEvent::PickModel(selection_token(entry)))
+}
+
 pub(crate) fn submit_small(state: &ModelState) -> Option<InputEvent> {
-    let token = state.entries.get(state.selected)?.token.as_str();
-    if state.small.as_deref() == Some(token) {
-        Some(InputEvent::Line("/model --small none".into()))
-    } else {
-        Some(InputEvent::Line(format!("/model --small {token}")))
-    }
+    let entry = state.entries.get(state.selected)?;
+    Some(InputEvent::PickSmallModel(
+        (!state.is_small_selected()).then(|| selection_token(entry)),
+    ))
 }
 
 pub(crate) fn is_current(state: &ModelState) -> bool {
