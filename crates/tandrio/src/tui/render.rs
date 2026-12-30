@@ -328,6 +328,17 @@ fn footer_project_name(cwd: &str) -> Option<&str> {
     path.file_name()?.to_str()
 }
 
+fn has_visible_project_text(name: &str, shortened: bool) -> bool {
+    // A shortened name includes one generated ellipsis. Require a visible
+    // grapheme in addition to it, without stripping padding from real names.
+    let mut visible = name.graphemes(true).filter(|g| display_cols(g.trim()) > 0);
+    if shortened {
+        visible.nth(1).is_some()
+    } else {
+        visible.next().is_some()
+    }
+}
+
 fn fit_project_status(
     model: &str,
     tokens: &str,
@@ -336,7 +347,7 @@ fn fit_project_status(
 ) -> Option<[String; 3]> {
     let model_cols = display_cols(model);
     let project_cols = display_cols(project);
-    if project_cols == 0 || project.trim().is_empty() {
+    if !has_visible_project_text(project, false) {
         return None;
     }
     // Each nonempty segment before the project needs one separator.
@@ -353,7 +364,7 @@ fn fit_project_status(
         return None;
     }
     let name = truncate_middle(project, budget - model_min);
-    if name != project && name.trim() == "…" {
+    if name != project && !has_visible_project_text(&name, true) {
         return None;
     }
     let model = truncate_ellipsis(model, budget - display_cols(&name));
@@ -4005,6 +4016,36 @@ mod tests {
             };
             let line = compose_status_line(ThemePreference::Oscura, &input, w);
             assert_eq!(status_text(&line), expected, "{cwd:?} at W={w}");
+        }
+    }
+
+    #[test]
+    fn project_status_rejects_invisible_names_and_abbreviations() {
+        for cwd in [
+            "/work/\u{200b}项目甲  ",
+            "/work/ 项目甲  \u{200b}",
+            "/work/ \u{200b} ",
+            "/work/\u{301}项目甲  ",
+        ] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, 29);
+            assert_eq!(
+                status_text(&line),
+                "Qwen3-Coder-30B-… · 7K / 131K",
+                "{cwd:?}"
+            );
+        }
+        // A literal ellipsis is a filename, not a marker inserted by truncation.
+        for cwd in ["/work/…", "/work/\u{200b}甲", "/work/👩‍💻"] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, 29);
+            assert_eq!(piece_texts(&line)[2], cwd.strip_prefix("/work/").unwrap());
         }
     }
 
