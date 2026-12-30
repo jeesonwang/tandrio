@@ -110,7 +110,7 @@ impl StatusKey {
 
 pub type StatusLine = (StatusKey, String);
 
-/// One row in the `/model` card. `token` identifies the row across refreshes.
+/// One row in the `/model` card. `token` identifies the row in the current catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelPickerEntry {
     pub context_window: Option<u64>,

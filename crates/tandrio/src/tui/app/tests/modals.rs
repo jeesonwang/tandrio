@@ -3000,6 +3000,133 @@ fn model_hint_empty_results() {
     assert!(!buffer_has(&v, "Enter main") && !buffer_has(&v, "Space set small"));
 }
 
+fn filtered_model_picker() -> TuiView {
+    let mut v = TuiView::headless_for_test(55, 14);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: "main".into(),
+        small: None,
+        entries: vec![
+            model_picker_entry("main", "main"),
+            model_picker_entry("target", "find target"),
+            model_picker_entry("find-more", "find-more"),
+        ],
+    }));
+    v.handle_crossterm(Event::Paste("find".into()));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.draw().unwrap();
+    assert_eq!(v.overlays.model.as_ref().unwrap().selected, 1);
+    v
+}
+
+#[test]
+fn filtered_model_refresh_keeps_identity_across_provider_changes() {
+    let mut v = TuiView::headless_for_test(55, 14);
+    let entries = |qualified| {
+        ["foo", "default/foo"]
+            .map(|id| {
+                let mut entry = model_picker_entry(id, id);
+                if qualified {
+                    entry.provider = "default".into();
+                    entry.token = format!("default/{id}");
+                }
+                entry
+            })
+            .to_vec()
+    };
+    v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: "foo".into(),
+        small: None,
+        entries: entries(false),
+    }));
+    v.handle_crossterm(Event::Paste("foo".into()));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(
+        v.handle_crossterm(key(' ')),
+        Some(InputEvent::PickSmallModel(Some(
+            "default/default/foo".into()
+        )))
+    );
+    for qualified in [true, false] {
+        let models = entries(qualified);
+        v.overlay(OverlayCommand::Refresh(OverlayRefresh::Model {
+            current: models[0].token.clone(),
+            small: Some(models[1].token.clone()),
+            entries: models,
+        }));
+        v.draw().unwrap();
+        let state = v.overlays.model.as_ref().unwrap();
+        assert_eq!(state.entries[state.selected].model_id, "default/foo");
+        assert!(buffer_has(&v, "Space clear small"));
+        assert_eq!(
+            v.handle_crossterm(key(' ')),
+            Some(InputEvent::PickSmallModel(None))
+        );
+    }
+}
+
+#[test]
+fn filtered_model_refresh_keeps_actions_on_visible_results() {
+    let mut v = filtered_model_picker();
+    let old = v.geometry.modal_row_hits[0].1;
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Model {
+        current: "main".into(),
+        small: Some("target".into()),
+        entries: vec![
+            model_picker_entry("main", "main"),
+            model_picker_entry("target", "renamed"),
+            model_picker_entry("find-more", "find-more"),
+        ],
+    }));
+    assert_eq!(v.overlays.model.as_ref().unwrap().selected, 2);
+    // A click on a previously painted hit must not restore the hidden row.
+    v.handle_crossterm(mouse_down(old.x + 1, old.y));
+    v.handle_crossterm(mouse_up(old.x + 1, old.y));
+    v.draw().unwrap();
+    assert_eq!(v.overlays.modal_list.query, "find");
+    assert!(!v.overlays.modal_list.search_active);
+    assert!(buffer_has(&v, "Space set small · Esc clear"));
+    assert_eq!(
+        v.handle_crossterm(key(' ')),
+        Some(InputEvent::PickSmallModel(Some("default/find-more".into())))
+    );
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Model details") && buffer_has(&v, "find-more"));
+    assert!(!buffer_has(&v, "renamed"));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::PickModel("default/find-more".into()))
+    );
+}
+
+#[test]
+fn filtered_model_refresh_closes_stale_details_when_no_matches_remain() {
+    let mut v = filtered_model_picker();
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Model details"));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Model {
+        current: "main".into(),
+        small: None,
+        entries: vec![
+            model_picker_entry("main", "main"),
+            model_picker_entry("target", "renamed"),
+        ],
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No matching models"));
+    assert!(!buffer_has(&v, "Enter main"));
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "Model details"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert!(v.overlays.modal_list.query.is_empty() && v.overlays.model.is_some());
+}
+
 #[test]
 fn model_hint_resize_preserves_selection() {
     let mut v = TuiView::headless_for_test(55, 15);

@@ -61,6 +61,31 @@ impl ModelState {
         }
     }
 
+    pub(super) fn replace_entries(
+        &mut self,
+        entries: Vec<ModelPickerEntry>,
+        list: &ModalListState,
+    ) {
+        let retained = self
+            .entries
+            .get(self.selected)
+            .map(selection_identity)
+            .and_then(|identity| {
+                entries
+                    .iter()
+                    .position(|entry| selection_identity(entry) == identity)
+            });
+        self.entries = entries;
+        let rows = self.matches(&list.query);
+        if let Some(index) = retained.filter(|index| rows.contains(index)) {
+            self.selected = index;
+            return;
+        }
+        // Never carry an open detail page over to a different or filtered-out model.
+        self.detail_scroll = None;
+        self.selected = rows.first().copied().or(retained).unwrap_or(0);
+    }
+
     pub(crate) fn move_by(&mut self, list: &mut ModalListState, delta: i32) {
         if let Some(scroll) = &mut self.detail_scroll {
             *scroll = scroll.saturating_add_signed(delta as isize);
@@ -125,7 +150,9 @@ pub(crate) fn handle_key(
         KeyCode::Down => state.move_by(list, 1),
         KeyCode::PageUp => state.move_by(list, -ctx.page_step),
         KeyCode::PageDown => state.move_by(list, ctx.page_step),
-        KeyCode::Right if !list.search_active && !state.matches(&list.query).is_empty() => {
+        KeyCode::Right
+            if !list.search_active && state.matches(&list.query).contains(&state.selected) =>
+        {
             state.detail_scroll = Some(0)
         }
         KeyCode::Enter
@@ -376,14 +403,20 @@ pub(crate) fn draw(
     );
 }
 
-// The implicit catalog uses bare IDs for display and matching. Keep the
-// provider explicit for resolution, even if an ID itself starts with "default/".
-fn selection_token(entry: &ModelPickerEntry) -> String {
-    if entry.token == entry.model_id {
-        format!("default/{}", entry.model_id)
+// A catalog can gain or lose named providers on refresh. The same display
+// token can then refer to a different row, e.g. "foo" versus "default/foo".
+fn selection_identity(entry: &ModelPickerEntry) -> (&str, &str) {
+    let provider = if entry.token == entry.model_id {
+        "default"
     } else {
-        entry.token.clone()
-    }
+        &entry.provider
+    };
+    (provider, &entry.model_id)
+}
+
+fn selection_token(entry: &ModelPickerEntry) -> String {
+    let (provider, id) = selection_identity(entry);
+    format!("{provider}/{id}")
 }
 
 pub(crate) fn submit(state: &ModelState) -> Option<InputEvent> {

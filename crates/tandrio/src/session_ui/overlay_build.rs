@@ -139,29 +139,11 @@ pub(crate) async fn sync_changes_parent_name_for_prompt_started(
     view.set_changes_parent_name(resolved.as_deref());
 }
 
-pub(crate) fn small_model_picker_token(
-    catalog: &ProviderCatalog,
-    route: &SmallModelRoute,
-) -> Option<String> {
-    let implicit = catalog_is_implicit_only(catalog);
-    match route {
-        SmallModelRoute::Available(snap) => {
-            let provider = if snap.route_name.is_empty() {
-                "default"
-            } else {
-                snap.route_name.as_str()
-            };
-            Some(model_footer_label(provider, &snap.model_id, implicit))
-        }
-        SmallModelRoute::UnavailableInConnection { provider, model } => {
-            let provider = if provider.is_empty() {
-                "default"
-            } else {
-                provider.as_str()
-            };
-            Some(model_footer_label(provider, model, implicit))
-        }
-        SmallModelRoute::Unconfigured => None,
+fn picker_provider(name: &str) -> &str {
+    if name.is_empty() {
+        "default"
+    } else {
+        name
     }
 }
 
@@ -171,9 +153,23 @@ pub(crate) fn model_overlay_from(
     model_id: &str,
     small_model: &SmallModelRoute,
 ) -> (String, Option<String>, Vec<ModelPickerEntry>) {
-    let implicit = catalog_is_implicit_only(catalog);
+    let route_name = picker_provider(route_name);
+    let small = match small_model {
+        SmallModelRoute::Available(snap) => {
+            Some((picker_provider(&snap.route_name), &snap.model_id))
+        }
+        SmallModelRoute::UnavailableInConnection { provider, model } => {
+            Some((picker_provider(provider), model))
+        }
+        SmallModelRoute::Unconfigured => None,
+    };
+    // A role may outlive its provider. Only omit the prefix if rows and both
+    // roles all belong to default, or a literal ID could inherit another role.
+    let implicit = catalog_is_implicit_only(catalog)
+        && route_name == "default"
+        && small.is_none_or(|(provider, _)| provider == "default");
     let current = model_footer_label(route_name, model_id, implicit);
-    let small = small_model_picker_token(catalog, small_model);
+    let small = small.map(|(provider, id)| model_footer_label(provider, id, implicit));
     let mut entries = Vec::new();
     for provider in &catalog.providers {
         for model in &provider.models {
