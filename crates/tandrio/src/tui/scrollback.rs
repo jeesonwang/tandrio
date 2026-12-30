@@ -14,7 +14,7 @@ use super::activity_header::ActivityHeader;
 #[cfg(test)]
 use super::text_selection::point_for_column;
 use super::text_selection::{
-    selected_cell_range, selected_text_with_omissions, Edge, SelectableLine, TextHit, TextPoint,
+    selected_segments, selected_text_with_omissions, Edge, SelectableLine, TextHit, TextPoint,
     TextSelection,
 };
 use super::{
@@ -655,9 +655,15 @@ impl ScrollbackCache {
         &self,
         selection: TextSelection,
         offset: usize,
-    ) -> Option<std::ops::Range<usize>> {
-        let selectable = self.selectable_line(offset)?;
-        selected_cell_range(selection, offset, selectable)
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.line_at(offset)
+            .and_then(|(_, row)| {
+                let line = &row.painted;
+                Some((line.selectable.as_ref()?, &line.copy_omit))
+            })
+            .into_iter()
+            .flat_map(move |(line, omitted)| selected_segments(selection, offset, line, omitted))
+            .map(|(_, cells)| cells)
     }
 
     fn entries_in_view(&self, offset: usize, height: usize) -> &[CachedEntry] {
