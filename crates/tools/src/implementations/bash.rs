@@ -449,20 +449,25 @@ impl ForegroundOutputSink {
 
     // Some backends can call the stream sink before returning the handle.
     // Keep those byte timestamps rather than replaying them at registration.
-    fn start_external(&mut self, handle: &dyn CommandHandle) -> tokio::time::Instant {
-        // Never infer silence from RPC dispatch. Without a trusted start,
-        // the first byte or handle receipt is the earliest evidence of execution.
-        let now = tokio::time::Instant::now();
-        let started = handle.started_at().unwrap_or(now).min(now);
-        let started = self
+    fn start_external(
+        &mut self,
+        handle: &dyn CommandHandle,
+        dispatched: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let received = tokio::time::Instant::now();
+        let trusted = handle.started_at().map(|at| at.min(received));
+        // Dispatch consumes the wait and runtime budgets, but is not evidence
+        // that a remote process was already running silently.
+        let observable = trusted.unwrap_or(received);
+        let observable = self
             .activity
             .as_mut()
-            .map_or(started, |a| a.include_start(started));
+            .map_or(observable, |a| a.include_start(observable));
         if self.activity.is_none() || handle.output_monitoring() != crate::OutputMonitoring::Stream
         {
-            self.activity = Some(OutputActivity::for_handle(handle, started));
+            self.activity = Some(OutputActivity::for_handle(handle, observable));
         }
-        started
+        trusted.unwrap_or(dispatched)
     }
 
     fn push(&mut self, chunk: &[u8]) {
@@ -1949,13 +1954,16 @@ impl BashTool {
         ctx: &ToolContext,
         cancel: CancellationToken,
         build_spec: impl FnOnce(&ShellState) -> CommandSpec,
-    ) -> Result<Arc<dyn CommandHandle>, ShellLaunchError> {
+    ) -> Result<(Arc<dyn CommandHandle>, tokio::time::Instant), ShellLaunchError> {
         if let Some(native) = self.backend.native_shell_environment_backend() {
             return self.with_launch_state(ctx, |state| {
                 let spec = build_spec(state);
-                native.spawn_local(spec, cancel, || {
-                    ShellLaunchError::check(check_shell_dispatch(ctx))
-                })
+                let dispatched = tokio::time::Instant::now();
+                native
+                    .spawn_local(spec, cancel, || {
+                        ShellLaunchError::check(check_shell_dispatch(ctx))
+                    })
+                    .map(|handle| (handle, dispatched))
             });
         }
         let mut spec = self.with_launch_state(ctx, |state| Ok(build_spec(state)))?;
@@ -1973,9 +1981,11 @@ impl BashTool {
         } else {
             ShellLaunchError::check(check_shell_dispatch(ctx))?;
         }
+        let dispatched = tokio::time::Instant::now();
         self.backend
             .spawn(spec, cancel)
             .await
+            .map(|handle| (handle, dispatched))
             .map_err(ShellLaunchError::from)
     }
 
@@ -2052,16 +2062,20 @@ impl BashTool {
                 generation,
                 link,
             };
-            let spawned = match self.spawn_external(ctx, bash_cancel, build_spec).await {
-                Ok(handle) => handle,
-                Err(err) => {
-                    if let Some(res) = reservation {
-                        res.release_start_failed();
+            let (spawned, dispatched) =
+                match self.spawn_external(ctx, bash_cancel, build_spec).await {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        if let Some(res) = reservation {
+                            res.release_start_failed();
+                        }
+                        return err.into_result(summary);
                     }
-                    return err.into_result(summary);
-                }
-            };
-            let started = fg_sink.lock().unwrap().start_external(spawned.as_ref());
+                };
+            let budget_start = fg_sink
+                .lock()
+                .unwrap()
+                .start_external(spawned.as_ref(), dispatched);
             if let Err(err) = announce_terminal(ctx, &spawned) {
                 spawned.request_kill();
                 let _ = spawned.kill().await;
@@ -2072,14 +2086,14 @@ impl BashTool {
                 return backend_spawn_failed(summary, *err);
             }
             if let Some(block_ms) = block_ms {
-                let deadline_at = started + Duration::from_millis(timeout_ms);
-                let block_at = started + Duration::from_millis(block_ms);
+                let deadline_at = budget_start + Duration::from_millis(timeout_ms);
+                let block_at = budget_start + Duration::from_millis(block_ms);
                 let mut reservation = reservation;
                 let step = {
                     let completion = spawned.wait_completion();
                     tokio::pin!(completion);
                     loop {
-                        let trigger = tokio::select! {
+                        let mut trigger = tokio::select! {
                             biased;
                             exit = &mut completion => break BlockStep::Exited(exit),
                             _ = ctx.cancel.cancelled() => break BlockStep::Cancelled,
@@ -2087,12 +2101,23 @@ impl BashTool {
                             _ = foreground_stall(&fg_sink, Some(spawned.as_ref()), args.detach) => Handoff::Stall,
                             _ = tokio::time::sleep_until(block_at) => Handoff::Limit,
                         };
-                        // A snapshot RPC can finish in the same poll as exit.
+                        // Poll completion first, then confirm an alert against the
+                        // remote output. The sink lock cannot serialize remote writes.
+                        let confirm_snapshot = matches!(trigger, Handoff::Stall)
+                            && spawned.output_monitoring() == crate::OutputMonitoring::Snapshot;
                         tokio::select! {
                             biased;
                             exit = &mut completion => break BlockStep::Exited(exit),
                             _ = ctx.cancel.cancelled() => break BlockStep::Cancelled,
-                            _ = std::future::ready(()) => {}
+                            _ = tokio::time::sleep_until(deadline_at) => break BlockStep::Deadline,
+                            sample = OutputActivity::sample(spawned.as_ref()), if confirm_snapshot => {
+                                fg_sink.lock().unwrap().activity.as_mut().expect("foreground").update_sample(sample);
+                            }
+                            _ = tokio::time::sleep_until(block_at), if confirm_snapshot => trigger = Handoff::Limit,
+                            _ = std::future::ready(()), if !confirm_snapshot => {}
+                        }
+                        if ctx.cancel.is_cancelled() {
+                            break BlockStep::Cancelled;
                         }
                         if deadline_at <= tokio::time::Instant::now() {
                             break BlockStep::Deadline;
@@ -2198,7 +2223,7 @@ impl BashTool {
                 .await;
         }
 
-        let handle = match self
+        let (handle, dispatched) = match self
             .spawn_external(ctx, CancellationToken::new(), build_spec)
             .await
         {
@@ -2210,7 +2235,10 @@ impl BashTool {
                 return err.into_result(summary);
             }
         };
-        let started = fg_sink.lock().unwrap().start_external(handle.as_ref());
+        let budget_start = fg_sink
+            .lock()
+            .unwrap()
+            .start_external(handle.as_ref(), dispatched);
         if let Err(err) = announce_terminal(ctx, &handle) {
             handle.request_kill();
             let _ = handle.kill().await;
@@ -2237,7 +2265,7 @@ impl BashTool {
             handle,
             output,
             fg_sink,
-            Some(started + Duration::from_millis(timeout_ms)),
+            Some(budget_start + Duration::from_millis(timeout_ms)),
         )
         .await
     }

@@ -2508,6 +2508,8 @@ struct ClockBackend {
 }
 
 struct ClockHandle {
+    // Pending -> first due sample -> exit recheck -> remote output available.
+    snapshot_recheck: Option<(bool, AtomicUsize)>,
     trusted_start: Option<tokio::time::Instant>,
     resume: Option<Box<dyn Fn() + Send + Sync>>,
     snapshot_start: Option<tokio::time::Instant>,
@@ -2537,6 +2539,13 @@ impl CommandHandle for ClockHandle {
             .await;
         }
         tokio::select! {
+            _ = std::future::poll_fn(|_| {
+                if let Some((_, phase)) = &self.snapshot_recheck {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let _ = phase.compare_exchange(1, 2, SeqCst, SeqCst);
+                }
+                std::task::Poll::<()>::Pending
+            }) => unreachable!(),
             _ = tokio::time::sleep_until(self.end) => {},
             _ = self.killed.cancelled() => {},
         }
@@ -2550,6 +2559,21 @@ impl CommandHandle for ClockHandle {
     }
     async fn output(&self, _: Option<OutputCursor>) -> tools::BackendResult<CommandOutput> {
         let mut out = CommandOutput::empty(OutputView::Snapshot);
+        if let Some((slow, phase)) = &self.snapshot_recheck {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.snapshot_start.unwrap().elapsed() >= Duration::from_secs(120) {
+                if phase.load(SeqCst) == 2 {
+                    if *slow && !self.killed.is_cancelled() {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    out.stdout = b"resumed".to_vec();
+                    out.stdout_total = out.stdout.len();
+                } else {
+                    phase.store(1, SeqCst);
+                }
+            }
+            return Ok(out);
+        }
         out.truncated = self
             .snapshot_start
             .is_some_and(|start| (120..150).contains(&start.elapsed().as_secs()));
@@ -2575,7 +2599,7 @@ impl CommandBackend for ClockBackend {
     async fn spawn(
         &self,
         spec: CommandSpec,
-        _: CancellationToken,
+        cancel: CancellationToken,
     ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
         self.spawns
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2622,9 +2646,13 @@ impl CommandBackend for ClockBackend {
         Ok(Arc::new(ClockHandle {
             trusted_start: (spec.command == "trusted").then_some(start),
             resume,
-            snapshot_start: (spec.command == "snapshot").then(tokio::time::Instant::now),
+            snapshot_start: spec.command.starts_with("snapshot").then_some(start),
+            snapshot_recheck: spec
+                .command
+                .strip_prefix("snapshot-")
+                .map(|case| (case == "slow", AtomicUsize::new(0))),
             end: tokio::time::Instant::now() + Duration::from_secs(seconds),
-            killed: CancellationToken::new(),
+            killed: cancel,
         }))
     }
 }
@@ -2838,12 +2866,12 @@ async fn bg_p0_clock_snapshot_truncation_at_handoff() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn bg_p0_clock_opaque_rpc_uses_handle_receipt() {
+async fn bg_p0_clock_opaque_rpc_charges_wait_but_not_silence() {
     let (tool, context, _) = clock_tool();
     let start = tokio::time::Instant::now();
     let result = tool.run(&context, clock_args("opaque")).await;
     assert!(result.ok);
-    assert_eq!(start.elapsed().as_secs(), 50);
+    assert_eq!(start.elapsed().as_secs(), 30);
     let wait = tool
         .tasks
         .wait_all_with_reason(&tool.tasks.known_ids(), 150000, &context.cancel)
@@ -2902,4 +2930,89 @@ async fn bg_p0_clock_trusted_start_preserves_early_output_and_deadline() {
         tool.tasks.record_snapshot(&ids[0]).unwrap().termination,
         Some(tools::TerminationReason::TimedOut)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_opaque_rpc_total_budget() {
+    for block in [None, Some(0)] {
+        let (tool, context, _) = clock_tool();
+        let mut args = clock_args("opaque");
+        args.block_until_ms = block;
+        args.timeout = Some(45000);
+        let start = tokio::time::Instant::now();
+        let result = tool.run(&context, args).await;
+        assert!(result.ok);
+        let ids = tool.tasks.known_ids();
+        tool.tasks.wait(&ids[0], 70000).await.unwrap();
+        assert_eq!(start.elapsed().as_secs(), 45);
+        assert_eq!(
+            tool.tasks.record_snapshot(&ids[0]).unwrap().termination,
+            Some(tools::TerminationReason::TimedOut)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_snapshot_resumes_during_exit_recheck() {
+    let (tool, context, backend) = clock_tool();
+    let mut args = clock_args("snapshot-resume");
+    args.block_until_ms = Some(200000);
+    let start = tokio::time::Instant::now();
+    let result = tool.run(&context, args).await;
+    assert_eq!(start.elapsed().as_secs(), 200);
+    assert!(result.ok && !result.prompt_text.contains("wait_reason: suspected_stall"));
+    assert_eq!(backend.spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let ids = tool.tasks.known_ids();
+    assert_eq!(ids.len(), 1);
+    let wait = tool
+        .tasks
+        .wait_all_with_reason(&ids, 60000, &context.cancel)
+        .await;
+    assert_eq!(wait.items[0].reason, tools::WaitReason::SuspectedStall);
+    let p = wait.items[0].progress.unwrap();
+    assert_eq!(
+        (p.output_bytes, p.stall_count, p.elapsed_ms),
+        (7, 1, 240000)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_snapshot_recheck_respects_timeout_and_cancel() {
+    for cancel in [false, true] {
+        let (tool, context, _) = clock_tool();
+        let mut args = clock_args("snapshot-slow");
+        args.block_until_ms = Some(200000);
+        args.timeout = Some(121000);
+        let start = tokio::time::Instant::now();
+        if cancel {
+            let token = context.cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120500)).await;
+                token.cancel();
+            });
+        }
+        let result = tool.run(&context, args).await;
+        assert_eq!(
+            start.elapsed().as_millis(),
+            if cancel { 120500 } else { 121000 }
+        );
+        assert!(!result.ok, "{}", result.prompt_text);
+        assert!(tool.tasks.known_ids().is_empty());
+        assert!(!tool.tasks.has_active_tasks());
+        if !cancel {
+            assert!(result.prompt_text.contains("timeout"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_snapshot_recheck_cannot_extend_foreground_limit() {
+    let (tool, context, _) = clock_tool();
+    let mut args = clock_args("snapshot-slow");
+    args.block_until_ms = Some(120500);
+    let start = tokio::time::Instant::now();
+    let result = tool.run(&context, args).await;
+    assert_eq!(start.elapsed().as_millis(), 120500);
+    assert!(result.ok && !result.prompt_text.contains("wait_reason: suspected_stall"));
+    assert_eq!(tool.tasks.known_ids().len(), 1);
 }
