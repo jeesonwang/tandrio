@@ -1242,7 +1242,7 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
     )
     .await;
     // Keep the refill between the 85% trigger and the hard window.
-    std::fs::write(cwd.join("README"), "x".repeat(4_200)).unwrap();
+    std::fs::write(cwd.join("README"), "x".repeat(6_000)).unwrap();
     seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "refill-auto", "go").await;
@@ -1257,6 +1257,18 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
         compaction_completed_count(&events),
         2,
         "tool refill past 85% must Auto-compact again under window: {events:?}"
+    );
+    let refill = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::CompactionCompleted { before_tokens, .. } => Some(*before_tokens),
+            _ => None,
+        })
+        .nth(1)
+        .unwrap();
+    assert!(
+        ((COMPACT_TEST_WINDOW * 85).div_ceil(100)..COMPACT_TEST_WINDOW).contains(&refill),
+        "refill must trigger auto compaction without overflowing: {refill}"
     );
     let items = chat.items().await.unwrap();
     assert!(items.iter().any(|item| matches!(

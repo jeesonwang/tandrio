@@ -84,6 +84,15 @@ impl BashArgs {
         can_background.then_some(self.block_until_ms.unwrap_or(30_000))
     }
 
+    /// A positive total deadline takes priority over both handoff triggers.
+    pub fn guaranteed_foreground(&self, can_background: bool) -> bool {
+        self.effective_block_ms(can_background).is_none_or(|block| {
+            self.timeout.is_some_and(|ms| {
+                ms > 0 && ms <= block && Duration::from_millis(ms) <= crate::tasks::QUIET_INTERVAL
+            })
+        })
+    }
+
     fn normalized(mut self, can_background: bool) -> Result<Self, &'static str> {
         self.validate(can_background)?;
         self.block_until_ms = self.effective_block_ms(can_background);
@@ -3330,6 +3339,26 @@ enum BlockStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bg_p0_reliable_output_foreground_deadline() {
+        for (timeout, block, foreground) in [
+            (Some(15_000), None, true),
+            (None, None, false),
+            (Some(0), None, false),
+            (Some(15_000), Some(0), false),
+            (Some(15_000), Some(10_000), false),
+            (Some(150_000), Some(180_000), false),
+        ] {
+            let args = BashArgs {
+                command: "true".into(),
+                description: None,
+                timeout,
+                block_until_ms: block,
+            };
+            assert_eq!(args.guaranteed_foreground(true), foreground);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn bg_p0_stall_diagnostic_bash_tail() {

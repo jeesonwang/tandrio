@@ -1285,12 +1285,26 @@ pub async fn background_process() {
         .handle()
         .tool_bridge()
         .expect("actual session tool bridge");
+    let owner = cell.handle().session_id();
     drop(history);
     drop(cell);
-    let context = tools::ToolContext::new(
+    let mut context = tools::ToolContext::new(
         scene.rig.cwd().into(),
         tokio_util::sync::CancellationToken::new(),
     );
+    let refused = bridge
+        .call(
+            context.clone(),
+            "kill_task",
+            json!({"task_id":task_id}),
+            "kill-without-owner",
+        )
+        .await;
+    assert!(!refused.ok);
+    assert!(refused.prompt_text.contains("Only the owning session"));
+    assert_eq!(scene.method_counts.get("terminal/kill"), None);
+
+    context.execution_owner.session_id = owner;
     let running = bridge
         .call(
             context.clone(),

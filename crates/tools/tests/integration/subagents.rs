@@ -800,7 +800,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         .unwrap();
     assert_eq!(properties(&interrupt.parameters).len(), 1);
     assert_eq!(interrupt.description,
-        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. The agent stays loaded and background tasks continue. Returns previous_status and dropped_followups.");
+        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. An agent with active commands cannot be interrupted. The agent stays loaded. Returns previous_status and dropped_followups.");
     // interrupt_agent exact shape & cancellation token propagation.
     let int_res = parse_success(
         &bridge

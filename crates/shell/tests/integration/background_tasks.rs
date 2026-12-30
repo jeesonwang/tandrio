@@ -394,7 +394,7 @@ fn item1_mode_matrix_schema_omits_background_and_is_background() {
 #[tokio::test]
 async fn item2_all_terminal_reasons_exited_zero() {
     let release = Arc::new(Notify::new());
-    let wiring = test_wiring().with_background_task_auto_wake(false);
+    let wiring = headless_wiring();
     let s = spawn_session_with_wiring(
         vec![
             completed_with_calls(
@@ -448,7 +448,7 @@ async fn item2_all_terminal_reasons_exited_zero() {
 #[tokio::test]
 async fn item2_all_terminal_reasons_exited_nonzero() {
     let release = Arc::new(Notify::new());
-    let wiring = test_wiring().with_background_task_auto_wake(false);
+    let wiring = headless_wiring();
     let s = spawn_session_with_wiring(
         vec![
             completed_with_calls(
@@ -502,7 +502,7 @@ async fn item2_all_terminal_reasons_exited_nonzero() {
 #[tokio::test]
 async fn item2_all_terminal_reasons_signaled() {
     let release = Arc::new(Notify::new());
-    let wiring = test_wiring().with_background_task_auto_wake(false);
+    let wiring = headless_wiring();
     let s = spawn_session_with_wiring(
         vec![
             completed_with_calls(

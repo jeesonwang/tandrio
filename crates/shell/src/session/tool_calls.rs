@@ -7136,10 +7136,14 @@ async fn execute_prepared_attempt(
             call_id: call_id.clone(),
             name: name.clone(),
             _hold: output_hold,
-            // A detached command's output outlives this turn. Its failure
-            // needs task-specific attribution, not the current turn's flag.
+            // Only charge permanent failure to this turn if the readers
+            // cannot follow a task into the background.
             stop_on_unfit: matches!(prepared.origin, ToolOrigin::Builtin)
-                && !ctx.bridge.can_background_bash(),
+                && tools::implementations::bash::BashArgs::parse_for_role(
+                    &prepared.args,
+                    ctx.bridge.can_background_bash(),
+                )
+                .is_ok_and(|args| args.guaranteed_foreground(ctx.bridge.can_background_bash())),
         };
         let tool_ctx = tool_ctx.with_output_observer(Arc::new(output));
         let bytes = std::mem::size_of::<TerminalEventObserver>()

@@ -494,7 +494,7 @@ pub trait TaskSupervisor: Send + Sync {
     fn child_tasks(&self, path: &str) -> Option<Arc<TaskRegistry>>;
 }
 
-const QUIET_INTERVAL: Duration = Duration::from_secs(120);
+pub(crate) const QUIET_INTERVAL: Duration = Duration::from_secs(120);
 pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 
