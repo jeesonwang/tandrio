@@ -278,13 +278,13 @@ Set these top-level options before the first TOML table. Log limits use MiB (1,0
 
 | Setting | Default | Scope |
 | --- | ---: | --- |
-| `background_task_auto_wake` | `true` | Lets a completed task wake an eligible idle root session in the TUI or ACP. Set to `false` to check ordinary tasks before ending the turn. |
+| `background_task_auto_wake` | `true` | Lets a completed task wake an eligible idle root session in the TUI or ACP. Set to `false` to defer notifications until the next input. |
 | `task_log_limit_mib` | `64` | Log budget for one background task. |
 | `task_log_session_limit_mib` | `256` | Combined task log budget for the session. |
 
 Interactive and ACP root sessions follow this setting and default to automatic wake-up. A busy session, queued input or cancellation can temporarily prevent a wake without changing this setting. Child sessions and headless runs (`-p`) always use `false`, even when the file says `true`. The role's `can_background_bash` controls permission to start background work independently.
 
-With wake-up disabled, Tandrio checks that the working model has received the final status of each ordinary background task before accepting its answer. A saved notification alone is insufficient. Tandrio can send up to 3 reminders in the same turn. A task started with `detach: true` can span turns and still follows the usual time limits and cleanup rules. See [Background commands](user-guide.md#background-commands).
+Interactive and ACP roots can end a turn with a list of unresolved tasks regardless of wake-up settings. Children and headless roots must receive and review the terminal results of ordinary tasks before finishing. Saving a notification alone is insufficient. Each premature answer is rejected with one reminder listing all unresolved tasks in the same turn. Waiting and polling do not trigger these reminders. Reminders have no separate limit. Repeated calls and the turn limit still apply. If a headless run has no configured limit, the first blocked finish activates a limit of 100 samples counted from the start of that turn. A task started with `detach: true` can span turns and still follows the usual time limits and cleanup rules. See [Background commands](user-guide.md#background-commands).
 
 Each session allows 32 active or reserved background tasks and 256 tasks awaiting model observation. Ordinary completed history holds 64 tasks in memory. The log index separately retains up to 256 delivered background records and 256 completed foreground logs per session. Active tasks and results still awaiting observation are protected from history-count pruning. Byte limits can remove log contents earlier.
 

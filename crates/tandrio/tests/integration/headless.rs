@@ -688,7 +688,7 @@ async fn headless_verification(missing: bool) {
     assert_eq!(probe.captured_requests().len(), 4);
     let requests = probe.captured_requests();
     assert!(requests.last().unwrap().items.iter().any(|item|matches!(item,protocol::ConversationItem::ToolResult(r) if r.content.contains("exited (7)"))));
-    assert_eq!(requests.iter().filter(|r|r.items.iter().any(|item|matches!(item,protocol::ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3")))).count(),1);
+    assert_eq!(requests.iter().filter(|r|r.items.iter().any(|item|matches!(item,protocol::ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1.")))).count(),1);
 }
 
 #[tokio::test]
@@ -1487,6 +1487,15 @@ async fn headless_log_file_writes_redacted_traces_with_debug_level() {
 
 #[tokio::test]
 async fn bg_contract_headless() {
+    check_bound(Some(5), 5).await;
+}
+#[tokio::test]
+async fn bg_p0_headless_bound() {
+    check_bound(None, 100).await;
+    check_bound(Some(6), 6).await;
+    check_bound(Some(1), 1).await;
+}
+async fn check_bound(limit: Option<u32>, samples: usize) {
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
@@ -1498,14 +1507,15 @@ async fn bg_contract_headless() {
             .map(|id| tool_call(id, "bash", r#"{"command":"sleep 60","block_until_ms":0}"#))
             .to_vec(),
     )];
-    scripts.extend((0..4).map(|_| completed_text("已修复")));
+    scripts.extend((1..samples).map(|_| completed_text("已修复")));
     let (sampler, probe) = scripted_handle(scripts);
-    let handle = AgentHost::new_session_with_handles(
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd,
         sampler,
         chat,
         Arc::new(HeadlessPermission::new(true)),
-        test_wiring().with_background_task_auto_wake(false),
+        tandrio::headless_session_wiring(test_wiring()),
+        limit,
     );
     let tasks = handle.tasks().unwrap();
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -1525,10 +1535,10 @@ async fn bg_contract_headless() {
     );
     let err = String::from_utf8_lossy(&stderr);
     assert!(
-        err.contains("sleep 60") && err.contains("reminder_limit"),
+        err.contains("sleep 60") && err.contains("max_turns"),
         "{err}"
     );
-    assert_eq!(probe.captured_requests().len(), 5);
+    assert_eq!(probe.captured_requests().len(), samples);
     let records = tasks.record_snapshots();
     assert_eq!(records.len(), 2);
     for task in records {
@@ -1583,7 +1593,7 @@ async fn bg_contract_headless_detached_running_and_finished() {
         sampler,
         chat,
         Arc::new(HeadlessPermission::new(true)),
-        test_wiring().with_background_task_auto_wake(false),
+        tandrio::headless_session_wiring(test_wiring()),
     );
     let tasks = handle.tasks().unwrap();
     let finish = async {

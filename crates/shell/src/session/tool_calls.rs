@@ -10159,6 +10159,7 @@ pub(super) mod tests {
             executor_session_id: String::new(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
+            finish_policy: tools::FinishPolicy::InteractiveRoot,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
             turn_key: None,

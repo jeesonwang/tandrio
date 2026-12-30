@@ -1101,48 +1101,6 @@ fn is_root_primary_session(ctx: &TurnCtx) -> bool {
             .is_some_and(|c| c.parent_session_id.is_none())
 }
 
-impl super::background_finish::CheckCause<'static> {
-    /// Classify the settled tool group against the cut taken before dispatch.
-    pub(super) fn after_batch(
-        before: &super::background_finish::TaskCheckSnapshot,
-        batch: &[tools::TaskObservation],
-    ) -> Self {
-        use tools::{TaskOperation, WaitReason};
-        let mut deadline = false;
-        for item in batch {
-            if item.detached
-                || !(before.actions.contains_key(&item.task_id)
-                    || before.observed.contains_key(&item.task_id))
-            {
-                continue;
-            }
-            // Progress of any requested job keeps the batch productive, but
-            // never provides the proof required for terminal delivery.
-            if item.reason == WaitReason::DeadlineWithOutput {
-                return Self::Batch { no_progress: false };
-            }
-            deadline |= item.operation == TaskOperation::GetTaskOutput
-                && item.timeout_ms > 0
-                && item.wait_timed_out
-                && item.reason == WaitReason::Deadline;
-            if matches!(item.reason, WaitReason::Completed | WaitReason::Snapshot)
-                && item.visible_proof.is_some()
-                && !item.cleanup_unconfirmed
-                && !matches!(
-                    item.terminal,
-                    None | Some(tools::TerminationReason::Unknown)
-                )
-                && !before.observed.contains_key(&item.task_id)
-            {
-                return Self::Batch { no_progress: false };
-            }
-        }
-        Self::Batch {
-            no_progress: deadline,
-        }
-    }
-}
-
 pub(super) fn active_turn_id(ctx: &TurnCtx) -> Option<String> {
     let change_turn_id = ctx
         .change_turn
@@ -1448,8 +1406,8 @@ impl From<CancellationToken> for TurnCancel {
 }
 
 use super::background_finish::{
-    BackgroundAnswer, BackgroundCheck, BackgroundTurnState, CheckCause, CommitAnswer, Reminder,
-    ReportChannel, TaskAction, TaskCheckSnapshot,
+    effective_block_limit, BackgroundAnswer, BackgroundCheck, BackgroundTurnState, CommitAnswer,
+    Reminder, ReportChannel, TaskAction, TaskCheckSnapshot,
 };
 use protocol::BackgroundReportReason as Stop;
 
@@ -1462,7 +1420,7 @@ struct BackgroundWorker {
 struct Boundary {
     candidate: TurnOutcome,
     channel: ReportChannel,
-    batch: Option<bool>,
+    batch: bool,
     hard_stop: Option<Stop>,
 }
 
@@ -1471,7 +1429,7 @@ impl Boundary {
         Self {
             candidate,
             channel: ReportChannel::Refusal,
-            batch: None,
+            batch: false,
             hard_stop: None,
         }
     }
@@ -1488,7 +1446,7 @@ impl Boundary {
         Self {
             candidate: TurnOutcome::Empty,
             channel: ReportChannel::Fallback,
-            batch: Some(false),
+            batch: true,
             hard_stop: None,
         }
     }
@@ -1534,6 +1492,7 @@ impl BackgroundWorker {
         ctx: &TurnCtx,
         cancel: &CancellationToken,
         mut boundary: Boundary,
+        loop_turn_count: u32,
         repeated: &mut IdenticalToolCallRun,
         directives: &mut ModelDirectives,
     ) -> Result<SafePointInjection, TurnOutcome> {
@@ -1548,6 +1507,9 @@ impl BackgroundWorker {
                 boundary.hard_stop,
             );
             request.batch = boundary.batch;
+            request.block_limit_reached = !boundary.batch
+                && effective_block_limit(ctx.finish_policy, ctx.max_turns)
+                    .is_some_and(|limit| loop_turn_count >= limit);
             request.channel = boundary.channel;
             let (input, reminder, cut) = match ctx.check_background_turn(request, cancel).await {
                 BackgroundAnswer::ContinueInput(input) => (input, None, None),
@@ -1868,7 +1830,7 @@ async fn process_conversation_turn(
         last_after: 0,
     };
     let images_omitted_emitted = AtomicBool::new(false);
-    let checking = !ctx.background_task_auto_wake;
+    let checking = ctx.finish_policy.blocks();
     let mut background = BackgroundWorker {
         turn: BackgroundTurnState::new(target.clone()),
         sample: 0,
@@ -1927,18 +1889,23 @@ async fn process_conversation_turn(
                 boundary.candidate = TurnOutcome::StationarityEnded;
                 boundary.hard_stop = Some(Stop::Stationarity);
             }
-            let finishing = boundary.batch.is_none();
+            let finishing = !boundary.batch;
             let next = std::mem::replace(&mut boundary, Boundary::continuing());
             let result = background
                 .check_background_boundary(
                     &ctx,
                     &cancel,
                     next,
+                    loop_turn_count,
                     &mut identical_tool_calls,
                     &mut directives,
                 )
                 .await;
             if finishing && result.is_ok() {
+                if background.reminder.is_some() {
+                    // Latch only after a veto. This context belongs to the current turn.
+                    ctx.max_turns = effective_block_limit(ctx.finish_policy, ctx.max_turns);
+                }
                 loop_turn_count += 1;
                 if background.turn.vetoed.is_some() {
                     last_paused_text = None;
@@ -2589,7 +2556,7 @@ async fn process_conversation_turn(
                     boundary = Boundary {
                         candidate: outcome,
                         channel: ReportChannel::Fallback,
-                        batch: None,
+                        batch: false,
                         hard_stop: at_limit.then_some(Stop::MaxTurns),
                     };
                     continue;
@@ -2822,7 +2789,7 @@ async fn process_conversation_turn(
                 boundary = Boundary {
                     candidate: empty_or_last_paused(&last_paused_text),
                     channel: ReportChannel::Fallback,
-                    batch: None,
+                    batch: false,
                     hard_stop: finish_limit,
                 };
                 continue;
@@ -3093,7 +3060,7 @@ async fn process_conversation_turn(
                                         } else {
                                             ReportChannel::Fallback
                                         },
-                                        batch: None,
+                                        batch: false,
                                         hard_stop: Some(Stop::MaxTurns),
                                     };
                                     continue;
@@ -3138,7 +3105,7 @@ async fn process_conversation_turn(
                     } else {
                         ReportChannel::Fallback
                     },
-                    batch: None,
+                    batch: false,
                     hard_stop: finish_limit,
                 };
                 continue;
@@ -3336,6 +3303,9 @@ async fn process_conversation_turn(
                 succeeded_call_ids,
                 task_observations,
             } => {
+                // Delivery proofs are already persisted. Release the batch before
+                // awaiting output delivery. Wait results never trigger a veto.
+                drop(task_observations);
                 for (call_id, taken) in consumed_ordered.into_iter().rev() {
                     if !succeeded_call_ids.contains(&call_id) {
                         directives.restore_ordered(taken);
@@ -3362,11 +3332,7 @@ async fn process_conversation_turn(
                         },
                     }
                 }
-                if let Some(before) = &submitted_cut {
-                    boundary.batch = Some(matches!(
-                        CheckCause::after_batch(before, &task_observations),
-                        CheckCause::Batch { no_progress: true }
-                    ));
+                if checking {
                     if let Some(limit) = ctx.max_turns.filter(|_| at_limit) {
                         boundary.candidate = TurnOutcome::MaxTurnsReached { limit };
                         boundary.hard_stop = Some(Stop::MaxTurns);
@@ -3400,7 +3366,7 @@ async fn process_conversation_turn(
                     boundary = Boundary {
                         candidate: outcome,
                         channel: ReportChannel::Fallback,
-                        batch: None,
+                        batch: false,
                         hard_stop: at_limit.then_some(Stop::MaxTurns),
                     };
                     continue;
@@ -6159,7 +6125,7 @@ mod tests {
                                 };
                                 let answer = if request.hard_stop.is_none() && input.inbox.steer {
                                     BackgroundAnswer::ContinueInput(input)
-                                } else if request.hard_stop.is_none() && request.batch.is_some() {
+                                } else if request.hard_stop.is_none() && request.batch {
                                     BackgroundAnswer::ContinueWithEvidence(Box::new(Evidence {
                                         input,
                                         cut: TaskCheckSnapshot::default(),
@@ -6340,9 +6306,10 @@ mod tests {
                 &ctx,
                 &tokio_util::sync::CancellationToken::new(),
                 super::Boundary {
-                    batch: None,
+                    batch: false,
                     ..super::Boundary::continuing()
                 },
+                1,
                 &mut super::IdenticalToolCallRun::default(),
                 &mut super::ModelDirectives::default(),
             ),
@@ -6422,6 +6389,7 @@ mod tests {
             executor_session_id: "sess-child".into(),
             change_turn: Arc::clone(&change_turn),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::ChildBlock,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             turn_key: None,
@@ -6678,6 +6646,7 @@ mod tests {
             executor_session_id: "sess-actor".into(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(actor_drainer.clone()),
             turn_key: None,
@@ -6844,6 +6813,7 @@ mod tests {
             executor_session_id: "sess-budget".into(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(budget_drainer.clone()),
             turn_key: None,
@@ -6994,6 +6964,11 @@ mod tests {
             executor_session_id: "sess-actor-2".into(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake,
+            finish_policy: if background_task_auto_wake {
+                tools::FinishPolicy::InteractiveRoot
+            } else {
+                tools::FinishPolicy::HeadlessBlock
+            },
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             turn_key: None,
@@ -7329,6 +7304,7 @@ mod tests {
                 executor_session_id: "sess-steer-budget".into(),
                 change_turn: crate::session::TurnCtx::idle_change_turn(),
                 background_task_auto_wake: false,
+                finish_policy: tools::FinishPolicy::HeadlessBlock,
                 tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
                 inbox_drainer: Some(drainer.clone()),
                 turn_key: None,
@@ -7529,6 +7505,7 @@ mod tests {
             executor_session_id: "sess-i1".into(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             turn_key: None,
@@ -7806,6 +7783,7 @@ mod tests {
             executor_session_id: "root-i5".into(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             turn_key: None,
@@ -7956,6 +7934,7 @@ mod tests {
             executor_session_id: "root-i5-b".into(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             turn_key: None,
@@ -8195,6 +8174,7 @@ mod tests {
             executor_session_id: "sess-child".into(),
             change_turn: Arc::clone(&change_turn),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::ChildBlock,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             turn_key: None,
@@ -8330,6 +8310,7 @@ mod tests {
             executor_session_id: "sess-leaf".into(),
             change_turn,
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::ChildBlock,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
             turn_key: None,

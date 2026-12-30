@@ -114,6 +114,7 @@ pub struct BashTool {
     pub background_max_runtime: Duration,
     pub can_background_bash: bool,
     pub auto_wake: bool,
+    pub finish_policy: crate::FinishPolicy,
     pub defaults_seeded: AtomicBool,
 }
 
@@ -132,6 +133,7 @@ impl BashTool {
             background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
             can_background_bash: true,
             auto_wake: true,
+            finish_policy: crate::FinishPolicy::InteractiveRoot,
             defaults_seeded: AtomicBool::new(false),
         }
     }
@@ -176,6 +178,7 @@ impl BashTool {
         crate::BackgroundTaskPolicy {
             can_background_bash: self.can_background_bash,
             auto_wake: self.auto_wake,
+            finish_policy: self.finish_policy,
         }
     }
 
@@ -786,7 +789,7 @@ fn background_prompt(
 ) -> String {
     let guidance = if detached {
         "This service may run across turns under this session's management. Readiness and survival beyond this session are not guaranteed."
-    } else if policy.auto_wake {
+    } else if !policy.finish_policy.blocks() {
         "Check terminal status before claiming success."
     } else {
         "Before reporting in this turn, wait with get_task_output and check terminal status and exit code."

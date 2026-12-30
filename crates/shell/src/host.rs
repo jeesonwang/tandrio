@@ -925,7 +925,13 @@ fn build_prompt_and_bridge(
     }
     .with_background_policy(tools::BackgroundTaskPolicy {
         can_background_bash: effective_can_bg,
-        auto_wake: wiring.runtime.background_task_auto_wake,
+        auto_wake: profile.interaction_mode != agent::InteractionMode::Headless
+            && wiring.runtime.background_task_auto_wake,
+        finish_policy: if profile.interaction_mode == agent::InteractionMode::Headless {
+            tools::FinishPolicy::HeadlessBlock
+        } else {
+            tools::FinishPolicy::InteractiveRoot
+        },
     })
     .with_tool_scope(effective_scope.clone())
     .with_tools_config(wiring.workspace_config.tools_config.clone());
@@ -1241,7 +1247,7 @@ struct RuntimeAssemblySpec {
     live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     steer_note: &'static str,
     resume_queue_after_cancel: bool,
-    background_task_auto_wake: bool,
+    finish_policy: tools::FinishPolicy,
     auto_title_enabled: bool,
     role_catalog: Arc<std::sync::RwLock<RoleCatalog>>,
     system_prompt_spec: Option<Arc<crate::session::SystemPromptRebuildSpec>>,
@@ -1373,7 +1379,6 @@ impl SessionRuntimeAssembler {
             sampler_events: pipeline.sampler_events,
             current_request_id: Arc::new(std::sync::Mutex::new(None)),
             chat: spec.handles.chat,
-            bridge: spec.bridge,
             permission: spec.handles.permission,
             cwd: spec.cwd,
             workspace: spec.authorized_workspace,
@@ -1402,7 +1407,10 @@ impl SessionRuntimeAssembler {
             changes: spec.changes,
             executor_session_id: pipeline.executor_session_id,
             change_turn: TurnCtx::idle_change_turn(),
-            background_task_auto_wake: spec.background_task_auto_wake,
+            finish_policy: spec.finish_policy,
+            background_task_auto_wake: !spec.finish_policy.blocks()
+                && spec.bridge.background_policy().auto_wake,
+            bridge: spec.bridge,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: spec.inbox_drainer,
             turn_key: None,
@@ -1758,6 +1766,7 @@ fn finish_session(
     }));
     let spec = RuntimeAssemblySpec {
         cwd,
+        finish_policy: built.bridge.background_policy().finish_policy,
         bridge: built.bridge,
         handles,
         profile: built.profile,
@@ -1814,7 +1823,6 @@ fn finish_session(
         live_route: boot.live_route,
         steer_note: INTERJECTION_NOTE,
         resume_queue_after_cancel: false,
-        background_task_auto_wake: wiring.runtime.background_task_auto_wake,
         auto_title_enabled: true,
         role_catalog: Arc::new(std::sync::RwLock::new(wiring.subagents.role_catalog)),
         system_prompt_spec,
@@ -2174,7 +2182,7 @@ fn finish_child_session_inner(
         live_route: Some(live_route),
         steer_note: SUBAGENT_FOLLOWUP_NOTE,
         resume_queue_after_cancel: true,
-        background_task_auto_wake: false,
+        finish_policy: tools::FinishPolicy::ChildBlock,
         auto_title_enabled: false,
         role_catalog: child_wiring.role_catalog,
         system_prompt_spec: None,

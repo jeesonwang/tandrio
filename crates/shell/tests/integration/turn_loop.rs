@@ -12952,7 +12952,9 @@ async fn bg_contract_end_paths_hard_limits() {
             sampler,
             chat,
             Arc::new(AtomicPermission::allow_all()),
-            test_wiring().with_background_task_auto_wake(false),
+            test_wiring()
+                .with_interaction_mode(agent::InteractionMode::Headless)
+                .with_background_task_auto_wake(false),
             Some(if reason == Stationarity { 20 } else { steps }),
         );
         let tasks = h.tasks().unwrap();
@@ -12991,12 +12993,15 @@ async fn bg_contract_end_paths_steer_precedes_first_reminder() {
         .await
         .unwrap();
     let (sampler, probe) = scripted_handle(scripts);
-    let h = AgentHost::new_session_with_handles(
+    let h = AgentHost::new_session_with_handles_and_max_turns(
         dir.path().into(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
-        test_wiring().with_background_task_auto_wake(false),
+        test_wiring()
+            .with_interaction_mode(agent::InteractionMode::Headless)
+            .with_background_task_auto_wake(false),
+        Some(5),
     );
     let tasks = h.tasks().unwrap();
     tasks.register_reserved(
@@ -13038,10 +13043,10 @@ async fn bg_contract_end_paths_steer_precedes_first_reminder() {
     let requests = probe.captured_requests();
     assert_eq!(requests.len(), 5);
     assert!(!requests[1].items.iter().any(
-        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1."))
     ));
     assert!(requests[2].items.iter().any(
-        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1/3"))
+        |i| matches!(i,ConversationItem::SystemReminder(r) if r.content.contains("Reminder 1."))
     ));
 }
 

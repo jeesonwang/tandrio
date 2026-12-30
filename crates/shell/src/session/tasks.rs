@@ -866,7 +866,7 @@ impl SessionTaskCoordinator {
         fixed: &[String],
         max_entries: usize,
         max_bytes: usize,
-        auto_wake: bool,
+        interactive_root: bool,
     ) -> Option<(BackgroundTaskNoticeDraft, Vec<String>)> {
         if self.deferred.is_some() || max_entries == 0 || self.in_flight().is_some() {
             return None;
@@ -910,7 +910,7 @@ impl SessionTaskCoordinator {
             // Only checked turns can retry just the ordinary tasks at finish.
             // Interactive wakes and input flushes share one ordered queue.
             let completion = record.completion.as_ref()?;
-            if !auto_wake && completion.snapshot.detached != detached {
+            if !interactive_root && completion.snapshot.detached != detached {
                 break;
             }
             let mut entry = completion_to_notice_entry(id, completion);
@@ -1497,7 +1497,6 @@ pub(crate) mod tests {
     fn bg_contract_observed_history_survives_divergent_retention_until_rewind() {
         use crate::session::background_finish::{
             evaluate, BackgroundTurnState, CheckCause, CheckDecision, TurnLimits,
-            MAX_BACKGROUND_TASK_REMINDERS_PER_TURN,
         };
 
         let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(Default::default()));
@@ -1574,12 +1573,15 @@ pub(crate) mod tests {
             prompt_id: "prompt".into(),
             generation: 1,
         });
-        let limits = TurnLimits::default();
+        let limits = TurnLimits {
+            finish_policy: tools::FinishPolicy::ChildBlock,
+            ..Default::default()
+        };
         let finish = |sample| CheckCause::Finish {
             sample,
             final_text: Some("Tasks failed"),
         };
-        let max = u64::from(MAX_BACKGROUND_TASK_REMINDERS_PER_TURN);
+        let max = 4;
         for sample in 1..=max {
             let CheckDecision::Remind(r) = evaluate(&turn, &unverified, &finish(sample), &limits)
             else {

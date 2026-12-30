@@ -635,6 +635,8 @@ pub struct TurnCtx {
     pub change_turn: Arc<Mutex<String>>,
     /// Whether background task completion triggers synthetic wake turns.
     pub background_task_auto_wake: bool,
+    /// Whether unresolved ordinary tasks veto a normal finish.
+    pub finish_policy: tools::FinishPolicy,
     /// Shared background task delivery coordinator.
     pub tasks_coordinator: Arc<Mutex<SessionTaskCoordinator>>,
     /// Optional agent inbox drainer for safe-point draining & atomic turn chaining.

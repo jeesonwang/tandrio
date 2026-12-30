@@ -162,11 +162,26 @@ pub enum FileReadInitialization {
     UnconfirmedRewind,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FinishPolicy {
+    ChildBlock,
+    HeadlessBlock,
+    #[default]
+    InteractiveRoot,
+}
+
+impl FinishPolicy {
+    pub fn blocks(self) -> bool {
+        !matches!(self, Self::InteractiveRoot)
+    }
+}
+
 /// Effective session policy, independent of temporary wake suppression.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BackgroundTaskPolicy {
     pub can_background_bash: bool,
     pub auto_wake: bool,
+    pub finish_policy: FinishPolicy,
 }
 
 impl BackgroundTaskPolicy {
@@ -183,7 +198,7 @@ impl BackgroundTaskPolicy {
         if !self.can_background_bash {
             return format!("{wake} Shell commands are foreground only where permitted.");
         }
-        let check = if self.auto_wake {
+        let check = if !self.finish_policy.blocks() {
             ""
         } else {
             " Before reporting in this turn, wait for ordinary tasks and check terminal status and exit code. Unresolved tasks block normal completion."
@@ -232,6 +247,7 @@ impl ToolBridge {
             policy: BackgroundTaskPolicy {
                 can_background_bash: true,
                 auto_wake: true,
+                finish_policy: FinishPolicy::InteractiveRoot,
             },
         }
     }
@@ -372,6 +388,7 @@ impl ToolBridge {
                         pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
                         can_background_bash: enabled,
                         auto_wake: policy.auto_wake,
+                        finish_policy: policy.finish_policy,
                         defaults_seeded: AtomicBool::new(false),
                     })),
                     origin: ToolOrigin::Builtin,
@@ -603,6 +620,7 @@ impl ToolBridge {
             pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
             can_background_bash: true,
             auto_wake: true,
+            finish_policy: FinishPolicy::InteractiveRoot,
             defaults_seeded: AtomicBool::new(false),
         });
         b.register(crate::implementations::task_output::TaskOutputTool {

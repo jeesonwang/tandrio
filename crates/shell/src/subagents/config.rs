@@ -254,6 +254,7 @@ fn matches_prior_bash_digest(spec: &protocol::ToolSpec, expected: &str) -> bool 
     let child = tools::BackgroundTaskPolicy {
         can_background_bash: true,
         auto_wake: false,
+        finish_policy: tools::FinishPolicy::ChildBlock,
     };
     let mut parent = spec.clone();
     if Some(expected) == legacy_digest("bash") {
@@ -276,12 +277,24 @@ fn matches_prior_bash_digest(spec: &protocol::ToolSpec, expected: &str) -> bool 
 
     let awake = tools::BackgroundTaskPolicy {
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         ..child
     };
     parent.description = spec
         .description
         .replacen(&child.guidance(), &awake.guidance(), 1);
     if declaration_digest(&parent) == expected {
+        return true;
+    }
+    let quiet_root = tools::BackgroundTaskPolicy {
+        auto_wake: false,
+        ..awake
+    };
+    let mut quiet = spec.clone();
+    quiet.description = spec
+        .description
+        .replacen(&child.guidance(), &quiet_root.guidance(), 1);
+    if declaration_digest(&quiet) == expected {
         return true;
     }
     // Before the provider fix both wake modes included this exact pair.
@@ -599,6 +612,7 @@ impl ChildSessionConfig {
         tools::BackgroundTaskPolicy {
             can_background_bash: allowed,
             auto_wake: false,
+            finish_policy: tools::FinishPolicy::ChildBlock,
         }
     }
 }
@@ -1053,6 +1067,7 @@ mod tests {
             .with_background_policy(tools::BackgroundTaskPolicy {
                 can_background_bash: true,
                 auto_wake: false,
+                finish_policy: tools::FinishPolicy::ChildBlock,
             })
             .snapshot();
         let current = child.get("bash").unwrap().tool.definition();
@@ -1077,6 +1092,19 @@ mod tests {
             Some(vec![current.clone()])
         );
 
+        let quiet = tools::ToolBridge::mvp()
+            .with_background_policy(tools::BackgroundTaskPolicy {
+                can_background_bash: true,
+                auto_wake: false,
+                finish_policy: tools::FinishPolicy::InteractiveRoot,
+            })
+            .snapshot();
+        let quiet_bash = quiet.get("bash").unwrap().tool.definition();
+        assert!(!quiet_bash.description.contains("Unresolved tasks block"));
+        assert!(matches_prior_bash_digest(
+            &current,
+            &declaration_digest(&quiet_bash)
+        ));
         for source in [tools::ToolBridge::mvp().snapshot(), child.clone()] {
             let original = source.get("bash").unwrap().tool.definition();
             let mut previous = original.clone();

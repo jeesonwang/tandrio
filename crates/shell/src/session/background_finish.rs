@@ -17,7 +17,17 @@ use protocol::{
 };
 use tools::{ObservationProof, TaskPhase, TaskRecordSnapshot, TerminationReason};
 
-pub(super) const MAX_BACKGROUND_TASK_REMINDERS_PER_TURN: u8 = 3;
+pub(super) const DEFAULT_CHILD_MAX_TURNS: u32 = 100;
+
+pub(super) fn effective_block_limit(
+    policy: tools::FinishPolicy,
+    configured: Option<u32>,
+) -> Option<u32> {
+    match policy {
+        tools::FinishPolicy::HeadlessBlock => configured.or(Some(DEFAULT_CHILD_MAX_TURNS)),
+        _ => configured,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TaskAction {
@@ -98,11 +108,10 @@ impl TaskCheckSnapshot {
 
     fn reminder(&self, turn: &BackgroundTurnState) -> Reminder {
         let ordinal = turn.committed + 1;
-        let remaining = MAX_BACKGROUND_TASK_REMINDERS_PER_TURN - ordinal;
         let mut content = format!(
-            "Background verification incomplete. Reminder {ordinal}/{MAX_BACKGROUND_TASK_REMINDERS_PER_TURN}, {remaining} remaining. \
+            "Background verification incomplete. Reminder {ordinal}. \
              Review terminal results before giving a new final answer. For active tasks wait with \
-             get_task_output (positive timeout in milliseconds) or stop with kill_task if appropriate."
+             get_task_output (positive timeout in milliseconds) or diagnose the task before stopping a confirmed hang with kill_task."
         );
         for entry in &self.report.unresolved {
             let id = &entry.task_id;
@@ -112,7 +121,7 @@ impl TaskCheckSnapshot {
                 TaskAction::Wait(TaskPhase::Draining) => "draining",
                 TaskAction::Wait(TaskPhase::Terminal) => "termination unconfirmed",
                 TaskAction::Deliver | TaskAction::AwaitDelivery | TaskAction::Show => {
-                    "review result"
+                    "terminal result not yet observed"
                 }
             };
             let _ = write!(content, "\n{id}: {:?} ({detail})", entry.status);
@@ -183,7 +192,7 @@ fn report_entry(t: &TaskRecordSnapshot) -> BackgroundTaskReportEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReminderId {
     key: TurnKey,
-    ordinal: u8,
+    ordinal: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,7 +204,7 @@ pub(super) struct Reminder {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BackgroundTurnState {
     pub(super) key: TurnKey,
-    committed: u8,
+    committed: u64,
     pending: Option<ReminderId>,
     pub(super) vetoed: Option<u64>,
     latest: Option<WorkSubmission>,
@@ -226,10 +235,7 @@ impl BackgroundTurnState {
     }
 
     pub fn reserve(&mut self, id: &ReminderId) -> bool {
-        if id.key != self.key
-            || id.ordinal != self.committed + 1
-            || id.ordinal > MAX_BACKGROUND_TASK_REMINDERS_PER_TURN
-        {
+        if id.key != self.key || id.ordinal != self.committed + 1 {
             return false;
         }
         self.pending = Some(id.clone());
@@ -271,7 +277,7 @@ impl BackgroundTurnState {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct TurnLimits {
-    pub background_task_auto_wake: bool,
+    pub finish_policy: tools::FinishPolicy,
     pub intervening: bool,
     pub hard_stop: Option<BackgroundReportReason>,
 }
@@ -283,9 +289,7 @@ pub(super) enum CheckCause<'a> {
         sample: u64,
         final_text: Option<&'a str>,
     },
-    Batch {
-        no_progress: bool,
-    },
+    Batch,
     HardLimit(BackgroundReportReason),
 }
 
@@ -308,22 +312,19 @@ pub(super) fn evaluate(
         CheckCause::HardLimit(reason) => Some(*reason),
         _ => limits.hard_stop,
     };
-    if !limits.background_task_auto_wake && !snapshot.actions.is_empty() {
+    if limits.finish_policy.blocks() && !snapshot.actions.is_empty() {
         if let Some(reason) = stop {
             return Error(reason);
         }
-        if limits.intervening || matches!(cause, CheckCause::Batch { no_progress: false }) {
+        if limits.intervening || matches!(cause, CheckCause::Batch) {
             return Continue;
-        }
-        if turn.committed >= MAX_BACKGROUND_TASK_REMINDERS_PER_TURN {
-            return Error(BackgroundReportReason::ReminderLimit);
         }
         return Remind(snapshot.reminder(turn));
     }
-    if stop.is_none() && (limits.intervening || matches!(cause, CheckCause::Batch { .. })) {
+    if stop.is_none() && (limits.intervening || matches!(cause, CheckCause::Batch)) {
         return Continue;
     }
-    if !limits.background_task_auto_wake {
+    if limits.finish_policy.blocks() {
         if let Some(boundary) = turn.vetoed {
             let valid = match (cause, &turn.latest) {
                 (
@@ -404,7 +405,8 @@ pub struct BackgroundCheck {
     pub(super) sample: u64,
     pub(super) candidate: TurnOutcome,
     pub(super) hard_stop: Option<BackgroundReportReason>,
-    pub(super) batch: Option<bool>,
+    pub(super) batch: bool,
+    pub(super) block_limit_reached: bool,
     pub(super) channel: ReportChannel,
 }
 
@@ -426,7 +428,8 @@ impl BackgroundCheck {
             sample,
             candidate,
             hard_stop,
-            batch: None,
+            batch: false,
+            block_limit_reached: false,
             channel: ReportChannel::Final,
         }
     }
@@ -539,10 +542,16 @@ impl TurnCtx {
 mod tests {
     use super::super::tasks::{tests::dummy_snapshot, SessionTaskCoordinator};
     use super::*;
-    use tools::{
-        TaskCompleteEvent, TaskObservation, TaskOperation, TaskOrigin, TaskRegistry,
-        TaskVisibleProof, WaitReason,
-    };
+    use tools::{TaskCompleteEvent, TaskOrigin, TaskRegistry};
+
+    #[test]
+    fn bg_p0_finish_policy_limits() {
+        use tools::FinishPolicy::*;
+        assert_eq!(effective_block_limit(HeadlessBlock, None), Some(100));
+        assert_eq!(effective_block_limit(HeadlessBlock, Some(6)), Some(6));
+        assert_eq!(effective_block_limit(ChildBlock, Some(7)), Some(7));
+        assert_eq!(effective_block_limit(InteractiveRoot, None), None);
+    }
 
     fn state(id: &str) -> BackgroundTurnState {
         BackgroundTurnState::new(TurnKey {
@@ -595,7 +604,10 @@ mod tests {
     fn bg_contract_decision_table() {
         use TaskPhase::*;
         let mut turn = state("turn");
-        let limits = TurnLimits::default();
+        let limits = TurnLimits {
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
+            ..Default::default()
+        };
         let mut records = vec![
             task("prior", Starting, false),
             task("running", Running, false),
@@ -636,7 +648,7 @@ mod tests {
             "get_task_output",
             "positive timeout in milliseconds",
             "kill_task",
-            "2 remaining",
+            "Reminder 1.",
         ] {
             assert!(reminder.content.contains(word));
         }
@@ -662,7 +674,7 @@ mod tests {
                 &snap,
                 &finish(1, ""),
                 &TurnLimits {
-                    background_task_auto_wake: true,
+                    finish_policy: tools::FinishPolicy::InteractiveRoot,
                     ..limits
                 }
             ),
@@ -712,24 +724,9 @@ mod tests {
         let seen = c.check_snapshot(None, &done);
         assert!(seen.report.detached_finished.is_empty());
         let mixed = c.check_snapshot(None, &[done[0].clone(), task("waiting", Running, false)]);
-        let repeated = TaskObservation {
-            reason: WaitReason::Completed,
-            wait_timed_out: false,
-            terminal: Some(TerminationReason::Exited(7)),
-            visible_proof: Some(TaskVisibleProof {
-                offset: 0,
-                line: "exit 7".into(),
-            }),
-            ..wait("job")
-        };
         assert!(matches!(
-            evaluate(
-                &turn,
-                &mixed,
-                &CheckCause::after_batch(&mixed, &[repeated, wait("waiting")]),
-                &limits
-            ),
-            CheckDecision::Remind(_)
+            evaluate(&turn, &mixed, &CheckCause::Batch, &limits),
+            CheckDecision::Continue
         ));
         let exit_seven_observed = seen.observed.contains_key("job")
             && delivered.report.unresolved[0].exit_code == Some(7);
@@ -757,65 +754,53 @@ mod tests {
         assert!(exit_seven_observed && valid_failure_report_accepted);
     }
 
-    fn wait(id: &str) -> TaskObservation {
-        TaskObservation {
-            operation: TaskOperation::GetTaskOutput,
-            task_id: id.into(),
-            timeout_ms: 1,
-            reason: WaitReason::Deadline,
-            wait_timed_out: true,
-            detached: false,
-            cleanup_unconfirmed: false,
-            output_drain_incomplete: false,
-            terminal: None,
-            exit_code: None,
-            visible_proof: None,
-            tool_call_id: None,
-            bridged: false,
-            display_id: None,
-            batch_id: None,
-            assistant_offset: None,
-            raw_index: None,
-        }
-    }
-
     #[test]
     fn bg_contract_reminder_limit() {
+        assert_eq!(
+            serde_json::from_str::<BackgroundReportReason>(r#""reminder_limit""#).unwrap(),
+            BackgroundReportReason::ReminderLimit
+        );
+        check_reminder_sequence(4);
+    }
+    #[test]
+    fn bg_p0_block_sequence_retry() {
+        check_reminder_sequence(256);
+    }
+    fn check_reminder_sequence(attempts: u64) {
         let mut turn = state("one");
-        let limits = TurnLimits::default();
-        let mut reminders_per_attempt = vec![];
-        let mut fourth = None;
-        for i in 1..=4 {
-            let id = format!("b-{i}");
+        let limits = TurnLimits {
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
+            ..Default::default()
+        };
+        let mut reminder_counts = vec![];
+        for i in 1..=attempts {
             let snap = snapshot(&[
-                task(&id, TaskPhase::Running, false),
+                task("first", TaskPhase::Running, false),
                 task("other", TaskPhase::Running, false),
             ]);
-            let cause = if i == 1 {
-                finish(1, "fixed")
-            } else {
-                CheckCause::after_batch(&snap, &[wait(&id), wait("other")])
+            assert_eq!(
+                evaluate(&turn, &snap, &CheckCause::Batch, &limits),
+                CheckDecision::Continue
+            );
+            let CheckDecision::Remind(r) = evaluate(&turn, &snap, &finish(i, "fixed"), &limits)
+            else {
+                panic!("missing reminder {i}")
             };
-            let decision = evaluate(&turn, &snap, &cause, &limits);
-            if let CheckDecision::Remind(r) = decision {
-                assert!(!state("new").reserve(&r.id));
-                let before_reservation = turn.clone();
-                assert!(turn.reserve(&r.id));
-                assert!(turn.reserve(&r.id));
-                turn.release(&r.id);
-                let after_failed_submit = turn.clone();
-                assert_eq!(after_failed_submit, before_reservation);
-                assert!(turn.reserve(&r.id));
-                turn.submitted(i, Some(&r.id), &snap);
-                turn.submitted(i, Some(&r.id), &snap);
-            } else if let CheckDecision::Error(reason) = decision {
-                fourth = Some(reason);
-            }
-            reminders_per_attempt.push(turn.committed);
+            assert!(r.content.contains("first") && r.content.contains("other"));
+            assert!(r.content.contains(&format!("Reminder {i}.")));
+            assert!(!state("new").reserve(&r.id));
+            let before = turn.clone();
+            assert!(turn.reserve(&r.id));
+            assert!(turn.reserve(&r.id));
+            turn.release(&r.id);
+            assert_eq!(turn, before);
+            assert!(turn.reserve(&r.id));
+            turn.submitted(i, Some(&r.id), &snap);
+            turn.submitted(i, Some(&r.id), &snap);
+            reminder_counts.push(turn.committed);
+            assert_eq!(turn.committed, i);
         }
-        assert_eq!(reminders_per_attempt, [1, 2, 3, 3]);
-        let fourth_failure = fourth.unwrap();
-        assert_eq!(fourth_failure, BackgroundReportReason::ReminderLimit);
+        assert_eq!(reminder_counts[..4], [1, 2, 3, 4]);
         let snap = snapshot(&[
             task("x", TaskPhase::Running, false),
             task("y", TaskPhase::Terminal, false),
@@ -843,79 +828,16 @@ mod tests {
                 CheckDecision::Error(reason)
             );
         }
-        let mut done = wait("y");
-        done.reason = WaitReason::Completed;
-        done.wait_timed_out = false;
-        done.terminal = Some(TerminationReason::Exited(7));
-        done.visible_proof = Some(TaskVisibleProof {
-            offset: 0,
-            line: "exit 7".into(),
-        });
-        let check = |batch: &[TaskObservation]| {
-            evaluate(
-                &turn,
-                &snap,
-                &CheckCause::after_batch(&snap, batch),
-                &limits,
-            )
-        };
-        for reason in [
-            WaitReason::DeadlineWithOutput,
-            WaitReason::ProgressUnknown,
-            WaitReason::SuspectedStall,
-        ] {
-            let observation = TaskObservation {
-                reason,
-                ..wait("y")
-            };
-            assert_eq!(
-                check(std::slice::from_ref(&observation)),
-                CheckDecision::Continue
-            );
-            if reason == WaitReason::DeadlineWithOutput {
-                assert_eq!(check(&[wait("x"), observation]), CheckDecision::Continue);
-            }
-        }
-        assert_eq!(check(&[wait("x"), done.clone()]), CheckDecision::Continue);
-        done.visible_proof = None;
+        // All tool batches share this decision, including mixed terminal and waiting tasks.
         assert_eq!(
-            check(&[wait("x"), done]),
-            CheckDecision::Error(BackgroundReportReason::ReminderLimit)
-        );
-        for reason in [
-            WaitReason::Cancelled,
-            WaitReason::Snapshot,
-            WaitReason::NotFound,
-            WaitReason::Unconfirmed,
-        ] {
-            assert_eq!(
-                check(&[TaskObservation {
-                    reason,
-                    wait_timed_out: false,
-                    ..wait("x")
-                }]),
-                CheckDecision::Continue
-            );
-        }
-        assert_eq!(
-            check(&[
-                TaskObservation {
-                    timeout_ms: 0,
-                    ..wait("x")
-                },
-                TaskObservation {
-                    detached: true,
-                    ..wait("x")
-                }
-            ]),
+            evaluate(&turn, &snap, &CheckCause::Batch, &limits),
             CheckDecision::Continue
         );
-        assert_eq!(check(&[]), CheckDecision::Continue);
-        turn.veto(3);
+        turn.veto(attempts);
         let clear = snapshot(&[]);
-        turn.submitted(4, None, &clear);
+        turn.submitted(attempts + 1, None, &clear);
         assert_eq!(
-            evaluate(&turn, &clear, &finish(4, "done"), &limits),
+            evaluate(&turn, &clear, &finish(attempts + 1, "done"), &limits),
             CheckDecision::Allow
         );
     }
@@ -930,7 +852,10 @@ mod tests {
                 &turn,
                 &snapshot(&[]),
                 &finish(2, "premature"),
-                &TurnLimits::default()
+                &TurnLimits {
+                    finish_policy: tools::FinishPolicy::HeadlessBlock,
+                    ..Default::default()
+                }
             ),
             CheckDecision::Error(BackgroundReportReason::MissingReport)
         );

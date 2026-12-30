@@ -179,13 +179,10 @@ pub(crate) fn quarantine_warning(count: usize, session: &str) -> SessionEvent {
 }
 
 fn background_verification_error(reason: protocol::BackgroundReportReason) -> String {
-    use super::background_finish::MAX_BACKGROUND_TASK_REMINDERS_PER_TURN;
     use protocol::BackgroundReportReason::*;
 
     let detail = match reason {
-        ReminderLimit => &format!(
-            "All {MAX_BACKGROUND_TASK_REMINDERS_PER_TURN} reminders for this turn have been used."
-        ),
+        ReminderLimit => "The historical reminder limit was reached.",
         MissingReport => "No new report was provided after reassessment.",
         MaxTurns => "The step limit for this turn was reached.",
         Stationarity => "The limit for repeated tool calls was reached.",
@@ -2114,7 +2111,7 @@ impl SessionActor {
             })
     }
 
-    fn check_background_turn(&mut self, request: BackgroundCheck) -> BackgroundAnswer {
+    fn check_background_turn(&mut self, mut request: BackgroundCheck) -> BackgroundAnswer {
         let key = request.turn.key.clone();
         if !self.background_active(&key, &request.session) {
             return BackgroundAnswer::Interrupted;
@@ -2151,10 +2148,15 @@ impl SessionActor {
         }
         self.drain_task_events();
         let (revision, cut, observation) = task_cut(&self.turn_ctx);
+        if successful && !refused && request.block_limit_reached && !cut.actions.is_empty() {
+            request
+                .hard_stop
+                .get_or_insert(protocol::BackgroundReportReason::MaxTurns);
+        }
         let cause = match (request.batch, request.hard_stop) {
-            (Some(_), Some(reason)) => CheckCause::HardLimit(reason),
-            (Some(no_progress), None) => CheckCause::Batch { no_progress },
-            (None, _) => CheckCause::Finish {
+            (true, Some(reason)) => CheckCause::HardLimit(reason),
+            (true, None) => CheckCause::Batch,
+            (false, _) => CheckCause::Finish {
                 sample: request.sample,
                 final_text: match &request.candidate {
                     TurnOutcome::Completed { final_text }
@@ -2167,7 +2169,7 @@ impl SessionActor {
             },
         };
         // Refusal is an independent provider stop, not a delivery failure or
-        // an exhausted reminder budget. Use the same cut as the end ticket.
+        // a hard limit. Use the same cut as the end ticket.
         let refusal_blocked = refused && !cut.actions.is_empty();
         let decision = if refusal_blocked
             || (matches!(request.candidate, TurnOutcome::Error { .. }) && cut.actions.is_empty())
@@ -2179,7 +2181,7 @@ impl SessionActor {
                 &cut,
                 &cause,
                 &TurnLimits {
-                    background_task_auto_wake: self.turn_ctx.background_task_auto_wake,
+                    finish_policy: self.turn_ctx.finish_policy,
                     intervening: false,
                     hard_stop: request.hard_stop,
                 },
@@ -2194,7 +2196,7 @@ impl SessionActor {
                 } else {
                     None
                 };
-                if reminder.is_some() && request.batch.is_none() {
+                if reminder.is_some() && !request.batch {
                     input.veto = Some(request.sample);
                 }
                 return BackgroundAnswer::ContinueWithEvidence(Box::new(Evidence {
@@ -2233,10 +2235,7 @@ impl SessionActor {
         let frozen = Arc::new(FrozenTurn {
             key,
             candidate,
-            report: (!self.turn_ctx.background_task_auto_wake)
-                .then(|| report.for_owner(&input.inbox.owner))
-                .flatten()
-                .map(Arc::new),
+            report: report.for_owner(&input.inbox.owner).map(Arc::new),
             vetoed_through: if refusal_blocked || reason.is_some() {
                 Some(request.sample)
             } else {
@@ -5065,20 +5064,21 @@ impl SessionActor {
         let vetoed_through = run.vetoed_through;
         let freeze = |owner: Option<&str>, cut: TaskCheckSnapshot| {
             let mut candidate = candidate.clone();
-            let report = owner
-                .filter(|_| !ctx.background_task_auto_wake)
-                .and_then(|owner| {
-                    let mut report = cut.report;
-                    if ctx.events.budget_failed() && !report.unresolved.is_empty() {
-                        if let TurnOutcome::Error { message } = &mut candidate {
-                            let reason = protocol::BackgroundReportReason::ContextLimit;
-                            message.push('\n');
-                            message.push_str(&background_verification_error(reason));
-                            report.reason = Some(reason);
-                        }
+            let report = owner.and_then(|owner| {
+                let mut report = cut.report;
+                if ctx.finish_policy.blocks()
+                    && ctx.events.budget_failed()
+                    && !report.unresolved.is_empty()
+                {
+                    if let TurnOutcome::Error { message } = &mut candidate {
+                        let reason = protocol::BackgroundReportReason::ContextLimit;
+                        message.push('\n');
+                        message.push_str(&background_verification_error(reason));
+                        report.reason = Some(reason);
                     }
-                    report.for_owner(owner).map(Arc::new)
-                });
+                }
+                report.for_owner(owner).map(Arc::new)
+            });
             Arc::new(FrozenTurn {
                 key: key.clone(),
                 candidate,
@@ -6768,7 +6768,10 @@ impl SessionActor {
             skills: self.turn_ctx.extensions.skills_config(),
             discovery_roots: self.turn_ctx.extensions.discovery_roots(),
             auto_compact_threshold_percent: self.turn_ctx.sampler.auto_compact_threshold_percent(),
-            max_turns: self.turn_ctx.max_turns.unwrap_or(100),
+            max_turns: self
+                .turn_ctx
+                .max_turns
+                .unwrap_or(super::background_finish::DEFAULT_CHILD_MAX_TURNS),
             route: PersistedRouteSettings::from_route(route, self.stored_thinking()),
             provider: ConfigRef {
                 source: ConfigSourceRef::Ephemeral,
@@ -12019,7 +12022,7 @@ pub(super) struct InputNoticeFlush {
 pub(super) async fn flush_turn_notices(ctx: &super::TurnCtx) {
     let fixed = {
         let c = ctx.tasks_coordinator.lock().unwrap();
-        if ctx.background_task_auto_wake {
+        if !ctx.finish_policy.blocks() {
             c.pending_tasks()
         } else {
             c.input_tasks()
@@ -12028,7 +12031,7 @@ pub(super) async fn flush_turn_notices(ctx: &super::TurnCtx) {
     if fixed.is_empty() {
         return;
     }
-    let budget = if ctx.background_task_auto_wake {
+    let budget = if !ctx.finish_policy.blocks() {
         super::tasks::DEFAULT_MAX_NOTICE_BYTES
     } else {
         ctx.events.budget().map_or(usize::MAX, |b| {
@@ -12042,7 +12045,7 @@ pub(super) async fn flush_turn_notices(ctx: &super::TurnCtx) {
         &ctx.bridge.tasks,
         fixed,
         budget,
-        ctx.background_task_auto_wake,
+        !ctx.finish_policy.blocks(),
     )
     .await;
     let reason = match report.stop {
@@ -12100,12 +12103,13 @@ pub(super) async fn flush_input_notices(
     tasks: &tools::TaskRegistry,
     mut fixed: Vec<String>,
     mut budget: usize,
-    auto_wake: bool,
+    interactive_root: bool,
 ) -> InputNoticeFlush {
     let mut committed = Vec::new();
     let stop = loop {
         let result =
-            flush_pending_task_notices(coordinator, chat, tasks, &fixed, budget, auto_wake).await;
+            flush_pending_task_notices(coordinator, chat, tasks, &fixed, budget, interactive_root)
+                .await;
         let before = fixed.len();
         {
             let state = coordinator.lock().unwrap();
@@ -12125,7 +12129,7 @@ pub(super) async fn flush_input_notices(
                 }
             }
             NoticeFlush::Committed { bytes, ref receipt }
-                if !auto_wake
+                if !interactive_root
                     && !fixed.is_empty()
                     && fixed.len() < before
                     && !receipt.task_ids.is_empty() =>
@@ -12171,7 +12175,7 @@ pub(super) async fn flush_pending_task_notices(
     tasks: &tools::TaskRegistry,
     fixed: &[String],
     budget: usize,
-    auto_wake: bool,
+    interactive_root: bool,
 ) -> NoticeFlush {
     let _delivery = chat.lock_task_delivery().await;
     // Receipt lookup is read-only and precedes all budget checks. Compaction
@@ -12228,7 +12232,7 @@ pub(super) async fn flush_pending_task_notices(
             fixed,
             super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
             budget,
-            auto_wake,
+            interactive_root,
         ) else {
             return NoticeFlush::BudgetBlocked;
         };
@@ -12928,6 +12932,7 @@ mod tests {
             vec![],
         );
         actor.turn_ctx.background_task_auto_wake = false;
+        actor.turn_ctx.finish_policy = tools::FinishPolicy::HeadlessBlock;
         actor.next_turn_generation = 2; // Leave a prior generation for stale receipts.
         let (reply, rx) = oneshot::channel();
         assert!(actor.start_turn("t1".into(), bg_prompt(), reply).await);
@@ -14289,6 +14294,7 @@ mod tests {
             executor_session_id: "sess-1".into(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
             turn_key: None,
@@ -14581,6 +14587,7 @@ mod tests {
             executor_session_id: "sess-drop".into(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: false,
+            finish_policy: tools::FinishPolicy::HeadlessBlock,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: Some(drainer.clone()),
             turn_key: None,
@@ -14721,6 +14728,7 @@ mod tests {
             executor_session_id: "sess-teardown".into(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
+            finish_policy: tools::FinishPolicy::InteractiveRoot,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
             turn_key: None,
@@ -14922,6 +14930,7 @@ mod tests {
             executor_session_id: "sess-test".into(),
             change_turn: TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
+            finish_policy: tools::FinishPolicy::InteractiveRoot,
             tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
             inbox_drainer: None,
             turn_key: None,

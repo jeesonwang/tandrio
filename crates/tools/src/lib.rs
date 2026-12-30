@@ -72,7 +72,9 @@ pub use backends::{
     JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE,
     TOOL_RELEASE, TOOL_START, TOOL_STATE, TOOL_STATUS,
 };
-pub use bridge::{BackgroundTaskPolicy, BashRegistry, FileReadInitialization, ToolBridge};
+pub use bridge::{
+    BackgroundTaskPolicy, BashRegistry, FileReadInitialization, FinishPolicy, ToolBridge,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use changes::inject_write_fault;
 pub use changes::{

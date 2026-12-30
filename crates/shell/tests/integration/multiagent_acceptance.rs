@@ -12085,7 +12085,7 @@ async fn bg_contract_invalidated_report_child_exhausted() {
         "bash",
         json!({"command":"sleep 60","block_until_ms":0}),
     )])];
-    scripts.extend((0..4).map(|_| completed("已修复")));
+    scripts.extend((0..99).map(|_| completed("已修复")));
     let f = HostFixture::new(
         vec![],
         vec![("default", vec![scripts])],
@@ -12132,10 +12132,16 @@ async fn bg_contract_invalidated_report_child_exhausted() {
             .contains("Background task verification incomplete.")
             && !result.body.contains("已修复")
     );
+    assert_eq!(
+        f.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len(),
+        100
+    );
     let report = result.background_tasks.as_ref().unwrap();
     assert_eq!(
         report.reason,
-        Some(protocol::BackgroundReportReason::ReminderLimit)
+        Some(protocol::BackgroundReportReason::MaxTurns)
     );
     assert_eq!(report.unresolved.len(), 1);
     assert_eq!(report.owner_agent_path, "/root/worker");
@@ -12156,6 +12162,17 @@ async fn bg_contract_invalidated_report_child_exhausted() {
     f.root_handle.shutdown().await.unwrap();
 }
 
+// Exercise alerts after a provider refusal without relying on the hard-limit
+// path, which owns cleanup of processes launched in the failed turn.
+fn refuse_with_running_task() -> ScriptedResponse {
+    let mut response = ConversationResponse::with_items(vec![]);
+    response.stop_reason = Some(protocol::StopReason::ProviderRefusal);
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
 #[tokio::test]
 async fn bg_contract_child_stall_wakes_parent_without_discharging_verification() {
     let script = vec![
@@ -12167,7 +12184,7 @@ async fn bg_contract_child_stall_wakes_parent_without_discharging_verification()
         completed("premature"),
         completed("premature"),
         completed("premature"),
-        completed("premature"),
+        refuse_with_running_task(),
     ];
     let f = background_worker(script).await;
     let ctrl = f.control();
@@ -12269,7 +12286,7 @@ async fn bg_contract_resumed_child_refuses_stale_stop_and_exits_naturally() {
         completed("early"),
         completed("early"),
         completed("early"),
-        completed("early"),
+        refuse_with_running_task(),
     ])
     .await;
     let ctrl = f.control();
@@ -12741,7 +12758,7 @@ async fn bg_contract_e2e_verification_gate() {
         let probe = f.child_probes.lock().unwrap()["default"][0].clone();
         let requests = probe.captured_requests();
         assert_eq!(requests.len(), 3);
-        assert!(requests[2].items.iter().any(|i|matches!(i,ConversationItem::SystemReminder(r) if r.content.contains(&id)&&r.content.contains("Reminder 1/3"))));
+        assert!(requests[2].items.iter().any(|i|matches!(i,ConversationItem::SystemReminder(r) if r.content.contains(&id)&&r.content.contains("Reminder 1."))));
         answer_call(
             tx,
             tool_call(
@@ -13453,12 +13470,13 @@ async fn bg_contract_e2e_report_isolation() {
     let dir = tempfile::tempdir().unwrap();
     let mut script = vec![barrier_bash(dir.path(), "verify", 7, false)];
     script.extend(["已修复", "", "已修复", ""].map(completed));
+    script.push(refuse_with_running_task());
     let f = background_worker(script).await;
     let snap = wait_for_status(f.control().as_ref(), WORKER, AgentStatus::Errored).await;
     let child = f.observed(&snap.session_id);
     let id = child.tasks.unwrap().running_snapshots()[0].id.clone();
     let probe = f.child_probes.lock().unwrap()["default"][0].clone();
-    assert_eq!(probe.captured_requests().len(), 5);
+    assert_eq!(probe.captured_requests().len(), 6);
     assert!(probe
         .captured_requests()
         .iter()
@@ -13530,6 +13548,7 @@ async fn bg_contract_e2e_service_exit_boundary_before_tool_return() {
             tasks.clone(),
         );
         bash.auto_wake = false;
+        bash.finish_policy = tools::FinishPolicy::ChildBlock;
         let ctx = tools::ToolContext::new(f.cwd.clone(), CancellationToken::new());
         let run = tools::Tool::run(
             &bash,
@@ -13591,4 +13610,58 @@ async fn bg_contract_e2e_service_exit_boundary_before_tool_return() {
         }
         f.root_handle.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn bg_p0_block_note_then_unobserved_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (answer, started, tx) = deferred_call();
+    let f = background_worker(vec![
+        barrier_bash(dir.path(), "verify", 7, false),
+        calls_response(vec![tool_call(
+            "progress",
+            "send_agent_message",
+            json!({"target":"/root","mode":"note","message":"checking"}),
+        )]),
+        answer,
+        completed("verification failed, exit 7"),
+    ])
+    .await;
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let ctrl = f.control();
+    let snap = snap_by_path(ctrl.as_ref(), WORKER).await;
+    let tasks = f.observed(&snap.session_id).tasks.unwrap();
+    let id = tasks.running_snapshots()[0].id.clone();
+    wait_until_async("progress delivered", || async {
+        f.read_agent_messages_on_root()
+            .await
+            .iter()
+            .any(|m| m.body == "checking")
+    })
+    .await;
+    std::fs::write(dir.path().join("verify.release"), "").unwrap();
+    wait_until("exit 7", || {
+        tasks.record_snapshot(&id).unwrap().termination == Some(tools::TerminationReason::Exited(7))
+    })
+    .await;
+    assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+    tx.send(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant("premature", vec![]),
+    }])
+    .unwrap();
+    let result = worker_result(&f, "verification failed, exit 7").await;
+    assert_eq!(result.turn_id, snap.active_turn_id);
+    let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+    assert_eq!(requests.len(), 4);
+    for (i, req) in requests.iter().enumerate() {
+        assert_eq!(req.items.iter().any(|item|matches!(item,ConversationItem::SystemReminder(r) if r.content.contains("Background verification incomplete"))),i==3);
+    }
+    let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
+    assert_eq!(Some(proof.anchor.turn_id), result.turn_id);
+    assert_eq!(proof.anchor.session_id, snap.session_id);
+    assert!(result.background_tasks.is_none());
+    f.root_handle.shutdown().await.unwrap();
 }

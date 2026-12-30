@@ -28,6 +28,7 @@ fn fg_tool() -> BashTool {
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
 }
@@ -67,6 +68,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     tool.run(
@@ -114,6 +116,7 @@ async fn cancel_kills_process_group() {
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     let bridge = Arc::new(bridge);
@@ -293,6 +296,7 @@ async fn second_call_sees_cd_and_exported_var() {
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
@@ -1669,6 +1673,7 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         pipe_drain_timeout: Duration::from_millis(100),
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
 
@@ -1791,6 +1796,7 @@ async fn get_task_output_reports_output_file_and_read_file_recovers_full_output(
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -2846,6 +2852,7 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -3105,6 +3112,7 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let read_tool = tools::implementations::read_file::ReadFileTool;
@@ -3130,6 +3138,7 @@ async fn foreground_bash_truncation_persists_full_log_and_read_file_recovers_all
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: false,
         auto_wake: true,
+        finish_policy: tools::FinishPolicy::InteractiveRoot,
         defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
     .dynamic_description();

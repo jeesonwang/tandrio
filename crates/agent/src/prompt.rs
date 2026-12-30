@@ -95,6 +95,11 @@ fn default_prompt_tool_surface(profile: &PromptProfile) -> PromptToolSurface {
         background_policy: tools::BackgroundTaskPolicy {
             can_background_bash: true,
             auto_wake: profile.interaction_mode != InteractionMode::Headless,
+            finish_policy: if profile.interaction_mode == InteractionMode::Headless {
+                tools::FinishPolicy::HeadlessBlock
+            } else {
+                tools::FinishPolicy::InteractiveRoot
+            },
         },
         ..PromptToolSurface::default()
     }
@@ -770,6 +775,13 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git_with_ranges(
         tools::BackgroundTaskPolicy {
             can_background_bash: caps.can_background_bash,
             auto_wake: caps.auto_wake,
+            finish_policy: if caps.self_path != "/root" {
+                tools::FinishPolicy::ChildBlock
+            } else if profile.interaction_mode == InteractionMode::Headless {
+                tools::FinishPolicy::HeadlessBlock
+            } else {
+                tools::FinishPolicy::InteractiveRoot
+            },
         },
         is_git_repo,
         agents,
