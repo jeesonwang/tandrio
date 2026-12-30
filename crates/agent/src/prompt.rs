@@ -675,7 +675,7 @@ fn render_multiagent_section(
         ("spawn_agent", "start an independent task and keep its returned path."),
         ("send_agent_message", "use `queue` for follow-ups, `steer` to redirect or `note` for information. Target `/root` accepts only `note`."),
         ("wait_agent", "wait for messages or direct children. Check results before concluding."),
-        ("interrupt_agent", "cancel a non-root agent's current turn, if any, and drop pending `queue` and `steer` messages. Keep notes, agent state and background tasks. Returns `previous_status` and `dropped_followups`."),
+        ("interrupt_agent", "cancel a non-root agent's current turn when it has no active commands, and drop pending `queue` and `steer` messages. Keep notes, agent state and background tasks. Returns `previous_status` and `dropped_followups`."),
         ("list_agents", "check status or inspect a truncated result with `path_prefix` set to the sender path. Verify the turn ID and truncation flag."),
     ] {
         let label = if active_tools.contains(name) {
@@ -710,7 +710,7 @@ fn render_multiagent_section(
     let shell_isolation = if active_tools.contains("wait_agent")
         || deferred_tools.contains("wait_agent")
     {
-        "- Per-session shell isolation: shell state and bare task IDs are local to each agent. `wait_agent` does not wait for background shell tasks. It can signal suspected_stall. Check the child's output and the relevant source before waiting again. When task tools are available, use `/root/worker:b-42` to inspect or stop a direct child's task. The child must still verify its result."
+        "- Per-session shell isolation: shell state and bare task IDs are local to each agent. `wait_agent` does not wait for background shell tasks. Wait for the child's report. Qualified child task IDs are read-only. Only the owner diagnoses stalls, stops confirmed hangs with the bare task ID and verifies the result."
     } else {
         "- Per-session shell isolation: shell state and bare task IDs are local to each agent."
     };

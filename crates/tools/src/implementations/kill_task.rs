@@ -17,12 +17,6 @@ pub struct KillTaskArgs {
     #[serde(deserialize_with = "crate::serde_lenient::deserialize_lenient_task_id")]
     #[schemars(description = "The task ID to terminate")]
     pub task_id: String,
-    #[serde(default)]
-    #[schemars(
-        with = "crate::schema::IntegerSchema",
-        description = "Required after a stall. Use progress_version while stalled."
-    )]
-    pub expected_progress_version: Option<u64>,
 }
 
 pub struct KillTaskTool {
@@ -39,7 +33,7 @@ impl Tool for KillTaskTool {
     }
 
     fn description(&self) -> &'static str {
-        "Stop a background command (SIGTERM/SIGKILL). For a direct child use /root/worker:b-42. After a stall check progress before stopping."
+        "Stop your own background command by task_id. After a stall, inspect output and relevant code first. Stop only a confirmed hang, then verify terminal status and cleanup."
     }
 
     fn should_defer(&self) -> bool {
@@ -51,36 +45,48 @@ impl Tool for KillTaskTool {
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let address = args.task_id.as_str();
-        let child = if address.starts_with("/root/") {
-            let Some(target) = self.tasks.child_task(address) else {
-                return ToolRunResult::new(
-                    false,
-                    "Direct child task not found.",
-                    "unknown child task",
-                );
-            };
-            Some(target)
-        } else {
-            None
-        };
-        let (registry, id) = child
-            .as_ref()
-            .map_or((&self.tasks, address), |(tasks, id)| (tasks, *id));
-        let outcome = match registry
-            .kill_checked(
-                id,
-                crate::tasks::StopOrigin::Model,
-                args.expected_progress_version,
-            )
-            .await
+        let id = args.task_id.as_str();
+        let registry = &self.tasks;
+        if id.contains(':')
+            || id.starts_with('/')
+            || registry
+                .owner_session_id()
+                .is_some_and(|owner| owner != ctx.execution_owner.session_id)
         {
+            return ToolRunResult::new(
+                false,
+                "Stop refused. Only the owning session can stop this task.",
+                "stop refused",
+            );
+        }
+        let empty = crate::StallView::new();
+        let view = if ctx
+            .sampling_request_id
+            .as_ref()
+            .is_some_and(|r| !r.is_empty())
+        {
+            &*ctx.stall_view
+        } else {
+            &empty
+        };
+        let outcome = match registry.stop_from_sample(id, view).await {
             Ok(outcome) => outcome,
             Err(progress) => {
-                return ToolRunResult::new(false, format!(
-                        "Stop refused. No signal sent. progress_version: {} stalled: {} progress_known: {} output_bytes: {} idle_ms: {}. Recheck get_task_output. Only stop a confirmed stall using its current expected_progress_version.",
-                        progress.progress_version, progress.stalled, progress.progress_known, progress.output_bytes, progress.idle_ms
-                    ), "stop precondition failed");
+                let reason = if !progress.progress_known {
+                    "Live output is unavailable. No signal sent."
+                } else if view
+                    .get(id)
+                    .is_some_and(|e| e.progress_version != progress.progress_version)
+                {
+                    "任务在告警后已恢复进展，未发送停止信号"
+                } else {
+                    "Cannot confirm an active stall from the original request. No signal sent."
+                };
+                return ToolRunResult::new(
+                    false,
+                    format!("Stop refused. {reason}"),
+                    "stop precondition failed",
+                );
             }
         };
         let mut result = match outcome {
@@ -156,9 +162,7 @@ impl Tool for KillTaskTool {
                 budget,
             );
         }
-        if child.is_none() {
-            result.task_observations.push(observation);
-        }
+        result.task_observations.push(observation);
         result
     }
 }
@@ -177,4 +181,93 @@ fn with_kill_display(
             output_truncated: output.len() > MAX_DISPLAY_BYTES,
         }],
     }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_stale_stop() {
+    use crate::tasks::TerminationReason;
+    let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id("s");
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "test".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let tool = KillTaskTool {
+        tasks: tasks.clone(),
+    };
+    let args = || serde_json::from_value(serde_json::json!({"task_id":id})).unwrap();
+    let quiet = std::time::Duration::from_secs(121);
+    tokio::time::sleep(quiet).await;
+    let sample = |request: &str| {
+        let mut ctx = ToolContext::new(Default::default(), Default::default());
+        ctx.execution_owner.session_id = "s".into();
+        ctx.sampling_request_id = Some(request.into());
+        let e = tasks.stall(&id).unwrap().0;
+        assert!(tasks.confirm_stall(&e));
+        ctx.stall_view = Arc::new([(id.clone(), e)].into());
+        ctx
+    };
+    let a = sample("A");
+    let mut missing = sample("lost");
+    missing.sampling_request_id = None;
+    assert!(!tool.run(&missing, args()).await.ok);
+    assert_eq!(tasks.stop_reason(&id), None);
+    let mut foreign = sample("other");
+    foreign.execution_owner.session_id = "sibling".into();
+    assert!(!tool.run(&foreign, args()).await.ok);
+    tasks.set_owner_session_id("new");
+    assert!(tasks.stop_from_sample(&id, &a.stall_view).await.is_err());
+    tasks.set_owner_session_id("s");
+    tasks.set_origin_branch_active(&id, false);
+    assert!(tasks.stop_from_sample(&id, &a.stall_view).await.is_err());
+    tasks.set_origin_branch_active(&id, true);
+    assert_eq!(tasks.stop_reason(&id), None);
+    tasks.append_log_chunk(&id, b"new");
+    let mut b = None;
+    let signal = tasks.stop_notify(&id).unwrap();
+    for stage in 0..3 {
+        if stage == 1 {
+            tokio::time::sleep(quiet).await;
+            assert!(tasks.stall(&id).unwrap().2);
+        }
+        if stage == 2 {
+            b = Some(sample("B"));
+        }
+        let rejected = tool.run(&a, args()).await;
+        assert!(
+            !rejected.ok
+                && rejected
+                    .prompt_text
+                    .contains("任务在告警后已恢复进展，未发送停止信号"),
+            "{rejected:?}"
+        );
+        assert!(!rejected.prompt_text.contains("progress_version"));
+        assert_eq!(tasks.stop_reason(&id), None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, signal.notified())
+                .await
+                .is_err()
+        );
+    }
+    let b = b.unwrap();
+    let (result, ()) = tokio::join!(tool.run(&b, args()), async {
+        tokio::time::timeout(quiet, signal.notified())
+            .await
+            .unwrap();
+        tasks.commit_terminal(&id, TerminationReason::ModelStopped, false, false, None);
+    });
+    assert!(result.ok);
+    assert!(tool
+        .run(&b, args())
+        .await
+        .prompt_text
+        .contains("already_exited"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::ZERO, signal.notified())
+            .await
+            .is_err()
+    );
 }

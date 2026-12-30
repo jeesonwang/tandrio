@@ -936,7 +936,7 @@ impl WaitAgentTool {
     /// Guidance shared by current and inherited tool declarations.
     pub const DESCRIPTION: &str =
         "Wait for direct child activity. New input can interrupt /root only. Prefer a longer wait over polling. \
-         A timeout does not mean the child finished. This does not wait for background Bash. Check progress on suspected_stall.";
+         A timeout does not mean the child finished. This does not wait for background Bash. The owner diagnoses stalls and verifies its own commands.";
 
     pub fn new(control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) -> Self {
         Self {
@@ -1211,7 +1211,7 @@ impl Tool for InterruptAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. The agent stays loaded and background tasks continue. Returns previous_status and dropped_followups."
+        "Cancel another agent's current turn, if any, and drop its pending queue and steer messages. Notes are kept. An agent with active commands cannot be interrupted. The agent stays loaded. Returns previous_status and dropped_followups."
     }
 
     fn should_defer(&self) -> bool {

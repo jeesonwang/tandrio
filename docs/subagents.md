@@ -39,7 +39,7 @@ Several queued messages can arrive together in the next turn. Check what the chi
 
 Tandrio saves pending child results and notes accepted for unloaded agents. When you resume the original session, the recipient can receive these messages on its next turn. A restored note does not start a turn. Cancelling a turn after a coordination tool has taken effect keeps the tool’s receipt in the conversation.
 
-Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input in the waiting agent’s own session can interrupt its wait with `timed_out = false`, so check the message before treating the work as complete. A `suspected_stall` message identifies a direct child’s quiet command. It includes the owner path, qualified task ID, elapsed background time, idle time, output bytes, progress version and alert count. Only the latest pending alert remains visible. New output and terminal status invalidate unread alerts. Check current status before acting. The child may have made progress since the alert.
+Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input in the waiting agent’s own session can interrupt its wait with `timed_out = false`, so check the message before treating the work as complete. The child receives stall alerts and diagnoses its own commands. Wait for its report.
 
 By default, omitting `timeout_ms` waits up to **30 seconds**. Tandrio raises values from 0 through 9,999 to **10 seconds**. It rejects negative values and values above **3,600,000 ms** (1 hour). A message or completion can end the wait earlier. See [subagent limits](configuration.md#subagent-limits) to change these defaults.
 
@@ -57,25 +57,27 @@ A history fork may show earlier task reports. The original session keeps respons
 
 A child can start a long-lived service with `block_until_ms` and `detach: true`. The direct parent receives a host-generated `background_tasks` report when applicable, even if the child omits the service from its reply. Check `owner_agent_path` and the task IDs. At turn end, `detached_running` lists live services, `detached_finished` lists services with unread final results and `unresolved` lists outstanding verification work. A later service exit does not trigger another child completion for `wait_agent`.
 
-A bare task ID belongs to the current session. A direct parent with the corresponding tools can inspect or stop a resident child’s task with the absolute owner path and ID. For example, to check the latest output of `b-42` from `/root/worker`, call `get_task_output` with one qualified ID and no blocking wait.
+A bare task ID belongs to the current session. A direct parent with the corresponding tools can inspect a resident child’s task with the absolute owner path and ID. For example, to check the latest output of `b-42` from `/root/worker`, call `get_task_output` with one qualified ID and no blocking wait.
 
 ```json
 {"task_ids":["/root/worker:b-42"],"timeout":0}
 ```
 
-When the snapshot shows `stalled: true`, inspect the output and relevant code. If you confirm a hang, pass the same qualified ID and the snapshot’s `progress_version` to `kill_task`. For example, a snapshot at version 12 uses the following arguments.
+Qualified IDs are read-only. A parent cannot interrupt an agent with active commands or acknowledge its results. Siblings cannot use this address. Wait for the child’s report.
 
-```json
-{"task_id":"/root/worker:b-42","expected_progress_version":12}
-```
+After a stall alert the owner inspects the output and relevant source. If it confirms a hang, it calls `kill_task` with the local ID.
 
-A stale version, missing version after an alert, or resumed output prevents a model stop. Recheck the task before taking further action. A parent’s query or stop never acknowledges a final result for the child. Wait for its report. If a child’s turn already ended, send it a follow-up to verify the result. Siblings cannot use this address. Users can still inspect and stop tasks from the TUI with `/tasks`.
+~~~json
+{"task_id":"b-42"}
+~~~
+
+The host checks the original request against live progress. New output or uncertain observation prevents the stop. The owner must verify terminal status and cleanup. Users can still stop tasks from `/tasks`.
 
 ## Delegation and capacity
 
 A child can delegate when its [role](configuration.md#custom-subagent-roles) permits delegation and it has access to `spawn_agent`. A grandchild such as `/root/review/tests` shares the same capacity limit as its parent.
 
-The default is **6 resident subagents** across the tree. The root is excluded. Idle residents and pending slot reservations count toward the limit. Tandrio can unload an eligible idle agent to make room. It prefers agents without active background tasks. The agent’s parent receives a note listing the background Bash tasks stopped by eviction. If cleanup only partially succeeds, the note also identifies tasks that may still be running. If no slot is available and no agent can be unloaded, a new spawn can fail. Set `[subagents]` → `max_resident = 0` to disable spawning.
+The default is **6 resident subagents** across the tree. The root is excluded. Idle residents and pending slot reservations count toward the limit. Tandrio can unload an eligible idle agent to make room. Automatic eviction skips agents with active commands. If no slot is available and no agent can be unloaded, a new spawn can fail. Set `[subagents]` → `max_resident = 0` to disable spawning.
 
 An unloaded agent can resume on a follow-up if Tandrio can rebuild its saved configuration and obtain a slot. If the saved configuration can no longer be restored, start a new child and include the context it needs.
 
@@ -83,7 +85,7 @@ An unloaded agent can resume on a follow-up if Tandrio can rebuild its saved con
 
 ### Interrupt an agent
 
-Press **Ctrl+C** in a child conversation or call `interrupt_agent` with another agent's `target` path. Both stop the child’s current turn and cancel all pending follow-ups from agents. This includes `queue` messages, undelivered `steer` messages and follow-ups claimed for a turn that has yet to start. The tool cannot target the calling agent or `/root`.
+Press **Ctrl+C** in a child conversation or call `interrupt_agent` with another agent's `target` path. The model tool refuses interruption while the target has active commands. A successful interrupt stops the child’s current turn and cancels all pending follow-ups from agents. This includes `queue` messages, undelivered `steer` messages and follow-ups claimed for a turn that has yet to start. The tool cannot target the calling agent or `/root`.
 
 The tool result includes `previous_status` and `dropped_followups`. For example, interrupting a running turn with two queued tasks returns `{"previous_status":"running","dropped_followups":2}`. The count excludes the running turn and steers already delivered to it. Each sender gets a cancellation notice identifying the original `message_id`. Check the activity summary from `wait_agent` for that ID. The running turn reports its own result separately.
 

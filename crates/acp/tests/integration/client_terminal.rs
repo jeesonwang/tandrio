@@ -354,7 +354,6 @@ async fn terminal_cancel_and_background_ownership() {
             .run(
                 &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
                 KillTaskArgs {
-                    expected_progress_version: None,
                     task_id: kill_id_run,
                 },
             )
@@ -399,6 +398,7 @@ async fn bg_contract_client_terminal_probes_before_alert_and_stop() {
     ));
     let dir = tempfile::tempdir().unwrap();
     let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id("progress");
     let tool = BashTool::new(
         Arc::new(BashRegistry::new()),
         Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
@@ -468,21 +468,28 @@ async fn bg_contract_client_terminal_probes_before_alert_and_stop() {
     drive_until_fast(&mut rig, &script, || waiter.is_finished()).await;
     let stalled = waiter.await.unwrap();
     assert_eq!(stalled.items[0].reason, tools::WaitReason::SuspectedStall);
-    let version = stalled.items[0].progress.unwrap().progress_version;
+    let evidence = tasks.stall(&id).unwrap().0;
+    assert!(tasks.confirm_stall(&evidence));
     *script.output_text.lock().unwrap() = "working again".into();
     let kill = {
         let tool = KillTaskTool {
             tasks: tasks.clone(),
         };
-        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
-        let args = KillTaskArgs {
-            task_id: id.clone(),
-            expected_progress_version: Some(version),
-        };
+        let mut ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+            .with_execution(execution("progress"));
+        ctx.sampling_request_id = Some("A".into());
+        ctx.stall_view = Arc::new([(id.clone(), evidence)].into());
+        let args = serde_json::from_value(serde_json::json!({"task_id":id})).unwrap();
         tokio::spawn(async move { tool.run(&ctx, args).await })
     };
     drive_until_fast(&mut rig, &script, || kill.is_finished()).await;
-    assert!(!kill.await.unwrap().ok);
+    let rejected = kill.await.unwrap();
+    assert!(
+        !rejected.ok
+            && rejected
+                .prompt_text
+                .contains("任务在告警后已恢复进展，未发送停止信号")
+    );
     assert_eq!(script.kill_count.load(Ordering::SeqCst), 0);
     assert!(tasks
         .snapshot(&id)

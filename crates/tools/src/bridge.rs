@@ -797,6 +797,13 @@ impl ToolBridge {
         self.snapshot().call(ctx, name, args_json).await
     }
 
+    /// Includes foreground-only commands, pending handoffs and draining tasks.
+    pub fn has_live_commands(&self) -> bool {
+        !self.bash.slots.lock().expect("bash registry").is_empty()
+            || !self.bash.entries.lock().expect("bash registry").is_empty()
+            || self.tasks.has_active_tasks()
+    }
+
     pub fn kill_foreground_bash(&self) {
         self.bash.kill();
     }

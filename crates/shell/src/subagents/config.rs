@@ -234,6 +234,40 @@ fn prior_full_bash(digest: &str) -> bool {
     )
 }
 
+// Only complete historical host declarations may be upgraded. A property
+// name alone is not evidence that an inherited tool was a builtin.
+fn prior_task_declaration(name: &str, digest: &str) -> bool {
+    match name {
+        "get_task_output" => {
+            Some(digest) == legacy_digest(name)
+                || matches!(
+                    digest,
+                    "e96d36685d5281b9f9bff2d8be2488067a937f76d458f57ebf499e802592d5de"
+                        | "a3aae748570facdf818a3b13094faef4487687321ee4e701414a0814e1253161"
+                )
+        }
+        "kill_task" => {
+            Some(digest) == legacy_digest(name)
+                || matches!(
+                    digest,
+                    "7e5944c02cd24b9ee7309bac6e1ca21f7dba417730f3ac0ce30104ad7130160f"
+                        | "a823d93c838df58ec17a48ce83b3c06d93972a1a50246f78af9c4a2be15f8408"
+                )
+        }
+        _ => false,
+    }
+}
+
+fn current_task_declaration(name: &str, digest: &str) -> bool {
+    match name {
+        "get_task_output" => {
+            digest == "02f09b816b5cf98e70fd1351715787e798b71d9086a7a5419d8cb1b57518f263"
+        }
+        "kill_task" => digest == "2693a511e8622b0248d7bfa93c5d8cb2d4435c8cb48c5011a923edc5c5c2b6cf",
+        _ => false,
+    }
+}
+
 fn legacy_origin(spec: &protocol::ToolSpec) -> OriginClass {
     if tools::is_valid_mcp_qualified_tool_name(&spec.name) {
         return OriginClass::Mcp;
@@ -252,7 +286,9 @@ fn legacy_origin(spec: &protocol::ToolSpec) -> OriginClass {
                     | "a6fd5599e663f1cb30a030c201085a4233cdc162c83162b1222fbdd351ad58a9"
             )
     } else {
-        legacy_digest(&spec.name).is_some_and(|digest| digest == declaration_digest(spec))
+        let digest = declaration_digest(spec);
+        prior_task_declaration(&spec.name, &digest)
+            || legacy_digest(&spec.name) == Some(digest.as_str())
     };
     if verified {
         OriginClass::Builtin
@@ -398,16 +434,10 @@ impl ForkRequestSurface {
                 // previous-to-current builtin pair, never an arbitrary declaration.
                 let compatible = match name {
                     "bash" => matches_prior_bash_digest(&spec, expected),
-                    "get_task_output" => (Some(expected) == legacy_digest(name)
-                        || expected
-                            == "e96d36685d5281b9f9bff2d8be2488067a937f76d458f57ebf499e802592d5de")
-                        && current
-                            == "a3aae748570facdf818a3b13094faef4487687321ee4e701414a0814e1253161",
-                    "kill_task" => (Some(expected) == legacy_digest(name)
-                        || expected
-                            == "7e5944c02cd24b9ee7309bac6e1ca21f7dba417730f3ac0ce30104ad7130160f")
-                        && current
-                            == "a823d93c838df58ec17a48ce83b3c06d93972a1a50246f78af9c4a2be15f8408",
+                    "get_task_output" | "kill_task" => {
+                        prior_task_declaration(name, expected)
+                            && current_task_declaration(name, &current)
+                    }
                     _ => false,
                 };
                 if !compatible {
@@ -453,6 +483,23 @@ impl ForkRequestSurface {
                     tracing::warn!("unverified inherited Bash declaration, preserving original schema and disabling background use");
                 }
                 _ => {}
+            }
+        }
+        for spec in &mut self.tool_specs {
+            if matches!(spec.name.as_str(), "get_task_output" | "kill_task")
+                && self.origins.as_ref().and_then(|o| o.direct(&spec.name))
+                    == Some(OriginClass::Builtin)
+                && prior_task_declaration(&spec.name, &declaration_digest(spec))
+            {
+                if let Some(entry) = snapshot
+                    .get(&spec.name)
+                    .filter(|e| e.origin == tools::ToolOrigin::Builtin)
+                {
+                    let current = entry.tool.definition();
+                    if current_task_declaration(&spec.name, &declaration_digest(&current)) {
+                        *spec = current;
+                    }
+                }
             }
         }
         snapshot.migrate_inherited_declarations(&mut self.tool_specs);
@@ -1029,6 +1076,72 @@ mod tests {
     }
 
     #[test]
+    fn bg_p0_stop_contract() {
+        let snapshot = tools::ToolBridge::mvp().snapshot();
+        let specs = ["bash", "get_task_output", "kill_task"]
+            .map(|name| snapshot.get(name).unwrap().tool.definition());
+        let old: [protocol::ToolSpec; 3] =
+            serde_json::from_str(include_str!("../../../tools/src/tasks-4620d303.json")).unwrap();
+        assert_eq!(
+            old.each_ref().map(declaration_digest),
+            [
+                "da7b7bc25a570d17b142159481ccbd1ae79b15fed13b1b0e96f2bb11bac52b74",
+                "a3aae748570facdf818a3b13094faef4487687321ee4e701414a0814e1253161",
+                "a823d93c838df58ec17a48ce83b3c06d93972a1a50246f78af9c4a2be15f8408"
+            ]
+        );
+        let mut saved: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        for spec in &mut saved.tool_specs {
+            if let Some(previous) = old.iter().find(|s| s.name == spec.name) {
+                *spec = previous.clone();
+            }
+        }
+        let mut direct = saved.clone();
+        direct.migrate(&snapshot, true);
+        for current in &specs[1..] {
+            assert!(direct.tool_specs.contains(current));
+            let mut fake = saved.clone();
+            let target = fake
+                .tool_specs
+                .iter_mut()
+                .find(|s| s.name == current.name)
+                .unwrap();
+            target.description.push('!');
+            fake.migrate(&snapshot, true);
+            assert!(!fake.tool_specs.contains(current));
+            assert!(!fake.permits_background(snapshot.tools_config(), snapshot.scope()));
+        }
+        saved
+            .tool_specs
+            .retain(|s| !matches!(s.name.as_str(), "get_task_output" | "kill_task"));
+        let deferred = snapshot.clone().with_tools_config(
+            tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]),
+        );
+        saved.capture_origins(&deferred, Some(&saved.clone()));
+        for entry in &mut saved.origins.as_mut().unwrap().entries {
+            if let Some(previous) = old.iter().find(|s| s.name == entry.name && entry.deferred) {
+                entry.digest = declaration_digest(previous);
+            }
+        }
+        assert_eq!(
+            saved.verified_deferred_tasks(&snapshot).unwrap(),
+            specs[1..]
+        );
+        let kill_properties = specs[2].parameters["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>();
+        assert_eq!(kill_properties, ["task_id"]);
+        assert!(!serde_json::to_string(&specs)
+            .unwrap()
+            .contains("progress_version"));
+    }
+
+    #[test]
     fn bg_contract_old_deferred_task_descriptions_preserve_verified_access() {
         let child = tools::ToolBridge::mvp().snapshot();
         let mut saved: ForkRequestSurface = serde_json::from_str(include_str!(
@@ -1042,10 +1155,7 @@ mod tests {
             .iter()
             .find(|spec| spec.name == "kill_task")
             .unwrap();
-        assert_eq!(
-            kill.parameters["properties"]["expected_progress_version"]["type"],
-            "integer"
-        );
+        assert_eq!(kill, &child.get("kill_task").unwrap().tool.definition());
         saved
             .tool_specs
             .retain(|spec| !matches!(spec.name.as_str(), "get_task_output" | "kill_task"));

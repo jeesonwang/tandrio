@@ -840,37 +840,6 @@ impl tools::TaskSupervisor for TreeTaskSupervisor {
             .filter(|live| live.runtime_gen == generation)?;
         Some(child.session_ref.bridge()?.tasks.clone())
     }
-
-    fn on_stall(&self, id: &str, progress: tools::TaskProgress, validity: Weak<()>) {
-        let Some(shared) = self.tree.upgrade() else {
-            return;
-        };
-        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(path) = self.caller_path(&state) else {
-            return;
-        };
-        let Some(parent_id) = state
-            .nodes_by_session
-            .get(&self.session_id)
-            .and_then(|n| n.parent_session_id.clone())
-        else {
-            return;
-        };
-        let Some(parent) = state.nodes_by_session.get_mut(&parent_id) else {
-            return;
-        };
-        // Advisory only. Never enqueue a turn result or mark terminal output delivered.
-        let notice = serde_json::json!({
-            "event": "suspected_stall",
-            "owner_agent_path": path,
-            "task_id": format!("{path}:{id}"),
-            "progress": progress,
-            "action": "Inspect this task with get_task_output (timeout 0) and check the relevant code before waiting again. Only if still blocked, use kill_task with this ID and expected_progress_version from the snapshot, then collect the child result. Silence alone is not proof."
-        });
-        parent
-            .activity_log
-            .push_stall(path, notice.to_string(), validity);
-    }
 }
 
 struct LiveHandle {
@@ -8641,7 +8610,7 @@ impl AgentTreeManager {
     ) -> Result<bool, SubagentError> {
         let mut excluded = excluded_session_ids.clone();
         let (_fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        try_evict_one_resident(&self.shared, &mut excluded, cancel, &barrier_cancel).await
+        try_evict_one_resident(&self.shared, &mut excluded, cancel, &barrier_cancel, true).await
     }
 
     #[allow(
@@ -9717,6 +9686,14 @@ fn dispatch_agent_interrupt(
             .filter(|live| live.runtime_gen == rt.runtime_gen)
             .map(|live| live.session_ref.clone())
             .ok_or_else(|| SubagentError::Runtime("session actor closed".into()))?;
+        if session
+            .bridge()
+            .is_some_and(|bridge| bridge.has_live_commands())
+        {
+            return Err(SubagentError::InvalidArguments(
+                "Cannot interrupt an agent with active commands. Wait for its report.".into(),
+            ));
+        }
         let (tx, ack) = oneshot::channel();
         session
             .command_sender()
@@ -9883,7 +9860,7 @@ async fn reserve_residency_slot_with_eviction(
                 return Ok(slot);
             }
         }
-        if !try_evict_one_resident(shared, &mut excluded, cancel, barrier_cancel).await? {
+        if !try_evict_one_resident(shared, &mut excluded, cancel, barrier_cancel, false).await? {
             return Err(SubagentError::CapacityExceeded);
         }
     }
@@ -9997,6 +9974,7 @@ async fn try_evict_one_resident(
     excluded: &mut HashSet<String>,
     cancel: &CancellationToken,
     barrier_cancel: &CancellationToken,
+    explicit_host_eviction: bool,
 ) -> Result<bool, SubagentError> {
     loop {
         if cancel.is_cancelled() {
@@ -10039,6 +10017,19 @@ async fn try_evict_one_resident(
                     // Runtime pinned by an active send/drain/route; skip without blocking.
                     continue;
                 };
+                // A spawn or reload cannot buy capacity by shutting down someone
+                // else's command. Recheck after acquiring exclusive residency.
+                if !explicit_host_eviction
+                    && shared
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&cand.session_id)
+                        .and_then(|live| live.session_ref.bridge())
+                        .is_some_and(|bridge| bridge.has_live_commands())
+                {
+                    continue;
+                }
                 let runtime_gen = rt.runtime_gen;
                 found = Some((cand.session_id, runtime_gen, reload_guard, write_guard));
                 break;

@@ -492,7 +492,6 @@ pub struct TaskProgress {
 /// Scoped to one live session. A supervisor must not keep its session tree alive.
 pub trait TaskSupervisor: Send + Sync {
     fn child_tasks(&self, path: &str) -> Option<Arc<TaskRegistry>>;
-    fn on_stall(&self, id: &str, progress: TaskProgress, validity: std::sync::Weak<()>);
 }
 
 const QUIET_INTERVAL: Duration = Duration::from_secs(120);
@@ -508,9 +507,7 @@ pub(crate) struct OutputActivity {
     version: u64,
     observed_version: u64,
     observed_stall: u32,
-    // Replacing or dropping this token invalidates queued alerts without
-    // locking the agent tree from inside the registry.
-    alert: Option<Arc<()>>,
+    alert: bool,
     known: bool,
     sample: Option<crate::CommandOutput>,
     sampling: Option<Arc<tokio::sync::Mutex<()>>>,
@@ -538,7 +535,7 @@ impl OutputActivity {
             version: 0,
             observed_version: 0,
             observed_stall: 0,
-            alert: None,
+            alert: false,
             known: true,
             sample: None,
             sampling: None,
@@ -568,13 +565,14 @@ impl OutputActivity {
         }
     }
 
-    pub(crate) fn raise_if_due(&mut self, now: Instant) -> Option<std::sync::Weak<()>> {
+    pub(crate) fn raise_if_due(&mut self, now: Instant) -> Option<()> {
         if now < self.next_stall_at()? {
             return None;
         }
         self.stalls = self.stalls.saturating_add(1);
         self.next_alert = now + QUIET_INTERVAL;
-        Some(Arc::downgrade(self.alert.insert(Arc::new(()))))
+        self.alert = true;
+        Some(())
     }
 
     pub(crate) async fn sample(handle: &dyn CommandHandle) -> Option<crate::CommandOutput> {
@@ -590,7 +588,7 @@ impl OutputActivity {
         self.bytes = bytes;
         self.version = self.version.saturating_add(1);
         self.known = true;
-        self.alert = None;
+        self.alert = false;
     }
 
     pub(crate) fn update_sample(&mut self, sample: Option<crate::CommandOutput>) {
@@ -600,7 +598,7 @@ impl OutputActivity {
                 self.version = self.version.saturating_add(1);
             }
             self.known = false;
-            self.alert = None;
+            self.alert = false;
             self.next_alert = Instant::now() + QUIET_INTERVAL;
             return;
         };
@@ -622,7 +620,7 @@ impl OutputActivity {
             stall_count: self.stalls,
             progress_version: self.version,
             progress_known: self.known,
-            stalled: self.alert.is_some(),
+            stalled: self.alert,
         }
     }
 }
@@ -678,7 +676,7 @@ impl BackgroundTask {
     fn stall_evidence(&self, id: &str) -> Option<StallEvidence> {
         let a = &self.activity;
         if !a.known
-            || a.alert.is_none()
+            || !a.alert
             || self.registration.detached
             || self.registration.origin != TaskOrigin::Background
             || !self.origin_branch_active.load(Ordering::Acquire)
@@ -1029,7 +1027,7 @@ impl TaskRegistry {
                 let Some(inner) = registry.upgrade() else {
                     return;
                 };
-                let (supervisor, progress, validity) = {
+                {
                     let mut inner = inner.lock().expect("task registry");
                     let Some(task) = inner.tasks.get_mut(&id) else {
                         return;
@@ -1041,16 +1039,13 @@ impl TaskRegistry {
                         return;
                     }
                     let activity = &mut task.activity;
-                    let validity = activity.raise_if_due(Instant::now());
+                    let raised = activity.raise_if_due(Instant::now());
                     next = activity.next_alert;
-                    let Some(validity) = validity else { continue };
-                    let progress = activity.snapshot();
-                    (inner.supervisor.clone(), progress, validity)
-                };
-                notify.notify_waiters();
-                if let Some(supervisor) = supervisor {
-                    supervisor.on_stall(&id, progress, validity);
+                    if raised.is_none() {
+                        continue;
+                    }
                 }
+                notify.notify_waiters();
             }
         });
     }
@@ -1099,8 +1094,7 @@ impl TaskRegistry {
         let a = &mut task.activity;
         // Never infer silence here. A pending snapshot may have been
         // cancelled by the block timer and must be sampled again first.
-        a.alert.as_ref()?;
-        if a.observed_stall == a.stalls {
+        if !a.alert || a.observed_stall == a.stalls {
             return None;
         }
         a.observed_stall = a.stalls;
@@ -1385,7 +1379,7 @@ impl TaskRegistry {
         };
         let mut phase = task.phase.lock().expect("task phase");
         if *phase == TaskPhase::Starting || *phase == TaskPhase::Running {
-            task.activity.alert = None;
+            task.activity.alert = false;
             *phase = TaskPhase::Draining;
             *task.provisional_exit.lock().expect("provisional exit") = Some(candidate_natural_exit);
             true
@@ -1426,7 +1420,7 @@ impl TaskRegistry {
             inner.revision = inner.revision.wrapping_add(1);
             let (snap, terminal_tx, notify) = {
                 let task = inner.tasks.get_mut(id)?;
-                task.activity.alert = None;
+                task.activity.alert = false;
                 let mut phase = task.phase.lock().expect("task phase");
                 if *phase == TaskPhase::Terminal {
                     drop(phase);
@@ -2165,7 +2159,7 @@ impl TaskRegistry {
                     None
                 };
                 let new_alert = |id: &String, task: &BackgroundTask| {
-                    task.activity.alert.is_some()
+                    task.activity.alert
                         && baseline
                             .get(id)
                             .is_some_and(|(_, seen)| task.activity.stalls > *seen)
@@ -2285,7 +2279,7 @@ impl TaskRegistry {
         let mut inner = self.inner.lock().expect("task registry");
         inner.revision = inner.revision.wrapping_add(1);
         if let Some(task) = inner.tasks.get_mut(id) {
-            task.activity.alert = None;
+            task.activity.alert = false;
             *task.status.lock().expect("task status") = TaskStatus::Unconfirmed;
             task.cleanup_unconfirmed.store(true, Ordering::Release);
             task.notify.notify_waiters();
@@ -2296,7 +2290,7 @@ impl TaskRegistry {
         let mut inner = self.inner.lock().expect("task registry");
         inner.revision = inner.revision.wrapping_add(1);
         if let Some(task) = inner.tasks.get_mut(id) {
-            task.activity.alert = None;
+            task.activity.alert = false;
             *task.status.lock().expect("task status") = status;
             task.cleanup_unconfirmed.store(true, Ordering::Release);
             task.notify.notify_waiters();
@@ -2313,11 +2307,21 @@ impl TaskRegistry {
             .unwrap_or(KillOutcome::Unconfirmed)
     }
 
-    pub(crate) async fn kill_checked(
+    /// Only the immutable view submitted with the calling sample may justify
+    /// stopping a previously alerted task. Never substitute the latest alert.
+    pub async fn stop_from_sample(
+        &self,
+        id: &str,
+        view: &StallView,
+    ) -> Result<KillOutcome, TaskProgress> {
+        self.kill_checked(id, StopOrigin::Model, view.get(id)).await
+    }
+
+    async fn kill_checked(
         &self,
         id: &str,
         origin: StopOrigin,
-        expected: Option<u64>,
+        expected: Option<&StallEvidence>,
     ) -> Result<KillOutcome, TaskProgress> {
         self.kill_inner(id, origin, expected, false).await
     }
@@ -2326,14 +2330,32 @@ impl TaskRegistry {
         &self,
         id: &str,
         origin: StopOrigin,
-        expected: Option<u64>,
+        expected: Option<&StallEvidence>,
         turn_cleanup: bool,
     ) -> Result<KillOutcome, TaskProgress> {
-        if expected.is_some() {
+        if let Some(evidence) = expected {
+            // A snapshot may involve an external RPC. Check authority first and
+            // revalidate below after releasing the lock for that RPC.
+            {
+                let inner = self.inner.lock().expect("task registry");
+                if let Some(task) = inner.tasks.get(id) {
+                    if *task.phase.lock().expect("phase") == TaskPhase::Terminal {
+                        return Ok(KillOutcome::AlreadyExited);
+                    }
+                    if evidence.task_id != id
+                        || inner.owner_session_id.as_ref() != Some(&evidence.owner_session_id)
+                        || task.owner_session_id != inner.owner_session_id
+                        || !task.origin_branch_active.load(Ordering::Acquire)
+                    {
+                        return Err(task.activity.snapshot());
+                    }
+                }
+            }
             Self::sample_output(&Arc::downgrade(&self.inner), id).await;
         }
         let (mut terminal_rx, stop_notify, standalone_handle, cleanup_retry, needs_waiter_signal) = {
             let mut inner = self.inner.lock().expect("task registry");
+            let owner = inner.owner_session_id.clone();
             let Some(task) = inner.tasks.get_mut(id) else {
                 return Ok(
                     if inner
@@ -2365,17 +2387,31 @@ impl TaskRegistry {
             }
             // Check and record the stop intent in the same critical section as
             // append_log_chunk. A missing version cannot bypass a stale alert.
-            if origin == StopOrigin::Model && (expected.is_some() || task.activity.stalls > 0) {
+            if origin == StopOrigin::Model {
                 let progress = task.activity.snapshot();
-                if expected != Some(progress.progress_version)
-                    || !progress.stalled
-                    || !progress.progress_known
-                    || current_status != TaskStatus::Running
+                if task.owner_session_id != owner
+                    || !task.origin_branch_active.load(Ordering::Acquire)
                 {
                     return Err(progress);
                 }
+                if expected.is_some() || task.activity.stalls > 0 {
+                    // A repeat alert during continuous silence does not invalidate
+                    // the original diagnosis. Output or lost observation does.
+                    let Some(e) = expected else {
+                        return Err(progress);
+                    };
+                    if !task.stall_evidence(id).is_some_and(|current| {
+                        current.task_id == e.task_id
+                            && current.owner_session_id == e.owner_session_id
+                            && current.progress_version == e.progress_version
+                            && e.stall_count > 0
+                            && current.stall_count >= e.stall_count
+                    }) {
+                        return Err(progress);
+                    }
+                }
             }
-            task.activity.alert = None;
+            task.activity.alert = false;
             let cleanup_retry = if matches!(
                 current_status,
                 TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. }
@@ -2958,10 +2994,10 @@ mod tests {
         let mut sample = crate::CommandOutput::empty(crate::OutputView::Snapshot);
         activity.update_sample(Some(sample.clone()));
         tokio::time::advance(Duration::from_secs(120)).await;
-        activity.alert = Some(Arc::new(()));
+        activity.alert = true;
         sample.truncated = true;
         activity.update_sample(Some(sample.clone()));
-        assert!(!activity.known && activity.alert.is_none());
+        assert!(!activity.known && !activity.alert);
         tokio::time::advance(Duration::from_secs(150)).await;
         sample.truncated = false;
         activity.update_sample(Some(sample));
@@ -3430,8 +3466,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn bg_p0_stale_stop_unknown_and_natural_exit() {
+        let tasks = TaskRegistry::new();
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tokio::time::sleep(QUIET_INTERVAL + Duration::from_secs(1)).await;
+        let evidence = tasks.stall(&id).unwrap().0;
+        let view = StallView::from([(id.clone(), evidence)]);
+        assert!(tasks
+            .stop_from_sample(&id, &StallView::new())
+            .await
+            .is_err());
+        tasks
+            .inner
+            .lock()
+            .unwrap()
+            .tasks
+            .get_mut(&id)
+            .unwrap()
+            .activity
+            .update_sample(None);
+        assert!(
+            !tasks
+                .stop_from_sample(&id, &view)
+                .await
+                .unwrap_err()
+                .progress_known
+        );
+        tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+        assert_eq!(
+            tasks.stop_from_sample(&id, &view).await.unwrap(),
+            KillOutcome::AlreadyExited
+        );
+        assert_eq!(
+            tasks.record_snapshot(&id).unwrap().termination,
+            Some(TerminationReason::Exited(7))
+        );
+        assert_eq!(tasks.stop_reason(&id), None);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn bg_contract_manual_stop_remains_available_after_a_stall() {
         let tasks = TaskRegistry::new();
+        tasks.set_owner_session_id("s");
         let id = tasks.register_reserved(
             tasks.reserve_capacity().unwrap(),
             "test".into(),
@@ -3447,10 +3530,10 @@ mod tests {
             )
             .await;
         assert_eq!(batch.items[0].reason, WaitReason::SuspectedStall);
-        let version = batch.items[0].progress.unwrap().progress_version;
+        let evidence = tasks.stall(&id).unwrap().0;
         tasks.append_log_chunk(&id, b"resumed");
         assert!(tasks
-            .kill_checked(&id, StopOrigin::Model, Some(version))
+            .kill_checked(&id, StopOrigin::Model, Some(&evidence))
             .await
             .is_err());
         assert_eq!(tasks.stop_reason(&id), None);

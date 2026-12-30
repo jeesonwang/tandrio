@@ -300,7 +300,7 @@ For ordinary background commands, 120 seconds without new output triggers a `sus
 
 For snapshot-only ACP terminals, Tandrio checks progress every 30 seconds and samples again before a conditional stop. An unavailable, incomplete or timed-out snapshot yields `progress_unknown`. Treat that as insufficient evidence of a hang.
 
-Inspect the last output and relevant code before waiting again. A silent build can be healthy. After a stall alert, model calls to `kill_task` must include `expected_progress_version` from a still-stalled snapshot. If the command resumes or the version changes, the stop is refused. Check the current output again. A manual stop from `/tasks` remains unconditional. Always verify the final status. Neither an alert nor a query deadline changes the Bash runtime limit.
+Inspect the last output and relevant code before waiting again. A silent build can be healthy. For a confirmed hang, the owner calls `kill_task({"task_id":"b-42"})`. No extra snapshot is required. The host refuses to signal the process if output resumed, observation is uncertain or the original request lacks the alert. A manual stop from `/tasks` remains unconditional. Always verify the final status. Neither an alert nor a query deadline changes the Bash runtime limit.
 
 A wait can expire or be cancelled just before Tandrio reads an exit status. If the result shows `wait_reason: deadline` or `wait_reason: cancelled`, use a fresh snapshot to confirm the exit before reporting success.
 

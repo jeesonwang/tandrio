@@ -1672,6 +1672,19 @@ mod tests {
             .clone();
         let snapshot = tools::ToolBridge::mvp().snapshot();
         surface.capture_origins(&snapshot, None);
+        for name in ["kill_task", "get_task_output"] {
+            let mut namesake = surface.clone();
+            let before = namesake
+                .tool_specs
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap()
+                .clone();
+            edit_origin(&mut namesake, name, "origin", "mcp");
+            namesake.migrate(&snapshot, true);
+            assert!(namesake.tool_specs.contains(&before));
+            assert!(!child_for_surface(dir.path(), namesake).can_background_bash());
+        }
         // Even byte-identical legacy Bash must not override explicit external provenance.
         edit_origin(&mut surface, "bash", "origin", "mcp");
         assert!(!surface.valid_origins("nested"), "unqualified MCP name");

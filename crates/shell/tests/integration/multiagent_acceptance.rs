@@ -5122,11 +5122,16 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
         )
         .await
         .unwrap();
-    let stopped = ctrl
+    assert!(ctrl
         .interrupt_agent("/root/worker", None, "hard-stop", &cancel)
         .await
-        .unwrap();
-    assert_eq!(stopped.dropped_followups, 1);
+        .is_err());
+    assert_eq!(
+        ctrl.cancel_subagent_turn(&f.root_handle.session_id(), &worker_snap.session_id, None)
+            .await
+            .unwrap(),
+        tools::HostCancelOutcome::Confirmed
+    );
     let interrupted = snap_by_path(ctrl.as_ref(), "/root/worker").await;
     assert_eq!(interrupted.status, AgentStatus::Interrupted);
     assert_eq!(worker_tasks.running_snapshots().len(), 1);
@@ -5250,43 +5255,41 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         sib_go.display()
     );
 
-    // Part A: Interrupt cancels foreground Bash & keeps background Bash;
-    // Eviction stops victim's Bash while sibling's continues!
-    let f1 = HostFixture::new(
+    // Part A: User interrupt cancels foreground Bash & keeps background Bash;
+    // Only explicit host eviction may stop a resident's live Bash.
+    let f1 = GatedTreeFixture::new(
+        2,
+        WaitBounds::default(),
         vec![],
-        vec![(
-            "default",
+        vec![
+            // /root/int_w: starts bg bash, then starts long foreground bash -> interrupted!
             vec![
-                // /root/int_w: starts bg bash, then starts long foreground bash -> interrupted!
-                vec![
-                    calls_response(vec![tool_call(
-                        "iw-bg",
-                        "bash",
-                        json!({"command": bg_keep_cmd, "block_until_ms": 0, "detach": true}),
-                    )]),
-                    calls_response(vec![tool_call("iw-fg", "bash", json!({"command": fg_cmd}))]),
-                    calls_response(vec![tool_call(
-                        "iw-check",
-                        "get_task_output",
-                        json!({"task_id": "t-1"}),
-                    )]),
-                    completed("iw-after-interrupt"),
-                ],
-                // /root/sib_keep: starts bg bash, completes (newer LRU)
-                vec![
-                    calls_response(vec![tool_call(
-                        "sk-bg",
-                        "bash",
-                        json!({"command": sib_cmd, "block_until_ms": 0, "detach": true}),
-                    )]),
-                    completed("sib-bg-ready"),
-                ],
-                // /root/newcomer: forces LRU Tier-2 eviction of int_w (or victim)!
-                vec![completed("newcomer-done")],
+                calls_response(vec![tool_call(
+                    "iw-bg",
+                    "bash",
+                    json!({"command": bg_keep_cmd, "block_until_ms": 0, "detach": true}),
+                )]),
+                calls_response(vec![tool_call("iw-fg", "bash", json!({"command": fg_cmd}))]),
+                calls_response(vec![tool_call(
+                    "iw-check",
+                    "get_task_output",
+                    json!({"task_id": "t-1"}),
+                )]),
+                completed("iw-after-interrupt"),
             ],
-        )],
+            // /root/sib_keep: starts bg bash, completes (newer LRU)
+            vec![
+                calls_response(vec![tool_call(
+                    "sk-bg",
+                    "bash",
+                    json!({"command": sib_cmd, "block_until_ms": 0, "detach": true}),
+                )]),
+                completed("sib-bg-ready"),
+            ],
+            // /root/newcomer: forces LRU Tier-2 eviction of int_w (or victim)!
+            vec![completed("newcomer-done")],
+        ],
         Arc::new(AtomicPermission::allow_all()),
-        |w, _| w.with_max_resident_subagents(2),
     )
     .await;
     let c1 = f1.control();
@@ -5306,10 +5309,11 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     .unwrap();
     wait_until("foreground bash started", || fg_started.exists()).await;
 
-    let int_snap = c1
+    assert!(c1
         .interrupt_agent("/root/int_w", None, "int-iw", &cancel)
         .await
-        .unwrap();
+        .is_err());
+    let int_snap = c1.cancel_agent("/root/int_w").await.unwrap();
     assert_eq!(int_snap.previous_status, AgentStatus::Running);
     let iw_done = wait_for_status(c1.as_ref(), "/root/int_w", AgentStatus::Interrupted).await;
     let iw_tasks = f1.observed(&iw_done.session_id).tasks.clone().unwrap();
@@ -5339,7 +5343,29 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
 
     let victim_task_id = iw_tasks.running_snapshots()[0].id.clone();
     let sibling_task_id = sk_tasks.running_snapshots()[0].id.clone();
-    // Spawn /root/newcomer -> Tier 2 evicts /root/int_w (oldest LRU), stopping int_w's bg bash while sib_keep's continues!
+    // Model-driven allocation cannot retire either running task.
+    assert!(matches!(
+        c1.spawn_agent(
+            "blocked",
+            "no slot".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            None,
+            "sp-blocked",
+            &cancel
+        )
+        .await,
+        Err(SubagentError::CapacityExceeded)
+    ));
+    assert_eq!(iw_tasks.running_snapshots().len(), 1);
+    assert_eq!(sk_tasks.running_snapshots().len(), 1);
+    assert!(f1
+        .manager
+        .evict_lru_victim(&Default::default(), &cancel)
+        .await
+        .unwrap());
     c1.spawn_agent(
         "newcomer",
         "evict victim".into(),
@@ -5367,14 +5393,14 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     // The parent should learn which task stopped even if it never queries
     // the evicted worker again. No command contents or sibling IDs are needed.
     wait_until_async("eviction notice reached parent history", || async {
-        f1.read_agent_messages_on_root().await.iter().any(|m| {
+        agent_messages(&f1.root_handle).await.iter().any(|m| {
             m.kind == AgentMessageKind::Message
                 && m.sender_path == "/root/int_w"
                 && m.body.contains(&victim_task_id)
         })
     })
     .await;
-    let mail = f1.read_agent_messages_on_root().await;
+    let mail = agent_messages(&f1.root_handle).await;
     let notices = mail
         .iter()
         .filter(|m| m.kind == AgentMessageKind::Message && m.body.contains(&victim_task_id))
@@ -12028,9 +12054,11 @@ pub(super) async fn interrupted_child_task(
     timeout(Duration::from_secs(5), started.notified())
         .await
         .expect("child published before correction");
-    ctrl.interrupt_agent("/root/worker", None, "stop", &cancel)
+    assert!(ctrl
+        .interrupt_agent("/root/worker", None, "model-stop", &cancel)
         .await
-        .unwrap();
+        .is_err());
+    ctrl.cancel_agent("/root/worker").await.unwrap();
     let row = ctrl
         .list_agents(Some("/root/worker"))
         .await
@@ -12214,7 +12242,7 @@ fn refuse_with_running_task() -> ScriptedResponse {
 }
 
 #[tokio::test]
-async fn bg_contract_child_stall_wakes_parent_without_discharging_verification() {
+async fn bg_contract_child_stall_does_not_wake_parent_or_discharge_verification() {
     let script = vec![
         calls_response(vec![tool_call(
             "long-test",
@@ -12243,17 +12271,11 @@ async fn bg_contract_child_stall_wakes_parent_without_discharging_verification()
 
     // The owner's turn has ended. No model is polling this registry.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(119)).await;
+    tokio::time::advance(Duration::from_secs(121)).await;
     let alert = ctrl.wait_agent(1000, &cancel).await.unwrap();
     tokio::time::resume();
-    assert!(!alert.timed_out, "{}", alert.message);
-    assert!(
-        alert.message.contains("suspected_stall") && alert.message.contains(&qualified),
-        "{}",
-        alert.message
-    );
-    let notice: Value = serde_json::from_str(alert.message.split_once("] ").unwrap().1).unwrap();
-    let version = notice["progress"]["progress_version"].as_u64().unwrap();
+    assert!(alert.timed_out, "{}", alert.message);
+    assert!(owner.stall(&id).unwrap().2);
     let output = call_coord_tool(
         TaskOutputTool {
             tasks: parent.clone(),
@@ -12270,38 +12292,22 @@ async fn bg_contract_child_stall_wakes_parent_without_discharging_verification()
         output.prompt_text
     );
     assert!(output.task_observations.is_empty());
-    for stale in [
-        json!({"task_id":qualified}),
-        json!({"task_id":qualified,"expected_progress_version":version+1}),
-    ] {
-        let refused = call_coord_tool(
-            KillTaskTool {
-                tasks: parent.clone(),
-            },
-            &f.cwd,
-            None,
-            "bad-version",
-            stale,
-        )
-        .await;
-        assert!(!refused.ok && refused.prompt_text.contains("Stop refused"));
-        assert!(refused.task_observations.is_empty());
-        assert_eq!(owner.stop_reason(&id), None);
-    }
-    let stopped = call_coord_tool(
+    assert!(!output.prompt_text.contains("progress_version"));
+    let refused = call_coord_tool(
         KillTaskTool { tasks: parent },
         &f.cwd,
         None,
         "stop-child",
-        json!({"task_id":qualified,"expected_progress_version":version}),
+        json!({"task_id":qualified}),
     )
     .await;
-    assert!(stopped.ok, "{}", stopped.prompt_text);
-    assert!(stopped.task_observations.is_empty());
+    assert!(!refused.ok && refused.task_observations.is_empty());
+    assert_eq!(owner.stop_reason(&id), None);
+    assert_eq!(owner.kill(&id).await, tools::KillOutcome::Killed);
     let record = owner.record_snapshot(&id).unwrap();
     assert_eq!(
         record.termination,
-        Some(tools::TerminationReason::ModelStopped)
+        Some(tools::TerminationReason::UserStopped)
     );
     assert!(record.observed.is_none());
     assert!(owner.running_snapshots().is_empty());
@@ -12353,11 +12359,8 @@ async fn bg_contract_resumed_child_refuses_stale_stop_and_exits_naturally() {
         tokio::task::yield_now().await;
     }
     let alert = ctrl.wait_agent(1000, &cancel).await.unwrap();
-    assert_eq!(alert.message.matches("suspected_stall").count(), 1);
-    let notice: Value = serde_json::from_str(alert.message.split_once("] ").unwrap().1).unwrap();
-    assert_eq!(notice["progress"]["stall_count"], 2);
-    let stale = notice["progress"]["progress_version"].as_u64().unwrap();
-    // Leave one unconsumed alert in the parent as the command resumes.
+    assert!(alert.timed_out);
+    assert_eq!(owner.stall(&id).unwrap().0.stall_count, 2);
     tokio::time::advance(Duration::from_secs(121)).await;
     tokio::task::yield_now().await;
     tokio::time::resume();
@@ -12368,10 +12371,8 @@ async fn bg_contract_resumed_child_refuses_stale_stop_and_exits_naturally() {
     .await;
     assert!(ctrl.wait_agent(50, &cancel).await.unwrap().timed_out);
     for (registry, task) in [(parent, &address), (owner.clone(), &id)] {
-        for args in [
-            json!({"task_id":task,"expected_progress_version":stale}),
-            json!({"task_id":task}),
-        ] {
+        {
+            let args = json!({"task_id":task});
             let result = call_coord_tool(
                 KillTaskTool {
                     tasks: registry.clone(),

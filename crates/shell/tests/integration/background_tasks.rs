@@ -4497,7 +4497,34 @@ async fn bg_p0_origin_roundtrip() {
     let old_entry: protocol::BackgroundTaskReportEntry = serde_json::from_value(entry).unwrap();
     assert!(old_entry.origin_session_id.is_none() && old_entry.origin_agent_path.is_none());
     let legacy: tools::TaskRecordSnapshot = serde_json::from_value(json).unwrap();
-    assert!(serde_json::to_value(legacy).unwrap()["provenance"].is_null());
+    assert!(legacy.provenance.is_none());
+    // A readable legacy record grants neither a live handle nor stop authority.
+    let store = Arc::new(tools::TaskLogStore::in_memory(Default::default()));
+    store.register_task(&legacy.id, Some(legacy.clone()));
+    let other = TaskRegistry::new().with_log_store(store);
+    other.set_owner_session_id("another-owner");
+    assert!(other.is_log_only(&legacy.id));
+    assert!(other
+        .record_snapshot(&legacy.id)
+        .unwrap()
+        .provenance
+        .is_none());
+    assert_eq!(
+        other
+            .stop_from_sample(&legacy.id, &Default::default())
+            .await
+            .unwrap(),
+        KillOutcome::AlreadyExited
+    );
+    assert!(other.stop_notify(&legacy.id).is_none());
+    // Even a live entry with no owner must not borrow the registry identity.
+    let unowned = other.insert_test_task("legacy", Default::default(), TaskStatus::Running);
+    assert!(other
+        .stop_from_sample(&unowned, &Default::default())
+        .await
+        .is_err());
+    assert_eq!(other.stop_reason(&unowned), None);
+    other.commit_terminal(&unowned, TerminationReason::Exited(7), false, false, None);
 }
 
 #[tokio::test]
@@ -4975,6 +5002,107 @@ async fn bg_p0_unconfirmed_wait_error() {
                 tools::DeliveryProofKind::Notice { .. }
             ));
         }
+    }
+}
+
+#[tokio::test]
+async fn bg_p0_stop_contract_block_read_file_kill() {
+    use tools::{CommandBackend, Tool};
+    struct External;
+    #[async_trait::async_trait]
+    impl CommandBackend for External {
+        async fn spawn(
+            &self,
+            spec: tools::CommandSpec,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+            tools::NativeCommandBackend::new().spawn(spec, cancel).await
+        }
+    }
+    for external in [false, true] {
+        let (tx, events) = oneshot::channel();
+        let started = Arc::new(Notify::new());
+        let s = spawn_bounded(
+            vec![
+                completed_text("early"),
+                completed_with_calls(
+                    "",
+                    vec![tool_call(
+                        "inspect",
+                        "read_file",
+                        r#"{"file_path":"README"}"#,
+                    )],
+                ),
+                ScriptedResponse::DeferredEvents {
+                    started: started.clone(),
+                    events,
+                },
+                completed_text("aborted"),
+            ],
+            headless_wiring(),
+            Some(4),
+        )
+        .await;
+        std::fs::write(s.cwd.join("README"), "diagnostic source").unwrap();
+        let tasks = s.handle.tasks().unwrap();
+        let mut bash = tools::implementations::bash::BashTool::new(
+            Arc::new(tools::BashRegistry::new()),
+            Arc::new(Mutex::new(tools::ShellState::new(s.cwd.clone()))),
+            tasks.clone(),
+        );
+        if external {
+            bash = bash.with_backend(Arc::new(External));
+        }
+        let mut ctx = tools::ToolContext::new(s.cwd.clone(), Default::default());
+        ctx.execution_owner.session_id = tasks.owner_session_id().unwrap();
+        let launched = bash
+            .run(
+                &ctx,
+                serde_json::from_value(
+                    serde_json::json!({"command":"sleep 60","block_until_ms":0}),
+                )
+                .unwrap(),
+            )
+            .await;
+        assert!(launched.ok, "{launched:?}");
+        let id = tasks.running_snapshots()[0].id.clone();
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_secs(121)).await;
+        tokio::time::resume();
+        assert!(tasks.stall(&id).unwrap().2);
+        let provide = async {
+            started.notified().await;
+            tx.send(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "stop",
+                        "kill_task",
+                        &serde_json::json!({"task_id":id}).to_string(),
+                    )],
+                ),
+            }])
+            .unwrap();
+        };
+        let (out, ()) = tokio::join!(prompt_and_wait(&s.handle, "diagnose", "check"), provide);
+        let requests = s._probe.captured_requests();
+        let record = tasks.record_snapshot(&id).unwrap();
+        s.close().await;
+        assert_eq!(
+            record.confirmed_termination(),
+            Some(&TerminationReason::ModelStopped),
+            "{out:?}"
+        );
+        assert!(record.observed.is_some());
+        assert_eq!(requests.len(), 4);
+        for (request, marker) in [
+            (&requests[1], "suspected_stall"),
+            (&requests[2], "no new output since diagnosis alert"),
+        ] {
+            assert!(request.items.iter().any(|row|matches!(row,ConversationItem::SystemReminder(r) if r.content.contains(marker) && r.content.contains(&id) && !r.content.contains("progress_version"))));
+        }
+        assert!(requests[2].items.iter().any(|row|matches!(row,ConversationItem::ToolResult(r) if r.content.contains("diagnostic source"))));
     }
 }
 

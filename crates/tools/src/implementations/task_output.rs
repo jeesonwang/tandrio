@@ -223,7 +223,7 @@ impl Tool for TaskOutputTool {
     fn description(&self) -> &'static str {
         "Check background bash tasks (does not wait on subagents). Pass at most 20 ids in task_ids. \
          timeout defaults to 0 (snapshot). A positive timeout (max 300000 ms) waits until all of those bash tasks complete or a stall is suspected. \
-         For a direct child query one ID like /root/worker:b-42 with timeout 0. \
+         Choose a bounded wait matching the expected runtime. On suspected_stall inspect the output, logs or source before waiting again. Direct child IDs like /root/worker:b-42 are read-only with timeout 0. \
          For output beyond 16KB (16384 bytes), check log_availability and use read_file on output_file if available."
     }
 
@@ -356,17 +356,19 @@ impl Tool for TaskOutputTool {
                     let mut diagnostic = None;
                     if let Some(progress) = item.progress {
                         let mut info = format!(
-                            "background_ms: {} output_bytes: {} stall_count: {} progress_version: {} stalled: {}\n",
-                            progress.elapsed_ms, progress.output_bytes, progress.stall_count,
-                            progress.progress_version, progress.stalled
+                            "background_ms: {} output_bytes: {} stall_count: {} stalled: {}\n",
+                            progress.elapsed_ms,
+                            progress.output_bytes,
+                            progress.stall_count,
+                            progress.stalled
                         );
                         if !progress.progress_known {
                             info.push_str("progress_unknown: live output unavailable. Do not infer a stall.\n");
                         } else {
                             info.push_str(&format!("idle_ms: {}\n", progress.idle_ms));
                         }
-                        if progress.stalled {
-                            info.push_str(&format!("No new output for 120s. Inspect output and relevant code. Only if blocked, use kill_task with expected_progress_version: {} and verify final status. Silence alone does not prove a hang.\n",progress.progress_version));
+                        if progress.stalled && child.is_none() {
+                            info.push_str("No new output for 120s. Inspect output and relevant code. Only for a confirmed hang, use kill_task with task_id and verify final status. Silence alone does not prove a hang.\n");
                         }
                         let available = budget.saturating_sub(text.len() - start);
                         let alert =
@@ -666,6 +668,12 @@ mod tests {
             "{}",
             result.prompt_text
         );
+        assert!(!result.prompt_text.contains("progress_version"));
+        assert!(!tool
+            .run(&ctx(), args(0))
+            .await
+            .prompt_text
+            .contains("progress_version"));
         assert_eq!(start.elapsed().as_secs(), 120);
         assert!(result.task_observations[0].terminal.is_none());
         assert_eq!(tasks.undelivered_count(), 1);

@@ -3694,7 +3694,6 @@ async fn bg_contract_wait_evidence_late_stop() {
         .run(
             &ctx(Path::new(".")).with_call_id("stop"),
             KillTaskArgs {
-                expected_progress_version: None,
                 task_id: id.clone(),
             },
         )
@@ -3750,15 +3749,7 @@ async fn bg_contract_wait_evidence_mixed() {
     let kill = KillTaskTool {
         tasks: tasks.clone(),
     };
-    let stopped = kill
-        .run(
-            &context,
-            KillTaskArgs {
-                expected_progress_version: None,
-                task_id: id,
-            },
-        )
-        .await;
+    let stopped = kill.run(&context, KillTaskArgs { task_id: id }).await;
     assert_eq!(
         stopped.task_observations[0].terminal,
         Some(Term::ModelStopped)
@@ -3818,7 +3809,6 @@ async fn bg_contract_wait_evidence_mixed() {
         .run(
             &context,
             KillTaskArgs {
-                expected_progress_version: None,
                 task_id: obs[7].task_id.clone(),
             },
         )

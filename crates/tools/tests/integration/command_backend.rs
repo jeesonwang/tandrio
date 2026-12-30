@@ -287,7 +287,6 @@ async fn native_foreground_and_background_state() {
         .run(
             &ctx(dir.path()),
             KillTaskArgs {
-                expected_progress_version: None,
                 task_id: immediate_id.clone(),
             },
         )
@@ -849,7 +848,6 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
     .run(
         &ctx(dir.path()),
         KillTaskArgs {
-            expected_progress_version: None,
             task_id: id.clone(),
         },
     )
@@ -1021,7 +1019,6 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
         .run(
             &ctx(dir.path()),
             KillTaskArgs {
-                expected_progress_version: None,
                 task_id: id.clone(),
             },
         )
@@ -1037,7 +1034,6 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
         .run(
             &ctx(dir.path()),
             KillTaskArgs {
-                expected_progress_version: None,
                 task_id: id.clone(),
             },
         )

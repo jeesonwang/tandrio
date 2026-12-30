@@ -10538,6 +10538,53 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn bg_p0_stop_contract_nested_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, chat, _rx) = turn_ctx_with_events(
+            dir.path().into(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+        ctx.bridge = Arc::new(ToolBridge::mvp().with_tools_config(
+            tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]),
+        ));
+        let cancel = CancellationToken::new();
+        run_tool_calls(
+            vec![tool_call(
+                "review",
+                "tool_search",
+                r#"{"query":"select:kill_task"}"#,
+            )],
+            &ctx,
+            &cancel,
+        )
+        .await;
+        let args =
+            serde_json::json!({"name":"kill_task","arguments":{"task_id":"/root/worker:b-42"}});
+        let nested = serde_json::json!({"name":"tool_call","arguments":args});
+        run_tool_calls(
+            vec![
+                tool_call("wrapped", "tool_call", &args.to_string()),
+                tool_call("nested", "tool_call", &nested.to_string()),
+            ],
+            &ctx,
+            &cancel,
+        )
+        .await;
+        let history = chat.items().await.unwrap();
+        let rows = tool_results(&history);
+        assert_eq!(rows.len(), 3);
+        assert!(history.iter().any(|row|matches!(row,ConversationItem::ToolResult(r) if r.tool_call_id=="review" && r.content.contains("kill_task") && !r.content.contains("progress_version"))));
+        for (id, msg) in [
+            ("wrapped", "Stop refused"),
+            ("nested", "cannot invoke bridge tool"),
+        ] {
+            assert!(history.iter().any(|row|matches!(row,ConversationItem::ToolResult(r) if r.tool_call_id==id && r.ok==Some(false) && r.content.contains(msg))),"{history:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn hidden_coordination_without_bridge_keeps_the_tui_refusal_marker() {
         let dir = tempfile::tempdir().unwrap();
         let permission = Arc::new(ScriptedPermission::new([]));

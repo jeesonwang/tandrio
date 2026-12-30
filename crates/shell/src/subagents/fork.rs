@@ -813,7 +813,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
         policy.guidance()
     );
     if policy.can_background_bash {
-        summary.push_str(" For long commands set block_until_ms to 30000. Use get_task_output (timeout 0 for a snapshot). Diagnose suspected_stall before waiting again. Stop confirmed hangs with kill_task and verify the final status.");
+        summary.push_str(" Use get_task_output for a bounded wait (timeout 0 for a snapshot). On suspected_stall inspect the output and source. For a confirmed hang call kill_task with only task_id and verify the final status.");
         if config.fork_surface.as_ref().is_some_and(|surface| {
             ["bash", "get_task_output", "kill_task"]
                 .iter()
@@ -822,7 +822,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
             summary.push_str(" For deferred tools use tool_search then tool_call.");
         }
     }
-    summary.push_str(" Your direct parent can inspect or stop your background tasks by qualified ID. You still need to verify ordinary tasks even if the parent stopped them.");
+    summary.push_str(" Your direct parent has read-only access by qualified ID. You must diagnose, stop and verify your own tasks.");
     Some(summary)
 }
 
