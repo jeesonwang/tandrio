@@ -3145,19 +3145,27 @@ async fn verify_after_reminders(count: usize) {
     );
     let requests = s._probe.captured_requests();
     assert_eq!(requests.len(), count + 2);
-    let reminder_counts: Vec<usize> = requests
-        .iter()
-        .flat_map(|req| {
-            req.items.iter().filter_map(|item| match item {
-                ConversationItem::SystemReminder(r) if r.content.contains(&id) => r
-                    .content
-                    .split_once("Reminder ")
-                    .and_then(|(_, rest)| rest.split('.').next()?.parse().ok()),
+    for (index, request) in requests.iter().enumerate() {
+        let reminders: Vec<_> = request
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SystemReminder(r)
+                    if r.content.contains("Background verification incomplete") =>
+                {
+                    Some(&r.content)
+                }
                 _ => None,
             })
-        })
-        .collect();
-    assert_eq!(reminder_counts, (1..=count).collect::<Vec<_>>());
+            .collect();
+        if (1..=count).contains(&index) {
+            assert_eq!(reminders.len(), 1, "request {index}");
+            assert!(reminders[0].contains(&id));
+            assert!(reminders[0].contains(&format!("Reminder {index}.")));
+        } else {
+            assert!(reminders.is_empty(), "request {index}");
+        }
+    }
     assert!(requests[count + 1].items.iter().any(
         |item| matches!(item,ConversationItem::ToolResult(r) if r.content.contains("exited (7)"))
     ));
@@ -4592,9 +4600,6 @@ async fn check_queries(ms: u64, count: usize) {
     let id = ordinary_running(&s.handle);
     let tasks = s.handle.tasks().unwrap();
     let receipt = s.handle.subscribe_turn_report("queries");
-    if ms > 0 {
-        tokio::time::pause();
-    }
     let provide = async {
         for (i, (started, tx)) in replies.into_iter().enumerate() {
             started.notified().await;
@@ -4612,28 +4617,22 @@ async fn check_queries(ms: u64, count: usize) {
             .unwrap();
             if ms > 0 {
                 while !tasks.has_active_waiters(&id) {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
                 if i == 4 {
                     tasks.append_log_chunk(&id, b"progress");
                 }
+                tokio::time::pause();
                 tokio::time::advance(Duration::from_millis(ms + 1)).await;
+                tokio::time::resume();
             }
         }
         std::future::pending::<()>().await;
     };
-    // Keep the paused runtime from advancing through the prompt timeout during disk I/O.
-    let guard = async {
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(8) {
-            tokio::task::yield_now().await;
-        }
-        panic!("query sequence stalled");
+    let out = tokio::select! {
+        out = prompt_with_timeout(&s.handle, "queries", "check", 100) => out,
+        _ = provide => unreachable!(),
     };
-    let out = tokio::select! {out=prompt_with_timeout(&s.handle,"queries","check",100)=>out,_=provide=>unreachable!(),_=guard,if ms>0=>unreachable!()};
-    if ms > 0 {
-        tokio::time::resume();
-    }
     assert!(matches!(out, TurnOutcome::Error { .. }), "{out:?}");
     let report = s
         .handle
@@ -5136,15 +5135,8 @@ async fn bg_p0_stall_across_samples() {
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(121)).await;
     tokio::task::yield_now().await;
-    let guard = async {
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(8) {
-            tokio::task::yield_now().await;
-        }
-        panic!("diagnostic sequence stalled");
-    };
-    tokio::select! {_=prompt_with_timeout(&s.handle,"diagnose","check",300)=>{},_=guard=>unreachable!()}
     tokio::time::resume();
+    prompt_with_timeout(&s.handle, "diagnose", "check", 8).await;
     let requests = s._probe.captured_requests();
     s.handle.shutdown().await.unwrap();
     assert_eq!(requests.len(), 3);

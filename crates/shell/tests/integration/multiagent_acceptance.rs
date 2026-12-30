@@ -13761,11 +13761,328 @@ async fn bg_p0_block_note_then_unobserved_exit() {
     let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
     assert_eq!(requests.len(), 4);
     for (i, req) in requests.iter().enumerate() {
-        assert_eq!(req.items.iter().any(|item|matches!(item,ConversationItem::SystemReminder(r) if r.content.contains("Background verification incomplete"))),i==3);
+        assert_block_reminder(req, &id, i == 3);
     }
+    assert!(!verified_stop(
+        &tasks.record_snapshot(&id).unwrap(),
+        &result,
+        &[]
+    ));
+    assert_eq!(
+        observations(&tasks.record_snapshot(&id).unwrap(), &result),
+        1
+    );
     let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
     assert_eq!(Some(proof.anchor.turn_id), result.turn_id);
     assert_eq!(proof.anchor.session_id, snap.session_id);
     assert!(result.background_tasks.is_none());
     f.root_handle.shutdown().await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StallPath {
+    Wait,
+    EarlyThenWait,
+    AlertInReminder,
+}
+
+fn assert_block_reminder(req: &ConversationRequest, id: &str, expected: bool) {
+    let reminders: Vec<_> = req
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::SystemReminder(r)
+                if r.content.contains("Background verification incomplete") =>
+            {
+                Some(&r.content)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reminders.len(), usize::from(expected));
+    if expected {
+        assert!(
+            reminders[0].contains("Reminder 1.") && reminders[0].contains(id),
+            "{reminders:?}"
+        );
+    }
+}
+
+fn recorded_calls(items: &[ConversationItem]) -> impl Iterator<Item = &ToolCall> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::Assistant(a) => Some(a.tool_calls.iter()),
+            _ => None,
+        })
+        .flatten()
+}
+
+fn parent_interventions(items: &[ConversationItem]) -> usize {
+    // spawn_worker runs before this history. Count attempts even on denial or already_exited.
+    recorded_calls(items)
+        .filter(|c| c.name != "wait_agent")
+        .count()
+}
+
+fn observations(record: &tools::TaskRecordSnapshot, result: &AgentMessageItem) -> usize {
+    record
+        .observed
+        .iter()
+        .filter(|proof| {
+            proof.delivery.task_id == record.id
+                && proof.delivery.owner_session_id.as_ref() == Some(&result.sender_session_id)
+                && proof.delivery.branch == proof.anchor.branch_id
+                && proof.anchor.session_id == result.sender_session_id
+                && Some(&proof.anchor.turn_id) == result.turn_id.as_ref()
+                && !proof.anchor.request_id.is_empty()
+        })
+        .count()
+}
+
+fn verified_stop(
+    record: &tools::TaskRecordSnapshot,
+    result: &AgentMessageItem,
+    parent: &[ConversationItem],
+) -> bool {
+    result.status == Some(protocol::AgentTurnStatus::Completed)
+        && result.background_tasks.is_none()
+        && record.owner_session_id.as_ref() == Some(&result.sender_session_id)
+        && record.provenance.as_ref().is_some_and(|origin| {
+            origin.origin_session_id == result.sender_session_id
+                && Some(&origin.started_turn_id) == result.turn_id.as_ref()
+        })
+        && record.confirmed_termination() == Some(&tools::TerminationReason::ModelStopped)
+        && !record.output_drain_incomplete
+        && observations(record, result) == 1
+        && parent_interventions(parent) == 0
+}
+
+#[tokio::test]
+async fn bg_p0_child_closes_stall() {
+    child_recovery(StallPath::Wait).await;
+    child_recovery(StallPath::EarlyThenWait).await;
+}
+
+#[tokio::test]
+async fn bg_p0_child_no_parent_rescue() {
+    child_recovery(StallPath::AlertInReminder).await;
+}
+
+fn assert_rescue_rejected(
+    record: &tools::TaskRecordSnapshot,
+    result: &AgentMessageItem,
+    mut parent: Vec<ConversationItem>,
+) {
+    parent.extend(
+        ConversationResponse::assistant("", vec![tool_call("wait", "wait_agent", json!({}))]).items,
+    );
+    assert!(verified_stop(record, result, &parent));
+    parent.extend(
+        ConversationResponse::assistant(
+            "",
+            vec![tool_call(
+                "rescue",
+                "kill_task",
+                json!({"task_id":format!("{WORKER}:{}",record.id)}),
+            )],
+        )
+        .items,
+    );
+    parent.push(ConversationItem::ToolResult(protocol::ToolResultItem {
+        tool_call_id: "rescue".into(),
+        content: "already_exited".into(),
+        ok: Some(true),
+        images: vec![],
+        display: None,
+        outcome: None,
+        control: None,
+    }));
+    assert_eq!(parent_interventions(&parent), 1);
+    assert!(!verified_stop(record, result, &parent));
+}
+
+async fn child_recovery(path: StallPath) {
+    let (first, ready, tx) = deferred_call();
+    let (next, reminded, retry) = deferred_call();
+    let (stop, diagnosed, kill) = deferred_call();
+    let (launch, starting, run) = deferred_call();
+    let mut script = vec![launch, first];
+    if path == StallPath::EarlyThenWait {
+        script.push(next);
+    }
+    script.extend([
+        calls_response(vec![tool_call(
+            "inspect",
+            "read_file",
+            json!({"file_path":"case.sh"}),
+        )]),
+        stop,
+        completed("aborted"),
+    ]);
+    let f = background_worker(script).await;
+    let ctrl = f.control();
+    let worker = snap_by_path(ctrl.as_ref(), WORKER).await;
+    let turn = worker.active_turn_id.as_deref().unwrap();
+    let tasks = f.observed(&worker.session_id).tasks.unwrap();
+    timeout(Duration::from_secs(5), starting.notified())
+        .await
+        .unwrap();
+    std::fs::write(
+        f.cwd.join("case.sh"),
+        "ps -o pgid= -p $$ > child-group; sleep 60 & echo $! > child-pid; wait",
+    )
+    .unwrap();
+    answer_call(
+        run,
+        tool_call("launch", "bash", json!({"command":"source case.sh"})),
+    );
+    let read_pid = |name| {
+        std::fs::read_to_string(f.cwd.join(name))
+            .ok()?
+            .trim()
+            .parse::<i32>()
+            .ok()
+    };
+    wait_until("foreground process", || read_pid("child-pid").is_some()).await;
+    let group = read_pid("child-group").unwrap();
+    let pid = read_pid("child-pid").unwrap();
+    assert!(group > 1 && pid > 1);
+    let advance = |secs| async move {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::time::resume();
+    };
+    // Keep the runtime clock running for process and filesystem I/O between jumps.
+    advance(29).await;
+    assert!(timeout(Duration::from_millis(20), ready.notified())
+        .await
+        .is_err());
+    assert!(tasks.running_snapshots().is_empty());
+    advance(1).await;
+    timeout(Duration::from_secs(3), ready.notified())
+        .await
+        .unwrap();
+    let [running] = &tasks.running_snapshots()[..] else {
+        panic!("expected one background task")
+    };
+    let id = running.id.clone();
+    let early = |sender: oneshot::Sender<Vec<SamplingEvent>>| {
+        sender
+            .send(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("premature", vec![]),
+            }])
+            .unwrap()
+    };
+    if path == StallPath::AlertInReminder {
+        advance(90).await;
+        wait_until("first alert", || tasks.stall(&id).is_some()).await;
+        early(tx);
+    } else {
+        let sender = if path == StallPath::EarlyThenWait {
+            early(tx);
+            timeout(Duration::from_secs(3), reminded.notified())
+                .await
+                .unwrap();
+            retry
+        } else {
+            tx
+        };
+        answer_call(
+            sender,
+            tool_call(
+                "await",
+                "get_task_output",
+                json!({"task_id":id,"timeout":180000}),
+            ),
+        );
+        wait_until("positive wait", || tasks.has_active_waiters(&id)).await;
+        advance(89).await;
+        assert!(tasks.stall(&id).is_none());
+        advance(1).await;
+    }
+    timeout(Duration::from_secs(5), diagnosed.notified())
+        .await
+        .unwrap();
+    let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+    let diagnosis = requests.last().unwrap();
+    assert!(tool_result_by_id(&diagnosis.items, "inspect")
+        .content
+        .contains("sleep 60 & echo"));
+    assert_eq!(tasks.stall(&id).unwrap().0.stall_count, 1);
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), WORKER)
+            .await
+            .active_turn_id
+            .as_deref(),
+        Some(turn)
+    );
+    // SAFETY: signal zero only checks the recorded group and child.
+    assert!(unsafe { libc::kill(-group, 0) == 0 && libc::kill(pid, 0) == 0 });
+    answer_call(kill, tool_call("stop", "kill_task", json!({"task_id":id})));
+    let cancel = CancellationToken::new();
+    ctrl.wait_agent(1000, &cancel).await.unwrap();
+    let result = worker_result(&f, "aborted").await;
+    let record = tasks.record_snapshot(&id).unwrap();
+    let parent = f.root_chat.items().await.unwrap();
+    let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+    let residual_pids: Vec<_> = [pid, -group]
+        .into_iter()
+        .filter(|target| {
+            // SAFETY: zero probes existence before any session shutdown cleanup.
+            (unsafe { libc::kill(*target, 0) }) == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        })
+        .collect();
+    f.root_handle.shutdown().await.unwrap();
+    assert!(residual_pids.is_empty(), "{residual_pids:?}");
+    assert_eq!(result.sender_session_id, worker.session_id);
+    assert_eq!(result.turn_id.as_deref(), Some(turn));
+    assert_eq!(record.tool_call_id.as_deref(), Some("launch"));
+    assert_eq!(
+        requests.len(),
+        5 + usize::from(path == StallPath::EarlyThenWait)
+    );
+    for (index, request) in requests.iter().enumerate() {
+        assert_block_reminder(request, &id, index == 2 && path != StallPath::Wait);
+    }
+    let alert = &requests[requests.len() - 3].items;
+    if path == StallPath::AlertInReminder {
+        assert!(alert.iter().any(|item|matches!(item,ConversationItem::SystemReminder(r) if r.content.contains("suspected_stall") && r.content.contains(&id))));
+    } else {
+        let wait = tool_result_by_id(alert, "await");
+        assert!(
+            wait.ok == Some(true)
+                && wait.content.contains("suspected_stall")
+                && wait.content.contains(&id),
+            "{wait:?}"
+        );
+    }
+    let submitted = &requests.last().unwrap().items;
+    let stops: Vec<_> = recorded_calls(submitted)
+        .filter(|call| call.name == "kill_task")
+        .collect();
+    let owner_stop_count = stops.len();
+    assert_eq!(owner_stop_count, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stops[0].arguments).unwrap(),
+        json!({"task_id":id})
+    );
+    assert_eq!(tool_result_by_id(submitted, &stops[0].id).ok, Some(true));
+    assert_eq!(parent_interventions(&parent), 0);
+    assert_eq!(observations(&record, &result), 1, "{record:?}");
+    assert!(verified_stop(&record, &result, &parent), "{record:?}");
+    assert_eq!(tasks.record_snapshots().len(), 1);
+    let mut missing = record.clone();
+    missing.observed = None;
+    assert!(!verified_stop(&missing, &result, &parent));
+    missing.tail_preview = "kill_task stopped; observed".into();
+    assert!(!verified_stop(&missing, &result, &parent));
+    if path == StallPath::AlertInReminder {
+        assert_rescue_rejected(&record, &result, parent.to_vec());
+    }
+    let mut failed = record;
+    failed.cleanup_unconfirmed = true;
+    assert!(!verified_stop(&failed, &result, &parent));
 }
