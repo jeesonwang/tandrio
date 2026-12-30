@@ -1338,6 +1338,8 @@ impl TaskObservation {
 /// withdrawn without changing command output or a sibling observation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StallDiagnostic {
+    /// Host-rendered identity required for delivery, independent of withdrawal.
+    pub task_id_line: Option<TaskVisibleProof>,
     pub alert: TaskVisibleProof,
     pub material: Option<TaskVisibleProof>,
 }
@@ -1352,7 +1354,11 @@ impl TaskVisibleProof {
 
 impl StallDiagnostic {
     pub fn visible_in(&self, text: &str) -> bool {
-        self.alert.visible_in(text) && self.material.as_ref().is_some_and(|m| m.visible_in(text))
+        self.task_id_line
+            .as_ref()
+            .is_some_and(|id| id.visible_in(text))
+            && self.alert.visible_in(text)
+            && self.material.as_ref().is_some_and(|m| m.visible_in(text))
     }
 }
 

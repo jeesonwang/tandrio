@@ -934,8 +934,9 @@ fn background_prompt(
     } else {
         ""
     };
+    let id_line = format!("task_id: {id}\n");
     let launch = format!(
-        "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n",
+        "{id_line}auto_wake: {}\ndetached: {detached}\n",
         policy.auto_wake
     );
     let suffix = format!(
@@ -948,6 +949,10 @@ fn background_prompt(
     if let (Some((e, _, _)), Some(offset)) = (pending, offset) {
         let text = &result.prompt_text;
         let end = offset + suffix.len();
+        let task_id_line = Some(crate::TaskVisibleProof {
+            offset,
+            line: id_line,
+        });
         let alert_offset = offset + launch.len();
         // The log location follows the host suffix on spill. Otherwise
         // certify the actual rendered tail, never the truncation notice.
@@ -975,9 +980,14 @@ fn background_prompt(
             offset: alert_offset,
             line: alert,
         };
-        result
-            .stalls
-            .push((e, crate::StallDiagnostic { alert, material }));
+        result.stalls.push((
+            e,
+            crate::StallDiagnostic {
+                task_id_line,
+                alert,
+                material,
+            },
+        ));
     }
     result
 }
@@ -3390,6 +3400,45 @@ mod tests {
                 } else {
                     "diagnostic tail"
                 }));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_id_bash_requires_launch_line() {
+        let tasks = TaskRegistry::new();
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tokio::time::sleep(Duration::from_secs(121)).await;
+        let launch = format!("task_id: {id}\n");
+        for output in [
+            String::new(),
+            launch.clone(),
+            format!("{}{launch}", "x".repeat(MAX_DISPLAY_BYTES)),
+        ] {
+            let result = background_prompt(
+                &tasks,
+                &output,
+                &id,
+                Some(std::path::Path::new("/full/log")),
+                Default::default(),
+                false,
+                true,
+                String::new(),
+            );
+            let (_, proof) = &result.stalls[0];
+            assert!(proof.visible_in(&result.prompt_text));
+            let mut cropped = result.prompt_text;
+            let start = cropped[..proof.alert.offset].rfind(&launch).unwrap();
+            cropped.replace_range(start..start + launch.len(), &" ".repeat(launch.len()));
+            assert!(proof.alert.visible_in(&cropped));
+            assert!(proof.material.as_ref().unwrap().visible_in(&cropped));
+            assert!(!proof.visible_in(&cropped));
         }
     }
 

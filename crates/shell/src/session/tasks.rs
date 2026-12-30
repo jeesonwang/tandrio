@@ -3479,7 +3479,11 @@ impl StallCandidate {
             let protocol::ConversationItem::ToolResult(row) = &items[i] else {
                 return false;
             };
-            proof.visible_in(&row.content)
+            proof
+                .task_id_line
+                .as_ref()
+                .is_some_and(|id| id.line == format!("task_id: {}\n", self.evidence.task_id))
+                && proof.visible_in(&row.content)
         })
     }
 
@@ -3768,8 +3772,9 @@ fn bg_p0_stall_visibility() {
         stall_count: 1,
         progress_version: 3,
     };
+    let label = "task_id: job\n";
     let proof = tools::TaskVisibleProof {
-        offset: 0,
+        offset: label.len(),
         line: "suspected_stall".into(),
     };
     let meta = tools::ExecutedToolMetadata {
@@ -3781,7 +3786,7 @@ fn bg_p0_stall_visibility() {
     let key = serde_json::json!(["batch", 0, "result"]);
     let mut row = protocol::ToolResultItem {
         tool_call_id: "call".into(),
-        content: format!("{}tail", proof.line),
+        content: format!("{label}{}tail", proof.line),
         images: vec![],
         ok: Some(true),
         display: Some(
@@ -3793,8 +3798,12 @@ fn bg_p0_stall_visibility() {
     let candidates = [StallCandidate::builtin(
         evidence.clone(),
         tools::StallDiagnostic {
+            task_id_line: Some(tools::TaskVisibleProof {
+                offset: 0,
+                line: label.into(),
+            }),
             material: Some(tools::TaskVisibleProof {
-                offset: proof.line.len(),
+                offset: label.len() + proof.line.len(),
                 line: "tail".into(),
             }),
             alert: proof,
@@ -3807,6 +3816,9 @@ fn bg_p0_stall_visibility() {
     assert!(visible_stalls(&[], &candidates).get("job").is_none());
     assert!(visible_stalls(&[Item::system_reminder(row.content.clone())], &candidates).is_empty());
     assert_eq!(view(row.clone()).get("job"), Some(&evidence));
+    let mut mismatched = candidates.clone();
+    mismatched[0].evidence.task_id = "other".into();
+    assert!(visible_stalls(&[Item::ToolResult(row.clone())], &mismatched).is_empty());
     for (field, value) in [
         ("execution_key", serde_json::json!(["other", 0, "result"])),
         (
@@ -3869,6 +3881,7 @@ fn bg_p0_stall_fragments_withdraw_exact_result_only() {
             progress_version: 0,
         },
         tools::StallDiagnostic {
+            task_id_line: None,
             alert: tools::TaskVisibleProof {
                 offset: prefix.len(),
                 line: alert.into(),

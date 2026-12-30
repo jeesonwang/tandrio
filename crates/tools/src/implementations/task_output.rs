@@ -371,11 +371,15 @@ impl Tool for TaskOutputTool {
                         let available = budget.saturating_sub(text.len() - start);
                         let alert =
                             child.is_none() && item.reason == crate::WaitReason::SuspectedStall;
-                        if alert {
-                            info.insert_str(0, &format!("task_id: {id}\n"));
+                        let id_line = alert.then(|| crate::TaskVisibleProof {
+                            offset: text.len(),
+                            line: format!("task_id: {id}\n"),
+                        });
+                        if let Some(label) = &id_line {
+                            info.insert_str(0, &label.line);
                         }
                         text.push_str(&clamp_display_text(&info, available));
-                        if alert {
+                        if let Some(label) = id_line {
                             // Use the wait snapshot even if activity changed during log
                             // flush. The session needs the original range to retract it.
                             if let Some(owner) = item
@@ -389,14 +393,14 @@ impl Tool for TaskOutputTool {
                                     stall_count: progress.stall_count,
                                     progress_version: progress.progress_version,
                                 };
-                                diagnostic = Some((evidence, info.len() <= available));
+                                diagnostic = Some((evidence, label, info.len() <= available));
                             }
                         }
                     }
                     let remaining = budget.saturating_sub(text.len() - start);
                     let (snapshot, complete) =
                         snapshot_text(registry, id, &snap, item.record.as_ref(), remaining);
-                    if let Some((e, full_header)) = diagnostic {
+                    if let Some((e, label, full_header)) = diagnostic {
                         let alert = crate::TaskVisibleProof {
                             offset: start,
                             line: text[start..].into(),
@@ -405,7 +409,14 @@ impl Tool for TaskOutputTool {
                             offset: text.len(),
                             line: snapshot.clone(),
                         });
-                        stalls.push((e, crate::StallDiagnostic { alert, material }));
+                        stalls.push((
+                            e,
+                            crate::StallDiagnostic {
+                                task_id_line: Some(label),
+                                alert,
+                                material,
+                            },
+                        ));
                     }
                     text.push_str(&snapshot);
                     tasks.push(task_item(id, Some(&snap), String::new()));
@@ -495,6 +506,55 @@ mod tests {
         let bounded = bound_task_display(vec![task]);
         assert_eq!(bounded.tasks[0].output, "small\n");
         assert!(!bounded.tasks[0].output_truncated);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_id_query_single_and_mixed() {
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("s");
+        let ids: Vec<_> = (0..2)
+            .map(|_| {
+                tasks.register_reserved(
+                    tasks.reserve_capacity().unwrap(),
+                    "build".into(),
+                    1,
+                    Default::default(),
+                    None,
+                )
+            })
+            .collect();
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let mut host = ctx();
+        host.sampling_request_id = Some("sample".into());
+        tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+        for count in [1, 2] {
+            let result = tool
+                .run(
+                    &host,
+                    TaskOutputArgs {
+                        task_ids: ids[..count].to_vec(),
+                        timeout: Some(15000),
+                    },
+                )
+                .await;
+            assert_eq!(result.stalls.len(), count);
+            let mut cropped = result.prompt_text;
+            for (e, proof) in &result.stalls {
+                let label = proof.task_id_line.as_ref().unwrap();
+                assert_eq!(label.line, format!("task_id: {}\n", e.task_id));
+                assert!(label.visible_in(&cropped));
+                assert!(proof.visible_in(&cropped));
+            }
+            let line = format!("task_id: {}\n", ids[0]);
+            let start = cropped.find(&line).unwrap();
+            cropped.replace_range(start..start + line.len(), &" ".repeat(line.len()));
+            for (e, proof) in &result.stalls {
+                assert_eq!(proof.visible_in(&cropped), e.task_id != ids[0]);
+            }
+            assert!(tasks.stall(&ids[0]).unwrap().2);
+        }
     }
 
     #[tokio::test(start_paused = true)]

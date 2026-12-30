@@ -1017,8 +1017,12 @@ fn remap_task_proofs(
     let mut fragments = Vec::new();
     stalls.retain_mut(|(evidence, proof)| {
         if retained(&mut proof.alert) {
-            if proof.material.as_mut().is_some_and(|m| !retained(m)) {
-                proof.material = None;
+            // Losing the host ID makes the alert withdrawal-only, even if
+            // stdout or a later usage example contains the same ID.
+            for part in [&mut proof.task_id_line, &mut proof.material] {
+                if part.as_mut().is_some_and(|range| !retained(range)) {
+                    *part = None;
+                }
             }
             return true;
         }
@@ -1044,6 +1048,7 @@ fn remap_task_proofs(
             fragments.push((
                 evidence.clone(),
                 tools::StallDiagnostic {
+                    task_id_line: None,
                     alert: tools::TaskVisibleProof {
                         offset,
                         line: line.into(),
@@ -10042,6 +10047,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn bg_p0_stall_id_remap_requires_trusted_line() {
+        let id = "task_id: job\n";
+        let launch = format!("{id}auto_wake: true\ndetached: false\n");
+        let alert = "wait_reason: suspected_stall\nidle_ms: 120000\nstall_count: 1\n";
+        let log = "output_file: /full/log\n";
+        let head = id.len();
+        // A matching untrusted ID survives in stdout for every cut.
+        let original = format!("{id}discard{launch}{alert}{log}");
+        let start = head + "discard".len();
+        for tail in [start, start + 1, start + launch.len()] {
+            let projected = format!("{id}[cut]{}", &original[tail..]);
+            let mut stalls = vec![(
+                tools::StallEvidence {
+                    task_id: "job".into(),
+                    owner_session_id: "s".into(),
+                    stall_count: 1,
+                    progress_version: 0,
+                },
+                tools::StallDiagnostic {
+                    task_id_line: Some(tools::TaskVisibleProof {
+                        offset: start,
+                        line: id.into(),
+                    }),
+                    alert: tools::TaskVisibleProof {
+                        offset: start + launch.len(),
+                        line: alert.into(),
+                    },
+                    material: Some(tools::TaskVisibleProof {
+                        offset: original.len() - log.len(),
+                        line: log.into(),
+                    }),
+                },
+            )];
+            super::remap_task_proofs(
+                &mut [],
+                &mut stalls,
+                head,
+                tail,
+                original.len(),
+                projected.len(),
+            );
+            let proof = &stalls[0].1;
+            assert_eq!(proof.task_id_line.is_some(), tail == start);
+            assert!(proof.alert.visible_in(&projected));
+            assert!(proof.material.as_ref().unwrap().visible_in(&projected));
+            assert_eq!(
+                proof.visible_in(&projected),
+                tail == start,
+                "tail starts at {tail}"
+            );
+        }
+    }
+
+    #[test]
     fn bg_p0_stall_fragments_retain_only_copied_bytes() {
         let reason = "wait_reason: suspected_stall\n";
         let end = "stall_count: 1\n";
@@ -10061,6 +10120,7 @@ pub(super) mod tests {
         let mut stalls = vec![(
             e.clone(),
             tools::StallDiagnostic {
+                task_id_line: None,
                 alert: tools::TaskVisibleProof {
                     offset: reason.len(),
                     line: alert,
@@ -10145,6 +10205,7 @@ pub(super) mod tests {
             (
                 evidence.clone(),
                 tools::StallDiagnostic {
+                    task_id_line: None,
                     alert: tools::TaskVisibleProof {
                         offset,
                         line: "stall".into(),
