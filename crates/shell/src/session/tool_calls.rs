@@ -1014,12 +1014,47 @@ fn remap_task_proofs(
             proof.offset.saturating_add(proof.line.len()) <= head
         }
     };
-    stalls.retain_mut(|(_, proof)| {
-        if proof.material.as_mut().is_some_and(|m| !retained(m)) {
-            proof.material = None;
+    let mut fragments = Vec::new();
+    stalls.retain_mut(|(evidence, proof)| {
+        if retained(&mut proof.alert) {
+            if proof.material.as_mut().is_some_and(|m| !retained(m)) {
+                proof.material = None;
+            }
+            return true;
         }
-        retained(&mut proof.alert)
+        // A cut through a status can leave bytes on both sides of the
+        // truncation notice. Keep each copied intersection at its exact
+        // projected offset for withdrawal only. Neither can prove delivery.
+        let alert = &proof.alert;
+        let end = alert.offset.saturating_add(alert.line.len());
+        for range in [0..head, tail..old_len] {
+            let start = alert.offset.max(range.start);
+            let stop = end.min(range.end);
+            if start >= stop {
+                continue;
+            }
+            let Some(line) = alert.line.get(start - alert.offset..stop - alert.offset) else {
+                continue;
+            };
+            let offset = if start >= tail {
+                new_len - (old_len - start)
+            } else {
+                start
+            };
+            fragments.push((
+                evidence.clone(),
+                tools::StallDiagnostic {
+                    alert: tools::TaskVisibleProof {
+                        offset,
+                        line: line.into(),
+                    },
+                    material: None,
+                },
+            ));
+        }
+        false
     });
+    stalls.extend(fragments);
     for observation in observations {
         if observation
             .visible_proof
@@ -10004,6 +10039,98 @@ pub(super) mod tests {
             super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel).await,
             Err(super::ShellApprovalFailure::Denied(reason)) if !reason.contains("Do not retry")
         ));
+    }
+
+    #[test]
+    fn bg_p0_stall_fragments_retain_only_copied_bytes() {
+        let reason = "wait_reason: suspected_stall\n";
+        let end = "stall_count: 1\n";
+        let alert = format!("{reason}idle_ms: 120000\n{end}");
+        // An identical line from stdout precedes the actual status. The
+        // head ends immediately after the host reason, the tail in its status.
+        let original = format!("{reason}{alert}log");
+        let head = reason.len() * 2;
+        let tail = original.len() - end.len() - 3;
+        let projected = format!("{}[cut]{}", &original[..head], &original[tail..]);
+        let e = tools::StallEvidence {
+            task_id: "job".into(),
+            owner_session_id: "s".into(),
+            stall_count: 1,
+            progress_version: 0,
+        };
+        let mut stalls = vec![(
+            e.clone(),
+            tools::StallDiagnostic {
+                alert: tools::TaskVisibleProof {
+                    offset: reason.len(),
+                    line: alert,
+                },
+                material: Some(tools::TaskVisibleProof {
+                    offset: original.len() - 3,
+                    line: "log".into(),
+                }),
+            },
+        )];
+        super::remap_task_proofs(
+            &mut [],
+            &mut stalls,
+            head,
+            tail,
+            original.len(),
+            projected.len(),
+        );
+        assert_eq!(stalls.len(), 2);
+        for ((owner, proof), (offset, line)) in
+            stalls.iter().zip([(reason.len(), reason), (head + 5, end)])
+        {
+            assert_eq!(owner, &e);
+            assert_eq!(
+                (proof.alert.offset, proof.alert.line.as_str()),
+                (offset, line)
+            );
+            assert!(proof.alert.visible_in(&projected));
+            assert!(!proof.visible_in(&projected));
+        }
+        let meta = tools::ExecutedToolMetadata {
+            version: tools::EXECUTED_TOOL_METADATA_VERSION,
+            name: "get_task_output".into(),
+            origin: tools::ExecutedToolOrigin::Builtin,
+            bridged: true,
+        };
+        let key = serde_json::json!(["batch", 0, 3, "result"]);
+        let mut rows = [protocol::ConversationItem::ToolResult(
+            protocol::ToolResultItem {
+                tool_call_id: "call".into(),
+                content: projected,
+                images: vec![],
+                ok: Some(true),
+                display: Some(
+                    serde_json::json!({(tools::EXECUTED_TOOL_METADATA_KEY):meta,"execution_key":key}),
+                ),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                control: None,
+            },
+        )];
+        for (evidence, proof) in stalls {
+            let mut c = super::super::tasks::StallCandidate::builtin(
+                evidence,
+                proof,
+                &meta,
+                "call",
+                key.clone(),
+            );
+            assert!(!c.has_diagnostic(&rows));
+            assert!(c.withdraw(&mut rows));
+        }
+        let protocol::ConversationItem::ToolResult(row) = &rows[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            row.content.split_whitespace().collect::<Vec<_>>(),
+            ["wait_reason:", "suspected_stall", "[cut]", "log"]
+        );
+        assert!(row.content.starts_with(reason));
+        assert_eq!(&row.content[head..head + 5], "[cut]");
     }
 
     #[test]

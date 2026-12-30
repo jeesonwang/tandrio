@@ -934,10 +934,13 @@ fn background_prompt(
     } else {
         ""
     };
+    let launch = format!(
+        "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n",
+        policy.auto_wake
+    );
     let suffix = format!(
-        "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n{alert}{empty_tail}{} {guidance}\n\
+        "{launch}{alert}{empty_tail}{} {guidance}\n\
          {example} Tool success does not imply a successful command exit.\n",
-        policy.auto_wake,
         policy.wake_guidance()
     );
     let (text, offset, tail_len) = render_background(output, output_file, &suffix);
@@ -945,6 +948,7 @@ fn background_prompt(
     if let (Some((e, _, _)), Some(offset)) = (pending, offset) {
         let text = &result.prompt_text;
         let end = offset + suffix.len();
+        let alert_offset = offset + launch.len();
         // The log location follows the host suffix on spill. Otherwise
         // certify the actual rendered tail, never the truncation notice.
         let material = if end < text.len() {
@@ -960,15 +964,16 @@ fn background_prompt(
             })
         } else if !empty_tail.is_empty() {
             Some(crate::TaskVisibleProof {
-                offset: offset + suffix.find(empty_tail).expect("host empty tail"),
+                offset: alert_offset + alert.len(),
                 line: empty_tail.into(),
             })
         } else {
             None
         };
+        // Only these three lines depend on the alert still being current.
         let alert = crate::TaskVisibleProof {
-            offset,
-            line: suffix,
+            offset: alert_offset,
+            line: alert,
         };
         result
             .stalls
@@ -3385,6 +3390,52 @@ mod tests {
                 } else {
                     "diagnostic tail"
                 }));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_fragments_bash_minimal_span() {
+        let tasks = TaskRegistry::new();
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tokio::time::sleep(Duration::from_secs(121)).await;
+        for output in [
+            String::new(),
+            "wait_reason: suspected_stall\n".into(),
+            "界".repeat(MAX_DISPLAY_BYTES),
+        ] {
+            let result = background_prompt(
+                &tasks,
+                &output,
+                &id,
+                None,
+                Default::default(),
+                false,
+                true,
+                String::new(),
+            );
+            let proof = &result.stalls[0].1;
+            assert!(proof.visible_in(&result.prompt_text));
+            let span = &proof.alert;
+            let before = &result.prompt_text[..span.offset];
+            let after = &result.prompt_text[span.offset + span.line.len()..];
+            assert!(before.ends_with(&format!(
+                "task_id: {id}\nauto_wake: false\ndetached: false\n"
+            )));
+            assert!(span
+                .line
+                .starts_with("wait_reason: suspected_stall\nidle_ms: "));
+            assert!(span.line.ends_with("stall_count: 1\n"));
+            assert!(
+                after.contains("Use get_task_output")
+                    && after.contains("Tool success does not imply a successful command exit.")
+            );
         }
     }
 

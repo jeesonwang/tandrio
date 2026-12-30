@@ -3490,24 +3490,32 @@ impl StallCandidate {
         let protocol::ConversationItem::ToolResult(row) = &mut items[index] else {
             return false;
         };
-        let StallSource::Builtin { proof, .. } = &mut self.source else {
+        let StallSource::Builtin { meta, proof, .. } = &mut self.source else {
             return false;
         };
         proof.material = None;
         let alert = &proof.alert;
         // Keep the byte positions of sibling stalls and terminal proofs
         // unchanged, including the offsets held in display metadata.
-        let mut replacement = format!(
-            "task_id: {}\n[diagnostic unavailable; check current output]\n",
-            self.evidence.task_id
-        );
-        if replacement.len() > alert.line.len() {
-            replacement.clear();
+        // Bash already has a separate launch header. Do not insert a
+        // second task ID, or overwrite the instructions after its alert.
+        let mut replacement = String::new();
+        if meta.name == "get_task_output" {
+            let note = format!(
+                "task_id: {}\n[diagnostic unavailable; check current output]\n",
+                self.evidence.task_id
+            );
+            if note.len() <= alert.line.len() {
+                replacement = note;
+            }
         }
-        replacement.extend(std::iter::repeat_n(
-            ' ',
-            alert.line.len() - replacement.len(),
-        ));
+        replacement.extend(alert.line.bytes().skip(replacement.len()).map(|b| {
+            if b == b'\n' {
+                '\n'
+            } else {
+                ' '
+            }
+        }));
         row.content
             .replace_range(alert.offset..alert.offset + alert.line.len(), &replacement);
         true
@@ -3827,4 +3835,70 @@ fn bg_p0_stall_visibility() {
     assert!(view(cropped).is_empty());
     row.tool_call_id = "different".into();
     assert!(view(row).is_empty());
+}
+
+#[test]
+fn bg_p0_stall_fragments_withdraw_exact_result_only() {
+    use protocol::ConversationItem as Item;
+    let alert = "wait_reason: suspected_stall\nidle_ms: 123456789\nstall_count: 123456789\n";
+    let prefix = format!("{alert}task_id: job\nauto_wake: true\ndetached: false\n");
+    let suffix = "Use get_task_output. Tool success does not imply a successful command exit.\n";
+    let meta = tools::ExecutedToolMetadata {
+        version: tools::EXECUTED_TOOL_METADATA_VERSION,
+        name: "bash".into(),
+        origin: tools::ExecutedToolOrigin::Builtin,
+        bridged: false,
+    };
+    let key = serde_json::json!(["batch", 0, 1, "result"]);
+    let row = protocol::ToolResultItem {
+        tool_call_id: "call".into(),
+        content: format!("{prefix}{alert}{suffix}"),
+        images: vec![],
+        ok: Some(true),
+        display: Some(
+            serde_json::json!({(tools::EXECUTED_TOOL_METADATA_KEY):meta,"execution_key":key}),
+        ),
+        outcome: Some(protocol::InvocationOutcome::Succeeded),
+        control: None,
+    };
+    let mut candidate = StallCandidate::builtin(
+        tools::StallEvidence {
+            task_id: "job".into(),
+            owner_session_id: "s".into(),
+            stall_count: 1,
+            progress_version: 0,
+        },
+        tools::StallDiagnostic {
+            alert: tools::TaskVisibleProof {
+                offset: prefix.len(),
+                line: alert.into(),
+            },
+            material: None,
+        },
+        &meta,
+        "call",
+        key,
+    );
+    let mut other = row.clone();
+    other.display.as_mut().unwrap()["execution_key"] = serde_json::json!(["batch", 0, 2, "other"]);
+    let mut altered = row.clone();
+    altered
+        .content
+        .replace_range(prefix.len()..prefix.len() + 1, "X");
+    assert!(!candidate.withdraw(&mut [Item::ToolResult(altered)]));
+    let mut wrong = [Item::ToolResult(other.clone())];
+    assert!(!candidate.withdraw(&mut wrong));
+    let mut duplicate = [Item::ToolResult(row.clone()), Item::ToolResult(row.clone())];
+    assert!(!candidate.withdraw(&mut duplicate));
+    let mut items = [Item::ToolResult(other.clone()), Item::ToolResult(row)];
+    assert!(!candidate.has_diagnostic(&items));
+    assert!(candidate.withdraw(&mut items));
+    assert_eq!(items[0], Item::ToolResult(other));
+    let Item::ToolResult(clean) = &items[1] else {
+        unreachable!()
+    };
+    assert!(clean.content.starts_with(&prefix) && clean.content.ends_with(suffix));
+    assert!(clean.content[prefix.len()..prefix.len() + alert.len()]
+        .trim()
+        .is_empty());
 }
