@@ -1183,19 +1183,58 @@ pub(crate) async fn busy_snapshot(
     response: Option<&RpcId>,
     busy: bool,
 ) -> BusyForkSnapshot {
+    let processing = (busy && scene.flavor == ProtocolFlavor::V2).then(|| {
+        let cell = scene.rig.gateway().lifecycle().session(session).unwrap();
+        let admission = cell
+            .handle()
+            .processing_admission()
+            .expect("V2 event processing");
+        (cell, admission)
+    });
+    let pending = || {
+        processing.as_ref().map_or((0, 0), |(cell, admission)| {
+            (
+                admission.pending_claims_for_test(),
+                cell.handle().pending_event_content_bytes(),
+            )
+        })
+    };
     tokio::time::timeout(WAIT, async {
         loop {
+            if pending() != (0, 0) {
+                tokio::task::yield_now().await;
+                continue;
+            }
             match scene.rig.busy_fork_snapshot(session, response).await {
-                Ok(snapshot) if snapshot.ready(busy) => break snapshot,
+                Ok(snapshot) if snapshot.ready(busy) && pending() == (0, 0) => break snapshot,
                 Ok(_) | Err(crate::method_executor::EvidenceError::UnsettledBoundary) => {
                     tokio::task::yield_now().await;
                 }
-                Err(_) => panic!("busy-fork snapshot unavailable"),
+                Err(error) => panic!("busy-fork snapshot unavailable: {error:?}"),
             }
         }
     })
     .await
-    .expect("actual stable busy-fork boundary")
+    .unwrap_or_else(|_| {
+        let (claims, bytes) = pending();
+        panic!("busy-fork snapshot timed out: busy={busy} claims={claims} pending_bytes={bytes} content_bytes={}", scene.rig.content_bytes())
+    })
+}
+
+// Written for the prompt RPC does not retire the separate PromptStarted
+// notifications. Wait for the actual consumer before measuring the baseline.
+async fn busy_v2_baseline(scene: &Scene, session: &str, admission: &RpcId) -> BusyForkSnapshot {
+    let cell = scene.rig.gateway().lifecycle().session(session).unwrap();
+    tokio::time::timeout(WAIT, cell.handle().wait_for_output_barrier_for_test())
+        .await
+        .unwrap_or_else(|_| panic!(
+            "busy-fork prompt output barrier timed out: claims={:?} pending_bytes={} content_bytes={}",
+            cell.handle().processing_admission().map(|a| a.pending_claims_for_test()),
+            cell.handle().pending_event_content_bytes(),
+            scene.rig.content_bytes(),
+        ))
+        .expect("busy-fork prompt output barrier");
+    busy_snapshot(scene, session, Some(admission), true).await
 }
 
 // Owns only the ordinary fixture gate, with cleanup on early fixture failure.
@@ -1220,6 +1259,82 @@ pub(crate) struct BusyForkPending {
 pub(crate) async fn begin_busy_v2_fork() -> (Scene, BusyForkPending) {
     let (scene, pending, _) = begin_busy_v2_fork_with_controls(false).await;
     (scene, pending)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_busy_fork_snapshot_waits_for_written_prompt_source_release() {
+    let (blocked, started, release) = gated();
+    let release = ReleaseBusyForkGate(release);
+    let mut scene = Scene::start(ProtocolFlavor::V2, vec![blocked]).await;
+    let session = scene.open().await;
+    let cell = scene.rig.gateway().lifecycle().session(&session).unwrap();
+    let processing = cell.handle().processing_admission().unwrap();
+    let (written, resume) = cell.pause_v2_prompt_release_for_test();
+    let id = RpcId::Number(1701);
+    scene
+        .begin(&id, "session/prompt", prompt(&session, "FORK_BUSY_INPUT"))
+        .await;
+    entered(&started).await;
+    let admitted = scene.response(&id).await;
+    assert!(admitted["result"]["messageId"].is_string());
+    tokio::time::timeout(WAIT, written).await.unwrap().unwrap();
+    assert_eq!(scene.rig.outbox_queued_bytes(), 0);
+    assert_eq!(scene.rig.queued_bytes(), 0);
+    assert!(processing.pending_claims_for_test() > 0);
+    let held = scene.rig.content_bytes();
+    {
+        let snapshot = busy_v2_baseline(&scene, &session, &id);
+        tokio::pin!(snapshot);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut snapshot)
+                .await
+                .is_err(),
+            "a written prompt still owns its source credit"
+        );
+        resume.send(()).unwrap();
+        assert!(snapshot.await.ready(true));
+    }
+    assert_eq!(processing.pending_claims_for_test(), 0);
+    assert!(scene.rig.content_bytes() < held);
+    let start = scene.rig.trace().frames.len();
+    drop(release);
+    scene.idle(&session, start, "end_turn").await;
+    scene.owners_idle(&session).await;
+    drop(cell);
+    scene
+        .finish_checked(&session, &[("FORK_BUSY_INPUT", 1)])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_busy_fork_rejects_a_real_change_in_content_credit() {
+    let (scene, pending) = begin_busy_v2_fork().await;
+    let cell = scene
+        .rig
+        .gateway()
+        .lifecycle()
+        .session(&pending.session)
+        .unwrap();
+    // A real retained history snapshot owns credit independently of event delivery.
+    let baseline = scene.rig.content_bytes();
+    let retained = cell.handle().items().await.unwrap();
+    assert!(scene.rig.content_bytes() > baseline);
+    let changed = busy_snapshot(&scene, &pending.session, Some(&pending.id), true).await;
+    drop(retained);
+    assert_eq!(scene.rig.content_bytes(), baseline);
+    drop(cell);
+    let (mut scene, mut case) = complete_busy_v2_fork(scene, pending).await;
+    retire_busy_v2_fork(&mut scene, &mut case).await;
+    let mut wrong = case.clone();
+    wrong.after = changed;
+    assert!(matches!(
+        Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(EvidenceError::WrongEffect { effect, .. }) if effect == "BusyForkOwner"
+    ));
+    Observed::busy_fork_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
 }
 
 // The opt-in controls capture only real observations made before the fork is
@@ -1255,7 +1370,7 @@ pub(crate) async fn begin_busy_v2_fork_with_controls(
     assert!(
         admitted["result"]["messageId"] == scene.user_message_id(&session, "FORK_BUSY_INPUT").await
     );
-    let before = busy_snapshot(&scene, &session, Some(&admission), true).await;
+    let before = busy_v2_baseline(&scene, &session, &admission).await;
     let controls = if capture_controls {
         let unobserved = busy_snapshot(&scene, &session, None, true).await;
         // The immediately preceding Scene::call is the actual session/new.
