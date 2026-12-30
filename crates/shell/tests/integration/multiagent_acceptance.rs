@@ -13763,15 +13763,11 @@ async fn bg_p0_block_note_then_unobserved_exit() {
     for (i, req) in requests.iter().enumerate() {
         assert_block_reminder(req, &id, i == 3);
     }
-    assert!(!verified_stop(
-        &tasks.record_snapshot(&id).unwrap(),
-        &result,
-        &[]
-    ));
-    assert_eq!(
-        observations(&tasks.record_snapshot(&id).unwrap(), &result),
-        1
-    );
+    let book = child_observation_book(&f, &snap.session_id);
+    let record = tasks.record_snapshot(&id).unwrap();
+    assert!(!verified_stop(&record, &result, &[], &book));
+    assert_eq!(observations(&record, &result, &book), 1);
+    assert!(retained_proof_matches(&record, &result, &book));
     let proof = tasks.record_snapshot(&id).unwrap().observed.unwrap();
     assert_eq!(Some(proof.anchor.turn_id), result.turn_id);
     assert_eq!(proof.anchor.session_id, snap.session_id);
@@ -13825,25 +13821,67 @@ fn parent_interventions(items: &[ConversationItem]) -> usize {
         .count()
 }
 
-fn observations(record: &tools::TaskRecordSnapshot, result: &AgentMessageItem) -> usize {
-    record
-        .observed
+fn child_observation_book(f: &HostFixture, session: &str) -> chat::ObservationBook {
+    read_meta(&meta_path_for(&f.observed(session).session_path))
+        .unwrap()
+        .unwrap()
+        .observations
+        .unwrap()
+}
+
+fn observations(
+    record: &tools::TaskRecordSnapshot,
+    result: &AgentMessageItem,
+    book: &chat::ObservationBook,
+) -> usize {
+    // Each successful request is committed once. A retry of the same request
+    // reuses its sequence, whereas a second submission must be counted.
+    book.submissions
         .iter()
-        .filter(|proof| {
-            proof.delivery.task_id == record.id
-                && proof.delivery.owner_session_id.as_ref() == Some(&result.sender_session_id)
-                && proof.delivery.branch == proof.anchor.branch_id
-                && proof.anchor.session_id == result.sender_session_id
-                && Some(&proof.anchor.turn_id) == result.turn_id.as_ref()
-                && !proof.anchor.request_id.is_empty()
+        .filter(|(request_id, batch)| {
+            let anchor = &batch.anchor;
+            anchor.session_id == result.sender_session_id
+                && Some(&anchor.turn_id) == result.turn_id.as_ref()
+                && !request_id.is_empty()
+                && **request_id == anchor.request_id
+                && (1..=book.high_water).contains(&anchor.submit_seq)
+                && anchor.branch_id == book.branch_id
+        })
+        .flat_map(|(_, batch)| &batch.deliveries)
+        .filter(|delivery| {
+            delivery.task_id == record.id
+                && delivery.owner_session_id.as_ref() == Some(&result.sender_session_id)
+                && delivery.branch == book.branch_id
         })
         .count()
+}
+
+fn retained_proof_matches(
+    record: &tools::TaskRecordSnapshot,
+    result: &AgentMessageItem,
+    book: &chat::ObservationBook,
+) -> bool {
+    record.observed.as_ref().is_some_and(|proof| {
+        proof.delivery.task_id == record.id
+            && proof.anchor.session_id == result.sender_session_id
+            && Some(&proof.anchor.turn_id) == result.turn_id.as_ref()
+            && proof.delivery.owner_session_id.as_ref() == Some(&result.sender_session_id)
+            && proof.delivery.branch == book.branch_id
+            && proof.anchor.branch_id == book.branch_id
+            && book
+                .submissions
+                .get(&proof.anchor.request_id)
+                .is_some_and(|batch| {
+                    batch.anchor == proof.anchor && batch.deliveries.contains(&proof.delivery)
+                })
+    })
 }
 
 fn verified_stop(
     record: &tools::TaskRecordSnapshot,
     result: &AgentMessageItem,
     parent: &[ConversationItem],
+    book: &chat::ObservationBook,
 ) -> bool {
     result.status == Some(protocol::AgentTurnStatus::Completed)
         && result.background_tasks.is_none()
@@ -13854,7 +13892,8 @@ fn verified_stop(
         })
         && record.confirmed_termination() == Some(&tools::TerminationReason::ModelStopped)
         && !record.output_drain_incomplete
-        && observations(record, result) == 1
+        && retained_proof_matches(record, result, book)
+        && observations(record, result, book) == 1
         && parent_interventions(parent) == 0
 }
 
@@ -13873,11 +13912,12 @@ fn assert_rescue_rejected(
     record: &tools::TaskRecordSnapshot,
     result: &AgentMessageItem,
     mut parent: Vec<ConversationItem>,
+    book: &chat::ObservationBook,
 ) {
     parent.extend(
         ConversationResponse::assistant("", vec![tool_call("wait", "wait_agent", json!({}))]).items,
     );
-    assert!(verified_stop(record, result, &parent));
+    assert!(verified_stop(record, result, &parent, book));
     parent.extend(
         ConversationResponse::assistant(
             "",
@@ -13899,7 +13939,20 @@ fn assert_rescue_rejected(
         control: None,
     }));
     assert_eq!(parent_interventions(&parent), 1);
-    assert!(!verified_stop(record, result, &parent));
+    assert!(!verified_stop(record, result, &parent, book));
+}
+
+async fn wait_frozen(ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "frozen clock barrier timed out"
+        );
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(2)))
+            .await
+            .unwrap();
+    }
 }
 
 async fn child_recovery(path: StallPath) {
@@ -13933,6 +13986,18 @@ async fn child_recovery(path: StallPath) {
         "ps -o pgid= -p $$ > child-group; sleep 60 & echo $! > child-pid; wait",
     )
     .unwrap();
+    // An outstanding blocking job inhibits Tokio's automatic clock advances
+    // during real filesystem and process I/O. The wall deadline bounds the
+    // hold even if the fixture never reaches the next scripted response.
+    tokio::time::pause();
+    let (release_clock, hold) = std::sync::mpsc::channel();
+    let watchdog = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(15)));
+    let start = tokio::time::Instant::now();
+    let until = |millis| async move {
+        let target = start + Duration::from_millis(millis);
+        tokio::time::advance(target.duration_since(tokio::time::Instant::now())).await;
+        assert_eq!(tokio::time::Instant::now(), target);
+    };
     answer_call(
         run,
         tool_call("launch", "bash", json!({"command":"source case.sh"})),
@@ -13944,22 +14009,20 @@ async fn child_recovery(path: StallPath) {
             .parse::<i32>()
             .ok()
     };
-    wait_until("foreground process", || read_pid("child-pid").is_some()).await;
+    wait_frozen(|| read_pid("child-pid").is_some()).await;
     let group = read_pid("child-group").unwrap();
     let pid = read_pid("child-pid").unwrap();
     assert!(group > 1 && pid > 1);
-    let advance = |secs| async move {
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(secs)).await;
-        tokio::time::resume();
-    };
-    // Keep the runtime clock running for process and filesystem I/O between jumps.
-    advance(29).await;
-    assert!(timeout(Duration::from_millis(20), ready.notified())
-        .await
-        .is_err());
+    until(29_999).await;
+    assert_eq!(
+        f.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len(),
+        1
+    );
     assert!(tasks.running_snapshots().is_empty());
-    advance(1).await;
+    // Tokio rounds its timer wheel up to the next millisecond.
+    until(30_001).await;
     timeout(Duration::from_secs(3), ready.notified())
         .await
         .unwrap();
@@ -13975,10 +14038,8 @@ async fn child_recovery(path: StallPath) {
             }])
             .unwrap()
     };
-    if path == StallPath::AlertInReminder {
-        advance(90).await;
-        wait_until("first alert", || tasks.stall(&id).is_some()).await;
-        early(tx);
+    let pending_answer = if path == StallPath::AlertInReminder {
+        Some(tx)
     } else {
         let sender = if path == StallPath::EarlyThenWait {
             early(tx);
@@ -13997,10 +14058,19 @@ async fn child_recovery(path: StallPath) {
                 json!({"task_id":id,"timeout":180000}),
             ),
         );
-        wait_until("positive wait", || tasks.has_active_waiters(&id)).await;
-        advance(89).await;
-        assert!(tasks.stall(&id).is_none());
-        advance(1).await;
+        wait_frozen(|| tasks.has_active_waiters(&id)).await;
+        None
+    };
+    until(119_999).await;
+    assert!(tasks.stall(&id).is_none());
+    until(120_001).await;
+    wait_frozen(|| tasks.stall(&id).is_some()).await;
+    assert_eq!(tasks.stall(&id).unwrap().1.idle_ms, 120_001);
+    tokio::time::resume();
+    release_clock.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+    if let Some(tx) = pending_answer {
+        early(tx);
     }
     timeout(Duration::from_secs(5), diagnosed.notified())
         .await
@@ -14025,6 +14095,7 @@ async fn child_recovery(path: StallPath) {
     ctrl.wait_agent(1000, &cancel).await.unwrap();
     let result = worker_result(&f, "aborted").await;
     let record = tasks.record_snapshot(&id).unwrap();
+    let book = child_observation_book(&f, &worker.session_id);
     let parent = f.root_chat.items().await.unwrap();
     let requests = f.child_probes.lock().unwrap()["default"][0].captured_requests();
     let residual_pids: Vec<_> = [pid, -group]
@@ -14071,18 +14142,32 @@ async fn child_recovery(path: StallPath) {
     );
     assert_eq!(tool_result_by_id(submitted, &stops[0].id).ok, Some(true));
     assert_eq!(parent_interventions(&parent), 0);
-    assert_eq!(observations(&record, &result), 1, "{record:?}");
-    assert!(verified_stop(&record, &result, &parent), "{record:?}");
+    assert_eq!(observations(&record, &result, &book), 1, "{record:?}");
+    assert!(
+        verified_stop(&record, &result, &parent, &book),
+        "{record:?}"
+    );
     assert_eq!(tasks.record_snapshots().len(), 1);
+    let mut duplicate = book.clone();
+    let mut repeated =
+        duplicate.submissions[&record.observed.as_ref().unwrap().anchor.request_id].clone();
+    duplicate.high_water += 1;
+    repeated.anchor.submit_seq = duplicate.high_water;
+    repeated.anchor.request_id.push_str("-duplicate");
+    duplicate
+        .submissions
+        .insert(repeated.anchor.request_id.clone(), repeated);
+    assert_eq!(observations(&record, &result, &duplicate), 2);
+    assert!(!verified_stop(&record, &result, &parent, &duplicate));
     let mut missing = record.clone();
     missing.observed = None;
-    assert!(!verified_stop(&missing, &result, &parent));
+    assert!(!verified_stop(&missing, &result, &parent, &book));
     missing.tail_preview = "kill_task stopped; observed".into();
-    assert!(!verified_stop(&missing, &result, &parent));
+    assert!(!verified_stop(&missing, &result, &parent, &book));
     if path == StallPath::AlertInReminder {
-        assert_rescue_rejected(&record, &result, parent.to_vec());
+        assert_rescue_rejected(&record, &result, parent.to_vec(), &book);
     }
     let mut failed = record;
     failed.cleanup_unconfirmed = true;
-    assert!(!verified_stop(&failed, &result, &parent));
+    assert!(!verified_stop(&failed, &result, &parent, &book));
 }

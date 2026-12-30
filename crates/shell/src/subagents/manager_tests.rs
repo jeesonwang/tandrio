@@ -22691,3 +22691,63 @@ fn bg_contract_invalidated_report_late_stream() {
         Some("new")
     );
 }
+
+#[tokio::test]
+async fn bg_p0_parent_wait_keeps_child_exit_unobserved() {
+    let (h, sid) = idle_worker_for_human_start(completed_text_response("unexpected wake")).await;
+    let manager = &h.manager;
+    let turn = manager.snapshot(&sid).unwrap().last_turn_id.unwrap();
+    let tasks = manager.shared.live_handles.lock().unwrap()[&sid]
+        .handle
+        .as_ref()
+        .unwrap()
+        .tasks()
+        .unwrap();
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "verify".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    assert!(manager
+        .running_descendant_task_ids()
+        .contains(&(sid.clone(), id.clone())));
+    tasks
+        .commit_terminal(&id, tools::TerminationReason::Exited(7), false, false, None)
+        .unwrap();
+
+    // Consume the published result and the parent's wait cursor. Neither can
+    // discharge an ordinary task that terminated in the idle child's registry.
+    let waited = manager
+        .wait_agent(&h.root_id, Some(1000), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        !waited.timed_out && waited.message.contains("/root/worker"),
+        "{waited:?}"
+    );
+    manager
+        .drainer_for_session(&h.root_id)
+        .drain_ready(false, false, "")
+        .await
+        .unwrap();
+    let listed = manager.list_tree_tasks().await.unwrap();
+    let [entry] = listed.as_slice() else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(entry.id, id);
+    assert_eq!(entry.owner_session_id.as_ref(), Some(&sid));
+    assert_eq!(entry.owner_agent_path.as_deref(), Some("/root/worker"));
+    assert_eq!(
+        entry.confirmed_termination(),
+        Some(&tools::TerminationReason::Exited(7))
+    );
+    assert!(entry.observed.is_none());
+    let child = manager.snapshot(&sid).unwrap();
+    assert_eq!(child.last_turn_id, Some(turn));
+    assert!(child.active_turn_id.is_none());
+    let record = tasks.record_snapshot(&id).unwrap();
+    assert!(record.observed.is_none() && record.needs_model_delivery);
+    manager.shutdown_descendants().await.unwrap();
+}
