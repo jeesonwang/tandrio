@@ -2508,6 +2508,8 @@ struct ClockBackend {
 }
 
 struct ClockHandle {
+    exit_on_recheck: bool,
+    exited: Notify,
     // Pending -> first due sample -> exit recheck -> remote output available.
     snapshot_recheck: Option<(bool, AtomicUsize)>,
     trusted_start: Option<tokio::time::Instant>,
@@ -2538,7 +2540,7 @@ impl CommandHandle for ClockHandle {
             })
             .await;
         }
-        tokio::select! {
+        let code = tokio::select! {
             _ = std::future::poll_fn(|_| {
                 if let Some((_, phase)) = &self.snapshot_recheck {
                     use std::sync::atomic::Ordering::SeqCst;
@@ -2546,11 +2548,12 @@ impl CommandHandle for ClockHandle {
                 }
                 std::task::Poll::<()>::Pending
             }) => unreachable!(),
-            _ = tokio::time::sleep_until(self.end) => {},
-            _ = self.killed.cancelled() => {},
-        }
+            _ = self.exited.notified() => 7,
+            _ = tokio::time::sleep_until(self.end) => 0,
+            _ = self.killed.cancelled() => 0,
+        };
         Ok(tools::CommandExit {
-            code: Some(0),
+            code: Some(code),
             signal: None,
             timed_out: false,
             cancelled: self.killed.is_cancelled(),
@@ -2563,6 +2566,12 @@ impl CommandHandle for ClockHandle {
             use std::sync::atomic::Ordering::SeqCst;
             if self.snapshot_start.unwrap().elapsed() >= Duration::from_secs(120) {
                 if phase.load(SeqCst) == 2 {
+                    if self.exit_on_recheck {
+                        // The exit poll has just returned Pending. Complete the
+                        // process and return unchanged output in this same poll.
+                        self.exited.notify_one();
+                        return Ok(out);
+                    }
                     if *slow && !self.killed.is_cancelled() {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
@@ -2644,6 +2653,8 @@ impl CommandBackend for ClockBackend {
             });
         }
         Ok(Arc::new(ClockHandle {
+            exit_on_recheck: spec.command == "snapshot-exit",
+            exited: Notify::new(),
             trusted_start: (spec.command == "trusted").then_some(start),
             resume,
             snapshot_start: spec.command.starts_with("snapshot").then_some(start),
@@ -3015,4 +3026,24 @@ async fn bg_p0_clock_snapshot_recheck_cannot_extend_foreground_limit() {
     assert_eq!(start.elapsed().as_millis(), 120500);
     assert!(result.ok && !result.prompt_text.contains("wait_reason: suspected_stall"));
     assert_eq!(tool.tasks.known_ids().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_final_snapshot_makes_exit_ready() {
+    let (tool, context, _) = clock_tool();
+    let mut args = clock_args("snapshot-exit");
+    args.block_until_ms = Some(200000);
+    let start = tokio::time::Instant::now();
+    let result = tool.run(&context, args).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(120));
+    assert!(
+        !result.ok && result.prompt_text.contains("exit: 7"),
+        "{}",
+        result.prompt_text
+    );
+    assert!(!result.prompt_text.contains("suspected_stall"));
+    assert!(!result.prompt_text.contains("task_id:"));
+    assert!(tool.tasks.known_ids().is_empty());
+    assert!(!tool.tasks.has_active_tasks());
+    assert_eq!(tool.tasks.undelivered_count(), 0);
 }

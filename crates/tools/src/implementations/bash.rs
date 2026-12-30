@@ -2112,6 +2112,12 @@ impl BashTool {
                             _ = tokio::time::sleep_until(deadline_at) => break BlockStep::Deadline,
                             sample = OutputActivity::sample(spawned.as_ref()), if confirm_snapshot => {
                                 fg_sink.lock().unwrap().activity.as_mut().expect("foreground").update_sample(sample);
+                                // The snapshot itself may have made completion ready.
+                                tokio::select! {
+                                    biased;
+                                    exit = &mut completion => break BlockStep::Exited(exit),
+                                    _ = std::future::ready(()) => {}
+                                }
                             }
                             _ = tokio::time::sleep_until(block_at), if confirm_snapshot => trigger = Handoff::Limit,
                             _ = std::future::ready(()), if !confirm_snapshot => {}
