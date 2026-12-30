@@ -11,7 +11,7 @@ use super::commands::apply_setting_cycle_async;
 use super::overlay_build::{
     ephemeral_info, handle_subagent_copy_command, open_changes_overlay_or_text,
     session_operation_error, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
-    SkillToggleContext,
+    ModelTarget, SkillToggleContext,
 };
 use super::restore::RestoreCapture;
 use super::runtime::{
@@ -108,6 +108,9 @@ impl SessionRuntime {
     }
 
     fn same_adjacent_model_selection(left: &InputEvent, right: &InputEvent) -> bool {
+        if let (InputEvent::PickModel(left), InputEvent::PickModel(right)) = (left, right) {
+            return left == right;
+        }
         let (InputEvent::Line(left), InputEvent::Line(right)) = (left, right) else {
             return false;
         };
@@ -124,6 +127,13 @@ impl SessionRuntime {
     }
 
     fn same_model_selection_as_receipt(input: &InputEvent, receipt: &RouteReceipt) -> bool {
+        if let InputEvent::PickModel(token) = input {
+            return token.split_once('/')
+                == Some((
+                    receipt.resolved.route_name.as_str(),
+                    receipt.resolved.model.id.as_str(),
+                ));
+        }
         let InputEvent::Line(line) = input else {
             return false;
         };
@@ -290,28 +300,38 @@ impl SessionRuntime {
                 }
                 None
             }
-            InputEvent::Line(line) => {
+            InputEvent::Line(_)
+            | InputEvent::ComposerSubmit(_)
+            | InputEvent::PickModel(_)
+            | InputEvent::PickSmallModel(_)
                 if self.replace_phase.is_some()
-                    || delete_pending(&self.delete_rx, &self.after_cancel)
-                {
-                    session_operation_error(
-                        view,
-                        "session operation in progress. Wait for it to finish and try again.",
-                    );
-                    return None;
-                }
-                self.handle_line(line, view).await
+                    || delete_pending(&self.delete_rx, &self.after_cancel) =>
+            {
+                session_operation_error(
+                    view,
+                    "session operation in progress. Wait for it to finish and try again.",
+                );
+                None
             }
+            InputEvent::PickModel(_) | InputEvent::PickSmallModel(_)
+                if self.pending_rewind.is_some()
+                    || self.active_ask.is_some()
+                    || self.active_question.is_some() =>
+            {
+                None
+            }
+            InputEvent::PickModel(id) => {
+                self.apply_model_selection(Some(ModelTarget::Picker(id)), view)
+                    .await;
+                None
+            }
+            InputEvent::PickSmallModel(id) => {
+                self.apply_small_model_selection(id.map(ModelTarget::Picker), view)
+                    .await;
+                None
+            }
+            InputEvent::Line(line) => self.handle_line(line, view).await,
             InputEvent::ComposerSubmit(submission) => {
-                if self.replace_phase.is_some()
-                    || delete_pending(&self.delete_rx, &self.after_cancel)
-                {
-                    session_operation_error(
-                        view,
-                        "session operation in progress. Wait for it to finish and try again.",
-                    );
-                    return None;
-                }
                 self.handle_submission(submission, view, self.follow_up)
                     .await
             }

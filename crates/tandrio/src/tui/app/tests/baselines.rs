@@ -373,6 +373,93 @@ fn completed_reply_with_todos_across_the_rail_breakpoint() {
     assert!(buffer_has(&v, "Check the result"));
 }
 
+fn assert_project_status_row(v: &TuiView) {
+    let w = v.width;
+    if w >= 39 {
+        assert!(v.geometry.footer_area.height >= 2, "width {w}");
+    }
+    if v.geometry.footer_area.height < 2 {
+        assert_eq!(v.geometry.footer_area.height, 1);
+        assert_eq!(footer_row(v), v.geometry.footer_area.y);
+        return;
+    }
+    let row = visual_buffer_row(v, status_footer_row(v));
+    match w {
+        39 => assert_eq!(row.trim_end(), " Qwen3-Coder-30B-… · 7K/131K · tandrio"),
+        40 => assert_eq!(row.trim_end(), "  Qwen3-Coder-30B… · 7K/131K · tandrio"),
+        55 => assert_eq!(
+            row.trim_end(),
+            "  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio"
+        ),
+        77.. => assert_eq!(
+            row.trim_end(),
+            "  Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /work/projects/tandrio"
+        ),
+        _ => assert!(row.trim_end().width() <= usize::from(w)),
+    }
+}
+
+#[test]
+fn project_status_initial_40_columns() {
+    let mut v = view(40, 12);
+    v.draw().unwrap();
+    assert_project_status_row(&v);
+}
+
+#[test]
+fn project_status_initial_55_columns() {
+    let mut v = view(55, 14);
+    v.draw().unwrap();
+    assert_project_status_row(&v);
+}
+
+#[test]
+fn project_status_resize_round_trip() {
+    let draft = "补充测试";
+    let prepare = |v: &mut TuiView| {
+        todos(v);
+        v.handle_crossterm(Event::Paste(draft.into()));
+    };
+    let mut v = view(80, 24);
+    prepare(&mut v);
+    v.draw().unwrap();
+    let sizes = [
+        (20, 6),
+        (39, 12),
+        (40, 12),
+        (55, 14),
+        (77, 24),
+        (78, 24),
+        (80, 24),
+        (120, 36),
+    ];
+    for (w, h) in sizes.into_iter().chain(sizes.into_iter().rev().skip(1)) {
+        resize_view(&mut v, w, h);
+        let mut control = view(w, h);
+        control.cwd_disp.clear();
+        prepare(&mut control);
+        control.draw().unwrap();
+
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.geometry.input_area, control.geometry.input_area);
+        assert_eq!(v.geometry.footer_area, control.geometry.footer_area);
+        assert_eq!(v.geometry.transcript_area, control.geometry.transcript_area);
+        assert_eq!(v.geometry.rail_area, control.geometry.rail_area);
+        assert_eq!(v.geometry.rail_area.width > 0, w >= 78);
+        assert_eq!(
+            buffer_row(&v, footer_row(&v)),
+            buffer_row(&control, footer_row(&control))
+        );
+        assert_eq!(v.cwd_disp, "/work/projects/tandrio");
+        assert_eq!(v.input_text(), draft);
+        let inner = v.geometry.input_area.inner(Margin::new(1, 1));
+        let y = find_visual_row(&v, draft).expect("draft line");
+        v.test_backend_mut()
+            .assert_cursor_position(Position::new(inner.x + 2 + draft.width() as u16, y));
+        assert_project_status_row(&v);
+    }
+}
+
 #[test]
 fn streaming_queue_and_agent_keep_the_draft_across_resizes() {
     let mut v = view(80, 24);

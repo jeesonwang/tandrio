@@ -277,6 +277,10 @@ impl TuiView {
                                 active.provider.clone_from(&self.model_provider);
                             }
                         }
+                        // Row indices refer to the old catalog until the next draw.
+                        if self.overlays.model.is_some() {
+                            self.geometry.modal_row_hits.clear();
+                        }
                         self.overlays.model.is_some()
                     }
                     OverlayRefresh::Settings { .. } => self.overlays.settings.is_some(),

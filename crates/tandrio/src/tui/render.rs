@@ -320,8 +320,61 @@ struct StatusPiece {
     color: (u8, u8, u8),
 }
 
-/// Footer segments that fit in `width`, dropping branch, effort, provider prefix,
-/// cwd, then the bare id down to four columns, then tokens.
+fn footer_project_name(cwd: &str) -> Option<&str> {
+    let path = Path::new(cwd);
+    if path.has_root() && path.parent().is_none() {
+        return Some(cwd);
+    }
+    path.file_name()?.to_str()
+}
+
+fn has_visible_project_text(name: &str, shortened: bool) -> bool {
+    // A shortened name includes one generated ellipsis. Require a visible
+    // grapheme in addition to it, without stripping padding from real names.
+    let mut visible = name.graphemes(true).filter(|g| display_cols(g.trim()) > 0);
+    if shortened {
+        visible.nth(1).is_some()
+    } else {
+        visible.next().is_some()
+    }
+}
+
+fn fit_project_status(
+    model: &str,
+    tokens: &str,
+    project: &str,
+    width: usize,
+) -> Option<[String; 3]> {
+    let model_cols = display_cols(model);
+    let project_cols = display_cols(project);
+    if !has_visible_project_text(project, false) {
+        return None;
+    }
+    // Each nonempty segment before the project needs one separator.
+    let gaps = [model, tokens].iter().filter(|s| !s.is_empty()).count();
+    let separators = gaps * display_cols(" · ");
+    if model_cols + display_cols(tokens) + project_cols + separators <= width {
+        return Some([model.to_string(), tokens.to_string(), project.to_string()]);
+    }
+
+    let compact = tokens.replace(" / ", "/");
+    let budget = width.saturating_sub(display_cols(&compact) + separators);
+    let model_min = model_cols.min(12);
+    if budget < model_min + project_cols.min(4) {
+        return None;
+    }
+    let name = truncate_middle(project, budget - model_min);
+    if name != project && !has_visible_project_text(&name, true) {
+        return None;
+    }
+    let model = truncate_ellipsis(model, budget - display_cols(&name));
+    Some([model, compact, name])
+}
+
+/// Drop branch, effort and provider prefix before shortening the path to its
+/// last component. If it cannot share the row with a recognizable model,
+/// drop the directory, restore token spacing and shrink the model to four
+/// columns before shortening tokens.
 pub(crate) fn compose_status_line(
     theme: ThemePreference,
     input: &StatusLineInput<'_>,
@@ -391,15 +444,13 @@ pub(crate) fn compose_status_line(
     }
 
     if !input.cwd.is_empty() {
-        for budget in (0..display_cols(input.cwd)).rev() {
-            let next = truncate_middle(input.cwd, budget);
-            if next.is_empty() {
-                continue;
-            }
-            pieces[3].text = next;
-            if status_fits(&pieces, width) {
-                return status_line(theme, &pieces);
-            }
+        if let Some([model, usage, name]) = footer_project_name(input.cwd)
+            .and_then(|project| fit_project_status(bare, &tokens, project, width))
+        {
+            pieces[0].text = model;
+            pieces[2].text = usage;
+            pieces[3].text = name;
+            return status_line(theme, &pieces);
         }
         pieces[3].text.clear();
         if status_fits(&pieces, width) {
@@ -3673,7 +3724,7 @@ mod tests {
         );
         let text = status_text(&line);
         assert!(text.contains("12K / 256K"), "context disappeared: {text:?}");
-        assert!(text.contains('…'), "cwd should be truncated: {text:?}");
+        assert_eq!(text, "12K / 256K · tui");
         assert!(!text.contains(cwd), "{text:?}");
         assert!(line.width() <= 32, "{line:?}");
     }
@@ -3883,6 +3934,231 @@ mod tests {
         assert!(line.width() <= 80, "{line:?}");
     }
 
+    fn project_status_input() -> StatusLineInput<'static> {
+        StatusLineInput {
+            model_id: "Qwen3-Coder-30B-A3B-Instruct",
+            provider: "",
+            provider_count: 1,
+            effort: None,
+            used: Some(7_000),
+            window: Some(131_072),
+            threshold: 85,
+            cwd: "/work/projects/tandrio",
+            branch: None,
+        }
+    }
+
+    #[test]
+    fn project_status_width_boundaries() {
+        let input = project_status_input();
+        for (w, expected) in [
+            (0, ""),
+            (28, "Qwen3-Coder-30B… · 7K / 131K"),
+            (29, "Qwen3-Coder… · 7K/131K · t…io"),
+            (35, "Qwen3-Coder-30… · 7K/131K · tandrio"),
+            (36, "Qwen3-Coder-30B… · 7K/131K · tandrio"),
+            (37, "Qwen3-Coder-30B-… · 7K/131K · tandrio"),
+            (47, "Qwen3-Coder-30B-A3B-Instru… · 7K/131K · tandrio"),
+            (48, "Qwen3-Coder-30B-A3B-Instruct · 7K/131K · tandrio"),
+            (49, "Qwen3-Coder-30B-A3B-Instruct · 7K/131K · tandrio"),
+            (50, "Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio"),
+            (51, "Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio"),
+            (64, "Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · tandrio"),
+            (
+                65,
+                "Qwen3-Coder-30B-A3B-Instruct · 7K / 131K · /work/projects/tandrio",
+            ),
+        ] {
+            let line = compose_status_line(ThemePreference::Oscura, &input, w);
+            assert_eq!(status_text(&line), expected, "W={w}");
+            assert!(line.width() <= w);
+        }
+    }
+
+    #[test]
+    fn project_status_path_components() {
+        assert_eq!(footer_project_name(""), None);
+        assert_eq!(footer_project_name("a/.."), None);
+        assert_eq!(footer_project_name("~"), Some("~"));
+        assert_eq!(footer_project_name("/"), Some("/"));
+        #[cfg(windows)]
+        {
+            assert_eq!(footer_project_name(r"C:\"), Some(r"C:\"));
+            assert_eq!(footer_project_name(r"C:\work\tandrio\"), Some("tandrio"));
+        }
+        #[cfg(unix)]
+        assert_eq!(footer_project_name(r"/work/a\b"), Some(r"a\b"));
+
+        for cwd in ["", "/work/a/.."] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, 36);
+            assert_eq!(status_text(&line), "Qwen3-Coder-30B-A3B-Ins… · 7K / 131K");
+        }
+    }
+
+    #[test]
+    fn project_status_preserves_padding_only_for_visible_names() {
+        for (cwd, w, expected) in [
+            (
+                "/work/ project  ",
+                35,
+                "Qwen3-Coder… · 7K/131K ·  project  ",
+            ),
+            ("/work/ project  ", 29, "Qwen3-Coder-30B-… · 7K / 131K"),
+            ("/work/   ", 29, "Qwen3-Coder-30B-… · 7K / 131K"),
+        ] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, w);
+            assert_eq!(status_text(&line), expected, "{cwd:?} at W={w}");
+        }
+    }
+
+    #[test]
+    fn project_status_rejects_invisible_names_and_abbreviations() {
+        for cwd in [
+            "/work/\u{200b}项目甲  ",
+            "/work/ 项目甲  \u{200b}",
+            "/work/ \u{200b} ",
+            "/work/\u{301}项目甲  ",
+        ] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, 29);
+            assert_eq!(
+                status_text(&line),
+                "Qwen3-Coder-30B-… · 7K / 131K",
+                "{cwd:?}"
+            );
+        }
+        // A literal ellipsis is a filename, not a marker inserted by truncation.
+        for cwd in ["/work/…", "/work/\u{200b}甲", "/work/👩‍💻"] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, 29);
+            assert_eq!(piece_texts(&line)[2], cwd.strip_prefix("/work/").unwrap());
+        }
+    }
+
+    #[test]
+    fn project_status_paths_and_graphemes() {
+        for (cwd, w, expected) in [
+            ("~/work/tandrio/", 51, "tandrio"),
+            ("/tmp/tandrio", 51, "tandrio"),
+            ("~/工作/项目甲", 36, "项目甲"),
+            ("~/工作/项目甲", 30, "项…甲"),
+            ("/work/e\u{301} long name 👩‍💻", 29, "e\u{301}…👩‍💻"),
+            ("/work/projects/tandrio/crates", 51, "crates"),
+            (
+                "/work/projects/tandrio/crates",
+                120,
+                "/work/projects/tandrio/crates",
+            ),
+            ("~/work/tandrio/", 120, "~/work/tandrio/"),
+        ] {
+            let input = StatusLineInput {
+                cwd,
+                ..project_status_input()
+            };
+            let line = compose_status_line(ThemePreference::Oscura, &input, w);
+            assert_eq!(piece_texts(&line)[2], expected, "{cwd} at W={w}");
+            assert!(line.width() <= w);
+        }
+
+        let long_model = "模型👩‍💻-e\u{301}-".repeat(16);
+        let long_path = format!("/work/{}甲", "long 项目👩‍💻 ".repeat(12));
+        for cwd in [
+            "~/work/tandrio/",
+            "/tmp/tandrio",
+            "~/工作/项目甲",
+            "/work/e\u{301} long name 👩‍💻",
+            "/work/projects/tandrio/crates",
+            &long_path,
+        ] {
+            for model_id in [project_status_input().model_id, &long_model] {
+                let input = StatusLineInput {
+                    model_id,
+                    cwd,
+                    ..project_status_input()
+                };
+                for w in 0..=120 {
+                    let line = compose_status_line(ThemePreference::Oscura, &input, w);
+                    assert!(line.width() <= w, "{cwd} at W={w}: {line:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn project_status_optional_segments() {
+        let render = |input, w| compose_status_line(ThemePreference::Oscura, &input, w);
+        let input = StatusLineInput {
+            model_id: "m",
+            ..project_status_input()
+        };
+        let line = render(input, 24);
+        assert_eq!(status_text(&line), "m · 7K / 131K · tandrio");
+
+        let input = StatusLineInput {
+            model_id: "",
+            ..project_status_input()
+        };
+        let line = render(input, 20);
+        assert_eq!(status_text(&line), "7K / 131K · tandrio");
+
+        let input = StatusLineInput {
+            used: Some(0),
+            ..project_status_input()
+        };
+        let line = render(input, 36);
+        assert_eq!(piece_texts(&line)[1], "0/131K");
+
+        let input = StatusLineInput {
+            window: None,
+            ..project_status_input()
+        };
+        let line = render(input, 36);
+        assert_eq!(piece_texts(&line)[1], "7K");
+
+        let input = StatusLineInput {
+            used: None,
+            ..project_status_input()
+        };
+        let line = render(input, 36);
+        assert_eq!(piece_texts(&line).len(), 2);
+        assert_eq!(piece_texts(&line)[1], "tandrio");
+        assert!(!status_text(&line).contains('/'));
+        assert_eq!(status_text(&line), piece_texts(&line).join(" · "));
+    }
+
+    #[test]
+    fn project_status_colors() {
+        let render = |used| {
+            let input = StatusLineInput {
+                used: Some(used),
+                window: Some(100),
+                ..project_status_input()
+            };
+            compose_status_line(ThemePreference::Oscura, &input, 36)
+        };
+        let warm = render(85);
+        let hot = render(95);
+        assert_eq!(span_fg(&warm, "85/100"), rgb(WRITING));
+        assert_eq!(span_fg(&hot, "95/100"), rgb(ACCENT_ERROR));
+        assert_eq!(span_fg(&hot, "tandrio"), rgb(TOOL_PATH));
+        assert_eq!(span_fg(&hot, " · "), rgb(DIM));
+        assert_eq!(hot.spans[0].style.fg, Some(rgb(ACCENT_PRIMARY)));
+    }
+
     #[test]
     fn status_line_drops_in_spec_order() {
         let full = sample(120);
@@ -3934,16 +4210,10 @@ mod tests {
         let cwd_parts = piece_texts(&cwd_line);
         assert_eq!(cwd_parts[0], "instruct_model");
         assert_eq!(cwd_parts[1], "12K / 256K");
-        assert!(cwd_parts[2].contains('…'), "{cwd_parts:?}");
-        assert_ne!(cwd_parts[2], "~/work/ossp/tandrio");
+        assert_eq!(cwd_parts[2], "tandrio");
         assert!(!status_text(&cwd_line).contains("high"));
         assert!(!status_text(&cwd_line).contains("xisoft"));
         assert!(!status_text(&cwd_line).contains('⎇'));
-        let cwd_budget = cwd_width - display_cols("instruct_model · 12K / 256K · ");
-        assert_eq!(
-            cwd_parts[2],
-            truncate_middle("~/work/ossp/tandrio", cwd_budget)
-        );
 
         let bare_tokens_cols = display_cols("instruct_model · 12K / 256K");
         let model_width = bare_tokens_cols - 1;
