@@ -204,9 +204,12 @@ pub(crate) fn click_selection<'a>(
         text.push_str(&row.text);
     }
     let row = line(point.line)?;
-    let cell = point.column.checked_sub(row.display_start)?;
-    let (byte, _, _) = grapheme_selection(&row.text, cell, cell)?;
-    let word = word_at(&text, offsets[point.line - first] + byte)?;
+    let single = TextSelection {
+        anchor: point,
+        head: point,
+    };
+    let (bytes, _) = selected_segments(single, point.line, row, &[]).next()?;
+    let word = word_at(&text, offsets[point.line - first] + bytes.start)?;
     let point_at = |index: usize, local: usize| {
         let row = line(first + index)?;
         let (start, _) = row
@@ -250,33 +253,79 @@ pub(crate) fn selected_cell_range(
     line: usize,
     selectable: &SelectableLine,
 ) -> Option<Range<usize>> {
+    selected_segments(selection, line, selectable, &[])
+        .next()
+        .map(|(_, cells)| cells)
+}
+
+/// Pair copyable UTF-8 slices with their screen columns in one grapheme walk.
+/// Display-only decorations split a row into separate selection runs.
+pub(crate) fn selected_segments<'a>(
+    selection: TextSelection,
+    line: usize,
+    selectable: &'a SelectableLine,
+    omitted: &'a [Range<usize>],
+) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + 'a {
     let (start, end) = selection.ordered();
-    if line < start.line || line > end.line {
-        return None;
-    }
-    let width = UnicodeWidthStr::width(selectable.text.as_str());
-    if width == 0 {
-        return None;
-    }
-    let from = if line == start.line {
-        start.column.saturating_sub(selectable.display_start)
-    } else {
-        0
-    };
+    let from = if line == start.line { start.column } else { 0 };
     let through = if line == end.line {
-        end.column.saturating_sub(selectable.display_start)
+        end.column
     } else {
-        width.saturating_sub(1)
+        usize::MAX
     };
-    grapheme_selection(&selectable.text, from, through).map(|(_, _, cells)| {
-        cells.start.saturating_add(selectable.display_start)
-            ..cells.end.saturating_add(selectable.display_start)
+    let mut glyphs = selectable.text.grapheme_indices(true);
+    let mut column = selectable.display_start;
+    let mut skips = omitted.iter().peekable();
+    std::iter::from_fn(move || {
+        if line < start.line || line > end.line || column > through {
+            return None;
+        }
+        let mut first = None;
+        let mut last = None;
+        for (byte, glyph) in glyphs.by_ref() {
+            let left = column;
+            if left > through {
+                break;
+            }
+            column = column.saturating_add(UnicodeWidthStr::width(glyph));
+            if column <= from || column == left {
+                continue;
+            }
+            while skips.peek().is_some_and(|range| range.end <= byte) {
+                skips.next();
+            }
+            let byte_end = byte + glyph.len();
+            if skips.peek().is_some_and(|range| range.start < byte_end) {
+                if first.is_some() {
+                    break;
+                }
+                continue;
+            }
+            first.get_or_insert((byte, left));
+            last = Some((byte_end, column));
+        }
+        let (byte_start, cell_start) = first?;
+        let (byte_end, cell_end) = last?;
+        Some((byte_start..byte_end, cell_start..cell_end))
     })
 }
 
-pub(crate) fn selected_text<F>(selection: TextSelection, mut line_text: F) -> Option<String>
+pub(crate) fn selected_text<F>(selection: TextSelection, line_text: F) -> Option<String>
 where
     F: FnMut(usize) -> Option<SelectableLine>,
+{
+    selected_text_with_omissions(selection, line_text, |_| Vec::new())
+}
+
+/// Resolve screen cells to graphemes before removing display-only byte ranges.
+pub(crate) fn selected_text_with_omissions<F, G>(
+    selection: TextSelection,
+    mut line_text: F,
+    mut omit: G,
+) -> Option<String>
+where
+    F: FnMut(usize) -> Option<SelectableLine>,
+    G: FnMut(usize) -> Vec<Range<usize>>,
 {
     let (start, end) = selection.ordered();
     let mut selected = String::new();
@@ -292,48 +341,15 @@ where
             }
             continue;
         }
-        let from = if line == start.line {
-            start.column.saturating_sub(selectable.display_start)
-        } else {
-            0
-        };
-        let through = if line == end.line {
-            end.column.saturating_sub(selectable.display_start)
-        } else {
-            width.saturating_sub(1)
-        };
-        let (byte_start, byte_end, _) = grapheme_selection(&selectable.text, from, through)?;
-        if found {
-            selected.push_str(selectable.joiner.text());
+        let mut joiner = if found { selectable.joiner.text() } else { "" };
+        for (bytes, _) in selected_segments(selection, line, &selectable, &omit(line)) {
+            selected.push_str(joiner);
+            selected.push_str(&selectable.text[bytes]);
+            joiner = "";
+            found = true;
         }
-        selected.push_str(&selectable.text[byte_start..byte_end]);
-        found = true;
     }
     found.then_some(selected)
-}
-
-fn grapheme_selection(
-    text: &str,
-    from: usize,
-    through: usize,
-) -> Option<(usize, usize, Range<usize>)> {
-    if from > through {
-        return None;
-    }
-    let mut display_col = 0usize;
-    let mut first = None;
-    let mut last = None;
-    for (byte_start, grapheme) in text.grapheme_indices(true) {
-        let width = UnicodeWidthStr::width(grapheme);
-        let display_end = display_col.saturating_add(width);
-        if width > 0 && display_end > from && display_col <= through {
-            first.get_or_insert((byte_start, display_col));
-            last = Some((byte_start + grapheme.len(), display_end));
-        }
-        display_col = display_end;
-    }
-    let ((byte_start, cell_start), (byte_end, cell_end)) = (first?, last?);
-    Some((byte_start, byte_end, cell_start..cell_end))
 }
 
 #[cfg(test)]

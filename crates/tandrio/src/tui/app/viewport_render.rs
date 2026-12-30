@@ -245,11 +245,11 @@ impl TuiView {
         slots
             .iter()
             .enumerate()
-            .filter_map(|(row, slot)| {
-                let index = slot.line()?;
+            .filter_map(|(row, slot)| slot.line().map(|index| (row, index)))
+            .flat_map(|(row, index)| {
                 self.selection_cache()
                     .selected_cells(selection, index)
-                    .map(|cells| (row, cells))
+                    .map(move |cells| (row, cells))
             })
             .collect()
     }
