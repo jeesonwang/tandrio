@@ -457,6 +457,69 @@ fn stale_cancelled_row_does_not_drop_a_live_permission() {
 }
 
 #[test]
+fn rail7b1_marker_and_card_order() {
+    fn check(v: &mut TuiView, waiting: bool, live: bool) {
+        v.draw().unwrap();
+        let rail = v.geometry.rail_area;
+        let buf = v.test_backend().buffer();
+        let row = (rail.y..rail.bottom())
+            .map(|y| {
+                (rail.x..rail.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .replace(' ', "")
+            })
+            .find(|s| s.contains("验证重试"))
+            .expect("reviewer in rail");
+        assert_eq!(row.contains("◆验证重试"), waiting, "{row}");
+        assert_eq!(row.contains("approval"), waiting, "{row}");
+        assert_eq!(v.permission.is_some(), live);
+    }
+
+    for marker_first in [false, true] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = TuiView::headless_for_test(80, 36);
+        let mut agent = snapshot("/root/reviewer", AgentStatus::Running);
+        agent.task_line = Some("验证重试策略".into());
+        let (ask, mut rx) = child_ask("bash", "/root/reviewer");
+        let id = ask.prompt_id;
+        v.set_subagents(std::slice::from_ref(&agent));
+        check(&mut v, false, false);
+        agent.waiting_for_approval = true;
+        if marker_first {
+            v.set_subagents(std::slice::from_ref(&agent));
+            check(&mut v, true, false);
+            rt.answer_permission_action(id, crate::ui::PermissionAction::AllowOnce, &mut v);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        queue_permission_ask(&mut rt, &mut v, ask);
+        check(&mut v, marker_first, true);
+        if !marker_first {
+            v.set_subagents(std::slice::from_ref(&agent));
+            check(&mut v, true, true);
+        }
+        rt.publish_presented_permission(&v);
+        rt.answer_permission_action(id, crate::ui::PermissionAction::AllowOnce, &mut v);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            tools::ApprovalReply::Decision(PermissionDecision::Allow)
+        );
+        check(&mut v, true, false);
+        agent.waiting_for_approval = false;
+        v.set_subagents(std::slice::from_ref(&agent));
+        check(&mut v, false, false);
+        agent.status = AgentStatus::Completed;
+        agent.waiting_for_approval = true;
+        v.rail_subagent_group.toggle_filter(false);
+        v.set_subagents(&[agent]);
+        check(&mut v, false, false);
+    }
+}
+
+#[test]
 fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
     let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(80, 24);

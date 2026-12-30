@@ -49,6 +49,7 @@ pub(crate) enum RailControl {
 pub(crate) struct RailActivityGroupPlan {
     pub(crate) kind: RailGroupKind,
     pub(crate) total: Option<usize>,
+    pub(crate) active_count: usize,
     pub(crate) filter: RailFilter,
     pub(crate) expanded: bool,
     pub(crate) rows: Vec<RailActivityRow>,
@@ -78,8 +79,8 @@ impl RailActivityGroupPlan {
         if total == Some(0) && status.is_none() {
             return None;
         }
-        let active = rows.iter().any(RailActivityRow::is_active);
-        let expanded = state.expanded(active || total.is_none());
+        let active_count = rows.iter().filter(|row| row.is_active()).count();
+        let expanded = state.expanded(active_count > 0 || total.is_none());
         let rows = rows
             .into_iter()
             .filter(|r| state.filter == RailFilter::All || r.is_active())
@@ -87,6 +88,7 @@ impl RailActivityGroupPlan {
         Some(Self {
             kind,
             total,
+            active_count,
             filter: state.filter,
             expanded,
             rows,
