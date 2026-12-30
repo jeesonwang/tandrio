@@ -2189,6 +2189,16 @@ impl TaskRegistry {
         origin: StopOrigin,
         expected: Option<u64>,
     ) -> Result<KillOutcome, TaskProgress> {
+        self.kill_inner(id, origin, expected, false).await
+    }
+
+    async fn kill_inner(
+        &self,
+        id: &str,
+        origin: StopOrigin,
+        expected: Option<u64>,
+        turn_cleanup: bool,
+    ) -> Result<KillOutcome, TaskProgress> {
         if expected.is_some() {
             Self::sample_output(&Arc::downgrade(&self.inner), id).await;
         }
@@ -2212,6 +2222,17 @@ impl TaskRegistry {
                 return Ok(KillOutcome::AlreadyExited);
             }
             let current_status = *task.status.lock().expect("task status");
+            // Recheck under the same lock as the intent write. A waiter may
+            // have accepted a stop or seen the leader exit since selection.
+            if turn_cleanup
+                && (task.stop_intent.lock().expect("stop intent").is_some()
+                    || *task.phase.lock().expect("task phase") == TaskPhase::Draining
+                    || !task.origin_branch_active.load(Ordering::Acquire)
+                    || (task.cleanup_unconfirmed.load(Ordering::Acquire)
+                        && !matches!(current_status, TaskStatus::CleanupUnconfirmed { .. })))
+            {
+                return Ok(KillOutcome::Unconfirmed);
+            }
             // Check and record the stop intent in the same critical section as
             // append_log_chunk. A missing version cannot bypass a stale alert.
             if origin == StopOrigin::Model && (expected.is_some() || task.activity.stalls > 0) {
@@ -2384,6 +2405,104 @@ impl TaskRegistry {
             drop(attempt);
             KillOutcome::Unconfirmed
         }
+    }
+
+    /// Await a pending cleanup publication without requesting a process stop.
+    pub async fn wait_cleanup(&self, id: &str, deadline: Instant) {
+        let (mut rx, retry) = {
+            let inner = self.inner.lock().expect("task registry");
+            let Some(task) = inner.tasks.get(id) else {
+                return;
+            };
+            if !task.cleanup_unconfirmed.load(Ordering::Acquire)
+                || *task.phase.lock().expect("task phase") == TaskPhase::Terminal
+            {
+                return;
+            }
+            let retry = task
+                .handle
+                .as_ref()
+                .filter(|_| {
+                    task.stop_intent.lock().expect("stop intent").is_none()
+                        && matches!(
+                            *task.status.lock().expect("task status"),
+                            TaskStatus::CleanupUnconfirmed { .. }
+                        )
+                })
+                .map(|handle| {
+                    (
+                        handle.clone(),
+                        task.status.clone(),
+                        task.output.clone(),
+                        task.notify.clone(),
+                    )
+                });
+            (task.terminal_rx.clone(), retry)
+        };
+        if let Some((handle, status, output, notify)) = retry {
+            let _ = tokio::time::timeout_at(
+                deadline,
+                self.retry_external_cleanup(id, &handle, &status, &output, &notify),
+            )
+            .await;
+        }
+        let _ = tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some)).await;
+    }
+
+    /// Stop ordinary tasks launched by this turn without closing the registry.
+    pub async fn cleanup_turn(
+        &self,
+        owner: &str,
+        turn_id: &str,
+        generation: u64,
+        budget: Duration,
+    ) -> ShutdownCleanupReport {
+        let deadline = Instant::now() + budget;
+        let pending = {
+            let inner = self.inner.lock().expect("task registry");
+            inner
+                .tasks
+                .iter()
+                .filter(|(_, task)| {
+                    task.owner_session_id.as_deref() == Some(owner)
+                        && task.provenance.as_ref().is_some_and(|p| {
+                            p.started_turn_id == turn_id && p.generation == generation
+                        })
+                        && task.registration == TaskRegistration::background(false)
+                        && task.origin_branch_active.load(Ordering::Acquire)
+                        && *task.phase.lock().expect("task phase") != TaskPhase::Terminal
+                })
+                .map(|(id, task)| (id.clone(), task.terminal_rx.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut stops = tokio::task::JoinSet::new();
+        for (id, _) in &pending {
+            let registry = self.clone();
+            let id = id.clone();
+            stops.spawn(async move {
+                if Instant::now() < deadline {
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        registry.kill_inner(&id, StopOrigin::SessionClosed, None, true),
+                    )
+                    .await;
+                }
+            });
+        }
+        while stops.join_next().await.is_some() {}
+        let mut report = ShutdownCleanupReport::default();
+        for (id, mut rx) in pending {
+            let _ = tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some)).await;
+            let terminal = rx.borrow();
+            if terminal
+                .as_ref()
+                .is_none_or(|snap| snap.cleanup_unconfirmed)
+            {
+                report.timed_out |= terminal.is_none();
+                report.cleanup_unconfirmed_task_ids.push(id);
+            }
+        }
+        report
     }
 
     pub async fn kill_all(&self) {
@@ -3535,5 +3654,76 @@ mod tests {
         assert!(child2.try_wait().unwrap().is_none());
         let _ = child2.kill();
         let _ = child2.wait();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_hard_stop_scope() {
+        let tasks = TaskRegistry::new();
+        let add = |owner: &str, turn: &str, generation, detached, stopping| {
+            let mut task = registered_task("run", Default::default(), TaskStatus::Running);
+            task.provenance = Some(TaskOriginRef {
+                origin_session_id: "creator".into(),
+                origin_agent_path: "/root".into(),
+                started_turn_id: turn.into(),
+                generation,
+            });
+            task.owner_session_id = Some(owner.into());
+            task.registration.detached = detached;
+            if stopping {
+                *task.stop_intent.lock().unwrap() = Some(StopOrigin::User);
+            }
+            tasks.insert(task)
+        };
+        let active = add("s", "p", 1, false, false);
+        let other_turn = add("s", "q", 1, false, false);
+        let other_owner = add("peer", "p", 1, false, false);
+        let stale = add("s", "p", 2, false, false);
+        let service = add("s", "p", 1, true, false);
+        let stopping = add("s", "p", 1, false, true);
+        let drain = add("s", "p", 1, false, false);
+        tasks.transition_to_draining(&drain, TerminationReason::Exited(7));
+        let start = Instant::now();
+        let race = async {
+            tasks.stop_notify(&active).unwrap().notified().await;
+            tasks.commit_terminal(&active, TerminationReason::Exited(7), false, false, None);
+            tasks.commit_terminal(
+                &active,
+                TerminationReason::SessionClosed,
+                false,
+                false,
+                None,
+            );
+        };
+        let (report, ()) = tokio::join!(tasks.cleanup_turn("s", "p", 1, SHUTDOWN_BUDGET), race);
+        assert_eq!(start.elapsed(), SHUTDOWN_BUDGET);
+        assert!(report.timed_out);
+        assert_eq!(report.cleanup_unconfirmed_task_ids.len(), 2);
+        for id in [&drain, &stopping] {
+            assert!(report.cleanup_unconfirmed_task_ids.contains(id));
+        }
+        let signals = |id: &str| {
+            let notify = tasks.stop_notify(id).unwrap();
+            async move {
+                usize::from(
+                    tokio::time::timeout(Duration::ZERO, notify.notified())
+                        .await
+                        .is_ok(),
+                )
+            }
+        };
+        let other_turn_signals = signals(&other_turn).await;
+        let other_owner_signals = signals(&other_owner).await;
+        assert_eq!(other_turn_signals, 0);
+        assert_eq!(other_owner_signals, 0);
+        for id in [stale, service, stopping, drain] {
+            assert_eq!(signals(&id).await, 0);
+        }
+        let snap = tasks.record_snapshot(&active).unwrap();
+        assert_eq!(
+            snap.confirmed_termination(),
+            Some(&TerminationReason::Exited(7))
+        );
+        assert!(snap.observed.is_none());
+        assert!(tasks.reserve_capacity().is_ok());
     }
 }

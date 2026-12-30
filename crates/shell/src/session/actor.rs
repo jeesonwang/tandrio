@@ -2175,6 +2175,11 @@ impl SessionActor {
             || (matches!(request.candidate, TurnOutcome::Error { .. }) && cut.actions.is_empty())
         {
             CheckDecision::Allow
+        } else if request.cleanup_expired
+            && request.hard_stop.is_none()
+            && cut.pending_cleanup().is_some()
+        {
+            CheckDecision::Error(protocol::BackgroundReportReason::DeliveryError)
         } else if successful || request.hard_stop.is_some() {
             evaluate(
                 &request.turn,
@@ -2216,7 +2221,24 @@ impl SessionActor {
                     .into(),
             }
         } else if let Some(reason) = reason {
-            let diagnostic = background_verification_error(reason);
+            let mut diagnostic = background_verification_error(reason);
+            if reason == protocol::BackgroundReportReason::DeliveryError {
+                for entry in &report.unresolved {
+                    if entry.cleanup_unconfirmed
+                        || entry.termination_reason
+                            == Some(protocol::BackgroundReportTermination::Unknown)
+                    {
+                        let record = self.turn_ctx.bridge.tasks.record_snapshot(&entry.task_id);
+                        super::background_finish::append_unverified(
+                            &mut diagnostic,
+                            &entry.task_id,
+                            record.as_ref(),
+                            request.cleanup_expired
+                                && entry.phase != Some(protocol::BackgroundReportPhase::Terminal),
+                        );
+                    }
+                }
+            }
             match request.candidate {
                 TurnOutcome::Error { message } => TurnOutcome::Error {
                     message: format!("{message}\n{diagnostic}"),
@@ -5535,6 +5557,46 @@ impl SessionActor {
             .frozen
             .take()
             .expect("finished outcome always follows turn closure");
+        // The report and candidate were committed before cleanup. Only
+        // enrich the published failure with the subsequent registry facts.
+        let mut outcome = outcome;
+        if self.turn_ctx.finish_policy.blocks()
+            && matches!(
+                frozen.original_stop,
+                Some(
+                    protocol::BackgroundReportReason::MaxTurns
+                        | protocol::BackgroundReportReason::Stationarity
+                )
+            )
+        {
+            let tasks = &self.turn_ctx.bridge.tasks;
+            let cleanup = tasks
+                .cleanup_turn(
+                    &self.turn_ctx.executor_session_id,
+                    &frozen.key.prompt_id,
+                    frozen.key.generation,
+                    tools::SHUTDOWN_BUDGET,
+                )
+                .await;
+            if let (Some(report), TurnOutcome::Error { message }) = (&frozen.report, &mut outcome) {
+                for entry in &report.unresolved {
+                    let record = tasks.record_snapshot(&entry.task_id);
+                    let timed_out = cleanup.timed_out
+                        && cleanup
+                            .cleanup_unconfirmed_task_ids
+                            .contains(&entry.task_id)
+                        && record
+                            .as_ref()
+                            .is_none_or(|snap| snap.phase != tools::TaskPhase::Terminal);
+                    super::background_finish::append_unverified(
+                        message,
+                        &entry.task_id,
+                        record.as_ref(),
+                        timed_out,
+                    );
+                }
+            }
+        }
         let finalized = self.finalize_turn(frozen, outcome);
         let outcome = finalized.outcome.clone();
         if !run.is_synthetic_wake {

@@ -49,6 +49,17 @@ pub(super) struct TaskCheckSnapshot {
 }
 
 impl TaskCheckSnapshot {
+    pub(super) fn pending_cleanup(&self) -> Option<&str> {
+        self.report
+            .unresolved
+            .iter()
+            .find(|entry| {
+                entry.cleanup_unconfirmed
+                    && entry.phase != Some(protocol::BackgroundReportPhase::Terminal)
+            })
+            .map(|entry| entry.task_id.as_str())
+    }
+
     pub(super) fn push(
         &mut self,
         t: &TaskRecordSnapshot,
@@ -133,6 +144,46 @@ impl TaskCheckSnapshot {
             },
             content,
         }
+    }
+}
+
+/// Render only lifecycle fields from the live registry, never raw wait errors.
+pub(super) fn append_unverified(
+    message: &mut String,
+    id: &str,
+    record: Option<&TaskRecordSnapshot>,
+    timed_out: bool,
+) {
+    let _ = write!(message, "\nUnverified · {id} · ");
+    let Some(record) = record else {
+        message.push_str("task record unavailable");
+        return;
+    };
+    let entry = report_entry(record);
+    if let Some(reason) = entry.termination_reason {
+        if reason == BackgroundReportTermination::Unknown {
+            message.push_str("termination unknown");
+        } else {
+            let _ = write!(message, "{reason:?}");
+        }
+    } else {
+        let _ = write!(message, "{:?}", record.phase);
+    }
+    if let Some(code) = entry.exit_code {
+        let _ = write!(message, " exit {code}");
+    }
+    if let Some(signal) = entry.signal {
+        let _ = write!(message, " signal {signal}");
+    }
+    if timed_out {
+        message.push_str(" · cleanup unconfirmed (deadline reached)");
+    } else if entry.cleanup_unconfirmed {
+        message.push_str(" · cleanup unconfirmed");
+    } else if record.phase == TaskPhase::Terminal {
+        message.push_str(" · cleanup confirmed");
+    }
+    if entry.output_drain_incomplete {
+        message.push_str(" · output drain incomplete");
     }
 }
 
@@ -316,6 +367,15 @@ pub(super) fn evaluate(
         if let Some(reason) = stop {
             return Error(reason);
         }
+        // Terminal publication is immutable. A recovered failure eligible
+        // for a host notice instead has a delivery action.
+        if snapshot
+            .actions
+            .values()
+            .any(|action| *action == TaskAction::Wait(TaskPhase::Terminal))
+        {
+            return Error(BackgroundReportReason::DeliveryError);
+        }
         if limits.intervening || matches!(cause, CheckCause::Batch) {
             return Continue;
         }
@@ -407,6 +467,7 @@ pub struct BackgroundCheck {
     pub(super) hard_stop: Option<BackgroundReportReason>,
     pub(super) batch: bool,
     pub(super) block_limit_reached: bool,
+    pub(super) cleanup_expired: bool,
     pub(super) channel: ReportChannel,
 }
 
@@ -430,6 +491,7 @@ impl BackgroundCheck {
             hard_stop,
             batch: false,
             block_limit_reached: false,
+            cleanup_expired: false,
             channel: ReportChannel::Final,
         }
     }
@@ -638,7 +700,12 @@ mod tests {
         assert_eq!(failed.exit_code, Some(7));
         assert_eq!(failed.command_summary.as_deref(), Some("cargo test"));
         assert_eq!(failed.status, BackgroundReportStatus::Failed);
-        let decision = evaluate(&turn, &snap, &finish(1, "fixed"), &limits);
+        assert_eq!(
+            evaluate(&turn, &snap, &finish(1, "fixed"), &limits),
+            CheckDecision::Error(BackgroundReportReason::DeliveryError)
+        );
+        let pending = snapshot(&records[..3]);
+        let decision = evaluate(&turn, &pending, &finish(1, "fixed"), &limits);
         let CheckDecision::Remind(ref reminder) = decision else {
             panic!()
         };
@@ -659,7 +726,7 @@ mod tests {
         assert_eq!(
             evaluate(
                 &turn,
-                &snap,
+                &pending,
                 &finish(1, ""),
                 &TurnLimits {
                     intervening: true,

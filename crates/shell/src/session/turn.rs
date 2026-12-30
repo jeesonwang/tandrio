@@ -1497,6 +1497,7 @@ impl BackgroundWorker {
         directives: &mut ModelDirectives,
     ) -> Result<SafePointInjection, TurnOutcome> {
         let mut conflicts = 0;
+        let mut cleanup_deadline = None;
         let mut empty_interventions = 0;
         loop {
             let mut request = BackgroundCheck::finish(
@@ -1507,13 +1508,30 @@ impl BackgroundWorker {
                 boundary.hard_stop,
             );
             request.batch = boundary.batch;
+            request.cleanup_expired =
+                cleanup_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
             request.block_limit_reached = !boundary.batch
                 && effective_block_limit(ctx.finish_policy, ctx.max_turns)
                     .is_some_and(|limit| loop_turn_count >= limit);
             request.channel = boundary.channel;
             let (input, reminder, cut) = match ctx.check_background_turn(request, cancel).await {
                 BackgroundAnswer::ContinueInput(input) => (input, None, None),
-                BackgroundAnswer::ContinueWithEvidence(e) => (e.input, e.reminder, Some(e.cut)),
+                BackgroundAnswer::ContinueWithEvidence(e) => {
+                    if ctx.finish_policy.blocks() {
+                        if let Some(id) = e.cut.pending_cleanup() {
+                            // Recheck after publication or deadline, without
+                            // sampling, reserving a reminder or holding actor locks.
+                            let deadline = *cleanup_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + tools::SHUTDOWN_BUDGET
+                            });
+                            tokio::select! {
+                                _=cancel.cancelled()=>return Err(TurnOutcome::Cancelled),
+                                _=ctx.bridge.tasks.wait_cleanup(id,deadline)=>continue,
+                            }
+                        }
+                    }
+                    (e.input, e.reminder, Some(e.cut))
+                }
                 BackgroundAnswer::Interrupted => return Err(TurnOutcome::Cancelled),
                 BackgroundAnswer::Failed(message) => return Err(TurnOutcome::Error { message }),
                 BackgroundAnswer::Ready(ticket) => match ctx

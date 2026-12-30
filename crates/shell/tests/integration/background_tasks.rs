@@ -4703,3 +4703,202 @@ async fn bg_p0_headless_bound_only_after_block() {
         }
     }
 }
+
+#[tokio::test]
+async fn bg_p0_hard_stop_scope() {
+    use protocol::BackgroundReportReason::{MaxTurns, Stationarity};
+    for original_reason in [MaxTurns, Stationarity] {
+        let mut script = vec![completed_with_calls(
+            "",
+            vec![tool_call(
+                "start",
+                "bash",
+                r#"{"command":"ps -o pgid= -p $$ > group; sleep 60","block_until_ms":0}"#,
+            )],
+        )];
+        let count = if original_reason == MaxTurns { 1 } else { 16 };
+        let mut replies = Vec::new();
+        for _ in 0..count {
+            let (tx, events) = oneshot::channel();
+            let started = Arc::new(Notify::new());
+            replies.push((started.clone(), tx));
+            script.push(ScriptedResponse::DeferredEvents { started, events });
+        }
+        let s = spawn_bounded(
+            script,
+            headless_wiring(),
+            Some(if original_reason == MaxTurns { 2 } else { 20 }),
+        )
+        .await;
+        let receipt = s.handle.subscribe_turn_report("hard");
+        let provide = async {
+            for (i, (started, tx)) in replies.into_iter().enumerate() {
+                started.notified().await;
+                let id = s.handle.tasks().unwrap().running_snapshots()[0].id.clone();
+                while std::fs::read_to_string(s.cwd.join("group"))
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                tx.send(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        "",
+                        vec![tool_call(
+                            &format!("poll-{i}"),
+                            "get_task_output",
+                            &serde_json::json!({"task_id":id,"timeout":0}).to_string(),
+                        )],
+                    ),
+                }])
+                .unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        let out = tokio::select! {out=prompt_and_wait(&s.handle,"hard","run")=>out,_=provide=>unreachable!()};
+        let group: i32 = std::fs::read_to_string(s.cwd.join("group"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(group > 1);
+        // SAFETY: signal zero only probes the process group for existence.
+        let gone = unsafe { libc::kill(-group, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        let frozen = &report.unresolved[0];
+        let actual = s
+            .handle
+            .tasks()
+            .unwrap()
+            .record_snapshot(&frozen.task_id)
+            .unwrap();
+        s.close().await;
+        assert!(gone, "process group {group} survived hard stop");
+        assert_eq!(report.reason, Some(original_reason));
+        assert_eq!(frozen.phase, Some(protocol::BackgroundReportPhase::Running));
+        assert_eq!(frozen.termination_reason, None);
+        assert_eq!(
+            actual.confirmed_termination(),
+            Some(&TerminationReason::SessionClosed)
+        );
+        assert!(actual.observed.is_none());
+        assert!(
+            matches!(&out,TurnOutcome::Error{message} if message.contains(&actual.id) && message.contains("SessionClosed") && message.contains("Unverified")),
+            "{out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bg_p0_unconfirmed_exit() {
+    for cleanup in [false, true] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let first = ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: release.clone(),
+            response: Box::new(completed_text("done")),
+        };
+        let s = spawn_bounded(
+            vec![first, completed_text("again")],
+            headless_wiring(),
+            Some(2),
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let tasks = s.handle.tasks().unwrap();
+        let exit = async {
+            started.notified().await;
+            tasks.commit_terminal(
+                &id,
+                if cleanup {
+                    TerminationReason::Exited(7)
+                } else {
+                    TerminationReason::Unknown
+                },
+                cleanup,
+                false,
+                None,
+            );
+            release.notify_one();
+        };
+        let receipt = s.handle.subscribe_turn_report("lost");
+        let (out, ()) = tokio::join!(prompt_and_wait(&s.handle, "lost", "verify"), exit);
+        let report = s
+            .handle
+            .receive_turn_report(receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        s.close().await;
+        assert_eq!(s._probe.captured_requests().len(), 1);
+        assert_eq!(report.unresolved[0].task_id, id);
+        assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+        let detail = if cleanup {
+            "cleanup unconfirmed"
+        } else {
+            "termination unknown"
+        };
+        assert!(
+            matches!(&out,TurnOutcome::Error{message} if message.contains("Unverified") && message.contains(detail) && message.contains(&id)),
+            "{out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bg_p0_unconfirmed_pending_cleanup() {
+    for recover in [false, true] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let first = ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: release.clone(),
+            response: Box::new(completed_text("done")),
+        };
+        let s = spawn_bounded(
+            vec![first, completed_text("observed failure")],
+            headless_wiring(),
+            Some(2),
+        )
+        .await;
+        let id = ordinary_running(&s.handle);
+        let tasks = s.handle.tasks().unwrap();
+        let start = tokio::time::Instant::now();
+        let settle = async {
+            started.notified().await;
+            tasks.transition_to_draining(&id, TerminationReason::Exited(7));
+            tasks.mark_cleanup_unconfirmed(&id);
+            release.notify_one();
+            if recover {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                tasks.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+            }
+        };
+        let (out, ()) = tokio::join!(prompt_and_wait(&s.handle, "pending", "verify"), settle);
+        let elapsed = start.elapsed();
+        let observed = tasks.record_snapshot(&id).unwrap().observed;
+        s.close_with_test_task(&id).await;
+        if recover {
+            assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+            assert!(observed.is_some());
+            assert_eq!(s._probe.captured_requests().len(), 2);
+        } else {
+            assert!(elapsed < tools::SHUTDOWN_BUDGET + Duration::from_secs(1));
+            assert!(
+                matches!(&out,TurnOutcome::Error{message} if message.contains(&id) && message.contains("Unverified") && message.contains("cleanup unconfirmed")),
+                "{out:?}"
+            );
+            assert!(observed.is_none());
+            assert_eq!(s._probe.captured_requests().len(), 1);
+        }
+    }
+}
