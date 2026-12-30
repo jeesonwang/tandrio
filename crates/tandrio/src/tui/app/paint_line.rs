@@ -32,6 +32,7 @@ pub(super) fn paint_entry_line(
         .into_iter()
         .map(|span| {
             let text = if span.style.role == SpanRole::ToolIndicator
+                && span.text != "!"
                 && !header.is_some_and(|header| header.group)
             {
                 "◆".to_string()

@@ -1559,6 +1559,49 @@ fn offscreen_live_thought_does_not_drive_diamond_animation() {
 }
 
 #[test]
+fn records_5a_failed_run_frame() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "Check retry policy\n$ cargo test retry".into(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        ok: false,
+        outcome: InvocationOutcome::Failed,
+        summary: "Check retry policy\n$ cargo test retry".into(),
+        preview: "exit: 101".into(),
+        preview_truncated: false,
+        display: None,
+    });
+    for (key, selected, expanded) in [
+        (None, false, true),
+        (Some(KeyCode::Tab), true, true),
+        (Some(KeyCode::Left), true, false),
+        (Some(KeyCode::Right), true, true),
+    ] {
+        if let Some(key) = key {
+            v.handle_crossterm(key_code(key));
+        }
+        v.draw().unwrap();
+        let y = find_row(&v, "Check retry policy").unwrap();
+        assert!(
+            buffer_row(&v, y).trim_start().starts_with("! Run"),
+            "{}",
+            buffer_row(&v, y)
+        );
+        assert_eq!(
+            fg_of_text(&v, y, "!"),
+            paint_bash_diamond_at(ToolStatus::Failed, selected, v.animation_tick, expanded)
+        );
+        assert_eq!(find_row(&v, "exit: 101").is_some(), expanded);
+    }
+}
+
+#[test]
 fn unselected_finished_bash_diamond_is_green() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.apply_event(&SessionEvent::ToolStarted {

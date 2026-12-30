@@ -1984,6 +1984,31 @@ fn edit_header_display<'a>(
     }
 }
 
+fn completed_update(name: &str, edit: &EditDisplay, status: ToolStatus) -> bool {
+    matches!(name, "edit_file" | "write_file")
+        && status == ToolStatus::Ok
+        && edit.kind == EditKind::Update
+        && !edit.hunks.is_empty()
+        && edit.preview.is_none()
+        && !edit.prior_existence_unknown
+}
+
+fn collapsed_edit_path(path: &str, budget: usize) -> String {
+    let mut cols = display_cols(path);
+    if cols <= budget {
+        return path.to_owned();
+    }
+    let mut tail = path;
+    while let Some((parent, rest)) = tail.split_once('/') {
+        cols = cols.saturating_sub(display_cols(parent) + 1);
+        tail = rest;
+        if cols + 2 <= budget {
+            return format!("…/{tail}");
+        }
+    }
+    truncate_middle(tail, budget)
+}
+
 fn painted_edit_header(
     name: &str,
     edit: &EditDisplay,
@@ -1992,7 +2017,6 @@ fn painted_edit_header(
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
-    let path = file_header_path(&edit.path, collapsed, cwd);
     let suffix = status_suffix_span(status);
     // Diffstat belongs on the collapsed one-liner. An expanded diff already
     // shows the change, and a create preview has no counts to report.
@@ -2011,10 +2035,19 @@ fn painted_edit_header(
         } else {
             0
         };
-    let path = if collapsed {
-        truncate_middle(&path, width.saturating_sub(reserved))
+    let budget = width.saturating_sub(reserved);
+    let path = if collapsed
+        && completed_update(name, edit, status)
+        && !(Path::new(&edit.path).is_absolute() && cwd.is_none())
+    {
+        collapsed_edit_path(&file_header_path(&edit.path, false, cwd), budget)
     } else {
-        path
+        let path = file_header_path(&edit.path, collapsed, cwd);
+        if collapsed {
+            truncate_middle(&path, budget)
+        } else {
+            path
+        }
     };
     let leading = vec![
         indicator_span(),
@@ -2105,7 +2138,12 @@ fn painted_tool_status_header(
     } else {
         header.to_string()
     };
-    let mut leading = vec![indicator_span(), md_plain(" "), verb_span(name)];
+    let indicator = if name == "bash" && status == ToolStatus::Failed {
+        md_role("!", SpanRole::ToolIndicator)
+    } else {
+        indicator_span()
+    };
+    let mut leading = vec![indicator, md_plain(" "), verb_span(name)];
     if !body.is_empty() {
         leading.push(md_plain("  "));
         leading.push(md_plain(body));
@@ -2447,6 +2485,22 @@ fn painted_mcp_header(header: &str, status: ToolStatus, width: usize) -> Vec<Pai
     painted_single_header(spans, status, width)
 }
 
+fn bash_hidden_marker(hidden: usize, available: usize) -> Option<String> {
+    if available == 0 {
+        return None;
+    }
+    let unit = if hidden == 1 { "row" } else { "rows" };
+    let short = format!("… {hidden} {unit}");
+    let cols = display_cols(&short);
+    if cols + " hidden".len() <= available {
+        Some(format!("{short} hidden"))
+    } else if cols <= available {
+        Some(short)
+    } else {
+        Some("…".into())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_tool_output(
     name: &str,
@@ -2462,7 +2516,8 @@ fn paint_tool_output(
     let RenderContext { width, cwd } = context;
     let (_, command) = split_tool_header(name, summary, display);
     let body_frame = opts.frame;
-    let output_width = width.saturating_sub(body_frame.cols()).max(1);
+    let available = width.saturating_sub(body_frame.cols());
+    let output_width = available.max(1);
     let body = render_tool_body(RenderToolContext {
         name,
         display,
@@ -2568,12 +2623,19 @@ fn paint_tool_output(
             continue;
         }
         if hidden > 0 && content_index == head_count {
-            lines.push(framed_tool_marker(
-                format!("… +{hidden} lines"),
-                status,
-                Some(marker_offset..marker_offset),
-                body_frame,
-            ));
+            let marker = if name == "bash" {
+                bash_hidden_marker(hidden, available)
+            } else {
+                Some(format!("… +{hidden} lines"))
+            };
+            if let Some(marker) = marker {
+                lines.push(framed_tool_marker(
+                    marker,
+                    status,
+                    Some(marker_offset..marker_offset),
+                    body_frame,
+                ));
+            }
         }
         if hidden == 0 || content_index < head_count || content_index >= tail_start {
             lines.push(framed_tool_body_line(
@@ -3542,7 +3604,118 @@ mod tests {
     }
 
     #[test]
-    fn edit_path_is_workspace_relative_when_expanded_and_basename_when_collapsed() {
+    fn records_5a_paths() {
+        let header = |path: &str, width, cwd| {
+            let mut entry = edit_fixture(true, 2);
+            let TranscriptEntry::Tool {
+                display: Some(ToolDisplayData::Edit(data)),
+                ..
+            } = &mut entry
+            else {
+                unreachable!()
+            };
+            data.path = path.into();
+            data.deletions = 1;
+            let rows = render_entry_painted_with_cwd(&entry, width, cwd);
+            assert_eq!(rows.len(), 1);
+            painted_text(&rows[0])
+        };
+        let cwd = Some(Path::new("/workspace"));
+        let src = "/workspace/src/http/retry.rs";
+        assert_eq!(header(src, 36, cwd), "◆ Edit  src/http/retry.rs  +2/-1");
+        assert_eq!(
+            header("/workspace/tests/http/retry.rs", 36, cwd),
+            "◆ Edit  tests/http/retry.rs  +2/-1"
+        );
+        assert_eq!(header(src, 30, cwd), "◆ Edit  …/http/retry.rs  +2/-1");
+        assert_eq!(header(src, 36, None), "◆ Edit  retry.rs  +2/-1");
+        let special = "/workspace/目录/e\u{301}👩‍💻\t.rs";
+        let full = header(special, 80, cwd);
+        assert_eq!(full, "◆ Edit  目录/e\u{301}👩\\u{200d}💻\\t.rs  +2/-1");
+        for width in 17..40 {
+            let line = header(special, width, cwd);
+            assert!(
+                display_cols(&line) <= width && !line.chars().any(char::is_control),
+                "{line:?}"
+            );
+        }
+        let failed = render_entry_painted_with_cwd(&cancelled_edit_fixture(true), 36, cwd);
+        assert_eq!(painted_text(&failed[0]), "◆ Edit  CHANGELOG.md failed");
+    }
+
+    #[test]
+    fn records_5a_bash_status() {
+        let model = bash_entry("Check retry policy\n$ cargo test retry", "exit: 101", false);
+        let mut entry = model.entries()[0].clone();
+        for collapsed in [false, true] {
+            for (status, expected) in [
+                (ToolStatus::Failed, "! Run  Check retry policy"),
+                (
+                    ToolStatus::AwaitingApproval,
+                    "◆ Run  Check retry policy awaiting approval",
+                ),
+                (ToolStatus::Denied, "◆ Run  Check retry policy denied"),
+            ] {
+                let TranscriptEntry::Tool {
+                    status: state,
+                    collapsed: fold,
+                    ..
+                } = &mut entry
+                else {
+                    unreachable!()
+                };
+                *state = status;
+                *fold = collapsed;
+                let rows = render_entry_painted(&entry, 80);
+                assert_eq!(painted_text(&rows[0]), expected);
+                assert!(!rows[0].selectable.as_ref().unwrap().text.contains('!'));
+                if !collapsed && status == ToolStatus::Failed {
+                    assert!(rows
+                        .iter()
+                        .any(|line| painted_text(line).contains("exit: 101")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn records_5a_marker_width() {
+        for (hidden, available, expected) in [
+            (12, 16, Some("… 12 rows hidden")),
+            (12, 15, Some("… 12 rows")),
+            (1, 7, Some("… 1 row")),
+            (12, 8, Some("…")),
+            (12, 0, None),
+        ] {
+            let output = vec!["x"; 8 + hidden].join("\n");
+            let model = bash_entry("w", &output, false);
+            let rows = render_entry_painted(&model.entries()[0], available + 2);
+            let marker = rows
+                .iter()
+                .map(painted_text)
+                .find(|row| row.starts_with('…'));
+            assert_eq!(marker.as_deref(), expected, "{available} cells");
+        }
+    }
+
+    #[test]
+    fn records_5a_wrapped_hidden_rows() {
+        // Two rail cells leave 18 content cells per row.
+        for (count, marker) in [(8, None), (9, Some("… 1 row hidden"))] {
+            let model = bash_entry("wrap", &"x".repeat(count * 18), false);
+            let rows = render_entry(&model.entries()[0], 20);
+            assert_eq!(rows.iter().filter(|line| line.contains("xxxxx")).count(), 8);
+            assert_eq!(
+                rows.iter()
+                    .find(|line| line.contains('…'))
+                    .map(|s| s.trim_start_matches('│').trim()),
+                marker
+            );
+        }
+    }
+
+    #[test]
+    fn edit_path_is_workspace_relative_when_expanded_and_collapsed() {
         let mut entry = edit_fixture(false, 6);
         if let TranscriptEntry::Tool {
             display: Some(ToolDisplayData::Edit(data)),
@@ -3559,7 +3732,10 @@ mod tests {
             *collapsed = true;
         }
         let collapsed = render_entry_painted_with_cwd(&entry, 100, Some(Path::new("/workspace")));
-        assert_eq!(painted_text(&collapsed[0]), "◆ Edit  progress.md  +6/-0");
+        assert_eq!(
+            painted_text(&collapsed[0]),
+            "◆ Edit  docs/guide/progress.md  +6/-0"
+        );
     }
 
     #[test]
@@ -4590,7 +4766,7 @@ mod tests {
         assert!(lines[0].contains("Run") && !lines[0].contains("running"));
         assert!(lines
             .iter()
-            .any(|line| line.trim_start_matches('│').trim() == "… +4 lines"));
+            .any(|line| line.trim_start_matches('│').trim() == "… 4 rows hidden"));
         assert!(lines.iter().any(|line| line.contains("line-0")));
         assert!(lines.iter().any(|line| line.contains("line-3")));
         assert!(!lines.iter().any(|line| line.contains("line-4")));
@@ -6391,7 +6567,7 @@ diff --git a/script.sql b/script.sql
     }
 
     #[test]
-    fn expanded_run_keeps_task_id_and_truncation_notice_after_output() {
+    fn records_5a_hidden_rows() {
         let mut entry = task_entry(
             "bash",
             ToolDisplayData::Execute(tools::ExecuteDisplay {
@@ -6426,14 +6602,23 @@ diff --git a/script.sql b/script.sql
                 .join("\n");
         }
         let clipped = render_entry(&entry, 80);
+        let visible_indices: Vec<usize> = clipped
+            .iter()
+            .filter_map(|row| row.split_once("stdout-")?.1.trim().parse().ok())
+            .collect();
+        assert_eq!(visible_indices, [0, 1, 2, 3, 16, 17, 18, 19]);
+        assert!(
+            clipped.iter().any(|row| row.contains("… 12 rows hidden")),
+            "{clipped:?}"
+        );
         let row = |needle: &str| {
             clipped
                 .iter()
                 .position(|line| line.contains(needle))
                 .unwrap()
         };
-        assert!(row("stdout-0") < row("… +12 lines"), "{clipped:?}");
-        assert!(row("… +12 lines") < row("stdout-19"), "{clipped:?}");
+        assert!(row("stdout-0") < row("… 12 rows hidden"), "{clipped:?}");
+        assert!(row("… 12 rows hidden") < row("stdout-19"), "{clipped:?}");
         assert!(row("stdout-19") < row("b-123"), "{clipped:?}");
         assert!(row("b-123") < row("… output truncated"), "{clipped:?}");
     }

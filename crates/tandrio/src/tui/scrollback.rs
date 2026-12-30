@@ -3477,7 +3477,7 @@ mod tests {
                 cache
                     .visible_painted(i, 1)
                     .first()
-                    .is_some_and(|line| flatten(line).contains("… +"))
+                    .is_some_and(|line| flatten(line).contains("rows hidden"))
             })
             .expect("local hidden-lines notice");
         let (start, _) = cache.entry_span(id).unwrap();
