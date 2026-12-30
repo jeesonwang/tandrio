@@ -268,6 +268,12 @@ pub enum OutputMonitoring {
 
 #[async_trait]
 pub trait CommandHandle: Send + Sync {
+    /// Confirmed process start in the host's monotonic clock domain.
+    /// Leave unknown for opaque RPCs. Dispatch time includes transport and queueing.
+    fn started_at(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+
     fn output_monitoring(&self) -> OutputMonitoring {
         OutputMonitoring::Unavailable
     }

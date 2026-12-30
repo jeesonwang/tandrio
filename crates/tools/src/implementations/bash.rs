@@ -450,10 +450,14 @@ impl ForegroundOutputSink {
     // Some backends can call the stream sink before returning the handle.
     // Keep those byte timestamps rather than replaying them at registration.
     fn start_external(&mut self, handle: &dyn CommandHandle) -> tokio::time::Instant {
+        // Never infer silence from RPC dispatch. Without a trusted start,
+        // the first byte or handle receipt is the earliest evidence of execution.
+        let now = tokio::time::Instant::now();
+        let started = handle.started_at().unwrap_or(now).min(now);
         let started = self
             .activity
-            .as_ref()
-            .map_or_else(tokio::time::Instant::now, OutputActivity::started);
+            .as_mut()
+            .map_or(started, |a| a.include_start(started));
         if self.activity.is_none() || handle.output_monitoring() != crate::OutputMonitoring::Stream
         {
             self.activity = Some(OutputActivity::for_handle(handle, started));
@@ -806,6 +810,29 @@ fn render_truncated_foreground_prompt(
     assembled
 }
 
+enum Handoff {
+    Limit,
+    Stall,
+}
+
+impl Handoff {
+    // Hold this guard through registration and attachment. A byte that
+    // invalidates a candidate before this point keeps the command foreground.
+    fn claim(
+        self,
+        sink: &Mutex<ForegroundOutputSink>,
+    ) -> Option<std::sync::MutexGuard<'_, ForegroundOutputSink>> {
+        let mut guard = sink.lock().unwrap();
+        if matches!(self, Self::Stall) {
+            guard
+                .activity
+                .as_mut()?
+                .raise_if_due(tokio::time::Instant::now())?;
+        }
+        Some(guard)
+    }
+}
+
 // Keep exit, cancellation and the total deadline armed while sampling.
 async fn foreground_stall(
     sink: &Mutex<ForegroundOutputSink>,
@@ -845,9 +872,9 @@ async fn foreground_stall(
             .lock()
             .unwrap()
             .activity
-            .as_mut()
-            .and_then(|a| a.raise_if_due(tokio::time::Instant::now()))
-            .is_some()
+            .as_ref()
+            .and_then(OutputActivity::next_stall_at)
+            .is_some_and(|at| at <= tokio::time::Instant::now())
         {
             return;
         }
@@ -1591,10 +1618,34 @@ impl BashTool {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn register_external_background(
+    fn register_external_background(
         &self,
-        reservation: crate::tasks::TaskReservation,
+        mut reservation: crate::tasks::TaskReservation,
+        ctx: &ToolContext,
+        args: &BashArgs,
+        handle: &Arc<dyn CommandHandle>,
+        output: &Arc<Mutex<String>>,
+        sink: &mut ForegroundOutputSink,
+    ) -> String {
+        reservation.activity = sink.activity.take();
+        let id = self.tasks.register_external_reserved(
+            reservation,
+            args.command.clone(),
+            Arc::clone(handle),
+            output.clone(),
+            args.description.clone(),
+            ctx.call_id.clone(),
+            Some(ctx.cwd.to_string_lossy().to_string()),
+            crate::TaskRegistration::background(args.detach),
+        );
+        sink.attach_background(&self.tasks, &id);
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_external_handoff(
+        &self,
+        id: String,
         ctx: &ToolContext,
         args: &BashArgs,
         summary: String,
@@ -1604,23 +1655,6 @@ impl BashTool {
         deadline_at: Option<tokio::time::Instant>,
     ) -> ToolRunResult {
         let terminal_id = handle.terminal_label();
-        let id = {
-            let mut sink = fg_sink.lock().unwrap();
-            let mut reservation = reservation;
-            reservation.activity = sink.activity.take();
-            let id = self.tasks.register_external_reserved(
-                reservation,
-                args.command.clone(),
-                Arc::clone(&handle),
-                output.clone(),
-                args.description.clone(),
-                ctx.call_id.clone(),
-                Some(ctx.cwd.to_string_lossy().to_string()),
-                crate::TaskRegistration::background(args.detach),
-            );
-            sink.attach_background(&self.tasks, &id);
-            id
-        };
         let pump_handle = ctx
             .output_pump_slot
             .as_ref()
@@ -2039,29 +2073,42 @@ impl BashTool {
             }
             if let Some(block_ms) = block_ms {
                 let deadline_at = started + Duration::from_millis(timeout_ms);
+                let block_at = started + Duration::from_millis(block_ms);
+                let mut reservation = reservation;
                 let step = {
                     let completion = spawned.wait_completion();
                     tokio::pin!(completion);
-                    let candidate = tokio::select! {
-                        biased;
-                        exit = &mut completion => BlockStep::Exited(exit),
-                        _ = ctx.cancel.cancelled() => BlockStep::Cancelled,
-                        _ = tokio::time::sleep_until(deadline_at) => BlockStep::Deadline,
-                        _ = foreground_stall(&fg_sink, Some(spawned.as_ref()), args.detach) => BlockStep::Background,
-                        _ = tokio::time::sleep_until(started + Duration::from_millis(block_ms)) => BlockStep::Background,
-                    };
-                    if matches!(candidate, BlockStep::Background) {
+                    loop {
+                        let trigger = tokio::select! {
+                            biased;
+                            exit = &mut completion => break BlockStep::Exited(exit),
+                            _ = ctx.cancel.cancelled() => break BlockStep::Cancelled,
+                            _ = tokio::time::sleep_until(deadline_at) => break BlockStep::Deadline,
+                            _ = foreground_stall(&fg_sink, Some(spawned.as_ref()), args.detach) => Handoff::Stall,
+                            _ = tokio::time::sleep_until(block_at) => Handoff::Limit,
+                        };
                         // A snapshot RPC can finish in the same poll as exit.
                         tokio::select! {
                             biased;
-                            exit = &mut completion => BlockStep::Exited(exit),
-                            _ = ctx.cancel.cancelled() => BlockStep::Cancelled,
-                            _ = std::future::ready(()) => if deadline_at <= tokio::time::Instant::now() {
-                                BlockStep::Deadline
-                            } else { candidate },
+                            exit = &mut completion => break BlockStep::Exited(exit),
+                            _ = ctx.cancel.cancelled() => break BlockStep::Cancelled,
+                            _ = std::future::ready(()) => {}
                         }
-                    } else {
-                        candidate
+                        if deadline_at <= tokio::time::Instant::now() {
+                            break BlockStep::Deadline;
+                        }
+                        let Some(mut sink) = trigger.claim(&fg_sink) else {
+                            continue;
+                        };
+                        let id = self.register_external_background(
+                            reservation.take().expect("block_ms reserves capacity"),
+                            ctx,
+                            args,
+                            &spawned,
+                            live.as_ref().expect("foreground wait captures output"),
+                            &mut sink,
+                        );
+                        break BlockStep::Background(id);
                     }
                 };
                 let exit_result = match step {
@@ -2077,11 +2124,11 @@ impl BashTool {
                             result
                         })
                     }
-                    BlockStep::Background => {
+                    BlockStep::Background(id) => {
                         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
                         return self
-                            .register_external_background(
-                                reservation.expect("block_ms reserves capacity"),
+                            .finish_external_handoff(
+                                id,
                                 ctx,
                                 args,
                                 summary,
@@ -2174,8 +2221,16 @@ impl BashTool {
             return backend_spawn_failed(summary, *err);
         }
         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
-        self.register_external_background(
+        let id = self.register_external_background(
             reservation.expect("immediate_bg reserves capacity"),
+            ctx,
+            args,
+            &handle,
+            &output,
+            &mut fg_sink.lock().unwrap(),
+        );
+        self.finish_external_handoff(
+            id,
             ctx,
             args,
             summary,
@@ -2206,7 +2261,7 @@ enum WaitHandoff {
     Leader(LeaderExit),
     TimedOut,
     Cancelled,
-    Background,
+    Background(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2727,34 +2782,51 @@ impl Tool for BashTool {
         tokio::pin!(deadline_sleep);
 
         if has_wait {
-            let reservation = reservation.unwrap();
-            let block_dur = Duration::from_millis(args.block_until_ms.unwrap());
-            let wait = tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => WaitHandoff::Cancelled,
-                _ = self.tasks.native_shutdown_requested() => WaitHandoff::Cancelled,
-                _ = &mut deadline_sleep => WaitHandoff::TimedOut,
-                res = wait_leader_unreaped(&mut guard, None) => WaitHandoff::Leader(res),
-                _ = foreground_stall(&log_sink, None, args.detach) => WaitHandoff::Background,
-                _ = tokio::time::sleep_until(spawned_at + block_dur) => WaitHandoff::Background,
-            };
-            let wait = if matches!(wait, WaitHandoff::Background) {
+            let mut reservation = reservation;
+            let block_at = spawned_at + Duration::from_millis(args.block_until_ms.unwrap());
+            let wait = loop {
+                let trigger = tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => break WaitHandoff::Cancelled,
+                    _ = self.tasks.native_shutdown_requested() => break WaitHandoff::Cancelled,
+                    _ = &mut deadline_sleep => break WaitHandoff::TimedOut,
+                    res = wait_leader_unreaped(&mut guard, None) => break WaitHandoff::Leader(res),
+                    _ = foreground_stall(&log_sink, None, args.detach) => Handoff::Stall,
+                    _ = tokio::time::sleep_until(block_at) => Handoff::Limit,
+                };
                 if let Some(exit) = crate::process_group::poll_leader_unreaped(&mut guard) {
-                    WaitHandoff::Leader(exit)
-                } else if deadline_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
-                    WaitHandoff::TimedOut
-                } else {
-                    wait
+                    break WaitHandoff::Leader(exit);
                 }
-            } else {
-                wait
+                if deadline_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
+                    break WaitHandoff::TimedOut;
+                }
+                let Some(mut sink) = trigger.claim(&log_sink) else {
+                    continue;
+                };
+                let mut reserved = reservation
+                    .take()
+                    .expect("foreground wait reserves capacity");
+                reserved.activity = sink.activity.take();
+                let id = self.tasks.register_reserved_full(
+                    reserved,
+                    args.command.clone(),
+                    pgid,
+                    output.clone(),
+                    args.description.clone(),
+                    ctx.call_id.clone(),
+                    Some(ctx.cwd.to_string_lossy().to_string()),
+                    crate::TaskRegistration::background(args.detach),
+                );
+                sink.attach_background(&self.tasks, &id);
+                break WaitHandoff::Background(id);
             };
+            if let Some(res) = reservation {
+                res.release_foreground_completed();
+            }
             drop(foreground_guard);
 
             match wait {
                 WaitHandoff::Leader(leader_exit) => {
-                    reservation.release_foreground_completed();
-
                     let drain_cap = self.pipe_drain_timeout;
                     let remaining = deadline_at
                         .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
@@ -2894,7 +2966,6 @@ impl Tool for BashTool {
                     }
                 }
                 WaitHandoff::TimedOut => {
-                    reservation.release_foreground_completed();
                     let (combined, outcome) = stop_foreground(
                         &mut guard,
                         stdout_task,
@@ -2910,7 +2981,6 @@ impl Tool for BashTool {
                     return ToolRunResult::new(false, prompt, summary);
                 }
                 WaitHandoff::Cancelled => {
-                    reservation.release_foreground_completed();
                     let (combined, outcome) = stop_foreground(
                         &mut guard,
                         stdout_task,
@@ -2929,28 +2999,11 @@ impl Tool for BashTool {
                         summary,
                     );
                 }
-                WaitHandoff::Background => {
+                WaitHandoff::Background(id) => {
                     let pump_handle = ctx
                         .output_pump_slot
                         .as_ref()
                         .and_then(|slot| slot.lock().ok()?.take());
-                    let id = {
-                        let mut sink = log_sink.lock().unwrap();
-                        let mut reservation = reservation;
-                        reservation.activity = sink.activity.take();
-                        let id = self.tasks.register_reserved_full(
-                            reservation,
-                            args.command.clone(),
-                            pgid,
-                            output.clone(),
-                            args.description.clone(),
-                            ctx.call_id.clone(),
-                            Some(ctx.cwd.to_string_lossy().to_string()),
-                            crate::TaskRegistration::background(args.detach),
-                        );
-                        sink.attach_background(&self.tasks, &id);
-                        id
-                    };
                     let existing = output.lock().expect("task output").clone();
                     let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
 
@@ -3185,12 +3238,34 @@ enum BlockStep {
     Exited(crate::BackendResult<CommandCompletion>),
     Cancelled,
     Deadline,
-    Background,
+    Background(String),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_clock_native_stall_candidate_is_provisional() {
+        let mut sink = ForegroundOutputSink::new_foreground(None, false);
+        let start = tokio::time::Instant::now();
+        sink.activity = Some(OutputActivity::at(start));
+        let sink = Mutex::new(sink);
+        foreground_stall(&sink, None, false).await;
+        let mut guard = sink.lock().unwrap();
+        assert_eq!(
+            guard.activity.as_ref().unwrap().next_stall_at(),
+            Some(start + Duration::from_secs(120))
+        );
+        guard.push(b"resumed");
+        drop(guard);
+        assert!(Handoff::Stall.claim(&sink).is_none());
+        let guard = Handoff::Limit.claim(&sink).unwrap();
+        assert_eq!(
+            guard.activity.as_ref().unwrap().next_stall_at(),
+            Some(start + Duration::from_secs(240))
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn bg_p0_clock_spill_and_buffer_transfer() {

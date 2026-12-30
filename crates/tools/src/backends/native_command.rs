@@ -137,6 +137,7 @@ struct Shared {
 }
 
 struct NativeHandle {
+    started_at: tokio::time::Instant,
     reaped: CancellationToken,
     pgid: i32,
     shared: Arc<Shared>,
@@ -235,11 +236,12 @@ impl NativeCommandBackend {
         before_spawn()?;
         let (child, stdout, stderr) = spawn_pgid_leader_with_pipes(command)
             .map_err(|err| BackendError::io(err.to_string()))?;
+        let started_at = tokio::time::Instant::now();
         self.spawns.fetch_add(1, Ordering::SeqCst);
         let deadline = if spec.deadline == Duration::MAX {
             None
         } else {
-            Some(tokio::time::Instant::now() + spec.deadline)
+            Some(started_at + spec.deadline)
         };
         let shared = Arc::new(Shared {
             stdout: Mutex::new(CappedAcc::new(OUTPUT_BUDGET / 2)),
@@ -282,6 +284,7 @@ impl NativeCommandBackend {
             Arc::clone(&shared),
         ));
         Ok(Arc::new(NativeHandle {
+            started_at,
             reaped,
             pgid,
             shared,
@@ -292,6 +295,10 @@ impl NativeCommandBackend {
 
 #[async_trait]
 impl CommandHandle for NativeHandle {
+    fn started_at(&self) -> Option<tokio::time::Instant> {
+        Some(self.started_at)
+    }
+
     fn output_monitoring(&self) -> crate::OutputMonitoring {
         crate::OutputMonitoring::Stream
     }
@@ -858,6 +865,7 @@ mod release_tests {
         dump: Option<OwnedStateDump>,
     ) -> Arc<NativeHandle> {
         Arc::new(NativeHandle {
+            started_at: tokio::time::Instant::now(),
             reaped: CancellationToken::new(),
             pgid,
             shared: Arc::new(Shared {

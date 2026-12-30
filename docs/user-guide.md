@@ -278,6 +278,8 @@ Foreground-only roles keep the 120-second default and reject explicit `block_unt
 
 A positive Bash `timeout` (up to 300000 ms) covers the entire command, including foreground time and output draining. Moving to the background does not restart the clock.
 
+Bash uses the confirmed process start when the backend provides one. For a remote command with no trustworthy start time, the host starts its timers at the first observed output or receipt of the command handle, whichever comes first. Time spent submitting the request does not count as observed silence.
+
 ### Verify a test run
 
 For tests or builds, leave `detach` at its default of `false`. For example, these Bash arguments give a test run 30 seconds in the foreground. Choose an interval that suits the command.

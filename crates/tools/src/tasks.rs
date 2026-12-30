@@ -509,7 +509,10 @@ impl OutputActivity {
         Self::at(Instant::now())
     }
 
-    pub(crate) fn started(&self) -> Instant {
+    // A raw callback can precede the handle. Only the elapsed-time origin
+    // changes when we learn the process start, never the last byte timestamp.
+    pub(crate) fn include_start(&mut self, started: Instant) -> Instant {
+        self.started = self.started.min(started);
         self.started
     }
 

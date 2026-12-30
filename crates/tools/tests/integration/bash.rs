@@ -3992,3 +3992,43 @@ async fn bg_p0_clock_native_heartbeat_and_compile() {
         tokio::time::pause();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn bg_p0_clock_delayed_native_handle_preserves_start() {
+    struct DelayedNative;
+    #[async_trait::async_trait]
+    impl tools::CommandBackend for DelayedNative {
+        async fn spawn(
+            &self,
+            spec: tools::CommandSpec,
+            cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+            let handle =
+                tools::CommandBackend::spawn(&NativeCommandBackend::new(), spec, cancel).await?;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok(handle)
+        }
+    }
+    let tool = fg_tool().with_backend(Arc::new(DelayedNative));
+    let context = ctx(&std::env::temp_dir());
+    let start = tokio::time::Instant::now();
+    let result = tool
+        .run(
+            &context,
+            serde_json::from_value(serde_json::json!({"command":"sleep 300"})).unwrap(),
+        )
+        .await;
+    let handoff = start.elapsed();
+    let batch = tool
+        .tasks
+        .wait_all_with_reason(&tool.tasks.known_ids(), 150000, &context.cancel)
+        .await;
+    let alert = start.elapsed();
+    tokio::time::resume();
+    tool.tasks.kill_all().await;
+    assert!(result.ok, "{}", result.prompt_text);
+    assert_eq!(handoff.as_secs(), 30);
+    assert_eq!(batch.items[0].reason, tools::WaitReason::SuspectedStall);
+    assert_eq!(alert.as_secs(), 120);
+}
