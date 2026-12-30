@@ -84,6 +84,97 @@ pub(super) fn running_agent(task: &str) -> AgentSnapshot {
 }
 
 #[test]
+fn rail7a_state_cells() {
+    for (theme, expected_bg) in [
+        (ThemePreference::Oscura, rgb((0x25, 0x21, 0x34))),
+        (ThemePreference::Paper, rgb((0xE8, 0xE5, 0xF3))),
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_theme(theme);
+        show_todos(
+            &mut v,
+            vec![
+                TodoItem {
+                    status: TodoStatus::Completed,
+                    ..todo("finished")
+                },
+                TodoItem {
+                    status: TodoStatus::InProgress,
+                    ..todo("active")
+                },
+                TodoItem {
+                    status: TodoStatus::Cancelled,
+                    ..todo("dropped")
+                },
+                todo("pending"),
+            ],
+        );
+        for width in [78, 77] {
+            resize_view(&mut v, width, 24);
+            let area = v.geometry.todo_list_area;
+            let buf = v.test_backend().buffer();
+            let x = area.x + 2;
+            let y = area.y + 2;
+            let active = &buf[(x, y)];
+            assert_eq!(active.bg, expected_bg, "{theme:?} {width}");
+            assert_eq!(active.symbol(), "▶");
+            for column in area.x + 1..area.right() - 1 {
+                assert_eq!(buf[(column, y)].bg, expected_bg, "{theme:?} x={column}");
+            }
+            for column in [area.x, area.right() - 1] {
+                let border = &buf[(column, y)];
+                assert_eq!(border.symbol(), "│");
+                assert_ne!(border.bg, expected_bg);
+            }
+            let colors = theme.colors();
+            for cell in [active, &buf[(x + 2, y)]] {
+                assert_eq!(cell.fg, rgb(colors.todo_in_progress));
+                assert!(cell.modifier.contains(Modifier::BOLD));
+            }
+            let check = &buf[(x, y - 1)];
+            assert_eq!(check.symbol(), "✔");
+            assert_eq!(check.fg, rgb(colors.accent_success));
+            assert_eq!(buf[(x + 2, y - 1)].fg, rgb(colors.dim));
+            assert_eq!(buf[(x, y + 1)].symbol(), "✗");
+            for column in [x, x + 2] {
+                let cancelled = &buf[(column, y + 1)];
+                assert_eq!(cancelled.fg, rgb(colors.dim));
+                assert!(cancelled.modifier.contains(Modifier::CROSSED_OUT));
+                assert_eq!(buf[(column, y + 2)].fg, rgb(colors.fg));
+            }
+            assert_eq!(buf[(x, y + 2)].symbol(), "□");
+        }
+    }
+}
+
+#[test]
+fn rail7a_manual_window_survives_resize_and_clamps_after_shrink() {
+    let mut v = TuiView::headless_for_test(78, 24);
+    let mut items: Vec<_> = (0..7).map(|idx| todo(&format!("task {idx}"))).collect();
+    items[6].status = TodoStatus::InProgress;
+    show_todos(&mut v, items.clone());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "↑2"));
+    let area = v.geometry.todo_list_area;
+    v.handle_crossterm(mouse_scroll(area.x + 2, area.y + 1, false));
+    for width in [77, 78] {
+        resize_view(&mut v, width, 24);
+        assert!(v.todo_scroll_manual);
+        assert!(buffer_has(&v, "↑1 ↓1"), "{}", v.test_backend());
+        assert!(!buffer_has(&v, "task 6"));
+    }
+    items.truncate(4);
+    set_todos(&mut v, 2, items);
+    v.draw().unwrap();
+    assert_eq!(v.todo_scroll, 0);
+    let header = buffer_row(&v, v.geometry.todo_list_area.y);
+    assert!(
+        header.contains("Todos 0/4") && !header.contains(['↑', '↓']),
+        "{header}"
+    );
+}
+
+#[test]
 fn rail_layout_puts_the_todo_card_in_the_column() {
     let mut v = TuiView::headless_for_test(80, 24);
     show_todos(&mut v, vec![todo("ship the rail")]);
