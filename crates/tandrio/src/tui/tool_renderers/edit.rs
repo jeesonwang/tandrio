@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::Path;
 
 use icu_properties::props::{
@@ -225,6 +226,91 @@ fn display_lines(display: &EditDisplay) -> Vec<ToolLogicalLine> {
         }
     }
     lines
+}
+
+/// Decorate projected, unwrapped update rows without shifting any source offsets.
+/// Returns byte ranges to omit from each logical line's first selectable row.
+pub(crate) fn layout_update(
+    edit: &EditDisplay,
+    lines: &mut [ToolLogicalLine],
+    width: usize,
+) -> Vec<Vec<Range<usize>>> {
+    let mut omit = vec![Vec::new(); lines.len()];
+    let digits = edit.hunks.iter().map(gutter_width).max().unwrap_or(1);
+    let dual = width >= 64 && width.saturating_sub(2 + 2 * digits + 1 + 3) >= 48;
+    if !dual && width.saturating_sub(2 + digits + 3) < 12 {
+        return omit;
+    }
+
+    // display_lines emits one row per hunk line and one gap between hunks.
+    // Locate that suffix structurally, leaving any leading reason untouched.
+    let count = edit
+        .hunks
+        .iter()
+        .map(|hunk| hunk.lines.len())
+        .sum::<usize>()
+        + edit.hunks.len().saturating_sub(1);
+    let Some(mut index) = lines.len().checked_sub(count) else {
+        return omit;
+    };
+    for (i, hunk) in edit.hunks.iter().enumerate() {
+        index += usize::from(i > 0);
+        for source in &hunk.lines {
+            if source.kind != DiffLineKind::Hunk {
+                layout_gutter(source, &mut lines[index], digits, dual, &mut omit[index]);
+            }
+            index += 1;
+        }
+    }
+    omit
+}
+
+fn layout_gutter(
+    source: &DiffLine,
+    line: &mut ToolLogicalLine,
+    digits: usize,
+    dual: bool,
+    omit: &mut Vec<Range<usize>>,
+) {
+    // Keep the projected per-hunk number intact. All new spans are decorations.
+    let Some(number) = line.spans.first() else {
+        return;
+    };
+    let role = number.style.role;
+    let padding = digits.saturating_sub(number.text.len());
+    let keep_left = source.kind == DiffLineKind::Delete
+        || (source.kind == DiffLineKind::Context && source.new_line.is_none());
+    if dual && !keep_left {
+        // An incomplete insert may have only the legacy single-column fallback.
+        // Keep it selectable but mark it for blanking after selection projection.
+        if source.kind == DiffLineKind::Insert
+            && source.new_line.is_none()
+            && source.old_line.is_some()
+        {
+            line.spans[0].style.role = SpanRole::ToolNumber;
+        }
+        let old = if source.kind == DiffLineKind::Context {
+            source.old_line
+        } else {
+            None
+        };
+        let mut prefix = gutter_span(old, digits, role);
+        prefix.text.extend(std::iter::repeat_n(' ', 1 + padding));
+        line.spans.insert(0, prefix);
+        omit.push(0..digits + 1 + padding);
+    } else {
+        if padding > 0 {
+            line.spans.insert(0, gutter_span(None, padding, role));
+            omit.push(0..padding);
+        }
+        if dual {
+            let after_number = 1 + usize::from(padding > 0);
+            line.spans
+                .insert(after_number, gutter_span(None, digits + 1, role));
+            omit.push(digits..2 * digits + 1);
+        }
+    }
+    line.hanging_indent = if dual { 2 * digits + 1 } else { digits } + 3;
 }
 
 /// New-file lines omitted between two hunks. Deletes have no new-file number.

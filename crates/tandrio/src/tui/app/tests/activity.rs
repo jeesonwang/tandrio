@@ -1851,6 +1851,7 @@ fn tool_output_line_fills_row_so_collapse_cannot_leave_glyphs() {
         anchor: AnchorPoint::Header,
         anchor_entry_id: None,
         selectable: None,
+        copy_omit: Vec::new(),
         frame: ToolFrame::None,
         background: None,
         target: None,

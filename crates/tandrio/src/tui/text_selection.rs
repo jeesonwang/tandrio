@@ -274,9 +274,22 @@ pub(crate) fn selected_cell_range(
     })
 }
 
-pub(crate) fn selected_text<F>(selection: TextSelection, mut line_text: F) -> Option<String>
+pub(crate) fn selected_text<F>(selection: TextSelection, line_text: F) -> Option<String>
 where
     F: FnMut(usize) -> Option<SelectableLine>,
+{
+    selected_text_with_omissions(selection, line_text, |_| Vec::new())
+}
+
+/// Resolve screen cells to graphemes before removing display-only byte ranges.
+pub(crate) fn selected_text_with_omissions<F, G>(
+    selection: TextSelection,
+    mut line_text: F,
+    mut omit: G,
+) -> Option<String>
+where
+    F: FnMut(usize) -> Option<SelectableLine>,
+    G: FnMut(usize) -> Vec<Range<usize>>,
 {
     let (start, end) = selection.ordered();
     let mut selected = String::new();
@@ -303,11 +316,24 @@ where
             width.saturating_sub(1)
         };
         let (byte_start, byte_end, _) = grapheme_selection(&selectable.text, from, through)?;
-        if found {
-            selected.push_str(selectable.joiner.text());
+        let mut cursor = byte_start;
+        let mut joiner = if found { selectable.joiner.text() } else { "" };
+        for range in omit(line)
+            .into_iter()
+            .chain(std::iter::once(byte_end..byte_end))
+        {
+            let end = range.start.min(byte_end);
+            if cursor < end {
+                selected.push_str(joiner);
+                selected.push_str(&selectable.text[cursor..end]);
+                joiner = "";
+                found = true;
+            }
+            cursor = cursor.max(range.end);
+            if cursor >= byte_end {
+                break;
+            }
         }
-        selected.push_str(&selectable.text[byte_start..byte_end]);
-        found = true;
     }
     found.then_some(selected)
 }

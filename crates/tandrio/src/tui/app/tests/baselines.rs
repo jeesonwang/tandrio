@@ -75,6 +75,99 @@ fn todos(v: &mut TuiView) {
 }
 
 #[test]
+fn records_5b_resize_round_trip() {
+    let mut v = view(80, 24);
+    v.set_subagents(&[running_agent("Inspect tests")]);
+    let path = "src/http/retry.rs";
+    let mut display = view_edit_display(path, "first");
+    let ToolDisplayData::Edit(edit) = &mut display else {
+        unreachable!()
+    };
+    edit.hunks[0]
+        .lines
+        .extend((2..=120).map(|n| tools::DiffLine {
+            old_line: Some(n),
+            new_line: Some(n),
+            kind: tools::DiffLineKind::Context,
+            text: if n == 31 {
+                "中文".repeat(35)
+            } else {
+                format!("source_{n}")
+            },
+        }));
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "edit".into(),
+        name: "edit_file".into(),
+        summary: path.into(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "edit".into(),
+        name: "edit_file".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: path.into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(display),
+    });
+    v.draw().unwrap();
+    let id = tool_id(&v, "edit");
+    let selected_target = Some(InteractionTarget::Member(id));
+    v.focus = Focus::Scrollback;
+    v.selection = selected_target;
+    v.follow = false;
+    v.seen_revision = v.transcript.content_revision();
+    v.scroll = v
+        .scrollback
+        .visible_painted(0, v.scrollback.total_lines())
+        .iter()
+        .position(|line| line.visual_text().ends_with("source_42"))
+        .unwrap();
+    v.anchor = v.scrollback.anchor_at(v.scroll);
+    let offset = |v: &TuiView| {
+        let anchor = v.scrollback.anchor_at(v.scroll).unwrap();
+        assert_eq!(anchor.entry_id(), id);
+        let AnchorPoint::Content {
+            region: crate::tui::ContentRegion::ToolDisplay,
+            source_offset,
+        } = anchor.point
+        else {
+            panic!("{anchor:?}")
+        };
+        source_offset
+    };
+    let pinned_source_offset = offset(&v);
+    for (w, h) in SIZES.into_iter().chain(SIZES.into_iter().rev()) {
+        resize_view(&mut v, w, h);
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.selection, selected_target);
+        assert!(!v.follow);
+        let restored_source_offset = offset(&v);
+        assert_eq!(restored_source_offset, pinned_source_offset);
+        let net_width = v.geometry.transcript_area.width;
+        assert_eq!(net_width < v.geometry.footer_area.width, w >= 78);
+        let expected_gutter = if net_width >= 64 {
+            "│  42  42   "
+        } else {
+            "│  42   "
+        };
+        let row = v.scrollback.visible_painted(v.scroll, 1)[0].visual_text();
+        let actual_gutter = row.strip_suffix("source_42").unwrap();
+        assert_eq!(actual_gutter, expected_gutter);
+        assert!(buffer_has(&v, &row));
+    }
+    for (key, expanded) in [(KeyCode::Left, false), (KeyCode::Right, true)] {
+        v.handle_crossterm(key_code(key));
+        v.draw().unwrap();
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.selection, selected_target);
+        assert_eq!(painted_has(&v, "source_42"), expanded);
+        assert!(!v.follow);
+    }
+}
+
+#[test]
 fn selected_command_and_user_timestamp_have_readable_contrast() {
     let mut v = view(100, 28);
     v.set_show_timestamps(ShowTimestamps::On);
