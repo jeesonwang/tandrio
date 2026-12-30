@@ -80,7 +80,7 @@ fn snapshot_text(
     snap: &TaskSnapshot,
     rec: Option<&crate::TaskRecordSnapshot>,
     max_bytes: usize,
-) -> String {
+) -> (String, bool) {
     let output_file = task_output_file(tasks, id, rec);
     let has_persistent_store = tasks.log_store().is_some_and(|store| store.is_persistent());
     let effective_avail = rec.map(|r| {
@@ -123,7 +123,7 @@ fn snapshot_text(
     };
 
     if !already_truncated && plain.len() <= max_bytes {
-        return plain;
+        return (plain, true);
     }
 
     let notice = match (effective_avail.as_ref(), output_file.is_some()) {
@@ -151,7 +151,10 @@ fn snapshot_text(
     };
     let footer = format!("{notice}\n\n{meta}");
     if footer.len() >= max_bytes {
-        return footer[..crate::paths::floor_char_boundary(&footer, max_bytes)].to_string();
+        return (
+            footer[..crate::paths::floor_char_boundary(&footer, max_bytes)].to_string(),
+            footer.len() == max_bytes && output_file.is_some(),
+        );
     }
     let content_budget = max_bytes.saturating_sub(footer.len() + 1);
     let trimmed = trim_output_tail_for_budget(&snap.output, content_budget);
@@ -166,7 +169,7 @@ fn snapshot_text(
         let end = crate::paths::floor_char_boundary(&out, max_bytes);
         out.truncate(end);
     }
-    out
+    (out, !trimmed.is_empty() || output_file.is_some())
 }
 
 fn task_item(id: &str, snap: Option<&TaskSnapshot>, not_found: String) -> TaskItem {
@@ -350,6 +353,7 @@ impl Tool for TaskOutputTool {
                         item.record.as_ref(),
                         budget,
                     );
+                    let mut diagnostic = None;
                     if let Some(progress) = item.progress {
                         let mut info = format!(
                             "background_ms: {} output_bytes: {} stall_count: {} progress_version: {} stalled: {}\n",
@@ -371,29 +375,39 @@ impl Tool for TaskOutputTool {
                             info.insert_str(0, &format!("task_id: {id}\n"));
                         }
                         text.push_str(&clamp_display_text(&info, available));
-                        if alert && info.len() <= available {
-                            if let Some((e, _, _)) = registry.stall(id).filter(|(e, _, _)| {
-                                progress.stall_count == e.stall_count
-                                    && progress.progress_version == e.progress_version
-                            }) {
-                                stalls.push((
-                                    e,
-                                    crate::TaskVisibleProof {
-                                        offset: start,
-                                        line: text[start..].into(),
-                                    },
-                                ));
+                        if alert {
+                            // Use the wait snapshot even if activity changed during log
+                            // flush. The session needs the original range to retract it.
+                            if let Some(owner) = item
+                                .record
+                                .as_ref()
+                                .and_then(|r| r.owner_session_id.clone())
+                            {
+                                let evidence = crate::StallEvidence {
+                                    task_id: id.clone(),
+                                    owner_session_id: owner,
+                                    stall_count: progress.stall_count,
+                                    progress_version: progress.progress_version,
+                                };
+                                diagnostic = Some((evidence, info.len() <= available));
                             }
                         }
                     }
                     let remaining = budget.saturating_sub(text.len() - start);
-                    text.push_str(&snapshot_text(
-                        registry,
-                        id,
-                        &snap,
-                        item.record.as_ref(),
-                        remaining,
-                    ));
+                    let (snapshot, complete) =
+                        snapshot_text(registry, id, &snap, item.record.as_ref(), remaining);
+                    if let Some((e, full_header)) = diagnostic {
+                        let alert = crate::TaskVisibleProof {
+                            offset: start,
+                            line: text[start..].into(),
+                        };
+                        let material = (complete && full_header).then(|| crate::TaskVisibleProof {
+                            offset: text.len(),
+                            line: snapshot.clone(),
+                        });
+                        stalls.push((e, crate::StallDiagnostic { alert, material }));
+                    }
+                    text.push_str(&snapshot);
                     tasks.push(task_item(id, Some(&snap), String::new()));
                 }
                 None => {
@@ -481,6 +495,46 @@ mod tests {
         let bounded = bound_task_display(vec![task]);
         assert_eq!(bounded.tasks[0].output, "small\n");
         assert!(!bounded.tasks[0].output_truncated);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_diagnostic_tail_required() {
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "build".into(),
+            1,
+            Arc::new(std::sync::Mutex::new("worker blocked here".into())),
+            None,
+        );
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let mut host = ctx();
+        host.sampling_request_id = Some("sample".into());
+        let args = |timeout| TaskOutputArgs {
+            task_ids: vec![id.clone()],
+            timeout: Some(timeout),
+        };
+        let first = tool.run(&host, args(150000)).await;
+        let (e, p) = &first.stalls[0];
+        let trimmed = &first.prompt_text[..first.prompt_text.rfind("worker blocked here").unwrap()];
+        if p.visible_in(trimmed) {
+            tasks.confirm_stall(e);
+        }
+        let retry = tool.run(&host, args(15000)).await;
+        assert_eq!(
+            retry.task_observations[0].reason,
+            crate::WaitReason::SuspectedStall
+        );
+        assert!(retry.stalls[0]
+            .1
+            .material
+            .as_ref()
+            .unwrap()
+            .line
+            .contains("worker blocked here"));
     }
 
     #[tokio::test(start_paused = true)]

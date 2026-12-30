@@ -1417,6 +1417,9 @@ use protocol::BackgroundReportReason as Stop;
 struct TurnStalls {
     branch: u64,
     tools: Vec<super::tasks::StallCandidate>,
+    // Request projections are rebuilt from immutable history. Keep the
+    // original offsets for redaction while that history row is present.
+    withdrawn: Vec<super::tasks::StallCandidate>,
     delivered: tools::StallView,
 }
 
@@ -1454,7 +1457,10 @@ impl TurnStalls {
                     .stall(&e.task_id)
                     .is_some_and(|(current, _, _)| current == *e)
         };
-        self.tools.retain(|c| live(&c.evidence));
+        self.withdrawn.extend(
+            self.tools
+                .extract_if(.., |c| !live(&c.evidence) || !c.has_diagnostic(items)),
+        );
         self.delivered.retain(|id, e| {
             e.owner_session_id == owner
                 && registry.stall(id).is_some_and(|(current, _, _)| {
@@ -1526,8 +1532,10 @@ impl TurnStalls {
                 self.delivered.insert(id.clone(), e.clone());
             }
         }
-        self.tools
-            .retain(|c| view.get(&c.evidence.task_id) == Some(&c.evidence));
+        self.withdrawn.extend(
+            self.tools
+                .extract_if(.., |c| view.get(&c.evidence.task_id) != Some(&c.evidence)),
+        );
         Arc::new(view)
     }
 }
@@ -2133,6 +2141,13 @@ async fn process_conversation_turn(
             background.reminder.as_ref(),
         );
         let mut host_index = req.items.len();
+        if !stalls.withdrawn.is_empty() {
+            let mut rows = req.items.clone();
+            stalls.withdrawn.retain_mut(|c| c.withdraw(&mut rows));
+            if !stalls.withdrawn.is_empty() && req.replace_projected_items(rows).is_err() {
+                request_failure!(ChatError::ContentBudgetExceeded);
+            }
+        }
         if let Some(content) = &host_row {
             let mut rows = req.items.clone();
             rows.push(ConversationItem::system_reminder(content.clone()));
@@ -2162,7 +2177,7 @@ async fn process_conversation_turn(
             Ok(rows) => rows,
             Err(error) => request_failure!(error),
         };
-        let mut restored_reports = host_row.is_some();
+        let mut restored_reports = host_row.is_some() || !stalls.withdrawn.is_empty();
         if !protected.is_empty() {
             let mut rows = req.items.clone();
             for report in &protected {
@@ -2535,7 +2550,7 @@ async fn process_conversation_turn(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
-        if host_row.is_some() && before_recheck != stall_view.len() {
+        if before_recheck != stall_view.len() {
             // Rebuild transient diagnostics without submitting a stale line
             // or committing the reserved reminder ordinal.
             continue 'work;

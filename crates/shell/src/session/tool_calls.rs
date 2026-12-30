@@ -753,7 +753,7 @@ enum DiscoveryTarget {
 }
 
 struct ExecutedCall {
-    stalls: Vec<(tools::StallEvidence, tools::TaskVisibleProof)>,
+    stalls: Vec<(tools::StallEvidence, tools::StallDiagnostic)>,
     approval_persistence_failed: bool,
     task_observations: Vec<tools::TaskObservation>,
     evidence: Option<FileReadEvidence>,
@@ -941,7 +941,7 @@ fn truncate_tool_output_with_hint(
     max: usize,
     args: &serde_json::Value,
     observations: &mut [tools::TaskObservation],
-    stalls: &mut Vec<(tools::StallEvidence, tools::TaskVisibleProof)>,
+    stalls: &mut Vec<(tools::StallEvidence, tools::StallDiagnostic)>,
 ) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -1000,7 +1000,7 @@ fn truncate_tool_output_with_hint(
 // resulting text would also accept an identical line printed by the process.
 fn remap_task_proofs(
     observations: &mut [tools::TaskObservation],
-    stalls: &mut Vec<(tools::StallEvidence, tools::TaskVisibleProof)>,
+    stalls: &mut Vec<(tools::StallEvidence, tools::StallDiagnostic)>,
     head: usize,
     tail: usize,
     old_len: usize,
@@ -1014,7 +1014,12 @@ fn remap_task_proofs(
             proof.offset.saturating_add(proof.line.len()) <= head
         }
     };
-    stalls.retain_mut(|(_, proof)| retained(proof));
+    stalls.retain_mut(|(_, proof)| {
+        if proof.material.as_mut().is_some_and(|m| !retained(m)) {
+            proof.material = None;
+        }
+        retained(&mut proof.alert)
+    });
     for observation in observations {
         if observation
             .visible_proof
@@ -10012,9 +10017,15 @@ pub(super) mod tests {
         let proof = |offset| {
             (
                 evidence.clone(),
-                tools::TaskVisibleProof {
-                    offset,
-                    line: "stall".into(),
+                tools::StallDiagnostic {
+                    alert: tools::TaskVisibleProof {
+                        offset,
+                        line: "stall".into(),
+                    },
+                    material: Some(tools::TaskVisibleProof {
+                        offset: 0,
+                        line: "log".into(),
+                    }),
                 },
             )
         };
@@ -10022,6 +10033,12 @@ pub(super) mod tests {
         let mut stalls = vec![proof(45), proof(95)];
         super::remap_task_proofs(&mut [], &mut stalls, 10, 90, 100, 40);
         assert_eq!(stalls, vec![proof(35)]);
+        let mut cropped = proof(0);
+        cropped.1.material.as_mut().unwrap().offset = 50;
+        let mut mixed = vec![cropped, proof(95)];
+        super::remap_task_proofs(&mut [], &mut mixed, 10, 90, 100, 40);
+        assert!(mixed[0].1.material.is_none());
+        assert_eq!(mixed[1], proof(35));
     }
 
     #[tokio::test]

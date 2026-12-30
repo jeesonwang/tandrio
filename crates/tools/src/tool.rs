@@ -1334,10 +1334,32 @@ impl TaskObservation {
     }
 }
 
+/// Separate host status from tail/log bytes so a stale alert can be
+/// withdrawn without changing command output or a sibling observation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StallDiagnostic {
+    pub alert: TaskVisibleProof,
+    pub material: Option<TaskVisibleProof>,
+}
+
+impl TaskVisibleProof {
+    pub fn visible_in(&self, text: &str) -> bool {
+        !self.line.is_empty()
+            && text.get(self.offset..self.offset.saturating_add(self.line.len()))
+                == Some(self.line.as_str())
+    }
+}
+
+impl StallDiagnostic {
+    pub fn visible_in(&self, text: &str) -> bool {
+        self.alert.visible_in(text) && self.material.as_ref().is_some_and(|m| m.visible_in(text))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRunResult {
     /// Host-rendered diagnostics, kept separate from terminal proofs.
-    pub stalls: Vec<(crate::StallEvidence, TaskVisibleProof)>,
+    pub stalls: Vec<(crate::StallEvidence, StallDiagnostic)>,
     pub task_observations: Vec<TaskObservation>,
     /// Applied by the session only when it accepts this successful result.
     pub file_read_evidence: Option<crate::FileReadEvidence>,

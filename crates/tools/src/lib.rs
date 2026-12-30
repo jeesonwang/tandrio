@@ -214,7 +214,7 @@ pub use tasks::{
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ClassifierProjection, ImageStore,
-    MutationIntent, ShellDispatchCheck, SnapshotObserver, TaskObservation, TaskOperation,
-    TaskVisibleProof, Tool, ToolContext, ToolControl, ToolOutputDelta, ToolOutputObserver,
-    ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
+    MutationIntent, ShellDispatchCheck, SnapshotObserver, StallDiagnostic, TaskObservation,
+    TaskOperation, TaskVisibleProof, Tool, ToolContext, ToolControl, ToolOutputDelta,
+    ToolOutputObserver, ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
 };

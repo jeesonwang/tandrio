@@ -929,22 +929,50 @@ fn background_prompt(
             p.idle_ms, p.stall_count
         )
     });
+    let empty_tail = if deferred && pending.is_some() && output.is_empty() {
+        "output_tail: \"\"\n"
+    } else {
+        ""
+    };
     let suffix = format!(
-        "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n{alert}{} {guidance}\n\
+        "task_id: {id}\nauto_wake: {}\ndetached: {detached}\n{alert}{empty_tail}{} {guidance}\n\
          {example} Tool success does not imply a successful command exit.\n",
         policy.auto_wake,
         policy.wake_guidance()
     );
-    let (text, offset) = render_background(output, output_file, &suffix);
+    let (text, offset, tail_len) = render_background(output, output_file, &suffix);
     let mut result = ToolRunResult::new(true, text, summary);
     if let (Some((e, _, _)), Some(offset)) = (pending, offset) {
-        result.stalls.push((
-            e,
-            crate::TaskVisibleProof {
-                offset,
-                line: suffix,
-            },
-        ));
+        let text = &result.prompt_text;
+        let end = offset + suffix.len();
+        // The log location follows the host suffix on spill. Otherwise
+        // certify the actual rendered tail, never the truncation notice.
+        let material = if end < text.len() {
+            Some(crate::TaskVisibleProof {
+                offset: end,
+                line: text[end..].into(),
+            })
+        } else if tail_len > 0 {
+            let start = crate::paths::ceil_char_boundary(text, tail_len.saturating_sub(512));
+            Some(crate::TaskVisibleProof {
+                offset: start,
+                line: text[start..tail_len].into(),
+            })
+        } else if !empty_tail.is_empty() {
+            Some(crate::TaskVisibleProof {
+                offset: offset + suffix.find(empty_tail).expect("host empty tail"),
+                line: empty_tail.into(),
+            })
+        } else {
+            None
+        };
+        let alert = crate::TaskVisibleProof {
+            offset,
+            line: suffix,
+        };
+        result
+            .stalls
+            .push((e, crate::StallDiagnostic { alert, material }));
     }
     result
 }
@@ -953,7 +981,7 @@ fn render_background(
     output: &str,
     output_file: Option<&std::path::Path>,
     suffix: &str,
-) -> (String, Option<usize>) {
+) -> (String, Option<usize>, usize) {
     let full_sep = if !output.is_empty() && !output.ends_with('\n') {
         "\n"
     } else {
@@ -963,6 +991,7 @@ fn render_background(
         return (
             format!("{output}{full_sep}{suffix}"),
             Some(output.len() + full_sep.len()),
+            output.len(),
         );
     }
     let notice = match output_file {
@@ -977,6 +1006,7 @@ fn render_background(
         return (
             notice[..crate::paths::floor_char_boundary(&notice, MAX_DISPLAY_BYTES)].to_string(),
             None,
+            0,
         );
     }
     let start = crate::paths::ceil_char_boundary(output, output.len().saturating_sub(budget));
@@ -988,7 +1018,7 @@ fn render_background(
     };
     // Only the host notice is searched, never the untrusted command output.
     let offset = notice.find(suffix).map(|i| tail.len() + sep.len() + i);
-    (format!("{tail}{sep}{notice}"), offset)
+    (format!("{tail}{sep}{notice}"), offset, tail.len())
 }
 
 fn backend_failure(summary: String, phase: &str, err: crate::BackendError) -> ToolRunResult {
@@ -3312,6 +3342,53 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_diagnostic_bash_tail() {
+        let tasks = TaskRegistry::new();
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tokio::time::sleep(Duration::from_secs(121)).await;
+        for log in [None, Some(std::path::Path::new("/full/log"))] {
+            let output = format!("{}diagnostic tail", "x".repeat(MAX_DISPLAY_BYTES));
+            let result = background_prompt(
+                &tasks,
+                &output,
+                &id,
+                log,
+                Default::default(),
+                false,
+                true,
+                String::new(),
+            );
+            let (_, proof) = &result.stalls[0];
+            assert!(proof.visible_in(&result.prompt_text));
+            let mut cropped = result.prompt_text.clone();
+            let material = proof.material.as_ref().unwrap();
+            cropped.replace_range(
+                material.offset..material.offset + material.line.len(),
+                &" ".repeat(material.line.len()),
+            );
+            assert!(proof.alert.visible_in(&cropped));
+            assert!(!proof.visible_in(&cropped));
+            assert!(proof
+                .material
+                .as_ref()
+                .unwrap()
+                .line
+                .contains(if log.is_some() {
+                    "/full/log"
+                } else {
+                    "diagnostic tail"
+                }));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn bg_p0_stall_delivery_bash() {
         let tasks = TaskRegistry::new();
         tasks.set_owner_session_id("s");
@@ -3334,6 +3411,8 @@ mod tests {
             String::new(),
         );
         let (e, p) = &result.stalls[0];
+        assert!(p.visible_in(&result.prompt_text));
+        let p = &p.alert;
         assert!(p.offset > 0);
         assert_eq!(
             &result.prompt_text[p.offset..p.offset + p.line.len()],

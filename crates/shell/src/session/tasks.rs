@@ -3393,7 +3393,7 @@ enum StallSource {
         meta: tools::ExecutedToolMetadata,
         call: String,
         key: serde_json::Value,
-        proof: tools::TaskVisibleProof,
+        proof: tools::StallDiagnostic,
     },
     Host {
         row: usize,
@@ -3405,7 +3405,7 @@ enum StallSource {
 impl StallCandidate {
     pub(super) fn builtin(
         evidence: tools::StallEvidence,
-        proof: tools::TaskVisibleProof,
+        proof: tools::StallDiagnostic,
         meta: &tools::ExecutedToolMetadata,
         call: &str,
         key: serde_json::Value,
@@ -3435,6 +3435,82 @@ impl StallCandidate {
                 reminder,
             },
         }
+    }
+
+    // Match the unique execution before consulting either byte range. Never
+    // search command output for status text, even when withdrawing a row.
+    fn builtin_row(&self, items: &[protocol::ConversationItem]) -> Option<usize> {
+        let StallSource::Builtin {
+            meta,
+            call,
+            key,
+            proof,
+        } = &self.source
+        else {
+            return None;
+        };
+        let mut rows = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                protocol::ConversationItem::ToolResult(r)
+                    if r.display.as_ref()?.get("execution_key") == Some(key) =>
+                {
+                    Some((index, r))
+                }
+                _ => None,
+            });
+        let (index, r) = rows.next()?;
+        (rows.next().is_none()
+            && r.tool_call_id == *call
+            && r.ok == Some(true)
+            && meta.origin == tools::ExecutedToolOrigin::Builtin
+            && matches!(meta.name.as_str(), "bash" | "get_task_output")
+            && tools::parse_executed_tool_metadata(r.display.as_ref()).as_ref() == Some(meta)
+            && proof.alert.visible_in(&r.content))
+        .then_some(index)
+    }
+
+    pub(super) fn has_diagnostic(&self, items: &[protocol::ConversationItem]) -> bool {
+        let StallSource::Builtin { proof, .. } = &self.source else {
+            return false;
+        };
+        self.builtin_row(items).is_some_and(|i| {
+            let protocol::ConversationItem::ToolResult(row) = &items[i] else {
+                return false;
+            };
+            proof.visible_in(&row.content)
+        })
+    }
+
+    pub(super) fn withdraw(&mut self, items: &mut [protocol::ConversationItem]) -> bool {
+        let Some(index) = self.builtin_row(items) else {
+            return false;
+        };
+        let protocol::ConversationItem::ToolResult(row) = &mut items[index] else {
+            return false;
+        };
+        let StallSource::Builtin { proof, .. } = &mut self.source else {
+            return false;
+        };
+        proof.material = None;
+        let alert = &proof.alert;
+        // Keep the byte positions of sibling stalls and terminal proofs
+        // unchanged, including the offsets held in display metadata.
+        let mut replacement = format!(
+            "task_id: {}\n[diagnostic unavailable; check current output]\n",
+            self.evidence.task_id
+        );
+        if replacement.len() > alert.line.len() {
+            replacement.clear();
+        }
+        replacement.extend(std::iter::repeat_n(
+            ' ',
+            alert.line.len() - replacement.len(),
+        ));
+        row.content
+            .replace_range(alert.offset..alert.offset + alert.line.len(), &replacement);
+        true
     }
 
     pub(super) fn is_host(&self) -> bool {
@@ -3470,33 +3546,7 @@ pub(super) fn visible_stalls(
             StallSource::Host { row, content, .. } => {
                 matches!(items.get(*row),Some(Item::SystemReminder(r)) if r.content==content.as_ref() && !r.compaction_summary)
             }
-            StallSource::Builtin {
-                meta,
-                call,
-                key,
-                proof,
-            } => {
-                let mut rows = items.iter().filter_map(|item| match item {
-                    Item::ToolResult(r)
-                        if r.display.as_ref()?.get("execution_key") == Some(key) =>
-                    {
-                        Some(r)
-                    }
-                    _ => None,
-                });
-                rows.next().is_some_and(|r| {
-                    r.tool_call_id == *call
-                        && r.ok == Some(true)
-                        && meta.origin == tools::ExecutedToolOrigin::Builtin
-                        && matches!(meta.name.as_str(), "bash" | "get_task_output")
-                        && tools::parse_executed_tool_metadata(r.display.as_ref()).as_ref()
-                            == Some(meta)
-                        && !proof.line.is_empty()
-                        && r.content
-                            .get(proof.offset..proof.offset.saturating_add(proof.line.len()))
-                            == Some(proof.line.as_str())
-                }) && rows.next().is_none()
-            }
+            StallSource::Builtin { .. } => c.has_diagnostic(items),
         };
         if visible
             && view
@@ -3723,7 +3773,7 @@ fn bg_p0_stall_visibility() {
     let key = serde_json::json!(["batch", 0, "result"]);
     let mut row = protocol::ToolResultItem {
         tool_call_id: "call".into(),
-        content: proof.line.clone(),
+        content: format!("{}tail", proof.line),
         images: vec![],
         ok: Some(true),
         display: Some(
@@ -3734,7 +3784,13 @@ fn bg_p0_stall_visibility() {
     };
     let candidates = [StallCandidate::builtin(
         evidence.clone(),
-        proof,
+        tools::StallDiagnostic {
+            material: Some(tools::TaskVisibleProof {
+                offset: proof.line.len(),
+                line: "tail".into(),
+            }),
+            alert: proof,
+        },
         &meta,
         "call",
         key,
@@ -3754,6 +3810,18 @@ fn bg_p0_stall_visibility() {
         other.display.as_mut().unwrap()[field] = value;
         assert!(view(other).is_empty());
     }
+    let mut stale = candidates[0].clone();
+    let mut projected = [Item::ToolResult(row.clone())];
+    assert!(stale.withdraw(&mut projected));
+    assert!(visible_stalls(&projected, &candidates).is_empty());
+    let Item::ToolResult(clean) = &projected[0] else {
+        unreachable!()
+    };
+    assert!(clean.content.ends_with("tail"));
+    assert!(!clean.content.contains("suspected_stall"));
+    let mut missing_tail = row.clone();
+    missing_tail.content.pop();
+    assert!(view(missing_tail).is_empty());
     let mut cropped = row.clone();
     cropped.content.remove(0);
     assert!(view(cropped).is_empty());

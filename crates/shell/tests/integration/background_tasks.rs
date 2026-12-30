@@ -5101,3 +5101,98 @@ async fn bg_p0_stall_visibility_submit_retry() {
     registry.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
     h.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn bg_p0_stall_stale_tool_only_before_submit() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let started = Arc::new(Notify::new());
+    let (tx, events) = oneshot::channel();
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::DeferredEvents {
+            started: started.clone(),
+            events,
+        },
+        completed_text("checked"),
+    ]);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let mut stream = h.subscribe().unwrap();
+    let tasks = h.tasks().unwrap();
+    tokio::time::pause();
+    let stale = ordinary_running(&h);
+    let live = ordinary_running(&h);
+    let done = ordinary_running(&h);
+    tasks.commit_terminal(&done, TerminationReason::Exited(7), false, false, None);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    assert!(tasks.stall(&stale).unwrap().2 && tasks.stall(&live).unwrap().2);
+    let resume = async {
+        started.notified().await;
+        let guard = chat.lock_task_delivery().await;
+        tx.send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    "mixed",
+                    "get_task_output",
+                    &serde_json::json!({"task_ids":[stale,live,done],"timeout":15000}).to_string(),
+                )],
+            ),
+        }])
+        .unwrap();
+        while let Some(event) = stream.recv().await {
+            if matches!(event,SessionEvent::ToolFinished{ref name,..} if name=="get_task_output") {
+                tasks.append_log_chunk(&stale, b"resumed");
+                drop(guard);
+                return;
+            }
+        }
+        panic!("missing query result");
+    };
+    let (out, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(prompt_and_wait(&h, "stale", "inspect"), resume)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    let requests = probe.captured_requests();
+    let row = requests[1]
+        .items
+        .iter()
+        .find_map(|r| match r {
+            ConversationItem::ToolResult(r) if r.tool_call_id == "mixed" => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    let (first, second) = row.content.split_once(&format!("=== {live} ===")).unwrap();
+    assert!(second.contains("wait_reason: suspected_stall"));
+    let observations: Vec<tools::TaskObservation> =
+        serde_json::from_value(row.display.as_ref().unwrap()["task_observations"].clone()).unwrap();
+    let terminal = observations.iter().find(|o| o.task_id == done).unwrap();
+    assert_eq!(terminal.exit_code, Some(7));
+    assert!(terminal
+        .visible_proof
+        .as_ref()
+        .unwrap()
+        .visible_in(&row.content));
+    assert!(!tasks.stall(&live).unwrap().2);
+    for id in [&stale, &live] {
+        tasks.commit_terminal(id, TerminationReason::Exited(0), false, false, None);
+    }
+    h.shutdown().await.unwrap();
+    assert!(
+        !first.contains("suspected_stall") && !first.contains("stalled: true"),
+        "{first}"
+    );
+}
