@@ -222,6 +222,10 @@ fn retained_observation(
 }
 
 impl SessionTaskCoordinator {
+    pub(super) fn stall_branch(&self) -> u64 {
+        self.branch
+    }
+
     pub fn new() -> Self {
         Self {
             owner_session_id: None,
@@ -3377,6 +3381,134 @@ impl SessionTaskCoordinator {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct StallCandidate {
+    pub(super) evidence: tools::StallEvidence,
+    source: StallSource,
+}
+
+#[derive(Clone, Debug)]
+enum StallSource {
+    Builtin {
+        meta: tools::ExecutedToolMetadata,
+        call: String,
+        key: serde_json::Value,
+        proof: tools::TaskVisibleProof,
+    },
+    Host {
+        row: usize,
+        content: std::sync::Arc<str>,
+        reminder: Option<super::background_finish::ReminderId>,
+    },
+}
+
+impl StallCandidate {
+    pub(super) fn builtin(
+        evidence: tools::StallEvidence,
+        proof: tools::TaskVisibleProof,
+        meta: &tools::ExecutedToolMetadata,
+        call: &str,
+        key: serde_json::Value,
+    ) -> Self {
+        Self {
+            evidence,
+            source: StallSource::Builtin {
+                meta: meta.clone(),
+                call: call.into(),
+                key,
+                proof,
+            },
+        }
+    }
+
+    pub(super) fn host(
+        evidence: tools::StallEvidence,
+        row: usize,
+        content: std::sync::Arc<str>,
+        reminder: Option<super::background_finish::ReminderId>,
+    ) -> Self {
+        Self {
+            evidence,
+            source: StallSource::Host {
+                row,
+                content,
+                reminder,
+            },
+        }
+    }
+
+    pub(super) fn is_host(&self) -> bool {
+        matches!(self.source, StallSource::Host { .. })
+    }
+
+    pub(super) fn remap(&mut self, map: &[Option<usize>]) {
+        if let StallSource::Host { row, .. } = &mut self.source {
+            *row = map.get(*row).copied().flatten().unwrap_or(usize::MAX);
+        }
+    }
+
+    pub(super) fn reserved(&self, turn: &super::background_finish::BackgroundTurnState) -> bool {
+        match &self.source {
+            StallSource::Host {
+                reminder: Some(id), ..
+            } => turn.reserved(id),
+            _ => true,
+        }
+    }
+}
+
+/// Only runtime candidates from this turn are eligible. Neither a history row
+/// nor a process printing the same bytes can manufacture a candidate.
+pub(super) fn visible_stalls(
+    items: &[protocol::ConversationItem],
+    candidates: &[StallCandidate],
+) -> tools::StallView {
+    use protocol::ConversationItem as Item;
+    let mut view = tools::StallView::new();
+    for c in candidates {
+        let visible = match &c.source {
+            StallSource::Host { row, content, .. } => {
+                matches!(items.get(*row),Some(Item::SystemReminder(r)) if r.content==content.as_ref() && !r.compaction_summary)
+            }
+            StallSource::Builtin {
+                meta,
+                call,
+                key,
+                proof,
+            } => {
+                let mut rows = items.iter().filter_map(|item| match item {
+                    Item::ToolResult(r)
+                        if r.display.as_ref()?.get("execution_key") == Some(key) =>
+                    {
+                        Some(r)
+                    }
+                    _ => None,
+                });
+                rows.next().is_some_and(|r| {
+                    r.tool_call_id == *call
+                        && r.ok == Some(true)
+                        && meta.origin == tools::ExecutedToolOrigin::Builtin
+                        && matches!(meta.name.as_str(), "bash" | "get_task_output")
+                        && tools::parse_executed_tool_metadata(r.display.as_ref()).as_ref()
+                            == Some(meta)
+                        && !proof.line.is_empty()
+                        && r.content
+                            .get(proof.offset..proof.offset.saturating_add(proof.line.len()))
+                            == Some(proof.line.as_str())
+                }) && rows.next().is_none()
+            }
+        };
+        if visible
+            && view
+                .get(&c.evidence.task_id)
+                .is_none_or(|old| old.stall_count < c.evidence.stall_count)
+        {
+            view.insert(c.evidence.task_id.clone(), c.evidence.clone());
+        }
+    }
+    view
+}
+
 pub(super) fn visible_task_proofs(
     evidence: &[TaskEvidence],
     items: &[protocol::ConversationItem],
@@ -3567,4 +3699,64 @@ fn defer_tool_entry(result: &mut protocol::ToolResultItem, proof: &DeliveryProof
         display["task_observations"] = serde_json::json!(observations);
     }
     true
+}
+
+#[test]
+fn bg_p0_stall_visibility() {
+    use protocol::ConversationItem as Item;
+    let evidence = tools::StallEvidence {
+        task_id: "job".into(),
+        owner_session_id: "s".into(),
+        stall_count: 1,
+        progress_version: 3,
+    };
+    let proof = tools::TaskVisibleProof {
+        offset: 0,
+        line: "suspected_stall".into(),
+    };
+    let meta = tools::ExecutedToolMetadata {
+        version: tools::EXECUTED_TOOL_METADATA_VERSION,
+        name: "bash".into(),
+        origin: tools::ExecutedToolOrigin::Builtin,
+        bridged: false,
+    };
+    let key = serde_json::json!(["batch", 0, "result"]);
+    let mut row = protocol::ToolResultItem {
+        tool_call_id: "call".into(),
+        content: proof.line.clone(),
+        images: vec![],
+        ok: Some(true),
+        display: Some(
+            serde_json::json!({(tools::EXECUTED_TOOL_METADATA_KEY):meta,"execution_key":key}),
+        ),
+        outcome: Some(protocol::InvocationOutcome::Succeeded),
+        control: None,
+    };
+    let candidates = [StallCandidate::builtin(
+        evidence.clone(),
+        proof,
+        &meta,
+        "call",
+        key,
+    )];
+    let view = |r| visible_stalls(&[Item::ToolResult(r)], &candidates);
+    assert!(visible_stalls(&[], &candidates).get("job").is_none());
+    assert!(visible_stalls(&[Item::system_reminder(row.content.clone())], &candidates).is_empty());
+    assert_eq!(view(row.clone()).get("job"), Some(&evidence));
+    for (field, value) in [
+        ("execution_key", serde_json::json!(["other", 0, "result"])),
+        (
+            tools::EXECUTED_TOOL_METADATA_KEY,
+            serde_json::json!({"name":"read_file","version":1,"origin":"builtin","bridged":false}),
+        ),
+    ] {
+        let mut other = row.clone();
+        other.display.as_mut().unwrap()[field] = value;
+        assert!(view(other).is_empty());
+    }
+    let mut cropped = row.clone();
+    cropped.content.remove(0);
+    assert!(view(cropped).is_empty());
+    row.tool_call_id = "different".into();
+    assert!(view(row).is_empty());
 }

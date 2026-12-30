@@ -277,7 +277,12 @@ impl Tool for TaskOutputTool {
             None => (&self.tasks, ids.clone()),
         };
         let results = registry
-            .wait_all_with_reason(&selected, timeout, &ctx.cancel)
+            .wait_for_output(
+                &selected,
+                timeout,
+                &ctx.cancel,
+                ctx.sampling_request_id.is_some(),
+            )
             .await
             .items;
 
@@ -301,6 +306,7 @@ impl Tool for TaskOutputTool {
         let summary_line = format!("{completed}/{total} tasks completed ({mode})");
         let mut text = String::new();
         let mut observations = Vec::with_capacity(total);
+        let mut stalls = Vec::new();
         let mut tasks = Vec::with_capacity(results.len());
         // Reserve room for headers, separators, and summary so every task fits in 16 KiB.
         let fixed_overhead = total * 80 + summary_line.len() + 32;
@@ -358,10 +364,27 @@ impl Tool for TaskOutputTool {
                         if progress.stalled {
                             info.push_str(&format!("No new output for 120s. Inspect output and relevant code. Only if blocked, use kill_task with expected_progress_version: {} and verify final status. Silence alone does not prove a hang.\n",progress.progress_version));
                         }
-                        text.push_str(&clamp_display_text(
-                            &info,
-                            budget.saturating_sub(text.len() - start),
-                        ));
+                        let available = budget.saturating_sub(text.len() - start);
+                        let alert =
+                            child.is_none() && item.reason == crate::WaitReason::SuspectedStall;
+                        if alert {
+                            info.insert_str(0, &format!("task_id: {id}\n"));
+                        }
+                        text.push_str(&clamp_display_text(&info, available));
+                        if alert && info.len() <= available {
+                            if let Some((e, _, _)) = registry.stall(id).filter(|(e, _, _)| {
+                                progress.stall_count == e.stall_count
+                                    && progress.progress_version == e.progress_version
+                            }) {
+                                stalls.push((
+                                    e,
+                                    crate::TaskVisibleProof {
+                                        offset: start,
+                                        line: text[start..].into(),
+                                    },
+                                ));
+                            }
+                        }
                     }
                     let remaining = budget.saturating_sub(text.len() - start);
                     text.push_str(&snapshot_text(
@@ -399,6 +422,7 @@ impl Tool for TaskOutputTool {
         }
         let mut result = with_task_display(ToolRunResult::new(ok, text, summary), tasks);
         result.task_observations = observations;
+        result.stalls = stalls;
         result
     }
 }
@@ -457,6 +481,51 @@ mod tests {
         let bounded = bound_task_display(vec![task]);
         assert_eq!(bounded.tasks[0].output, "small\n");
         assert!(!bounded.tasks[0].output_truncated);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_delivery_query_retry() {
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "build".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let args = |timeout| TaskOutputArgs {
+            task_ids: vec![id.clone()],
+            timeout: Some(timeout),
+        };
+        let mut host = ctx();
+        host.sampling_request_id = Some("req".into());
+        let first = tool.run(&host, args(300_000)).await;
+        let o = &first.task_observations[0];
+        assert_eq!(o.reason, crate::WaitReason::SuspectedStall);
+        assert!(!o.wait_timed_out && o.terminal.is_none());
+        assert_eq!(
+            tasks.snapshot(&id).unwrap().status,
+            crate::TaskStatus::Running
+        );
+        // No submission (cropped or rejected). Polling cannot consume it either.
+        assert_eq!(
+            tool.run(&host, args(0)).await.task_observations[0].reason,
+            crate::WaitReason::Snapshot
+        );
+        let retry = tool.run(&host, args(15_000)).await;
+        assert_eq!(
+            retry.task_observations[0].reason,
+            crate::WaitReason::SuspectedStall
+        );
+        assert!(tasks.confirm_stall(&retry.stalls[0].0));
+        assert_eq!(
+            tool.run(&host, args(15000)).await.task_observations[0].reason,
+            crate::WaitReason::Deadline
+        );
     }
 
     #[tokio::test(start_paused = true)]

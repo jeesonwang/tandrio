@@ -1411,6 +1411,127 @@ use super::background_finish::{
 };
 use protocol::BackgroundReportReason as Stop;
 
+/// Lives only for this invocation of the turn worker. A pending tool result
+/// is not delivery. A delivered alert still needs a visible row on every sample.
+#[derive(Default)]
+struct TurnStalls {
+    branch: u64,
+    tools: Vec<super::tasks::StallCandidate>,
+    delivered: tools::StallView,
+}
+
+impl TurnStalls {
+    // A later quiet interval does not revoke an already delivered diagnosis
+    // if progress has not changed. It must not advance the delivery cursor.
+    fn valid(&self, registry: &tools::TaskRegistry, e: &tools::StallEvidence) -> bool {
+        registry.stall(&e.task_id).is_some_and(|(current, _, _)| {
+            current == *e
+                || (self.delivered.get(&e.task_id) == Some(e)
+                    && current.owner_session_id == e.owner_session_id
+                    && current.progress_version == e.progress_version
+                    && current.stall_count > e.stall_count)
+        })
+    }
+
+    fn project(
+        &mut self,
+        registry: &tools::TaskRegistry,
+        branch: u64,
+        owner: &str,
+        items: &[ConversationItem],
+        reminder: Option<&Reminder>,
+    ) -> (Vec<super::tasks::StallCandidate>, Option<String>) {
+        use super::tasks::{visible_stalls, StallCandidate};
+        if self.branch != branch {
+            *self = Self {
+                branch,
+                ..Default::default()
+            };
+        }
+        let live = |e: &tools::StallEvidence| {
+            e.owner_session_id == owner
+                && registry
+                    .stall(&e.task_id)
+                    .is_some_and(|(current, _, _)| current == *e)
+        };
+        self.tools.retain(|c| live(&c.evidence));
+        self.delivered.retain(|id, e| {
+            e.owner_session_id == owner
+                && registry.stall(id).is_some_and(|(current, _, _)| {
+                    current.owner_session_id == owner
+                        && current.progress_version == e.progress_version
+                        && current.stall_count >= e.stall_count
+                })
+        });
+        let mut candidates = self.tools.clone();
+        let mut visible = visible_stalls(items, &candidates);
+        let mut content = reminder.map(|r| r.content.clone()).unwrap_or_default();
+        let mut host = Vec::new();
+        if let Some(r) = reminder {
+            for id in &r.running {
+                let Some((e, p, true)) = registry.stall(id) else {
+                    continue;
+                };
+                if e.owner_session_id != owner || visible.contains_key(id) {
+                    continue;
+                }
+                let diagnostic = if let Some(path) = registry.log_path(id).filter(|p| p.is_file()) {
+                    format!("output_file: {}", path.display())
+                } else {
+                    let output = registry.snapshot(id).map(|s| s.output).unwrap_or_default();
+                    let mut start = output.len().saturating_sub(512);
+                    while !output.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    format!("output_tail: {:?}", &output[start..])
+                };
+                content.push_str(&format!(
+                    "\n{id}: suspected_stall, idle_ms: {}, stall_count: {}, {diagnostic}",
+                    p.idle_ms, p.stall_count
+                ));
+                visible.insert(id.clone(), e.clone());
+                host.push(e);
+            }
+        }
+        for (id, e) in &self.delivered {
+            if !visible.contains_key(id) {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&format!(
+                    "{id}: still running, no new output since diagnosis alert, stall_count: {}",
+                    e.stall_count
+                ));
+                host.push(e.clone());
+            }
+        }
+        if !host.is_empty() {
+            let text: Arc<str> = content.as_str().into();
+            candidates.extend(host.into_iter().map(|e| {
+                StallCandidate::host(e, items.len(), text.clone(), reminder.map(|r| r.id.clone()))
+            }));
+        }
+        (candidates, (!content.is_empty()).then_some(content))
+    }
+
+    fn submitted(
+        &mut self,
+        registry: &tools::TaskRegistry,
+        view: tools::StallView,
+    ) -> Arc<tools::StallView> {
+        // Progress can race submit. Never erase the original sample's stale
+        // basis: downstream stop validation must see the old version.
+        for (id, e) in &view {
+            if registry.confirm_stall(e) {
+                self.delivered.insert(id.clone(), e.clone());
+            }
+        }
+        self.tools
+            .retain(|c| view.get(&c.evidence.task_id) == Some(&c.evidence));
+        Arc::new(view)
+    }
+}
+
 struct BackgroundWorker {
     turn: BackgroundTurnState,
     sample: u64,
@@ -1849,6 +1970,7 @@ async fn process_conversation_turn(
     };
     let images_omitted_emitted = AtomicBool::new(false);
     let checking = ctx.finish_policy.blocks();
+    let mut stalls = TurnStalls::default();
     let mut background = BackgroundWorker {
         turn: BackgroundTurnState::new(target.clone()),
         sample: 0,
@@ -2002,11 +2124,26 @@ async fn process_conversation_turn(
             Ok(req) => req,
             Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
         };
-        if let Some(reminder) = &background.reminder {
+        let branch = ctx.tasks_coordinator.lock().unwrap().stall_branch();
+        let (mut candidates, mut host_row) = stalls.project(
+            &ctx.bridge.tasks,
+            branch,
+            &ctx.executor_session_id,
+            &req.items,
+            background.reminder.as_ref(),
+        );
+        let mut host_index = req.items.len();
+        if let Some(content) = &host_row {
             let mut rows = req.items.clone();
-            rows.push(ConversationItem::system_reminder(reminder.content.clone()));
+            rows.push(ConversationItem::system_reminder(content.clone()));
             if req.replace_projected_items(rows).is_err() {
-                request_failure!(ChatError::ContentBudgetExceeded);
+                if background.reminder.is_some() {
+                    request_failure!(ChatError::ContentBudgetExceeded);
+                }
+                // An optional status summary must not block sampling. Remove
+                // its identity too, before attachments can reuse this index.
+                candidates.retain(|c| !c.is_host());
+                host_row = None;
             }
         }
         let mut attachment_row = match append_attachments(&mut req) {
@@ -2025,7 +2162,7 @@ async fn process_conversation_turn(
             Ok(rows) => rows,
             Err(error) => request_failure!(error),
         };
-        let mut restored_reports = background.reminder.is_some();
+        let mut restored_reports = host_row.is_some();
         if !protected.is_empty() {
             let mut rows = req.items.clone();
             for report in &protected {
@@ -2073,6 +2210,15 @@ async fn process_conversation_turn(
                     Ok(layout) => layout,
                     Err(error) => request_failure!(error),
                 };
+            for c in &mut candidates {
+                c.remap(&layout.map);
+            }
+            host_index = layout
+                .map
+                .get(host_index)
+                .copied()
+                .flatten()
+                .unwrap_or(usize::MAX);
             if layout.deferred > 0 {
                 let _ = ctx.events.send(SessionEvent::Error {
                     message: format!(
@@ -2340,7 +2486,9 @@ async fn process_conversation_turn(
             .unwrap_or_else(|| target.prompt_id.clone());
         let outgoing = outgoing.with_trace_context(trace);
         if let Some(reminder) = &background.reminder {
-            if !outgoing.items.iter().any(|row|matches!(row,ConversationItem::SystemReminder(r) if r.content==reminder.content)) {
+            if !background.turn.reserved(&reminder.id)
+                || !matches!(outgoing.items.get(host_index),Some(ConversationItem::SystemReminder(r)) if Some(&r.content)==host_row.as_ref())
+            {
                 request_failure!(ChatError::PreconditionRejected);
             }
         }
@@ -2372,12 +2520,29 @@ async fn process_conversation_turn(
                 _ => None,
             })
             .collect();
-        ctx.events
-            .turn_stop_log()
-            .request(target.generation, request_uuid);
         // Snapshot before streaming can dispatch tools. Merge only evidence
         // actually acknowledged for this request into this submission cut.
         let mut submitted_cut = checking.then(|| worker_cut(&ctx));
+        // No cursor is reserved before submit. Failure or cancellation leaves
+        // every unsubmitted alert available for a later wait or block.
+        candidates.retain(|c| c.reserved(&background.turn));
+        let mut stall_view = super::tasks::visible_stalls(&outgoing.items, &candidates);
+        if ctx.tasks_coordinator.lock().unwrap().stall_branch() != branch {
+            request_failure!(ChatError::PreconditionRejected);
+        }
+        let before_recheck = stall_view.len();
+        stall_view.retain(|_, e| stalls.valid(&ctx.bridge.tasks, e));
+        if cancel.is_cancelled() {
+            return TurnOutcome::Cancelled;
+        }
+        if host_row.is_some() && before_recheck != stall_view.len() {
+            // Rebuild transient diagnostics without submitting a stale line
+            // or committing the reserved reminder ordinal.
+            continue 'work;
+        }
+        ctx.events
+            .turn_stop_log()
+            .request(target.generation, request_uuid);
         if let Err(error) = binding.submit(
             &ctx.sampler,
             request_id.clone(),
@@ -2402,6 +2567,11 @@ async fn process_conversation_turn(
                 reason
             );
         }
+        let sample = (
+            branch,
+            request_id.clone(),
+            stalls.submitted(&ctx.bridge.tasks, stall_view),
+        );
         background.sample += 1;
         let observation = ctx
             .tasks_coordinator
@@ -2430,7 +2600,8 @@ async fn process_conversation_turn(
                 drainer.on_sampling_submitted(&agent_message_ids);
             }
         }
-        let reads = BatchFileReads::new(&ctx, reads);
+        let mut reads = BatchFileReads::new(&ctx, reads);
+        reads.sample = Some(sample);
         let surface_batch_guard = super::ActiveSurfaceBatchGuard::enter(&ctx.request_surfaces);
         let batch_id = surface_batch_guard.batch_id();
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
@@ -3320,7 +3491,9 @@ async fn process_conversation_turn(
                 any_succeeded,
                 succeeded_call_ids,
                 task_observations,
+                stalls: new_stalls,
             } => {
+                stalls.tools.extend(new_stalls);
                 // Delivery proofs are already persisted. Release the batch before
                 // awaiting output delivery. Wait results never trigger a veto.
                 drop(task_observations);
@@ -4620,6 +4793,82 @@ pub(crate) fn spawn_turn_supervisor(
         guard.finish(outcome, worker_error, checkpoint_error);
     });
     (supervisor, worker_abort)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn bg_p0_stall_across_samples_immutable_views() {
+    use super::tasks::{visible_stalls, StallCandidate};
+    let tasks = tools::TaskRegistry::new();
+    tasks.set_owner_session_id("s");
+    let id = tasks.register_reserved(
+        tasks.reserve_capacity().unwrap(),
+        "test".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    let mut turn = TurnStalls::default();
+    let pause = std::time::Duration::from_secs(121);
+    tokio::time::sleep(pause).await;
+    let alert = |e| StallCandidate::host(e, 0, "alert".into(), None);
+    let row = [ConversationItem::system_reminder("alert".to_string())];
+    let (first, _, pending) = tasks.stall(&id).unwrap();
+    assert!(pending);
+    let candidates = [alert(first.clone())];
+    assert!(visible_stalls(&[], &candidates).is_empty());
+    // A rejected submit drops the provisional projection, leaving the event pending.
+    drop(visible_stalls(&row, &candidates));
+    assert!(tasks.stall(&id).unwrap().2);
+    let a = turn.submitted(&tasks, visible_stalls(&row, &candidates));
+    assert_eq!(a.get(&id), Some(&first));
+    let retry = Arc::clone(&a);
+    let wait = tasks
+        .wait_all_with_reason(std::slice::from_ref(&id), 15000, &CancellationToken::new())
+        .await;
+    assert_eq!(wait.items[0].reason, tools::WaitReason::Deadline);
+    let (summary, text) = turn.project(&tasks, 0, "s", &[], None);
+    assert!(visible_stalls(&[], &summary).is_empty());
+    let after_read = turn.submitted(
+        &tasks,
+        visible_stalls(
+            &[ConversationItem::system_reminder(text.unwrap())],
+            &summary,
+        ),
+    );
+    assert_eq!(a, after_read);
+    assert!(TurnStalls::default()
+        .project(&tasks, 0, "s", &row, None)
+        .0
+        .is_empty());
+    assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
+    tokio::time::sleep(pause).await;
+    let (summary, text) = turn.project(&tasks, 0, "s", &[], None);
+    let view = visible_stalls(
+        &[ConversationItem::system_reminder(text.unwrap())],
+        &summary,
+    );
+    assert_eq!(view.get(&id), Some(&first));
+    assert!(turn.valid(&tasks, &first));
+    turn.submitted(&tasks, view);
+    assert!(tasks.stall(&id).unwrap().2);
+    tasks.append_log_chunk(&id, b"resumed");
+    let raced = turn.submitted(&tasks, visible_stalls(&row, &candidates));
+    assert_eq!(raced, a);
+    assert!(turn.project(&tasks, 0, "s", &row, None).0.is_empty());
+    assert!(!tasks.confirm_stall(&first));
+    tokio::time::sleep(pause).await;
+    let (second, _, pending) = tasks.stall(&id).unwrap();
+    assert!(pending);
+    assert!(!tasks.confirm_stall(&first));
+    let b = turn.submitted(&tasks, visible_stalls(&row, &[alert(second.clone())]));
+    assert_eq!(b.get(&id), Some(&second));
+    assert_ne!(first.progress_version, second.progress_version);
+    assert_eq!(retry.get(&id), Some(&first));
+    assert!(!tasks.confirm_stall(&first));
+    assert!(turn.project(&tasks, 1, "s", &row, None).0.is_empty());
+    tasks.set_origin_branch_active(&id, false);
+    assert!(tasks.stall(&id).is_none());
 }
 
 #[cfg(test)]

@@ -140,6 +140,9 @@ pub struct ToolContext {
     pub terminal_observer: Option<Arc<dyn crate::TerminalObserver>>,
     pub call_id: Option<String>,
     pub turn_id: Option<String>,
+    /// Original submitted request, retained across approval and execution retries.
+    pub sampling_request_id: Option<String>,
+    pub stall_view: Arc<crate::StallView>,
     pub task_origin: Option<crate::TaskOriginRef>,
     pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub tool_snapshot: Option<crate::ToolSnapshot>,
@@ -209,6 +212,8 @@ impl ToolContext {
             terminal_observer: None,
             call_id: None,
             turn_id: None,
+            sampling_request_id: None,
+            stall_view: Arc::default(),
             task_origin: None,
             output_pump_slot: None,
             tool_snapshot: None,
@@ -1331,6 +1336,8 @@ impl TaskObservation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRunResult {
+    /// Host-rendered diagnostics, kept separate from terminal proofs.
+    pub stalls: Vec<(crate::StallEvidence, TaskVisibleProof)>,
     pub task_observations: Vec<TaskObservation>,
     /// Applied by the session only when it accepts this successful result.
     pub file_read_evidence: Option<crate::FileReadEvidence>,
@@ -1369,6 +1376,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             outcome: if ok {
                 InvocationOutcome::Succeeded
@@ -1410,6 +1418,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             outcome,
             todo_list: None,

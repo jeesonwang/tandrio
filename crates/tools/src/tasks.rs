@@ -465,6 +465,18 @@ pub struct WaitItem {
     pub progress: Option<TaskProgress>,
 }
 
+/// Runtime-only evidence for the sample that requested a tool call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StallEvidence {
+    pub task_id: String,
+    pub owner_session_id: String,
+    pub stall_count: u32,
+    pub progress_version: u64,
+}
+
+/// At most one visible alert per task in a submitted request.
+pub type StallView = std::collections::BTreeMap<String, StallEvidence>;
+
 /// Monotonic background activity, independent of conversation turns and log retention.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct TaskProgress {
@@ -662,8 +674,29 @@ pub struct BackgroundTask {
     pub origin_branch_active: Arc<AtomicBool>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 impl BackgroundTask {
+    fn stall_evidence(&self, id: &str) -> Option<StallEvidence> {
+        let a = &self.activity;
+        if !a.known
+            || a.alert.is_none()
+            || self.registration.detached
+            || self.registration.origin != TaskOrigin::Background
+            || !self.origin_branch_active.load(Ordering::Acquire)
+            || *self.phase.lock().expect("phase") != TaskPhase::Running
+            || *self.status.lock().expect("status") != TaskStatus::Running
+            || self.stop_intent.lock().expect("stop intent").is_some()
+        {
+            return None;
+        }
+        Some(StallEvidence {
+            task_id: id.into(),
+            owner_session_id: self.owner_session_id.clone()?,
+            stall_count: a.stalls,
+            progress_version: a.version,
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn new_test(
         command: String,
@@ -1020,6 +1053,35 @@ impl TaskRegistry {
                 }
             }
         });
+    }
+
+    /// Read a live alert without consuming it. Recheck after request projection.
+    pub fn stall(&self, id: &str) -> Option<(StallEvidence, TaskProgress, bool)> {
+        let inner = self.inner.lock().expect("task registry");
+        let task = inner.tasks.get(id)?;
+        let evidence = task.stall_evidence(id)?;
+        if inner.owner_session_id.as_ref() != Some(&evidence.owner_session_id) {
+            return None;
+        }
+        let a = &task.activity;
+        Some((evidence, a.snapshot(), a.observed_stall < a.stalls))
+    }
+
+    /// Advance future waits only after successful submission of this exact alert.
+    pub fn confirm_stall(&self, evidence: &StallEvidence) -> bool {
+        let mut inner = self.inner.lock().expect("task registry");
+        if inner.owner_session_id.as_ref() != Some(&evidence.owner_session_id) {
+            return false;
+        }
+        let Some(task) = inner.tasks.get_mut(&evidence.task_id) else {
+            return false;
+        };
+        if task.stall_evidence(&evidence.task_id).as_ref() != Some(evidence) {
+            return false;
+        }
+        task.activity.observed_stall = evidence.stall_count;
+        task.activity.observed_version = evidence.progress_version;
+        true
     }
 
     // A foreground wait can end on a stall. Claim it only if still valid
@@ -2053,6 +2115,16 @@ impl TaskRegistry {
         timeout_ms: u64,
         cancel: &CancellationToken,
     ) -> WaitBatch {
+        self.wait_for_output(ids, timeout_ms, cancel, false).await
+    }
+
+    pub(crate) async fn wait_for_output(
+        &self,
+        ids: &[String],
+        timeout_ms: u64,
+        cancel: &CancellationToken,
+        defer_stall: bool,
+    ) -> WaitBatch {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         // Every in-flight waiter retains its own baseline. Finishing another
         // wait can only advance the baseline of *future* calls.
@@ -2176,10 +2248,9 @@ impl TaskRegistry {
                     };
                     // Commit only a complete, blocking observation. Polls from
                     // another session and cancelled calls never consume progress.
-                    if matches!(
-                        reason,
-                        WaitReason::SuspectedStall | WaitReason::DeadlineWithOutput
-                    ) {
+                    if reason == WaitReason::DeadlineWithOutput
+                        || (reason == WaitReason::SuspectedStall && !defer_stall)
+                    {
                         if let Some(task) = inner.tasks.get_mut(id) {
                             let a = &mut task.activity;
                             a.observed_version = a.version;
@@ -3390,6 +3461,51 @@ mod tests {
             tasks.commit_terminal(&id, TerminationReason::UserStopped, false, false, None);
         });
         assert_eq!(outcome, KillOutcome::Killed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_delivery_concurrent() {
+        let tasks = TaskRegistry::new();
+        let ids = [
+            tasks.insert_test_task("build", Default::default(), TaskStatus::Running),
+            tasks.insert_test_task("peer", Default::default(), TaskStatus::Running),
+        ];
+        let cancel = CancellationToken::new();
+        let (a, b, ()) = tokio::join!(
+            tasks.wait_all_with_reason(&ids, 150_000, &cancel),
+            tasks.wait_all_with_reason(&ids, 150_000, &cancel),
+            async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                tasks.append_log_chunk(&ids[1], b"new");
+            }
+        );
+        for batch in [a, b] {
+            assert_eq!(batch.items[0].reason, WaitReason::SuspectedStall);
+            assert_eq!(batch.items[1].reason, WaitReason::PeerStalled);
+        }
+        assert_eq!(
+            tasks
+                .wait_all_with_reason(&ids[..1], 15000, &cancel)
+                .await
+                .items[0]
+                .reason,
+            WaitReason::Deadline
+        );
+        tasks.append_log_chunk(&ids[0], b"new");
+        tokio::time::sleep(Duration::from_secs(121)).await;
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert_eq!(
+            tasks
+                .wait_all_with_reason(&ids[..1], 15000, &stopped)
+                .await
+                .items[0]
+                .reason,
+            WaitReason::Cancelled
+        );
+        let next = tasks.wait_all_with_reason(&ids[..1], 15000, &cancel).await;
+        assert_eq!(next.items[0].reason, WaitReason::SuspectedStall);
+        assert_eq!(next.items[0].progress.unwrap().stall_count, 2);
     }
 
     #[tokio::test(start_paused = true)]

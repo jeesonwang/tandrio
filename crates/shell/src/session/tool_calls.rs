@@ -330,6 +330,7 @@ pub enum ToolBatch {
 
 #[derive(Debug)]
 pub(crate) struct ToolBatchExecution {
+    pub(crate) stalls: Vec<super::tasks::StallCandidate>,
     pub(crate) task_observations: Vec<tools::TaskObservation>,
     pub(crate) batch: ToolBatch,
     pub(crate) any_succeeded: bool,
@@ -341,18 +342,21 @@ impl ToolBatchExecution {
         Self {
             batch,
             any_succeeded,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             succeeded_call_ids: Default::default(),
         }
     }
 
     pub(crate) fn continue_with_succeeded(
+        stalls: Vec<super::tasks::StallCandidate>,
         task_observations: Vec<tools::TaskObservation>,
         any_succeeded: bool,
         succeeded_call_ids: std::collections::HashSet<String>,
     ) -> Self {
         Self {
             task_observations,
+            stalls,
             batch: ToolBatch::Continue,
             any_succeeded,
             succeeded_call_ids,
@@ -363,6 +367,7 @@ impl ToolBatchExecution {
         Self {
             batch: ToolBatch::Stop(outcome),
             any_succeeded: false,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             succeeded_call_ids: Default::default(),
         }
@@ -413,6 +418,8 @@ fn must_join_on_cancel(tool_name: &str, lock_key: &MutationLockKey) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct BatchFileReads {
+    // Cloned with the batch through streaming, bridge dispatch and approval.
+    pub(super) sample: Option<(u64, String, Arc<tools::StallView>)>,
     mode: FileReadPathMode,
     state: FileReadState,
 }
@@ -421,7 +428,11 @@ impl BatchFileReads {
     pub(crate) fn new(ctx: &TurnCtx, state: FileReadState) -> Self {
         let mode =
             FileReadPathMode::for_workspace(ctx.workspace.as_ref(), ctx.bridge.files().as_deref());
-        Self { mode, state }
+        Self {
+            mode,
+            state,
+            sample: None,
+        }
     }
 }
 
@@ -742,6 +753,7 @@ enum DiscoveryTarget {
 }
 
 struct ExecutedCall {
+    stalls: Vec<(tools::StallEvidence, tools::TaskVisibleProof)>,
     approval_persistence_failed: bool,
     task_observations: Vec<tools::TaskObservation>,
     evidence: Option<FileReadEvidence>,
@@ -785,6 +797,7 @@ impl ExecutedCall {
             outcome,
             summary: content.clone(),
             content,
+            stalls: Vec::new(),
             task_observations: Vec::new(),
             #[cfg(test)]
             content_truncated: false,
@@ -844,6 +857,13 @@ impl ExecutedCall {
         } else {
             MAX_DISPLAY_BYTES
         };
+        let mut stalls = result.stalls;
+        if !result.ok
+            || !matches!(origin, ToolOrigin::Builtin)
+            || !matches!(name, "get_task_output" | "bash")
+        {
+            stalls.clear();
+        }
         let mut task_observations = result.task_observations;
         task_observations.retain(|o| o.operation.matches_execution(name, origin));
         let content = if preserve_full_text {
@@ -856,6 +876,7 @@ impl ExecutedCall {
                 max_prompt_bytes,
                 args,
                 &mut task_observations,
+                &mut stalls,
             )
         };
         let evidence = (result.ok
@@ -865,6 +886,7 @@ impl ExecutedCall {
         .flatten()
         .filter(FileReadEvidence::fits_display_metadata);
         let mut executed = Self {
+            stalls,
             evidence,
             unverified_mutation: None,
             approval_persistence_failed: false,
@@ -919,6 +941,7 @@ fn truncate_tool_output_with_hint(
     max: usize,
     args: &serde_json::Value,
     observations: &mut [tools::TaskObservation],
+    stalls: &mut Vec<(tools::StallEvidence, tools::TaskVisibleProof)>,
 ) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -939,7 +962,7 @@ fn truncate_tool_output_with_hint(
         let content = truncate_head_tail(text, max);
         let head = floor_char_boundary_str(text, max / 2);
         let tail = ceil_char_boundary_str(text, text.len() - max / 2);
-        remap_task_proofs(observations, head, tail, text.len(), content.len());
+        remap_task_proofs(observations, stalls, head, tail, text.len(), content.len());
         return content;
     };
 
@@ -950,6 +973,7 @@ fn truncate_tool_output_with_hint(
             let end = floor_char_boundary_str(&fallback, max);
             fallback.truncate(end);
         }
+        stalls.clear();
         for o in observations {
             o.visible_proof = None;
         }
@@ -961,7 +985,14 @@ fn truncate_tool_output_with_hint(
     let omitted = tail_start.saturating_sub(head);
     let footer = format!("\n\n[truncated {omitted} bytes; {hint}]\n\n");
     let content = format!("{}{}{}", &text[..head], footer, &text[tail_start..]);
-    remap_task_proofs(observations, head, tail_start, text.len(), content.len());
+    remap_task_proofs(
+        observations,
+        stalls,
+        head,
+        tail_start,
+        text.len(),
+        content.len(),
+    );
     content
 }
 
@@ -969,18 +1000,27 @@ fn truncate_tool_output_with_hint(
 // resulting text would also accept an identical line printed by the process.
 fn remap_task_proofs(
     observations: &mut [tools::TaskObservation],
+    stalls: &mut Vec<(tools::StallEvidence, tools::TaskVisibleProof)>,
     head: usize,
     tail: usize,
     old_len: usize,
     new_len: usize,
 ) {
-    for observation in observations {
-        let Some(proof) = &mut observation.visible_proof else {
-            continue;
-        };
+    let retained = |proof: &mut tools::TaskVisibleProof| {
         if proof.offset >= tail && proof.offset <= old_len {
             proof.offset = new_len - (old_len - proof.offset);
-        } else if proof.offset.saturating_add(proof.line.len()) > head {
+            true
+        } else {
+            proof.offset.saturating_add(proof.line.len()) <= head
+        }
+    };
+    stalls.retain_mut(|(_, proof)| retained(proof));
+    for observation in observations {
+        if observation
+            .visible_proof
+            .as_mut()
+            .is_some_and(|p| !retained(p))
+        {
             observation.visible_proof = None;
         }
     }
@@ -1516,6 +1556,7 @@ pub async fn fail_truncated_tool_calls_with_prepared(
             Vec::new(),
             executed.display.as_ref(),
             unbridged_meta.as_ref(),
+            None,
             &[],
             &[],
             None,
@@ -1636,6 +1677,7 @@ pub async fn fail_truncated_tool_calls_with_batch(
             Vec::new(),
             executed.display.as_ref(),
             unbridged_meta.as_ref(),
+            None,
             &[],
             &[],
             None,
@@ -7503,6 +7545,7 @@ async fn persist_slots_with_stats(
             last_mutation.insert(key.clone(), index);
         }
     }
+    let mut stalls = Vec::new();
     let mut task_observations = Vec::new();
     // Older unbound batches still have a unique execution and a selected slot.
     let execution_batch = uuid::Uuid::now_v7().to_string();
@@ -7582,6 +7625,17 @@ async fn persist_slots_with_stats(
                 })
             })
         };
+        // Persist only the opaque result identity. No stall authority is replayable.
+        let execution_key = executed
+            .filter(|r| slot.selected_call_matches && !r.stalls.is_empty())
+            .map(|_| {
+                let (batch, offset, raw) = slot
+                    .binding
+                    .as_ref()
+                    .map(|b| (&b.batch_id, b.assistant_offset, b.raw_index))
+                    .unwrap_or((&execution_batch, 0, index));
+                serde_json::json!([batch, offset, raw, uuid::Uuid::now_v7().to_string()])
+            });
         let (_delivery_guard, proofs) = if observations.is_empty() {
             (None, Vec::new())
         } else {
@@ -7608,6 +7662,7 @@ async fn persist_slots_with_stats(
                 images.clone(),
                 display,
                 executed_tool.as_ref(),
+                execution_key.as_ref(),
                 &observations,
                 &proofs,
                 evidence,
@@ -7666,6 +7721,17 @@ async fn persist_slots_with_stats(
             }
             task_observations.extend(observations);
             continue;
+        }
+        if let (Some(key), Some(meta), Some(result)) = (execution_key, executed_tool, executed) {
+            for (e, proof) in &result.stalls {
+                stalls.push(super::tasks::StallCandidate::builtin(
+                    e.clone(),
+                    proof.clone(),
+                    &meta,
+                    &slot.id,
+                    key.clone(),
+                ));
+            }
         }
         for proof in proofs {
             let id = proof.task_id.clone();
@@ -7779,6 +7845,7 @@ async fn persist_slots_with_stats(
         })
         .collect();
     ToolBatchExecution::continue_with_succeeded(
+        stalls,
         task_observations,
         any_succeeded,
         succeeded_call_ids,
@@ -7849,6 +7916,12 @@ pub(crate) fn guarded_context(
                 ctx.cwd.clone(),
             )),
         );
+    if let Some((branch, request, view)) = &reads.sample {
+        if ctx.tasks_coordinator.lock().unwrap().stall_branch() == *branch {
+            context.sampling_request_id = Some(request.clone());
+            context.stall_view = Arc::clone(view);
+        }
+    }
     if let (Some(key), Some(correlation)) = (&ctx.turn_key, &ctx.event_correlation) {
         context.turn_id = Some(key.prompt_id.clone());
         context.task_origin = Some(tools::TaskOriginRef {
@@ -8049,6 +8122,7 @@ async fn push_tool_result(
     images: Vec<ImageRef>,
     display: Option<&ToolDisplayData>,
     executed_tool: Option<&tools::ExecutedToolMetadata>,
+    execution_key: Option<&serde_json::Value>,
     observations: &[tools::TaskObservation],
     proofs: &[super::tasks::DeliveryProof],
     evidence: Option<&FileReadEvidence>,
@@ -8063,6 +8137,9 @@ async fn push_tool_result(
     } = status;
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let mut display = display.map(serde_json::to_value).transpose()?;
+    if let Some(key) = execution_key {
+        display.get_or_insert_with(|| serde_json::json!({}))["execution_key"] = key.clone();
+    }
     if let Some(meta) = executed_tool {
         display.get_or_insert_with(|| serde_json::json!({}))[tools::EXECUTED_TOOL_METADATA_KEY] =
             serde_json::to_value(meta)?;
@@ -9922,6 +9999,65 @@ pub(super) mod tests {
             super::prepare_current_shell_approval(&ctx, &tool_ctx, &args, false, &cancel).await,
             Err(super::ShellApprovalFailure::Denied(reason)) if !reason.contains("Do not retry")
         ));
+    }
+
+    #[test]
+    fn bg_p0_stall_visibility_trimmed_duplicate() {
+        let evidence = tools::StallEvidence {
+            task_id: "t".into(),
+            owner_session_id: "s".into(),
+            stall_count: 1,
+            progress_version: 0,
+        };
+        let proof = |offset| {
+            (
+                evidence.clone(),
+                tools::TaskVisibleProof {
+                    offset,
+                    line: "stall".into(),
+                },
+            )
+        };
+        // The retained head has a forged copy. Only the host tail survives.
+        let mut stalls = vec![proof(45), proof(95)];
+        super::remap_task_proofs(&mut [], &mut stalls, 10, 90, 100, 40);
+        assert_eq!(stalls, vec![proof(35)]);
+    }
+
+    #[tokio::test]
+    async fn bg_p0_stall_visibility_delayed_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _chat) = turn_ctx(
+            dir.path().into(),
+            Arc::new(ScriptedPermission::new([])),
+            empty_policy(),
+        )
+        .await;
+        let mut reads = super::committed_reads(&ctx);
+        let original = Arc::new(tools::StallView::new());
+        reads.sample = Some((0, "A".into(), original.clone()));
+        let delayed = reads.clone();
+        *ctx.current_request_id.lock().unwrap() = Some("B".into());
+        reads.sample = Some((0, "B".into(), Arc::default()));
+        let guard = |r: &super::BatchFileReads| {
+            super::guarded_context(
+                &ctx,
+                &empty_policy(),
+                &CancellationToken::new(),
+                None,
+                tools::ReadGuardPhase::Preview,
+                false,
+                r,
+            )
+        };
+        for _ in 0..2 {
+            let call = guard(&delayed);
+            assert_eq!(call.sampling_request_id.as_deref(), Some("A"));
+            assert!(Arc::ptr_eq(&original, &call.stall_view));
+        }
+        assert_eq!(guard(&reads).sampling_request_id.as_deref(), Some("B"));
+        reads.sample = Some((1, "stale".into(), original));
+        assert!(guard(&reads).sampling_request_id.is_none());
     }
 
     #[tokio::test]

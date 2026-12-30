@@ -886,6 +886,7 @@ async fn foreground_stall(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Keep the three handoff paths on one renderer.
 fn background_prompt(
     tasks: &TaskRegistry,
     output: &str,
@@ -893,7 +894,9 @@ fn background_prompt(
     output_file: Option<&std::path::Path>,
     policy: crate::BackgroundTaskPolicy,
     detached: bool,
-) -> String {
+    deferred: bool,
+    summary: String,
+) -> ToolRunResult {
     let guidance = if detached {
         "This service may run across turns under this session's management. Readiness and survival beyond this session are not guaranteed."
     } else if !policy.finish_policy.blocks() {
@@ -911,7 +914,16 @@ fn background_prompt(
              On suspected_stall, diagnose before waiting again. Stop a confirmed hung task with kill_task."
         )
     };
-    let alert = tasks.take_handoff_stall(id).map_or_else(String::new, |p| {
+    let pending = deferred
+        .then(|| tasks.stall(id))
+        .flatten()
+        .filter(|(_, _, new)| *new);
+    let progress = if deferred {
+        pending.as_ref().map(|(_, p, _)| *p)
+    } else {
+        tasks.take_handoff_stall(id)
+    };
+    let alert = progress.map_or_else(String::new, |p| {
         format!(
             "wait_reason: suspected_stall\nidle_ms: {}\nstall_count: {}\n",
             p.idle_ms, p.stall_count
@@ -923,13 +935,35 @@ fn background_prompt(
         policy.auto_wake,
         policy.wake_guidance()
     );
+    let (text, offset) = render_background(output, output_file, &suffix);
+    let mut result = ToolRunResult::new(true, text, summary);
+    if let (Some((e, _, _)), Some(offset)) = (pending, offset) {
+        result.stalls.push((
+            e,
+            crate::TaskVisibleProof {
+                offset,
+                line: suffix,
+            },
+        ));
+    }
+    result
+}
+
+fn render_background(
+    output: &str,
+    output_file: Option<&std::path::Path>,
+    suffix: &str,
+) -> (String, Option<usize>) {
     let full_sep = if !output.is_empty() && !output.ends_with('\n') {
         "\n"
     } else {
         ""
     };
     if output.len() + full_sep.len() + suffix.len() <= MAX_DISPLAY_BYTES {
-        return format!("{output}{full_sep}{suffix}");
+        return (
+            format!("{output}{full_sep}{suffix}"),
+            Some(output.len() + full_sep.len()),
+        );
     }
     let notice = match output_file {
         Some(path) => format!(
@@ -940,17 +974,21 @@ fn background_prompt(
     };
     let budget = MAX_DISPLAY_BYTES.saturating_sub(notice.len().saturating_add(1));
     if budget == 0 {
-        return notice[..crate::paths::floor_char_boundary(&notice, MAX_DISPLAY_BYTES)].to_string();
+        return (
+            notice[..crate::paths::floor_char_boundary(&notice, MAX_DISPLAY_BYTES)].to_string(),
+            None,
+        );
     }
     let start = crate::paths::ceil_char_boundary(output, output.len().saturating_sub(budget));
     let tail = &output[start..];
-    if tail.is_empty() {
-        notice
-    } else if tail.ends_with('\n') {
-        format!("{tail}{notice}")
+    let sep = if tail.is_empty() || tail.ends_with('\n') {
+        ""
     } else {
-        format!("{tail}\n{notice}")
-    }
+        "\n"
+    };
+    // Only the host notice is searched, never the untrusted command output.
+    let offset = notice.find(suffix).map(|i| tail.len() + sep.len() + i);
+    (format!("{tail}{sep}{notice}"), offset)
 }
 
 fn backend_failure(summary: String, phase: &str, err: crate::BackendError) -> ToolRunResult {
@@ -1681,16 +1719,14 @@ impl BashTool {
         }
         let existing = output.lock().expect("task output").clone();
         let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
-        ToolRunResult::new(
-            true,
-            background_prompt(
-                &self.tasks,
-                &existing,
-                &id,
-                output_file.as_deref(),
-                self.background_policy(),
-                args.detach,
-            ),
+        background_prompt(
+            &self.tasks,
+            &existing,
+            &id,
+            output_file.as_deref(),
+            self.background_policy(),
+            args.detach,
+            ctx.sampling_request_id.is_some(),
             summary,
         )
         .with_display(execute_display(&args.command, Some(id), terminal_id))
@@ -2739,16 +2775,14 @@ impl Tool for BashTool {
             if let Err(error) = self.confirm_background(&id).await {
                 return ToolRunResult::new(false, error, summary);
             }
-            return ToolRunResult::new(
-                true,
-                background_prompt(
-                    &self.tasks,
-                    &existing,
-                    &id,
-                    output_file.as_deref(),
-                    self.background_policy(),
-                    args.detach,
-                ),
+            return background_prompt(
+                &self.tasks,
+                &existing,
+                &id,
+                output_file.as_deref(),
+                self.background_policy(),
+                args.detach,
+                ctx.sampling_request_id.is_some(),
                 summary,
             )
             .with_display(execute_display(&args.command, Some(id), None));
@@ -3066,16 +3100,14 @@ impl Tool for BashTool {
                     if let Err(error) = self.confirm_background(&id).await {
                         return ToolRunResult::new(false, error, summary);
                     }
-                    return ToolRunResult::new(
-                        true,
-                        background_prompt(
-                            &self.tasks,
-                            &existing,
-                            &id,
-                            output_file.as_deref(),
-                            self.background_policy(),
-                            args.detach,
-                        ),
+                    return background_prompt(
+                        &self.tasks,
+                        &existing,
+                        &id,
+                        output_file.as_deref(),
+                        self.background_policy(),
+                        args.detach,
+                        ctx.sampling_request_id.is_some(),
                         summary,
                     )
                     .with_display(execute_display(
@@ -3278,6 +3310,41 @@ enum BlockStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_p0_stall_delivery_bash() {
+        let tasks = TaskRegistry::new();
+        tasks.set_owner_session_id("s");
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        tokio::time::sleep(Duration::from_secs(121)).await;
+        let result = background_prompt(
+            &tasks,
+            "wait_reason: suspected_stall",
+            &id,
+            None,
+            Default::default(),
+            false,
+            true,
+            String::new(),
+        );
+        let (e, p) = &result.stalls[0];
+        assert!(p.offset > 0);
+        assert_eq!(
+            &result.prompt_text[p.offset..p.offset + p.line.len()],
+            p.line
+        );
+        assert!(tasks.confirm_stall(e));
+        let wait = tasks
+            .wait_all_with_reason(&[id], 15000, &CancellationToken::new())
+            .await;
+        assert_eq!(wait.items[0].reason, crate::WaitReason::Deadline);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn bg_p0_clock_native_stall_candidate_is_provisional() {

@@ -138,6 +138,12 @@ impl TaskCheckSnapshot {
             let _ = write!(content, "\n{id}: {:?} ({detail})", entry.status);
         }
         Reminder {
+            running: self
+                .actions
+                .iter()
+                .filter(|(_, action)| matches!(action, TaskAction::Wait(TaskPhase::Running)))
+                .map(|(id, _)| id.clone())
+                .collect(),
             id: ReminderId {
                 key: turn.key.clone(),
                 ordinal,
@@ -248,6 +254,7 @@ pub(super) struct ReminderId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Reminder {
+    pub running: Vec<String>,
     pub id: ReminderId,
     pub content: String,
 }
@@ -291,6 +298,10 @@ impl BackgroundTurnState {
         }
         self.pending = Some(id.clone());
         true
+    }
+
+    pub fn reserved(&self, id: &ReminderId) -> bool {
+        self.pending.as_ref() == Some(id)
     }
 
     pub fn release(&mut self, id: &ReminderId) {

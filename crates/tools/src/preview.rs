@@ -634,6 +634,8 @@ mod permission_preview_tests {
             terminal_observer: None,
             call_id: None,
             turn_id: None,
+            sampling_request_id: None,
+            stall_view: Default::default(),
             task_origin: None,
             output_pump_slot: None,
             tool_snapshot: None,

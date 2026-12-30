@@ -4977,3 +4977,127 @@ async fn bg_p0_unconfirmed_wait_error() {
         }
     }
 }
+
+#[tokio::test]
+async fn bg_p0_stall_across_samples() {
+    let s = spawn_bounded(
+        vec![
+            completed_text("done"),
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "inspect",
+                    "read_file",
+                    r#"{"file_path":"README"}"#,
+                )],
+            ),
+            completed_text("checked"),
+        ],
+        headless_wiring(),
+        Some(3),
+    )
+    .await;
+    std::fs::write(s.cwd.join("README"), "diagnostic source").unwrap();
+    tokio::time::pause();
+    let id = ordinary_running(&s.handle);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::task::yield_now().await;
+    let guard = async {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(8) {
+            tokio::task::yield_now().await;
+        }
+        panic!("diagnostic sequence stalled");
+    };
+    tokio::select! {_=prompt_with_timeout(&s.handle,"diagnose","check",300)=>{},_=guard=>unreachable!()}
+    tokio::time::resume();
+    let requests = s._probe.captured_requests();
+    s.handle.shutdown().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let reminders: Vec<_> = requests
+        .iter()
+        .flat_map(|req| req.items.iter())
+        .filter_map(|row| match row {
+            ConversationItem::SystemReminder(r) if r.content.contains(&id) => Some(&r.content),
+            _ => None,
+        })
+        .collect();
+    assert!(reminders[0].contains("suspected_stall"), "{reminders:?}");
+    assert_eq!(reminders.len(), 2);
+    assert!(reminders[0].contains("Reminder 1"));
+    assert!(reminders[1].contains("stall_count: 1") && !reminders[1].contains("Reminder"));
+    assert!(requests[2].items.iter().any(|row|matches!(row,ConversationItem::ToolResult(r) if r.content.contains("diagnostic source"))));
+}
+
+#[tokio::test]
+async fn bg_p0_stall_visibility_submit_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let mut replies = Vec::new();
+    let script = (0..2)
+        .map(|_| {
+            let (tx, events) = oneshot::channel();
+            let started = Arc::new(Notify::new());
+            replies.push((started.clone(), tx));
+            ScriptedResponse::DeferredEvents { started, events }
+        })
+        .chain([completed_text("checked")])
+        .collect();
+    let (sampler, probe) = scripted_handle(script);
+    let h = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        sampler.clone(),
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+    let registry = h.tasks().unwrap();
+    tokio::time::pause();
+    let id = ordinary_running(&h);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    assert!(registry.stall(&id).unwrap().2);
+    for (i, (started, tx)) in replies.into_iter().enumerate() {
+        let request = async {
+            started.notified().await;
+            if i == 0 {
+                sampler
+                    .set_content_budget(Some(protocol::ContentBudget::new(4096, 64 * 1024 * 1024)));
+            }
+            tx.send(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        &format!("wait-{i}"),
+                        "get_task_output",
+                        &serde_json::json!({"task_id":id,"timeout":15000}).to_string(),
+                    )],
+                ),
+            }])
+            .unwrap();
+        };
+        let prompt = format!("query-{i}");
+        let (out, ()) = tokio::join!(prompt_and_wait(&h, &prompt, "check"), request);
+        if i == 0 {
+            assert!(matches!(out, TurnOutcome::Error { .. }), "{out:?}");
+            assert_eq!(probe.captured_requests().len(), 1);
+            assert!(registry.stall(&id).unwrap().2);
+            sampler.set_content_budget(None);
+        } else {
+            assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+            assert!(!registry.stall(&id).unwrap().2);
+        }
+    }
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].items.iter().any(|row|matches!(row,ConversationItem::ToolResult(r) if r.tool_call_id=="wait-1" && r.content.contains("wait_reason: suspected_stall"))));
+    assert!(registry.record_snapshot(&id).unwrap().observed.is_none());
+    registry.commit_terminal(&id, TerminationReason::Exited(7), false, false, None);
+    h.shutdown().await.unwrap();
+}
