@@ -226,7 +226,7 @@ fn idle_commands_and_model_picker() {
     assert!(!v.modal_overlay_open());
 }
 
-fn completed_reply_with_todos() -> TuiView {
+pub(super) fn completed_reply_with_todos() -> TuiView {
     let mut v = view(120, 36);
     let start = Instant::now();
     v.echo_user("规划任务");
@@ -255,6 +255,89 @@ fn completed_reply_with_todos() -> TuiView {
         start + Duration::from_secs(2),
     );
     v
+}
+
+#[test]
+fn rail7c_layout_round_trip() {
+    let mut v = completed_reply_with_todos();
+    let draft = "draft";
+    v.set_input(draft);
+    for (width, height) in SIZES.into_iter().chain(SIZES.into_iter().rev().skip(1)) {
+        resize_view(&mut v, width, height);
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.input.buffer(), draft);
+        assert!(matches!(v.focus, Focus::Input));
+        assert_eq!(!v.geometry.rail_area.is_empty(), width >= 78);
+        let area = v.geometry.todo_list_area;
+        if width <= 55 {
+            assert_eq!(area.height, 1);
+            assert_eq!(v.todo_scroll, 1);
+            let buf = v.test_backend().buffer();
+            let mut x = area.x;
+            let mut row = String::new();
+            while x < area.right() {
+                let symbol = buf[(x, area.y)].symbol();
+                row.push_str(symbol);
+                x += symbol.width().max(1) as u16;
+            }
+            assert!(
+                row.starts_with("▶ 提取问候语函数") && row.ends_with(" Todos 1/3"),
+                "{row:?}"
+            );
+        } else {
+            assert_eq!(area.height, 5);
+            assert_eq!(v.todo_scroll, 0);
+            assert!(buffer_row_in(&v, area, area.y).contains("≡ Todos 1/3"));
+        }
+    }
+    for height in [6, 7] {
+        resize_view(&mut v, 20, height);
+        assert_no_horizontal_overflow(&v);
+        assert_eq!(v.input.buffer(), draft);
+        assert_eq!(v.test_backend().buffer().area().height, height);
+        let area = v.geometry.todo_list_area;
+        assert!(area.height <= 1);
+        if !area.is_empty() {
+            assert!(buffer_row_in(&v, area, area.y).ends_with("Todos 1/3"));
+        }
+    }
+    // Zero-height frames skip painting and retain the previous geometry.
+    resize_view(&mut v, 20, 0);
+    assert!(v.test_backend().buffer().content.is_empty());
+    resize_view(&mut v, 78, 24);
+    assert_eq!(v.input.buffer(), draft);
+    assert_eq!(v.geometry.todo_list_area.height, 5);
+    v.clear_todos();
+    v.draw().unwrap();
+    assert!(v.geometry.todo_list_area.is_empty());
+    assert!(!buffer_has(&v, "Todos"));
+}
+
+#[test]
+fn rail7c_retry_stays_manual() {
+    let toggle = || key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let mut v = completed_reply_with_todos();
+    resize_view(&mut v, 55, 11);
+    let draft = "one\ntwo\nthree\nfour\nfive";
+    v.set_input(draft);
+    v.draw().unwrap();
+    v.handle_crossterm(toggle());
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Resize to expand todos"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(v.todo_expanded_for_reply.is_none());
+    resize_view(&mut v, 55, 14);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert_eq!(v.input.buffer(), draft);
+    v.clear_input();
+    v.draw().unwrap();
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    v.handle_crossterm(toggle());
+    v.draw().unwrap();
+    assert!(v.geometry.todo_list_area.height >= 3);
 }
 
 #[test]

@@ -175,6 +175,112 @@ fn rail7a_manual_window_survives_resize_and_clamps_after_shrink() {
 }
 
 #[test]
+fn rail7c_manual_window_clamps_across_breakpoint() {
+    let mut v = super::baselines::completed_reply_with_todos();
+    let mut items: Vec<_> = (0..7).map(|idx| todo(&format!("task {idx}"))).collect();
+    items[0].status = TodoStatus::Completed;
+    items[1].status = TodoStatus::Completed;
+    items[2].status = TodoStatus::Cancelled;
+    items[3].status = TodoStatus::InProgress;
+    set_todos(&mut v, 2, items.clone());
+    resize_view(&mut v, 55, 14);
+    let area = v.geometry.todo_list_area;
+    assert_eq!(area.height, 1);
+    assert_eq!(v.todo_scroll, 3);
+    v.handle_crossterm(mouse_scroll(area.x, area.y, false));
+    v.draw().unwrap();
+    assert!(v.todo_scroll_manual);
+    assert_eq!(v.todo_scroll, 2);
+    let row = buffer_row_in(&v, area, area.y);
+    assert!(
+        row.starts_with("✗ task 2") && row.ends_with(" Todos 2/7"),
+        "{row}"
+    );
+    for width in [77, 78] {
+        resize_view(&mut v, width, 24);
+        assert!(v.todo_scroll_manual);
+        assert_eq!(v.todo_scroll, 2);
+        assert!(buffer_has(&v, "↑2"));
+    }
+    resize_view(&mut v, 55, 14);
+    assert_eq!(buffer_row_in(&v, area, area.y), row);
+    items.truncate(4);
+    set_todos(&mut v, 3, items);
+    for width in [78, 77, 78] {
+        resize_view(&mut v, width, 24);
+        assert_eq!(v.todo_scroll, 0);
+        let area = v.geometry.todo_list_area;
+        let title = buffer_row_in(&v, area, area.y);
+        assert!(
+            title.contains("Todos 2/4") && !title.contains(['↑', '↓']),
+            "{title}"
+        );
+    }
+    resize_view(&mut v, 55, 14);
+    let area = v.geometry.todo_list_area;
+    assert_eq!(area.height, 1);
+    // A newer TodosUpdated generation resumes automatic following.
+    assert!(!v.todo_scroll_manual);
+    assert_eq!(v.todo_scroll, 3);
+    let row = buffer_row_in(&v, area, area.y);
+    assert!(
+        row.starts_with("▶ task 3") && row.ends_with(" Todos 2/4"),
+        "{row}"
+    );
+}
+
+#[test]
+fn rail7c_folded_task_background_stops_before_gap() {
+    for theme in [
+        ThemePreference::Oscura,
+        ThemePreference::Paper,
+        ThemePreference::Terminal,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
+        let mut v = TuiView::headless_for_test(78, 24);
+        v.set_theme(theme);
+        show_todos(
+            &mut v,
+            vec![TodoItem {
+                status: TodoStatus::InProgress,
+                ..todo("active")
+            }],
+        );
+        v.draw().unwrap();
+        v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        for width in [78, 77] {
+            resize_view(&mut v, width, 24);
+            assert!(v.todo_hidden);
+            let area = v.geometry.todo_list_area;
+            assert_eq!(area.height, 1);
+            let row = buffer_row_in(&v, area, area.y);
+            assert!(
+                row.starts_with("▶ active") && row.ends_with(" Todos 0/1"),
+                "{row}"
+            );
+            let buf = v.test_backend().buffer();
+            let palette = crate::tui::todo_palette(theme);
+            let progress = &buf[(area.right() - 9, area.y)];
+            assert_eq!(progress.symbol(), "T");
+            assert!(progress.modifier.contains(Modifier::BOLD));
+            for x in area.x..area.x + 8 {
+                let cell = &buf[(x, area.y)];
+                assert_eq!(cell.bg, rgb(palette.in_progress_bg));
+                assert_eq!(cell.fg, rgb(palette.in_progress));
+                assert!(cell.modifier.contains(Modifier::BOLD));
+                assert_ne!(cell.bg, progress.bg);
+            }
+            for x in area.x + 8..area.right() - 9 {
+                let gap = &buf[(x, area.y)];
+                assert_eq!(gap.bg, progress.bg);
+                assert!(!gap.modifier.contains(Modifier::BOLD));
+            }
+        }
+    }
+}
+
+#[test]
 fn rail_layout_puts_the_todo_card_in_the_column() {
     let mut v = TuiView::headless_for_test(80, 24);
     show_todos(&mut v, vec![todo("ship the rail")]);
@@ -372,10 +478,10 @@ fn rail_ctrl_t_collapses_inside_the_column() {
     assert!(v.todo_scroll_manual);
     assert_eq!(v.geometry.todo_list_area.height, 1);
     assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 2);
-    assert!(buffer_has(&v, "0/7 done"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Todos 0/7"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "task 0"), "{}", v.test_backend());
-    let summary_y = find_row(&v, "0/7 done").expect("summary");
-    let summary_x = column_of(&v, summary_y, "0/7 done");
+    let summary_y = find_row(&v, "Todos 0/7").expect("summary");
+    let summary_x = column_of(&v, summary_y, "Todos 0/7");
     assert!(summary_x > v.geometry.transcript_area.right());
     v.handle_crossterm(mouse_scroll(summary_x, summary_y, false));
     assert_eq!(v.todo_scroll, scrolled);
@@ -402,7 +508,7 @@ fn rail_ctrl_t_collapses_inside_the_column() {
     assert_eq!(short.todo_scroll, 0);
     assert!(!short.todo_scroll_manual);
     assert_eq!(short.geometry.todo_list_area.height, 1);
-    assert!(buffer_has(&short, "0/7 done"), "{}", short.test_backend());
+    assert!(buffer_has(&short, "Todos 0/7"), "{}", short.test_backend());
     assert!(!buffer_has(&short, "task 0"), "{}", short.test_backend());
     short.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
     short.draw().unwrap();
