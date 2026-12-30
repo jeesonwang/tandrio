@@ -12080,12 +12080,15 @@ pub(super) async fn interrupted_child_task(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bg_contract_invalidated_report_child_exhausted() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let mut scripts = vec![calls_response(vec![tool_call(
         "verification",
         "bash",
-        json!({"command":"sleep 60","block_until_ms":0}),
+        json!({"command":"ps -o pgid= -p $$ > child-group; sleep 60","block_until_ms":0}),
     )])];
-    scripts.extend((0..99).map(|_| completed("已修复")));
+    scripts.push(gated_text(started.clone(), release.clone(), "已修复"));
+    scripts.extend((0..98).map(|_| completed("已修复")));
     let f = HostFixture::new(
         vec![],
         vec![("default", vec![scripts])],
@@ -12109,6 +12112,23 @@ async fn bg_contract_invalidated_report_child_exhausted() {
     )
     .await
     .unwrap();
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let path = f.cwd.join("child-group");
+    let read_group = || {
+        std::fs::read_to_string(&path)
+            .ok()?
+            .trim()
+            .parse::<i32>()
+            .ok()
+    };
+    wait_until("child process group", || read_group().is_some()).await;
+    let group = read_group().unwrap();
+    assert!(group > 1);
+    // SAFETY: signal zero only probes the background process group.
+    assert_eq!(unsafe { libc::kill(-group, 0) }, 0);
+    release.notify_one();
     let snapshot = wait_for_status(ctrl.as_ref(), "/root/worker", AgentStatus::Errored).await;
     let id = snapshot.last_turn_id.unwrap();
     wait_until_async("errored result", || async {
@@ -12145,6 +12165,26 @@ async fn bg_contract_invalidated_report_child_exhausted() {
     );
     assert_eq!(report.unresolved.len(), 1);
     assert_eq!(report.owner_agent_path, "/root/worker");
+    let frozen = &report.unresolved[0];
+    assert_eq!(frozen.phase, Some(protocol::BackgroundReportPhase::Running));
+    assert_eq!(frozen.termination_reason, None);
+    let child = f.observed(&result.sender_session_id);
+    let actual = child
+        .tasks
+        .unwrap()
+        .record_snapshot(&frozen.task_id)
+        .unwrap();
+    assert_eq!(
+        actual.confirmed_termination(),
+        Some(&tools::TerminationReason::SessionClosed)
+    );
+    assert!(!actual.cleanup_unconfirmed && actual.observed.is_none());
+    // SAFETY: probe before host shutdown can perform any additional cleanup.
+    assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
     let wait = ctrl.wait_agent(1000, &cancel).await.unwrap();
     assert!(
         wait.message.contains(&format!("turn {id} (errored)")),

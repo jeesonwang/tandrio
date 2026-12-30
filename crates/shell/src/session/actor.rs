@@ -17,7 +17,7 @@ use super::background_finish::BackgroundTurnState;
 use super::background_finish::{
     evaluate, BackgroundAnswer, BackgroundCheck, CheckCause, CheckDecision, CommitAnswer,
     EndTicket, Evidence, InputClaim, InputProbe, InputState, InputTicket, ReportChannel,
-    TaskCheckSnapshot, TurnLimits,
+    TaskAction, TaskCheckSnapshot, TurnLimits,
 };
 use super::client_prompt::ClientSubmission;
 use super::commands::{
@@ -2224,17 +2224,19 @@ impl SessionActor {
             let mut diagnostic = background_verification_error(reason);
             if reason == protocol::BackgroundReportReason::DeliveryError {
                 for entry in &report.unresolved {
-                    if entry.cleanup_unconfirmed
-                        || entry.termination_reason
-                            == Some(protocol::BackgroundReportTermination::Unknown)
-                    {
+                    // Delivery and observation remain possible for confirmed
+                    // wait errors and for recovered failures with host notices.
+                    let Some(TaskAction::Wait(phase)) = cut.actions.get(&entry.task_id) else {
+                        continue;
+                    };
+                    let terminal = *phase == tools::TaskPhase::Terminal;
+                    if terminal || (request.cleanup_expired && entry.cleanup_unconfirmed) {
                         let record = self.turn_ctx.bridge.tasks.record_snapshot(&entry.task_id);
                         super::background_finish::append_unverified(
                             &mut diagnostic,
                             &entry.task_id,
                             record.as_ref(),
-                            request.cleanup_expired
-                                && entry.phase != Some(protocol::BackgroundReportPhase::Terminal),
+                            !terminal,
                         );
                     }
                 }

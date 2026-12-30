@@ -4902,3 +4902,78 @@ async fn bg_p0_unconfirmed_pending_cleanup() {
         }
     }
 }
+
+#[tokio::test]
+async fn bg_p0_unconfirmed_wait_error() {
+    for cleanup_unconfirmed in [false, true] {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let first = ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: release.clone(),
+            response: Box::new(completed_text("done")),
+        };
+        let s = spawn_bounded(
+            vec![first, completed_text("wait failed")],
+            headless_wiring(),
+            Some(2),
+        )
+        .await;
+        let tasks = s.handle.tasks().unwrap();
+        let id = ordinary_running(&s.handle);
+        let pending = cleanup_unconfirmed.then(|| ordinary_running(&s.handle));
+        let reason = TerminationReason::WaitError("private wait detail".into());
+        let exit = async {
+            started.notified().await;
+            if let Some(other) = &pending {
+                tasks.transition_to_draining(other, TerminationReason::Exited(7));
+                tasks.mark_cleanup_unconfirmed(other);
+            }
+            tasks.commit_terminal(&id, reason.clone(), cleanup_unconfirmed, false, None);
+            release.notify_one();
+        };
+        let receipt = s.handle.subscribe_turn_report("wait");
+        let (out, ()) = tokio::join!(prompt_and_wait(&s.handle, "wait", "verify"), exit);
+        let report = s.handle.receive_turn_report(receipt).await.unwrap();
+        let actual = tasks.record_snapshot(&id).unwrap();
+        let requests = s._probe.captured_requests();
+        if let Some(other) = pending {
+            s.close_with_test_task(&other).await;
+            assert_eq!(requests.len(), 1);
+            assert!(actual.confirmed_termination().is_none() && actual.observed.is_none());
+            let report = report.unwrap();
+            assert_eq!(
+                report.reason,
+                Some(protocol::BackgroundReportReason::DeliveryError)
+            );
+            assert_eq!(report.unresolved.len(), 2);
+            let TurnOutcome::Error { message } = out else {
+                panic!("{out:?}")
+            };
+            assert!(
+                message.contains(&id)
+                    && message.contains("WaitError")
+                    && message.contains("cleanup unconfirmed")
+                    && message.contains("Unverified"),
+                "{message}"
+            );
+            assert!(!message.contains("private wait detail"));
+            // The other task is still draining within budget. Keep it in the
+            // frozen list without naming it as the cause of this failure.
+            assert!(!message.contains(&other), "{message}");
+        } else {
+            s.close().await;
+            assert_eq!(actual.confirmed_termination(), Some(&reason));
+            assert!(
+                matches!(out,TurnOutcome::Completed{ref final_text} if final_text=="wait failed"),
+                "{out:?}"
+            );
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].items.iter().any(|item|matches!(item,ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|entry|entry.task_id==id && entry.status==BackgroundTaskNoticeStatus::WaitError))));
+            assert!(matches!(
+                actual.observed.unwrap().delivery.kind,
+                tools::DeliveryProofKind::Notice { .. }
+            ));
+        }
+    }
+}
