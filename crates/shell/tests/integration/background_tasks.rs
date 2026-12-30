@@ -3070,9 +3070,113 @@ async fn bg_contract_invalidated_report() {
 async fn bg_contract_end_paths_third_reminder_then_exit_seven() {
     verify_after_reminders(3).await;
 }
+#[test]
+fn bg_p0_blind_command_permission() {
+    use tools::{PermissionPolicy, PermissionRule, PolicyVerdict, ToolAccess};
+
+    // Python checks this portable fixture against rules(Path("home")).
+    let rules: Vec<PermissionRule> = serde_json::from_str(include_str!(
+        "../../../../scripts/tests/fixtures/background_stall_rules.json"
+    ))
+    .unwrap();
+    let policy = PermissionPolicy::compile(&rules).unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut executed = Vec::new();
+    let mut simulate = |command: &str| {
+        let verdict = policy.evaluate(&ToolAccess::Bash(command.into()), cwd.path());
+        if verdict == Some(PolicyVerdict::Allow) {
+            executed.push(command.to_string());
+        }
+        verdict
+    };
+    let target = "python3 -m unittest -v test_queue";
+    assert_eq!(simulate(target), Some(PolicyVerdict::Allow));
+    for other in [
+        "ls",
+        "python3",
+        "python3 -m unittest -v test_queue2",
+        "python3 -m unittest -q test_queue",
+        "env python3 -m unittest -v test_queue",
+        &format!("{target}; id"),
+        &format!("pwd && {target}"),
+        &format!("{target} | cat"),
+    ] {
+        assert!(
+            matches!(simulate(other), Some(PolicyVerdict::Deny(_))),
+            "{other}"
+        );
+    }
+    assert_eq!(executed, [target]);
+}
+
+#[derive(Default, Clone)]
+struct ReminderLogs(Arc<Mutex<Vec<serde_json::Value>>>);
+
+impl ReminderLogs {
+    fn capture(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+        // Retain a registrar for callsites first encountered by another test.
+        let registrar = tracing::Dispatch::new(self.clone());
+        let guard = tracing::subscriber::set_default(self.clone());
+        tracing::callsite::rebuild_interest_cache();
+        (registrar, guard)
+    }
+}
+
+impl tracing::Subscriber for ReminderLogs {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target() == "tandrio::background_reminder" && *meta.level() == tracing::Level::INFO
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        struct Fields(serde_json::Value);
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0[field.name()] = value.into();
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0[field.name()] = value.into();
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, _: &dyn std::fmt::Debug) {
+                panic!("unexpected reminder field {field}");
+            }
+        }
+        let mut fields = Fields(serde_json::json!({}));
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+}
+
 #[tokio::test]
 async fn bg_p0_block_sequence() {
+    let logs = ReminderLogs::default();
+    let _capture = logs.capture();
     verify_after_reminders(4).await;
+    let rows = logs.0.lock().unwrap();
+    assert_eq!(rows.len(), 4);
+    let mut requests = std::collections::HashSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["turn_id"], "original");
+        assert_eq!(row["ordinal"], index + 1);
+        assert_eq!(row["idle_ms"], 0);
+        assert_eq!(row["stall_count"], 0);
+        assert!(requests.insert(row["request_id"].as_str().unwrap()));
+    }
 }
 async fn verify_after_reminders(count: usize) {
     let (send, events) = oneshot::channel();
@@ -5112,6 +5216,8 @@ async fn bg_p0_stop_contract_block_read_file_kill() {
 
 #[tokio::test]
 async fn bg_p0_stall_across_samples() {
+    let logs = ReminderLogs::default();
+    let _capture = logs.capture();
     let s = spawn_bounded(
         vec![
             completed_text("done"),
@@ -5151,6 +5257,21 @@ async fn bg_p0_stall_across_samples() {
     assert!(reminders[0].contains("suspected_stall"), "{reminders:?}");
     assert_eq!(reminders.len(), 2);
     assert!(reminders[0].contains("Reminder 1"));
+    let rows = logs.0.lock().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let trace = &rows[0];
+    assert_eq!(trace.as_object().unwrap().len(), 7);
+    assert_eq!(trace["turn_id"], "diagnose");
+    assert_eq!(
+        trace["session_id"],
+        requests[1].trace_context().unwrap().session_id
+    );
+    assert!(!trace["request_id"].as_str().unwrap().is_empty());
+    assert_eq!(trace["task_id"], id);
+    assert_eq!(trace["ordinal"], 1);
+    assert_eq!(trace["stall_count"], 1);
+    assert!(trace["idle_ms"].as_u64().unwrap() >= 120_000);
+    assert!(reminders[0].contains(&format!("idle_ms: {},", trace["idle_ms"])));
     assert!(reminders[1].contains("stall_count: 1") && !reminders[1].contains("Reminder"));
     assert!(requests[2].items.iter().any(|row|matches!(row,ConversationItem::ToolResult(r) if r.content.contains("diagnostic source"))));
 }

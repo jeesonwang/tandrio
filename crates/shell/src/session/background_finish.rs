@@ -138,12 +138,7 @@ impl TaskCheckSnapshot {
             let _ = write!(content, "\n{id}: {:?} ({detail})", entry.status);
         }
         Reminder {
-            running: self
-                .actions
-                .iter()
-                .filter(|(_, action)| matches!(action, TaskAction::Wait(TaskPhase::Running)))
-                .map(|(id, _)| id.clone())
-                .collect(),
+            actions: self.actions.clone(),
             id: ReminderId {
                 key: turn.key.clone(),
                 ordinal,
@@ -249,12 +244,12 @@ fn report_entry(t: &TaskRecordSnapshot) -> BackgroundTaskReportEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReminderId {
     key: TurnKey,
-    ordinal: u64,
+    pub(super) ordinal: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Reminder {
-    pub running: Vec<String>,
+    pub actions: BTreeMap<String, TaskAction>,
     pub id: ReminderId,
     pub content: String,
 }

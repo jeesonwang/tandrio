@@ -1423,6 +1423,13 @@ struct TurnStalls {
     delivered: tools::StallView,
 }
 
+struct StallProjection {
+    candidates: Vec<super::tasks::StallCandidate>,
+    host_row: Option<String>,
+    // Only alerts added to this particular reminder, never earlier deliveries.
+    alerts: std::collections::BTreeMap<String, (u64, u32)>,
+}
+
 impl TurnStalls {
     // A later quiet interval does not revoke an already delivered diagnosis
     // if progress has not changed. It must not advance the delivery cursor.
@@ -1443,7 +1450,7 @@ impl TurnStalls {
         owner: &str,
         items: &[ConversationItem],
         reminder: Option<&Reminder>,
-    ) -> (Vec<super::tasks::StallCandidate>, Option<String>) {
+    ) -> StallProjection {
         use super::tasks::{visible_stalls, StallCandidate};
         if self.branch != branch {
             *self = Self {
@@ -1473,8 +1480,12 @@ impl TurnStalls {
         let mut visible = visible_stalls(items, &candidates);
         let mut content = reminder.map(|r| r.content.clone()).unwrap_or_default();
         let mut host = Vec::new();
+        let mut alerts = std::collections::BTreeMap::new();
         if let Some(r) = reminder {
-            for id in &r.running {
+            for (id, action) in &r.actions {
+                if *action != TaskAction::Wait(tools::TaskPhase::Running) {
+                    continue;
+                }
                 let Some((e, p, true)) = registry.stall(id) else {
                     continue;
                 };
@@ -1495,6 +1506,7 @@ impl TurnStalls {
                     "\n{id}: suspected_stall, idle_ms: {}, stall_count: {}, {diagnostic}",
                     p.idle_ms, p.stall_count
                 ));
+                alerts.insert(id.clone(), (p.idle_ms, p.stall_count));
                 visible.insert(id.clone(), e.clone());
                 host.push(e);
             }
@@ -1517,7 +1529,11 @@ impl TurnStalls {
                 StallCandidate::host(e, items.len(), text.clone(), reminder.map(|r| r.id.clone()))
             }));
         }
-        (candidates, (!content.is_empty()).then_some(content))
+        StallProjection {
+            candidates,
+            host_row: (!content.is_empty()).then_some(content),
+            alerts,
+        }
     }
 
     fn submitted(
@@ -2133,7 +2149,11 @@ async fn process_conversation_turn(
             Err(_) => request_failure!(ChatError::ContentBudgetExceeded),
         };
         let branch = ctx.tasks_coordinator.lock().unwrap().stall_branch();
-        let (mut candidates, mut host_row) = stalls.project(
+        let StallProjection {
+            mut candidates,
+            mut host_row,
+            alerts,
+        } = stalls.project(
             &ctx.bridge.tasks,
             branch,
             &ctx.executor_session_id,
@@ -2581,6 +2601,18 @@ async fn process_conversation_turn(
                 },
                 reason
             );
+        }
+        if let Some(reminder) = &background.reminder {
+            for task_id in reminder.actions.keys() {
+                let (idle_ms, stall_count) = alerts.get(task_id).copied().unwrap_or_default();
+                tracing::info!(target: "tandrio::background_reminder",
+                    session_id = ctx.executor_session_id.as_str(),
+                    turn_id = submission_turn.as_str(),
+                    request_id = request_id.as_str(),
+                    task_id = task_id.as_str(),
+                    ordinal = reminder.id.ordinal,
+                    idle_ms, stall_count);
+            }
         }
         let sample = (
             branch,
@@ -4842,7 +4874,11 @@ async fn bg_p0_stall_across_samples_immutable_views() {
         .wait_all_with_reason(std::slice::from_ref(&id), 15000, &CancellationToken::new())
         .await;
     assert_eq!(wait.items[0].reason, tools::WaitReason::Deadline);
-    let (summary, text) = turn.project(&tasks, 0, "s", &[], None);
+    let StallProjection {
+        candidates: summary,
+        host_row: text,
+        ..
+    } = turn.project(&tasks, 0, "s", &[], None);
     assert!(visible_stalls(&[], &summary).is_empty());
     let after_read = turn.submitted(
         &tasks,
@@ -4854,11 +4890,15 @@ async fn bg_p0_stall_across_samples_immutable_views() {
     assert_eq!(a, after_read);
     assert!(TurnStalls::default()
         .project(&tasks, 0, "s", &row, None)
-        .0
+        .candidates
         .is_empty());
     assert!(tasks.record_snapshot(&id).unwrap().observed.is_none());
     tokio::time::sleep(pause).await;
-    let (summary, text) = turn.project(&tasks, 0, "s", &[], None);
+    let StallProjection {
+        candidates: summary,
+        host_row: text,
+        ..
+    } = turn.project(&tasks, 0, "s", &[], None);
     let view = visible_stalls(
         &[ConversationItem::system_reminder(text.unwrap())],
         &summary,
@@ -4870,7 +4910,10 @@ async fn bg_p0_stall_across_samples_immutable_views() {
     tasks.append_log_chunk(&id, b"resumed");
     let raced = turn.submitted(&tasks, visible_stalls(&row, &candidates));
     assert_eq!(raced, a);
-    assert!(turn.project(&tasks, 0, "s", &row, None).0.is_empty());
+    assert!(turn
+        .project(&tasks, 0, "s", &row, None)
+        .candidates
+        .is_empty());
     assert!(!tasks.confirm_stall(&first));
     tokio::time::sleep(pause).await;
     let (second, _, pending) = tasks.stall(&id).unwrap();
@@ -4881,7 +4924,10 @@ async fn bg_p0_stall_across_samples_immutable_views() {
     assert_ne!(first.progress_version, second.progress_version);
     assert_eq!(retry.get(&id), Some(&first));
     assert!(!tasks.confirm_stall(&first));
-    assert!(turn.project(&tasks, 1, "s", &row, None).0.is_empty());
+    assert!(turn
+        .project(&tasks, 1, "s", &row, None)
+        .candidates
+        .is_empty());
     tasks.set_origin_branch_active(&id, false);
     assert!(tasks.stall(&id).is_none());
 }

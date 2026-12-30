@@ -3813,7 +3813,7 @@ fn bg_p0_stall_visibility() {
         key,
     )];
     let view = |r| visible_stalls(&[Item::ToolResult(r)], &candidates);
-    assert!(visible_stalls(&[], &candidates).get("job").is_none());
+    assert!(!visible_stalls(&[], &candidates).contains_key("job"));
     assert!(visible_stalls(&[Item::system_reminder(row.content.clone())], &candidates).is_empty());
     assert_eq!(view(row.clone()).get("job"), Some(&evidence));
     let mut mismatched = candidates.clone();
