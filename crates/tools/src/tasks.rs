@@ -665,6 +665,7 @@ pub struct BackgroundTask {
     pub stop_notify: Arc<Notify>,
     pub terminal_tx: watch::Sender<Option<TaskRecordSnapshot>>,
     pub terminal_rx: watch::Receiver<Option<TaskRecordSnapshot>>,
+    settlement_deadline: Option<Instant>,
     pub cleanup_unconfirmed: Arc<AtomicBool>,
     pub output_drain_incomplete: Arc<AtomicBool>,
     pub log_availability: Mutex<LogAvailability>,
@@ -746,6 +747,7 @@ impl BackgroundTask {
             stop_notify: Arc::new(Notify::new()),
             terminal_tx,
             terminal_rx,
+            settlement_deadline: None,
             cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
@@ -1323,6 +1325,7 @@ impl TaskRegistry {
             stop_notify: Arc::new(Notify::new()),
             terminal_tx,
             terminal_rx,
+            settlement_deadline: None,
             cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
@@ -1440,6 +1443,31 @@ impl TaskRegistry {
     ) -> String {
         let task = BackgroundTask::new_test(command.to_string(), 1, output, status);
         self.insert(task)
+    }
+
+    // Start the budget before any potentially pending stop confirmation,
+    // final snapshot or release. Only terminal publication confirms cleanup.
+    pub(crate) fn begin_external_settlement(&self, id: &str) -> Instant {
+        let deadline = Instant::now() + SHUTDOWN_BUDGET;
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.revision = inner.revision.wrapping_add(1);
+        let Some(task) = inner.tasks.get_mut(id) else {
+            return deadline;
+        };
+        task.activity.alert = false;
+        task.cleanup_unconfirmed.store(true, Ordering::Release);
+        *task.settlement_deadline.get_or_insert(deadline)
+    }
+
+    /// Earliest active external cleanup deadline among this turn's unresolved tasks.
+    pub fn settlement_deadline<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Option<Instant> {
+        let inner = self.inner.lock().expect("task registry");
+        ids.filter_map(|id| {
+            let task = inner.tasks.get(id)?;
+            task.settlement_deadline
+                .filter(|_| task.cleanup_unconfirmed.load(Ordering::Acquire))
+        })
+        .min()
     }
 
     pub fn transition_to_draining(
@@ -1693,6 +1721,7 @@ impl TaskRegistry {
             stop_notify: Arc::new(Notify::new()),
             terminal_tx,
             terminal_rx,
+            settlement_deadline: None,
             cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
@@ -1803,6 +1832,7 @@ impl TaskRegistry {
             stop_notify: Arc::new(Notify::new()),
             terminal_tx,
             terminal_rx,
+            settlement_deadline: None,
             cleanup_unconfirmed: Arc::new(AtomicBool::new(cleanup_unconfirmed)),
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
@@ -2650,7 +2680,7 @@ impl TaskRegistry {
 
     /// Await a pending cleanup publication without requesting a process stop.
     pub async fn wait_cleanup(&self, id: &str, deadline: Instant) {
-        let (mut rx, retry) = {
+        let (mut rx, retry, deadline) = {
             let inner = self.inner.lock().expect("task registry");
             let Some(task) = inner.tasks.get(id) else {
                 return;
@@ -2663,13 +2693,7 @@ impl TaskRegistry {
             let retry = task
                 .handle
                 .as_ref()
-                .filter(|_| {
-                    task.stop_intent.lock().expect("stop intent").is_none()
-                        && matches!(
-                            *task.status.lock().expect("task status"),
-                            TaskStatus::CleanupUnconfirmed { .. }
-                        )
-                })
+                .filter(|_| task.stop_intent.lock().expect("stop intent").is_none())
                 .map(|handle| {
                     (
                         handle.clone(),
@@ -2678,13 +2702,34 @@ impl TaskRegistry {
                         task.notify.clone(),
                     )
                 });
-            (task.terminal_rx.clone(), retry)
-        };
-        if let Some((handle, status, output, notify)) = retry {
-            let _ = tokio::time::timeout_at(
-                deadline,
-                self.retry_external_cleanup(id, &handle, &status, &output, &notify),
+            (
+                task.terminal_rx.clone(),
+                retry,
+                task.settlement_deadline
+                    .map_or(deadline, |at| at.min(deadline)),
             )
+        };
+        if Instant::now() >= deadline {
+            return;
+        }
+        if let Some((handle, status, output, notify)) = retry {
+            // The first release can still be in flight when a finish check
+            // arrives. Retry once only after the owner publishes failure.
+            let _ = tokio::time::timeout_at(deadline, async {
+                loop {
+                    let changed = notify.notified();
+                    let current = *status.lock().expect("task status");
+                    match current {
+                        TaskStatus::Running => changed.await,
+                        TaskStatus::CleanupUnconfirmed { .. } => {
+                            self.retry_external_cleanup(id, &handle, &status, &output, &notify)
+                                .await;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            })
             .await;
         }
         let _ = tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some)).await;
@@ -3266,6 +3311,7 @@ mod tests {
             stop_notify: Arc::new(Notify::new()),
             terminal_tx,
             terminal_rx,
+            settlement_deadline: None,
             cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),

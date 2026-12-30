@@ -232,7 +232,8 @@ fn prior_task_declaration(name: &str, digest: &str) -> bool {
             Some(digest) == legacy_digest(name)
                 || matches!(
                     digest,
-                    "e96d36685d5281b9f9bff2d8be2488067a937f76d458f57ebf499e802592d5de"
+                    "02f09b816b5cf98e70fd1351715787e798b71d9086a7a5419d8cb1b57518f263"
+                        | "e96d36685d5281b9f9bff2d8be2488067a937f76d458f57ebf499e802592d5de"
                         | "a3aae748570facdf818a3b13094faef4487687321ee4e701414a0814e1253161"
                 )
         }
@@ -251,7 +252,7 @@ fn prior_task_declaration(name: &str, digest: &str) -> bool {
 fn current_task_declaration(name: &str, digest: &str) -> bool {
     match name {
         "get_task_output" => {
-            digest == "02f09b816b5cf98e70fd1351715787e798b71d9086a7a5419d8cb1b57518f263"
+            digest == "a5a4944a9a3db67b0735b17088b53f772ba5295e7584a639c3cd75016ba3fcd0"
         }
         "kill_task" => digest == "2693a511e8622b0248d7bfa93c5d8cb2d4435c8cb48c5011a923edc5c5c2b6cf",
         _ => false,
@@ -1108,6 +1109,47 @@ mod tests {
                 );
                 assert_eq!(serde_json::to_vec(&candidate).unwrap(), bytes);
             }
+        }
+    }
+
+    #[test]
+    fn bg_p0_external_task_ids_declaration() {
+        let snapshot = tools::ToolBridge::mvp().snapshot();
+        let current = snapshot.get("get_task_output").unwrap().tool.definition();
+        let mut prior = current.clone();
+        let old: [protocol::ToolSpec; 3] =
+            serde_json::from_str(include_str!("../../../tools/src/tasks-4620d303.json")).unwrap();
+        prior.parameters["properties"]["task_ids"] =
+            old[1].parameters["properties"]["task_ids"].clone();
+        assert_eq!(
+            declaration_digest(&prior),
+            "02f09b816b5cf98e70fd1351715787e798b71d9086a7a5419d8cb1b57518f263"
+        );
+        let description = current.parameters["properties"]["task_ids"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(description.contains("suspected_stall") && description.contains("peer_stalled"));
+        assert!(
+            current_task_declaration(&current.name, &declaration_digest(&current)),
+            "{}",
+            declaration_digest(&current)
+        );
+        for tampered in [false, true] {
+            let mut saved: ForkRequestSurface = serde_json::from_str(include_str!(
+                "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+            ))
+            .unwrap();
+            let spec = saved
+                .tool_specs
+                .iter_mut()
+                .find(|s| s.name == current.name)
+                .unwrap();
+            *spec = prior.clone();
+            if tampered {
+                spec.description.push('!');
+            }
+            saved.migrate(&snapshot, true);
+            assert_eq!(saved.tool_specs.contains(&current), !tampered);
         }
     }
 

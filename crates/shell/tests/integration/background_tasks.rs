@@ -5442,3 +5442,277 @@ async fn bg_p0_stall_stale_tool_only_before_submit() {
         "{first}"
     );
 }
+
+#[derive(Default)]
+struct ExternalSettlement {
+    exit: Notify,
+    killed: tokio_util::sync::CancellationToken,
+    releasing: Notify,
+    fail_first_release: std::sync::atomic::AtomicBool,
+    release: Notify,
+    fail_output: bool,
+    pending_output: bool,
+    reading: Notify,
+}
+
+struct SettlementBackend(Arc<ExternalSettlement>);
+
+#[async_trait::async_trait]
+impl tools::CommandBackend for SettlementBackend {
+    async fn spawn(
+        &self,
+        _: tools::CommandSpec,
+        _: tokio_util::sync::CancellationToken,
+    ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl tools::CommandHandle for ExternalSettlement {
+    fn output_monitoring(&self) -> tools::OutputMonitoring {
+        tools::OutputMonitoring::Snapshot
+    }
+    async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+        self.exit.notified().await;
+        Ok(tools::CommandExit {
+            code: Some(if self.fail_output { 0 } else { 7 }),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            shell: None,
+        })
+    }
+    async fn output(
+        &self,
+        _: Option<tools::OutputCursor>,
+    ) -> tools::BackendResult<tools::CommandOutput> {
+        if self.pending_output {
+            self.reading.notify_one();
+            return std::future::pending().await;
+        }
+        if self.fail_output {
+            return Err(tools::BackendError::io("snapshot unavailable"));
+        }
+        let mut out = tools::CommandOutput::empty(tools::OutputView::Snapshot);
+        out.stdout = b"last test started".to_vec();
+        out.stdout_total = out.stdout.len();
+        Ok(out)
+    }
+    fn request_kill(&self) {
+        self.killed.cancel();
+    }
+    async fn kill(&self) -> tools::BackendResult<()> {
+        self.request_kill();
+        Ok(())
+    }
+    async fn release(&self) -> tools::BackendResult<()> {
+        self.releasing.notify_one();
+        self.release.notified().await;
+        if self
+            .fail_first_release
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(tools::BackendError::io("release failed"));
+        }
+        Ok(())
+    }
+}
+
+async fn launch_settlement(
+    tasks: Arc<TaskRegistry>,
+    backend: &Arc<ExternalSettlement>,
+    block: u64,
+) -> (String, tools::ToolRunResult) {
+    use tools::Tool;
+    let cwd = std::env::temp_dir();
+    let bash = tools::implementations::bash::BashTool::new(
+        Arc::new(tools::BashRegistry::new()),
+        Arc::new(Mutex::new(tools::ShellState::new(cwd.clone()))),
+        tasks.clone(),
+    )
+    .with_backend(Arc::new(SettlementBackend(backend.clone())));
+    let mut ctx = tools::ToolContext::new(cwd, Default::default());
+    ctx.execution_owner.session_id = tasks.owner_session_id().unwrap();
+    ctx.sampling_request_id = Some("test".into());
+    let result = bash
+        .run(
+            &ctx,
+            serde_json::from_value(serde_json::json!({"command":"fixture","block_until_ms":block}))
+                .unwrap(),
+        )
+        .await;
+    assert!(result.ok, "{result:?}");
+    (tasks.known_ids()[0].clone(), result)
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_external_ready_exit_beats_stop() {
+    for ready in [true, false] {
+        let tasks = Arc::new(TaskRegistry::new());
+        tasks.set_owner_session_id("s");
+        let backend = Arc::new(ExternalSettlement::default());
+        let (id, _) = launch_settlement(tasks.clone(), &backend, 0).await;
+        backend.release.notify_one();
+        if ready {
+            backend.exit.notify_one();
+        }
+        let (outcome, ()) = tokio::join!(biased;
+            tasks.kill_with_origin(&id, StopOrigin::Model),
+            async {
+                if !ready {
+                    backend.killed.cancelled().await;
+                    backend.exit.notify_one();
+                }
+            }
+        );
+        assert_eq!(
+            tasks.record_snapshot(&id).unwrap().termination,
+            Some(TerminationReason::Exited(7))
+        );
+        assert_eq!(backend.killed.is_cancelled(), !ready);
+        assert_eq!(outcome, KillOutcome::AlreadyExited);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_external_snapshot_handoff_tail() {
+    let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id("s");
+    let backend = Arc::new(ExternalSettlement::default());
+    let (id, result) = launch_settlement(tasks.clone(), &backend, 200000).await;
+    backend.exit.notify_one();
+    backend.release.notify_one();
+    tasks.wait_all(&[id], 1000).await;
+    assert!(
+        result.prompt_text.contains("suspected_stall"),
+        "{}",
+        result.prompt_text
+    );
+    assert!(
+        result.prompt_text.contains("last test started"),
+        "{}",
+        result.prompt_text
+    );
+    assert!(result.stalls[0]
+        .1
+        .material
+        .as_ref()
+        .unwrap()
+        .line
+        .contains("last test started"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_external_final_snapshot_failure() {
+    let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id("s");
+    let backend = Arc::new(ExternalSettlement {
+        fail_output: true,
+        ..Default::default()
+    });
+    let (id, _) = launch_settlement(tasks.clone(), &backend, 0).await;
+    backend.exit.notify_one();
+    backend.release.notify_one();
+    tasks.wait_all(std::slice::from_ref(&id), 1000).await;
+    let record = tasks.record_snapshot(&id).unwrap();
+    assert_eq!(record.termination, Some(TerminationReason::Exited(0)));
+    assert!(!record.cleanup_unconfirmed);
+    assert!(record.output_drain_incomplete);
+    assert!(matches!(
+        tasks.snapshot(&id).unwrap().status,
+        TaskStatus::OutputFailed { code: Some(0), .. }
+    ));
+}
+
+#[tokio::test]
+async fn bg_p0_external_pending_settlement_deadline() {
+    for pending_output in [false, true] {
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let first = ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: finish.clone(),
+            response: Box::new(completed_text("done")),
+        };
+        let s = spawn_bounded(
+            vec![first, completed_text("unexpected")],
+            headless_wiring(),
+            Some(2),
+        )
+        .await;
+        let tasks = s.handle.tasks().unwrap();
+        let backend = Arc::new(ExternalSettlement {
+            pending_output,
+            ..Default::default()
+        });
+        let (id, _) = launch_settlement(tasks.clone(), &backend, 0).await;
+        let settle = async {
+            started.notified().await;
+            backend.exit.notify_one();
+            if pending_output {
+                backend.reading.notified().await;
+            } else {
+                backend.releasing.notified().await;
+            }
+            let deadline = tasks
+                .settlement_deadline(std::iter::once(id.as_str()))
+                .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::resume();
+            finish.notify_one();
+            deadline
+        };
+        let (out, deadline) = tokio::join!(prompt_and_wait(&s.handle, "pending", "verify"), settle);
+        let end = tokio::time::Instant::now();
+        let record = tasks.record_snapshot(&id).unwrap();
+        backend.release.notify_one();
+        tasks.wait_all(std::slice::from_ref(&id), 1000).await;
+        s.close().await;
+        assert!(
+            matches!(&out,TurnOutcome::Error{message} if message.contains(&id) && message.contains("Unverified") && message.contains("cleanup unconfirmed")),
+            "{out:?}"
+        );
+        assert_eq!(s._probe.captured_requests().len(), 1);
+        assert!(record.cleanup_unconfirmed && record.observed.is_none());
+        assert!(
+            end >= deadline && end < deadline + Duration::from_secs(1),
+            "{end:?} vs {deadline:?}"
+        );
+        assert!(!backend.killed.is_cancelled());
+        let settled = tasks.record_snapshot(&id).unwrap();
+        assert_eq!(settled.termination, Some(TerminationReason::Exited(7)));
+        assert_eq!(settled.output_drain_incomplete, pending_output);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bg_p0_external_release_failure_during_settlement() {
+    let tasks = Arc::new(TaskRegistry::new());
+    tasks.set_owner_session_id("s");
+    let backend = Arc::new(ExternalSettlement {
+        fail_first_release: true.into(),
+        fail_output: true,
+        ..Default::default()
+    });
+    let (id, _) = launch_settlement(tasks.clone(), &backend, 0).await;
+    backend.exit.notify_one();
+    backend.releasing.notified().await;
+    let deadline = tasks
+        .settlement_deadline(std::iter::once(id.as_str()))
+        .unwrap();
+    let ((), ()) = tokio::join!(biased;
+        tasks.wait_cleanup(&id, deadline),
+        async {
+            backend.release.notify_one();
+            timeout(Duration::from_secs(1), backend.releasing.notified()).await.expect("retry release within the original budget");
+            assert!(tasks.record_snapshot(&id).unwrap().cleanup_unconfirmed);
+            backend.release.notify_one();
+        }
+    );
+    assert!(!backend.killed.is_cancelled());
+    let record = tasks.record_snapshot(&id).unwrap();
+    assert_eq!(record.termination, Some(TerminationReason::Exited(0)));
+    assert!(record.output_drain_incomplete && !record.cleanup_unconfirmed);
+}

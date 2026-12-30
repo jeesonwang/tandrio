@@ -202,7 +202,11 @@ fn report_entry(t: &TaskRecordSnapshot) -> BackgroundTaskReportEntry {
             Some(R::Exited(code)) => {
                 exit_code = Some(code);
                 (
-                    if code == 0 { S::Completed } else { S::Failed },
+                    if code == 0 && !t.output_drain_incomplete && !t.cleanup_unconfirmed {
+                        S::Completed
+                    } else {
+                        S::Failed
+                    },
                     Some(T::Exited),
                 )
             }
@@ -611,6 +615,32 @@ mod tests {
     use super::super::tasks::{tests::dummy_snapshot, SessionTaskCoordinator};
     use super::*;
     use tools::{TaskCompleteEvent, TaskOrigin, TaskRegistry};
+
+    #[test]
+    fn bg_p0_external_incomplete_output_is_not_completed() {
+        let mut record = dummy_snapshot("b-output", TerminationReason::Exited(0));
+        record.output_drain_incomplete = true;
+        let report = report_entry(&record);
+        let notice = super::super::tasks::completion_to_notice_entry(
+            &record.id,
+            &TaskCompleteEvent {
+                id: record.id.clone(),
+                snapshot: record.clone(),
+            },
+        );
+        assert_eq!((report.exit_code, notice.exit_code), (Some(0), Some(0)));
+        assert_eq!(
+            (report.status, notice.status),
+            (
+                BackgroundReportStatus::Failed,
+                protocol::BackgroundTaskNoticeStatus::Failed
+            )
+        );
+        assert!(notice
+            .output_note
+            .unwrap()
+            .contains("output drain incomplete"));
+    }
 
     #[test]
     fn bg_p0_finish_policy_limits() {

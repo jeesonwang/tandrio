@@ -1407,7 +1407,7 @@ pub fn completion_to_notice_entry(
     let snap = &complete.snapshot;
     let (status, exit_code, signal) = match snap.termination {
         Some(TerminationReason::Exited(code)) => {
-            if code == 0 {
+            if code == 0 && !snap.output_drain_incomplete && !snap.cleanup_unconfirmed {
                 (BackgroundTaskNoticeStatus::Completed, Some(code), None)
             } else {
                 (BackgroundTaskNoticeStatus::Failed, Some(code), None)

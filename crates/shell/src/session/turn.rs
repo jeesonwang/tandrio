@@ -1666,9 +1666,22 @@ impl BackgroundWorker {
                         if let Some(id) = e.cut.pending_cleanup() {
                             // Recheck after publication or deadline, without
                             // sampling, reserving a reminder or holding actor locks.
-                            let deadline = *cleanup_deadline.get_or_insert_with(|| {
-                                tokio::time::Instant::now() + tools::SHUTDOWN_BUDGET
-                            });
+                            let pending = e
+                                .cut
+                                .report
+                                .unresolved
+                                .iter()
+                                .map(|entry| entry.task_id.as_str());
+                            let budget = ctx
+                                .bridge
+                                .tasks
+                                .settlement_deadline(pending)
+                                .unwrap_or_else(|| {
+                                    tokio::time::Instant::now() + tools::SHUTDOWN_BUDGET
+                                });
+                            let deadline =
+                                cleanup_deadline.map_or(budget, |prior| budget.min(prior));
+                            cleanup_deadline = Some(deadline);
                             tokio::select! {
                                 _=cancel.cancelled()=>return Err(TurnOutcome::Cancelled),
                                 _=ctx.bridge.tasks.wait_cleanup(id,deadline)=>continue,

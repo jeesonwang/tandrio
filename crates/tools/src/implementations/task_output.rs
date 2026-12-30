@@ -25,7 +25,7 @@ pub struct TaskOutputArgs {
         deserialize_with = "crate::serde_lenient::deserialize_lenient_string_list"
     )]
     #[schemars(
-        description = "Bash task IDs to get output from, at most 20. This does not accept subagent ids. Pass one or more; for a single task use a one-element array. With a positive timeout, multiple ids wait until all of those bash tasks complete. Omit timeout or pass 0 for a non-blocking snapshot."
+        description = "Bash task IDs to get output from, at most 20. This does not accept subagent ids. Pass one or more; for a single task use a one-element array. With a positive timeout, wait for all tasks to finish or return early on suspected_stall. Other running tasks without an alert report peer_stalled. Omit timeout or pass 0 for a non-blocking snapshot."
     )]
     pub task_ids: Vec<String>,
     #[serde(

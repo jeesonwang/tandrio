@@ -1422,8 +1422,11 @@ fn spawn_external_waiter(
             Stopped,
             TimedOut,
         }
+        let completion = handle.wait_completion();
+        tokio::pin!(completion);
         let waited = tokio::select! {
             biased;
+            res = &mut completion => WaiterOutcome::Completed(res),
             _ = async {
                 if let Some(ref notify) = stop_notify {
                     notify.notified().await;
@@ -1438,18 +1441,19 @@ fn spawn_external_waiter(
                     std::future::pending::<()>().await;
                 }
             } => WaiterOutcome::TimedOut,
-            res = handle.wait_completion() => WaiterOutcome::Completed(res),
         };
+        let deadline = tasks.begin_external_settlement(&id);
+        let flush_deadline = || deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
         let (completion, stopped, timed_out) = match waited {
             WaiterOutcome::Completed(res) => (res, false, false),
             WaiterOutcome::Stopped => {
                 handle.request_kill();
-                (handle.wait_completion().await, true, false)
+                (completion.await, true, false)
             }
             WaiterOutcome::TimedOut => {
                 tasks.transition_to_draining(&id, TerminationReason::TimedOut);
                 handle.request_kill();
-                (handle.wait_completion().await, false, true)
+                (completion.await, false, true)
             }
         };
         let streamed = fg_sink.lock().unwrap().total_bytes > 0;
@@ -1472,7 +1476,7 @@ fn spawn_external_waiter(
                 if let Some(store) = tasks.log_store() {
                     store.mark_incomplete(&id, "completion_unconfirmed");
                     if !matches!(
-                        tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+                        tokio::time::timeout_at(flush_deadline(), store.flush()).await,
                         Ok(Ok(()))
                     ) {
                         store.mark_incomplete(&id, "writer_flush_unconfirmed");
@@ -1483,12 +1487,15 @@ fn spawn_external_waiter(
                 return;
             }
         };
-        let reason = if stopped {
+        // A kill request is only an intent. The backend may have reaped
+        // a natural exit between the last wait poll and the request.
+        let timed_out = completion.exit.timed_out || (timed_out && completion.exit.cancelled);
+        let reason = if timed_out {
+            TerminationReason::TimedOut
+        } else if completion.exit.cancelled && stopped {
             tasks
                 .stop_reason(&id)
                 .unwrap_or(TerminationReason::UserStopped)
-        } else if timed_out || completion.exit.timed_out {
-            TerminationReason::TimedOut
         } else if completion.exit.cancelled {
             TerminationReason::ModelStopped
         } else if let Some(sig) = completion.exit.signal {
@@ -1499,11 +1506,25 @@ fn spawn_external_waiter(
             TerminationReason::Unknown
         };
         tasks.transition_to_draining(&id, reason.clone());
-        let (mut text, out_truncated, snapshot_failed) = match handle.output(None).await {
-            Ok(out) => (command_model_text(&out), out.truncated, false),
-            Err(_) => (String::new(), false, true),
+        // Bound the read separately so a stuck output RPC cannot prevent
+        // release. Keep the single release owner even if the turn times out.
+        let snapshot = tokio::time::timeout_at(
+            deadline,
+            crate::tasks::OutputActivity::sample(handle.as_ref()),
+        )
+        .await
+        .ok()
+        .flatten();
+        let snapshot_failed = snapshot.is_none();
+        let output_failed = completion.output_failed || snapshot_failed;
+        let (mut text, out_truncated) = match snapshot {
+            Some(out) => (command_model_text(&out), out.truncated),
+            None => (
+                tasks.snapshot(&id).map_or_else(String::new, |s| s.output),
+                false,
+            ),
         };
-        if completion.output_failed {
+        if output_failed {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -1532,7 +1553,7 @@ fn spawn_external_waiter(
                     store.mark_incomplete(&id, "cleanup_unconfirmed");
                 }
                 if !matches!(
-                    tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+                    tokio::time::timeout_at(flush_deadline(), store.flush()).await,
                     Ok(Ok(()))
                 ) {
                     store.mark_incomplete(&id, "writer_flush_unconfirmed");
@@ -1544,9 +1565,9 @@ fn spawn_external_waiter(
                 TaskStatus::CleanupUnconfirmed {
                     code: completion.exit.code,
                     signal: completion.exit.signal,
-                    timed_out: timed_out || completion.exit.timed_out,
+                    timed_out,
                     cancelled: completion.exit.cancelled,
-                    output_failed: completion.output_failed,
+                    output_failed,
                 },
             );
             return;
@@ -1562,24 +1583,24 @@ fn spawn_external_waiter(
                     store.mark_incomplete(&id, "backend_capture_limit");
                 } else if snapshot_failed {
                     store.mark_incomplete(&id, "output_snapshot_unavailable");
-                } else if completion.output_failed {
+                } else if output_failed {
                     store.mark_incomplete(&id, "output_delivery_failed");
                 }
-            } else if completion.output_failed {
+            } else if output_failed {
                 store.mark_incomplete(&id, "output_delivery_failed");
             }
             if !matches!(
-                tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+                tokio::time::timeout_at(flush_deadline(), store.flush()).await,
                 Ok(Ok(()))
             ) {
                 store.mark_incomplete(&id, "writer_flush_unconfirmed");
             }
         }
-        let status_override = completion.output_failed.then(|| {
+        let status_override = output_failed.then(|| {
             crate::tasks::finished_status(
                 completion.exit.code,
                 completion.exit.signal,
-                timed_out || completion.exit.timed_out,
+                timed_out,
                 completion.exit.cancelled,
                 true,
             )
@@ -1588,14 +1609,7 @@ fn spawn_external_waiter(
         if let Some(pump) = pump_handle {
             let _ = pump.await;
         }
-        tasks.commit_terminal_with_status(
-            &id,
-            reason,
-            status_override,
-            false,
-            completion.output_failed,
-            None,
-        );
+        tasks.commit_terminal_with_status(&id, reason, status_override, false, output_failed, None);
     })
 }
 
@@ -1737,7 +1751,7 @@ impl BashTool {
         let waiter = spawn_external_waiter(
             id.clone(),
             handle,
-            output.clone(),
+            output,
             deadline_at,
             self.tasks.clone(),
             pump_handle,
@@ -1748,7 +1762,10 @@ impl BashTool {
         if let Err(error) = self.confirm_background(&id).await {
             return ToolRunResult::new(false, error, summary);
         }
-        let existing = output.lock().expect("task output").clone();
+        let existing = self
+            .tasks
+            .snapshot(&id)
+            .map_or_else(String::new, |s| s.output);
         let output_file = self.tasks.log_path(&id).filter(|p| p.is_file());
         background_prompt(
             &self.tasks,
