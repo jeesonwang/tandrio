@@ -4708,6 +4708,274 @@ mod tests {
         ProviderScope::new(backend, provider_id, model)
     }
 
+    #[tokio::test]
+    async fn bg_p0_block_wait_observation_matrix() {
+        use tools::implementations::task_output::{TaskOutputArgs, TaskOutputTool};
+        use tools::{TaskStatus, TerminationReason, WaitReason::*};
+
+        // A backend without a live output monitor cannot establish silence.
+        struct Unmonitored;
+        #[async_trait::async_trait]
+        impl tools::CommandHandle for Unmonitored {
+            async fn output(
+                &self,
+                _: Option<tools::OutputCursor>,
+            ) -> tools::BackendResult<tools::CommandOutput> {
+                Ok(tools::CommandOutput::empty(tools::OutputView::Snapshot))
+            }
+            async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+                std::future::pending().await
+            }
+            fn request_kill(&self) {}
+            async fn kill(&self) -> tools::BackendResult<()> {
+                Ok(())
+            }
+            async fn release(&self) -> tools::BackendResult<()> {
+                Ok(())
+            }
+        }
+
+        // Keep the real wait implementation, dispatch, persistence and actor. Only
+        // the query's cancellation token and one cropped proof are fault-injected.
+        struct Query(TaskOutputTool);
+        #[async_trait::async_trait]
+        impl tools::Tool for Query {
+            type Args = TaskOutputArgs;
+            type Output = tools::ToolRunResult;
+            fn id(&self) -> &'static str {
+                self.0.id()
+            }
+            fn description(&self) -> &'static str {
+                self.0.description()
+            }
+            async fn run(&self, ctx: &tools::ToolContext, args: Self::Args) -> Self::Output {
+                let mut ctx = ctx.clone();
+                let call = ctx.call_id.as_deref().unwrap();
+                match call {
+                    "cancel" => {
+                        ctx.cancel = ctx.cancel.child_token();
+                        ctx.cancel.cancel();
+                    }
+                    "output" => self
+                        .0
+                        .tasks
+                        .append_log_chunk(&args.task_ids[1], b"new output"),
+                    "visible" | "cropped" => {
+                        self.0
+                            .tasks
+                            .commit_terminal(
+                                &args.task_ids[1],
+                                TerminationReason::Exited(7),
+                                false,
+                                false,
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    "stall" => {
+                        tokio::time::pause();
+                        let (result, ()) = tokio::join!(
+                            self.0.run(&ctx, args),
+                            tokio::time::advance(Duration::from_secs(121))
+                        );
+                        tokio::time::resume();
+                        return result;
+                    }
+                    _ => {}
+                }
+                let mut result = self.0.run(&ctx, args).await;
+                if call == "cropped" {
+                    let proof = result.task_observations[1].visible_proof.as_ref().unwrap();
+                    result.prompt_text.truncate(proof.offset);
+                }
+                result
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, chat) = crate::session::tool_calls::tests::turn_ctx(
+            dir.path().into(),
+            Arc::new(AtomicPermission::allow_all()),
+            Default::default(),
+        )
+        .await;
+        let mut bridge = tools::ToolBridge::new();
+        let tasks = bridge.tasks.clone();
+        bridge.register(Query(TaskOutputTool {
+            tasks: tasks.clone(),
+        }));
+        let running = |name| {
+            tasks.register_reserved(
+                tasks.reserve_capacity().unwrap(),
+                name,
+                1,
+                Default::default(),
+                None,
+            )
+        };
+        let pending = running("pending".into());
+        let output = running("output".into());
+        let visible = running("visible".into());
+        let cropped = running("cropped".into());
+        let unknown = tasks.register_external_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "unknown".into(),
+            Arc::new(Unmonitored),
+            Default::default(),
+            None,
+            None,
+            None,
+            tools::TaskRegistration::background(false),
+        );
+        let unconfirmed =
+            tasks.insert_test_task("unconfirmed", Default::default(), TaskStatus::Unconfirmed);
+        let mut service = tools::BackgroundTask::new_test(
+            "service".into(),
+            1,
+            Default::default(),
+            TaskStatus::Running,
+        );
+        service.registration = tools::TaskRegistration::background(true);
+        let detached = tasks.insert(service);
+        let cases = [
+            ("unknown", vec![unknown.as_str()], 5, vec![ProgressUnknown]),
+            ("cancel", vec![&pending], 5, vec![Cancelled]),
+            ("snapshot", vec![&pending], 0, vec![Snapshot]),
+            ("missing", vec!["b-missing"], 5, vec![NotFound]),
+            ("unconfirmed", vec![&unconfirmed], 5, vec![Unconfirmed]),
+            ("detached", vec![&detached], 5, vec![Deadline]),
+            (
+                "output",
+                vec![&pending, &output],
+                5,
+                vec![Deadline, DeadlineWithOutput],
+            ),
+            (
+                "visible",
+                vec![&pending, &visible],
+                5,
+                vec![Deadline, Completed],
+            ),
+            (
+                "cropped",
+                vec![&pending, &cropped],
+                5,
+                vec![Deadline, Completed],
+            ),
+            // The visible exit has already been submitted on the current branch.
+            (
+                "repeated",
+                vec![&pending, &visible],
+                5,
+                vec![Deadline, Completed],
+            ),
+            ("stall", vec![&pending], 300_000, vec![SuspectedStall]),
+        ];
+        let mut script: Vec<_> = cases
+            .iter()
+            .map(|(call, ids, ms, _)| {
+                scripted_items(vec![ConversationItem::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: (*call).into(),
+                        name: "get_task_output".into(),
+                        arguments: serde_json::json!({"task_ids":ids,"timeout":ms}).to_string(),
+                    }],
+                )])
+            })
+            .collect();
+        script.extend([completed_text("premature"), completed_text("still pending")]);
+        let (sampler, probe) = scripted_handle(script);
+        let (events, rx) = crate::session::session_event_channel();
+        ctx.events = events;
+        ctx.sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
+        ctx.sampler = sampler;
+        ctx.executor_session_id = "session".into();
+        ctx.bridge = Arc::new(bridge);
+        ctx.finish_policy = tools::FinishPolicy::HeadlessBlock;
+        ctx.background_task_auto_wake = false;
+        ctx.max_turns = Some(cases.len() as u32 + 2);
+        let handle = crate::session::spawn(
+            agent::PromptProfile::default(),
+            ctx,
+            rx,
+            Default::default(),
+            None,
+            false,
+        );
+        let turn = handle.submit_prompt("check".into()).unwrap();
+        // The stall query advances this runtime by 121 seconds.
+        let outcome = timeout(Duration::from_secs(140), turn.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = probe.captured_requests();
+        let items = chat.items().await.unwrap();
+        for id in [&pending, &output, &unknown, &unconfirmed, &detached] {
+            tasks
+                .commit_terminal(id, TerminationReason::Exited(0), false, false, None)
+                .unwrap();
+        }
+        handle.shutdown().await.unwrap();
+        assert!(
+            matches!(&outcome,TurnOutcome::Error{message} if message.contains("step limit")),
+            "{outcome:?}"
+        );
+        assert_eq!(requests.len(), cases.len() + 2, "{outcome:?}");
+        for (i, (call, ids, ms, reasons)) in cases.iter().enumerate() {
+            let row = items
+                .iter()
+                .find_map(|item| match item {
+                    ConversationItem::ToolResult(r) if r.tool_call_id == *call => Some(r),
+                    _ => None,
+                })
+                .unwrap();
+            let display = row.display.as_ref().unwrap();
+            let observations: Vec<tools::TaskObservation> =
+                serde_json::from_value(display["task_observations"].clone()).unwrap();
+            assert_eq!(observations.len(), ids.len(), "{call}");
+            for ((o, id), reason) in observations.iter().zip(ids).zip(reasons) {
+                assert_eq!(
+                    (&o.task_id[..], o.timeout_ms, o.reason),
+                    (*id, *ms, *reason),
+                    "{call}"
+                );
+                assert_eq!(o.detached, *call == "detached");
+                assert_eq!(
+                    o.wait_timed_out,
+                    matches!(reason, Deadline | DeadlineWithOutput | ProgressUnknown),
+                    "{call}"
+                );
+                if o.reason == Completed {
+                    assert_eq!(o.exit_code, Some(7));
+                    assert_eq!(o.visible_proof.is_some(), *call != "cropped", "{call}");
+                }
+            }
+            assert_eq!(
+                display["task_delivery"].as_array().unwrap().len(),
+                usize::from(matches!(*call, "visible" | "repeated")),
+                "{call}"
+            );
+            assert!(
+                requests[i + 1].items.iter().any(
+                    |item| matches!(item,ConversationItem::ToolResult(r) if r.tool_call_id==*call)
+                ),
+                "{call}"
+            );
+        }
+        // A real finish attempt is the positive control for this same turn.
+        for (i, request) in requests.iter().enumerate() {
+            let reminders = request
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(item, ConversationItem::SystemReminder(r)
+                    if r.content.contains("Background verification incomplete"))
+                })
+                .count();
+            assert_eq!(reminders, usize::from(i == cases.len() + 1), "sample {i}");
+        }
+    }
+
     fn test_wiring() -> SessionWiring {
         SessionWiring::new(scope(ApiBackend::ChatCompletions, "test", "gpt-5"))
     }
