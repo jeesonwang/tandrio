@@ -11,6 +11,7 @@ pub(super) struct FrameCommit {
     pub(super) cue_visible: bool,
     pub(super) cue_button: Rect,
     pub(super) card_layout: Option<CardLayout>,
+    pub(super) approval_entry: Option<super::permission_navigation::ApprovalEntry>,
     pub(super) offset: usize,
     pub(super) page: u16,
     pub(super) total: usize,
@@ -59,6 +60,7 @@ impl TuiView {
     }
 
     pub(crate) fn invalidate_permission_review(&mut self) {
+        self.invalidate_approval_entry();
         self.permission_press = None;
         self.last_permission_click = None;
         if let Some(state) = self.permission.as_mut() {
@@ -99,6 +101,7 @@ impl TuiView {
             cue_visible,
             cue_button,
             card_layout,
+            approval_entry,
             offset,
             page,
             total,
@@ -222,6 +225,13 @@ impl TuiView {
         } else {
             Rect::default()
         };
+        self.commit_approval_navigation(
+            approval_entry,
+            self.permission.is_some()
+                && card_layout
+                    .as_ref()
+                    .is_some_and(|layout| !layout.outer.is_empty()),
+        );
         self.geometry.card_layout = card_layout;
         self.permission_frame_drawn = self.permission.is_some();
         if !self.subagent_view_stack.is_empty() {

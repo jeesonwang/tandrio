@@ -1717,3 +1717,192 @@ fn theme_changes_repaint_the_live_diff_and_selected_approval() {
         }
     }
 }
+
+#[test]
+fn rail7b2_switch_requires_fresh_review() {
+    use super::subagents::{answer_key, approval_ask, approval_view, paint_approval};
+    use crate::session_ui::queue_permission_ask;
+    for edit in [true, false] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = approval_view(55, 14, None);
+        let (mut ask, mut rx) = approval_ask(Some("reviewer"));
+        let p = ask.preview.as_mut().unwrap();
+        if edit {
+            let path =
+                "reports/project-very-long-path-to-reproducing-the-problem/actual-target-file.txt";
+            ask.name = "edit_file".into();
+            p.display = edit_permission_preview(path).display;
+            ask.grant = Some(tools::PermissionGrant::Path {
+                tool: ask.name.clone(),
+                path: path.into(),
+            });
+        } else {
+            p.display = Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: "echo checking ; ".repeat(80),
+                task_id: None,
+                terminal_id: None,
+            }));
+            ask.summary = "long command description ".repeat(12);
+        }
+        queue_permission_ask(&mut rt, &mut v, ask);
+        if !edit {
+            v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        }
+        for target in [Some("/root/reviewer"), None, None] {
+            paint_approval(&rt, &mut v);
+            assert_eq!(v.handle_crossterm(key('y')), None, "{}", v.test_backend());
+            assert!(matches!(
+                v.handle_crossterm(key('n')),
+                Some(InputEvent::PermissionAction {
+                    action: PermissionAction::Deny,
+                    ..
+                })
+            ));
+            for _ in 0..64 {
+                let (layout, action) = v.permission_layout().unwrap();
+                if layout.visible_body.end >= action.end {
+                    break;
+                }
+                v.handle_crossterm(key_code(KeyCode::PageDown));
+                assert_eq!(v.handle_crossterm(key('y')), None);
+                paint_approval(&rt, &mut v);
+            }
+            let (layout, action) = v.permission_layout().unwrap();
+            assert!(layout.visible_body.end >= action.end);
+            let card = v.permission.as_ref().unwrap();
+            assert!(
+                card.body_scroll > 0 && card.review_presented_at.is_some(),
+                "{}",
+                v.test_backend()
+            );
+            if edit {
+                assert!(card.edit_seen_end > 0 && buffer_has(&v, "actual-target-file.txt"));
+            }
+            let before = (
+                card.body_scroll,
+                card.edit_seen_end,
+                card.review_presented_at,
+            );
+            let (pending, _pending_rx) = approval_ask(None);
+            queue_permission_ask(&mut rt, &mut v, pending);
+            paint_approval(&rt, &mut v);
+            let card = v.permission.as_ref().unwrap();
+            assert_eq!(
+                (
+                    card.body_scroll,
+                    card.edit_seen_end,
+                    card.review_presented_at
+                ),
+                before
+            );
+            if v.active_subagent_path() == target {
+                break;
+            }
+            assert_eq!(v.handle_crossterm(key_code(KeyCode::F(6))), None);
+            assert_eq!(v.active_subagent_path(), target);
+            let card = v.permission.as_ref().unwrap();
+            assert_eq!((card.body_scroll, card.edit_seen_end), (0, 0));
+            assert!(card.review_presented_at.is_none() && !v.permission_frame_drawn);
+            assert!(v.permission_press.is_none() && v.last_permission_click.is_none());
+            for event in [
+                key('y'),
+                key('a'),
+                key('n'),
+                key_enter(),
+                key_code(KeyCode::Esc),
+            ] {
+                assert_eq!(v.handle_crossterm(event), None);
+            }
+        }
+        answer_key(&mut rt, &mut v, key('y'));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            tools::ApprovalReply::Decision(tools::PermissionDecision::Allow)
+        );
+    }
+}
+
+#[test]
+fn rail7b2_root_edit_single_preview() {
+    for (scrolled, collapsed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut v = super::subagents::approval_view(120, 36, None);
+        if collapsed {
+            v.transcript.set_run_edit_cards(RunEditCards::Collapsed);
+        }
+        if scrolled {
+            for i in 0..50 {
+                v.echo_user(&format!("earlier message {i}"));
+            }
+            v.draw().unwrap();
+            v.scroll_by(-1_000);
+            v.draw().unwrap();
+            assert!(!v.follow && buffer_has(&v, "earlier message 0"));
+        }
+        v.open_live_subagent("/root/b".into());
+        let card = approval("edit_file", true);
+        v.set_permission_card(Some(&card));
+        v.draw().unwrap();
+        assert_eq!(buffer_text(&v).matches("1 + new_value").count(), 1);
+        let child_frame = Instant::now();
+        v.handle_crossterm(key_code(KeyCode::F(6)));
+        assert_eq!(v.active_subagent_path(), None);
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm_at(key('y'), child_frame), None);
+        if scrolled {
+            assert!(!v.follow && buffer_has(&v, "earlier message 0"));
+        }
+        if collapsed {
+            let id = v.permission.as_ref().unwrap().root_edit_entry.unwrap();
+            assert!(matches!(
+                v.transcript.entry(id),
+                Some(TranscriptEntry::Tool {
+                    collapsed: true,
+                    ..
+                })
+            ));
+            let body = v.geometry.card_layout.as_ref().unwrap().body;
+            assert!(
+                (body.y..body.bottom()).any(|y| buffer_row(&v, y).contains("1 + new_value")),
+                "missing inline diff for collapsed root edit"
+            );
+        } else if scrolled {
+            assert!(!buffer_has(&v, "1 + new_value"));
+            assert!(buffer_has(&v, "PgDn review"));
+            let unseen = Instant::now();
+            assert_eq!(v.handle_crossterm(key('y')), None, "unseen root diff");
+            assert_eq!(v.handle_crossterm(key('a')), None);
+            for _ in 0..32 {
+                if buffer_has(&v, "1 + new_value") {
+                    break;
+                }
+                v.handle_crossterm(key_code(KeyCode::PageDown));
+                assert_eq!(v.handle_crossterm(key('y')), None);
+                v.draw().unwrap();
+            }
+            assert_eq!(v.handle_crossterm_at(key('y'), unseen), None);
+            let reviewed = v.permission.as_ref().unwrap().review_presented_at.unwrap();
+            v.handle_crossterm(key_code(KeyCode::PageUp));
+            assert_eq!(v.handle_crossterm(key('y')), None, "pending root scroll");
+            v.draw().unwrap();
+            assert!(!buffer_has(&v, "1 + new_value"));
+            assert!(v.permission.as_ref().unwrap().review_presented_at.is_none());
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+            v.draw().unwrap();
+            assert_eq!(v.handle_crossterm_at(key('y'), reviewed), None);
+        }
+        assert_eq!(
+            buffer_text(&v).matches("1 + new_value").count(),
+            1,
+            "{}",
+            v.test_backend()
+        );
+        assert_eq!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::PermissionAction {
+                prompt_id: card.prompt_id,
+                action: PermissionAction::AllowOnce,
+            })
+        );
+    }
+}

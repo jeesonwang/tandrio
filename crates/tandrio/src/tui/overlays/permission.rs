@@ -10,8 +10,8 @@ use super::overlay_blocks_modified_char;
 use crate::config::ThemePreference;
 use crate::tui::app::{compose_style_with_theme, truncate_cols, TuiView};
 use crate::tui::card::{
-    permission_digit_index, permission_title, truncate_width, wrap_card_lines, PermissionCardState,
-    PermissionChoice, PermissionFocus, PERMISSION_DOUBLE_CLICK_MS,
+    permission_digit_index, truncate_width, wrap_card_lines, PermissionCardState, PermissionChoice,
+    PermissionFocus, PERMISSION_DOUBLE_CLICK_MS,
 };
 use crate::tui::clipboard::CopyKind;
 use crate::tui::input_box::edit_window;
@@ -57,8 +57,11 @@ fn emit_choice_event(view: &mut TuiView, choice: PermissionChoice) -> Option<Inp
     Some(InputEvent::Line(choice.submit.into()))
 }
 
-fn scroll_guidance_or_card_body(view: &mut TuiView, step: i32) {
-    if view.permission.as_ref().is_some_and(|s| s.edit_preview) {
+pub(crate) fn scroll_preview_or_body(view: &mut TuiView, step: i32) {
+    if let Some(state) = view.permission.as_ref().filter(|s| s.edit_preview) {
+        if state.root_edit_visible.is_some() {
+            view.invalidate_permission_review();
+        }
         view.scroll_edit_diff(step);
     } else {
         scroll(view, step);
@@ -73,7 +76,7 @@ fn handle_guidance_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> 
             } else {
                 page(view) as i32
             };
-            scroll_guidance_or_card_body(view, -step);
+            scroll_preview_or_body(view, -step);
             return None;
         }
         KeyCode::PageDown => {
@@ -82,7 +85,7 @@ fn handle_guidance_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> 
             } else {
                 page(view) as i32
             };
-            scroll_guidance_or_card_body(view, step);
+            scroll_preview_or_body(view, step);
             return None;
         }
         _ => {}
@@ -188,6 +191,13 @@ pub(crate) fn handle_key(
     {
         return handle_guidance_key(view, key);
     }
+    if key.code == KeyCode::F(6)
+        && key.modifiers.is_empty()
+        && key.kind == crossterm::event::KeyEventKind::Press
+    {
+        view.activate_approval_navigation(captured_at);
+        return None;
+    }
     let state = view.permission.as_ref()?;
     let choices = state.choices();
     let shortcut = match key.code {
@@ -208,20 +218,20 @@ pub(crate) fn handle_key(
         // filename is still below the viewport and approval remains blocked.
         KeyCode::PageUp if state.edit_preview && state.body_scroll == 0 => {
             let step = view.transcript_page_step();
-            view.scroll_edit_diff(-step);
+            scroll_preview_or_body(view, -step);
             None
         }
-        KeyCode::PageDown if state.edit_preview && context_visible(view) => {
+        KeyCode::PageDown if state.edit_preview && body_review_hint(view).is_none() => {
             let step = view.transcript_page_step();
-            view.scroll_edit_diff(step);
+            scroll_preview_or_body(view, step);
             None
         }
         KeyCode::Up | KeyCode::Char('k' | 'K') if state.edit_preview => {
-            view.scroll_edit_diff(-1);
+            scroll_preview_or_body(view, -1);
             None
         }
         KeyCode::Down | KeyCode::Char('j' | 'J') if state.edit_preview => {
-            view.scroll_edit_diff(1);
+            scroll_preview_or_body(view, 1);
             None
         }
         KeyCode::PageUp => {
@@ -269,6 +279,12 @@ pub(crate) fn handle_key(
 }
 
 pub(crate) fn review_hint(view: &TuiView) -> Option<&'static str> {
+    body_review_hint(view).or_else(|| {
+        (view.permission.as_ref()?.root_edit_visible == Some(false)).then_some("PgDn review")
+    })
+}
+
+fn body_review_hint(view: &TuiView) -> Option<&'static str> {
     let Some((layout, action)) = view.permission_layout() else {
         return Some("Resize");
     };
@@ -408,7 +424,10 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
         insert(
             layout.header,
             0,
-            truncate_cols(permission_title(area.width), layout.header.width as usize),
+            truncate_cols(
+                &view.approval_heading(layout, review_hint(view)),
+                layout.header.width as usize,
+            ),
             SelectionJoiner::Newline,
         );
     }
@@ -416,7 +435,7 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
         insert(
             layout.header,
             1,
-            truncate_cols(&state.header_tool_line(), layout.header.width as usize),
+            view.approval_tool_line(state, layout.header.width as usize),
             SelectionJoiner::Newline,
         );
     }
@@ -642,6 +661,7 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
 }
 
 pub(crate) fn clear_state(view: &mut TuiView) {
+    view.clear_approval_navigation();
     view.clear_permission_shortcut_hint();
     view.geometry.card_layout = None;
     view.permission_frame_drawn = false;
@@ -1233,8 +1253,10 @@ fn body_rows_with_joiners(
             }
             // Keep the filename last so the existing painted-page check also
             // covers an edit that isn't available in the current transcript.
-            for line in &state.inline_edit {
-                prefix_rows.extend(tool_rows(theme, line, width));
+            if state.root_edit_visible.is_none() {
+                for line in &state.inline_edit {
+                    prefix_rows.extend(tool_rows(theme, line, width));
+                }
             }
             edit_body(theme, &state.summary, width, &mut prefix_rows)
         } else {

@@ -213,6 +213,14 @@ impl TuiView {
                 }
             }
         }
+        // A view switch keeps the prompt ID. Reject pre-switch decisions (including
+        // unconditional denial) separately from the allow-only review evidence.
+        if self.permission.is_some()
+            && self.stale_approval_input(captured_at)
+            && matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_))
+        {
+            return None;
+        }
         if self.permission.is_none() && self.stale_confirmation_input(&event, captured_at) {
             self.dirty = true;
             return None;
@@ -280,6 +288,7 @@ impl TuiView {
         // A plain move reports no held button. Stop a drag even if the
         // terminal lost the release while focus was elsewhere.
         if matches!(event, Event::FocusLost) {
+            self.invalidate_approval_entry();
             let had_drag = self.text_selection.is_some_and(|s| s.held)
                 || self.input_drag.is_some()
                 || self
@@ -314,6 +323,7 @@ impl TuiView {
             return None;
         }
         if matches!(event, Event::FocusGained) {
+            self.dirty |= self.permission.is_some();
             return None;
         }
         if matches!(

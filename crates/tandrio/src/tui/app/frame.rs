@@ -56,7 +56,10 @@ impl TuiView {
             size
         };
         // A failed size query returns before draw_for_area can invalidate the frame.
-        let size = size.inspect_err(|_| self.painted_slash = None)?;
+        let size = size.inspect_err(|_| {
+            self.painted_slash = None;
+            self.invalidate_approval_entry();
+        })?;
         let mut area = Rect::new(0, 0, size.width, size.height);
         let mut retried = false;
         while let FrameOutcome::Resized(actual) =
@@ -391,11 +394,30 @@ impl TuiView {
                 self.invalidate_permission_review();
             }
         }
+        if let Some(card) = self
+            .permission
+            .as_mut()
+            .filter(|c| c.root_edit_visible.is_some())
+        {
+            card.root_edit_visible =
+                Some(slots.iter().filter_map(|slot| slot.line()).any(|line| {
+                    self.scrollback.anchor_at(line).is_some_and(|anchor| {
+                        Some(anchor.entry_id()) == card.root_edit_entry
+                            && matches!(
+                                anchor.point,
+                                AnchorPoint::Content {
+                                    region: super::super::scrollback::ContentRegion::ToolDisplay,
+                                    ..
+                                }
+                            )
+                    })
+                }));
+        }
         let permission_hint = self
             .permission
             .as_ref()
             .and_then(|_| permission_overlay::review_hint(self));
-        let card = self.prepare_card(
+        let mut card = self.prepare_card(
             &screen,
             screen.card.width.saturating_sub(2) as usize,
             slash.as_ref(),
@@ -428,7 +450,7 @@ impl TuiView {
                 .layout
                 .as_ref()
                 .is_some_and(|layout| !layout.row_hits.is_empty());
-        let action_line = if startup.is_some() || screen.footer.height == 0 {
+        let mut action_line = if startup.is_some() || screen.footer.height == 0 {
             None
         } else if picker_open && !picker_visible {
             let hint = if card
@@ -460,6 +482,49 @@ impl TuiView {
             ))
         };
 
+        let action_area = Rect::new(
+            screen.footer.x,
+            screen
+                .footer
+                .y
+                .saturating_add(u16::from(screen.footer.height >= 2)),
+            screen.footer.width,
+            screen.footer.height.min(1),
+        );
+        let mut approval_entry = None;
+        let mut approval_title = String::new();
+        if let (Some(state), Some(layout)) = (&self.permission, card.layout.as_ref()) {
+            if state.source_agent_id.is_some() || subagent_active {
+                card.header_lines =
+                    vec![self.approval_tool_line(state, layout.header.width as usize)];
+            }
+            let title = self.approval_heading(layout, permission_hint);
+            let target = self
+                .approval_target()
+                .filter(|_| startup.is_none() && self.height >= 7 && self.width >= 20);
+            let hint = action_line
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let chrome = super::permission_navigation::approval_chrome(
+                &title,
+                layout.header,
+                &hint,
+                action_area,
+                target.as_ref(),
+                state.pending_count,
+            );
+            if let (Some(line), Some(suffix)) = (&mut action_line, chrome.hint_suffix) {
+                line.spans.push(Span::styled(
+                    suffix,
+                    Style::default().fg(rgb(theme.colors().accent_primary)),
+                ));
+            }
+            approval_title = chrome.title;
+            approval_entry = target
+                .zip(chrome.nav_rect)
+                .and_then(|(target, rect)| self.approval_entry(target, rect));
+        }
         let actions_visible = action_line.is_some();
         let question_visible = self.permission.is_none()
             && startup.is_none()
@@ -839,20 +904,7 @@ impl TuiView {
                     }
                 }
                 if let Some(action_line) = action_line {
-                    let y = if footer_a.height >= 2 {
-                        footer_a.y.saturating_add(1)
-                    } else {
-                        footer_a.y
-                    };
-                    f.render_widget(
-                        Paragraph::new(action_line),
-                        Rect {
-                            x: footer_a.x,
-                            y,
-                            width: footer_a.width,
-                            height: 1,
-                        },
-                    );
+                    f.render_widget(Paragraph::new(action_line), action_area);
                 }
                 if let Some(layout) = card.layout.as_ref() {
                     if card.is_permission {
@@ -863,6 +915,7 @@ impl TuiView {
                             &card.header_lines,
                             &card.body_lines,
                             &card.permission_footer_rows,
+                            &approval_title,
                         );
                         if let Some(col) = guidance_cursor_col {
                             if layout.footer.height > 0 && layout.footer.width > 0 {
@@ -875,40 +928,22 @@ impl TuiView {
                                 f.set_cursor_position(Position::new(x, y));
                             }
                         }
-                        if let Some(hint) = permission_hint {
-                            let hint_area = if layout.header.height > 0 {
+                        if permission_hint.is_some() {
+                            let area = if layout.header.height > 0 {
                                 layout.header
                             } else {
                                 layout.outer
                             };
-                            let w = hint_area.width as usize;
-                            let text = if editing_behind_permission {
-                                "Tab review approval".to_string()
-                            } else {
-                                let verb = if permission_guidance_active {
-                                    "back"
-                                } else {
-                                    "deny"
-                                };
-                                let short = format!("{hint} · Esc");
-                                if short.width() + 1 + verb.len() <= w {
-                                    format!("{short} {verb}")
-                                } else if short.width() <= w {
-                                    short
-                                } else {
-                                    hint.to_owned()
-                                }
-                            };
-                            let hint = truncate_cols(&text, w);
-                            let pad =
-                                " ".repeat(w.saturating_sub(UnicodeWidthStr::width(hint.as_str())));
+                            let pad = " ".repeat(
+                                (area.width as usize).saturating_sub(approval_title.width()),
+                            );
                             f.render_widget(
-                                Paragraph::new(format!("{hint}{pad}")).style(
+                                Paragraph::new(format!("{approval_title}{pad}")).style(
                                     Style::default()
                                         .fg(rgb(paint.palette.fg))
                                         .bg(rgb(paint.palette.permission_bg)),
                                 ),
-                                Rect::new(hint_area.x, hint_area.y, hint_area.width, 1),
+                                Rect::new(area.x, area.y, area.width, 1),
                             );
                         }
                     } else {
@@ -1227,6 +1262,7 @@ impl TuiView {
             cue_visible,
             cue_button,
             card_layout,
+            approval_entry,
             offset,
             page,
             total,

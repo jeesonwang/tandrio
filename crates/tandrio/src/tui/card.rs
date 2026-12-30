@@ -190,6 +190,13 @@ pub(crate) struct PermissionCardState {
     pub(crate) summary: String,
     pub(crate) source_agent_id: Option<String>,
     pub(crate) source_agent_path: Option<String>,
+    pub(crate) source_session_id: Option<String>,
+    pub(crate) root_session_id: String,
+    pub(crate) pending_count: usize,
+    pub(crate) root_edit_entry: Option<super::EntryId>,
+    /// None uses the inline preview. On return to its root entry, track whether
+    /// the viewport actually includes structured preview content.
+    pub(crate) root_edit_visible: Option<bool>,
     pub(crate) classifier_reason: Option<String>,
     pub(crate) command: Option<String>,
     pub(crate) details: Option<String>,
@@ -224,6 +231,11 @@ impl PermissionCardState {
             summary: summary.to_string(),
             source_agent_id: None,
             source_agent_path: None,
+            source_session_id: None,
+            root_session_id: String::new(),
+            pending_count: 0,
+            root_edit_entry: None,
+            root_edit_visible: None,
             classifier_reason: None,
             command: (tool_name == "bash").then(|| summary.to_string()),
             details: None,
@@ -238,6 +250,10 @@ impl PermissionCardState {
     }
 
     pub(crate) fn header_tool_line(&self) -> String {
+        self.header_tool_line_in(usize::MAX, false)
+    }
+
+    pub(crate) fn header_tool_line_in(&self, width: usize, in_child: bool) -> String {
         let mcp_label;
         let tool = match self.mcp_display.as_ref() {
             Some(mcp) => {
@@ -251,8 +267,21 @@ impl PermissionCardState {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| self.source_agent_id.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| (in_child && self.source_agent_id.is_none()).then_some("/root"))
         {
-            Some(agent) => format!("{tool} · {agent}"),
+            Some(agent) => {
+                let reserved = " · ".width() + agent.width();
+                if reserved >= width {
+                    return truncate_width(agent, width);
+                }
+                let budget = width - reserved;
+                if tool.width() <= budget {
+                    format!("{tool} · {agent}")
+                } else {
+                    format!("{}… · {agent}", truncate_width(tool, budget - 1))
+                }
+            }
+            None if tool.width() > width => truncate_width(tool, width),
             None => tool.to_string(),
         }
     }
@@ -2005,6 +2034,7 @@ pub(crate) fn render_permission_card(
     header_lines: &[String],
     body_lines: &[Line<'static>],
     footer_rows: &[PermissionOptionRenderRow],
+    title: &str,
 ) {
     let colors = theme.colors();
     if layout.outer.width == 0 || layout.outer.height == 0 {
@@ -2039,10 +2069,7 @@ pub(crate) fn render_permission_card(
         let mut rows = Vec::with_capacity(layout.header.height as usize);
         if layout.header.height >= 1 {
             rows.push(Line::from(Span::styled(
-                truncate_width(
-                    permission_title(layout.outer.width),
-                    layout.header.width as usize,
-                ),
+                truncate_width(title, layout.header.width as usize),
                 Style::default()
                     .fg(rgb(colors.fg))
                     .bg(rgb(colors.permission_bg))
