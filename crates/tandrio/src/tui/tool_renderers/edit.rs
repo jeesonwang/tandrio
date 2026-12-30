@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use icu_properties::props::{
-    CanonicalCombiningClass, Emoji, EmojiModifier, ExtendedPictographic, JoiningType, Script,
-    UnifiedIdeograph,
+    CanonicalCombiningClass, Emoji, EmojiModifier, ExtendedPictographic, GeneralCategory,
+    JoiningType, Script, UnifiedIdeograph,
 };
 use icu_properties::{CodePointMapData, CodePointSetData};
 use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, ToolDisplayData};
@@ -238,9 +238,7 @@ pub(crate) fn layout_update(
     let mut omit = vec![Vec::new(); lines.len()];
     let digits = edit.hunks.iter().map(gutter_width).max().unwrap_or(1);
     let dual = width >= 64 && width.saturating_sub(2 + 2 * digits + 1 + 3) >= 48;
-    if !dual && width.saturating_sub(2 + digits + 3) < 12 {
-        return omit;
-    }
+    let uniform_gutter = dual || width.saturating_sub(2 + digits + 3) >= 12;
 
     // display_lines emits one row per hunk line and one gap between hunks.
     // Locate that suffix structurally, leaving any leading reason untouched.
@@ -255,14 +253,155 @@ pub(crate) fn layout_update(
     };
     for (i, hunk) in edit.hunks.iter().enumerate() {
         index += usize::from(i > 0);
+        let rows = &mut lines[index..index + hunk.lines.len()];
+        let is_change =
+            |line: &DiffLine| matches!(line.kind, DiffLineKind::Delete | DiffLineKind::Insert);
+        let mut start = 0;
+        for run in hunk.lines.chunk_by(|a, b| is_change(a) == is_change(b)) {
+            if let [old, new] = run {
+                if old.kind == DiffLineKind::Delete && new.kind == DiffLineKind::Insert {
+                    focus_pair(old, new, &mut rows[start..start + 2]);
+                }
+            }
+            start += run.len();
+        }
         for source in &hunk.lines {
-            if source.kind != DiffLineKind::Hunk {
+            if uniform_gutter && source.kind != DiffLineKind::Hunk {
                 layout_gutter(source, &mut lines[index], digits, dual, &mut omit[index]);
             }
             index += 1;
         }
     }
     omit
+}
+
+/// Find the differing middle, measuring complete graphemes in original UTF-8 bytes.
+fn changed_ranges(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let prefix = old
+        .grapheme_indices(true)
+        .zip(new.graphemes(true))
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, g), _)| i + g.len());
+    let suffix = old[prefix..]
+        .graphemes(true)
+        .rev()
+        .zip(new[prefix..].graphemes(true).rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(g, _)| g.len())
+        .sum::<usize>();
+    if prefix == 0 && suffix == 0 {
+        return None;
+    }
+    let mut a = prefix..old.len() - suffix;
+    let mut b = prefix..new.len() - suffix;
+    let left = &old[a.clone()];
+    let right = &new[b.clone()];
+    if left
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .eq(right.chars().filter(|c| !c.is_whitespace()))
+    {
+        return None;
+    }
+    let decimal =
+        |c| CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::DecimalNumber;
+    if left.chars().chain(right.chars()).all(decimal) {
+        let digit = |g: &&str| {
+            g.chars()
+                .next()
+                .is_some_and(|c| c.len_utf8() == g.len() && decimal(c))
+        };
+        for (text, range) in [(old, &mut a), (new, &mut b)] {
+            range.start -= text[..range.start]
+                .graphemes(true)
+                .rev()
+                .take_while(digit)
+                .map(str::len)
+                .sum::<usize>();
+            range.end += text[range.end..]
+                .graphemes(true)
+                .take_while(digit)
+                .map(str::len)
+                .sum::<usize>();
+        }
+    }
+    Some((a, b))
+}
+
+// The original single-column number and marker precede the projected code.
+// Escapes, empty-line placeholders and incomplete projections invalidate the pair.
+fn code_matches(row: &ToolLogicalLine, mut raw: &str) -> bool {
+    // edit_file appends this notice directly to the retained source prefix.
+    if raw.ends_with(" … truncated") {
+        return false;
+    }
+    let Some(code) = row.spans.get(2..) else {
+        return false;
+    };
+    for span in code {
+        let Some(rest) = raw.strip_prefix(&span.text) else {
+            return false;
+        };
+        if span
+            .source_range
+            .as_ref()
+            .is_none_or(|r| r.end.checked_sub(r.start) != Some(span.text.len() as u64))
+        {
+            return false;
+        }
+        raw = rest;
+    }
+    raw.is_empty()
+}
+
+fn focus_pair(old: &DiffLine, new: &DiffLine, rows: &mut [ToolLogicalLine]) {
+    if !code_matches(&rows[0], &old.text) || !code_matches(&rows[1], &new.text) {
+        return;
+    }
+    let Some((removed, added)) = changed_ranges(&old.text, &new.text) else {
+        return;
+    };
+    for (row, (range, bg)) in rows.iter_mut().zip([
+        (removed, TerminalColor::DiffDeleteFocusBg),
+        (added, TerminalColor::DiffInsertFocusBg),
+    ]) {
+        let mut code = row.spans.split_off(2);
+        emphasize_change(&mut code, range, bg);
+        row.spans.append(&mut code);
+    }
+}
+
+fn emphasize_change(spans: &mut Vec<MdSpan>, range: Range<usize>, bg: TerminalColor) {
+    let mut offset = 0;
+    for span in std::mem::take(spans) {
+        let len = span.text.len();
+        let start = range.start.saturating_sub(offset).min(len);
+        let end = range.end.saturating_sub(offset).min(len);
+        offset += len;
+        if start == end {
+            spans.push(span);
+            continue;
+        }
+        for part in [0..start, start..end, end..len]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+        {
+            let mut style = span.style;
+            if part.start == start && part.end == end {
+                style.bg = Some(bg);
+                style.underline = true;
+            }
+            spans.push(MdSpan {
+                style,
+                source_range: span
+                    .source_range
+                    .as_ref()
+                    .map(|r| r.start + part.start as u64..r.start + part.end as u64),
+                text: span.text[part].into(),
+            });
+        }
+    }
 }
 
 fn layout_gutter(
@@ -544,6 +683,154 @@ mod tests {
             output_truncated: false,
             cwd: None,
         })
+    }
+
+    fn replacement(old: &str, new: &str) -> EditDisplay {
+        let mut edit = sample_update_display();
+        let pair = &mut edit.hunks[0].lines;
+        pair[0].old_line = Some(19);
+        pair[0].text = old.into();
+        pair[1].new_line = Some(19);
+        pair[1].text = new.into();
+        edit
+    }
+
+    fn projected(edit: &EditDisplay) -> Vec<ToolLogicalLine> {
+        crate::tui::tool_display::render_tool_body(RenderToolContext {
+            name: "edit_file",
+            display: Some(&ToolDisplayData::Edit(edit.clone())),
+            output: "",
+            output_base_offset: 0,
+            output_truncated: false,
+            cwd: None,
+        })
+        .lines
+    }
+
+    fn focused(rows: &[ToolLogicalLine]) -> Vec<String> {
+        rows.iter()
+            .map(|row| {
+                row.spans
+                    .iter()
+                    .filter(|s| s.style.underline)
+                    .map(|s| s.text.as_str())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn records_5c_ranges() {
+        use super::changed_ranges;
+        assert_eq!(
+            changed_ranges("    c >= 400", "    c >= 500"),
+            Some((9..12, 9..12))
+        );
+        assert_eq!(changed_ranges("x４００", "x５００"), Some((1..10, 1..10)));
+        assert_eq!(changed_ranges("旧", "新"), None);
+        assert_eq!(changed_ranges("a b", "a  b"), None);
+        assert_eq!(changed_ranges("aaa", "aaa"), None);
+        assert_eq!(changed_ranges("xabab", "xabbab"), Some((3..3, 3..4)));
+    }
+
+    #[test]
+    fn records_5c_changed_tokens() {
+        let edit = replacement("    c >= 400", "    c >= 500");
+        let mut rows = projected(&edit);
+        let text = |rows: &[ToolLogicalLine]| rows.iter().map(row_text).collect::<Vec<_>>();
+        let offsets = |rows: &[ToolLogicalLine]| {
+            rows.iter()
+                .flat_map(|r| r.spans.iter().skip(2))
+                .flat_map(|s| s.source_range.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let text_before = text(&rows);
+        let offsets_before = offsets(&rows);
+        assert_eq!(focused(&super::render_display(&edit)), ["", ""]);
+        super::layout_update(&edit, &mut rows, 36);
+        assert_eq!(text(&rows), text_before);
+        assert_eq!(offsets(&rows), offsets_before);
+        assert_eq!(focused(&rows), ["400", "500"]);
+    }
+
+    #[test]
+    fn records_5c_fallbacks() {
+        let check = |edit: EditDisplay, expected: &[&str]| {
+            let mut rows = projected(&edit);
+            super::layout_update(&edit, &mut rows, 15);
+            assert_eq!(focused(&rows), expected);
+        };
+        for (old, new) in [
+            ("old", "new"),
+            ("a b", "a  b"),
+            ("", "x"),
+            ("a\tb", "acb"),
+            ("a\u{200b}b", "acb"),
+            ("a␉b", "acb"),
+        ] {
+            check(replacement(old, new), &["", ""]);
+        }
+        let pair = replacement("a old", "a new");
+        for kind in [
+            DiffLineKind::Context,
+            DiffLineKind::Hunk,
+            DiffLineKind::Delete,
+        ] {
+            let mut edit = pair.clone();
+            let mut separator = edit.hunks[0].lines[0].clone();
+            separator.kind = kind;
+            edit.hunks[0].lines.insert(1, separator);
+            check(edit, &["", "", ""]);
+        }
+        let mut split = pair.clone();
+        let mut second = split.hunks[0].clone();
+        second.lines.remove(0);
+        split.hunks[0].lines.pop();
+        split.hunks.push(second);
+        check(split, &["", "", ""]);
+        for (old, new) in [
+            ("e\u{301}", "é"),
+            ("👩‍💻", "👨‍💻"),
+            ("旧", "新"),
+            ("a + 42", "b * 53"),
+        ] {
+            check(
+                replacement(&format!("({old})"), &format!("({new})")),
+                &[old, new],
+            );
+        }
+    }
+
+    #[test]
+    fn records_5c_asymmetric_truncation_skips_both_sides() {
+        let truncated = "let threshold = 400 … truncated";
+        let shorter = "let threshold = 500";
+        for (old, new) in [(truncated, shorter), (shorter, truncated)] {
+            let edit = replacement(old, new);
+            let mut rows = projected(&edit);
+            super::layout_update(&edit, &mut rows, 36);
+            assert_eq!(focused(&rows), ["", ""]);
+            assert!(row_text(&rows[0]).ends_with(old));
+            assert!(row_text(&rows[1]).ends_with(new));
+        }
+    }
+
+    #[test]
+    fn records_5c_wrap_preserves_focus() {
+        let edit = replacement("let threshold = 123400789;", "let threshold = 123500789;");
+        let mut rows = projected(&edit);
+        super::layout_update(&edit, &mut rows, 13);
+        for (row, expected) in rows.iter().zip(["123400789", "123500789"]) {
+            let wrapped = crate::tui::wrap::wrap_spans(&row.spans, 7);
+            assert!(wrapped.len() > 2);
+            let text: String = wrapped
+                .iter()
+                .flatten()
+                .filter(|s| s.style.underline)
+                .map(|s| s.text.as_str())
+                .collect();
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]

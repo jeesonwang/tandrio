@@ -14,6 +14,8 @@ pub enum TerminalColor {
     Syntax(u8, u8, u8),
     DiffInsertBg,
     DiffDeleteBg,
+    DiffInsertFocusBg,
+    DiffDeleteFocusBg,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
