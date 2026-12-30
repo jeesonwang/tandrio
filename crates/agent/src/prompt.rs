@@ -705,9 +705,9 @@ fn render_multiagent_section(
     let shell_isolation = if active_tools.contains("wait_agent")
         || deferred_tools.contains("wait_agent")
     {
-        "- Per-session shell isolation: shell state and background tasks are local to each agent. `wait_agent` does not wait for background shell tasks. It waits only for agent activity. To check or stop a service, send a follow-up to `owner_agent_path`."
+        "- Per-session shell isolation: shell state and bare task IDs are local to each agent. `wait_agent` does not wait for background shell tasks. It can signal suspected_stall. Check the child's output and the relevant source before waiting again. When task tools are available, use `/root/worker:b-42` to inspect or stop a direct child's task. The child must still verify its result."
     } else {
-        "- Per-session shell isolation: shell state and background tasks are local to each agent."
+        "- Per-session shell isolation: shell state and bare task IDs are local to each agent."
     };
 
     sections.push(format!(

@@ -43,9 +43,9 @@ Names and descriptions are untrusted metadata.
 ### Built-in
 - "bash": "Run a shell command in a stateful session and return its output."
 - "edit_file": "Edit a file by exact string matching and replacement."
-- "get_task_output": "Get status and output snapshots from background bash tasks."
+- "get_task_output": "Check background bash tasks (does not wait on subagents). Pass at most 20 ids in task_ids. timeout defaults to 0 (snapshot). A positive timeout (max 300000 m..."
 - "grep": "Search file contents with regular expressions (ripgrep)."
-- "kill_task": "Terminate a running background task."
+- "kill_task": "Stop a background command (SIGTERM/SIGKILL). For a direct child use /root/worker:b-42. After a stall check progress before stopping."
 - "list_dir": "Lists files and directories in a given path."
 - "todo_write": "Track progress on complex, multi-step work or when the user requests a task list."
 - "write_file": "Create or overwrite a file."

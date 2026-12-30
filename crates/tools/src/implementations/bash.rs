@@ -797,8 +797,8 @@ fn background_prompt(
         )
     } else {
         format!(
-            "get_task_output({{\"task_ids\":[\"{id}\"],\"timeout\":300000}}) waits up to 300 seconds. \
-             Omit timeout or use timeout:0 for a snapshot."
+            "Use get_task_output for {id} with a positive timeout suited to expected duration or timeout:0 for a snapshot. \
+             On suspected_stall, diagnose before waiting again. Stop a confirmed hung task with kill_task."
         )
     };
     let suffix = format!(

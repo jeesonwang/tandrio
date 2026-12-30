@@ -17,6 +17,12 @@ pub struct KillTaskArgs {
     #[serde(deserialize_with = "crate::serde_lenient::deserialize_lenient_task_id")]
     #[schemars(description = "The task ID to terminate")]
     pub task_id: String,
+    #[serde(default)]
+    #[schemars(
+        with = "crate::schema::IntegerSchema",
+        description = "Required after a stall. Use progress_version while stalled."
+    )]
+    pub expected_progress_version: Option<u64>,
 }
 
 pub struct KillTaskTool {
@@ -33,11 +39,7 @@ impl Tool for KillTaskTool {
     }
 
     fn description(&self) -> &'static str {
-        "Terminate a running background task.\n\n\
-         Usage notes:\n\
-         - Pass its task_id.\n\
-         - Sends SIGTERM/SIGKILL to a bash task.\n\
-         - Returns success if the task was killed or had already exited."
+        "Stop a background command (SIGTERM/SIGKILL). For a direct child use /root/worker:b-42. After a stall check progress before stopping."
     }
 
     fn should_defer(&self) -> bool {
@@ -49,11 +51,38 @@ impl Tool for KillTaskTool {
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let id = args.task_id.as_str();
-        let outcome = self
-            .tasks
-            .kill_with_origin(id, crate::tasks::StopOrigin::Model)
-            .await;
+        let address = args.task_id.as_str();
+        let child = if address.starts_with("/root/") {
+            let Some(target) = self.tasks.child_task(address) else {
+                return ToolRunResult::new(
+                    false,
+                    "Direct child task not found.",
+                    "unknown child task",
+                );
+            };
+            Some(target)
+        } else {
+            None
+        };
+        let (registry, id) = child
+            .as_ref()
+            .map_or((&self.tasks, address), |(tasks, id)| (tasks, *id));
+        let outcome = match registry
+            .kill_checked(
+                id,
+                crate::tasks::StopOrigin::Model,
+                args.expected_progress_version,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(progress) => {
+                return ToolRunResult::new(false, format!(
+                        "Stop refused. No signal sent. progress_version: {} stalled: {} progress_known: {} output_bytes: {} idle_ms: {}. Recheck get_task_output. Only stop a confirmed stall using its current expected_progress_version.",
+                        progress.progress_version, progress.stalled, progress.progress_known, progress.output_bytes, progress.idle_ms
+                    ), "stop precondition failed");
+            }
+        };
         let mut result = match outcome {
             KillOutcome::Killed => with_kill_display(
                 ToolRunResult::new(
@@ -86,7 +115,7 @@ impl Tool for KillTaskTool {
                 "task termination or cleanup is unconfirmed".into(),
             ),
             KillOutcome::NotFound => {
-                let message = self.tasks.not_found_message(id, true);
+                let message = registry.not_found_message(id, true);
                 with_kill_display(
                     ToolRunResult::new(false, message.clone(), "unknown task"),
                     id,
@@ -96,7 +125,7 @@ impl Tool for KillTaskTool {
             }
         };
         use crate::WaitReason;
-        let record = self.tasks.record_snapshot(id);
+        let record = registry.record_snapshot(id);
         let reason = match outcome {
             KillOutcome::NotFound => WaitReason::NotFound,
             KillOutcome::Unconfirmed => WaitReason::Unconfirmed,
@@ -127,7 +156,9 @@ impl Tool for KillTaskTool {
                 budget,
             );
         }
-        result.task_observations.push(observation);
+        if child.is_none() {
+            result.task_observations.push(observation);
+        }
         result
     }
 }

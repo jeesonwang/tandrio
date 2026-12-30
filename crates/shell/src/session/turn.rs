@@ -1116,6 +1116,11 @@ impl super::background_finish::CheckCause<'static> {
             {
                 continue;
             }
+            // Progress of any requested job keeps the batch productive, but
+            // never provides the proof required for terminal delivery.
+            if item.reason == WaitReason::DeadlineWithOutput {
+                return Self::Batch { no_progress: false };
+            }
             deadline |= item.operation == TaskOperation::GetTaskOutput
                 && item.timeout_ms > 0
                 && item.wait_timed_out

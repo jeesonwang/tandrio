@@ -88,4 +88,4 @@ Your canonical path in this agent tree is `/root`. Canonical paths start at `/ro
 - `wait_agent`: wait for messages or direct children. Check results before concluding.
 
 - Shared workspace: all agents in this tree operate in the same project directory. Assign disjoint files and avoid conflicting builds.
-- Per-session shell isolation: shell state and background tasks are local to each agent. `wait_agent` does not wait for background shell tasks. It waits only for agent activity. To check or stop a service, send a follow-up to `owner_agent_path`.
+- Per-session shell isolation: shell state and bare task IDs are local to each agent. `wait_agent` does not wait for background shell tasks. It can signal suspected_stall. Check the child's output and the relevant source before waiting again. When task tools are available, use `/root/worker:b-42` to inspect or stop a direct child's task. The child must still verify its result.

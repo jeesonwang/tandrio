@@ -3466,7 +3466,8 @@ async fn bg_contract_prompt_surface_results() {
             assert!(result.contains(r#""timeout":0"#) && result.contains("snapshot"));
             assert!(!result.contains("300000"));
         } else {
-            assert!(result.contains(r#""timeout":300000"#));
+            assert!(!result.contains("300000"));
+            assert!(result.contains("suspected_stall"));
         }
         s.handle.shutdown().await.unwrap();
     }

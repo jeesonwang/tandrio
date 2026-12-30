@@ -1,5 +1,5 @@
-use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Weak};
 
 use super::model::ModelProhibitions;
 use super::store::PendingResultMail;
@@ -361,6 +361,7 @@ pub struct NodeActivityLog {
     next_activity_seq: u64,
     cursor: u64,
     events: Vec<ActivityEvent>,
+    stall_validity: HashMap<u64, Weak<()>>,
     seen_message_ids: HashSet<String>,
     notify: Arc<Notify>,
 }
@@ -371,6 +372,7 @@ impl Default for NodeActivityLog {
             next_activity_seq: 1,
             cursor: 0,
             events: Vec::new(),
+            stall_validity: HashMap::new(),
             seen_message_ids: HashSet::new(),
             notify: Arc::new(Notify::new()),
         }
@@ -406,10 +408,46 @@ impl NodeActivityLog {
         activity_seq
     }
 
+    // Only the task holds a strong reference. Output, a new alert, or
+    // termination revokes an unread alert without a callback into this log.
+    pub(super) fn push_stall(&mut self, path: String, summary: String, validity: Weak<()>) {
+        self.prune_stalls();
+        if validity.strong_count() != 0 {
+            let seq = self.push(None, None, path, AgentMessageKind::Message, None, summary);
+            self.stall_validity.insert(seq, validity);
+        }
+    }
+
+    fn prune_stalls(&mut self) {
+        if self.stall_validity.is_empty() {
+            return;
+        }
+        self.events.retain(|ev| {
+            if self
+                .stall_validity
+                .get(&ev.activity_seq)
+                .is_some_and(|v| v.strong_count() == 0)
+            {
+                self.stall_validity.remove(&ev.activity_seq);
+                return false;
+            }
+            true
+        });
+        self.stall_validity.retain(|seq, _| *seq > self.cursor);
+    }
+
+    fn unread(&self, ev: &ActivityEvent) -> bool {
+        ev.activity_seq > self.cursor
+            && self
+                .stall_validity
+                .get(&ev.activity_seq)
+                .is_none_or(|valid| valid.strong_count() != 0)
+    }
+
     pub fn peek_unobserved(&self) -> Vec<ActivityEvent> {
         self.events
             .iter()
-            .filter(|ev| ev.activity_seq > self.cursor)
+            .filter(|ev| self.unread(ev))
             .cloned()
             .collect()
     }
@@ -419,6 +457,7 @@ impl NodeActivityLog {
             return;
         }
         self.cursor = max_seq;
+        self.prune_stalls();
         self.events.retain(|ev| ev.activity_seq > self.cursor);
         self.prune_seen_message_ids();
     }
@@ -463,6 +502,7 @@ impl NodeActivityLog {
     /// `message_id` was recorded as delivered.
     /// Never skips held `Queue` items, `inbox_seq == None` (sibling summaries), or newer undelivered mail.
     pub fn mark_delivered_seen_for_messages(&mut self, delivered_message_ids: &[String]) {
+        self.prune_stalls();
         if !delivered_message_ids.is_empty() {
             let incoming: HashSet<&str> =
                 delivered_message_ids.iter().map(String::as_str).collect();
@@ -531,9 +571,7 @@ impl NodeActivityLog {
     }
 
     pub fn has_unobserved(&self) -> bool {
-        self.events
-            .last()
-            .is_some_and(|ev| ev.activity_seq > self.cursor)
+        self.events.iter().rev().any(|ev| self.unread(ev))
     }
 
     pub fn notify(&self) -> Arc<Notify> {

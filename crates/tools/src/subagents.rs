@@ -935,9 +935,8 @@ impl ListAgentsTool {
 impl WaitAgentTool {
     /// Guidance shared by current and inherited tool declarations.
     pub const DESCRIPTION: &str =
-        "Wait for a message or direct child completion when asked or blocked. New user input can interrupt /root only.\n\
-         Prefer a longer wait over polling. A timeout does not mean the child finished. Check timed_out and keep waiting if requested. \
-         This does not wait for background Bash. Subagents should return finished work directly.";
+        "Wait for direct child activity. New input can interrupt /root only. Prefer a longer wait over polling. \
+         A timeout does not mean the child finished. This does not wait for background Bash. Check progress on suspected_stall.";
 
     pub fn new(control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) -> Self {
         Self {

@@ -951,6 +951,10 @@ impl ClientHandle {
 
 #[async_trait]
 impl CommandHandle for ClientHandle {
+    fn output_monitoring(&self) -> tools::OutputMonitoring {
+        tools::OutputMonitoring::Snapshot
+    }
+
     fn terminal_label(&self) -> Option<String> {
         #[cfg(all(test, feature = "test-local-accepted"))]
         if let Some(probe) = TEST_ANNOUNCE_PROBE

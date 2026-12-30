@@ -3318,7 +3318,7 @@ async fn delayed_background_preserves_full_output_log() {
     assert!(result
         .prompt_text
         .contains(&format!("task_id: {id}\nauto_wake: true\ndetached: false")));
-    assert!(result.prompt_text.contains("300000") && result.prompt_text.contains("timeout:0"));
+    assert!(!result.prompt_text.contains("300000") && result.prompt_text.contains("timeout:0"));
     assert!(registry.active_calls().is_empty());
 
     // A foreground interrupt must leave the background process and its output intact.
@@ -3618,9 +3618,8 @@ pub(super) async fn check_detach_matrix(backend: Arc<dyn tools::CommandBackend>)
                     assert!(!result.prompt_text.contains("300000"));
                     assert!(!result.prompt_text.contains("waits up to"));
                 } else {
-                    assert!(result.prompt_text.contains(&format!(
-                        r#"get_task_output({{"task_ids":["{id}"],"timeout":300000}}) waits up to 300 seconds."#
-                    )));
+                    assert!(result.prompt_text.contains("suspected_stall"));
+                    assert!(!result.prompt_text.contains("300000"));
                     assert!(result.prompt_text.contains("timeout:0 for a snapshot"));
                 }
                 assert_eq!(started.id, id);
@@ -3666,6 +3665,7 @@ async fn bg_contract_wait_evidence_late_stop() {
         .run(
             &ctx(Path::new(".")).with_call_id("stop"),
             KillTaskArgs {
+                expected_progress_version: None,
                 task_id: id.clone(),
             },
         )
@@ -3721,7 +3721,15 @@ async fn bg_contract_wait_evidence_mixed() {
     let kill = KillTaskTool {
         tasks: tasks.clone(),
     };
-    let stopped = kill.run(&context, KillTaskArgs { task_id: id }).await;
+    let stopped = kill
+        .run(
+            &context,
+            KillTaskArgs {
+                expected_progress_version: None,
+                task_id: id,
+            },
+        )
+        .await;
     assert_eq!(
         stopped.task_observations[0].terminal,
         Some(Term::ModelStopped)
@@ -3781,6 +3789,7 @@ async fn bg_contract_wait_evidence_mixed() {
         .run(
             &context,
             KillTaskArgs {
+                expected_progress_version: None,
                 task_id: obs[7].task_id.clone(),
             },
         )

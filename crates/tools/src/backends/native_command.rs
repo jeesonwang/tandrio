@@ -292,6 +292,10 @@ impl NativeCommandBackend {
 
 #[async_trait]
 impl CommandHandle for NativeHandle {
+    fn output_monitoring(&self) -> crate::OutputMonitoring {
+        crate::OutputMonitoring::Stream
+    }
+
     fn local_process_group(&self) -> Option<i32> {
         Some(self.pgid)
     }

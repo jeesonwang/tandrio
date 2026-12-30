@@ -813,7 +813,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
         policy.guidance()
     );
     if policy.can_background_bash {
-        summary.push_str(" For long commands set block_until_ms to 30000. Wait with get_task_output (timeout 0 checks a snapshot, 300000 waits up to 300 seconds). Stop with kill_task.");
+        summary.push_str(" For long commands set block_until_ms to 30000. Use get_task_output (timeout 0 for a snapshot). Diagnose suspected_stall before waiting again. Stop confirmed hangs with kill_task and verify the final status.");
         if config.fork_surface.as_ref().is_some_and(|surface| {
             ["bash", "get_task_output", "kill_task"]
                 .iter()
@@ -822,7 +822,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
             summary.push_str(" For deferred tools use tool_search then tool_call.");
         }
     }
-    summary.push_str(" The parent cannot query or stop these tasks directly. wait_agent waits only for agent activity. Send a follow-up to owner_agent_path to manage a service.");
+    summary.push_str(" Your direct parent can inspect or stop your background tasks by qualified ID. You still need to verify ordinary tasks even if the parent stopped them.");
     Some(summary)
 }
 

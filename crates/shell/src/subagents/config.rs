@@ -371,10 +371,27 @@ impl ForkRequestSurface {
                 return None;
             }
             let spec = registration.tool.definition();
-            if declaration_digest(&spec) != expected
-                && (name != "bash" || !matches_prior_bash_digest(&spec, expected))
-            {
-                return None;
+            let current = declaration_digest(&spec);
+            if current != expected {
+                // The task guidance and conditional stop schema evolved. Permit the exact
+                // previous-to-current builtin pair, never an arbitrary declaration.
+                let compatible = match name {
+                    "bash" => matches_prior_bash_digest(&spec, expected),
+                    "get_task_output" => (Some(expected) == legacy_digest(name)
+                        || expected
+                            == "e96d36685d5281b9f9bff2d8be2488067a937f76d458f57ebf499e802592d5de")
+                        && current
+                            == "a3aae748570facdf818a3b13094faef4487687321ee4e701414a0814e1253161",
+                    "kill_task" => (Some(expected) == legacy_digest(name)
+                        || expected
+                            == "7e5944c02cd24b9ee7309bac6e1ca21f7dba417730f3ac0ce30104ad7130160f")
+                        && current
+                            == "a823d93c838df58ec17a48ce83b3c06d93972a1a50246f78af9c4a2be15f8408",
+                    _ => false,
+                };
+                if !compatible {
+                    return None;
+                }
             }
             verified.push(spec);
         }
@@ -987,6 +1004,47 @@ mod tests {
         assert_eq!(copy.tool_specs[i], expected);
         assert!(saved.tool_specs[i].parameters.get("if").is_some());
         assert!(!restricted.can_background_bash());
+    }
+
+    #[test]
+    fn bg_contract_old_deferred_task_descriptions_preserve_verified_access() {
+        let child = tools::ToolBridge::mvp().snapshot();
+        let mut saved: ForkRequestSurface = serde_json::from_str(include_str!(
+            "../../../tandrio/tests/fixtures/fork-2e2d3051.json"
+        ))
+        .unwrap();
+        let mut direct = saved.clone();
+        direct.migrate(&child, true);
+        let kill = direct
+            .tool_specs
+            .iter()
+            .find(|spec| spec.name == "kill_task")
+            .unwrap();
+        assert_eq!(
+            kill.parameters["properties"]["expected_progress_version"]["type"],
+            "integer"
+        );
+        saved
+            .tool_specs
+            .retain(|spec| !matches!(spec.name.as_str(), "get_task_output" | "kill_task"));
+        let snapshot = child.with_tools_config(
+            tools::ToolsConfig::default().with_eager(["tool_search", "tool_call"]),
+        );
+        saved.capture_origins(&snapshot, Some(&saved.clone()));
+        assert_eq!(saved.verified_deferred_tasks(&child).unwrap().len(), 2);
+        for name in ["get_task_output", "kill_task"] {
+            let mut changed = saved.clone();
+            let entry = changed
+                .origins
+                .as_mut()
+                .unwrap()
+                .entries
+                .iter_mut()
+                .find(|e| e.deferred && e.name == name)
+                .unwrap();
+            entry.digest = definition_fingerprint("unverified");
+            assert!(changed.verified_deferred_tasks(&child).is_none());
+        }
     }
 
     #[test]

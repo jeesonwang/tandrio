@@ -857,6 +857,23 @@ mod tests {
                 &limits,
             )
         };
+        for reason in [
+            WaitReason::DeadlineWithOutput,
+            WaitReason::ProgressUnknown,
+            WaitReason::SuspectedStall,
+        ] {
+            let observation = TaskObservation {
+                reason,
+                ..wait("y")
+            };
+            assert_eq!(
+                check(std::slice::from_ref(&observation)),
+                CheckDecision::Continue
+            );
+            if reason == WaitReason::DeadlineWithOutput {
+                assert_eq!(check(&[wait("x"), observation]), CheckDecision::Continue);
+            }
+        }
         assert_eq!(check(&[wait("x"), done.clone()]), CheckDecision::Continue);
         done.visible_proof = None;
         assert_eq!(

@@ -255,8 +255,23 @@ pub struct CommandCompletion {
     pub output_failed: bool,
 }
 
+/// How the task registry can observe output while a command is still running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMonitoring {
+    /// Every new chunk reaches the registry's raw log sink.
+    Stream,
+    /// A bounded call to output(None) can obtain the current terminal snapshot.
+    Snapshot,
+    /// No reliable source of live progress.
+    Unavailable,
+}
+
 #[async_trait]
 pub trait CommandHandle: Send + Sync {
+    fn output_monitoring(&self) -> OutputMonitoring {
+        OutputMonitoring::Unavailable
+    }
+
     /// Local group for a read-only liveness check after a supervisor restart.
     /// Remote backends must never return a remote PID here.
     fn local_process_group(&self) -> Option<i32> {

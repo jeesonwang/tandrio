@@ -1305,7 +1305,12 @@ impl TaskObservation {
             task_id: id.to_owned(),
             timeout_ms,
             reason,
-            wait_timed_out: reason == crate::WaitReason::Deadline,
+            wait_timed_out: matches!(
+                reason,
+                crate::WaitReason::Deadline
+                    | crate::WaitReason::DeadlineWithOutput
+                    | crate::WaitReason::ProgressUnknown
+            ),
             detached: record.is_some_and(|r| r.detached),
             cleanup_unconfirmed: record.is_some_and(|r| r.cleanup_unconfirmed),
             output_drain_incomplete: record.is_some_and(|r| r.output_drain_incomplete),

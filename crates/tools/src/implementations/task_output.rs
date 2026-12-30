@@ -35,7 +35,7 @@ pub struct TaskOutputArgs {
     )]
     #[schemars(
         with = "IntegerSchema",
-        description = "Max wait in milliseconds for those bash tasks, up to 300000. The default is 0. A positive value waits until the bash tasks finish; omit or pass 0 for a non-blocking status poll. This does not wait on subagents."
+        description = "Max wait in milliseconds for those bash tasks, up to 300000. The default is 0. A positive value waits for completion or suspected stall. Omit or pass 0 for a snapshot. This does not wait on subagents."
     )]
     pub timeout: Option<u64>,
 }
@@ -218,11 +218,10 @@ impl Tool for TaskOutputTool {
     }
 
     fn description(&self) -> &'static str {
-        "Get status and output snapshots from background bash tasks.\n\n\
-         Usage notes:\n\
-         - Pass 1 to at most 20 ids via task_ids for bash tasks (does not wait on subagents). Returns current output, status, termination_reason, log_availability, and output_file when a persistent log exists.\n\
-         - timeout defaults to 0 (non-blocking snapshot); positive timeout (up to 300000 ms) waits until all of those bash tasks complete.\n\
-         - Output is capped at 16KB (16384 bytes); when truncated and output_file is reported, use read_file with offset/limit to inspect it (check log_availability for whether the log is full or partial)."
+        "Check background bash tasks (does not wait on subagents). Pass at most 20 ids in task_ids. \
+         timeout defaults to 0 (snapshot). A positive timeout (max 300000 ms) waits until all of those bash tasks complete or a stall is suspected. \
+         For a direct child query one ID like /root/worker:b-42 with timeout 0. \
+         For output beyond 16KB (16384 bytes), check log_availability and use read_file on output_file if available."
     }
 
     fn should_defer(&self) -> bool {
@@ -254,13 +253,35 @@ impl Tool for TaskOutputTool {
 
         let waits = args.timeout.is_some_and(|ms| ms > 0);
         let timeout = args.timeout.unwrap_or(0).min(MAX_WAIT_MS);
-        let results = self
-            .tasks
-            .wait_all_with_reason(&ids, timeout, &ctx.cancel)
+        let child = if ids.iter().any(|id| id.starts_with("/root/")) {
+            if waits || ids.len() != 1 {
+                return ToolRunResult::new(
+                    false,
+                    "Use one direct child task ID with timeout 0.",
+                    "invalid child task query",
+                );
+            }
+            let Some(target) = self.tasks.child_task(&ids[0]) else {
+                return ToolRunResult::new(
+                    false,
+                    "Direct child task not found.",
+                    "unknown child task",
+                );
+            };
+            Some(target)
+        } else {
+            None
+        };
+        let (registry, selected) = match &child {
+            Some((owner, id)) => (owner, vec![id.to_string()]),
+            None => (&self.tasks, ids.clone()),
+        };
+        let results = registry
+            .wait_all_with_reason(&selected, timeout, &ctx.cancel)
             .await
             .items;
 
-        if let Some(store) = self.tasks.log_store() {
+        if let Some(store) = registry.log_store() {
             if store.is_persistent() {
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(500), store.flush())
                     .await;
@@ -323,9 +344,28 @@ impl Tool for TaskOutputTool {
                         item.record.as_ref(),
                         budget,
                     );
-                    let remaining = budget - (text.len() - start);
+                    if let Some(progress) = item.progress {
+                        let mut info = format!(
+                            "background_ms: {} output_bytes: {} stall_count: {} progress_version: {} stalled: {}\n",
+                            progress.elapsed_ms, progress.output_bytes, progress.stall_count,
+                            progress.progress_version, progress.stalled
+                        );
+                        if !progress.progress_known {
+                            info.push_str("progress_unknown: live output unavailable. Do not infer a stall.\n");
+                        } else {
+                            info.push_str(&format!("idle_ms: {}\n", progress.idle_ms));
+                        }
+                        if progress.stalled {
+                            info.push_str(&format!("No new output for 120s. Inspect output and relevant code. Only if blocked, use kill_task with expected_progress_version: {} and verify final status. Silence alone does not prove a hang.\n",progress.progress_version));
+                        }
+                        text.push_str(&clamp_display_text(
+                            &info,
+                            budget.saturating_sub(text.len() - start),
+                        ));
+                    }
+                    let remaining = budget.saturating_sub(text.len() - start);
                     text.push_str(&snapshot_text(
-                        &self.tasks,
+                        registry,
                         id,
                         &snap,
                         item.record.as_ref(),
@@ -348,7 +388,10 @@ impl Tool for TaskOutputTool {
                     tasks.push(task_item(&label, None, message));
                 }
             }
-            observations.push(observation);
+            // A supervisor cannot discharge another session's delivery obligation.
+            if child.is_none() {
+                observations.push(observation);
+            }
         }
         if total > 1 {
             text.push_str("\n\n");
@@ -414,6 +457,41 @@ mod tests {
         let bounded = bound_task_display(vec![task]);
         assert_eq!(bounded.tasks[0].output, "small\n");
         assert!(!bounded.tasks[0].output_truncated);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_task_interrupts_long_wait_without_terminal_proof() {
+        let tasks = Arc::new(TaskRegistry::new());
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        let tool = TaskOutputTool {
+            tasks: tasks.clone(),
+        };
+        let args = |timeout| TaskOutputArgs {
+            task_ids: vec![id.clone()],
+            timeout: Some(timeout),
+        };
+        let start = tokio::time::Instant::now();
+        let result = tool.run(&ctx(), args(300_000)).await;
+        assert!(
+            result.prompt_text.contains("suspected_stall"),
+            "{}",
+            result.prompt_text
+        );
+        assert_eq!(start.elapsed().as_secs(), 120);
+        assert!(result.task_observations[0].terminal.is_none());
+        assert_eq!(tasks.undelivered_count(), 1);
+        let next = tool.run(&ctx(), args(300_000)).await;
+        assert_eq!(start.elapsed().as_secs(), 240);
+        assert!(next.prompt_text.contains("stall_count: 2"));
+        tasks.commit_terminal(&id, crate::TerminationReason::Exited(7), false, false, None);
+        let done = tool.run(&ctx(), args(0)).await;
+        assert_eq!(done.task_observations[0].exit_code, Some(7));
     }
 
     #[test]

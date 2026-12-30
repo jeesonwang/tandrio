@@ -346,6 +346,7 @@ impl ToolSnapshot {
                 "write_file" => props.get("path").is_some(),
                 "ask_user" => props.get("question").is_some() || props.get("schema").is_some(),
                 "get_task_output" => props.get("offset").is_some() || props.get("length").is_some(),
+                "kill_task" => props.get("expected_progress_version").is_none(),
                 "grep" => ["-B", "-A", "-C"]
                     .iter()
                     .any(|key| props.get(*key).is_some()),

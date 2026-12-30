@@ -5012,7 +5012,7 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
         .iter()
         .any(|t| t.id == task_id && t.owner_agent_path.as_deref() == Some("/root/worker")));
 
-    // Parent and sibling cannot get_task_output or kill_task child's real task_id!
+    // Bare IDs never cross sessions, even for the parent.
     let root_tasks = f.root_handle.tasks().expect("root TaskRegistry");
     let r_get = call_coord_tool(
         TaskOutputTool {
@@ -5059,6 +5059,31 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     let sib_reqs = sib_probe.captured_requests();
     assert!(sib_reqs[1].items.iter().any(|i| matches!(i, ConversationItem::ToolResult(r) if r.tool_call_id == "sib-get" && r.ok == Some(false))));
     assert!(sib_reqs[1].items.iter().any(|i| matches!(i, ConversationItem::ToolResult(r) if r.tool_call_id == "sib-kill" && r.ok == Some(false))));
+
+    let sibling = snap_by_path(ctrl.as_ref(), "/root/sibling").await;
+    let sibling_tasks = f.observed(&sibling.session_id).tasks.clone().unwrap();
+    let address = json!({"task_id":format!("/root/worker:{task_id}")});
+    let read = call_coord_tool(
+        TaskOutputTool {
+            tasks: sibling_tasks.clone(),
+        },
+        &f.cwd,
+        None,
+        "s-read-qualified",
+        address.clone(),
+    )
+    .await;
+    let kill = call_coord_tool(
+        KillTaskTool {
+            tasks: sibling_tasks,
+        },
+        &f.cwd,
+        None,
+        "s-kill-qualified",
+        address,
+    )
+    .await;
+    assert!(!read.ok && !kill.ok);
 
     // Child's background task is STILL alive!
     assert_eq!(worker_tasks.running_snapshots().len(), 1);
@@ -12114,6 +12139,230 @@ async fn bg_contract_invalidated_report_child_exhausted() {
         .remove(0);
     assert_eq!(row.last_turn_id.as_ref(), Some(&id));
     assert!(!row.last_message.unwrap_or_default().contains("已修复"));
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_child_stall_wakes_parent_without_discharging_verification() {
+    let script = vec![
+        calls_response(vec![tool_call(
+            "long-test",
+            "bash",
+            json!({"command":"printf waiting; sleep 60", "block_until_ms":0}),
+        )]),
+        completed("premature"),
+        completed("premature"),
+        completed("premature"),
+        completed("premature"),
+    ];
+    let f = background_worker(script).await;
+    let ctrl = f.control();
+    let cancel = CancellationToken::new();
+    let worker = wait_for_status(ctrl.as_ref(), WORKER, AgentStatus::Errored).await;
+    let owner = f.observed(&worker.session_id).tasks.clone().unwrap();
+    let id = owner.running_snapshots()[0].id.clone();
+    let qualified = format!("{WORKER}:{id}");
+    let parent = f.root_handle.tasks().unwrap();
+    let result = ctrl.wait_agent(1000, &cancel).await.unwrap();
+    assert!(result.message.contains("errored"), "{}", result.message);
+    wait_until("test emitted initial output", || {
+        owner.snapshot(&id).unwrap().output.contains("waiting")
+    })
+    .await;
+
+    // The owner's turn has ended. No model is polling this registry.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(119)).await;
+    let alert = ctrl.wait_agent(1000, &cancel).await.unwrap();
+    tokio::time::resume();
+    assert!(!alert.timed_out, "{}", alert.message);
+    assert!(
+        alert.message.contains("suspected_stall") && alert.message.contains(&qualified),
+        "{}",
+        alert.message
+    );
+    let notice: Value = serde_json::from_str(alert.message.split_once("] ").unwrap().1).unwrap();
+    let version = notice["progress"]["progress_version"].as_u64().unwrap();
+    let output = call_coord_tool(
+        TaskOutputTool {
+            tasks: parent.clone(),
+        },
+        &f.cwd,
+        None,
+        "read-child",
+        json!({"task_ids":[qualified], "timeout":0}),
+    )
+    .await;
+    assert!(
+        output.ok && output.prompt_text.contains("waiting"),
+        "{}",
+        output.prompt_text
+    );
+    assert!(output.task_observations.is_empty());
+    for stale in [
+        json!({"task_id":qualified}),
+        json!({"task_id":qualified,"expected_progress_version":version+1}),
+    ] {
+        let refused = call_coord_tool(
+            KillTaskTool {
+                tasks: parent.clone(),
+            },
+            &f.cwd,
+            None,
+            "bad-version",
+            stale,
+        )
+        .await;
+        assert!(!refused.ok && refused.prompt_text.contains("Stop refused"));
+        assert!(refused.task_observations.is_empty());
+        assert_eq!(owner.stop_reason(&id), None);
+    }
+    let stopped = call_coord_tool(
+        KillTaskTool { tasks: parent },
+        &f.cwd,
+        None,
+        "stop-child",
+        json!({"task_id":qualified,"expected_progress_version":version}),
+    )
+    .await;
+    assert!(stopped.ok, "{}", stopped.prompt_text);
+    assert!(stopped.task_observations.is_empty());
+    let record = owner.record_snapshot(&id).unwrap();
+    assert_eq!(
+        record.termination,
+        Some(tools::TerminationReason::ModelStopped)
+    );
+    assert!(record.observed.is_none());
+    assert!(owner.running_snapshots().is_empty());
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_resumed_child_refuses_stale_stop_and_exits_naturally() {
+    let dir = tempfile::tempdir().unwrap();
+    let resume = dir.path().join("resume");
+    let finish = dir.path().join("finish");
+    let command = format!(
+        "printf start; while [ ! -f '{}' ]; do sleep 0.02; done; printf progress; while [ ! -f '{}' ]; do sleep 0.02; done; exit 0",
+        resume.display(), finish.display()
+    );
+    let f = background_worker(vec![
+        calls_response(vec![tool_call(
+            "slow",
+            "bash",
+            json!({"command":command,"block_until_ms":0}),
+        )]),
+        completed("early"),
+        completed("early"),
+        completed("early"),
+        completed("early"),
+    ])
+    .await;
+    let ctrl = f.control();
+    let cancel = CancellationToken::new();
+    let worker = wait_for_status(ctrl.as_ref(), WORKER, AgentStatus::Errored).await;
+    let owner = f.observed(&worker.session_id).tasks.clone().unwrap();
+    let id = owner.running_snapshots()[0].id.clone();
+    let parent = f.root_handle.tasks().unwrap();
+    let address = format!("{WORKER}:{id}");
+    assert!(ctrl
+        .wait_agent(1000, &cancel)
+        .await
+        .unwrap()
+        .message
+        .contains("errored"));
+    wait_until("command began", || {
+        owner.snapshot(&id).unwrap().output.contains("start")
+    })
+    .await;
+
+    tokio::time::pause();
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::task::yield_now().await;
+    }
+    let alert = ctrl.wait_agent(1000, &cancel).await.unwrap();
+    assert_eq!(alert.message.matches("suspected_stall").count(), 1);
+    let notice: Value = serde_json::from_str(alert.message.split_once("] ").unwrap().1).unwrap();
+    assert_eq!(notice["progress"]["stall_count"], 2);
+    let stale = notice["progress"]["progress_version"].as_u64().unwrap();
+    // Leave one unconsumed alert in the parent as the command resumes.
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    std::fs::write(resume, "").unwrap();
+    wait_until("progress after silence", || {
+        owner.snapshot(&id).unwrap().output.contains("progress")
+    })
+    .await;
+    assert!(ctrl.wait_agent(50, &cancel).await.unwrap().timed_out);
+    for (registry, task) in [(parent, &address), (owner.clone(), &id)] {
+        for args in [
+            json!({"task_id":task,"expected_progress_version":stale}),
+            json!({"task_id":task}),
+        ] {
+            let result = call_coord_tool(
+                KillTaskTool {
+                    tasks: registry.clone(),
+                },
+                &f.cwd,
+                None,
+                "delayed-stop",
+                args,
+            )
+            .await;
+            assert!(
+                !result.ok && result.prompt_text.contains("Stop refused"),
+                "{result:?}"
+            );
+            assert!(result.task_observations.is_empty());
+            assert_eq!(owner.stop_reason(&id), None);
+        }
+    }
+    std::fs::write(finish, "").unwrap();
+    wait_until("normal exit", || owner.running_snapshots().is_empty()).await;
+    let record = owner.record_snapshot(&id).unwrap();
+    assert_eq!(
+        record.termination,
+        Some(tools::TerminationReason::Exited(0))
+    );
+    assert!(record.observed.is_none());
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bg_contract_terminal_revokes_unread_stall_without_consuming_completion() {
+    let f = background_worker(vec![completed("ready")]).await;
+    let ctrl = f.control();
+    let cancel = CancellationToken::new();
+    let worker = wait_for_status(ctrl.as_ref(), WORKER, AgentStatus::Completed).await;
+    let owner = f.observed(&worker.session_id).tasks.clone().unwrap();
+    let initial = ctrl.wait_agent(1000, &cancel).await.unwrap();
+    assert!(initial.message.contains("completed"));
+    tokio::time::pause();
+    let id = owner.register_reserved(
+        owner.reserve_capacity().unwrap(),
+        "job".into(),
+        1,
+        Default::default(),
+        None,
+    );
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::task::yield_now().await;
+    let snapshot = owner
+        .wait_all_with_reason(std::slice::from_ref(&id), 0, &cancel)
+        .await;
+    assert!(snapshot.items[0].progress.unwrap().stalled);
+    owner.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None);
+    let wait = ctrl.wait_agent(50, &cancel).await.unwrap();
+    tokio::time::resume();
+    assert!(wait.timed_out, "stale alert after exit: {wait:?}");
+    let final_state = owner.record_snapshot(&id).unwrap();
+    assert_eq!(
+        final_state.termination,
+        Some(tools::TerminationReason::Exited(0))
+    );
+    assert!(final_state.observed.is_none());
     f.root_handle.shutdown().await.unwrap();
 }
 

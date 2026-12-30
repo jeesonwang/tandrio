@@ -784,6 +784,95 @@ impl EventTurnState {
     }
 }
 
+/// The task registry outlives individual turns. Bind access to the live runtime
+/// generation, not just the path (which can be reused after an unload).
+struct TreeTaskSupervisor {
+    tree: Weak<SharedTree>,
+    session_id: String,
+    generation: u64,
+}
+
+impl TreeTaskSupervisor {
+    fn bind(shared: &Arc<SharedTree>, session: &SessionRef, id: &str, generation: u64) {
+        if let Some(bridge) = session.bridge() {
+            bridge.tasks.set_supervisor(Arc::new(Self {
+                tree: Arc::downgrade(shared),
+                session_id: id.to_owned(),
+                generation,
+            }));
+        }
+    }
+
+    fn caller_path(&self, state: &TreeState) -> Option<String> {
+        let runtime = state.runtimes_by_session.get(&self.session_id)?;
+        if runtime.runtime_gen != self.generation || runtime.stopping {
+            return None;
+        }
+        validate_committed_open_caller(state, &self.session_id).ok()
+    }
+}
+
+impl tools::TaskSupervisor for TreeTaskSupervisor {
+    fn child_tasks(&self, path: &str) -> Option<Arc<tools::TaskRegistry>> {
+        let shared = self.tree.upgrade()?;
+        let (id, generation) = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            self.caller_path(&state)?;
+            let PathEntry::Committed(id) = state.path_to_session.get(path)? else {
+                return None;
+            };
+            let child = state.nodes_by_session.get(id)?;
+            if child.parent_session_id.as_deref() != Some(self.session_id.as_str()) {
+                return None;
+            }
+            let runtime = state.runtimes_by_session.get(id)?;
+            if runtime.stopping {
+                return None;
+            }
+            (id.clone(), runtime.runtime_gen)
+        };
+        let handles = shared
+            .live_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let child = handles
+            .get(&id)
+            .filter(|live| live.runtime_gen == generation)?;
+        Some(child.session_ref.bridge()?.tasks.clone())
+    }
+
+    fn on_stall(&self, id: &str, progress: tools::TaskProgress, validity: Weak<()>) {
+        let Some(shared) = self.tree.upgrade() else {
+            return;
+        };
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(path) = self.caller_path(&state) else {
+            return;
+        };
+        let Some(parent_id) = state
+            .nodes_by_session
+            .get(&self.session_id)
+            .and_then(|n| n.parent_session_id.clone())
+        else {
+            return;
+        };
+        let Some(parent) = state.nodes_by_session.get_mut(&parent_id) else {
+            return;
+        };
+        // Advisory only. Never enqueue a turn result or mark terminal output delivered.
+        let notice = serde_json::json!({
+            "event": "suspected_stall",
+            "owner_agent_path": path,
+            "task_id": format!("{path}:{id}"),
+            "progress": progress,
+            "action": "Inspect this task with get_task_output (timeout 0) and check the relevant code before waiting again. Only if still blocked, use kill_task with this ID and expected_progress_version from the snapshot, then collect the child result. Silence alone is not proof."
+        });
+        parent
+            .activity_log
+            .push_stall(path, notice.to_string(), validity);
+    }
+}
+
 struct LiveHandle {
     runtime_gen: u64,
     session_ref: SessionRef,
@@ -3437,6 +3526,7 @@ impl AgentTreeManager {
             wait_hooks: Mutex::new(WaitTestHooks::default()),
         });
 
+        TreeTaskSupervisor::bind(&shared, &shared.root_ref, &shared.root_session_id, 1);
         let weak_shared = Arc::downgrade(&shared);
         *root
             .hub()
@@ -4749,6 +4839,7 @@ impl AgentTreeManager {
         let partial_text = Arc::new(Mutex::new(EventTurnState::default()));
         let event_stop = CancellationToken::new();
         let event_done = Arc::new(Notify::new());
+        TreeTaskSupervisor::bind(&self.shared, &child_ref, &child_session_id, runtime_gen);
         let event_task = spawn_child_event_task(
             Arc::clone(&self.shared),
             child_session_id.clone(),
@@ -6294,6 +6385,7 @@ impl AgentTreeManager {
         let partial_text = Arc::new(Mutex::new(EventTurnState::default()));
         let event_stop = CancellationToken::new();
         let event_done = Arc::new(Notify::new());
+        TreeTaskSupervisor::bind(&self.shared, &child_ref, target_sid, runtime_gen);
         let event_task = spawn_child_event_task(
             Arc::clone(&self.shared),
             target_sid.to_string(),

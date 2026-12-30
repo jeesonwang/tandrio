@@ -287,10 +287,16 @@ For tests or builds, leave `detach` at its default of `false`. For example, thes
 If Bash returns a `task_id`, use it in `get_task_output`. Replace the example ID with the returned value.
 
 ```json
-{"task_ids":["b-42"],"timeout":300000}
+{"task_ids":["b-42"],"timeout":60000}
 ```
 
-This call waits up to 300000 ms for all listed tasks (up to 20 IDs). Omitting `timeout` or setting it to `0` gives a snapshot. If a task is still running, wait again. Check each final status and exit code before reporting success. A successful query can show `exit: 7`, which means the command failed. For more output, use `read_file` on the returned `output_file` when available. Wait before reading generated files or writing to the same build directory. Background work can continue changing the workspace even after `/rewind`, which rolls back conversation history without stopping processes or restoring files.
+This example waits up to 60 seconds for all listed tasks (up to 20 IDs). Omitting `timeout` or setting it to `0` gives a snapshot. Choose a wait based on how long the work normally takes. Check each final status and exit code before reporting success. A successful query can show `exit: 7`, which means the command failed. For more output, use `read_file` on the returned `output_file` when available. Wait before reading generated files or writing to the same build directory. Background work can continue changing the workspace even after `/rewind`, which rolls back conversation history without stopping processes or restoring files.
+
+For ordinary background commands, 120 seconds without new output triggers a `suspected_stall` alert. This can end a blocking query early. Other running tasks in the same query show `peer_stalled`. New output restarts the quiet interval. The alert count stays with the command across turns. Detached services are exempt. A query that expires after new output since the previous blocking observation reports `deadline_with_output`. Concurrent waiters each receive the alert. A non-blocking snapshot does not consume it.
+
+For snapshot-only ACP terminals, Tandrio checks progress every 30 seconds and samples again before a conditional stop. An unavailable, incomplete or timed-out snapshot yields `progress_unknown`. Treat that as insufficient evidence of a hang.
+
+Inspect the last output and relevant code before waiting again. A silent build can be healthy. After a stall alert, model calls to `kill_task` must include `expected_progress_version` from a still-stalled snapshot. If the command resumes or the version changes, the stop is refused. Check the current output again. A manual stop from `/tasks` remains unconditional. Always verify the final status. Neither an alert nor a query deadline changes the Bash runtime limit.
 
 A wait can expire or be cancelled just before Tandrio reads an exit status. If the result shows `wait_reason: deadline` or `wait_reason: cancelled`, use a fresh snapshot to confirm the exit before reporting success.
 
@@ -302,7 +308,7 @@ For a dev server intended to run across turns, the agent can call Bash with thes
 {"command":"npm run dev","block_until_ms":0,"detach":true}
 ```
 
-`detach` also works with a positive `block_until_ms`. It exempts the service from the end-of-turn check only if the command moves to the background. Use `get_task_output({"task_ids":["b-42"],"timeout":0})` with the returned ID to inspect the startup log. Check readiness separately, for example by requesting the service’s health endpoint. Keep the task ID and ask the owning session to stop the service with `kill_task` when finished. See [Services owned by a child](subagents.md#services-owned-by-a-child).
+`detach` also works with a positive `block_until_ms`. It exempts the service from the end-of-turn check only if the command moves to the background. Use `get_task_output({"task_ids":["b-42"],"timeout":0})` with the returned ID to inspect the startup log. Check readiness separately, for example by requesting the service’s health endpoint. Keep the task ID and stop the service with `kill_task` when finished. See [Services owned by a child](subagents.md#services-owned-by-a-child).
 
 ### When a turn ends
 

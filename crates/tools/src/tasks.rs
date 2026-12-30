@@ -6,9 +6,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::backends::CommandHandle;
+use crate::backends::{CommandHandle, OutputMonitoring};
 use crate::presentation::ToolDisplayStatus;
 use crate::task_logs::TaskLogStore;
 
@@ -435,6 +436,11 @@ pub enum WaitReason {
     Snapshot,
     Completed,
     Deadline,
+    /// A running task produced output since the previous blocking observation.
+    DeadlineWithOutput,
+    ProgressUnknown,
+    SuspectedStall,
+    PeerStalled,
     Cancelled,
     NotFound,
     Unconfirmed,
@@ -446,6 +452,121 @@ pub struct WaitItem {
     pub snapshot: Option<TaskSnapshot>,
     pub record: Option<TaskRecordSnapshot>,
     pub reason: WaitReason,
+    pub progress: Option<TaskProgress>,
+}
+
+/// Monotonic background activity, independent of conversation turns and log retention.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct TaskProgress {
+    pub elapsed_ms: u64,
+    pub idle_ms: u64,
+    pub output_bytes: u64,
+    pub stall_count: u32,
+    pub progress_version: u64,
+    pub progress_known: bool,
+    pub stalled: bool,
+}
+
+/// Scoped to one live session. A supervisor must not keep its session tree alive.
+pub trait TaskSupervisor: Send + Sync {
+    fn child_tasks(&self, path: &str) -> Option<Arc<TaskRegistry>>;
+    fn on_stall(&self, id: &str, progress: TaskProgress, validity: std::sync::Weak<()>);
+}
+
+const QUIET_INTERVAL: Duration = Duration::from_secs(120);
+const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(30);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct OutputActivity {
+    started: Instant,
+    last_output: Instant,
+    next_alert: Instant,
+    bytes: u64,
+    stalls: u32,
+    version: u64,
+    observed_version: u64,
+    observed_stall: u32,
+    // Replacing or dropping this token invalidates queued alerts without
+    // locking the agent tree from inside the registry.
+    alert: Option<Arc<()>>,
+    known: bool,
+    sample: Option<crate::CommandOutput>,
+    sampling: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl OutputActivity {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_output: now,
+            next_alert: now + QUIET_INTERVAL,
+            bytes: 0,
+            stalls: 0,
+            version: 0,
+            observed_version: 0,
+            observed_stall: 0,
+            alert: None,
+            known: true,
+            sample: None,
+            sampling: None,
+        }
+    }
+
+    fn for_handle(handle: &dyn CommandHandle) -> Self {
+        let mut activity = Self::new();
+        match handle.output_monitoring() {
+            OutputMonitoring::Stream => {}
+            OutputMonitoring::Snapshot => {
+                activity.known = false;
+                activity.sampling = Some(Arc::new(tokio::sync::Mutex::new(())));
+            }
+            OutputMonitoring::Unavailable => activity.known = false,
+        }
+        activity
+    }
+
+    fn progress(&mut self, bytes: u64) {
+        self.last_output = Instant::now();
+        self.next_alert = self.last_output + QUIET_INTERVAL;
+        self.bytes = bytes;
+        self.version = self.version.saturating_add(1);
+        self.known = true;
+        self.alert = None;
+    }
+
+    fn update_sample(&mut self, sample: Option<crate::CommandOutput>) {
+        let Some(sample) = sample.filter(|s| !s.truncated && s.view == crate::OutputView::Snapshot)
+        else {
+            if self.known {
+                self.version = self.version.saturating_add(1);
+            }
+            self.known = false;
+            self.alert = None;
+            self.next_alert = Instant::now() + QUIET_INTERVAL;
+            return;
+        };
+        let bytes = sample.stdout_total.saturating_add(sample.stderr_total) as u64;
+        let changed = self.sample.as_ref().map_or(bytes > 0, |old| old != &sample);
+        if changed {
+            self.progress(bytes);
+        }
+        self.known = true;
+        self.sample = Some(sample);
+    }
+
+    fn snapshot(&self) -> TaskProgress {
+        let now = Instant::now();
+        TaskProgress {
+            elapsed_ms: now.duration_since(self.started).as_millis() as u64,
+            idle_ms: now.duration_since(self.last_output).as_millis() as u64,
+            output_bytes: self.bytes,
+            stall_count: self.stalls,
+            progress_version: self.version,
+            progress_known: self.known,
+            stalled: self.alert.is_some(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -462,6 +583,7 @@ pub struct RunningTaskSnapshot {
 }
 
 pub struct BackgroundTask {
+    activity: OutputActivity,
     pub registration: TaskRegistration,
     pub command: String,
     pub handle: Option<Arc<dyn CommandHandle>>,
@@ -520,6 +642,7 @@ impl BackgroundTask {
             | TaskStatus::OutputFailed { .. } => None,
         };
         Self {
+            activity: OutputActivity::new(),
             registration: TaskRegistration::background(false),
             command,
             handle: None,
@@ -590,6 +713,7 @@ impl Drop for TaskReservation {
 }
 
 struct RegistryInner {
+    supervisor: Option<Arc<dyn TaskSupervisor>>,
     revision: u64,
     tasks: HashMap<String, BackgroundTask>,
     // Process-local publication times, pruned with the pinned in-memory records.
@@ -611,6 +735,7 @@ struct RegistryInner {
 
 #[derive(Clone)]
 pub struct TaskRegistry {
+    stall_notify: Arc<Notify>,
     native_shutdown: CancellationToken,
     inner: Arc<Mutex<RegistryInner>>,
     completion_counter: Arc<AtomicU64>,
@@ -625,8 +750,10 @@ impl Default for TaskRegistry {
 impl TaskRegistry {
     pub fn new() -> Self {
         Self {
+            stall_notify: Arc::new(Notify::new()),
             native_shutdown: CancellationToken::new(),
             inner: Arc::new(Mutex::new(RegistryInner {
+                supervisor: None,
                 revision: 0,
                 tasks: HashMap::new(),
                 terminal_at: HashMap::new(),
@@ -726,9 +853,136 @@ impl TaskRegistry {
             .map_err(|e| e.to_string())
     }
 
+    /// Attach the session-bound task supervisor when a root or child becomes resident.
+    pub fn set_supervisor(&self, supervisor: Arc<dyn TaskSupervisor>) {
+        self.inner.lock().expect("task registry").supervisor = Some(supervisor);
+    }
+
+    // Bare IDs stay local. Resolve the explicit owner *outside* the registry lock.
+    pub(crate) fn child_task<'a>(&self, address: &'a str) -> Option<(Arc<Self>, &'a str)> {
+        let (path, id) = address.rsplit_once(':')?;
+        if !path.starts_with("/root/") || !id.starts_with("b-") {
+            return None;
+        }
+        let supervisor = self
+            .inner
+            .lock()
+            .expect("task registry")
+            .supervisor
+            .clone()?;
+        let child = supervisor.child_tasks(path)?;
+        let record = child.record_snapshot(id)?;
+        (record.origin == TaskOrigin::Background).then_some((child, id))
+    }
+
+    // Snapshot RPCs must not hold a registry or tree lock. Serialize the timer
+    // and the pre-stop sample, and discard a result after the job has exited.
+    async fn sample_output(registry: &std::sync::Weak<Mutex<RegistryInner>>, id: &str) {
+        let Some((handle, gate)) = registry.upgrade().and_then(|inner| {
+            let inner = inner.lock().expect("task registry");
+            let task = inner.tasks.get(id)?;
+            Some((task.handle.clone()?, task.activity.sampling.clone()?))
+        }) else {
+            return;
+        };
+        let _guard = gate.lock().await;
+        let sample = tokio::time::timeout(SNAPSHOT_TIMEOUT, handle.output(None))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let Some(inner) = registry.upgrade() else {
+            return;
+        };
+        let mut inner = inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get_mut(id) {
+            if *task.phase.lock().expect("phase") == TaskPhase::Running {
+                task.activity.update_sample(sample);
+            }
+        }
+    }
+
+    // Streaming tasks sleep until the next possible alert. Snapshot-only
+    // terminals are sampled periodically and again before a conditional stop.
+    fn monitor_output(&self, id: &str, task: &BackgroundTask) {
+        if task.registration.detached
+            || task.registration.origin != TaskOrigin::Background
+            || *task.phase.lock().expect("phase") != TaskPhase::Running
+        {
+            return;
+        }
+        let sample = task.activity.sampling.is_some();
+        if !sample && !task.activity.known {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let registry = Arc::downgrade(&self.inner);
+        let id = id.to_owned();
+        let notify = self.stall_notify.clone();
+        let mut terminal = task.terminal_rx.clone();
+        let mut next = task.activity.next_alert;
+        runtime.spawn(async move {
+            loop {
+                let wake = if sample {
+                    next.min(Instant::now() + SNAPSHOT_INTERVAL)
+                } else {
+                    next
+                };
+                tokio::select! {
+                    biased;
+                    _ = terminal.changed() => return,
+                    _ = tokio::time::sleep_until(wake) => {}
+                }
+                if sample {
+                    tokio::select! {
+                        biased;
+                        _ = terminal.changed() => return,
+                        _ = Self::sample_output(&registry, &id) => {}
+                    }
+                }
+                let Some(inner) = registry.upgrade() else {
+                    return;
+                };
+                let (supervisor, progress, validity) = {
+                    let mut inner = inner.lock().expect("task registry");
+                    let Some(task) = inner.tasks.get_mut(&id) else {
+                        return;
+                    };
+                    if *task.phase.lock().expect("phase") != TaskPhase::Running
+                        || *task.status.lock().expect("status") != TaskStatus::Running
+                        || task.stop_intent.lock().expect("stop intent").is_some()
+                    {
+                        return;
+                    }
+                    let activity = &mut task.activity;
+                    let now = Instant::now();
+                    next = activity.next_alert;
+                    if !activity.known || now < next {
+                        continue;
+                    }
+                    let validity = Arc::downgrade(activity.alert.insert(Arc::new(())));
+                    activity.stalls = activity.stalls.saturating_add(1);
+                    next = now + QUIET_INTERVAL;
+                    activity.next_alert = next;
+                    let progress = activity.snapshot();
+                    (inner.supervisor.clone(), progress, validity)
+                };
+                notify.notify_waiters();
+                if let Some(supervisor) = supervisor {
+                    supervisor.on_stall(&id, progress, validity);
+                }
+            }
+        });
+    }
+
     pub fn append_log_chunk(&self, id: &str, chunk: &[u8]) {
         let store = {
-            let inner = self.inner.lock().expect("task registry");
+            let mut inner = self.inner.lock().expect("task registry");
+            if let Some(task) = inner.tasks.get_mut(id).filter(|_| !chunk.is_empty()) {
+                let activity = &mut task.activity;
+                activity.progress(activity.bytes.saturating_add(chunk.len() as u64));
+            }
             inner.log_store.clone()
         };
         if let Some(s) = store {
@@ -837,6 +1091,7 @@ impl TaskRegistry {
             .clone();
 
         let task = BackgroundTask {
+            activity: OutputActivity::new(),
             registration,
             command: command.clone(),
             handle: None,
@@ -894,6 +1149,7 @@ impl TaskRegistry {
             if task.needs_model_delivery.load(Ordering::Acquire) {
                 inner.unobserved.insert(id.clone());
             }
+            self.monitor_output(&id, &task);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
             if let Some(store) = inner.log_store.clone() {
@@ -948,6 +1204,7 @@ impl TaskRegistry {
             if task.needs_model_delivery.load(Ordering::Acquire) {
                 inner.unobserved.insert(id.clone());
             }
+            self.monitor_output(&id, &task);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
             if let Some(store) = inner.log_store.clone() {
@@ -985,11 +1242,12 @@ impl TaskRegistry {
     ) -> bool {
         let mut inner = self.inner.lock().expect("task registry");
         inner.revision = inner.revision.wrapping_add(1);
-        let Some(task) = inner.tasks.get(id) else {
+        let Some(task) = inner.tasks.get_mut(id) else {
             return false;
         };
         let mut phase = task.phase.lock().expect("task phase");
         if *phase == TaskPhase::Starting || *phase == TaskPhase::Running {
+            task.activity.alert = None;
             *phase = TaskPhase::Draining;
             *task.provisional_exit.lock().expect("provisional exit") = Some(candidate_natural_exit);
             true
@@ -1029,7 +1287,8 @@ impl TaskRegistry {
             let mut inner = self.inner.lock().expect("task registry");
             inner.revision = inner.revision.wrapping_add(1);
             let (snap, terminal_tx, notify) = {
-                let task = inner.tasks.get(id)?;
+                let task = inner.tasks.get_mut(id)?;
+                task.activity.alert = None;
                 let mut phase = task.phase.lock().expect("task phase");
                 if *phase == TaskPhase::Terminal {
                     drop(phase);
@@ -1074,11 +1333,13 @@ impl TaskRegistry {
                 }
 
                 let mut snap = self.record_snapshot_locked(id, task)?;
+                let terminal_tx = task.terminal_tx.clone();
+                let notify = task.notify.clone();
                 if let Some(log) = inner.log_store.as_ref().and_then(|s| s.record_snapshot(id)) {
                     snap.log_availability = log.log_availability;
                     snap.output_bytes = log.output_bytes;
                 }
-                (snap, task.terminal_tx.clone(), task.notify.clone())
+                (snap, terminal_tx, notify)
             };
 
             inner.active_count = inner.active_count.saturating_sub(1);
@@ -1196,6 +1457,7 @@ impl TaskRegistry {
 
         let pgid = handle.local_process_group().unwrap_or_default();
         let task = BackgroundTask {
+            activity: OutputActivity::for_handle(handle.as_ref()),
             registration,
             command: command.clone(),
             handle: Some(handle),
@@ -1247,6 +1509,7 @@ impl TaskRegistry {
             if task.needs_model_delivery.load(Ordering::Acquire) {
                 inner.unobserved.insert(id.clone());
             }
+            self.monitor_output(&id, &task);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
             if let Some(store) = inner.log_store.clone() {
@@ -1299,6 +1562,7 @@ impl TaskRegistry {
             TaskStatus::Unconfirmed | TaskStatus::CleanupUnconfirmed { .. }
         );
         self.insert(BackgroundTask {
+            activity: OutputActivity::new(),
             registration: TaskRegistration {
                 origin: TaskOrigin::CleanupOnly,
                 detached: false,
@@ -1424,7 +1688,13 @@ impl TaskRegistry {
             });
         };
         let status = *task.status.lock().expect("task status");
-        let output = task.output.lock().expect("task output").clone();
+        let output = task
+            .activity
+            .sample
+            .as_ref()
+            .filter(|_| status == TaskStatus::Running && task.activity.known)
+            .map(crate::command_model_text)
+            .unwrap_or_else(|| task.output.lock().expect("task output").clone());
         Some(TaskSnapshot {
             id: id.to_string(),
             command: task.command.clone(),
@@ -1701,10 +1971,20 @@ impl TaskRegistry {
         cancel: &CancellationToken,
     ) -> WaitBatch {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        // Every in-flight waiter retains its own baseline. Finishing another
+        // wait can only advance the baseline of *future* calls.
+        let mut baseline = HashMap::new();
         let _waiters: Vec<_> = {
             let inner = self.inner.lock().expect("task registry");
             ids.iter()
-                .filter_map(|id| inner.tasks.get(id))
+                .filter_map(|id| {
+                    let task = inner.tasks.get(id)?;
+                    baseline.insert(
+                        id,
+                        (task.activity.observed_version, task.activity.observed_stall),
+                    );
+                    Some(task)
+                })
                 .map(|task| {
                     task.active_waiters.fetch_add(1, Ordering::AcqRel);
                     ActiveWaiter {
@@ -1715,8 +1995,11 @@ impl TaskRegistry {
                 .collect()
         };
         loop {
+            let alert = self.stall_notify.notified();
+            tokio::pin!(alert);
+            alert.as_mut().enable();
             let notified = {
-                let inner = self.inner.lock().expect("task registry");
+                let mut inner = self.inner.lock().expect("task registry");
                 let pending = if timeout_ms == 0 {
                     Some(WaitReason::Snapshot)
                 } else if cancel.is_cancelled() {
@@ -1726,6 +2009,17 @@ impl TaskRegistry {
                 } else {
                     None
                 };
+                let new_alert = |id: &String, task: &BackgroundTask| {
+                    task.activity.alert.is_some()
+                        && baseline
+                            .get(id)
+                            .is_some_and(|(_, seen)| task.activity.stalls > *seen)
+                        && *task.phase.lock().expect("phase") == TaskPhase::Running
+                };
+                let stalled = pending.is_none()
+                    && ids
+                        .iter()
+                        .any(|id| inner.tasks.get(id).is_some_and(|task| new_alert(id, task)));
                 let mut items = Vec::with_capacity(ids.len());
                 let mut next = None;
                 for id in ids {
@@ -1743,6 +2037,15 @@ impl TaskRegistry {
                             });
                     let snapshot = self.snapshot_in(&inner, id);
                     let record = self.record_snapshot_in(&inner, id);
+                    let progress = inner
+                        .tasks
+                        .get(id)
+                        .filter(|t| {
+                            !t.registration.detached
+                                && t.registration.origin == TaskOrigin::Background
+                                && *t.phase.lock().expect("phase") == TaskPhase::Running
+                        })
+                        .map(|task| task.activity.snapshot());
                     let reason = match (&snapshot, &record) {
                         (None, _) => WaitReason::NotFound,
                         (_, Some(r)) if r.phase == TaskPhase::Terminal => {
@@ -1759,8 +2062,26 @@ impl TaskRegistry {
                             }
                         }
                         (Some(s), _) if s.status.is_waiting_for_completion() => {
-                            if let Some(reason) = pending {
-                                reason
+                            if stalled {
+                                if inner.tasks.get(id).is_some_and(|task| new_alert(id, task)) {
+                                    WaitReason::SuspectedStall
+                                } else {
+                                    WaitReason::PeerStalled
+                                }
+                            } else if let Some(reason) = pending {
+                                match (reason, progress) {
+                                    (WaitReason::Deadline, Some(p)) if !p.progress_known => {
+                                        WaitReason::ProgressUnknown
+                                    }
+                                    (WaitReason::Deadline, Some(p))
+                                        if baseline.get(id).is_some_and(|(seen, _)| {
+                                            p.progress_version > *seen
+                                        }) =>
+                                    {
+                                        WaitReason::DeadlineWithOutput
+                                    }
+                                    _ => reason,
+                                }
                             } else if let Some(notified) = notification {
                                 next = Some(notified);
                                 break;
@@ -1770,11 +2091,26 @@ impl TaskRegistry {
                         }
                         _ => WaitReason::Unconfirmed,
                     };
+                    // Commit only a complete, blocking observation. Polls from
+                    // another session and cancelled calls never consume progress.
+                    if matches!(
+                        reason,
+                        WaitReason::SuspectedStall | WaitReason::DeadlineWithOutput
+                    ) {
+                        if let Some(task) = inner.tasks.get_mut(id) {
+                            let a = &mut task.activity;
+                            a.observed_version = a.version;
+                            if reason == WaitReason::SuspectedStall {
+                                a.observed_stall = a.stalls;
+                            }
+                        }
+                    }
                     items.push(WaitItem {
                         task_id: id.clone(),
                         snapshot,
                         record,
                         reason,
+                        progress,
                     });
                 }
                 match next {
@@ -1783,6 +2119,7 @@ impl TaskRegistry {
                 }
             };
             tokio::select! {
+                _ = &mut alert => {},
                 _ = notified => {},
                 _ = cancel.cancelled() => {},
                 _ = tokio::time::sleep_until(deadline) => {},
@@ -1793,7 +2130,8 @@ impl TaskRegistry {
     pub(crate) fn mark_external_unconfirmed(&self, id: &str) {
         let mut inner = self.inner.lock().expect("task registry");
         inner.revision = inner.revision.wrapping_add(1);
-        if let Some(task) = inner.tasks.get(id) {
+        if let Some(task) = inner.tasks.get_mut(id) {
+            task.activity.alert = None;
             *task.status.lock().expect("task status") = TaskStatus::Unconfirmed;
             task.cleanup_unconfirmed.store(true, Ordering::Release);
             task.notify.notify_waiters();
@@ -1803,7 +2141,8 @@ impl TaskRegistry {
     pub(crate) fn mark_external_cleanup_unconfirmed(&self, id: &str, status: TaskStatus) {
         let mut inner = self.inner.lock().expect("task registry");
         inner.revision = inner.revision.wrapping_add(1);
-        if let Some(task) = inner.tasks.get(id) {
+        if let Some(task) = inner.tasks.get_mut(id) {
+            task.activity.alert = None;
             *task.status.lock().expect("task status") = status;
             task.cleanup_unconfirmed.store(true, Ordering::Release);
             task.notify.notify_waiters();
@@ -1815,24 +2154,53 @@ impl TaskRegistry {
     }
 
     pub async fn kill_with_origin(&self, id: &str, origin: StopOrigin) -> KillOutcome {
+        self.kill_checked(id, origin, None)
+            .await
+            .unwrap_or(KillOutcome::Unconfirmed)
+    }
+
+    pub(crate) async fn kill_checked(
+        &self,
+        id: &str,
+        origin: StopOrigin,
+        expected: Option<u64>,
+    ) -> Result<KillOutcome, TaskProgress> {
+        if expected.is_some() {
+            Self::sample_output(&Arc::downgrade(&self.inner), id).await;
+        }
         let (mut terminal_rx, stop_notify, standalone_handle, cleanup_retry, needs_waiter_signal) = {
-            let inner = self.inner.lock().expect("task registry");
-            let Some(task) = inner.tasks.get(id) else {
-                return if inner
-                    .log_store
-                    .as_ref()
-                    .and_then(|s| s.record_snapshot(id))
-                    .is_some()
-                {
-                    KillOutcome::AlreadyExited
-                } else {
-                    KillOutcome::NotFound
-                };
+            let mut inner = self.inner.lock().expect("task registry");
+            let Some(task) = inner.tasks.get_mut(id) else {
+                return Ok(
+                    if inner
+                        .log_store
+                        .as_ref()
+                        .and_then(|s| s.record_snapshot(id))
+                        .is_some()
+                    {
+                        KillOutcome::AlreadyExited
+                    } else {
+                        KillOutcome::NotFound
+                    },
+                );
             };
             if *task.phase.lock().expect("task phase") == TaskPhase::Terminal {
-                return KillOutcome::AlreadyExited;
+                return Ok(KillOutcome::AlreadyExited);
             }
             let current_status = *task.status.lock().expect("task status");
+            // Check and record the stop intent in the same critical section as
+            // append_log_chunk. A missing version cannot bypass a stale alert.
+            if origin == StopOrigin::Model && (expected.is_some() || task.activity.stalls > 0) {
+                let progress = task.activity.snapshot();
+                if expected != Some(progress.progress_version)
+                    || !progress.stalled
+                    || !progress.progress_known
+                    || current_status != TaskStatus::Running
+                {
+                    return Err(progress);
+                }
+            }
+            task.activity.alert = None;
             let cleanup_retry = if matches!(
                 current_status,
                 TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. }
@@ -1875,22 +2243,24 @@ impl TaskRegistry {
         };
 
         if let Some((handle, status_arc, output_arc, notify_arc)) = cleanup_retry {
-            return self
+            return Ok(self
                 .retry_external_cleanup(id, &handle, &status_arc, &output_arc, &notify_arc)
-                .await;
+                .await);
         }
 
         if let Some(handle) = standalone_handle {
             let reason = self
                 .stop_reason(id)
                 .unwrap_or(TerminationReason::UserStopped);
-            return match terminate_external_handle(&handle, SHUTDOWN_BUDGET).await {
-                Ok(()) => {
-                    self.commit_terminal(id, reason, false, false, None);
-                    KillOutcome::Killed
-                }
-                Err(()) => KillOutcome::Unconfirmed,
-            };
+            return Ok(
+                match terminate_external_handle(&handle, SHUTDOWN_BUDGET).await {
+                    Ok(()) => {
+                        self.commit_terminal(id, reason, false, false, None);
+                        KillOutcome::Killed
+                    }
+                    Err(()) => KillOutcome::Unconfirmed,
+                },
+            );
         }
 
         // Only the waiter holding the unreaped Child may signal its process group.
@@ -1898,18 +2268,20 @@ impl TaskRegistry {
         if needs_waiter_signal {
             stop_notify.notify_one();
         }
-        match wait_for_terminal(&mut terminal_rx, SHUTDOWN_BUDGET).await {
-            Some(snap) => match snap.termination {
-                Some(
-                    TerminationReason::UserStopped
-                    | TerminationReason::ModelStopped
-                    | TerminationReason::SessionClosed
-                    | TerminationReason::TimedOut,
-                ) => KillOutcome::Killed,
-                _ => KillOutcome::AlreadyExited,
+        Ok(
+            match wait_for_terminal(&mut terminal_rx, SHUTDOWN_BUDGET).await {
+                Some(snap) => match snap.termination {
+                    Some(
+                        TerminationReason::UserStopped
+                        | TerminationReason::ModelStopped
+                        | TerminationReason::SessionClosed
+                        | TerminationReason::TimedOut,
+                    ) => KillOutcome::Killed,
+                    _ => KillOutcome::AlreadyExited,
+                },
+                None => KillOutcome::Unconfirmed,
             },
-            None => KillOutcome::Unconfirmed,
-        }
+        )
     }
 
     async fn retry_external_cleanup(
@@ -2467,6 +2839,7 @@ mod tests {
     fn completed_task(seq: u64) -> BackgroundTask {
         let (terminal_tx, terminal_rx) = watch::channel(None);
         BackgroundTask {
+            activity: OutputActivity::new(),
             registration: TaskRegistration::background(false),
             command: format!("command-{seq}"),
             handle: Some(idle_handle()),
@@ -2725,6 +3098,134 @@ mod tests {
         for id in &unprunable_ids {
             assert!(known.contains(id), "unprunable id {id} must not be evicted");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stall_tracks_raw_bytes_not_wait_calls_and_ignores_detached_services() {
+        let tasks = TaskRegistry::new();
+        let mut detached =
+            BackgroundTask::new_test("service".into(), 1, Default::default(), TaskStatus::Running);
+        detached.registration.detached = true;
+        let service = tasks.insert(detached);
+        let job = tasks.insert_test_task("build", Default::default(), TaskStatus::Running);
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        let ids = [service.clone(), job.clone()];
+        let (batch, ()) = tokio::join!(tasks.wait_all_with_reason(&ids, 300_000, &cancel), async {
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            tasks.append_log_chunk(&job, b"hello");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            tasks.append_log_chunk(&job, b"");
+        });
+        assert_eq!(start.elapsed().as_secs(), 210);
+        assert_eq!(batch.items[0].reason, WaitReason::PeerStalled);
+        assert!(batch.items[0].progress.is_none());
+        assert_eq!(batch.items[1].reason, WaitReason::SuspectedStall);
+        let progress = batch.items[1].progress.unwrap();
+        assert_eq!(progress.output_bytes, 5);
+        assert_eq!(progress.idle_ms / 1000, 120);
+        let snapshot = tasks.wait_all_with_reason(&ids, 0, &cancel).await;
+        assert_eq!(snapshot.items[1].reason, WaitReason::Snapshot);
+        assert_eq!(snapshot.items[1].progress.unwrap().stall_count, 1);
+        let service_wait = tasks
+            .wait_all_with_reason(&[service], 180_000, &cancel)
+            .await;
+        assert_eq!(service_wait.items[0].reason, WaitReason::Deadline);
+        tasks.append_log_chunk(&job, b"new");
+        let resumed = tasks.wait_all_with_reason(&[job], 1000, &cancel).await;
+        assert_eq!(resumed.items[0].reason, WaitReason::DeadlineWithOutput);
+        assert_eq!(resumed.items[0].progress.unwrap().output_bytes, 8);
+        assert_eq!(resumed.items[0].progress.unwrap().stall_count, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_contract_manual_stop_remains_available_after_a_stall() {
+        let tasks = TaskRegistry::new();
+        let id = tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "test".into(),
+            1,
+            Default::default(),
+            None,
+        );
+        let batch = tasks
+            .wait_all_with_reason(
+                std::slice::from_ref(&id),
+                150_000,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(batch.items[0].reason, WaitReason::SuspectedStall);
+        let version = batch.items[0].progress.unwrap().progress_version;
+        tasks.append_log_chunk(&id, b"resumed");
+        assert!(tasks
+            .kill_checked(&id, StopOrigin::Model, Some(version))
+            .await
+            .is_err());
+        assert_eq!(tasks.stop_reason(&id), None);
+        let stop = tasks.stop_notify(&id).unwrap();
+        let (outcome, ()) = tokio::join!(tasks.kill(&id), async {
+            stop.notified().await;
+            assert_eq!(tasks.stop_reason(&id), Some(TerminationReason::UserStopped));
+            tasks.commit_terminal(&id, TerminationReason::UserStopped, false, false, None);
+        });
+        assert_eq!(outcome, KillOutcome::Killed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_contract_concurrent_waits_observe_each_stall_once() {
+        let tasks = TaskRegistry::new();
+        let ids = [tasks.insert_test_task("test", Default::default(), TaskStatus::Running)];
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        let (a, b) = tokio::join!(
+            tasks.wait_all_with_reason(&ids, 190_000, &cancel),
+            tasks.wait_all_with_reason(&ids, 190_000, &cancel),
+        );
+        for batch in [a, b] {
+            assert_eq!(batch.items[0].reason, WaitReason::SuspectedStall);
+        }
+        assert_eq!(start.elapsed().as_secs(), 120);
+        let next = tasks.wait_all_with_reason(&ids, 130_000, &cancel).await;
+        assert_eq!(next.items[0].progress.unwrap().stall_count, 2);
+        assert_eq!(start.elapsed().as_secs(), 240);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bg_contract_output_between_waits_counts_once() {
+        let tasks = TaskRegistry::new();
+        let ids = [tasks.insert_test_task("build", Default::default(), TaskStatus::Running)];
+        let cancel = CancellationToken::new();
+        for _ in 0..5 {
+            tasks.append_log_chunk(&ids[0], b"work");
+            let batch = tasks.wait_all_with_reason(&ids, 1000, &cancel).await;
+            assert_eq!(batch.items[0].reason, WaitReason::DeadlineWithOutput);
+        }
+        let idle = tasks.wait_all_with_reason(&ids, 1000, &cancel).await;
+        assert_eq!(idle.items[0].reason, WaitReason::Deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_during_wait_is_progress_and_never_an_exit() {
+        let tasks = TaskRegistry::new();
+        let ids = [tasks.register_reserved(
+            tasks.reserve_capacity().unwrap(),
+            "build".into(),
+            1,
+            Default::default(),
+            None,
+        )];
+        let cancel = CancellationToken::new();
+        let (batch, ()) = tokio::join!(tasks.wait_all_with_reason(&ids, 200_000, &cancel), async {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                tasks.append_log_chunk(&ids[0], b"same");
+            }
+        });
+        assert_eq!(batch.items[0].reason, WaitReason::DeadlineWithOutput);
+        let progress = batch.items[0].progress.unwrap();
+        assert_eq!((progress.stall_count, progress.output_bytes), (0, 12));
+        assert_eq!(tasks.undelivered_count(), 1);
     }
 
     #[tokio::test(start_paused = true)]

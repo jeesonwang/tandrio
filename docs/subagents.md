@@ -39,7 +39,7 @@ Several queued messages can arrive together in the next turn. Check what the chi
 
 Tandrio saves pending child results and notes accepted for unloaded agents. When you resume the original session, the recipient can receive these messages on its next turn. A restored note does not start a turn. Cancelling a turn after a coordination tool has taken effect keeps the tool’s receipt in the conversation.
 
-Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input in the waiting agent’s own session can interrupt its wait with `timed_out = false`, so check the message before treating the work as complete. Only the owning session can use `get_task_output` for its background Bash tasks.
+Use `wait_agent` when blocked on a message or a direct child's completion. Read both `message` and `timed_out`. A timeout leaves the child running. New user input in the waiting agent’s own session can interrupt its wait with `timed_out = false`, so check the message before treating the work as complete. A `suspected_stall` message identifies a direct child’s quiet command. It includes the owner path, qualified task ID, elapsed background time, idle time, output bytes, progress version and alert count. Only the latest pending alert remains visible. New output and terminal status invalidate unread alerts. Check current status before acting. The child may have made progress since the alert.
 
 By default, omitting `timeout_ms` waits up to **30 seconds**. Tandrio raises values from 0 through 9,999 to **10 seconds**. It rejects negative values and values above **3,600,000 ms** (1 hour). A message or completion can end the wait earlier. See [subagent limits](configuration.md#subagent-limits) to change these defaults.
 
@@ -57,13 +57,19 @@ A history fork may show earlier task reports. The original session keeps respons
 
 A child can start a long-lived service with `block_until_ms` and `detach: true`. The direct parent receives a host-generated `background_tasks` report when applicable, even if the child omits the service from its reply. Check `owner_agent_path` and the task IDs. At turn end, `detached_running` lists live services, `detached_finished` lists services with unread final results and `unresolved` lists outstanding verification work. A later service exit does not trigger another child completion for `wait_agent`.
 
-The parent model cannot use its own tools to read or stop a child's task. As a user, you can inspect and stop a child’s task directly in the TUI with `/tasks`. To stop a detached server, pass the reported owner and ID to `send_agent_message` as in this example.
+A bare task ID belongs to the current session. A direct parent with the corresponding tools can inspect or stop a resident child’s task with the absolute owner path and ID. For example, to check the latest output of `b-42` from `/root/worker`, call `get_task_output` with one qualified ID and no blocking wait.
 
 ```json
-{"target":"/root/worker","mode":"steer","message":"Stop b-42 with kill_task and report its final status."}
+{"task_ids":["/root/worker:b-42"],"timeout":0}
 ```
 
-The child calls `kill_task` with `{"task_id":"b-42"}`. Wait for its reply before reusing a port or writing to files the service may still be updating.
+When the snapshot shows `stalled: true`, inspect the output and relevant code. If you confirm a hang, pass the same qualified ID and the snapshot’s `progress_version` to `kill_task`. For example, a snapshot at version 12 uses the following arguments.
+
+```json
+{"task_id":"/root/worker:b-42","expected_progress_version":12}
+```
+
+A stale version, missing version after an alert, or resumed output prevents a model stop. Recheck the task before taking further action. A parent’s query or stop never acknowledges a final result for the child. Wait for its report. If a child’s turn already ended, send it a follow-up to verify the result. Siblings cannot use this address. Users can still inspect and stop tasks from the TUI with `/tasks`.
 
 ## Delegation and capacity
 

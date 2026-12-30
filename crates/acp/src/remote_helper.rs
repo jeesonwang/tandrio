@@ -159,6 +159,10 @@ impl CommandBackend for RemoteHelperBackend {
 
 #[async_trait]
 impl CommandHandle for RemoteHandle {
+    fn output_monitoring(&self) -> tools::OutputMonitoring {
+        tools::OutputMonitoring::Stream
+    }
+
     async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput> {
         let job = self
             .shared
