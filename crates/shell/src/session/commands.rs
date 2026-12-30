@@ -552,6 +552,8 @@ pub enum SessionCommand {
     },
     /// The manager has already retired undelivered follow-ups under the tree lock.
     InterruptAgent {
+        // The mailbox owns this even when the caller abandons its receipt.
+        command_pause: tools::CommandPause,
         turn_id: String,
         respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
     },

@@ -797,6 +797,12 @@ impl ToolBridge {
         self.snapshot().call(ctx, name, args_json).await
     }
 
+    /// Reserve an idle command boundary without waiting for active work.
+    pub fn try_pause_commands(&self) -> Option<crate::CommandPause> {
+        let pause = self.tasks.try_pause_commands()?;
+        (!self.has_live_commands()).then_some(pause)
+    }
+
     /// Includes foreground-only commands, pending handoffs and draining tasks.
     pub fn has_live_commands(&self) -> bool {
         !self.bash.slots.lock().expect("bash registry").is_empty()

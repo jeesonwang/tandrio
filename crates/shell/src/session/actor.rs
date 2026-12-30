@@ -4771,6 +4771,7 @@ impl SessionActor {
         &mut self,
         turn_id: String,
         respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+        _command_pause: tools::CommandPause,
     ) {
         if let Some(index) = self.queued_subagent_turn(&turn_id) {
             self.cancel_queued_subagent_turn(index);
@@ -5363,10 +5364,11 @@ impl SessionActor {
                     self.handle_cancel(drop_queue, quiet_drop, respond_to);
                 }
                 SessionCommand::InterruptAgent {
+                    command_pause,
                     turn_id,
                     respond_to,
                 } => {
-                    self.handle_agent_interrupt(turn_id, respond_to);
+                    self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                 }
                 SessionCommand::CancelTurn {
                     expected_turn_id,
@@ -8007,16 +8009,18 @@ impl SessionActor {
                 self.handle_cancel(drop_queue, quiet_drop, respond_to);
             }
             SessionCommand::InterruptAgent {
+                command_pause,
                 turn_id,
                 respond_to,
             } => {
                 if self.committing_prompt.is_some() {
                     self.deferred.push_back(SessionCommand::InterruptAgent {
+                        command_pause,
                         turn_id,
                         respond_to,
                     });
                 } else {
-                    self.handle_agent_interrupt(turn_id, respond_to);
+                    self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                 }
             }
             SessionCommand::CancelTurn {
@@ -9741,10 +9745,11 @@ impl SessionActor {
                 None
             }
             Some(SessionCommand::InterruptAgent {
+                command_pause,
                 turn_id,
                 respond_to,
             }) => {
-                self.handle_agent_interrupt(turn_id, respond_to);
+                self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                 None
             }
             Some(SessionCommand::CancelTurn {
@@ -10302,10 +10307,11 @@ impl SessionActor {
                         self.handle_nested_cancel(&mut nested, drop_queue, quiet_drop, respond_to);
                     }
                     Some(SessionCommand::InterruptAgent {
+                        command_pause,
                         turn_id,
                         respond_to,
                     }) => {
-                        self.handle_agent_interrupt(turn_id, respond_to);
+                        self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                     }
                     Some(SessionCommand::CancelTurn {
                         expected_turn_id,
@@ -11151,10 +11157,11 @@ impl SessionActor {
                     self.handle_cancel(drop_queue, quiet_drop, respond_to);
                 }
                 Some(SessionCommand::InterruptAgent {
+                    command_pause,
                     turn_id,
                     respond_to,
                 }) => {
-                    self.handle_agent_interrupt(turn_id, respond_to);
+                    self.handle_agent_interrupt(turn_id, respond_to, command_pause);
                 }
                 Some(SessionCommand::CancelTurn {
                     expected_turn_id,
@@ -16552,7 +16559,8 @@ mod tests {
             None
         ));
         let (tx, rx) = oneshot::channel();
-        actor.handle_agent_interrupt("claimed".into(), tx);
+        let pause = actor.turn_ctx.bridge.try_pause_commands().unwrap();
+        actor.handle_agent_interrupt("claimed".into(), tx, pause);
         rx.await.unwrap();
         assert_eq!(agent_rx.await.unwrap(), TurnOutcome::Cancelled);
         assert_eq!(actor.queued.len(), 2);

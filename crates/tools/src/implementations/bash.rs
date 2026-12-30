@@ -2721,6 +2721,11 @@ impl Tool for BashTool {
         } else {
             clamp_timeout(args.timeout)
         };
+        // Cover both backends, including foreground-only roles and the gap
+        // before a process has a registered handle or background reservation.
+        let Some(_admission) = self.tasks.admit_command() else {
+            return ShellLaunchError::Cancelled.into_result(summary);
+        };
         if ctx.cancel.is_cancelled() {
             return ShellLaunchError::Cancelled.into_result(summary);
         }

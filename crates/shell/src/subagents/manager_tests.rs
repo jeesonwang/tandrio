@@ -400,6 +400,25 @@ async fn wait_for_op(mut waiter: OpWaiter) -> Result<CachedOpResult, SubagentErr
         .expect("detached send cleanup did not settle the operation")
 }
 
+// Probe the actual foreground-only launch path, which takes no background
+// capacity reservation. The harmless command must not start during a stop.
+async fn foreground_probe(bridge: &tools::ToolBridge) -> tools::ToolRunResult {
+    use tools::Tool;
+    let dir = tempfile::tempdir().unwrap();
+    let mut bash = tools::BashTool::new(
+        bridge.bash.clone(),
+        Arc::new(Mutex::new(tools::ShellState::new(dir.path().into()))),
+        bridge.tasks.clone(),
+    );
+    bash.can_background_bash = false;
+    let ctx = tools::ToolContext::new(dir.path().into(), CancellationToken::new());
+    bash.run(
+        &ctx,
+        serde_json::from_value(serde_json::json!({"command":"printf admitted"})).unwrap(),
+    )
+    .await
+}
+
 async fn wait_for_status(
     manager: &AgentTreeManager,
     caller: &str,
@@ -3738,7 +3757,52 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         )
         .await
         .unwrap();
-    // Effective interrupt on sibling /root/build/recovery succeeds & preserves background Bash task!
+    let denied = builder_ctrl
+        .interrupt_agent(
+            "/root/build/recovery",
+            Some("wake-builder"),
+            "c-int-eff",
+            &cancel,
+        )
+        .await;
+    assert!(
+        matches!(denied, Err(SubagentError::InvalidArguments(_))),
+        "{denied:?}"
+    );
+    assert!(
+        h.manager.shared.tree.lock().unwrap().nodes_by_session[&rec_sid]
+            .inbox
+            .has_pending_followup()
+    );
+    assert!(!h
+        .manager
+        .store()
+        .read_record(&builder_sid)
+        .unwrap()
+        .turn_effects
+        .iter()
+        .any(|e| e.tool_call_id == "c-int-eff" && e.state == TurnEffectState::Accepted));
+    // The rejected operation leaves the command and queued follow-up untouched.
+    let tasks_after_interrupt = slot.list_tree_tasks().await.unwrap();
+    let rec_task = tasks_after_interrupt
+        .iter()
+        .find(|t| t.owner_agent_path.as_deref() == Some("/root/build/recovery"))
+        .expect("recovery background task must appear in list_tree_tasks");
+    assert_eq!(rec_task.owner_session_id.as_deref(), Some(rec_sid.as_str()));
+    assert!(
+        matches!(rec_task.phase, TaskPhase::Starting | TaskPhase::Running),
+        "interrupt_agent must preserve background Bash tasks: {rec_task:?}"
+    );
+    let rec_task_id = rec_task.id.clone();
+
+    // Trusted user stop remains available. The rejected model operation did
+    // not cache a receipt, so the same call ID can now interrupt the turn.
+    assert_eq!(
+        slot.kill_tree_task(Some(&rec_sid), &rec_task_id)
+            .await
+            .unwrap(),
+        tools::KillOutcome::Killed
+    );
     let int_res = builder_ctrl
         .interrupt_agent(
             "/root/build/recovery",
@@ -3780,19 +3844,6 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         .await
         .unwrap();
     assert_eq!(retry_int, int_res);
-
-    // Background Bash task on /root/build/recovery MUST still be running after interrupt_agent!
-    let tasks_after_interrupt = slot.list_tree_tasks().await.unwrap();
-    let rec_task = tasks_after_interrupt
-        .iter()
-        .find(|t| t.owner_agent_path.as_deref() == Some("/root/build/recovery"))
-        .expect("recovery background task must appear in list_tree_tasks");
-    assert_eq!(rec_task.owner_session_id.as_deref(), Some(rec_sid.as_str()));
-    assert!(
-        matches!(rec_task.phase, TaskPhase::Starting | TaskPhase::Running),
-        "interrupt_agent must preserve background Bash tasks: {rec_task:?}"
-    );
-    let rec_task_id = rec_task.id.clone();
 
     // Interrupting an evicted/unloaded node returns previous_status without loading actor.
     let mut excl = HashSet::new();
@@ -3942,6 +3993,65 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     h.root_handle.shutdown_history().await.unwrap();
 }
 
+#[tokio::test]
+async fn bg_p0_retirement_closes_admission_before_shutdown_poll() {
+    let h = TreeHarness::new(
+        1,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "victim",
+            "work".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("t"),
+            "start",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/victim",
+        AgentStatus::Completed,
+    )
+    .await;
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/victim")
+        .unwrap();
+    let bridge = h.child_handles.lock().unwrap()[&sid].bridge().unwrap();
+    let mut excluded = Default::default();
+    let mut eviction = Box::pin(super::try_evict_one_resident(
+        &h.manager.shared,
+        &mut excluded,
+        &cancel,
+        &cancel,
+        false,
+    ));
+    // On this current-thread runtime the detached teardown cannot poll until
+    // this task yields. Selection and dispatch must already exclude new work.
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(eviction.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert!(h.manager.shared.tree.lock().unwrap().runtimes_by_session[&sid].stopping);
+    assert!(bridge.tasks.reserve_capacity().is_err());
+    assert!(eviction.await.unwrap());
+    h.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
     use std::collections::HashSet;
@@ -4032,6 +4142,9 @@ async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
             fail_with: None,
         }),
     );
+    let bridge = h.child_handles.lock().unwrap()[&build_sid]
+        .bridge()
+        .unwrap();
     let build_exit_probe = h.child_handles.lock().unwrap()[&build_sid].actor_exit_probe();
     let pinned_guard = h.manager.pin_residency_for_test(&pinned_sid).unwrap();
 
@@ -4085,6 +4198,12 @@ async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
         "both candidates must be skipped (pinned busy + build stopping)"
     );
 
+    // The detached retirement must still exclude launches after its caller leaves.
+    let late = foreground_probe(&bridge).await;
+    assert!(
+        !late.ok && !late.prompt_text.contains("admitted"),
+        "{late:?}"
+    );
     // Release shutdown hook -> detached task finishes teardown cleanly.
     hold_release.notify_waiters();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -10748,6 +10867,15 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
         drop(int_fut);
     }
 
+    // InterruptAgent is queued but the actor has not consumed it. Dropping
+    // the requester must not open admission in this interval.
+    let bridge = worker_ref.bridge().unwrap();
+    let late = foreground_probe(&bridge).await;
+    assert!(
+        !late.ok && !late.prompt_text.contains("admitted"),
+        "{late:?}"
+    );
+
     h.manager.set_child_taint_test_hold(&worker_sid, None);
     hold_release.notify_waiters();
     wait_for_status(
@@ -10769,6 +10897,11 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
         )
         .await
         .unwrap();
+    let fresh = foreground_probe(&bridge).await;
+    assert!(
+        fresh.ok && fresh.prompt_text.contains("admitted"),
+        "{fresh:?}"
+    );
     assert_eq!(retry.dropped_followups, 1);
     assert_eq!(
         retry.previous_status,

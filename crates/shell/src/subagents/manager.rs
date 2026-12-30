@@ -9686,18 +9686,21 @@ fn dispatch_agent_interrupt(
             .filter(|live| live.runtime_gen == rt.runtime_gen)
             .map(|live| live.session_ref.clone())
             .ok_or_else(|| SubagentError::Runtime("session actor closed".into()))?;
-        if session
+        // Reject before retiring any mail. The actor owns the pause through
+        // deferral and cancellation, independent of the receipt's lifetime.
+        let bridge = session
             .bridge()
-            .is_some_and(|bridge| bridge.has_live_commands())
-        {
-            return Err(SubagentError::InvalidArguments(
+            .ok_or_else(|| SubagentError::Runtime("session actor closed".into()))?;
+        let command_pause = bridge.try_pause_commands().ok_or_else(|| {
+            SubagentError::InvalidArguments(
                 "Cannot interrupt an agent with active commands. Wait for its report.".into(),
-            ));
-        }
+            )
+        })?;
         let (tx, ack) = oneshot::channel();
         session
             .command_sender()
             .send(SessionCommand::InterruptAgent {
+                command_pause,
                 turn_id: turn_id.clone(),
                 respond_to: tx,
             })
@@ -10017,24 +10020,34 @@ async fn try_evict_one_resident(
                     // Runtime pinned by an active send/drain/route; skip without blocking.
                     continue;
                 };
-                // A spawn or reload cannot buy capacity by shutting down someone
-                // else's command. Recheck after acquiring exclusive residency.
-                if !explicit_host_eviction
-                    && shared
+                // Automatic eviction must keep admission closed until the
+                // detached shutdown finishes, even if the spawn is cancelled.
+                let command_pause = if explicit_host_eviction {
+                    None
+                } else {
+                    let bridge = shared
                         .live_handles
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .get(&cand.session_id)
-                        .and_then(|live| live.session_ref.bridge())
-                        .is_some_and(|bridge| bridge.has_live_commands())
-                {
-                    continue;
-                }
+                        .filter(|live| live.runtime_gen == rt.runtime_gen)
+                        .and_then(|live| live.session_ref.bridge());
+                    let Some(pause) = bridge.and_then(|bridge| bridge.try_pause_commands()) else {
+                        continue;
+                    };
+                    Some(pause)
+                };
                 let runtime_gen = rt.runtime_gen;
-                found = Some((cand.session_id, runtime_gen, reload_guard, write_guard));
+                found = Some((
+                    cand.session_id,
+                    runtime_gen,
+                    reload_guard,
+                    write_guard,
+                    command_pause,
+                ));
                 break;
             }
-            if let Some((ref victim_sid, runtime_gen, _, _)) = found {
+            if let Some((ref victim_sid, runtime_gen, _, _, _)) = found {
                 if let Some(rt) = state.runtimes_by_session.get_mut(victim_sid) {
                     rt.mark_stopping();
                 }
@@ -10049,13 +10062,15 @@ async fn try_evict_one_resident(
                         return Err(err);
                     }
                 };
-                found.map(|(sid, gen, rg, wg)| (sid, gen, rg, wg, fence_token))
+                found.map(|(sid, gen, rg, wg, pause)| (sid, gen, rg, wg, pause, fence_token))
             } else {
                 None
             }
         };
 
-        let Some((victim_sid, victim_gen, reload_guard, write_guard, fence_token)) = picked else {
+        let Some((victim_sid, victim_gen, reload_guard, write_guard, command_pause, fence_token)) =
+            picked
+        else {
             return Ok(false);
         };
 
@@ -10108,6 +10123,7 @@ async fn try_evict_one_resident(
             let _reload_guard = reload_guard;
             let _write_guard = write_guard;
 
+            let _command_pause = command_pause;
             let running = victim_handle.running_tasks();
             let shutdown_res = victim_handle.shutdown_with_report().await;
             let cleanup_ok = match shutdown_res {

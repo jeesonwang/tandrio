@@ -804,6 +804,9 @@ struct RegistryInner {
     tasks: HashMap<String, BackgroundTask>,
     // Process-local publication times, pruned with the pinned in-memory records.
     terminal_at: HashMap<String, tokio::time::Instant>,
+    // Counts, not mutex guards, span dispatch and asynchronous execution.
+    commands_in_flight: usize,
+    command_pauses: usize,
     active_count: usize,
     undelivered_count: usize,
     // Reservations count before registration. Afterwards a single ID owns
@@ -827,6 +830,28 @@ pub struct TaskRegistry {
     completion_counter: Arc<AtomicU64>,
 }
 
+/// Keeps command admission closed until the queued control is consumed or dropped.
+#[must_use]
+pub struct CommandPause(TaskRegistry);
+
+impl Drop for CommandPause {
+    fn drop(&mut self) {
+        self.0.inner.lock().expect("task registry").command_pauses -= 1;
+    }
+}
+
+pub(crate) struct CommandAdmission<'a>(&'a TaskRegistry);
+
+impl Drop for CommandAdmission<'_> {
+    fn drop(&mut self) {
+        self.0
+            .inner
+            .lock()
+            .expect("task registry")
+            .commands_in_flight -= 1;
+    }
+}
+
 impl Default for TaskRegistry {
     fn default() -> Self {
         Self::new()
@@ -843,6 +868,8 @@ impl TaskRegistry {
                 revision: 0,
                 tasks: HashMap::new(),
                 terminal_at: HashMap::new(),
+                commands_in_flight: 0,
+                command_pauses: 0,
                 active_count: 0,
                 undelivered_count: 0,
                 unobserved: Default::default(),
@@ -1122,12 +1149,37 @@ impl TaskRegistry {
         }
     }
 
+    // Acquire before checking cancellation. After an interrupt releases its
+    // pause, an old turn must see its cancelled token before it can launch.
+    pub(crate) fn admit_command(&self) -> Option<CommandAdmission<'_>> {
+        let mut inner = self.inner.lock().expect("task registry");
+        if inner.shutting_down || inner.command_pauses != 0 {
+            return None;
+        }
+        inner.commands_in_flight += 1;
+        Some(CommandAdmission(self))
+    }
+
+    pub(crate) fn try_pause_commands(&self) -> Option<CommandPause> {
+        let mut inner = self.inner.lock().expect("task registry");
+        if inner.shutting_down
+            || inner.commands_in_flight != 0
+            || inner.active_count != 0
+            || inner.native_reaps.iter().any(|token| !token.is_cancelled())
+        {
+            return None;
+        }
+        // Multiple queued controls each own their pause independently.
+        inner.command_pauses += 1;
+        Some(CommandPause(self.clone()))
+    }
+
     /// Register before spawning under the same admission lock as shutdown.
     /// A failed spawn drops the guard. A successful one transfers the
     /// notification to the child owner, including any deferred reaper.
     pub(crate) fn begin_native_spawn(&self) -> Option<tokio_util::sync::DropGuard> {
         let mut inner = self.inner.lock().expect("task registry");
-        if inner.shutting_down {
+        if inner.shutting_down || inner.command_pauses != 0 {
             return None;
         }
         inner.native_reaps.retain(|token| !token.is_cancelled());
@@ -1142,7 +1194,7 @@ impl TaskRegistry {
 
     pub fn reserve_capacity(&self) -> Result<TaskReservation, CapacityError> {
         let mut inner = self.inner.lock().expect("task registry");
-        if inner.shutting_down {
+        if inner.shutting_down || inner.command_pauses != 0 {
             return Err(CapacityError::ShuttingDown);
         }
         if inner
@@ -3463,6 +3515,28 @@ mod tests {
         assert_eq!(resumed.items[0].reason, WaitReason::DeadlineWithOutput);
         assert_eq!(resumed.items[0].progress.unwrap().output_bytes, 8);
         assert_eq!(resumed.items[0].progress.unwrap().stall_count, 2);
+    }
+
+    #[test]
+    fn bg_p0_command_admission_excludes_model_controls() {
+        let tasks = TaskRegistry::new();
+        let running = tasks.admit_command().unwrap();
+        assert!(tasks.try_pause_commands().is_none());
+        drop(running);
+        let first = tasks.try_pause_commands().unwrap();
+        let second = tasks.try_pause_commands().unwrap();
+        drop(first);
+        assert!(tasks.admit_command().is_none());
+        assert!(tasks.reserve_capacity().is_err());
+        assert!(tasks.begin_native_spawn().is_none());
+        drop(second);
+        let reservation = tasks.reserve_capacity().unwrap();
+        assert!(tasks.try_pause_commands().is_none());
+        drop(reservation);
+        let reaping = tasks.begin_native_spawn().unwrap();
+        assert!(tasks.try_pause_commands().is_none());
+        drop(reaping);
+        assert!(tasks.try_pause_commands().is_some());
     }
 
     #[tokio::test(start_paused = true)]
